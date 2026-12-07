@@ -171,9 +171,38 @@ public static class ClickHouseSchema
                 ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
             """);
 
+        // Profile samples: one distinct stack of one profile per row, frames root first. A flame graph reads one service's
+        // profile type over a time range and sums by stack_id; frames repeat across rows, so they are LowCardinality.
+        // stack_size (ProfileSample.StackSize) lets a read pick the stacks within its budget without reading frames.
+        yield return (7,
+            """
+            CREATE TABLE IF NOT EXISTS profile_samples (
+                timestamp    DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
+                end_time     DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
+                service      LowCardinality(Nullable(String)),
+                environment  LowCardinality(Nullable(String)),
+                profile_type LowCardinality(String),
+                unit         LowCardinality(String),
+                stack_id     UInt64,
+                stack        Array(LowCardinality(String)) CODEC(ZSTD),
+                stack_size   UInt32 CODEC(ZSTD),
+                value        Int64 CODEC(ZSTD),
+                trace_id     Nullable(String),
+                span_id      Nullable(String),
+                labels       String CODEC(ZSTD),
+                resource     Map(LowCardinality(String), String),
+                profile_id   String CODEC(ZSTD),
+                ingested_at  DateTime64(6, 'UTC'),
+                api_key_id   Nullable(UInt32)
+            ) ENGINE = MergeTree
+            PARTITION BY toDate(timestamp)
+            ORDER BY (profile_type, unit, service, timestamp)
+            SETTINGS materialize_ttl_recalculate_only = 1, allow_nullable_key = 1
+            """);
+
         // Log patterns: the key ingest gives every event (null for rows stored before). The bloom filter lets a pattern's
         // lookups (filter or exclude it, its trend) skip granules.
-        yield return (7,
+        yield return (8,
             """
             ALTER TABLE events
                 ADD COLUMN IF NOT EXISTS pattern Nullable(String),

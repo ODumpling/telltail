@@ -8,8 +8,8 @@ namespace TellTail.Storage.Embedded;
 
 /// <summary>
 /// Embedded event store: the DuckDB hot table in <c>&lt;data&gt;/hot.duckdb</c> plus sealed Parquet
-/// segments under <c>&lt;data&gt;/segments/events</c> (see <see cref="SealAsync(CancellationToken)"/>); spans and metric data points likewise
-/// (<c>spans</c> table, <c>segments/spans</c>; <c>metric_points</c>, <c>segments/metrics</c>).
+/// segments under <c>&lt;data&gt;/segments/events</c> (see <see cref="SealAsync(CancellationToken)"/>); spans, metric data points and profile samples likewise
+/// (<c>spans</c> table, <c>segments/spans</c>; <c>metric_points</c>, <c>segments/metrics</c>; <c>profile_samples</c>, <c>segments/profiles</c>).
 /// </summary>
 /// <remarks>
 /// Each operation opens its own connection; DuckDB.NET shares one database instance per file path.
@@ -102,7 +102,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     private bool _disposed;
 
     private DuckDbEventStore(
-        string dataPath, string connectionString, DuckDBConnection keepAlive, FileStream @lock, long hotRows, long hotSpanRows, long hotMetricRows)
+        string dataPath, string connectionString, DuckDBConnection keepAlive, FileStream @lock, long hotRows, long hotSpanRows, long hotMetricRows, long hotProfileRows,
+        long hotProfileStackBytes)
     {
         _dataPath = dataPath;
         _connectionString = connectionString;
@@ -112,6 +113,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _hotRows = hotRows;
         _hotSpanRows = hotSpanRows;
         _hotMetricRows = hotMetricRows;
+        _hotProfileRows = hotProfileRows;
+        _hotProfileStackBytes = hotProfileStackBytes;
     }
 
     /// <summary>Approximate number of events in the hot table (not yet sealed).</summary>
@@ -154,7 +157,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         {
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
-            command.CommandText = Schema + SpanSchema + MetricSchema + CatalogSchema;
+            command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema;
             command.ExecuteNonQuery();
 
             RemoveUncommittedSegmentFiles(keepAlive, dataPath);
@@ -165,7 +168,11 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             var hotSpanRows = Convert.ToInt64(command.ExecuteScalar());
             command.CommandText = "SELECT count(*) FROM metric_points";
             var hotMetricRows = Convert.ToInt64(command.ExecuteScalar());
-            return new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows, hotMetricRows);
+            command.CommandText = "SELECT count(*) FROM profile_samples";
+            var hotProfileRows = Convert.ToInt64(command.ExecuteScalar());
+            command.CommandText = "SELECT coalesce(sum(stack_size), 0)::BIGINT FROM profile_samples";
+            var hotProfileStackBytes = Convert.ToInt64(command.ExecuteScalar());
+            return new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows, hotMetricRows, hotProfileRows, hotProfileStackBytes);
         }
         catch
         {

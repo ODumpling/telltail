@@ -11,14 +11,15 @@ namespace TellTail.Storage.Embedded;
 //   crash before it -> rows still in hot; the segment file (temp or final name) is not cataloged,
 //                      queries never read it, and the next Open deletes it.
 //   crash after it  -> rows only in the cataloged segment.
-// No event is lost or read twice in either case. Spans and metric data points use the same mechanism with their own
+// No event is lost or read twice in either case. Spans, metric data points and profile samples use the same mechanism with their own
 // hot table, folder and catalog table (`spans`, `segments/spans`, `span_segments`; `metric_points`, `segments/metrics`,
-// `metric_segments`).
+// `metric_segments`; `profile_samples`, `segments/profiles`, `profile_segments`).
 public sealed partial class DuckDbEventStore
 {
     public const string SegmentsFolder = "segments/events";
     public const string SpanSegmentsFolder = "segments/spans";
     public const string MetricSegmentsFolder = "segments/metrics";
+    public const string ProfileSegmentsFolder = "segments/profiles";
     private const string TempSuffix = ".tmp";
 
     // No function defaults (`DEFAULT MAP {}`) in ALTER ... ADD COLUMN: DuckDB can't replay one from the WAL
@@ -73,6 +74,22 @@ public sealed partial class DuckDbEventStore
         );
         ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS format INTEGER;
         UPDATE metric_segments SET format = 1 WHERE format IS NULL;
+        CREATE TABLE IF NOT EXISTS profile_segments (
+            id        UUID PRIMARY KEY,
+            path      VARCHAR NOT NULL,
+            min_ts    TIMESTAMPTZ NOT NULL,
+            max_ts    TIMESTAMPTZ NOT NULL,
+            rows      BIGINT NOT NULL,
+            bytes     BIGINT NOT NULL,
+            services  VARCHAR[] NOT NULL,
+            levels    VARCHAR[] NOT NULL,
+            sealed_at TIMESTAMPTZ NOT NULL,
+            shredded  MAP(VARCHAR, VARCHAR),
+            bloom     VARCHAR,
+            format    INTEGER
+        );
+        ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS format INTEGER;
+        UPDATE profile_segments SET format = 1 WHERE format IS NULL;
         """;
 
     /// <summary>
@@ -103,8 +120,8 @@ public sealed partial class DuckDbEventStore
         private IEnumerable<string> ColumnList => Columns.Split(", ");
     }
 
-    // Format 1 added the error group (events and spans), format 2 the event's log pattern. Metric segments have the same
-    // columns in every format.
+    // Format 1 added the error group (events and spans), format 2 the event's log pattern. Metric and profile segments
+    // have the same columns in every format.
     private static readonly Signal EventSignal =
         new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)")
         {
@@ -120,7 +137,10 @@ public sealed partial class DuckDbEventStore
     private static readonly Signal MetricSignal =
         new("metric_points", MetricSegmentsFolder, "metric_segments", MetricColumns, "timestamp", "name, series_id, timestamp", "[]::VARCHAR[]");
 
-    private static readonly Signal[] Signals = [EventSignal, SpanSignal, MetricSignal];
+    private static readonly Signal ProfileSignal =
+        new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp", "[]::VARCHAR[]");
+
+    private static readonly Signal[] Signals = [EventSignal, SpanSignal, MetricSignal, ProfileSignal];
 
     private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded, bloom, format";
 
@@ -188,7 +208,7 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>
-    /// Disk usage: exact hot row counts and the segment catalogs (events, spans and metric data points) from one snapshot (a concurrent seal
+    /// Disk usage: exact hot row counts and the segment catalogs (events, spans, metric data points and profile samples) from one snapshot (a concurrent seal
     /// can't count rows twice or not at all), plus the current size of the hot database files.
     /// </summary>
     public async Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default)
@@ -196,23 +216,25 @@ public sealed partial class DuckDbEventStore
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        long hotRows, hotSpanRows, hotMetricRows;
+        long hotRows, hotSpanRows, hotMetricRows, hotProfileRows;
         await using (var count = connection.CreateCommand())
         {
-            count.CommandText = $"SELECT (SELECT count(*) FROM {EventSignal.Table}), (SELECT count(*) FROM {SpanSignal.Table}), (SELECT count(*) FROM {MetricSignal.Table})";
+            count.CommandText = $"SELECT (SELECT count(*) FROM {EventSignal.Table}), (SELECT count(*) FROM {SpanSignal.Table}), (SELECT count(*) FROM {MetricSignal.Table}), (SELECT count(*) FROM {ProfileSignal.Table})";
             await using var reader = await count.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
             hotRows = reader.GetInt64(0);
             hotSpanRows = reader.GetInt64(1);
             hotMetricRows = reader.GetInt64(2);
+            hotProfileRows = reader.GetInt64(3);
         }
 
         var segments = await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken);
         var spanSegments = await ReadSegmentsAsync(connection, SpanSignal, id: null, cancellationToken);
         var metricSegments = await ReadSegmentsAsync(connection, MetricSignal, id: null, cancellationToken);
+        var profileSegments = await ReadSegmentsAsync(connection, ProfileSignal, id: null, cancellationToken);
         var hotFile = Path.Combine(_dataPath, FileName);
         var hotBytes = FileLength(hotFile) + FileLength(hotFile + ".wal");
-        return new StorageUsage(hotRows, hotBytes, segments, hotSpanRows, spanSegments) { MetricHotRows = hotMetricRows, MetricSegments = metricSegments };
+        return new StorageUsage(hotRows, hotBytes, segments, hotSpanRows, spanSegments) { MetricHotRows = hotMetricRows, MetricSegments = metricSegments, ProfileHotRows = hotProfileRows, ProfileSegments = profileSegments };
     }
 
     private static long FileLength(string path)
@@ -263,11 +285,14 @@ public sealed partial class DuckDbEventStore
         // appends after it are invisible: neither copied nor deleted, so they wait for the next seal.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        long rows;
+        long rows, stackBytes;
         await using (var count = connection.CreateCommand())
         {
-            count.CommandText = $"SELECT count(*) FROM {signal.Table}";
-            rows = Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+            count.CommandText = $"SELECT count(*), {(signal == ProfileSignal ? "coalesce(sum(stack_size), 0)::BIGINT" : "0::BIGINT")} FROM {signal.Table}";
+            await using var reader = await count.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            rows = reader.GetInt64(0);
+            stackBytes = reader.GetInt64(1);
         }
 
         if (rows == 0)
@@ -308,6 +333,7 @@ public sealed partial class DuckDbEventStore
         }
 
         Interlocked.Add(ref HotRows(signal), -rows);
+        Interlocked.Add(ref _hotProfileStackBytes, -stackBytes);
         return (await ReadSegmentsAsync(connection, signal, id, CancellationToken.None)).Single();
     }
 

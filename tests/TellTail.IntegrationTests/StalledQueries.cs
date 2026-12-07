@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Storage.ClickHouse;
 using TellTail.Storage.Embedded;
@@ -11,8 +12,8 @@ namespace TellTail.IntegrationTests;
 /// client that went away), then runs on the real store with that cancelled token, which must refuse it. Counts the
 /// cancellations it saw.
 /// </summary>
-public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServicePerformanceQuery performance)
-    : IEventQuery, ITraceQuery, IServicePerformanceQuery
+public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServicePerformanceQuery performance, IProfileQuery profiles)
+    : IEventQuery, ITraceQuery, IServicePerformanceQuery, IProfileQuery
 {
     private int _cancelled;
     private int _started;
@@ -26,7 +27,7 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
 
     /// <summary>
     /// Puts a <see cref="StalledQueries"/> in front of the store's <see cref="IEventQuery"/> and
-    /// <see cref="ITraceQuery"/> (and <see cref="IServicePerformanceQuery"/>); resolve it as <see cref="StalledQueries"/>.
+    /// <see cref="ITraceQuery"/> (and <see cref="IServicePerformanceQuery"/>, <see cref="IProfileQuery"/>); resolve it as <see cref="StalledQueries"/>.
     /// </summary>
     public static void Register(IServiceCollection services)
     {
@@ -34,11 +35,12 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
         {
             // The query side of the configured store (the embedded store's writes go through DualWriteStore).
             var store = (object?)sp.GetService<DuckDbEventStore>() ?? sp.GetRequiredService<ClickHouseEventStore>();
-            return new StalledQueries((IEventQuery)store, (ITraceQuery)store, (IServicePerformanceQuery)store);
+            return new StalledQueries((IEventQuery)store, (ITraceQuery)store, (IServicePerformanceQuery)store, (IProfileQuery)store);
         });
         services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<StalledQueries>());
         services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<StalledQueries>());
         services.AddSingleton<IServicePerformanceQuery>(sp => sp.GetRequiredService<StalledQueries>());
+        services.AddSingleton<IProfileQuery>(sp => sp.GetRequiredService<StalledQueries>());
     }
 
     public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
@@ -71,6 +73,15 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
 
     public Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.ListTracesAsync(search, ct), cancellationToken);
+
+    public Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => profiles.ListProfileTypesAsync(query, ct), cancellationToken);
+
+    public Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => profiles.ReadStacksAsync(filter, maxStacks, maxSize, ct), cancellationToken);
+
+    public Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => profiles.ReadSeriesAsync(filter, step, ct), cancellationToken);
 
     public Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.GetServiceMapAsync(query, ct), cancellationToken);

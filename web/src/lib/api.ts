@@ -1171,7 +1171,7 @@ export type SpanStorage = {
   segments: Segment[]
 }
 
-/** `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans and metrics. */
+/** `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans, metrics and profiles. */
 export type StorageUsage = {
   totalRows: number
   totalBytes: number
@@ -1185,6 +1185,8 @@ export type StorageUsage = {
   spans: SpanStorage
   /** Metric data points, like `spans` (always sent; zero without any). */
   metrics: SpanStorage
+  /** Profile samples, like `spans` (always sent; zero without any). */
+  profiles: SpanStorage
   /** Since the server started; `null` until the first pass. */
   lastRetentionRun: RetentionRun | null
 }
@@ -1326,7 +1328,8 @@ export async function changeStorageMigration(action: 'pause' | 'resume' | 'cutov
 
 /**
  * One retention pass. `eventsCutoff` is `null` when events are kept forever; `error` is set if it failed. `rowsDeleted`
- * counts events, spans and metric data points; `spansDeleted` of them were spans, `metricPointsDeleted` data points.
+ * counts events, spans, metric data points and profile samples; `spansDeleted` of them were spans,
+ * `metricPointsDeleted` data points, `profileSamplesDeleted` profile samples.
  * `paused`: skipped while a ClickHouse cutover ran.
  */
 export type RetentionRun = {
@@ -1337,6 +1340,7 @@ export type RetentionRun = {
   rowsDeleted: number
   spansDeleted?: number
   metricPointsDeleted?: number
+  profileSamplesDeleted?: number
   paused?: boolean
   bytesDeleted: number
   auditEntriesDeleted: number
@@ -1353,6 +1357,7 @@ export type RetentionSettings = {
   eventsDays: number | null
   spansDays: number | null
   metricsDays?: number | null
+  profilesDays?: number | null
   auditDays: number | null
   eventRules?: EventRetentionRule[]
 }
@@ -2646,4 +2651,70 @@ export const metricAttributesQuery = (name: string, range: TimeRange = {}) =>
       params.set('name', name)
       return getJson<MetricAttributes>(`/api/metrics/attributes?${params}`)
     },
+  })
+
+/** One service's profile type (sample type and unit) in the range; `service` is `null` for samples without one. */
+export type ProfileTypeInfo = {
+  service: string | null
+  type: string
+  unit: string
+  /** Profiles that started in the range. */
+  profiles: number
+  /** Their samples' values summed. */
+  total: number
+  /** When the newest of them started. */
+  lastSeen: string
+}
+
+/** `GET /api/profiles/types`: the types, and whether more matched than the limit. */
+export type ProfileTypeList = { types: ProfileTypeInfo[]; truncated: boolean }
+
+/** A flame graph node: `name` indexes `names`; `parent` is the parent's index (`-1` for the root). */
+export type FlameNode = { name: number; parent: number; total: number; self: number }
+
+/** A function's value where it is the leaf (`self`) and on any stack, counted once per stack (`total`). */
+export type FunctionValue = { name: number; self: number; total: number }
+
+/**
+ * `GET /api/profiles/flamegraph`: the merged call tree, its nodes in pre-order (children by name) from the root
+ * (`total`), and the functions with the most self value. `truncated`: small subtrees or stacks were left out. A
+ * left-out subtree's value stays in its parent's `total` but not its `self` (it is the total less the self and the
+ * kept children's totals); stacks past the stack limit count in the root's `self`.
+ */
+export type FlameGraph = { names: string[]; nodes: FlameNode[]; total: number; truncated: boolean; functions: FunctionValue[] }
+
+/** `GET /api/profiles/series`: values summed per `step` (seconds) by when each profile started. */
+export type ProfileSeries = { step: number; points: { time: string; value: number }[] }
+
+/** What a flame graph or series reads: `type` is `sample type:unit`, e.g. `cpu:nanoseconds`. */
+export type ProfileFilter = { type: string; service?: string; traceId?: string; spanId?: string; range: TimeRange }
+
+const profileParams = ({ type, service, traceId, spanId, range }: ProfileFilter) => {
+  const params = rangeParams(range)
+  params.set('type', type)
+  if (service !== undefined) params.set('service', service)
+  if (traceId !== undefined) params.set('traceId', traceId)
+  if (spanId !== undefined) params.set('spanId', spanId)
+  return params
+}
+
+/** Services and profile types with a profile in the range (`GET /api/profiles/types`). */
+export const profileTypesQuery = (range: TimeRange = {}) =>
+  queryOptions({
+    queryKey: ['profiles', 'types', range],
+    queryFn: () => getJson<ProfileTypeList>(`/api/profiles/types?${rangeParams(range)}`),
+  })
+
+/** The flame graph of the profiles overlapping the range (`GET /api/profiles/flamegraph`). */
+export const flameGraphQuery = (filter: ProfileFilter) =>
+  queryOptions({
+    queryKey: ['profiles', 'flamegraph', filter],
+    queryFn: () => getJson<FlameGraph>(`/api/profiles/flamegraph?${profileParams(filter)}`),
+  })
+
+/** The values over time of the profiles started in the range (`GET /api/profiles/series`). */
+export const profileSeriesQuery = (filter: ProfileFilter) =>
+  queryOptions({
+    queryKey: ['profiles', 'series', filter],
+    queryFn: () => getJson<ProfileSeries>(`/api/profiles/series?${profileParams(filter)}`),
   })

@@ -71,6 +71,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
   const [events, setEvents] = useState(retention.eventsDays?.toString() ?? '')
   const [spans, setSpans] = useState(retention.spansDays?.toString() ?? '')
   const [metrics, setMetrics] = useState(retention.metricsDays?.toString() ?? '')
+  const [profiles, setProfiles] = useState(retention.profilesDays?.toString() ?? '')
   const [audit, setAudit] = useState(retention.auditDays?.toString() ?? '')
   const [rules, setRules] = useState(() => (retention.eventRules ?? []).map((r) => ({ filter: r.filter, days: r.days.toString() })))
   const rulesSupported = retention.eventRulesSupported === true
@@ -95,11 +96,13 @@ function RetentionForm({ retention }: { retention: Retention }) {
     const eventsDays = parseDays(events)
     const spansDays = parseDays(spans)
     const metricsDays = parseDays(metrics)
+    const profilesDays = parseDays(profiles)
     const auditDays = parseDays(audit)
     const next: Record<string, string> = {}
     if (typeof eventsDays === 'string') next.eventsDays = eventsDays
     if (typeof spansDays === 'string') next.spansDays = spansDays
     if (typeof metricsDays === 'string') next.metricsDays = metricsDays
+    if (typeof profilesDays === 'string') next.profilesDays = profilesDays
     if (typeof auditDays === 'string') next.auditDays = auditDays
     const eventRules: EventRetentionRule[] = []
     rules.forEach((rule, i) => {
@@ -110,9 +113,9 @@ function RetentionForm({ retention }: { retention: Retention }) {
       else eventRules.push({ filter: rule.filter.trim(), days })
     })
     setErrors(next)
-    if (typeof eventsDays === 'string' || typeof spansDays === 'string' || typeof metricsDays === 'string' || typeof auditDays === 'string') return
+    if (typeof eventsDays === 'string' || typeof spansDays === 'string' || typeof metricsDays === 'string' || typeof profilesDays === 'string' || typeof auditDays === 'string') return
     if (Object.keys(next).length > 0) return
-    save.mutate(rulesSupported ? { eventsDays, spansDays, metricsDays, auditDays, eventRules } : { eventsDays, spansDays, metricsDays, auditDays })
+    save.mutate(rulesSupported ? { eventsDays, spansDays, metricsDays, profilesDays, auditDays, eventRules } : { eventsDays, spansDays, metricsDays, profilesDays, auditDays })
   }
 
   const setRule = (index: number, change: Partial<{ filter: string; days: string }>) => {
@@ -127,7 +130,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
       </p>
     )
 
-  const field = (name: 'eventsDays' | 'spansDays' | 'metricsDays' | 'auditDays', label: string, value: string, set: (v: string) => void, hint: string) => (
+  const field = (name: 'eventsDays' | 'spansDays' | 'metricsDays' | 'profilesDays' | 'auditDays', label: string, value: string, set: (v: string) => void, hint: string) => (
     <div className="flex flex-col gap-2">
       <Label htmlFor={`${id}-${name}`}>{label}</Label>
       <div className="flex items-center gap-2">
@@ -228,6 +231,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
       )}
       {field('spansDays', 'Spans', spans, setSpans, 'Trace spans.')}
       {field('metricsDays', 'Metrics', metrics, setMetrics, 'Metric data points.')}
+      {field('profilesDays', 'Profiles', profiles, setProfiles, 'Profile samples.')}
       {field('auditDays', 'Audit log', audit, setAudit, 'Sign-ins and changes to users, API keys and settings. Default 365.')}
 
       {errors.form && (

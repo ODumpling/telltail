@@ -199,7 +199,7 @@ public static class BrowserIngest
     private static IResult Refuse(int status, string title, string detail) =>
         TypedResults.Problem(statusCode: status, title: title, detail: detail);
 
-    /// <summary>An ingest endpoint public keys can't send to (<c>403</c>, and no preflight answer): OTLP metrics.</summary>
+    /// <summary>An ingest endpoint public keys can't send to (<c>403</c>, and no preflight answer): OTLP metrics, profiles.</summary>
     public static TBuilder RefusePublicKeys<TBuilder>(this TBuilder builder)
         where TBuilder : IEndpointConventionBuilder =>
         builder.WithMetadata(RefusesPublicKeys.Instance);

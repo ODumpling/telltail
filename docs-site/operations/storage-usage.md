@@ -1,12 +1,12 @@
 # Storage usage
 
-**Settings › Storage** shows how much the store holds: events, spans and metric data points, the hot table, segment files and the last [retention](/operations/retention) run. Admins also get **What fills the store**, a breakdown of the events of a time range (the last hour to the last 30 days; 24 hours by default):
+**Settings › Storage** shows how much the store holds: events, spans, metric data points and profile samples, the hot table, segment files and the last [retention](/operations/retention) run. Admins also get **What fills the store**, a breakdown of the events of a time range (the last hour to the last 30 days; 24 hours by default):
 
 - **Events over time:** events per time bucket over the range. Buckets follow each event's own timestamp, not when it was ingested, so events sent late land where their timestamp puts them. The bucket width is picked for the range (at most 120 buckets: 1 minute for an hour, 15 minutes for a day, 12 hours for 30 days and so on).
 - **Breakdown** by **service**, **level**, **event type** or **signal**: the range's events and total estimated size, then each group's events, estimated bytes and share of the range. The 10 largest groups are listed, the rest added up as **Other**. Sort by size or by event count.
 - **Noisiest event types:** the 10 event types with the most events, each with a link to the Events page filtered on that type (`@EventType = …`) over the same range.
 
-The breakdown counts events only, not spans or metrics, and works on both embedded storage and ClickHouse.
+The breakdown counts events only, not spans, metrics or profiles, and works on both embedded storage and ClickHouse.
 
 ## How bytes are estimated
 

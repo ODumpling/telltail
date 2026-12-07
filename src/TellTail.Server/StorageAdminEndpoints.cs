@@ -194,7 +194,7 @@ public static class StorageAdminEndpoints
         return TrendSteps.FirstOrDefault(s => Buckets(s) <= MaxTrendBuckets, TrendSteps[^1]);
     }
 
-    // Exactly one store is registered (Storage:Provider). ClickHouse reports its events, spans and metric points tables as totals.
+    // Exactly one store is registered (Storage:Provider). ClickHouse reports its events, spans, metric points and profile samples tables as totals.
     private static async Task<IResult> GetStorage(
         [FromServices] DuckDbEventStore? embedded, [FromServices] ClickHouseEventStore? clickHouse, RetentionRunner retention,
         CancellationToken cancellationToken)
@@ -204,16 +204,19 @@ public static class StorageAdminEndpoints
             var (rows, bytes) = await clickHouse!.GetUsageAsync(cancellationToken);
             var (spanRows, spanBytes) = await clickHouse.GetSpanUsageAsync(cancellationToken);
             var (metricRows, metricBytes) = await clickHouse.GetMetricUsageAsync(cancellationToken);
-            return TypedResults.Ok(new StorageDto(rows, bytes + spanBytes + metricBytes, 0, 0, 0, 0, 0, [], retention.LastRun)
+            var (profileRows, profileBytes) = await clickHouse.GetProfileUsageAsync(cancellationToken);
+            return TypedResults.Ok(new StorageDto(rows, bytes + spanBytes + metricBytes + profileBytes, 0, 0, 0, 0, 0, [], retention.LastRun)
             {
                 Spans = new SpanStorageDto(spanRows, spanBytes, 0, 0, 0, 0, []),
                 Metrics = new MetricStorageDto(metricRows, metricBytes, 0, 0, 0, 0, []),
+                Profiles = new MetricStorageDto(profileRows, profileBytes, 0, 0, 0, 0, []),
             });
         }
 
         var usage = await embedded.GetUsageAsync(cancellationToken);
         var spanSegments = usage.SpanSegments ?? [];
         var metricSegments = usage.MetricSegments ?? [];
+        var profileSegments = usage.ProfileSegments ?? [];
         return TypedResults.Ok(new StorageDto(
             usage.TotalRows,
             usage.TotalBytes,
@@ -231,11 +234,14 @@ public static class StorageAdminEndpoints
             Metrics = new MetricStorageDto(
                 usage.TotalMetricRows, usage.MetricSegmentBytes, usage.MetricHotRows, metricSegments.Count, usage.MetricSegmentRows, usage.MetricSegmentBytes,
                 metricSegments),
+            Profiles = new MetricStorageDto(
+                usage.TotalProfileRows, usage.ProfileSegmentBytes, usage.ProfileHotRows, profileSegments.Count, usage.ProfileSegmentRows,
+                usage.ProfileSegmentBytes, profileSegments),
         });
     }
 
     /// <param name="TotalRows">Events, hot and sealed.</param>
-    /// <param name="TotalBytes">Everything on disk: the hot database (events, spans, metric points, catalog) and every segment file.</param>
+    /// <param name="TotalBytes">Everything on disk: the hot database (events, spans, metric points, profile samples, catalog) and every segment file.</param>
     public sealed record StorageDto(
         long TotalRows,
         long TotalBytes,
@@ -250,6 +256,9 @@ public static class StorageAdminEndpoints
         public SpanStorageDto Spans { get; init; } = new(0, 0, 0, 0, 0, 0, []);
 
         public MetricStorageDto Metrics { get; init; } = new(0, 0, 0, 0, 0, 0, []);
+
+        /// <summary>Profile samples, like <see cref="Metrics"/>.</summary>
+        public MetricStorageDto Profiles { get; init; } = new(0, 0, 0, 0, 0, 0, []);
     }
 
     /// <summary>Spans: hot rows (embedded; their bytes are in the hot database) and span segments.</summary>

@@ -5,7 +5,8 @@ using TellTail.Storage.Embedded;
 namespace TellTail.Server;
 
 /// <summary>
-/// Seals each hot table (events, spans, metric points) into a Parquet segment when it holds <see cref="SealOptions.MaxRows"/> rows
+/// Seals each hot table (events, spans, metric points, profile samples) into a Parquet segment when it holds <see cref="SealOptions.MaxRows"/> rows
+/// (profile samples also once their stacks' sizes sum to <see cref="SealOptions.MaxProfileStackBytes"/>)
 /// or its oldest unsealed row was ingested <see cref="SealOptions.Interval"/> ago (also across restarts).
 /// </summary>
 public sealed partial class SegmentSealer(
@@ -20,13 +21,16 @@ public sealed partial class SegmentSealer(
         var seal = options.Value.Seal;
         var interval = seal.Interval > TimeSpan.Zero ? seal.Interval : TimeSpan.FromMinutes(15);
         var maxRows = Math.Max(1, seal.MaxRows);
+        var maxProfileStackBytes = Math.Max(1, seal.MaxProfileStackBytes);
         var period = interval < MaxPollPeriod ? interval : MaxPollPeriod;
 
         Target[] targets =
         [
-            new("events", () => store.HotRowCount, store.GetOldestHotIngestedAtAsync, store.SealAsync),
-            new("spans", () => store.SpanHotRowCount, store.GetOldestHotSpanIngestedAtAsync, store.SealSpansAsync),
-            new("metrics", () => store.MetricHotRowCount, store.GetOldestHotMetricIngestedAtAsync, store.SealMetricsAsync),
+            new("events", () => store.HotRowCount, store.GetOldestHotIngestedAtAsync, store.SealAsync, () => false),
+            new("spans", () => store.SpanHotRowCount, store.GetOldestHotSpanIngestedAtAsync, store.SealSpansAsync, () => false),
+            new("metrics", () => store.MetricHotRowCount, store.GetOldestHotMetricIngestedAtAsync, store.SealMetricsAsync, () => false),
+            new("profiles", () => store.ProfileHotRowCount, store.GetOldestHotProfileIngestedAtAsync, store.SealProfilesAsync,
+                () => store.ProfileHotStackBytes >= maxProfileStackBytes),
         ];
 
         using var timer = new PeriodicTimer(period, time);
@@ -58,7 +62,7 @@ public sealed partial class SegmentSealer(
         {
             // Read once per pending batch (not every tick): rows survive restarts and seals.
             target.PendingSince ??= await target.OldestHotIngestedAt(stoppingToken) ?? now;
-            if (rows < maxRows && now - target.PendingSince < interval)
+            if (rows < maxRows && !target.Full() && now - target.PendingSince < interval)
             {
                 return;
             }
@@ -89,7 +93,8 @@ public sealed partial class SegmentSealer(
         string name,
         Func<long> hotRows,
         Func<CancellationToken, Task<DateTimeOffset?>> oldestHotIngestedAt,
-        Func<CancellationToken, Task<SegmentInfo?>> seal)
+        Func<CancellationToken, Task<SegmentInfo?>> seal,
+        Func<bool> full)
     {
         public string Name => name;
 
@@ -98,6 +103,9 @@ public sealed partial class SegmentSealer(
         public Func<CancellationToken, Task<DateTimeOffset?>> OldestHotIngestedAt => oldestHotIngestedAt;
 
         public Func<CancellationToken, Task<SegmentInfo?>> Seal => seal;
+
+        /// <summary>Whether the hot table is past a limit other than its rows (profile samples: their stacks' sizes).</summary>
+        public Func<bool> Full => full;
 
         public DateTimeOffset? PendingSince { get; set; }
 

@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Ingest.Errors;
 using TellTail.Ingest.Text;
@@ -26,7 +27,7 @@ public enum EnqueueResult
 
 /// <summary>
 /// Bounded hand-off from ingest requests to the <see cref="BatchWriter"/>, shared by every signal. The bound is in
-/// records (events, spans and metric data points; not requests) and covers them until their batch is committed, so memory stays bounded
+/// records (events, spans, metric data points and profile samples; not requests) and covers them until their batch is committed, so memory stays bounded
 /// however clients behave.
 /// </summary>
 public sealed partial class IngestQueue
@@ -89,6 +90,10 @@ public sealed partial class IngestQueue
     /// <summary>Queues metric data <paramref name="points"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>.</summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<MetricPoint> points, out Task committed) =>
         TryEnqueue(points.Count, () => new PendingMetrics(points), out committed);
+
+    /// <summary>Queues profile <paramref name="samples"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/> (they have no error group).</summary>
+    public EnqueueResult TryEnqueue(IReadOnlyList<ProfileSample> samples, out Task committed) =>
+        TryEnqueue(samples.Count, () => new PendingProfiles(samples), out committed);
 
     // The records are made (given patterns, fingerprinted) only once their room in the queue is taken.
     private EnqueueResult TryEnqueue(int count, Func<PendingIngest> records, out Task committed)
@@ -169,7 +174,7 @@ public sealed partial class IngestQueue
     private static partial void LogPatternFailed(ILogger logger, Exception exception);
 }
 
-/// <summary>One request's records (events, spans or metric data points) and the completion its response awaits.</summary>
+/// <summary>One request's records (events, spans, metric data points or profile samples) and the completion its response awaits.</summary>
 internal abstract class PendingIngest
 {
     private readonly TaskCompletionSource _committed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -202,4 +207,11 @@ internal sealed class PendingMetrics(IReadOnlyList<MetricPoint> points) : Pendin
     public IReadOnlyList<MetricPoint> Points { get; } = points;
 
     public override int Count => Points.Count;
+}
+
+internal sealed class PendingProfiles(IReadOnlyList<ProfileSample> samples) : PendingIngest
+{
+    public IReadOnlyList<ProfileSample> Samples { get; } = samples;
+
+    public override int Count => Samples.Count;
 }

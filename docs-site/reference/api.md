@@ -39,9 +39,12 @@ See [Sending data](/ingest/). The HTTP ingest endpoints also answer CORS preflig
 | `POST` | `/v1/logs` | Ingest | OTLP/HTTP logs (protobuf or JSON) |
 | `POST` | `/v1/traces` | Ingest | OTLP/HTTP traces (protobuf or JSON) |
 | `POST` | `/v1/metrics` | Ingest | OTLP/HTTP metrics (protobuf or JSON): gauges, sums, histograms ([mapping](/ingest/otlp#how-otlp-maps-to-metrics)) |
+| `POST` | `/v1development/profiles` | Ingest | OTLP/HTTP profiles (protobuf or JSON), the `v1development` protocol ([mapping](/ingest/otlp#how-otlp-maps-to-profiles)) → an OTLP export response; `partial_success` counts rejected profiles (including those [expanding past the request's budget](/features/profiles#limits)) and its message counts samples dropped for a value that is negative or past 2^53 |
+| `POST` | `/ingest/pprof` | Ingest | One pprof profile (`profile.proto`, gzipped or not; the body, or the first file of a multipart form): `service`, `environment`, `time` (RFC 3339 or Unix seconds), `duration` (seconds), `label.<name>` → `{ ingested, dropped }` (rows stored; samples dropped for a value that is negative or past 2^53); `400` not a profile, a NUL in a parameter or a stack summing past 2^53, `413` larger than the request body limit (30 MB by default; also once unzipped) or [expanding past what a request may store](/features/profiles#limits), `415` an encoding other than gzip; see [Profiles](/features/profiles#sending-pprof) |
 | `POST` | `/opentelemetry.proto.collector.logs.v1.LogsService/Export` | Ingest | OTLP/gRPC logs (on the gRPC port only) |
 | `POST` | `/opentelemetry.proto.collector.trace.v1.TraceService/Export` | Ingest | OTLP/gRPC traces (on the gRPC port only) |
 | `POST` | `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export` | Ingest | OTLP/gRPC metrics (on the gRPC port only) |
+| `POST` | `/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export` | Ingest | OTLP/gRPC profiles (on the gRPC port only) |
 
 ## Events and queries
 
@@ -56,6 +59,9 @@ See [Sending data](/ingest/). The HTTP ingest endpoints also answer CORS preflig
 | `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default the query's own `limit`, else 1000; max 10000; `signals` narrow the `where` as in [Signals](#signals)) → `{ columns, rows, truncated }`. A [metric query](/query/reference#metric-queries) returns the same shape; it takes no `signals` (`400`) |
 | `GET` | `/api/metrics` | Read | Metrics with a data point in `from`/`to`, by name then type → `{ metrics: [{ name, type, unit, description, temporality, monotonic, points, lastSeen }], truncated }` (`type`: `gauge`, `sum` or `histogram`; `temporality` and `monotonic` as of the newest point); `limit` (default 1000, max 10000), `truncated` when more matched |
 | `GET` | `/api/metrics/attributes` | Read | `name` (required), `from`, `to`: the attribute and resource attribute names on that metric's newest 1000 data points → `{ attributes, resource }` |
+| `GET` | `/api/profiles/types` | Read | Services and profile types with a profile that started in `from`/`to` → `{ types: [{ service, type, unit, profiles, total, lastSeen }], truncated }` (`total`: the samples' values summed); `limit` (default 1000, max 10000) |
+| `GET` | `/api/profiles/flamegraph` | Read | `type` (required, `sample type:unit`, e.g. `cpu:nanoseconds`), `service`, `from`, `to`, `traceId`, `spanId`, `maxNodes` (default 2048, 16 to 20000): the samples of the profiles overlapping the range merged into a call tree → `{ names, nodes: [{ name, parent, total, self }], total, truncated, functions: [{ name, self, total }] }` ([format](/features/profiles#api)) |
+| `GET` | `/api/profiles/series` | Read | As the flame graph (no `maxNodes`), plus `step` (seconds; default about 100 buckets over the range, widened to at most 1000): values summed per bucket by when each profile started → `{ step, points: [{ time, value }] }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
 | `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |
 | `GET` | `/api/traces/service-map` | Read | [Service map](/features/service-map): services and the calls between them from spans starting in `from` (default an hour before `to`, or `Query:MaxRange` when shorter) to `to` (default now) → `{ from, to, nodes, edges, truncated }` (the 1000 busiest nodes, plus the other ends of the kept edges, and the 1000 busiest edges) |
@@ -133,11 +139,11 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `GET` | `/api/lookup-tables/{name}/csv` | Admin | The table's CSV file |
 | `PUT` | `/api/lookup-tables/{name}` | Admin | The CSV file (the body, or the multipart file `file`) → the table: `201` added, `200` replaced; `400` not a valid table, `413` over 10 MiB, `409` over the limits or dropping a column a pipeline uses |
 | `DELETE` | `/api/lookup-tables/{name}` | Admin | `204`; `409` while a pipeline uses it |
-| `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, metricsDays, auditDays, lastRun }` |
+| `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, metricsDays, profilesDays, auditDays, lastRun }` |
 | `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, metricsDays, auditDays }` (null or omitted = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |
 | `GET` | `/api/audit` | Admin | `action`, `actor`, `target`, `outcome`, `from`, `to`, `before`, `limit` (default 100, max 500) → `{ entries, next }` |
-| `GET` | `/api/admin/storage` | Viewer | Storage usage (events, spans under `spans`, metric data points under `metrics`) and the last retention run |
+| `GET` | `/api/admin/storage` | Viewer | Storage usage (events, spans under `spans`, metric data points under `metrics`, profile samples under `profiles`) and the last retention run |
 | `GET` | `/api/admin/storage/usage` | Admin | `by` (`service`, `level`, `eventType`, `signal`, `time`), `from`, `to` (default the last 24 hours), `top` (default 10, max 100), `sort` (`bytes`, `events`), `bytes` (`false`: count events only) → `{ by, from, to, total, groups: [{ key, label, events, bytes }], other, bucketMs, skipped }`: events and estimated bytes; see [Storage usage](/operations/storage-usage) |
 
 ## Forwarding
