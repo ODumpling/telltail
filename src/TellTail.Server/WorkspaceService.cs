@@ -373,6 +373,7 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
             {
                 _ = k switch
                 {
+                    QueryKind.Aggregates when TqlParser.IsMetric(text) => TqlParser.ParseMetric(text),
                     QueryKind.Aggregates => (object)TqlParser.ParseAggregate(text, computed),
                     QueryKind.Traces => TqlParser.Parse(text, TqlTarget.Spans),
                     _ => TqlParser.Parse(text, computed: computed),

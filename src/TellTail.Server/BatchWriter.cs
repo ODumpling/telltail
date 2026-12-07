@@ -1,13 +1,14 @@
 using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
 
 namespace TellTail.Server;
 
 /// <summary>
 /// Single consumer of the <see cref="IngestQueue"/>: groups queued requests into one commit per signal
-/// (<see cref="IEventStore.AppendAsync"/>, <see cref="ISpanStore.AppendAsync"/>) once it holds
+/// (<see cref="IEventStore.AppendAsync"/>, <see cref="ISpanStore.AppendAsync"/>, <see cref="IMetricStore.AppendAsync"/>) once it holds
 /// <see cref="IngestOptions.BatchSize"/> records or the first waited <see cref="IngestOptions.BatchDelay"/>,
 /// then completes each request (ack after commit) and notifies <see cref="ICommittedEventsListener"/>s of events and
 /// <see cref="ICommittedSpansListener"/>s of spans.
@@ -18,6 +19,7 @@ public sealed partial class BatchWriter(
     IngestQueue queue,
     IEventStore store,
     ISpanStore spanStore,
+    IMetricStore metricStore,
     IEnumerable<ICommittedEventsListener> listeners,
     IEnumerable<ICommittedSpansListener> spanListeners,
     IngestMetrics metrics,
@@ -116,6 +118,11 @@ public sealed partial class BatchWriter(
         if (batch.OfType<PendingSpans>().ToList() is { Count: > 0 } spans)
         {
             await CommitAsync(spans, p => p.Spans, spanStore.AppendAsync, NotifySpans, "traces");
+        }
+
+        if (batch.OfType<PendingMetrics>().ToList() is { Count: > 0 } metrics)
+        {
+            await CommitAsync(metrics, p => p.Points, metricStore.AppendAsync, null, "metrics");
         }
     }
 

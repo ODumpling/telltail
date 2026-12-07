@@ -3,8 +3,8 @@ using TellTail.Core.Storage;
 
 namespace TellTail.Storage.Embedded;
 
-// Retention: drop whole segments whose newest row is older than their signal's cutoff (events and spans
-// each have their own catalog and cutoff; both are deleted in one transaction). Per-filter event rules rewrite the
+// Retention: drop whole segments whose newest row is older than their signal's cutoff (events, spans and metric data
+// points each have their own catalog and cutoff; all are deleted in one transaction). Per-filter event rules rewrite the
 // segments holding expired events instead (DuckDbEventStore.Rewrite.cs).
 //
 // Catalog first, file second. Deleting the catalog rows is the switch point: queries that start after
@@ -44,7 +44,8 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Deletes every event segment whose newest event is older than every age the policy could keep it for (the events
-    /// age and each rule's), and every span segment whose newest span started before <c>now - policy.Spans</c>,
+    /// age and each rule's), every span segment whose newest span started before <c>now - policy.Spans</c>, and every
+    /// metric segment whose newest data point is older than <c>now - policy.Metrics</c>,
     /// catalog row and file. A segment holding any newer row is kept whole, unless the policy has event rules: then each
     /// segment holding events a rule (or the events age) has expired is rewritten without them.
     /// </summary>
@@ -55,7 +56,8 @@ public sealed partial class DuckDbEventStore
         DateTimeOffset? eventsCutoff = policy.Events is { } eventsAge ? now - eventsAge : null;
         DateTimeOffset? eventsDropBefore = policy.LongestEventAge is { } longest ? now - longest : null;
         DateTimeOffset? spansCutoff = policy.Spans is { } spansAge ? now - spansAge : null;
-        if (eventsDropBefore is null && spansCutoff is null && policy.EventRules.Count == 0)
+        DateTimeOffset? metricsCutoff = policy.Metrics is { } metricsAge ? now - metricsAge : null;
+        if (eventsDropBefore is null && spansCutoff is null && metricsCutoff is null && policy.EventRules.Count == 0)
         {
             return RetentionResult.Nothing;
         }
@@ -68,11 +70,13 @@ public sealed partial class DuckDbEventStore
                 return RetentionResult.PausedResult;
             }
 
-            var expired = await DeleteExpiredSegmentsAsync(eventsDropBefore, spansCutoff, cancellationToken);
+            var expired = await DeleteExpiredSegmentsAsync(eventsDropBefore, spansCutoff, metricsCutoff, cancellationToken);
             var result = new RetentionResult(
                 eventsCutoff, expired.Count, expired.Sum(s => s.Rows), expired.Sum(s => s.Bytes), spansCutoff)
             {
                 SpansDeleted = expired.Where(s => s.Signal == SpanSignal).Sum(s => s.Rows),
+                MetricPointsDeleted = expired.Where(s => s.Signal == MetricSignal).Sum(s => s.Rows),
+                MetricsCutoff = metricsCutoff,
             };
             if (policy.EventRules.Count == 0)
             {
@@ -99,7 +103,7 @@ public sealed partial class DuckDbEventStore
     }
 
     private async Task<List<(Signal Signal, long Rows, long Bytes)>> DeleteExpiredSegmentsAsync(
-        DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff, CancellationToken cancellationToken)
+        DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff, DateTimeOffset? metricsCutoff, CancellationToken cancellationToken)
     {
         var expired = new List<(Signal Signal, long Rows, long Bytes)>();
         var files = new List<string>();
@@ -110,7 +114,7 @@ public sealed partial class DuckDbEventStore
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
             await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-            foreach (var (signal, cutoff) in new[] { (EventSignal, eventsCutoff), (SpanSignal, spansCutoff) })
+            foreach (var (signal, cutoff) in new[] { (EventSignal, eventsCutoff), (SpanSignal, spansCutoff), (MetricSignal, metricsCutoff) })
             {
                 if (cutoff is null)
                 {

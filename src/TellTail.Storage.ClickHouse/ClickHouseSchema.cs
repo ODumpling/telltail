@@ -120,15 +120,51 @@ public static class ClickHouseSchema
         // Materializing a new TTL (on a retention change) only recalculates part expiries; merges remove the rows.
         yield return (3, "ALTER TABLE events MODIFY SETTING materialize_ttl_recalculate_only = 1");
 
+        // Metric data points: the logical metric points schema of the embedded store. A metric query reads one name's
+        // points by series and time (increases come from each series' consecutive points). Histogram buckets are arrays;
+        // attributes JSON text, like events'.
+        yield return (4,
+            """
+            CREATE TABLE IF NOT EXISTS metric_points (
+                timestamp     DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
+                start_time    DateTime64(9, 'UTC') CODEC(ZSTD),
+                name          LowCardinality(String),
+                description   Nullable(String) CODEC(ZSTD),
+                unit          LowCardinality(Nullable(String)),
+                type          LowCardinality(String),
+                temporality   LowCardinality(String),
+                monotonic     Bool,
+                series_id     UInt64,
+                value         Nullable(Float64) CODEC(ZSTD),
+                hist_count    Nullable(Int64),
+                hist_sum      Nullable(Float64),
+                hist_min      Nullable(Float64),
+                hist_max      Nullable(Float64),
+                bounds        Array(Float64) CODEC(ZSTD),
+                bucket_counts Array(Int64) CODEC(ZSTD),
+                service       LowCardinality(Nullable(String)),
+                environment   LowCardinality(Nullable(String)),
+                attributes    String CODEC(ZSTD),
+                resource      Map(LowCardinality(String), String),
+                scope_name    LowCardinality(Nullable(String)),
+                scope_version LowCardinality(Nullable(String)),
+                ingested_at   DateTime64(6, 'UTC'),
+                api_key_id    Nullable(UInt32)
+            ) ENGINE = MergeTree
+            PARTITION BY toDate(timestamp)
+            ORDER BY (name, series_id, timestamp)
+            SETTINGS materialize_ttl_recalculate_only = 1
+            """);
+
         // Error groups: the fingerprint ingest gives an event with an exception or a span with status Error (null for rows
         // stored before). The bloom filters let a group's lookups (its events, a sample, alert queries) skip granules.
-        yield return (4,
+        yield return (5,
             """
             ALTER TABLE events
                 ADD COLUMN IF NOT EXISTS error_group Nullable(String),
                 ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
             """);
-        yield return (5,
+        yield return (6,
             """
             ALTER TABLE spans
                 ADD COLUMN IF NOT EXISTS error_group Nullable(String),

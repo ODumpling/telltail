@@ -147,7 +147,7 @@ public sealed class IngestMetrics
     internal void ObserveQueueDepth(Func<long> depth) =>
         _meter.CreateObservableGauge("telltail.ingest.queue.depth", depth, "{event}", "Events queued or being committed.");
 
-    /// <param name="signal"><c>logs</c> or <c>traces</c>, recorded as the <c>signal</c> tag.</param>
+    /// <param name="signal"><c>logs</c>, <c>traces</c> or <c>metrics</c>, recorded as the <c>signal</c> tag.</param>
     internal void Committed(string signal, int records, TimeSpan duration)
     {
         var tag = new KeyValuePair<string, object?>("signal", signal);

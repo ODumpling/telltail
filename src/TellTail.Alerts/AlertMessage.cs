@@ -14,7 +14,8 @@ namespace TellTail.Alerts;
 /// <param name="Summary">One line: <c>[FIRING] Errors: count(*) = 4 (count(*) &gt; 3 in 1m)</c>.</param>
 /// <param name="Value">The value as text (<c>no value</c> if none); null for a test.</param>
 /// <param name="Link">
-/// The Events page filtered by the rule's query (and group) and signals over its window; null without <c>Alerts:PublicUrl</c>.
+/// The Events page filtered by the rule's query (and group) and signals over its window (a metric rule: the metrics explorer
+/// with its query, narrowed to the group); null without <c>Alerts:PublicUrl</c>.
 /// </param>
 /// <param name="Signals">
 /// The signals narrowing the query, in words (<c>Errors · Service: api or web</c>, see <see cref="SignalFilter.Describe"/>);
@@ -74,7 +75,9 @@ public sealed record AlertMessage(
         return new AlertMessage(
             n, title, status, summary, valueName, value, condition, AlertDuration.Format(rule.Window), Time(n.At),
             n.FiringSince is { } since ? Time(since) : null, rule.Query,
-            EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)], n.Group, n.Computed),
+            AlertQuery.IsMetric(rule.Query)
+                ? MetricsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, n.Group)
+                : EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)], n.Group, n.Computed),
             SignalFilter.Describe(rule.Signals),
             n.Group?.Name);
     }
@@ -137,7 +140,7 @@ public sealed record AlertMessage(
         }
 
         var filter = Filter(query, computed);
-        if (group is not null && GroupFilter(group, computed) is { } narrowed)
+        if (group is not null && GroupFilter(group, computed, TqlTarget.Events) is { } narrowed)
         {
             var combined = filter is { Length: > 0 } ? $"({filter}) and {narrowed}" : narrowed;
             filter = Parses(combined, computed) ? combined : filter;
@@ -149,6 +152,54 @@ public sealed record AlertMessage(
         var search = (filter is { Length: > 0 } ? $"filter={Uri.EscapeDataString(filter)}&" : "")
             + signals + $"from={Instant(from)}&to={Instant(to)}";
         return $"{root.GetLeftPart(UriPartial.Path).TrimEnd('/')}/events?{search}";
+    }
+
+    /// <summary>
+    /// <c>{publicUrl}/metrics?query=…&amp;from=…&amp;to=…</c>: a metric rule's query in the metrics explorer, for a
+    /// <paramref name="group"/> narrowed to its key values like <see cref="EventsLink"/>. Null if <paramref name="publicUrl"/>
+    /// isn't an absolute http(s) URL or the query is invalid.
+    /// </summary>
+    public static string? MetricsLink(string? publicUrl, string query, DateTimeOffset from, DateTimeOffset to, AlertGroupKey? group = null)
+    {
+        if (string.IsNullOrWhiteSpace(publicUrl) || !Uri.TryCreate(publicUrl.Trim(), UriKind.Absolute, out var root)
+            || (root.Scheme != Uri.UriSchemeHttp && root.Scheme != Uri.UriSchemeHttps))
+        {
+            return null;
+        }
+
+        MetricQuery parsed;
+        try
+        {
+            parsed = AlertQuery.ParseMetric(query);
+        }
+        catch (TqlException)
+        {
+            return null;
+        }
+
+        var where = parsed.Where is { } w ? query.Substring(w.Span.Start, w.Span.Length) : null;
+        if (group is not null && GroupFilter(group, null, TqlTarget.Metrics) is { } narrowed)
+        {
+            where = where is { Length: > 0 } ? $"({where}) and {narrowed}" : narrowed;
+        }
+
+        var text = $"metric {parsed.AggregateName}" + (where is null ? "" : $" where {where}")
+            + (parsed.GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", parsed.GroupBy));
+        var link = ParsesAsMetric(text) ? text : query.Trim();
+        return $"{root.GetLeftPart(UriPartial.Path).TrimEnd('/')}/metrics?query={Uri.EscapeDataString(link)}&from={Instant(from)}&to={Instant(to)}";
+
+        static bool ParsesAsMetric(string text)
+        {
+            try
+            {
+                TqlParser.ParseMetric(text);
+                return true;
+            }
+            catch (TqlException)
+            {
+                return false;
+            }
+        }
     }
 
     private static string Instant(DateTimeOffset at) =>
@@ -172,7 +223,7 @@ public sealed record AlertMessage(
     }
 
     /// <summary><c>@Service = 'checkout' and Status = 500</c> for a group's key values; null if none can be written.</summary>
-    private static string? GroupFilter(AlertGroupKey group, ComputedFields? computed)
+    private static string? GroupFilter(AlertGroupKey group, ComputedFields? computed, TqlTarget target)
     {
         try
         {
@@ -191,7 +242,7 @@ public sealed record AlertMessage(
 
                 // Each condition on its own, so one that doesn't parse (a type the property can't compare with) only
                 // leaves its key out.
-                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part, computed))
+                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part, computed, target))
                 {
                     parts.Add(part);
                 }
@@ -205,11 +256,11 @@ public sealed record AlertMessage(
         }
     }
 
-    private static bool Parses(string filter, ComputedFields? computed)
+    private static bool Parses(string filter, ComputedFields? computed, TqlTarget target = TqlTarget.Events)
     {
         try
         {
-            TqlParser.Parse(filter, computed: computed ?? ComputedFields.Empty);
+            TqlParser.Parse(filter, target, target == TqlTarget.Events ? computed ?? ComputedFields.Empty : ComputedFields.Empty);
             return true;
         }
         catch (TqlException)
@@ -222,7 +273,7 @@ public sealed record AlertMessage(
     {
         try
         {
-            return AlertQuery.Parse(query, computed).Aggregates[0].ToString();
+            return AlertQuery.IsMetric(query) ? AlertQuery.ParseMetric(query).AggregateName : AlertQuery.Parse(query, computed).Aggregates[0].ToString();
         }
         catch (TqlException)
         {

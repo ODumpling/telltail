@@ -315,7 +315,7 @@ public enum BuiltIn
     /// <summary>Event id: a UUID, compared with a UUID string.</summary>
     Id,
 
-    /// <summary>Span name (text; spans only).</summary>
+    /// <summary>Span name, or a data point's metric name (text; spans and metrics).</summary>
     Name,
 
     /// <summary>Span kind, a <c>SpanKinds</c> name (text; spans only).</summary>
@@ -339,6 +339,9 @@ public enum TqlTarget
 {
     Events,
     Spans,
+
+    /// <summary>Metric data points (a <see cref="MetricQuery"/>'s <c>where</c>): their attributes, resource and a few built-ins.</summary>
+    Metrics,
 }
 
 public static class BuiltInExtensions
@@ -355,13 +358,16 @@ public static class BuiltInExtensions
     public static bool IsText(this BuiltIn field) => field is not (BuiltIn.Timestamp or BuiltIn.EventType or BuiltIn.Id or BuiltIn.Duration);
 
     /// <summary>
-    /// Whether a filter on <paramref name="target"/> can name the built-in. Both: <c>@Timestamp</c> (a span's start),
-    /// <c>@TraceId</c>, <c>@SpanId</c>, <c>@Service</c>, <c>@Environment</c>, <c>@ErrorGroup</c>.
+    /// Whether a filter on <paramref name="target"/> can name the built-in. Every target: <c>@Timestamp</c> (a span's
+    /// start, a data point's time), <c>@Service</c>, <c>@Environment</c>. Events and spans: <c>@TraceId</c>,
+    /// <c>@SpanId</c>, <c>@ErrorGroup</c>. Spans and metrics: <c>@Name</c> (the span's, or the data point's metric).
     /// </summary>
     public static bool AppliesTo(this BuiltIn field, TqlTarget target) => field switch
     {
-        BuiltIn.Timestamp or BuiltIn.TraceId or BuiltIn.SpanId or BuiltIn.Service or BuiltIn.Environment or BuiltIn.ErrorGroup => true,
-        BuiltIn.Name or BuiltIn.Kind or BuiltIn.Status or BuiltIn.Duration => target == TqlTarget.Spans,
+        BuiltIn.Timestamp or BuiltIn.Service or BuiltIn.Environment => true,
+        BuiltIn.TraceId or BuiltIn.SpanId or BuiltIn.ErrorGroup => target != TqlTarget.Metrics,
+        BuiltIn.Name => target is TqlTarget.Spans or TqlTarget.Metrics,
+        BuiltIn.Kind or BuiltIn.Status or BuiltIn.Duration => target == TqlTarget.Spans,
         _ => target == TqlTarget.Events,
     };
 

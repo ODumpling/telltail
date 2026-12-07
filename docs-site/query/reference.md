@@ -17,29 +17,29 @@ Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `m
 
 ### Built-in properties
 
-Built-ins start with `@` and map to fixed fields of every event or span.
+Built-ins start with `@` and map to fixed fields of every event, span or metric data point.
 
 | Built-in | Type | Applies to | Meaning |
 | --- | --- | --- | --- |
-| `@Timestamp` | date/time | both | When the event happened; a span's start. Compare with an ISO 8601 string or [`now()`](#now) |
+| `@Timestamp` | date/time | all | When the event happened; a span's start; a data point's time. Compare with an ISO 8601 string or [`now()`](#now) |
 | `@Level` | text | events | `Verbose`, `Debug`, `Information`, `Warning`, `Error` or `Fatal`. Ordering compares severity |
 | `@Message` | text | events | The rendered message |
 | `@MessageTemplate` | text | events | The message template |
 | `@Exception` | text | events | Exception text; may be missing |
 | `@EventType` | number | events | 32-bit hash of the message template |
 | `@Id` | UUID | events | The event's id. Compare with a UUID string |
-| `@TraceId` | text | both | Trace id (lowercase hex); may be missing |
-| `@SpanId` | text | both | Span id (lowercase hex); may be missing |
-| `@Service` | text | both | Emitting service; may be missing |
-| `@Environment` | text | both | Deployment environment; may be missing |
-| `@ErrorGroup` | text | both | [Error group](/features/error-groups) fingerprint (16 lowercase hex): events with an exception, spans with status `Error`; missing otherwise and on data stored before error grouping |
-| `@Name` | text | spans | Span name |
+| `@TraceId` | text | events, spans | Trace id (lowercase hex); may be missing |
+| `@SpanId` | text | events, spans | Span id (lowercase hex); may be missing |
+| `@Service` | text | all | Emitting service; may be missing |
+| `@Environment` | text | all | Deployment environment; may be missing |
+| `@ErrorGroup` | text | events, spans | [Error group](/features/error-groups) fingerprint (16 lowercase hex): events with an exception, spans with status `Error`; missing otherwise and on data stored before error grouping |
+| `@Name` | text | spans, metrics | Span name; metric name |
 | `@Kind` | text | spans | `Unspecified`, `Internal`, `Server`, `Client`, `Producer` or `Consumer` |
 | `@Status` | text | spans | `Unset`, `Ok` or `Error` |
 | `@Duration` | number | spans | Span duration in **milliseconds** |
-| `@Resource.<key>` | text | both | A resource attribute, see below |
+| `@Resource.<key>` | text | all | A resource attribute, see below |
 
-"Events" built-ins are for filters and aggregates over log events; "spans" built-ins only work in the [Traces](/features/traces) filter. Using one in the wrong place is an error that lists the valid names.
+"Events" built-ins are for filters and aggregates over log events; "spans" built-ins only work in the [Traces](/features/traces) filter; "metrics" ones in [metric queries](#metric-queries). Using one in the wrong place is an error that lists the valid names.
 
 ### Attributes
 
@@ -425,6 +425,51 @@ select count(*) group by if Status >= 500 then 'error' else 'ok'
 ```
 
 A word like `select`, `where`, `group`, `by`, `time`, `having`, `order` or `limit` is only a keyword where the aggregate syntax expects it, so filters can still name attributes called `select` or `time` (and `select = 1` is a filter on an attribute named `select`). The aggregate names (`count(`, `sum(`, ...) are aggregates wherever a call is written; to name such an attribute, quote it: `` `count` ``.
+
+## Metric queries
+
+```text
+metric <function>(<metric name>[, <percentile>]) [where <filter>] [group by <key>, ...]
+```
+
+A metric query aggregates one metric's [data points](/ingest/otlp#how-otlp-maps-to-metrics) over the time range: one number per group. Its result has the shape of an [aggregate query](#aggregate-queries)'s (the group columns, then the value, named like `rate(http.server.requests)`), so it charts on a dashboard, runs on `POST /api/query` and drives alert rules. The [metrics explorer](/features/metrics) writes them for you.
+
+```tql
+metric rate(http.server.requests) group by time(1m), @Service
+metric increase(http.server.requests) where `http.route` = '/pay' and @Environment = 'prod'
+metric percentile(http.server.request.duration, 95) group by time(5m)
+metric last(process.memory.usage) group by @Resource.host.name
+metric avg('queue-depth') where @Service = 'worker'
+```
+
+The metric name is written as it was sent: dot-separated plain names bare, anything else quoted (`'queue-depth'`).
+
+### Functions
+
+| Function | Gauges | Sums | Histograms |
+| --- | --- | --- | --- |
+| `avg` | Average value | Average value | Average observation: sum ÷ count recorded in the range |
+| `min`, `max` | Smallest, largest value | Smallest, largest value | Smallest, largest observation (from the points' min and max, over each point's whole period) |
+| `sum` | Sum of values | Sum of values | Sum of the observations recorded in the range |
+| `count` | Data points | Data points | Observations recorded in the range |
+| `last` | Each series' latest value, added up over the group's series | Same | — |
+| `increase` | — | How much the sum grew | Observations recorded (as `count`) |
+| `rate` | — | `increase` per second | Observations per second |
+| `percentile(m, n)` | — | — | The n-th percentile (0 to 100) of the observations recorded in the range, estimated from the buckets |
+
+A function that doesn't apply to the metric's type is an error that lists the ones that do. A series is one combination of name, type, temporality, whether monotonic, scope, resource and attributes.
+
+**Increases.** Delta points each count in full. Cumulative points count as the difference from the same series' previous point. For a series' first point in the range, that is its last point in the 10 minutes before the range (read as a baseline, never counted itself), so a 5 minute window over a counter exported every minute counts all 5 minutes. A series that exported nothing in those 10 minutes has no baseline: if its start time is in the range or those 10 minutes (it started there, from zero) and before the point's time, its first point counts in full, so an SDK series that starts inside a window adds its first export in full; otherwise (it started earlier, or its start time is unknown) that point only sets the baseline, and the growth before it is missed. A new start time, or a monotonic sum (or a histogram's count) going down, is a reset: the point counts from zero. A point whose start time equals its time is a reset with unknown start: a baseline only, never counted, wherever it is (the series' first point, or after a baseline). A start time after the point's time is invalid: ingest stores it as unknown (as when not given), so the series counts as differences. A query without a `from` (`POST /api/query` with none) reads no baseline: every series' first point is then a baseline only. `rate` divides each `time()` bucket's increase by the bucket's width, or without `time()` by the query's time range (no value without one).
+
+**Percentiles** add up the buckets' increases per bounds and interpolate linearly within the bucket the percentile falls in, bounded by the observed min and max when known; series with different bounds are merged onto all of their bounds, which is approximate.
+
+### where and group by
+
+`where` is a filter over data points: `@Timestamp`, `@Service`, `@Environment`, `@Name`, `@Resource.<key>`, the data point's attributes, with every operator and function of [filters](#comparisons). Event and span built-ins (`@Level`, `@Duration`, ...) and [computed fields](#computed-fields) are errors here. `group by` takes `time(<width>)`, the same built-ins, attributes and expressions as an aggregate query's (at most one `time()`).
+
+Rows are ordered by time bucket, then the other keys; there is no `having`, `order by` or `limit` (the request's row cap still applies, marking the result `truncated`). Without `group by` the result is one row, or none when the metric has no data points in the range.
+
+`metric` is only a keyword when followed by a function call (`metric rate(`), so `metric = 1` is still a filter on an attribute named `metric`.
 
 ## Limits
 

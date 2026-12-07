@@ -110,6 +110,9 @@ public static class QueryHistoryEndpoints
         {
             switch (kind)
             {
+                case QueryKind.Aggregates when TqlParser.IsMetric(query):
+                    TqlParser.ParseMetric(query);
+                    break;
                 case QueryKind.Aggregates:
                     TqlParser.ParseAggregate(query, computed);
                     break;

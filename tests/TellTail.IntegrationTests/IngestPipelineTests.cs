@@ -9,6 +9,7 @@ using Microsoft.Extensions.Hosting.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Server;
@@ -129,7 +130,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         var committed = Enumerable.Range(0, 5).Select(i =>
@@ -158,7 +159,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
@@ -171,6 +172,32 @@ public sealed class IngestPipelineTests
 
         Assert.Equal(["e"], store.Committed.Select(e => e.Message));
         Assert.Equal(["s1", "s2"], Assert.Single(store.SpanBatches).Select(s => s.Name));
+        Assert.Equal(0, queue.Depth);
+    }
+
+    [Fact]
+    public async Task Metric_points_share_the_queue_bound_and_commit_beside_events()
+    {
+        var store = new FakeStore();
+        var options = Options.Create(new IngestOptions { QueueCapacity = 3, BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
+        using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var metrics = new IngestMetrics(meters.GetRequiredService<IMeterFactory>());
+        var queue = new IngestQueue(options, metrics);
+        var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
+        using var writer = new BatchWriter(
+            queue, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+        await writer.StartAsync(Ct);
+
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Point("m1"), Point("m2")], out var points));
+        Assert.Equal(EnqueueResult.Full, queue.TryEnqueue([Point("m3")], out _));
+
+        lifetime.StopApplication();
+        await Task.WhenAll(events, points).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await writer.StopAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Equal(["e"], store.Committed.Select(e => e.Message));
+        Assert.Equal(["m1", "m2"], Assert.Single(store.MetricBatches).Select(p => p.Name));
         Assert.Equal(0, queue.Depth);
     }
 
@@ -223,6 +250,7 @@ public sealed class IngestPipelineTests
         {
             s.AddSingleton<IEventStore>(store);
             s.AddSingleton<ISpanStore>(store);
+            s.AddSingleton<IMetricStore>(store);
             services?.Invoke(s);
         });
 
@@ -243,6 +271,15 @@ public sealed class IngestPipelineTests
         TemplateHash = 0,
     };
 
+    private static MetricPoint Point(string name) => new()
+    {
+        Name = name,
+        Type = TellTail.Query.MetricType.Gauge,
+        Timestamp = DateTimeOffset.UtcNow,
+        Value = 1,
+        IngestedAt = DateTimeOffset.UtcNow,
+    };
+
     private static Span Span(string name) => new()
     {
         TraceId = "4bf92f3577b34da6a3ce929d0e0e4736",
@@ -255,7 +292,7 @@ public sealed class IngestPipelineTests
         IngestedAt = DateTimeOffset.UtcNow,
     };
 
-    private sealed class FakeStore : IEventStore, ISpanStore
+    private sealed class FakeStore : IEventStore, ISpanStore, IMetricStore
     {
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -270,6 +307,14 @@ public sealed class IngestPipelineTests
         public IEnumerable<LogEvent> Committed => Batches.SelectMany(b => b);
 
         public ConcurrentQueue<IReadOnlyList<Span>> SpanBatches { get; } = new();
+
+        public ConcurrentQueue<IReadOnlyList<MetricPoint>> MetricBatches { get; } = new();
+
+        public Task AppendAsync(IReadOnlyList<MetricPoint> points, CancellationToken cancellationToken = default)
+        {
+            MetricBatches.Enqueue([.. points]);
+            return Task.CompletedTask;
+        }
 
         public Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
         {

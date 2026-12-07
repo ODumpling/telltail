@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using System.Globalization;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
 using TellTail.Ingest.Pipelines;
 
@@ -8,7 +9,7 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Ingest endpoints → bounded <see cref="IngestQueue"/> → <see cref="BatchWriter"/> → <see cref="IEventStore"/> /
-/// <see cref="ISpanStore"/>.
+/// <see cref="ISpanStore"/> / <see cref="IMetricStore"/>.
 /// </summary>
 public static class IngestPipeline
 {
@@ -128,6 +129,19 @@ public static class IngestPipeline
 
         var redacted = (await http.RedactorAsync(cancellationToken)).Apply(spans);
         return await http.TryStoreAsync(queue => (queue.TryEnqueue(redacted, out var committed), committed), "spans", cancellationToken);
+    }
+
+    /// <summary><see cref="TryStoreAsync(HttpContext, IReadOnlyList{LogEvent}, CancellationToken)"/> for metric data points.</summary>
+    public static async Task<StoreFailure?> TryStoreAsync(
+        this HttpContext http, IReadOnlyList<MetricPoint> points, CancellationToken cancellationToken)
+    {
+        if (points.Count == 0)
+        {
+            return null;
+        }
+
+        var redacted = (await http.RedactorAsync(cancellationToken)).Apply(points);
+        return await http.TryStoreAsync(queue => (queue.TryEnqueue(redacted, out var committed), committed), "data points", cancellationToken);
     }
 
     private static ValueTask<Ingest.Redaction.Redactor> RedactorAsync(this HttpContext http, CancellationToken cancellationToken) =>

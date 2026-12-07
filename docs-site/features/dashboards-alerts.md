@@ -2,15 +2,15 @@
 
 ## Dashboards
 
-A dashboard is a grid of panels, each running one [aggregate query](/query/reference#aggregate-queries) over the dashboard's time range.
+A dashboard is a grid of panels, each running one [aggregate query](/query/reference#aggregate-queries) or [metric query](/query/reference#metric-queries) over the dashboard's time range.
 
 - **Panels** show a **chart** (best for `group by time(...)`), a **table** or a **single value**. Each has a title, a width of 1 to 12 grid columns and a height of 1 to 4 rows; in edit mode, move panels earlier or later and change their size. Every panel runs its own query and shows its own error.
 - **Default time range**: `5m`, `15m`, `1h`, `4h`, `24h`, `7d`, `30d` or all time. The range picker overrides it for the current view (in the URL).
 - **Auto-refresh**: off, `10s`, `30s`, `1m`, `5m`, `15m`, `30m` or `1h`.
 - Up to 50 panels per dashboard; panel queries up to 4000 characters.
 - **Download** on a panel saves its result as CSV or JSON ([formats](/query/#export)).
-- **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so.
-- Click a panel's title, chart, table or value to open its query in Events over the same time range and with the same signals.
+- **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so. Signals filter events, so metric panels ignore them.
+- Click a panel's title, chart, table or value to open its query in Events over the same time range and with the same signals. A metric panel opens in the [metrics explorer](/features/metrics) instead.
 - If someone else saves a dashboard while you edit it, your save is refused rather than overwriting theirs: cancel to see their version, then edit again.
 
 Everyone can view dashboards; Editors and Admins create, edit and delete them.
@@ -19,6 +19,7 @@ Everyone can view dashboards; Editors and Admins create, edit and delete them.
 select count(*) group by time(5m), @Level
 select percentile(Elapsed, 95) where @Service = 'checkout' group by time(1m)
 select count(*) where @Level >= 'Error' group by @Service
+metric rate(http.server.request.duration) group by time(1m), @Service
 ```
 
 ## Alerts
@@ -29,7 +30,7 @@ An alert rule turns a query into one number, compares it with a threshold on a s
 
 | Field | Meaning |
 | --- | --- |
-| Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one number aggregate (not `first` or `last`) and no `having`, `order by` or `limit`; it may `group by` properties to evaluate [each group on its own](#grouped-rules) |
+| Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one number aggregate (not `first` or `last`) and no `having`, `order by` or `limit`; it may `group by` properties to evaluate [each group on its own](#grouped-rules), or a [metric query](/query/reference#metric-queries) (grouped by attributes or built-ins, not `time()`; no signals) |
 | Condition | `>`, `>=`, `<` or `<=` a threshold |
 | Window | How far back each evaluation looks: 10s to 30d |
 | Interval | How often the rule is evaluated: 10s to 1d |
@@ -44,9 +45,10 @@ Durations are a whole number and a unit: `30s`, `5m`, `2h`, `1d`.
 @Level >= 'Error' and @Service = 'checkout'
 select avg(Elapsed) where @Service = 'checkout'
 select count(distinct UserId) where 'login failed'
+metric percentile(http.server.request.duration, 95) where @Service = 'checkout'
 ```
 
-The first counts matching events in the window; the others compare one aggregate with the threshold.
+The first counts matching events in the window; the others compare one aggregate with the threshold. A metric rule with no data points in the window has no value (a `count` is 0), and its notifications link to the metrics explorer.
 
 A rule's signals are read each time it is evaluated, so **editing a signal changes every rule that uses it** (for example, widening "Production only" widens the alerts narrowed by it). A signal a rule uses can't be deleted, so a rule never silently starts counting more events; take it off the rule first. Notifications list the rule's signals, and their Events link selects them.
 
