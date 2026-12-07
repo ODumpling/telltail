@@ -33,6 +33,12 @@ Each query you run is kept in your query history, so you don't have to type it a
 
 The range picker offers relative ranges (last 5 minutes to last 30 days) and an absolute from/to range. With no range selected, the search covers all time. In the URL: `?range=1h`, or `?from=...&to=...` as ISO timestamps.
 
+## Rate change
+
+When the event volume jumps, **Compare** on the histogram finds what changed. With it on, drag across the spike instead of zooming (or press **Compare the whole range** to analyse the range shown). The panel below the histogram lists the property values whose share of the matching events changed most between the spike and a baseline, largest change first, with each value's events and share in both windows. Pick the baseline: the period as long just before the spike (the default), the same time a day or a week earlier, or the whole range shown. Click a value to add `Name = 'value'` to the query, as the event details' include action does.
+
+It compares `@Level`, `@Service`, `@Environment` and `@EventType` (shown by its message template), then the attributes and resource attributes most events in the two windows have, sampled from the newest 500 events of each (up to 12 attributes and 4 resource attributes, leaving out ones whose every sampled value differs, such as request ids). For each property it keeps the 10 values whose share changed most. A value's share is its events over all the window's events, so a value only one window has shows as rising from (or falling to) 0%. The API is `GET /api/events/rate-change` ([reference](/reference/api#events-and-queries)).
+
 ## Event details
 
 Click an event to open its details (`?event=<id>` in the URL): the message, level, timestamp, exception, trace link and a tree of every property and resource attribute. Each value has **include** and **exclude** actions that append `and Name = 'value'` (or `!=`) to the query, quoting names with backticks where needed and using `@Resource.<key>` for resource attributes. An event with a trace id links to its trace.

@@ -52,8 +52,9 @@ public abstract partial class StorageConformanceTests<TBackend>
                 // On ClickHouse the service map's query takes 130-230 ms on CI over no spans, nearly all of it analysis and
                 // planning (its pipeline ran in 1-7 ms): it answers under a 2 s timeout here, on the same server, while the
                 // 200 ms one stopped it above. Each attempt's server time is reported.
+                // Rate change runs several queries one after another (the totals and samples, then one per property).
                 var serviceMap = clickHouse && name == "service map";
-                limits.Timeout = serviceMap ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
+                limits.Timeout = serviceMap || (clickHouse && name == "rate change") ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
                 var since = serviceMap ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
                 HttpStatusCode status;
                 var attempts = 0;
@@ -169,6 +170,12 @@ public abstract partial class StorageConformanceTests<TBackend>
             Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync(path, Ct)).StatusCode);
         }
 
+        // Rate change: from the earlier window's start to the later one's end (the default baseline is the window before).
+        var rateChange = "/api/events/rate-change?from=2026-12-03T10:30:00Z&to=2026-12-03T11:00:00Z";
+        Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync(rateChange, Ct)).StatusCode);
+        await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events/rate-change?" + within, Ct));
+        await AssertRangeTooLargeAsync(await data.Client.GetAsync(rateChange + "&baselineFrom=2026-12-03T09:00:00Z&baselineTo=2026-12-03T09:30:00Z", Ct));
+
         // Lookups by id and autocomplete aren't ranged.
         var first = (await data.PageAsync("?" + within)).Events[0];
         Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync($"/api/events/{first.Id}", Ct)).StatusCode);
@@ -216,6 +223,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("export", () => new HttpRequestMessage(HttpMethod.Get, "/api/events/export?format=csv&filter=" + Uri.EscapeDataString("@Message = 'a'"))),
         ("query", () => new HttpRequestMessage(HttpMethod.Post, "/api/query") { Content = JsonContent.Create(new { query = "select count(*) group by time(1h)" }) }),
         ("properties", () => new HttpRequestMessage(HttpMethod.Get, "/api/properties")),
+        ("rate change", () => new HttpRequestMessage(HttpMethod.Get, "/api/events/rate-change?from=2026-12-03T10:30:00Z&to=2026-12-03T11:00:00Z")),
         ("traces list", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces")),
         ("traces detail", () => new HttpRequestMessage(HttpMethod.Get, $"/api/traces/{TraceId}")),
         ("service map", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/service-map")),

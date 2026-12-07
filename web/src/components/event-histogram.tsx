@@ -2,12 +2,18 @@ import { useEffect, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
+import { Button } from '@/components/ui/button'
 import { eventHistogramQuery, queryErrorMessage, type SelectedSignals } from '@/lib/api'
 import { levelOrder, stack, zoomRange, type Histogram } from '@/lib/histogram'
+import type { TimeWindow } from '@/lib/rate-change'
+
+/** A span picked to compare (`spike`) and the whole span the histogram shows (`shown`). */
+export type CompareSelection = { spike: TimeWindow; shown: TimeWindow }
 
 /**
  * Event counts over time, stacked by level, for the list's filter and the exact bounds its first page used (so the
- * bars add up to the events the list pages through). Dragging across it zooms to that span.
+ * bars add up to the events the list pages through). Dragging across it zooms to that span; while `comparing`, it
+ * picks the span to compare with a baseline instead (`onCompare`), and `spike` stays marked on the chart.
  */
 export function EventHistogram({
   filter,
@@ -15,12 +21,20 @@ export function EventHistogram({
   from,
   to,
   onZoom,
+  comparing = false,
+  spike = null,
+  onComparingChange,
+  onCompare,
 }: {
   filter: string
   signals?: SelectedSignals
   from?: string
   to?: string
   onZoom: (range: { from: string; to: string }) => void
+  comparing?: boolean
+  spike?: TimeWindow | null
+  onComparingChange?: (comparing: boolean) => void
+  onCompare?: (selection: CompareSelection) => void
 }) {
   const { data, error, isPending } = useQuery(eventHistogramQuery({ filter, signals, from, to }))
 
@@ -35,13 +49,41 @@ export function EventHistogram({
   if (data.truncated)
     return <p className="shrink-0 text-sm text-muted-foreground">The histogram needs more rows than the server’s row limit (Query:MaxRows) allows.</p>
   if (data.total === 0) return null
+  // The bars reach past the bounds at either end (whole buckets): what they show is clamped to them.
+  const shown = zoomRange(data.times[0], data.times[data.times.length - 1] + data.width, { from, to })
+  const compare = onCompare && onComparingChange && shown ? { shown, onCompare, onComparingChange } : null
   return (
     <section aria-label="Event histogram" className="flex shrink-0 flex-col gap-1">
-      <p className="text-sm text-muted-foreground tabular-nums">
-        {data.total.toLocaleString()} {data.total === 1 ? 'event' : 'events'}, {data.bucket} per bar
-. Drag across the chart to zoom in.
-      </p>
-      <HistogramChart data={data} bounds={{ from, to }} onZoom={onZoom} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm text-muted-foreground tabular-nums">
+          {data.total.toLocaleString()} {data.total === 1 ? 'event' : 'events'}, {data.bucket} per bar.{' '}
+          {compare && comparing ? 'Drag across a spike to see which property values changed.' : 'Drag across the chart to zoom in.'}
+        </p>
+        {compare && (
+          <div className="flex gap-2">
+            {comparing && (
+              <Button variant="outline" size="sm" onClick={() => compare.onCompare({ spike: compare.shown, shown: compare.shown })}>
+                Compare the whole range
+              </Button>
+            )}
+            <Button
+              variant={comparing ? 'secondary' : 'outline'}
+              size="sm"
+              aria-pressed={comparing}
+              title="Drag across a spike to rank the property values whose share changed most"
+              onClick={() => compare.onComparingChange(!comparing)}
+            >
+              Compare
+            </Button>
+          </div>
+        )}
+      </div>
+      <HistogramChart
+        data={data}
+        bounds={{ from, to }}
+        onZoom={onZoom}
+        compare={compare && comparing ? { spike, onSelect: (range) => compare.onCompare({ spike: range, shown: compare.shown }) } : null}
+      />
     </section>
   )
 }
@@ -52,16 +94,21 @@ function HistogramChart({
   data,
   bounds,
   onZoom,
+  compare,
 }: {
   data: Histogram
   bounds: { from?: string; to?: string }
   onZoom: (range: { from: string; to: string }) => void
+  /** While set, a drag picks a span (`onSelect`) instead of zooming, and `spike` is marked. */
+  compare: { spike: TimeWindow | null; onSelect: (range: TimeWindow) => void } | null
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const zoom = useRef({ onZoom, bounds })
+  const plotRef = useRef<uPlot | undefined>(undefined)
+  const current = useRef({ onZoom, bounds, compare })
   useEffect(() => {
-    zoom.current = { onZoom, bounds }
-  }, [onZoom, bounds])
+    current.current = { onZoom, bounds, compare }
+    if (plotRef.current) mark(plotRef.current, compare?.spike ?? null)
+  }, [onZoom, bounds, compare])
 
   useEffect(() => {
     const element = ref.current
@@ -113,22 +160,31 @@ function HistogramChart({
               if (u.select.width <= 0) return
               const a = u.posToVal(u.select.left, 'x')
               const b = u.posToVal(u.select.left + u.select.width, 'x')
+              const { bounds, compare, onZoom } = current.current
               u.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false)
-              const range = zoomRange(a * 1000, b * 1000, zoom.current.bounds)
-              if (range) zoom.current.onZoom(range)
+              const range = zoomRange(a * 1000, b * 1000, bounds)
+              if (!range) return
+              if (compare) compare.onSelect(range)
+              else onZoom(range)
             },
           ],
         },
       }
       plot = new UPlot(options, [data.times.map((t) => t / 1000), ...order.map((i) => sums[i])], element)
+      plotRef.current = plot
+      mark(plot, current.current.compare?.spike ?? null)
       if (typeof ResizeObserver === 'undefined') return
-      resize = new ResizeObserver(() => plot?.setSize({ width: element.clientWidth, height }))
+      resize = new ResizeObserver(() => {
+        plot?.setSize({ width: element.clientWidth, height })
+        if (plot) mark(plot, current.current.compare?.spike ?? null)
+      })
       resize.observe(element)
     })
     return () => {
       disposed = true
       resize?.disconnect()
       plot?.destroy()
+      plotRef.current = undefined
     }
   }, [data])
 
@@ -140,4 +196,15 @@ function HistogramChart({
       className="w-full cursor-crosshair text-xs text-muted-foreground"
     />
   )
+}
+
+/** Shows `spike` as the chart's selection box (cleared when null), without running the select hook. */
+function mark(plot: uPlot, spike: TimeWindow | null) {
+  if (!spike) {
+    if (plot.select?.width > 0) plot.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false)
+    return
+  }
+  const left = plot.valToPos(Date.parse(spike.from) / 1000, 'x')
+  const right = plot.valToPos(Date.parse(spike.to) / 1000, 'x')
+  plot.setSelect({ left, top: 0, width: Math.max(right - left, 1), height: plot.over.clientHeight }, false)
 }

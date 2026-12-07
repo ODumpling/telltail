@@ -1,0 +1,116 @@
+import type { RawJson } from '@/lib/json'
+import { propertyFilter, type FilterBuiltIn, type FilterTarget } from '@/lib/property-filter'
+
+/** A time window: `from` inclusive, `to` exclusive (ISO timestamps). */
+export type TimeWindow = { from: string; to: string }
+
+/** A property compared by `GET /api/events/rate-change`: its TQL `name` and one of `builtIn`, `path` or `resource`. */
+export type RateChangeProperty = { name: string; builtIn: string | null; path: string[] | null; resource: string | null }
+
+/** A property value whose share of the matching events changed between the windows. */
+export type RateChange = {
+  property: RateChangeProperty
+  /** Text for a text built-in or resource key, a number for `@EventType`, the JSON value for an attribute. */
+  value: string | number | boolean | RawJson
+  /** An `@EventType`'s message template. */
+  label: string | null
+  events: number
+  baselineEvents: number
+  share: number
+  baselineShare: number
+  /** `share - baselineShare`. */
+  change: number
+  /** `share / baselineShare`; null with no baseline events. */
+  ratio: number | null
+}
+
+export type RateChangeResult = {
+  from: string
+  to: string
+  baselineFrom: string
+  baselineTo: string
+  events: number
+  baselineEvents: number
+  properties: number
+  changes: RateChange[]
+  truncated: boolean
+}
+
+/** Which window the spike is compared with. */
+export type BaselineOption = 'previous' | 'day' | 'week' | 'range'
+
+export const baselineOptions: { value: BaselineOption; label: string }[] = [
+  { value: 'previous', label: 'The period just before' },
+  { value: 'day', label: 'The same time a day earlier' },
+  { value: 'week', label: 'The same time a week earlier' },
+  { value: 'range', label: 'The whole range shown' },
+]
+
+const day = 24 * 60 * 60 * 1000
+
+const shift = ({ from, to }: TimeWindow, ms: number): TimeWindow => ({
+  from: new Date(Date.parse(from) - ms).toISOString(),
+  to: new Date(Date.parse(to) - ms).toISOString(),
+})
+
+/** The baseline window for `spike`; `range` is the whole span the histogram shows. */
+export function baselineWindow(option: BaselineOption, spike: TimeWindow, range: TimeWindow): TimeWindow {
+  switch (option) {
+    case 'previous':
+      return shift(spike, Date.parse(spike.to) - Date.parse(spike.from))
+    case 'day':
+      return shift(spike, day)
+    case 'week':
+      return shift(spike, 7 * day)
+    case 'range':
+      return range
+  }
+}
+
+const builtIns: readonly string[] = ['Level', 'Service', 'Environment', 'TraceId', 'SpanId', 'EventType', 'MessageTemplate'] satisfies FilterBuiltIn[]
+
+/** What a change's property is as a click-to-filter target, or null if the filter helpers can't name it. */
+export function changeTarget(property: RateChangeProperty): FilterTarget | null {
+  if (property.builtIn !== null) return builtIns.includes(property.builtIn) ? { builtIn: property.builtIn as FilterBuiltIn } : null
+  if (property.path !== null) return { path: property.path }
+  if (property.resource !== null) return { resource: property.resource }
+  return null
+}
+
+/** `Name = value` for a change, or null when the filter box can't hold it (e.g. text with a line break). */
+export function changeClause(change: RateChange): string | null {
+  const target = changeTarget(change.property)
+  return target && propertyFilter(target, change.value, 'include')
+}
+
+/** A share (0 to 1) as a percentage: one decimal under 10%, none above. */
+export function formatShare(share: number): string {
+  const percent = share * 100
+  if (percent === 0) return '0%'
+  if (percent < 0.1) return '<0.1%'
+  return `${percent < 10 ? percent.toFixed(1) : Math.round(percent)}%`
+}
+
+/** A change in share in percentage points, signed: `+12.5 pp`, `−3 pp`. */
+export function formatChange(change: number): string {
+  const points = Math.abs(change * 100)
+  const text = points < 10 ? points.toFixed(1) : String(Math.round(points))
+  if (text === '0.0') return '0 pp'
+  return `${change > 0 ? '+' : '−'}${text} pp`
+}
+
+/** How many times the baseline share the spike share is: `×3.2`, or `new` with no baseline events. */
+export function formatRatio(change: RateChange): string {
+  if (change.ratio === null) return change.events > 0 ? 'new' : '–'
+  if (change.ratio === 0) return 'gone'
+  return `×${change.ratio < 10 ? change.ratio.toFixed(1) : Math.round(change.ratio).toLocaleString()}`
+}
+
+/** A change's value as text: a template for `@EventType`, a string as itself, anything else as JSON. */
+export function displayValue(change: RateChange): string {
+  if (change.label) return change.label
+  const { value } = change
+  if (typeof value === 'string') return value
+  if (typeof value === 'object') return value.rawJSON
+  return String(value)
+}

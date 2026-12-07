@@ -1,6 +1,7 @@
 import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query'
 import { bucketCount, bucketFor, extentBucket, histogramExtent, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
 import { isRawJson, parseJson, type RawJson } from '@/lib/json'
+import type { RateChangeResult, TimeWindow } from '@/lib/rate-change'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
@@ -525,6 +526,34 @@ export const eventHistogramQuery = ({
     },
     staleTime: Infinity,
     gcTime: 0,
+  })
+
+/**
+ * The property values whose share of the events matching `filter` (and `signals`) changed most from the `baseline`
+ * window to the `spike` window (`GET /api/events/rate-change`), the largest change first.
+ */
+export const rateChangeQuery = ({
+  filter,
+  signals = noSignals,
+  spike,
+  baseline,
+}: {
+  filter: string
+  signals?: SelectedSignals
+  spike: TimeWindow
+  baseline: TimeWindow
+}) =>
+  queryOptions({
+    queryKey: ['rate-change', { filter, spike, baseline, ...(signals.ids.length > 0 && { signals: signals.key }) }],
+    queryFn: async () => {
+      const params = new URLSearchParams({ from: spike.from, to: spike.to, baselineFrom: baseline.from, baselineTo: baseline.to })
+      if (filter.trim()) params.set('filter', filter)
+      if (signals.ids.length > 0) params.set('signals', signals.ids.join(','))
+      return parseJson<RateChangeResult>(await getText(`/api/events/rate-change?${params}`))
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+    structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
 
 export const logLevels = ['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal'] as const

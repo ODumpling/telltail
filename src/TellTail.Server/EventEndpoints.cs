@@ -173,7 +173,7 @@ public static class EventEndpoints
     /// signal ids, then an invalid filter (with <c>position</c>/<c>length</c>) whatever the range (live mode relies on
     /// it), then a range wider than <c>Query:MaxRange</c>, then signals that can't be combined.
     /// </summary>
-    private static async Task<(Predicate? Filter, IResult? Error)> ResolveFilterAsync(
+    internal static async Task<(Predicate? Filter, IResult? Error)> ResolveFilterAsync(
         string? filter, string? signals, DateTimeOffset? from, DateTimeOffset? to, SignalService signalService,
         QueryLimitOptions limits, TimeProvider time, CancellationToken cancellationToken)
     {
