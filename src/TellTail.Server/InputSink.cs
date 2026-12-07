@@ -108,6 +108,7 @@ public sealed class InputSink(
         {
             null => throw new InputKeyException("The ApiKey is not an active API key (unknown or revoked)."),
             { } key when !key.Permissions.HasFlag(ApiKeyPermissions.Ingest) => throw new InputKeyException($"The ApiKey ({key.Title}) has no ingest permission."),
+            { IsPublic: true } key => throw new InputKeyException($"The ApiKey ({key.Title}) is a public (browser) key; inputs take a secret key."),
             { } key => key,
         };
     }
