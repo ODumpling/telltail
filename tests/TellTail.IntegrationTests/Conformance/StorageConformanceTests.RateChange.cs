@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json;
+using TellTail.Core.Events;
+using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
 
@@ -434,6 +436,138 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.True(changes.Count > 1);
         Assert.Equal("Session=stuck 600/0 +0.2", Changes(result)[0]);
         Assert.Equal([true, .. Enumerable.Repeat(false, changes.Count - 1)], changes.Select(c => c.GetProperty("significant").GetBoolean()));
+    }
+
+    // Four analyses on four days. 16 December: 9000 log lines an hour, 3 to a request, each request from its own
+    // ClientIp; in the spike hour every 20th request from 6.6.6.6 and, in every other minute, one request the sample
+    // doesn't take (the server's own sample ranges, worked out here) from 7.7.7.7. 17 December: 3000 requests an hour, v1
+    // through the baseline hour, then six hotfix versions of 10 minutes each, a tenth of the spike's requests failing.
+    // 18 and 19 December: 3000 requests an hour; failing ones, with a Code, only one-offs (A, B, C in the baseline hour;
+    // on the 18th, D, G and H at 12:05, 12:17 and 12:26 too) and W then X in back-to-back 20 s runs of 100 each from 12:20.
+    private Task<Dataset> RateChangeChurnDatasetAsync()
+    {
+        static string Event(DateTimeOffset at, string extra, bool failed = false) =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request"{{(failed ? """, "level": "Error" """ : "")}}{{extra}} }""";
+
+        // 0.4 s apart: 9000 an hour.
+        var clients = new DateTimeOffset(2026, 12, 16, 11, 0, 0, TimeSpan.Zero);
+        var lineTimes = Enumerable.Range(0, 18000).Select(i => clients.AddTicks(i * 4 * TimeSpan.TicksPerSecond / 10)).ToList();
+        var unsampled = UnsampledRequests(lineTimes[9000..], 3, everyMinutes: 2, free: r => r % 20 != 0);
+        var clientLines = Enumerable.Range(0, 18000).Select(i =>
+        {
+            var request = i / 3;
+            var spike = request - 3000;
+            var ip = spike < 0 ? $"10.1.{request / 250}.{request % 250}"
+                : spike % 20 == 0 ? "6.6.6.6"
+                : unsampled.Contains(spike) ? "7.7.7.7"
+                : $"10.2.{spike / 250}.{spike % 250}";
+            return Event(lineTimes[i], $", \"ClientIp\": \"{ip}\"");
+        }).ToList();
+
+        // 1.2 s apart: 3000 an hour.
+        static DateTimeOffset Steady(DateTimeOffset start, int i) => start.AddTicks(i * 12 * TimeSpan.TicksPerSecond / 10);
+        var hotfixes = new DateTimeOffset(2026, 12, 17, 11, 0, 0, TimeSpan.Zero);
+        var versionLines = Enumerable.Range(0, 6000).Select(i =>
+            Event(Steady(hotfixes, i), $", \"Version\": \"{(i < 3000 ? "v1" : $"v{2 + ((i - 3000) / 500)}")}\"", failed: i >= 3000 && i % 10 == 0)).ToList();
+
+        var codeLines = new[] { 18, 19 }.SelectMany(day =>
+        {
+            var codes = new DateTimeOffset(2026, 12, day, 11, 0, 0, TimeSpan.Zero);
+            (string Code, int Minute)[] oneOffs = [("A", 10), ("B", 30), ("C", 50), .. day == 18 ? new[] { ("D", 65), ("G", 77), ("H", 86) } : []];
+            return Enumerable.Range(0, 6000).Select(i => Event(Steady(codes, i), ""))
+                .Concat(oneOffs.Select(c => Event(codes.AddMinutes(c.Minute).AddSeconds(0.3), $", \"Code\": \"{c.Code}\"", failed: true)))
+                .Concat(Enumerable.Range(0, 200).Select(i => Event(codes.AddMinutes(80).AddMilliseconds((i * 200) + 7), $", \"Code\": \"{(i < 100 ? "W" : "X")}\"", failed: true)));
+        }).ToList();
+
+        // The baselines (and all of 18 December) first, then the spikes: both batches end on 19 December, so compaction
+        // merges them.
+        var day19 = codeLines.FindIndex(line => line.Contains("2026-12-19T", StringComparison.Ordinal));
+        return Backend.DatasetAsync("rate-change-churn",
+            "[" + string.Join(",", clientLines.Take(9000).Concat(versionLines.Take(3000)).Concat(codeLines.Take(day19 + 3000))) + "]",
+            "[" + string.Join(",", clientLines.Skip(9000).Concat(versionLines.Skip(3000)).Concat(codeLines.Skip(day19 + 3000))) + "]");
+    }
+
+    // Of a spike hour's events at lineTimes (requests of perRequest lines; minutes as busy as each other and as the
+    // baseline hour's), in every everyMinutes-th minute, the first free request none of whose lines the analysis samples:
+    // in none of its sample ranges' events (SampleRanges) and not in the bucket it looks into (ZoomBucket; the next
+    // minute instead).
+    private static HashSet<int> UnsampledRequests(IReadOnlyList<DateTimeOffset> lineTimes, int perRequest, int everyMinutes, Func<int, bool> free)
+    {
+        var window = new TimeWindow(lineTimes[0], lineTimes[0].AddHours(1));
+        var minute = TimeSpan.FromMinutes(1);
+        var buckets = lineTimes.GroupBy(t => (t - window.From).Ticks / minute.Ticks)
+            .Select(g => new RateChangeEndpoints.Bucket(new TimeWindow(window.From + (minute * g.Key), window.From + (minute * (g.Key + 1))), g.Count()))
+            .ToList();
+        var otherRate = (double)lineTimes.Count / (window.To - window.From).Ticks;
+        var sampled = new HashSet<int>();
+        foreach (var range in RateChangeEndpoints.SampleRanges(window, buckets, otherRate))
+        {
+            var inRange = Enumerable.Range(0, lineTimes.Count).Where(i => lineTimes[i] >= range.Window.From && lineTimes[i] < range.Window.To);
+            sampled.UnionWith((range.Order == EventOrder.OldestFirst ? inRange : inRange.Reverse()).Take(RateChangeEndpoints.SlicePerSample));
+        }
+
+        var zoom = RateChangeEndpoints.ZoomBucket(buckets, otherRate, RateChangeEndpoints.SlicePerSample);
+        return
+        [
+            .. Enumerable.Range(0, 60 / everyMinutes).Select(k => k * everyMinutes).Select(m => zoom?.Window.From == window.From + (minute * m) ? m + 1 : m).Select(m =>
+                Enumerable.Range(0, lineTimes.Count / perRequest).First(r =>
+                    free(r) && lineTimes[r * perRequest] >= window.From + (minute * m) && !Enumerable.Range(r * perRequest, perRequest).Any(sampled.Contains))),
+        ];
+    }
+
+    [Fact]
+    public async Task Rate_change_judges_a_value_only_one_window_has_by_its_own_counts_when_the_sample_missed_it()
+    {
+        // 7.7.7.7 sends a request every other minute, none of them sampled: ClientIp is compared for 6.6.6.6, whose other
+        // addresses each come and go with their request, but 7.7.7.7's counts are spread over the hour and are 30 times a
+        // request's, so it isn't one of them (before, a value the sample missed was ordinary: 90/0, z 9.51, may be chance).
+        var data = await RateChangeChurnDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2026-12-16T12:00:00Z&to=2026-12-16T13:00:00Z");
+
+        Assert.Equal((9000, 9000, 5), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        Assert.Equal(["ClientIp=6.6.6.6 450/0 +0.05", "ClientIp=7.7.7.7 90/0 +0.01"], Changes(result));
+        Assert.All(result.GetProperty("changes").EnumerateArray(), c => Assert.True(c.GetProperty("significant").GetBoolean()));
+    }
+
+    [Fact]
+    public async Task Rate_change_labels_hotfix_versions_that_each_came_and_went_alike()
+    {
+        // Six versions of 10 minutes each in the spike, v1 through the baseline: v1's going is significant, and each
+        // hotfix is one of many that came and went, of the same size, whichever of them the sample saw more of (before,
+        // only the one the sample saw most of was significant).
+        var data = await RateChangeChurnDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2026-12-17T12:00:00Z&to=2026-12-17T13:00:00Z");
+
+        Assert.Equal(5, result.GetProperty("properties").GetInt32());
+        var changes = result.GetProperty("changes").EnumerateArray().ToDictionary(
+            c => $"{c.GetProperty("property").GetProperty("name").GetString()}={c.GetProperty("value").GetString()} {c.GetProperty("events").GetInt64()}/{c.GetProperty("baselineEvents").GetInt64()}",
+            c => c.GetProperty("significant").GetBoolean());
+        Assert.Equal(
+            [
+                ("Version=v1 0/3000", true), ("@Level=Information 2700/3000", true), ("@Level=Error 300/0", true),
+                .. Enumerable.Range(2, 6).Select(v => ($"Version=v{v} 500/0", false)),
+            ],
+            changes.Select(c => (c.Key, c.Value)));
+    }
+
+    [Theory]
+    [InlineData("from=2026-12-19T12:00:00Z&to=2026-12-19T13:00:00Z", 200, 3)]
+    [InlineData("from=2026-12-18T12:15:00Z&to=2026-12-18T12:30:00Z", 202, 1)]
+    public async Task Rate_change_of_errors_compares_two_codes_in_runs_beside_one_off_codes(string windows, int events, int baselineEvents)
+    {
+        // Errors only: W and X, each on a 20 s run, beside one-off codes in both windows. Only two codes are on more than
+        // one event, too few to look like request ids (before, the one-off codes counted towards the four values that
+        // can, and Code was left out). With so few errors in the baseline, the changes may be chance.
+        var data = await RateChangeChurnDatasetAsync();
+
+        var result = await RateChangeAsync(data, $"{windows}&filter={Uri.EscapeDataString("@Level = 'Error'")}");
+
+        Assert.Equal((events, baselineEvents, 5), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        var changes = Changes(result).Select(c => c[..c.LastIndexOf(' ')]).ToList();
+        Assert.Contains("Code=W 100/0", changes);
+        Assert.Contains("Code=X 100/0", changes);
     }
 
     [Fact]
