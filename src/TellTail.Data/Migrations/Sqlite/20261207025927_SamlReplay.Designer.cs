@@ -11,7 +11,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261207012458_SamlReplay")]
+    [Migration("20261207025927_SamlReplay")]
     partial class SamlReplay
     {
         /// <inheritdoc />
@@ -507,6 +507,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<int>("Permissions")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("Pipeline")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("RedactionRules")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
@@ -854,6 +860,27 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasKey("EventId");
 
                     b.ToTable("PinnedEvents");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Pipelines.PipelineSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Processors")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("PipelineSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            Processors = "[]"
+                        });
                 });
 
             modelBuilder.Entity("TellTail.Data.Plugins.PluginInstance", b =>

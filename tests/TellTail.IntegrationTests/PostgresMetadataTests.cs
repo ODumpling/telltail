@@ -268,7 +268,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     public async Task Migrate_copies_every_metadata_table_into_postgres()
     {
         MetadataSamples.Sample sample;
-        await using (var server = TellTailFactory.WithDataPath(_dataPath, requireApiKey: true))
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, NoAlertScheduler, requireApiKey: true))
         {
             sample = await MetadataSamples.PopulateAsync(server, _dataPath);
         }
@@ -359,7 +359,13 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
         return postgres.NewDatabase();
     }
 
-    private static Dictionary<string, string> PostgresSettings(string connection) => new()
+    /// <summary>
+    /// No alert scheduler: an evaluation changes the alert state these tests copy and read back (it drops the group
+    /// <see cref="MetadataSamples"/> stores for its ungrouped rule) whenever a tick lands, sooner or later on a slow runner.
+    /// </summary>
+    private static readonly Dictionary<string, string> NoAlertScheduler = new() { ["Alerts:Enabled"] = "false" };
+
+    private static Dictionary<string, string> PostgresSettings(string connection) => new(NoAlertScheduler)
     {
         ["Metadata:Provider"] = "Postgres",
         ["Metadata:ConnectionString"] = connection,
