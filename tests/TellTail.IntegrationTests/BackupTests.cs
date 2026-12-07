@@ -41,7 +41,7 @@ public sealed class BackupTests : IDisposable
         "WorkspaceSignals", "Workspaces",
     ];
 
-    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys"];
+    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "UsedSamlMessages"];
 
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
 
@@ -778,6 +778,7 @@ public sealed class BackupTests : IDisposable
         var dump = await MetadataSamples.DumpAsync(scope.ServiceProvider.GetRequiredService<MetadataDbContext>());
         dump.Remove("AuditEntries");
         dump.Remove("DataProtectionKeys");
+        dump.Remove("UsedSamlMessages");
         return dump;
     }
 

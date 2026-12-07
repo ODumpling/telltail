@@ -87,10 +87,11 @@ public static class MetadataBackup
 
     /// <summary>
     /// Never backed up or replaced: the audit log (an append-only record of what happened on this server; a restore
-    /// is recorded in it, never rewrites it) and the sign-in cookie keys (the deployment's own, so restoring keeps
-    /// sessions signed in as the restored users allow).
+    /// is recorded in it, never rewrites it), the sign-in cookie keys (the deployment's own, so restoring keeps
+    /// sessions signed in as the restored users allow) and the SAML messages already used (restoring older ones would
+    /// forget newer ones, which could then be replayed until they expire).
     /// </summary>
-    public static readonly IReadOnlyList<Type> Excluded = [typeof(AuditEntry), typeof(DataProtectionKey)];
+    public static readonly IReadOnlyList<Type> Excluded = [typeof(AuditEntry), typeof(DataProtectionKey), typeof(UsedSamlMessage)];
 
     private static readonly JsonSerializerOptions Values = new() { Converters = { new JsonStringEnumConverter() } };
 
