@@ -311,8 +311,8 @@ public sealed partial class AlertEvaluator(
     /// <summary>
     /// <see cref="GroupsAsync"/> for a grouped metric rule: every group's value in the window (up to
     /// <see cref="MetricAggregation.MaxLimit"/>), then at most <paramref name="cap"/> of them, furthest past the threshold
-    /// first. Rows that are the same group are one: counts, sums and increases added, the least of mins and the most of
-    /// maxes, and of any other value the one furthest past the threshold.
+    /// first. Rows that are the same group are one: counts, sums, increases and rates added, the least of mins and the
+    /// most of maxes, and of any other value the one furthest past the threshold.
     /// </summary>
     public static async Task<AlertGroupResult> MetricGroupsAsync(
         IMetricQuery metrics, MetricQuery query, AlertOperator op, int cap, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now,
@@ -329,7 +329,8 @@ public sealed partial class AlertEvaluator(
             {
                 var function = query.Function switch
                 {
-                    MetricFunction.Count or MetricFunction.Sum or MetricFunction.Increase => AggregateFunction.Sum,
+                    // Rates over one range add up like the increases they divide.
+                    MetricFunction.Count or MetricFunction.Sum or MetricFunction.Increase or MetricFunction.Rate => AggregateFunction.Sum,
                     MetricFunction.Min => AggregateFunction.Min,
                     MetricFunction.Max => AggregateFunction.Max,
                     _ => AggregateFunction.Avg,

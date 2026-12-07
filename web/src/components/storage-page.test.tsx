@@ -61,6 +61,23 @@ const usage: StorageUsage = {
       }),
     ],
   },
+  metrics: {
+    totalRows: 40_000,
+    totalBytes: 256 * 1024,
+    hotRows: 10_000,
+    segmentCount: 1,
+    segmentRows: 30_000,
+    segmentBytes: 128 * 1024,
+    segments: [
+      segment({
+        id: 'm',
+        path: 'segments/metrics/2026/12/03/seg-m.parquet',
+        rows: 30_000,
+        bytes: 128 * 1024,
+        services: ['checkout'],
+      }),
+    ],
+  },
   lastRetentionRun: null,
 }
 
@@ -80,14 +97,18 @@ describe('Settings > Storage', () => {
     expect(stat('Total events')).toHaveTextContent((1_250_000).toLocaleString())
     expect(stat('Total spans')).toHaveTextContent((7_000).toLocaleString())
     expect(stat('On disk')).toHaveTextContent('3.5 MB')
-    expect(stat('Hot table')).toHaveTextContent((252_000).toLocaleString())
+    expect(stat('Metric data points')).toHaveTextContent((40_000).toLocaleString())
+    expect(stat('Metric data points')).toHaveTextContent('Hot table and segments · 256 KB')
+    expect(stat('Hot table')).toHaveTextContent((262_000).toLocaleString())
     expect(stat('Hot table')).toHaveTextContent(
-      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans not yet sealed · 1.0 MB`,
+      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans · ${(10_000).toLocaleString()} metric data points not yet sealed · 1.0 MB`,
     )
     expect(stat('Event segments')).toHaveTextContent(/^Event segments2/)
     expect(stat('Event segments')).toHaveTextContent(`${(1_000_000).toLocaleString()} events · 2.0 MB`)
     expect(stat('Span segments')).toHaveTextContent(/^Span segments1/)
     expect(stat('Span segments')).toHaveTextContent(`${(5_000).toLocaleString()} spans · 512 KB`)
+    expect(stat('Metric segments')).toHaveTextContent(/^Metric segments1/)
+    expect(stat('Metric segments')).toHaveTextContent(`${(30_000).toLocaleString()} data points · 128 KB`)
 
     expect(rows).toHaveLength(3)
     const newest = rows[1]
@@ -107,6 +128,24 @@ describe('Settings > Storage', () => {
     const [spanRow] = within(spanSegments).getAllByRole('row').slice(1)
     expect(within(spanRow).getAllByRole('cell')[1]).toHaveTextContent((5_000).toLocaleString())
     expect(within(spanRow).getAllByRole('cell')[3]).toHaveTextContent('gateway')
+
+    const metricSegments = screen.getByRole('table', { name: 'Metric segments' })
+    expect(within(metricSegments).getByRole('columnheader', { name: 'Data points' })).toBeInTheDocument()
+    const [metricRow] = within(metricSegments).getAllByRole('row').slice(1)
+    expect(within(metricRow).getAllByRole('cell')[1]).toHaveTextContent((30_000).toLocaleString())
+  })
+
+  it('leaves metrics out when the server reports none', async () => {
+    stubStorage({ ...usage, metrics: undefined })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Hot table')).toHaveTextContent(
+      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans not yet sealed · 1.0 MB`,
+    )
+    expect(screen.queryByText('Metric data points', { selector: 'dt' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Metric segments' })).not.toBeInTheDocument()
   })
 
   it('shows the last retention run', async () => {
@@ -169,6 +208,7 @@ describe('Settings > Storage', () => {
       segmentBytes: 0,
       segments: [],
       spans: { ...usage.spans, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+      metrics: { ...usage.metrics!, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
     }
     const fetchMock = stubStorage(empty, usage)
 
@@ -176,9 +216,10 @@ describe('Settings > Storage', () => {
 
     expect(await screen.findByText('No sealed event segments yet.')).toBeInTheDocument()
     expect(screen.getByText('No sealed span segments yet.')).toBeInTheDocument()
+    expect(screen.getByText('No sealed metric segments yet.')).toBeInTheDocument()
     expect(screen.getByText('Retention hasn’t run since the server started.')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
-    expect(await screen.findAllByRole('row')).toHaveLength(5)
+    expect(await screen.findAllByRole('row')).toHaveLength(7)
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/admin/storage')).toHaveLength(2)
   })
 

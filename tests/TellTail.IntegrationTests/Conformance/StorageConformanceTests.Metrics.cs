@@ -221,14 +221,30 @@ public abstract partial class StorageConformanceTests<TBackend>
         { "metric increase(reset_start) group by time(1m)", "12:00:00 7; 12:01:00 3" },
         { "metric increase(reset_down)", "9" },
 
-        // A series first exported inside the range: all of it is growth in the range when it also started there (a start
-        // time at or after the range's start), else its first point only sets the baseline.
+        // A series first exported inside the range: all of it is growth in the range when it started after reading starts
+        // (in the range or the 10 minute lookback, a known start time before the point's), else its first point only
+        // sets the baseline.
         { "metric increase(new_series)", "10" },
         { "metric increase(new_series) group by time(1m)", "12:01:00 6; 12:02:00 4" },
+        { "metric increase(zs)", "13" },
+        { "metric increase(early_series)", "12" },
+        { "metric increase(early_series) group by time(1m)", "12:01:00 9; 12:02:00 3" },
         { "metric increase(late_series)", "15" },
         { "metric increase(unknown_start)", "3" },
         { "metric count(new_hist)", "3" },
         { "metric percentile(new_hist, 50)", "5" },
+
+        // A zero-width point (start time = time) is a reset with an unknown start: only a baseline, as a series' first
+        // point or after a baseline.
+        { "metric increase(zw)", "60" },
+        { "metric increase(zw) group by time(1m)", "12:00:00 null; 12:01:00 60" },
+        { "metric rate(zw)", "0.2" },
+        { "metric increase(zr)", "60" },
+        { "metric count(zw_hist)", "3" },
+        { "metric count(zw_hist) group by time(1m)", "12:00:00 null; 12:01:00 3" },
+        { "metric sum(zw_hist)", "30" },
+        { "metric percentile(zw_hist, 50) group by time(1m)", "12:00:00 null; 12:01:00 5" },
+        { "metric increase(zr_hist)", "3" },
 
         // A point exactly at the range's start is in it; several lookback points: the latest is the baseline.
         { "metric increase(at_from)", "30" },
@@ -405,6 +421,26 @@ public abstract partial class StorageConformanceTests<TBackend>
         Sum("unknown_start", 90, 5, DateTimeOffset.UnixEpoch);
         Sum("unknown_start", 150, 8, DateTimeOffset.UnixEpoch);
         Histogram("new_hist", 90, [3, 0], M0.AddSeconds(60));
+
+        // Started 20 s before its first point, in the range: 7, then 6 more. Started in the lookback (5 minutes before the
+        // range), first exported in it: 9, then 3 more.
+        Sum("zs", 60, 7, M0.AddSeconds(40));
+        Sum("zs", 120, 13, M0.AddSeconds(40));
+        Sum("early_series", 60, 9, M0.AddMinutes(-5));
+        Sum("early_series", 120, 12, M0.AddMinutes(-5));
+
+        // Zero-width (start time = time): first exported at 12:00:30, a baseline, then 60 more; a reset after its 11:59
+        // baseline, again only a baseline, then 60 more. Histograms alike: 3 more, summing 30.
+        Sum("zw", 30, 1_000_000, M0.AddSeconds(30));
+        Sum("zw", 90, 1_000_060, M0.AddSeconds(30));
+        Sum("zr", -60, 500, before);
+        Sum("zr", 60, 2_000_000, M0.AddSeconds(60));
+        Sum("zr", 120, 2_000_060, M0.AddSeconds(60));
+        Histogram("zw_hist", 30, [100, 0], M0.AddSeconds(30));
+        Histogram("zw_hist", 90, [103, 0], M0.AddSeconds(30));
+        Histogram("zr_hist", -60, [2, 0], before);
+        Histogram("zr_hist", 60, [50, 50], M0.AddSeconds(60));
+        Histogram("zr_hist", 120, [51, 52], M0.AddSeconds(60));
 
         // A point exactly at the range's start: 15 from its baseline, then 15 more.
         Sum("at_from", -60, 10, before);

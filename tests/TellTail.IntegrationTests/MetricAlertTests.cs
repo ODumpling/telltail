@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
+using TellTail.Data.Alerts;
 using TellTail.Core.Metrics;
 using TellTail.Query;
 
@@ -140,6 +141,34 @@ public sealed class MetricAlertTests : IAsyncLifetime
         var invalid = await _client.PostAsJsonAsync("/api/dashboards", Board("metric rate(requests) order by route"), Ct);
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         Assert.Contains("Metric queries end after group by", await invalid.Content.ReadAsStringAsync(Ct));
+    }
+
+    [Theory]
+    [InlineData("metric rate(requests) group by route", 3.0)]
+    [InlineData("metric increase(requests) group by route", 3.0)]
+    [InlineData("metric max(requests) group by route", 2.0)]
+    public async Task Rows_of_one_alert_group_are_merged(string tql, double expected)
+    {
+        // Two rows a store returned for the same group (route /a): rates over one range add up like increases.
+        var query = AlertQuery.ParseMetric(tql);
+
+        var result = await AlertEvaluator.MetricGroupsAsync(
+            new TwoRows(), query, AlertOperator.GreaterThan, 10, T0.AddMinutes(-1), T0, T0, Ct);
+
+        Assert.Equal(expected, Assert.Single(result.Groups).Value);
+    }
+
+    private sealed class TwoRows : IMetricQuery
+    {
+        public Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MetricInfo>>([new(query.Name!, MetricType.Sum, null, null, MetricTemporalities.Cumulative, true, 2, T0)]);
+
+        public Task<MetricAttributes> ListMetricAttributesAsync(
+            string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<Core.Events.AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new Core.Events.AggregateResult(aggregation.Query.Columns, [["/a", 1.0], ["/a", 2.0]], false));
     }
 
     private Task AppendAsync(params MetricPoint[] points) =>

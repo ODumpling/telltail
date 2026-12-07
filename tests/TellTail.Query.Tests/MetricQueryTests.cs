@@ -87,7 +87,7 @@ public sealed class MetricQueryTests
             MetricType.Sum, DuckDbDialect.Instance, "metric_points", ["timestamp >= $from"], "$limit");
 
         Assert.StartsWith(
-            "SELECT g0, g1, sum(CASE WHEN m_temp <> 'Cumulative' THEN m_v WHEN m_rn = 1 THEN NULL "
+            "SELECT g0, g1, sum(CASE WHEN m_temp <> 'Cumulative' THEN m_v WHEN m_st >= m_ts THEN NULL WHEN m_rn = 1 THEN NULL "
             + "WHEN m_st <> m_pst OR (m_mono AND m_v < m_pv) THEN m_v ELSE m_v - m_pv END) AS r0 FROM (SELECT ",
             result.Sql);
         Assert.Contains("lag(value) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at) AS m_pv", result.Sql, StringComparison.Ordinal);
@@ -106,7 +106,8 @@ public sealed class MetricQueryTests
 
         Assert.StartsWith(
             "SELECT g0, tql_sum AS r0, m_b AS r1, tql_min AS r2, tql_max AS r3 FROM (SELECT g0, m_b, sumForEach(arrayMap(tql_x -> toFloat64(tql_x), "
-            + "CASE WHEN m_temp <> 'Cumulative' THEN m_bc WHEN m_rn = 1 THEN arrayMap(tql_i -> m_bc[tql_i] - m_bc[tql_i], arrayEnumerate(m_bc)) "
+            + "CASE WHEN m_temp <> 'Cumulative' THEN m_bc WHEN m_st >= m_ts THEN arrayMap(tql_i -> m_bc[tql_i] - m_bc[tql_i], arrayEnumerate(m_bc)) "
+            + "WHEN m_rn = 1 THEN arrayMap(tql_i -> m_bc[tql_i] - m_bc[tql_i], arrayEnumerate(m_bc)) "
             + "WHEN m_st <> m_pst OR m_c < m_pc OR m_b <> m_pb THEN m_bc ELSE arrayMap(tql_i -> m_bc[tql_i] - m_pbc[tql_i], arrayEnumerate(m_bc)) END)) AS tql_sum, "
             + "min(m_min) AS tql_min, max(m_max) AS tql_max FROM (SELECT ",
             result.Sql);
@@ -223,7 +224,7 @@ public sealed class MetricQueryTests
     }
 
     [Fact]
-    public void A_series_started_in_the_range_counts_its_first_point_in_full()
+    public void A_series_started_after_reading_starts_counts_its_first_point_in_full_unless_zero_width()
     {
         var from = new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
 
@@ -231,9 +232,10 @@ public sealed class MetricQueryTests
             TqlParser.ParseMetric("metric increase(requests)"), MetricType.Sum, DuckDbDialect.Instance, "metric_points", [], "$limit",
             start: new MetricRangeStart("timestamp >= $from", "timestamp >= $baseline", from));
 
-        // Its start time (known: after the epoch) is in the range, and it has no point before the range.
+        // Its start time is known (after the epoch), at or after reading starts and before the point; a zero-width point
+        // (start time = time) is a reset with an unknown start, only a baseline.
         Assert.Contains(
-            "CASE WHEN m_temp <> 'Cumulative' THEN m_v WHEN m_rn = 1 AND m_st >= $tql0 AND m_st > $tql1 THEN m_v WHEN m_rn = 1 THEN NULL ",
+            "CASE WHEN m_temp <> 'Cumulative' THEN m_v WHEN m_st >= m_ts THEN NULL WHEN m_rn = 1 AND m_st >= $tql0 AND m_st > $tql1 AND m_st < m_ts THEN m_v WHEN m_rn = 1 THEN NULL ",
             result.Sql,
             StringComparison.Ordinal);
         Assert.Equal([from, DateTimeOffset.UnixEpoch], result.Parameters.Take(2).Select(p => p.Value));

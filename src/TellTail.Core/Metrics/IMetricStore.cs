@@ -101,8 +101,11 @@ public sealed record MetricAggregation
 
     /// <summary>
     /// How far before <see cref="From"/> a query of increases (<see cref="MetricQuery.UsesIncreases"/>) reads a
-    /// cumulative series' last point: the baseline its first increase in the range is taken from. A series exporting
-    /// less often than this has no baseline, and its first point in the range only sets one.
+    /// cumulative series' last point: the baseline its first increase in the range is taken from. A series with no point
+    /// in the lookback counts its first point in the range in full when its start time is known, in the lookback or the
+    /// range, and before that point's time (it grew from zero since); otherwise (it exports less often than this, or its
+    /// start is unknown or before the lookback, or the point is zero-width: start time = time) that point only sets the
+    /// baseline.
     /// </summary>
     public static readonly TimeSpan BaselineLookback = TimeSpan.FromMinutes(10);
 

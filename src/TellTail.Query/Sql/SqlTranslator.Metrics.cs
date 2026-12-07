@@ -32,12 +32,13 @@ public sealed record MetricStatement(string Sql, IReadOnlyList<SqlParameter> Par
 /// keeps the points at or after the start (e.g. <c>timestamp &gt;= $from</c>). <paramref name="Baseline"/>, a condition
 /// that starts earlier (e.g. <c>timestamp &gt;= $baseline</c>), keeps the points a query of increases reads too: a
 /// cumulative series' last point before the start is the baseline of its first increase in the range, and isn't
-/// counted otherwise. Null reads none (a series' first point in the range is then its baseline). <paramref name="From"/>
-/// is the range's start: a cumulative series with no point before it whose start time is at or after it (and known:
-/// after the epoch) started inside the range, so its first point counts in full. Null treats every series as started
-/// before the range.
+/// counted otherwise. Null reads none (a series' first point in the range is then its baseline).
+/// <paramref name="ReadFrom"/> is where reading starts (<paramref name="Baseline"/>'s time, else the range's start): a
+/// cumulative series whose first point read has a known start time (after the epoch) at or after it, and before the
+/// point's own time, started after it with no point before: all of that point is growth since the series' start, so it
+/// counts in full, as an increase from a baseline read there would. Null treats every series as started before it.
 /// </summary>
-public sealed record MetricRangeStart(string Condition, string? Baseline = null, DateTimeOffset? From = null);
+public sealed record MetricRangeStart(string Condition, string? Baseline = null, DateTimeOffset? ReadFrom = null);
 
 public static partial class SqlTranslator
 {
@@ -55,8 +56,10 @@ public static partial class SqlTranslator
     /// cumulative one is the difference from the series' previous point, or its whole value after a reset (another start
     /// time, a smaller count, other bucket bounds, or a monotonic sum that went down). A series' first point in the range
     /// takes the difference from its last point before it, when <paramref name="start"/> reads one
-    /// (<see cref="MetricRangeStart.Baseline"/>); without one, it counts in full when the series started inside the range
-    /// (<see cref="MetricRangeStart.From"/>), else it only sets the baseline.
+    /// (<see cref="MetricRangeStart.Baseline"/>); without one, it counts in full when the series started after reading
+    /// starts (<see cref="MetricRangeStart.ReadFrom"/>), else it only sets the baseline. A cumulative point whose start
+    /// time is at (or after) its own time is a reset with an unknown start (the OpenTelemetry data model): wherever it
+    /// is, it only sets the baseline.
     /// </remarks>
     /// <param name="conditions">Extra SQL conditions (e.g. the range's end); their parameters are the caller's.</param>
     /// <param name="limit">Placeholder (or number) for the row limit.</param>
@@ -78,9 +81,10 @@ public static partial class SqlTranslator
         var increases = query.UsesIncreases(type);
         // A query of increases reads from the baseline's start, and counts only the points from the range's start.
         var inRange = increases && start is { Baseline: not null } ? start.Condition : null;
-        // A series whose (known) start time is in the range started there: all of its first point is growth in the range.
-        var started = increases && start is { From: { } from }
-            ? $"m_st >= {context.BindValue(from, SqlType.Timestamp)} AND m_st > {context.BindValue(DateTimeOffset.UnixEpoch, SqlType.Timestamp)}"
+        // A series whose (known) start time is after reading starts, and before its first point, started there: all of
+        // that point is growth since (as an increase from a baseline read there would be).
+        var started = increases && start is { ReadFrom: { } readFrom }
+            ? $"m_st >= {context.BindValue(readFrom, SqlType.Timestamp)} AND m_st > {context.BindValue(DateTimeOffset.UnixEpoch, SqlType.Timestamp)} AND m_st < m_ts"
             : null;
         var where = new List<string>(conditions);
         if (start is not null)
@@ -146,7 +150,7 @@ public static partial class SqlTranslator
     // Increases from each series' consecutive points: the inner query reads each point with the series' previous one
     // (aliases m_*, which no column of the source has), the outer one adds up what the function needs. With inRange,
     // the inner query also reads the points before the range (baselines), which the outer one leaves out. A series'
-    // first point read counts in full when started (a condition) says the series started in the range.
+    // first point read counts in full when started (a condition) says the series started after reading starts.
     private static (string Sql, MetricRawShape Shape) Windowed(
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
         IReadOnlyList<string> where, string? inRange, string? started)
@@ -158,6 +162,7 @@ public static partial class SqlTranslator
         {
             $"row_number() OVER (PARTITION BY {Partition} ORDER BY {Order}) AS m_rn",
             "temporality AS m_temp",
+            "timestamp AS m_ts",
             "start_time AS m_st",
             $"{Previous("start_time")} AS m_pst",
         };
@@ -167,9 +172,10 @@ public static partial class SqlTranslator
         }
 
         // A delta point is its own increase; a cumulative one is the difference from the previous point, or its value
-        // after a reset; the first point read has none, unless the series started in the range.
+        // after a reset; the first point read has none, unless the series started after reading starts. A zero-width
+        // cumulative point (start time at or after its time) is a reset with an unknown start: only a baseline.
         string Delta(string current, string previous, string reset, string first = "NULL") =>
-            $"CASE WHEN m_temp <> 'Cumulative' THEN {current} "
+            $"CASE WHEN m_temp <> 'Cumulative' THEN {current} WHEN m_st >= m_ts THEN {first} "
             + (started is null ? "" : $"WHEN m_rn = 1 AND {started} THEN {current} ")
             + $"WHEN m_rn = 1 THEN {first} WHEN {reset} THEN {current} ELSE {previous} END";
 
