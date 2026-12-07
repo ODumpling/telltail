@@ -50,13 +50,13 @@ public static class AlertEndpoints
         var counts = await rules.GroupCountsAsync(cancellationToken: cancellationToken);
         var computed = await db.LoadComputedFieldsAsync(cancellationToken);
         var baselines = await rules.BaselinesAsync(cancellationToken: cancellationToken);
-        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts, computed, baselines)));
+        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback)));
     }
 
     private static async Task<IResult> Get(
         int id, AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db, CancellationToken cancellationToken) =>
         await rules.GetAsync(id, cancellationToken) is { } rule
-            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(id, cancellationToken)))
+            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(id, cancellationToken), rules.AnomalyLookback))
             : TypedResults.NotFound();
 
     /// <summary>Newest first: <c>limit</c> entries (default 50, at most 200); <c>group</c>: only those about that group.</summary>
@@ -102,9 +102,10 @@ public static class AlertEndpoints
         }
 
         AnomalyQuery query;
+        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
         try
         {
-            query = AnomalyQuery.Resolve(rule.Query, rule.Signals, await db.LoadComputedFieldsAsync(cancellationToken));
+            query = AnomalyQuery.Resolve(rule.Query, rule.Signals, computed);
         }
         catch (Exception ex) when (ex is TqlException or InvalidOperationException)
         {
@@ -112,7 +113,7 @@ public static class AlertEndpoints
         }
 
         return TypedResults.Ok(await baselines.ChartAsync(
-            db, rule, query, string.IsNullOrEmpty(group) ? null : group, days ?? AnomalyCharts.DefaultDays, time.GetUtcNow(), cancellationToken));
+            db, rule, query, computed, string.IsNullOrEmpty(group) ? null : group, days ?? AnomalyCharts.DefaultDays, time.GetUtcNow(), cancellationToken));
     }
 
     /// <summary>
@@ -143,7 +144,13 @@ public static class AlertEndpoints
             errors["direction"] = ["Choose above, below or both."];
         }
 
-        var minHistory = AlertRuleService.DefaultAnomalyHistory;
+        var lookback = baselines.Lookback();
+        if (!AnomalyBaselines.Usable(lookback))
+        {
+            errors["anomaly"] = [AnomalyBaselines.UnusableError(lookback)];
+        }
+
+        var minHistory = AlertRuleService.DefaultMinHistory(lookback);
         if (anomaly.MinHistory is not null && (!AlertDuration.TryParse(anomaly.MinHistory, out minHistory) || minHistory < AlertRuleService.MinAnomalyHistory))
         {
             errors["minHistory"] = ["Enter a duration of at least 1d."];
@@ -242,7 +249,7 @@ public static class AlertEndpoints
         var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}{anomaly}";
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), created, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken)));
+        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
     }
 
     private static async Task<IResult> Update(
@@ -263,7 +270,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken)));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
     }
 
     private static async Task<IResult> Mute(
@@ -278,7 +285,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken)));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
     }
 
     private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
@@ -396,7 +403,8 @@ public static class AlertEndpoints
         bool editor,
         IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts,
         ComputedFields computed,
-        IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)>> baselines)
+        IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)>> baselines,
+        TimeSpan lookback)
     {
         var groups = AlertQuery.IsGrouped(rule.Query, computed)
             ? new AlertGroupsDto(groupCounts.GetValueOrDefault(rule.Id).Count, groupCounts.GetValueOrDefault(rule.Id).Firing, rule.GroupsCapped)
@@ -430,15 +438,17 @@ public static class AlertEndpoints
         rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
         rule.ErrorGroupService,
         rule.ErrorGroupEnvironment,
-        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? []) : null);
+        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null);
     }
 
     /// <summary>An anomaly rule's settings and how far its baselines have got.</summary>
-    private static AlertAnomalyDto AnomalyDto(AlertRule rule, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)> stored)
+    private static AlertAnomalyDto AnomalyDto(
+        AlertRule rule, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)> stored, ComputedFields computed, TimeSpan lookback)
     {
-        var basis = AnomalyBaselines.Basis(rule);
+        var basis = AnomalyBaselines.Basis(rule, computed);
+        var minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
         var usable = stored.Where(b => b.Basis == basis).ToList();
-        var ready = usable.Count(b => b.ComputedAt - b.HistoryFrom >= rule.AnomalyMinHistory);
+        var ready = usable.Count(b => AnomalyModel.Ready(b.ComputedAt, b.HistoryFrom, minHistory));
         var status = usable.Count == 0
             ? rule.BaselineError is not null ? "error" : rule.BaselineRefreshedAt is null || rule.BaselineBasis != basis ? "pending" : "none"
             : ready > 0 ? "ready" : "learning";
@@ -453,7 +463,7 @@ public static class AlertEndpoints
                 rule.BaselineError,
                 usable.Count,
                 ready,
-                ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + rule.AnomalyMinHistory : null));
+                ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + minHistory : null));
     }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>

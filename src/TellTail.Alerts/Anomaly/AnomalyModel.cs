@@ -21,10 +21,16 @@ public sealed record AnomalyBand(double Expected, double Spread, double Lower, d
 /// over those (a daily profile, while there is too little history for a weekly one; source <c>d</c>);</item>
 /// <item>otherwise nothing is expected there (no anomaly can fire in that hour yet).</item>
 /// </list>
+/// A slot of few values (fewer than <see cref="PoolValues"/>: a 1h window has one per week or day) can't tell its
+/// spread well on its own: it is at least that of the deviations of the nearest hours of the week from their own
+/// expected values, pooled until there are <see cref="PoolValues"/> values (so neighbouring hours' different levels
+/// don't widen it). And as the expected value is itself a median of few values, the spread is widened by how far that
+/// is typically off: × √(1 + π / 2n) for n values. On normally distributed values, about 0.3% of windows fall outside
+/// N = 3 spreads, as for a known mean and deviation.
 /// The spread is at least a floor, so a flat series doesn't fire on noise: <see cref="RelativeFloor"/> of the expected
-/// value and of the series' typical size (the median of its absolute values) and, for counts, √expected (at least 1:
-/// the noise of events arriving at random). A value deviates when it is more than N spreads from the expected value in
-/// the rule's direction, and by at least the rule's least deviation.
+/// value and of the series' typical size (the median of its absolute values over all hours) and, for counts,
+/// √expected (at least 1: the noise of events arriving at random). A value deviates when it is more than N spreads from
+/// the expected value in the rule's direction, and by at least the rule's least deviation.
 /// </summary>
 public static class AnomalyModel
 {
@@ -36,6 +42,15 @@ public static class AnomalyModel
 
     /// <summary>A slot needs values from this many weeks (else, days) to expect anything.</summary>
     public const int MinPeriods = 2;
+
+    /// <summary>
+    /// A slot with fewer values than this (a 1h window has one a week) also takes its spread from the nearest hours of
+    /// the week, until there are this many.
+    /// </summary>
+    public const int PoolValues = 60;
+
+    /// <summary>Up to this many values, a slot's deviations to pool are its pairs' differences (see <see cref="Learn"/>).</summary>
+    public const int PairwiseValues = 12;
 
     /// <summary>The smallest spread at all, so a series of zeros doesn't divide by zero.</summary>
     public const double MinSpread = 1e-9;
@@ -74,32 +89,65 @@ public static class AnomalyModel
         }
 
         var scale = all.Count == 0 ? 0 : Median(all);
-        var expected = new double?[BaselineSlots.Count];
-        var spread = new double?[BaselineSlots.Count];
+
+        // Each slot's values: its hour of the week's (a group of its own) or its hour of the day's (a group shared by
+        // that hour on every day of the week).
+        var groups = new Group?[BaselineSlots.Count + 24];
+        var groupOf = new int[BaselineSlots.Count];
         var sources = new char[BaselineSlots.Count];
         for (var slot = 0; slot < BaselineSlots.Count; slot++)
         {
-            List<double>? sample = null;
-            var source = '-';
+            (groupOf[slot], sources[slot]) = (-1, '-');
             if (weekly[slot] is { } week && week.Select(v => v.Week).Distinct().Count() >= MinPeriods)
             {
-                (sample, source) = ([.. week.Select(v => v.Value)], 'w');
+                (groupOf[slot], sources[slot]) = (slot, 'w');
+                groups[slot] = new Group([.. week.Select(v => v.Value)]);
             }
             else if (daily[slot % 24] is { } day && day.Select(v => v.Day).Distinct().Count() >= MinPeriods)
             {
-                (sample, source) = ([.. day.Select(v => v.Value)], 'd');
+                (groupOf[slot], sources[slot]) = (BaselineSlots.Count + (slot % 24), 'd');
+                groups[groupOf[slot]] ??= new Group([.. day.Select(v => v.Value)]);
             }
+        }
 
-            sources[slot] = source;
-            if (sample is null)
+        var expected = new double?[BaselineSlots.Count];
+        var spread = new double?[BaselineSlots.Count];
+        for (var slot = 0; slot < BaselineSlots.Count; slot++)
+        {
+            if (groupOf[slot] < 0)
             {
                 continue;
             }
 
-            var median = Median(sample);
-            var mad = Median([.. sample.Select(v => Math.Abs(v - median))]);
-            expected[slot] = median;
-            spread[slot] = Math.Max(MadScale * mad, Floor(median, scale, counts));
+            var group = groups[groupOf[slot]]!;
+            var estimate = group.Mad;
+            if (group.Values.Count < PoolValues)
+            {
+                // Too few values to trust their own spread: also the spread around their own expected values of the
+                // nearest hours of the week, out to at least PoolValues values.
+                var pool = new List<double>();
+                var seen = new HashSet<int>();
+                var pooled = 0;
+                for (var k = 0; k <= BaselineSlots.Count / 2 && pooled < PoolValues; k++)
+                {
+                    foreach (var near in k == 0 ? [slot] : new[] { (slot + k) % BaselineSlots.Count, (slot - k + BaselineSlots.Count) % BaselineSlots.Count })
+                    {
+                        if (groupOf[near] >= 0 && seen.Add(groupOf[near]))
+                        {
+                            var other = groups[groupOf[near]]!;
+                            pool.AddRange(other.Deviations);
+                            pooled += other.Values.Count;
+                        }
+                    }
+                }
+
+                estimate = Math.Max(estimate, MadScale * Median(pool));
+            }
+
+            // The expected value is a median of few values itself: widened by how far that is off, typically.
+            var n = group.Values.Count;
+            expected[slot] = group.Median;
+            spread[slot] = Math.Max(estimate * Math.Sqrt(1 + (Math.PI / (2 * n))), Floor(group.Median, scale, counts));
         }
 
         return new BaselineSlots(expected, spread, new string(sources));
@@ -149,16 +197,60 @@ public static class AnomalyModel
         };
     }
 
-    /// <summary>Whether a baseline has enough history to judge by: at least <paramref name="minHistory"/> of it.</summary>
-    public static bool Ready(AlertBaseline baseline, TimeSpan minHistory) => baseline.ComputedAt - baseline.HistoryFrom >= minHistory;
+    /// <summary>
+    /// Whether a baseline has enough history to judge by: at least <paramref name="minHistory"/> of it (the rule's, as
+    /// <see cref="AnomalyBaselines.MinHistory"/> bounds it).
+    /// </summary>
+    public static bool Ready(AlertBaseline baseline, TimeSpan minHistory) => Ready(baseline.ComputedAt, baseline.HistoryFrom, minHistory);
+
+    /// <summary>Whether a baseline learned up to <paramref name="computedAt"/> from history since <paramref name="historyFrom"/> is ready.</summary>
+    public static bool Ready(DateTimeOffset computedAt, DateTimeOffset historyFrom, TimeSpan minHistory) => computedAt - historyFrom >= minHistory;
 
     /// <summary>When a baseline will have enough history (<see cref="Ready"/>), if its series keeps reporting.</summary>
     public static DateTimeOffset ReadyAt(AlertBaseline baseline, TimeSpan minHistory) => baseline.HistoryFrom + minHistory;
 
+    // Sorts values.
     private static double Median(List<double> values)
     {
         values.Sort();
         var middle = values.Count / 2;
         return values.Count % 2 == 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+    }
+
+    // One slot's (or hour of the day's) values: their median, their scaled median absolute deviation, and their
+    // deviations to pool with other slots' (absolute, on the scale of one value's: for a few values, each pair's
+    // difference / √2, as a deviation from their own median would be too small; else from the median, × √(n / (n − 1))).
+    private sealed class Group
+    {
+        public Group(List<double> values)
+        {
+            Values = values;
+            Median = AnomalyModel.Median([.. values]);
+            var median = Median;
+            Mad = MadScale * AnomalyModel.Median([.. values.Select(v => Math.Abs(v - median))]);
+            if (values.Count <= PairwiseValues)
+            {
+                for (var i = 0; i < values.Count; i++)
+                {
+                    for (var j = i + 1; j < values.Count; j++)
+                    {
+                        Deviations.Add(Math.Abs(values[i] - values[j]) / Math.Sqrt(2));
+                    }
+                }
+            }
+            else
+            {
+                var correction = Math.Sqrt(values.Count / (values.Count - 1.0));
+                Deviations.AddRange(values.Select(v => Math.Abs(v - median) * correction));
+            }
+        }
+
+        public List<double> Values { get; }
+
+        public double Median { get; }
+
+        public double Mad { get; }
+
+        public List<double> Deviations { get; } = [];
     }
 }

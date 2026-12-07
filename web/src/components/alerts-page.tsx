@@ -729,6 +729,7 @@ function AnomalyFields({
         deviation from it as the spread. Higher N fires less; the least deviation keeps small changes quiet. The window is
         1m to 1h.
       </p>
+      {fieldError('anomaly')}
       {fieldError('sensitivity')}
       {fieldError('direction')}
       {fieldError('minHistory')}

@@ -196,7 +196,9 @@ public sealed partial class AlertEvaluator(
         var evaluation = new Evaluation
         {
             Computed = computed,
-            Anomaly = rule.Condition == AlertConditionKind.Anomaly ? new AnomalyJudge(rule, baselines, now, noData == 0) : null,
+            Anomaly = rule.Condition == AlertConditionKind.Anomaly
+                ? new AnomalyJudge(rule, baselines, computed, AnomalyBaselines.Lookback(options.Value, limits.Value), now, noData == 0)
+                : null,
         };
         var delivered = groups is null
             ? await EvaluateRuleAsync(rule, value, now, evaluation, entries, cancellationToken)
@@ -490,7 +492,7 @@ public sealed partial class AlertEvaluator(
 
         rule.LastValue = value;
         rule.LastExpected = evaluation.Anomaly?.Band("")?.Expected;
-        var met = Met(evaluation, rule, "", value);
+        var met = Met(evaluation, rule, "", value, rule.Status == AlertStatus.Firing);
         return await StepAsync(rule, Series.Of(rule, evaluation), value, met, now, entries, cancellationToken) | delivered;
     }
 
@@ -554,7 +556,7 @@ public sealed partial class AlertEvaluator(
                 }
 
                 var (sent, cutShort) = await StepGroupAsync(
-                    rule, group, sameKeys ? missingValue : null, sameKeys && Met(evaluation, rule, group.Id, missingValue), now, evaluation, entries, cancellationToken);
+                    rule, group, sameKeys ? missingValue : null, sameKeys && Met(evaluation, rule, group.Id, missingValue, group.Status == AlertStatus.Firing), now, evaluation, entries, cancellationToken);
                 delivered |= sent;
                 if (cutShort)
                 {
@@ -651,7 +653,7 @@ public sealed partial class AlertEvaluator(
             group.LastSeenAt = now;
             group.LastValue = value;
             group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
-            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(evaluation, rule, group.Id, value), now, evaluation, entries, cancellationToken);
+            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(evaluation, rule, group.Id, value, group.Status == AlertStatus.Firing), now, evaluation, entries, cancellationToken);
             delivered |= sent;
             if (cutShort)
             {
@@ -709,9 +711,11 @@ public sealed partial class AlertEvaluator(
         }
     }
 
-    // Whether a series' value meets the rule's condition: its threshold, or (an anomaly rule) a deviation from the series' baseline.
-    private static bool Met(Evaluation evaluation, AlertRule rule, string seriesId, double? value) => evaluation.Anomaly is { } anomaly
-        ? anomaly.Met(seriesId, value)
+    // Whether a series' value meets the rule's condition: its threshold, or (an anomaly rule) a deviation from the series'
+    // baseline; while that has no band (learning again after the rule changed, or no longer learned), the series stays
+    // as it is (firing: whether it is now).
+    private static bool Met(Evaluation evaluation, AlertRule rule, string seriesId, double? value, bool firing = false) => evaluation.Anomaly is { } anomaly
+        ? anomaly.Met(seriesId, value, firing)
         : value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
 
     // Whether an OK group still has a resolve due to a channel of the rule (it failed, or was skipped, when the group resolved).
@@ -1173,24 +1177,27 @@ public sealed partial class AlertEvaluator(
     /// <summary>
     /// Judges an anomaly rule's series at one time by their baselines: a series without a baseline of the rule's current
     /// basis, or with too little history (<see cref="AlertRule.AnomalyMinHistory"/>), or whose hour has nothing expected
-    /// yet, is learning: no band, never met.
+    /// yet, is learning: no band, and the series stays as it is (it doesn't resolve or fire for it).
     /// </summary>
-    private sealed class AnomalyJudge(AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, DateTimeOffset now, bool counts)
+    private sealed class AnomalyJudge(
+        AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, ComputedFields computed, TimeSpan lookback, DateTimeOffset now, bool counts)
     {
-        private readonly Dictionary<string, AlertBaseline> _baselines = Usable(rule, baselines);
+        private readonly Dictionary<string, AlertBaseline> _baselines = Usable(rule, baselines, computed);
+        private readonly TimeSpan _minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
 
         /// <summary>What the series' baseline expects now; null while it is learning.</summary>
         public AnomalyBand? Band(string seriesId) =>
-            _baselines.TryGetValue(seriesId, out var baseline) && AnomalyModel.Ready(baseline, rule.AnomalyMinHistory)
+            _baselines.TryGetValue(seriesId, out var baseline) && AnomalyModel.Ready(baseline, _minHistory)
                 ? AnomalyModel.Band(baseline.Slots, now, rule.Window, rule.AnomalySensitivity, counts)
                 : null;
 
-        public bool Met(string seriesId, double? value) =>
-            Band(seriesId) is { } band && AnomalyModel.Deviates(band, value, rule.AnomalyDirection, rule.AnomalyMinDeviation);
+        /// <summary>Whether the series deviates; with no band, <paramref name="firing"/> (it stays as it is).</summary>
+        public bool Met(string seriesId, double? value, bool firing) =>
+            Band(seriesId) is { } band ? AnomalyModel.Deviates(band, value, rule.AnomalyDirection, rule.AnomalyMinDeviation) : firing;
 
-        private static Dictionary<string, AlertBaseline> Usable(AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines)
+        private static Dictionary<string, AlertBaseline> Usable(AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, ComputedFields computed)
         {
-            var basis = AnomalyBaselines.Basis(rule);
+            var basis = AnomalyBaselines.Basis(rule, computed);
             return (baselines ?? []).Where(b => b.Basis == basis).ToDictionary(b => b.SeriesId, StringComparer.Ordinal);
         }
     }

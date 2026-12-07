@@ -859,6 +859,22 @@ describe('Alerts', () => {
     expect(within(row).getByText('Baseline pending')).toBeInTheDocument()
   })
 
+  it('says why the server refuses anomaly rules', async () => {
+    const actor = userEvent.setup()
+    const refused = 'Anomaly rules learn from at least 2 days of history, but Query:MaxRange allows only 1d.'
+    stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'POST /api/alerts/preview': () => Response.json({ title: 'Invalid preview', errors: { anomaly: [refused] } }, { status: 400 }),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New rule' }))
+    const form = screen.getByRole('form', { name: 'New alert rule' })
+    await actor.click(within(form).getByRole('radio', { name: 'Deviates from baseline' }))
+    await actor.click(within(form).getByRole('button', { name: 'Preview' }))
+    expect(await within(form).findByText(refused)).toBeInTheDocument()
+  })
+
   it('shows an anomaly rule’s baseline: learning, what it expected, and the band over the days chosen', async () => {
     const actor = userEvent.setup()
     const learning = rule({
@@ -887,6 +903,13 @@ describe('Alerts', () => {
     expect(screen.getByText('4 at the last check (value 54)')).toBeInTheDocument()
     const section = await screen.findByRole('region', { name: 'Value and baseline' })
     expect(within(section).getByRole('img', { name: /1 deviates/ })).toBeInTheDocument()
+
+    // A theme change draws the chart again, in the new colours.
+    await waitFor(() => expect(plots.some((p) => p.options.bands !== undefined)).toBe(true))
+    const drawn = plots.length
+    document.documentElement.classList.add('theme-test')
+    await waitFor(() => expect(plots.length).toBeGreaterThan(drawn))
+    document.documentElement.classList.remove('theme-test')
 
     await actor.selectOptions(within(section).getByRole('combobox', { name: 'Days shown' }), '7')
     await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u) === '/api/alerts/1/anomaly?days=7')).toBe(true))

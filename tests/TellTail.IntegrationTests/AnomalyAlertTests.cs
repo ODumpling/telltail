@@ -166,6 +166,45 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_firing_rule_stays_firing_while_its_changed_query_is_learned_again()
+    {
+        await Seasonal();
+        var id = await Create(Rule());
+        await Learn(id, Day);
+        await Spike("api", 50, Day.AddHours(3).AddMinutes(10));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        Assert.Equal(["firing -"], Deliveries());
+
+        // A changed query has no baseline until it is learned again: nothing is judged meanwhile, so the rule doesn't
+        // resolve (nor fire) for that alone.
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(query: "@Service = 'api' or @Service = 'none'"), Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        Assert.Equal(["firing -"], Deliveries());
+        Assert.Equal("firing", (await Get(id)).GetProperty("state").GetProperty("status").GetString());
+
+        await Learn(id, Day.AddHours(5));
+        await Runner.EvaluateAsync(id, Day.AddHours(6), Ct);
+        Assert.Equal(["firing -", "resolved -"], Deliveries());
+    }
+
+    [Fact]
+    public async Task Redefining_a_computed_field_the_query_uses_learns_it_again()
+    {
+        var field = await _client.PostAsJsonAsync("/api/computed-fields", new { name = "svc", kind = "expression", expression = "lower(@Service)" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, field.StatusCode);
+        var fieldId = (await field.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var id = await Create(Rule(query: "$svc = 'api'"));
+        await Learn(id, Day);
+        Assert.Equal("none", (await Get(id)).GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
+
+        (await _client.PutAsJsonAsync($"/api/computed-fields/{fieldId}", new { name = "svc", kind = "expression", expression = "upper(@Service)" }, Ct))
+            .EnsureSuccessStatusCode();
+        Assert.Equal("pending", (await Get(id)).GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
+        Assert.Equal(1, await _server.Services.GetRequiredService<AnomalyBaselineJob>().RefreshDueAsync(Ct));
+        Assert.Equal("none", (await Get(id)).GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
+    }
+
+    [Fact]
     public async Task The_same_peak_on_another_day_of_the_week_fires()
     {
         await Seasonal();
@@ -222,11 +261,12 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
     public async Task A_baseline_with_too_little_history_learns_and_doesnt_fire()
     {
         await Seasonal();
-        var id = await Create(Rule(minHistory: "28d"));
+        // The most a rule may ask for: a day less than the lookback (28d).
+        var id = await Create(Rule(minHistory: "27d"));
         await Learn(id, Day);
         var baseline = (await Get(id)).GetProperty("anomaly").GetProperty("baseline");
         Assert.Equal("learning", baseline.GetProperty("status").GetString());
-        Assert.Equal(Day.AddDays(-21).AddDays(28), baseline.GetProperty("readyAt").GetDateTimeOffset());
+        Assert.Equal(Day.AddDays(-21).AddDays(27), baseline.GetProperty("readyAt").GetDateTimeOffset());
 
         await Spike("api", 50, Day.AddHours(3).AddMinutes(10));
         await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
@@ -334,6 +374,7 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
     [InlineData("sensitivity", "1h", 0.1, "both", "7d")]
     [InlineData("direction", "1h", 3, "sideways", "7d")]
     [InlineData("minHistory", "1h", 3, "both", "12h")]
+    [InlineData("minHistory", "1h", 3, "both", "28d")]
     [InlineData("minHistory", "1h", 3, "both", "60d")]
     public async Task Invalid_anomaly_settings_are_rejected(string key, string window, double sensitivity, string direction, string minHistory)
     {
@@ -347,7 +388,7 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
             window,
             anomaly = new { sensitivity, direction, minHistory },
         }, Ct);
-        if (minHistory != "60d")
+        if (minHistory is not "60d" and not "28d")
         {
             Assert.Equal(HttpStatusCode.BadRequest, preview.StatusCode);
         }

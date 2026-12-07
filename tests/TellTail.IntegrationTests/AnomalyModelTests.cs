@@ -1,5 +1,6 @@
 using TellTail.Alerts.Anomaly;
 using TellTail.Data.Alerts;
+using TellTail.Query;
 
 namespace TellTail.IntegrationTests;
 
@@ -134,8 +135,115 @@ public sealed class AnomalyModelTests
         Assert.True(AnomalyModel.Ready(baseline, TimeSpan.FromDays(5)));
     }
 
+    [Theory]
+    [InlineData(1, 7)]
+    [InlineData(1, 28)]
+    [InlineData(10, 14)]
+    [InlineData(60, 7)]
+    [InlineData(60, 14)]
+    [InlineData(60, 21)]
+    [InlineData(60, 28)]
+    public void Normal_noise_rarely_deviates(int windowMinutes, int days)
+    {
+        // A flat series of normally distributed values, N(200, 20): with N = 3 about 0.3% of windows fall outside the band
+        // where the mean and deviation are known. Few values per hour of the week (a 1h window has one a week) once let the
+        // spread shrink and fired on 5–11% of normal hours.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var perHour = 60 / windowMinutes;
+        var (outside, judged) = (0, 0);
+        for (var seed = 0; seed < (windowMinutes == 1 ? 2 : 20); seed++)
+        {
+            var random = new Random((seed * 7919) + days);
+            var values = Enumerable.Range(0, days * 24 * perHour).Select(i => (Sunday + (window * i), Normal(random, 200, 20))).ToList();
+            var slots = AnomalyModel.Learn(values, window, counts: false);
+
+            // The week after.
+            for (var i = values.Count; i < values.Count + (7 * 24 * perHour); i++)
+            {
+                var start = Sunday + (window * i);
+                if (AnomalyModel.Band(slots, start + window, window, 3) is { } band)
+                {
+                    judged++;
+                    outside += AnomalyModel.Deviates(band, Normal(random, 200, 20), AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+            }
+        }
+
+        Assert.True(judged > 1000, $"{judged} judged");
+        Assert.True(outside < judged / 100.0, $"{outside} of {judged} windows deviated ({100.0 * outside / judged:F2}%)");
+    }
+
+    [Fact]
+    public void A_slot_of_few_values_takes_its_spread_from_the_nearest_hours_too()
+    {
+        // Two weeks of a 1h window: two values per hour of the week. Every hour 100 ± 10 (alternating), except that
+        // Mondays 9:00 happen to be 100 both times: alone, that hour would have no spread at all (only its floor, 5).
+        var values = Hours(Sunday, 14 * 24, at => at.DayOfWeek == DayOfWeek.Monday && at.Hour == 9 ? 100 : 100 + (at.Day % 2 == 0 ? 10 : -10));
+        var band = AnomalyModel.Band(AnomalyModel.Learn(values, Hour, counts: false), Sunday.AddDays(15).AddHours(10), Hour, 3)!;
+        Assert.Equal(('w', 100.0), (band.Source, band.Expected));
+
+        // The neighbours' pairs differ by 20: deviations of 20 / √2, scaled as a median absolute deviation (× 1.4826) and
+        // widened for a median of two (× √(1 + π / 4)): about 28.
+        Assert.InRange(band.Spread, 27, 29);
+        Assert.False(AnomalyModel.Deviates(band, 150, AnomalyDirection.Both, 0));
+        Assert.True(AnomalyModel.Deviates(band, 190, AnomalyDirection.Both, 0));
+    }
+
+    [Fact]
+    public void Least_history_is_at_most_a_day_less_than_the_lookback()
+    {
+        var lookback = TimeSpan.FromDays(28);
+        Assert.Equal(TimeSpan.FromDays(27), AnomalyBaselines.MaxMinHistory(lookback));
+        Assert.Equal(TimeSpan.FromDays(7), AnomalyBaselines.MinHistory(TimeSpan.FromDays(7), lookback));
+
+        // A rule saved with more, before the lookback was shortened, needs only what can be had.
+        Assert.Equal(TimeSpan.FromDays(27), AnomalyBaselines.MinHistory(TimeSpan.FromDays(28), lookback));
+        Assert.Equal(TimeSpan.FromDays(1), AnomalyBaselines.MinHistory(TimeSpan.FromDays(7), TimeSpan.FromDays(2)));
+        Assert.Equal(TimeSpan.Zero, AnomalyBaselines.MinHistory(TimeSpan.FromDays(7), TimeSpan.FromHours(12)));
+        Assert.False(AnomalyBaselines.Usable(TimeSpan.FromHours(47)));
+        Assert.True(AnomalyBaselines.Usable(TimeSpan.FromDays(2)));
+    }
+
+    [Fact]
+    public void Rules_without_a_usable_baseline_are_learned_first()
+    {
+        var now = Sunday.AddDays(30);
+        AlertRule Rule(int id, string query, DateTimeOffset? refreshed, string? basis = null)
+        {
+            var rule = new AlertRule { Id = id, Title = "t", Query = query, Window = Hour, BaselineRefreshedAt = refreshed };
+            rule.BaselineBasis = basis ?? AnomalyBaselines.Basis(rule, ComputedFields.Empty);
+            return rule;
+        }
+
+        var rules = new[]
+        {
+            Rule(1, "a", now.AddHours(-2)),
+            Rule(2, "b", now.AddMinutes(-5), basis: "edited"),
+            Rule(3, "c", null),
+            Rule(4, "d", now.AddMinutes(-5)),
+            Rule(5, "e", now.AddHours(-3)),
+        };
+
+        // Never learned (3) and edited (2) first, then the longest since learned; 4 isn't due.
+        Assert.Equal([3, 2, 5, 1], AnomalyBaselineJob.Due(rules, ComputedFields.Empty, now, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void The_basis_covers_the_computed_fields_the_rule_uses()
+    {
+        var rule = new AlertRule { Title = "t", Query = "$Kb > 10", Window = Hour };
+        var kb = new ComputedFields([("kb", "Bytes / 1024")]);
+        var basis = AnomalyBaselines.Basis(rule, kb);
+        Assert.Equal(basis, AnomalyBaselines.Basis(rule, new ComputedFields([("kb", "Bytes / 1024"), ("other", "Size")])));
+        Assert.NotEqual(basis, AnomalyBaselines.Basis(rule, new ComputedFields([("kb", "Bytes / 1000")])));
+        Assert.NotEqual(basis, AnomalyBaselines.Basis(rule, ComputedFields.Empty));
+    }
+
     private static List<(DateTimeOffset, double)> Hours(DateTimeOffset from, int hours, Func<DateTimeOffset, double> value) =>
         [.. Enumerable.Range(0, hours).Select(h => from.AddHours(h)).Select(at => (at, value(at)))];
+
+    private static double Normal(Random random, double mean, double deviation) =>
+        mean + (deviation * Math.Sqrt(-2 * Math.Log(1 - random.NextDouble())) * Math.Cos(2 * Math.PI * random.NextDouble()));
 
     // -1, 0 or +1 by hour: a little noise that doesn't move the medians.
     private static double Noise(DateTimeOffset at) => (at.Day + at.Hour) % 3 - 1;

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { selectClass } from '@/components/alert-channels'
@@ -8,6 +8,21 @@ const height = 180
 
 /** The band's fill: a neutral tint that reads on light and dark backgrounds. */
 const bandFill = 'rgba(128, 128, 128, 0.22)'
+
+/**
+ * Counts changes of the page's theme (the root element's class or style), so a chart that reads its colours from CSS
+ * draws again in the new ones.
+ */
+function useThemeVersion(): number {
+  const [version, setVersion] = useState(0)
+  useEffect(() => {
+    if (typeof MutationObserver === 'undefined') return
+    const observer = new MutationObserver(() => setVersion((v) => v + 1))
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] })
+    return () => observer.disconnect()
+  }, [])
+  return version
+}
 
 const formatNumber = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 3 })
 
@@ -42,6 +57,7 @@ export function AnomalyChartView({
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const points = chart.points
+  const theme = useThemeVersion()
 
   useEffect(() => {
     const element = ref.current
@@ -92,7 +108,7 @@ export function AnomalyChartView({
       resize?.disconnect()
       plot?.destroy()
     }
-  }, [points])
+  }, [points, theme])
 
   const groups = chart.groups.filter((g) => g.id !== '')
   return (

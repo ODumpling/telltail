@@ -48,6 +48,26 @@ public sealed record AnomalyQuery(AggregateQuery? Events, MetricQuery? Metric)
 
         return new(query, null);
     }
+
+    /// <summary>
+    /// The query narrowed to one group's key values (<see cref="AlertGroupKey.Filter"/>: each a literal, so a bound
+    /// parameter), to read that group alone; null if no key can be written. It may still return other groups.
+    /// </summary>
+    public AnomalyQuery? Narrow(AlertGroupKey group, ComputedFields computed)
+    {
+        var target = Events is null ? TqlTarget.Metrics : TqlTarget.Events;
+        if (group.Filter(computed, target) is not { } text)
+        {
+            return null;
+        }
+
+        var filter = TqlParser.Parse(text, target, Events is null ? ComputedFields.Empty : computed);
+        return Events is { } query
+            ? this with { Events = query with { Where = And(query.Where, filter) } }
+            : this with { Metric = Metric! with { Where = And(Metric.Where, filter) } };
+
+        static Predicate And(Predicate? where, Predicate filter) => where is null ? filter : new AndPredicate(where, filter, default);
+    }
 }
 
 /// <summary>One series' history: its value per window-wide bucket (by the bucket's start) where it had rows.</summary>
@@ -164,16 +184,18 @@ public static class AnomalyHistory
     }
 
     /// <summary>
-    /// The values a baseline learns from: each bucket from the series' history start to <paramref name="to"/>; for a
-    /// count, buckets without a row are 0.
+    /// The values a baseline learns from: each bucket from the series' history start, but not before
+    /// <paramref name="from"/> (the start of what was read), to <paramref name="to"/>; for a count, buckets without a row
+    /// are 0.
     /// </summary>
-    public static IEnumerable<(DateTimeOffset Start, double Value)> Samples(SeriesHistory series, TimeSpan window, DateTimeOffset to, bool counts)
+    public static IEnumerable<(DateTimeOffset Start, double Value)> Samples(
+        SeriesHistory series, TimeSpan window, DateTimeOffset from, DateTimeOffset to, bool counts)
     {
         if (!counts)
         {
             foreach (var (start, value) in series.Buckets.OrderBy(b => b.Key))
             {
-                if (value is { } v && start + window <= to)
+                if (value is { } v && start >= from && start + window <= to)
                 {
                     yield return (start, v);
                 }
@@ -182,7 +204,7 @@ public static class AnomalyHistory
             yield break;
         }
 
-        for (var start = Ceiling(series.HistoryFrom, window); start + window <= to; start += window)
+        for (var start = Ceiling(series.HistoryFrom > from ? series.HistoryFrom : from, window); start + window <= to; start += window)
         {
             yield return (start, series.Buckets.GetValueOrDefault(start) ?? 0);
         }
@@ -190,13 +212,14 @@ public static class AnomalyHistory
 
     /// <summary>
     /// The series from <paramref name="from"/> to <paramref name="to"/>, bucket by bucket, with its band and which
-    /// buckets deviate (none while <paramref name="ready"/> is false). A count is 0 in buckets without a row (after its
-    /// history starts).
+    /// buckets deviate (none while <paramref name="ready"/> is false). A count is 0 in buckets without a row after its
+    /// history starts and <paramref name="readFrom"/> (where what was read starts: before it, it is unknown).
     /// </summary>
     public static AnomalyPoints Points(
-        SeriesHistory? series, BaselineSlots? slots, TimeSpan window, DateTimeOffset from, DateTimeOffset to, bool counts,
+        SeriesHistory? series, BaselineSlots? slots, TimeSpan window, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readFrom, bool counts,
         double sensitivity, AnomalyDirection direction, double minDeviation, bool ready)
     {
+        var known = series is null ? DateTimeOffset.MaxValue : Floor(series.HistoryFrom, window) is var first && first > readFrom ? first : readFrom;
         var times = new List<DateTimeOffset>();
         var values = new List<double?>();
         var expected = new List<double?>();
@@ -205,7 +228,7 @@ public static class AnomalyHistory
         var anomalies = new List<bool>();
         for (var start = Floor(from, window); start + window <= to; start += window)
         {
-            var value = series?.Buckets.GetValueOrDefault(start) ?? (counts && series is not null && start >= Floor(series.HistoryFrom, window) ? 0 : null);
+            var value = series?.Buckets.GetValueOrDefault(start) ?? (counts && start >= known ? 0 : null);
             var band = slots is null ? null : AnomalyModel.Band(slots, start + window, window, sensitivity, counts);
             times.Add(start);
             values.Add(value);

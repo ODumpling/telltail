@@ -67,11 +67,17 @@ public sealed class AlertRuleService(
     public static readonly TimeSpan MinAnomalyWindow = TimeSpan.FromMinutes(1);
     public static readonly TimeSpan MaxAnomalyWindow = TimeSpan.FromHours(1);
 
-    /// <summary>Least <see cref="AlertRule.AnomalyMinHistory"/>; at most the lookback (<see cref="AnomalyBaselines.Lookback"/>).</summary>
+    /// <summary>Least <see cref="AlertRule.AnomalyMinHistory"/>; at most <see cref="AnomalyBaselines.MaxMinHistory"/>.</summary>
     public static readonly TimeSpan MinAnomalyHistory = TimeSpan.FromDays(1);
 
-    /// <summary>The default <see cref="AlertRule.AnomalyMinHistory"/>: a week (or the lookback if shorter).</summary>
+    /// <summary>The default <see cref="AlertRule.AnomalyMinHistory"/>: a week (or <see cref="AnomalyBaselines.MaxMinHistory"/> if less).</summary>
     public static readonly TimeSpan DefaultAnomalyHistory = TimeSpan.FromDays(7);
+
+    /// <summary><see cref="DefaultAnomalyHistory"/> with this lookback.</summary>
+    public static TimeSpan DefaultMinHistory(TimeSpan lookback) => AnomalyBaselines.MinHistory(DefaultAnomalyHistory, lookback);
+
+    /// <summary>How far back anomaly baselines learn on this server (<see cref="AnomalyBaselines.Lookback(AlertOptions, QueryLimitOptions)"/>).</summary>
+    public TimeSpan AnomalyLookback => AnomalyBaselines.Lookback(options.Value, limits.Value);
 
     public const double DefaultSensitivity = 3;
     public const double MinSensitivity = 0.5;
@@ -233,6 +239,13 @@ public sealed class AlertRuleService(
         rule.UpdatedAt = time.GetUtcNow();
         rule.LastEvaluatedAt = null;
         var (saved, saveErrors) = await SaveAsync(rule, locked, cancellationToken);
+        if (saveErrors is null && before.Condition == AlertConditionKind.Anomaly && saved!.Condition != AlertConditionKind.Anomaly)
+        {
+            // No longer an anomaly rule: its baselines go, after it is saved as such, so a refresh saving them meanwhile
+            // (it saves only for an anomaly rule) leaves none behind.
+            await db.AlertBaselines.Where(b => b.RuleId == saved.Id).ExecuteDeleteAsync(cancellationToken);
+        }
+
         return saveErrors is null ? (before, saved, null) : (null, null, saveErrors);
     }
 
@@ -374,9 +387,13 @@ public sealed class AlertRuleService(
         var lookback = AnomalyBaselines.Lookback(options.Value, limits.Value);
         var sensitivity = anomaly?.Sensitivity ?? DefaultSensitivity;
         var direction = AlertCondition.ParseDirection(anomaly?.Direction);
-        var minHistory = anomaly?.MinHistory is null ? (DefaultAnomalyHistory < lookback ? DefaultAnomalyHistory : lookback) : default;
+        var minHistory = anomaly?.MinHistory is null ? DefaultMinHistory(lookback) : default;
         var minDeviation = anomaly?.MinDeviation ?? 0;
-        if (anomaly is not null)
+        if (anomaly is not null && !AnomalyBaselines.Usable(lookback))
+        {
+            errors["anomaly"] = [AnomalyBaselines.UnusableError(lookback)];
+        }
+        else if (anomaly is not null)
         {
             if (!double.IsFinite(sensitivity) || sensitivity < MinSensitivity || sensitivity > MaxSensitivity)
             {
@@ -391,8 +408,8 @@ public sealed class AlertRuleService(
             if (anomaly.MinHistory is not null)
             {
                 minHistory = Duration(
-                    anomaly.MinHistory, "minHistory", MinAnomalyHistory, lookback, errors,
-                    " The baseline learns from at most the last Alerts:Anomaly:Lookback (and Query:MaxRange) of history.");
+                    anomaly.MinHistory, "minHistory", MinAnomalyHistory, AnomalyBaselines.MaxMinHistory(lookback), errors,
+                    " The baseline learns from at most the last Alerts:Anomaly:Lookback (and Query:MaxRange) of history, and a series needs a day of that to start in.");
             }
 
             if (!double.IsFinite(minDeviation) || minDeviation < 0)
@@ -465,12 +482,8 @@ public sealed class AlertRuleService(
         {
             if (rule.Condition == AlertConditionKind.Anomaly)
             {
-                // No longer an anomaly rule: its baselines go (the rule's are deleted with it otherwise).
+                // No longer an anomaly rule: its baselines go once it is saved (see UpdateAsync).
                 (rule.BaselineRefreshedAt, rule.BaselineBasis, rule.BaselineError, rule.LastExpected) = (null, null, null, null);
-                if (rule.Id != 0)
-                {
-                    await db.AlertBaselines.Where(b => b.RuleId == rule.Id).ExecuteDeleteAsync(cancellationToken);
-                }
             }
 
             rule.Condition = AlertConditionKind.Threshold;

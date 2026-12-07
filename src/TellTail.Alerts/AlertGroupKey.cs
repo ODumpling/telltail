@@ -126,6 +126,57 @@ public sealed record AlertGroupKey(string Id, string Name, string Values, IReadO
         _ => JsonSerializer.SerializeToElement(Convert.ToString(cell, CultureInfo.InvariantCulture)),
     };
 
+    /// <summary>
+    /// <c>@Service = 'checkout' and Status = 500</c>: a filter for the group's key values (each a literal), for
+    /// <paramref name="target"/>; null if none can be written. Shortened values (<see cref="Shortened"/>) and ones that don't
+    /// parse are left out, so it may match other groups too.
+    /// </summary>
+    public string? Filter(ComputedFields? computed, TqlTarget target)
+    {
+        try
+        {
+            using var values = JsonDocument.Parse(Values);
+            var parts = new List<string>();
+            foreach (var key in values.RootElement.EnumerateObject())
+            {
+                // A shortened value would match nothing (or the wrong events): its key is left out.
+                var literal = IsShortened(key.Name) ? null : key.Value.ValueKind switch
+                {
+                    JsonValueKind.String => new StringLiteral(key.Value.GetString()!, default).ToString(),
+                    JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => key.Value.GetRawText(),
+                    JsonValueKind.Null => "null",
+                    _ => null,
+                };
+
+                // Each condition on its own, so one that doesn't parse (a type the property can't compare with) only
+                // leaves its key out.
+                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part, computed, target))
+                {
+                    parts.Add(part);
+                }
+            }
+
+            return parts.Count == 0 ? null : string.Join(" and ", parts);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool Parses(string filter, ComputedFields? computed, TqlTarget target)
+    {
+        try
+        {
+            TqlParser.Parse(filter, target, target == TqlTarget.Events ? computed ?? ComputedFields.Empty : ComputedFields.Empty);
+            return true;
+        }
+        catch (TqlException)
+        {
+            return false;
+        }
+    }
+
     private static bool IsControl(char c) => c < 0x20 || c == 0x7F;
 
     // {"@Service":"checkout",...}: JSON (so control characters are escaped), and the names of the values shortened. Long

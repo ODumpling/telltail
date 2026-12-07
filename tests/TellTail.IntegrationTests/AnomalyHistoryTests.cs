@@ -1,0 +1,176 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Alerts.Anomaly;
+using TellTail.Data;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// How anomaly baselines read history under the limits: a range with more rows than one query returns is read again in
+/// halves, history past <c>Alerts:Anomaly:MaxRows</c> is left out (and what is left out is never learned as 0), a rule's
+/// chart reads only its chosen group, and a <c>Query:MaxRange</c> too short to learn from refuses anomaly rules.
+/// </summary>
+public sealed class AnomalyHistoryTests
+{
+    // The end of the history: a whole hour, in the past.
+    private static readonly DateTimeOffset End = AnomalyHistory.Floor(DateTimeOffset.UtcNow, TimeSpan.FromHours(1)).AddHours(-1);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static TellTailFactory Server(params (string Key, string Value)[] settings)
+    {
+        var all = AlertTests.Settings();
+        foreach (var (key, value) in settings)
+        {
+            all[key] = value;
+        }
+
+        return TellTailFactory.With(all);
+    }
+
+    private static async Task Ingest(TellTailFactory server, IEnumerable<object> events)
+    {
+        foreach (var chunk in events.Chunk(5000))
+        {
+            (await server.CreateClient().PostAsJsonAsync("/api/ingest/json", chunk, Ct)).EnsureSuccessStatusCode();
+        }
+    }
+
+    private static IEnumerable<object> Events(string service, int count, DateTimeOffset at) =>
+        Enumerable.Range(0, count).Select(i => (object)new { timestamp = at.AddSeconds(i * 5), message = $"request {i}", service });
+
+    private static async Task<int> Create(HttpClient client, string query, string window)
+    {
+        var response = await client.PostAsJsonAsync("/api/alerts", new
+        {
+            title = "Unusual traffic",
+            query,
+            window,
+            interval = "1m",
+            suppressFor = "0s",
+            anomaly = new { sensitivity = 3, direction = "both", minHistory = "7d" },
+        }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+    }
+
+    private static async Task Learn(TellTailFactory server, int id, DateTimeOffset at)
+    {
+        using var scope = server.Services.CreateScope();
+        Assert.True(await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().RefreshAsync(id, at, Ct));
+    }
+
+    private static async Task<List<Data.Alerts.AlertBaseline>> Baselines(TellTailFactory server, int id)
+    {
+        using var scope = server.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertBaselines.AsNoTracking()
+            .Where(b => b.RuleId == id).OrderBy(b => b.Name).ToListAsync(Ct);
+    }
+
+    [Fact]
+    public async Task History_cut_short_is_learned_from_what_was_read_and_the_chart_reads_one_group()
+    {
+        // Ten days of 2 requests per 10 minutes for three services; each refresh reads at most 1000 rows, 300 per query.
+        await using var server = Server(("Alerts:Anomaly:MaxRows", "1000"), ("Query:MaxRows", "300"));
+        var client = server.CreateAuthenticatedClient();
+        var events = new List<object>();
+        for (var at = End.AddDays(-10); at < End; at = at.AddMinutes(10))
+        {
+            foreach (var service in new[] { "api", "db", "web" })
+            {
+                events.AddRange(Events(service, 2, at));
+            }
+        }
+
+        await Ingest(server, events);
+        var ungrouped = await Create(client, "@Service = 'api'", "10m");
+        var grouped = await Create(client, "select count(*) group by @Service", "10m");
+        await Learn(server, ungrouped, End);
+        await Learn(server, grouped, End);
+
+        // The older history was left out: learned only from the last 1200 (one series) or 400 (three) windows, not as
+        // windows without events back to the lookback, so 2 is expected everywhere. Ready: the series reach back
+        // past what was read.
+        var single = Assert.Single(await Baselines(server, ungrouped));
+        Assert.InRange(single.Samples, 1000, 1300);
+        var groups = await Baselines(server, grouped);
+        Assert.Equal(3, groups.Count);
+        foreach (var baseline in groups.Append(single))
+        {
+            Assert.InRange(baseline.Samples, 300, 1300);
+            Assert.All(baseline.Slots.Expected.Where(e => e is not null), e => Assert.Equal(2.0, e));
+            Assert.Equal(AnomalyHistory.Floor(End.AddDays(-28), TimeSpan.FromMinutes(10)), baseline.HistoryFrom);
+        }
+
+        foreach (var id in new[] { ungrouped, grouped })
+        {
+            var rule = await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct);
+            Assert.Equal("ready", rule.GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
+        }
+
+        // The chart of one group over 7 days: 1008 windows, read for that group alone (all three would be past 1000 rows).
+        var chart = await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{grouped}/anomaly?days=7", Ct);
+        Assert.Equal("@Service = api", chart.GetProperty("groups")[0].GetProperty("name").GetString());
+        Assert.False(chart.GetProperty("shortened").GetBoolean());
+        var points = chart.GetProperty("points");
+        Assert.Equal(2, points.GetProperty("values")[0].GetDouble());
+        Assert.Equal(2, points.GetProperty("expected")[0].GetDouble());
+        Assert.DoesNotContain(points.GetProperty("anomalies").EnumerateArray(), a => a.GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_range_with_more_rows_than_a_query_returns_is_read_in_halves()
+    {
+        // Three services for three days: 3 rows an hour, 40 rows a query, so the first range (40 hours) is halved twice.
+        await using var server = Server(("Query:MaxRows", "40"));
+        var client = server.CreateAuthenticatedClient();
+        var counts = new Dictionary<string, int> { ["api"] = 4, ["db"] = 6, ["web"] = 2 };
+        var events = new List<object>();
+        for (var at = End.AddDays(-3); at < End; at = at.AddHours(1))
+        {
+            foreach (var (service, count) in counts)
+            {
+                events.AddRange(Events(service, count, at));
+            }
+        }
+
+        await Ingest(server, events);
+        var id = await Create(client, "select count(*) group by @Service", "1h");
+        await Learn(server, id, End);
+
+        // Every hour of every group was read: none is short of a window or learned as 0.
+        var baselines = await Baselines(server, id);
+        Assert.Equal(["@Service = api", "@Service = db", "@Service = web"], baselines.Select(b => b.Name));
+        foreach (var baseline in baselines)
+        {
+            Assert.Equal(72, baseline.Samples);
+            var expected = counts[baseline.Name!["@Service = ".Length..]];
+            Assert.All(baseline.Slots.Expected, e => Assert.Equal(expected, e));
+        }
+    }
+
+    [Fact]
+    public async Task Anomaly_rules_need_two_days_of_history_to_learn_from()
+    {
+        await using var server = Server(("Query:MaxRange", "1.00:00:00"));
+        var client = server.CreateAuthenticatedClient();
+        var response = await client.PostAsJsonAsync("/api/alerts", new
+        {
+            title = "Unusual traffic",
+            query = "@Service = 'api'",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            anomaly = new { sensitivity = 3 },
+        }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        Assert.Contains("Query:MaxRange", errors.GetProperty("anomaly")[0].GetString());
+
+        var preview = await client.PostAsJsonAsync("/api/alerts/preview", new { query = "@Service = 'api'", window = "1h" }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, preview.StatusCode);
+    }
+}

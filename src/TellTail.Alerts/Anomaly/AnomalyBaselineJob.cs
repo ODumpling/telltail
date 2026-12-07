@@ -6,6 +6,8 @@ using Microsoft.Extensions.Options;
 using TellTail.Core.Cluster;
 using TellTail.Data;
 using TellTail.Data.Alerts;
+using TellTail.Data.Computed;
+using TellTail.Query;
 
 namespace TellTail.Alerts.Anomaly;
 
@@ -58,10 +60,7 @@ public sealed partial class AnomalyBaselineJob(
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var rules = await db.AlertRules.AsNoTracking().Include(r => r.Signals)
                 .Where(r => r.Condition == AlertConditionKind.Anomaly).ToListAsync(cancellationToken);
-            due = [.. rules
-                .Where(r => r.BaselineRefreshedAt is not { } at || r.BaselineBasis != AnomalyBaselines.Basis(r) || now - at >= refresh)
-                .OrderBy(r => r.BaselineRefreshedAt ?? DateTimeOffset.MinValue).ThenBy(r => r.Id)
-                .Select(r => r.Id)];
+            due = Due(rules, await db.LoadComputedFieldsAsync(cancellationToken), now, refresh);
         }
 
         var refreshed = 0;
@@ -84,6 +83,18 @@ public sealed partial class AnomalyBaselineJob(
 
         return refreshed;
     }
+
+    /// <summary>
+    /// Which of <paramref name="rules"/> (anomaly rules, with their signals) are due, in the order they are learned: those
+    /// never learned or learned for another basis first (they have no usable baseline at all), then the longest since
+    /// learned.
+    /// </summary>
+    public static List<int> Due(IEnumerable<AlertRule> rules, ComputedFields computed, DateTimeOffset now, TimeSpan refresh) =>
+        [.. rules
+            .Select(r => (Rule: r, Stale: r.BaselineRefreshedAt is null || r.BaselineBasis != AnomalyBaselines.Basis(r, computed)))
+            .Where(r => r.Stale || now - r.Rule.BaselineRefreshedAt!.Value >= refresh)
+            .OrderBy(r => r.Stale ? 0 : 1).ThenBy(r => r.Rule.BaselineRefreshedAt ?? DateTimeOffset.MinValue).ThenBy(r => r.Rule.Id)
+            .Select(r => r.Rule.Id)];
 
     [LoggerMessage(LogLevel.Information, "Anomaly baseline job started on this node (leader)")]
     private partial void LogLeading();

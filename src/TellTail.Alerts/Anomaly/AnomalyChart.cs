@@ -1,5 +1,7 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data.Alerts;
+using TellTail.Query;
 
 namespace TellTail.Alerts.Anomaly;
 
@@ -73,25 +75,27 @@ public static class AnomalyCharts
         }
 
         var historyFrom = chosen.History.HistoryFrom;
-        var ready = learned.Read.To - historyFrom >= settings.MinHistory;
-        var points = Points(chosen.History, chosen.Slots, window, learned.Read.To, days, query.Counts, settings, ready);
+        var minHistory = AnomalyBaselines.MinHistory(settings.MinHistory, baselines.Lookback());
+        var ready = learned.Read.To - historyFrom >= minHistory;
+        var points = Points(chosen.History, chosen.Slots, window, learned.Read.To, learned.Read.From, days, query.Counts, settings, ready);
         return new AnomalyChart(
             AlertDuration.Format(window), settings.Sensitivity, AlertCondition.Name(settings.Direction), settings.MinDeviation,
-            ready ? "ready" : "learning", ready ? null : Learning(historyFrom + settings.MinHistory), historyFrom,
-            historyFrom + settings.MinHistory, learned.Read.To,
+            ready ? "ready" : "learning", ready ? null : Learning(historyFrom + minHistory), historyFrom,
+            historyFrom + minHistory, learned.Read.To,
             [.. options.OrderBy(o => o.Name, StringComparer.Ordinal)], chosen.History.Id, points, learned.Read.Shortened, learned.Capped);
     }
 
     /// <summary>
     /// A rule's chart: its stored baselines (those of its current basis) and the chosen series (by group id; else the
-    /// first by name) over the last <paramref name="days"/> days, read now.
+    /// first by name) over the last <paramref name="days"/> days, read now: a grouped query narrowed to that group's key
+    /// values (<paramref name="computed"/>: the computed fields they may use).
     /// </summary>
     public static async Task<AnomalyChart> ChartAsync(
-        this AnomalyBaselines baselines, Data.MetadataDbContext db, AlertRule rule, AnomalyQuery query, string? group, int days, DateTimeOffset now,
-        CancellationToken cancellationToken)
+        this AnomalyBaselines baselines, Data.MetadataDbContext db, AlertRule rule, AnomalyQuery query, ComputedFields computed, string? group, int days,
+        DateTimeOffset now, CancellationToken cancellationToken)
     {
         var settings = AnomalySettings.Of(rule);
-        var basis = AnomalyBaselines.Basis(rule);
+        var basis = AnomalyBaselines.Basis(rule, computed);
         var stored = (await db.AlertBaselines.AsNoTracking().Where(b => b.RuleId == rule.Id).ToListAsync(cancellationToken))
             .Where(b => b.Basis == basis)
             .OrderBy(b => b.Name, StringComparer.Ordinal).ThenBy(b => b.SeriesId, StringComparer.Ordinal)
@@ -108,7 +112,17 @@ public static class AnomalyCharts
         }
 
         var end = AnomalyHistory.Floor(now, rule.Window);
-        var read = await baselines.ReadAsync(query, rule.Window, end - TimeSpan.FromDays(Days(days)), end, now, stored.Count, cancellationToken);
+        var from = end - TimeSpan.FromDays(Days(days));
+
+        // Only the chosen group's rows, where its key can be written as a filter. If that finds none of them (no rows in
+        // the range, or a key the filter doesn't match the way grouping does), all groups' rows.
+        var narrowed = query.Grouped && chosen.Values is { } values ? query.Narrow(Key(chosen, values), computed) : null;
+        var read = await baselines.ReadAsync(narrowed ?? query, rule.Window, from, end, now, narrowed is null ? stored.Count : 1, cancellationToken);
+        if (narrowed is not null && read.Series.All(s => s.Id != chosen.SeriesId))
+        {
+            read = await baselines.ReadAsync(query, rule.Window, from, end, now, stored.Count, cancellationToken);
+        }
+
         var series = read.Series.FirstOrDefault(s => s.Id == chosen.SeriesId);
         if (series is not null)
         {
@@ -120,9 +134,10 @@ public static class AnomalyCharts
             series = new SeriesHistory(null) { HistoryFrom = chosen.HistoryFrom };
         }
 
-        var ready = AnomalyModel.Ready(chosen, settings.MinHistory);
-        var readyAt = AnomalyModel.ReadyAt(chosen, settings.MinHistory);
-        var points = Points(series, chosen.Slots, rule.Window, end, days, query.Counts, settings, ready);
+        var minHistory = AnomalyBaselines.MinHistory(settings.MinHistory, baselines.Lookback());
+        var ready = AnomalyModel.Ready(chosen, minHistory);
+        var readyAt = AnomalyModel.ReadyAt(chosen, minHistory);
+        var points = Points(series, chosen.Slots, rule.Window, end, read.From, days, query.Counts, settings, ready);
         return new AnomalyChart(
             AlertDuration.Format(rule.Window), settings.Sensitivity, AlertCondition.Name(settings.Direction), settings.MinDeviation,
             ready ? "ready" : "learning", rule.BaselineError ?? (ready ? null : Learning(readyAt)), chosen.HistoryFrom, readyAt, chosen.ComputedAt,
@@ -138,11 +153,37 @@ public static class AnomalyCharts
 
     private static int Days(int days) => Math.Clamp(days, 1, MaxDays);
 
+    // A stored baseline's group. Its values don't say which were shortened (for the stored column): a string ending in
+    // "…" may have been, and isn't filtered on.
+    private static AlertGroupKey Key(AlertBaseline baseline, string values)
+    {
+        var shortened = new List<string>();
+        try
+        {
+            using var json = JsonDocument.Parse(values);
+            foreach (var key in json.RootElement.EnumerateObject())
+            {
+                if (key.Value.ValueKind == JsonValueKind.String && key.Value.GetString()!.EndsWith('…'))
+                {
+                    shortened.Add(key.Name);
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Filter() writes nothing for it.
+        }
+
+        return new AlertGroupKey(baseline.SeriesId, baseline.Name ?? "", values, shortened);
+    }
+
     private static AnomalyChartPoints Points(
-        SeriesHistory? series, BaselineSlots slots, TimeSpan window, DateTimeOffset end, int days, bool counts, AnomalySettings settings, bool ready)
+        SeriesHistory? series, BaselineSlots slots, TimeSpan window, DateTimeOffset end, DateTimeOffset readFrom, int days, bool counts,
+        AnomalySettings settings, bool ready)
     {
         var points = AnomalyHistory.Points(
-            series, slots, window, end - TimeSpan.FromDays(Days(days)), end, counts, settings.Sensitivity, settings.Direction, settings.MinDeviation, ready);
+            series, slots, window, end - TimeSpan.FromDays(Days(days)), end, readFrom, counts, settings.Sensitivity, settings.Direction,
+            settings.MinDeviation, ready);
         return new AnomalyChartPoints(
             [.. points.Times.Select(t => t.ToUnixTimeMilliseconds())], [.. points.Values], [.. points.Expected], [.. points.Lower], [.. points.Upper],
             [.. points.Anomalies]);

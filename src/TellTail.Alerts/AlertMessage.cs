@@ -151,7 +151,7 @@ public sealed record AlertMessage(
         }
 
         var filter = Filter(query, computed);
-        if (group is not null && GroupFilter(group, computed, TqlTarget.Events) is { } narrowed)
+        if (group is not null && group.Filter(computed, TqlTarget.Events) is { } narrowed)
         {
             var combined = filter is { Length: > 0 } ? $"({filter}) and {narrowed}" : narrowed;
             filter = Parses(combined, computed) ? combined : filter;
@@ -189,7 +189,7 @@ public sealed record AlertMessage(
         }
 
         var where = parsed.Where is { } w ? query.Substring(w.Span.Start, w.Span.Length) : null;
-        if (group is not null && GroupFilter(group, null, TqlTarget.Metrics) is { } narrowed)
+        if (group is not null && group.Filter(null, TqlTarget.Metrics) is { } narrowed)
         {
             where = where is { Length: > 0 } ? $"({where}) and {narrowed}" : narrowed;
         }
@@ -228,40 +228,6 @@ public sealed record AlertMessage(
             return AlertQuery.Parse(query, computed).Where is { } where ? query.Substring(where.Span.Start, where.Span.Length) : null;
         }
         catch (TqlException)
-        {
-            return null;
-        }
-    }
-
-    /// <summary><c>@Service = 'checkout' and Status = 500</c> for a group's key values; null if none can be written.</summary>
-    private static string? GroupFilter(AlertGroupKey group, ComputedFields? computed, TqlTarget target)
-    {
-        try
-        {
-            using var values = JsonDocument.Parse(group.Values);
-            var parts = new List<string>();
-            foreach (var key in values.RootElement.EnumerateObject())
-            {
-                // A shortened value would match nothing (or the wrong events): its key is left out.
-                var literal = group.IsShortened(key.Name) ? null : key.Value.ValueKind switch
-                {
-                    JsonValueKind.String => new StringLiteral(key.Value.GetString()!, default).ToString(),
-                    JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => key.Value.GetRawText(),
-                    JsonValueKind.Null => "null",
-                    _ => null,
-                };
-
-                // Each condition on its own, so one that doesn't parse (a type the property can't compare with) only
-                // leaves its key out.
-                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part, computed, target))
-                {
-                    parts.Add(part);
-                }
-            }
-
-            return parts.Count == 0 ? null : string.Join(" and ", parts);
-        }
-        catch (JsonException)
         {
             return null;
         }
