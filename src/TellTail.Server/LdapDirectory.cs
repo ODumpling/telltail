@@ -18,7 +18,9 @@ public interface ILdapDirectory
     /// <paramref name="mayBind"/> whether the entry (by its <see cref="LdapEntry.Id"/>) may sign in at all, then binds as
     /// that entry with <paramref name="password"/>, which is never empty and never holds a NUL (either would bind
     /// anonymously: the client library ends the password at the first NUL). When <paramref name="mayBind"/> says no, the
-    /// password is never sent: the outcome is <see cref="LdapOutcome.Refused"/>, with the entry's id.
+    /// password is never sent: the outcome is <see cref="LdapOutcome.NotAllowed"/>, with the entry's id. When it throws
+    /// (other than cancellation), the password isn't sent either: the outcome is <see cref="LdapOutcome.Unavailable"/>
+    /// (<see cref="LdapDirectory.CheckMayBindAsync"/>).
     /// </summary>
     Task<LdapResult> AuthenticateAsync(
         string userName, string password, Func<string, CancellationToken, Task<bool>> mayBind, CancellationToken cancellationToken);
@@ -43,10 +45,16 @@ public enum LdapOutcome
 
     /// <summary>
     /// The entry exists but its password wasn't judged: the directory turned the bind down with another result (busy,
-    /// unavailable, unwilling to perform, strong authentication required, ...: logged), or the entry's TellTail user may
-    /// not sign in, so no bind was tried. <see cref="LdapResult.Id"/> is the entry's. Doesn't count toward the lockout.
+    /// unavailable, unwilling to perform, strong authentication required, ...: logged). <see cref="LdapResult.Id"/> is
+    /// the entry's. Doesn't count toward the lockout.
     /// </summary>
     Refused,
+
+    /// <summary>
+    /// The entry exists but its TellTail user may not sign in (disabled or locked out: <c>mayBind</c> said no), so no
+    /// bind was sent. <see cref="LdapResult.Id"/> is the entry's. Doesn't count toward the lockout.
+    /// </summary>
+    NotAllowed,
 
     /// <summary>
     /// The directory couldn't be reached in time, refused the service account or the search, or too many sign-ins are
@@ -154,6 +162,26 @@ internal sealed class LdapDirectory : ILdapDirectory
         {
             _ = WatchOverrunAsync(work, started);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Asks <paramref name="mayBind"/> whether entry <paramref name="id"/> may sign in: null when it may (bind), else
+    /// <see cref="LdapOutcome.NotAllowed"/>, or <see cref="LdapOutcome.Unavailable"/> (logged) when the check itself
+    /// failed (the metadata store is down, ...), so a failed check is a <c>503</c>, audited, and never sends the password.
+    /// Cancellation is thrown.
+    /// </summary>
+    internal static async Task<LdapOutcome?> CheckMayBindAsync(
+        Func<string, CancellationToken, Task<bool>> mayBind, string id, ILogger logger, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await mayBind(id, cancellationToken) ? null : LdapOutcome.NotAllowed;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            logger.LogError(e, "LDAP sign-in unavailable: couldn't check whether the TellTail user of directory entry {Id} may sign in", id);
+            return LdapOutcome.Unavailable;
         }
     }
 
@@ -298,9 +326,9 @@ internal sealed class LdapDirectory : ILdapDirectory
             // directory (and the answer's timing doesn't depend on whether it is right).
             cancellationToken.ThrowIfCancellationRequested();
             step = "check the user may sign in";
-            if (!await mayBind(id, cancellationToken))
+            if (await CheckMayBindAsync(mayBind, id, _logger, cancellationToken) is { } notBound)
             {
-                return new LdapResult(LdapOutcome.Refused, Id: id);
+                return notBound == LdapOutcome.Unavailable ? new LdapResult(notBound) : new LdapResult(notBound, Id: id);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -315,6 +343,7 @@ internal sealed class LdapDirectory : ILdapDirectory
                 // The client library's failures fall through to unavailable, below.
                 if (failure == LdapOutcome.Refused)
                 {
+                    // A Warning per refusal: the login rate limit (Auth:LoginAttemptsPerMinute) bounds how many.
                     _logger.LogWarning("LDAP sign-in refused for {Dn}: the directory turned the bind down: {Message}", found.DistinguishedName, e.Message);
                 }
 

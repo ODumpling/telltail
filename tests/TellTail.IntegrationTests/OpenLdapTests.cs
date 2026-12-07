@@ -86,23 +86,67 @@ public sealed class OpenLdapTests : IAsyncDisposable
         // Given up at StartTLS, which went to this server (slapd logs the request: the StartTLS extended operation's OID),
         // not to libldap's default one.
         Assert.Contains(logs.Messages, m => m.Text.Contains($"failed to start TLS at {options.Server.Authority}", StringComparison.Ordinal));
-        // Docker copies slapd's output to the container log asynchronously: read it until the line shows up.
         const string startTls = "oid=1.3.6.1.4.1.1466.20037";
+        Assert.Contains(startTls, await ReadLogAsync(log => log.Contains(startTls, StringComparison.Ordinal)), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_real_client_asks_whether_the_entry_may_sign_in_before_binding_as_it()
+    {
+        var url = await StartOpenLdapAsync();
+        await SeedAsync(url);
+        var options = new LdapOptions { Url = url, AllowUnencrypted = true, BindDn = AdminDn, BindPassword = AdminPassword, SearchBase = $"ou=people,{BaseDn}" };
+        LdapAuthentication.Validate(options, AppContext.BaseDirectory);
+        using var loggers = LoggerFactory.Create(_ => { });
+        var directory = new LdapDirectory(Microsoft.Extensions.Options.Options.Create(options), loggers.CreateLogger<LdapDirectory>());
+
+        string? seen = null;
+        var refused = await directory.AuthenticateAsync(
+            "dana",
+            "dana-password-1",
+            (id, _) =>
+            {
+                seen = id;
+                return Task.FromResult(false);
+            },
+            Ct);
+        Assert.Equal(LdapOutcome.NotAllowed, refused.Outcome);
+        Assert.NotNull(seen);
+        Assert.StartsWith("entryUUID:", seen, StringComparison.Ordinal);
+        Assert.Equal(seen, refused.Id);
+
+        // slapd logged the search for the user (so the log has caught up with this sign-in), and a moment later still no
+        // bind as the user: the password was never sent.
+        const string userBind = $"BIND dn=\"uid=dana,ou=people,{BaseDn}\"";
+        const string userSearch = "filter=\"(uid=dana)\"";
+        Assert.Contains(userSearch, await ReadLogAsync(log => log.Contains(userSearch, StringComparison.Ordinal)), StringComparison.Ordinal);
+        await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+        Assert.DoesNotContain(userBind, await ReadLogAsync(_ => true), StringComparison.Ordinal);
+
+        var signedIn = await directory.AuthenticateAsync("dana", "dana-password-1", (_, _) => Task.FromResult(true), Ct);
+        Assert.Equal(LdapOutcome.Success, signedIn.Outcome);
+        Assert.Equal(seen, signedIn.Entry!.Id);
+        Assert.Contains(userBind, await ReadLogAsync(log => log.Contains(userBind, StringComparison.Ordinal)), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The container's log once <paramref name="done"/> holds for it, or after 5 seconds: Docker copies slapd's output to
+    /// the container log asynchronously.
+    /// </summary>
+    private async Task<string> ReadLogAsync(Func<string, bool> done)
+    {
         var deadline = DateTime.UtcNow.AddSeconds(5);
-        string log;
         while (true)
         {
             var (stdout, stderr) = await _openLdap!.GetLogsAsync(ct: Ct);
-            log = stdout + stderr;
-            if (log.Contains(startTls, StringComparison.Ordinal) || DateTime.UtcNow >= deadline)
+            var log = stdout + stderr;
+            if (done(log) || DateTime.UtcNow >= deadline)
             {
-                break;
+                return log;
             }
 
             await Task.Delay(200, Ct);
         }
-
-        Assert.Contains(startTls, log, StringComparison.Ordinal);
     }
 
     /// <summary>

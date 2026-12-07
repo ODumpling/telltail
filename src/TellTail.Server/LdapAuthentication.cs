@@ -365,7 +365,7 @@ public static class LdapAuthentication
                 : await directory.AuthenticateAsync(userName, password, MayBindAsync, cancellationToken);
 
             // The user the entry is linked to, which another of its names (mail, ...) than the one typed may have found.
-            // The directory didn't send the password for a disabled or locked-out one (MayBindAsync: Refused); checked
+            // The directory didn't send the password for a disabled or locked-out one (MayBindAsync: NotAllowed); checked
             // here like the typed name's user above, whatever the outcome, so the answer is the same for a right and a
             // wrong password. Before the linkable fallback below on purpose: a linkable user's name whose entry is
             // linked to such a user is refused rather than left to the TellTail password, which fails safe.
@@ -409,6 +409,14 @@ public static class LdapAuthentication
                 return await RefuseAsync(new Refusal(mapped ?? local, "the directory refused the bind", InvalidCredentials()), userName, cancellationToken);
             }
 
+            // MayBindAsync said no, so no bind was sent: the user was disabled or locked out while the directory searched
+            // (else the checks above would have refused them). Not counted either.
+            if (result.Outcome == LdapOutcome.NotAllowed)
+            {
+                return await RefuseAsync(
+                    new Refusal(mapped ?? local, "the user may not sign in (checked before the bind)", InvalidCredentials()), userName, cancellationToken);
+            }
+
             var reason = result.Outcome switch
             {
                 _ when holdsNul => "password holds a NUL character",
@@ -443,10 +451,10 @@ public static class LdapAuthentication
         /// </summary>
         private async Task<bool> MayBindAsync(string id, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await using var scope = scopes.CreateAsyncScope();
             var scopedUsers = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
             var scopedSignIn = scope.ServiceProvider.GetRequiredService<SignInManager<TellTailUser>>();
-            cancellationToken.ThrowIfCancellationRequested();
             var user = await scopedUsers.FindByLoginAsync(LoginProvider, id);
             return user is null || (await scopedSignIn.CanSignInAsync(user) && !await scopedUsers.IsLockedOutAsync(user));
         }

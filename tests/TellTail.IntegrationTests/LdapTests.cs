@@ -436,12 +436,16 @@ public sealed class LdapTests : IAsyncDisposable
 
         // The directory is busy: more refusals than the lockout allows wrong passwords, by either name.
         _directory.RefuseBinds = true;
+        var binds = _directory.Binds;
         for (var attempt = 1; attempt <= 6; attempt++)
         {
             var refused = await LoginRawAsync(server, attempt % 2 == 0 ? "tess" : "tess@example.org", Password);
             Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
             Assert.Equal(wrong, await refused.Content.ReadAsStringAsync(Ct));
         }
+
+        // Every attempt reached the bind (the directory refused it), none was stopped before it.
+        Assert.Equal(binds + 6, _directory.Binds);
 
         Assert.Equal(("auth.login", "user", "tess", "LDAP: the directory refused the bind"), (await Audit(admin, "outcome=failure"))[0]);
         using (var scope = server.Services.CreateScope())
@@ -453,6 +457,45 @@ public sealed class LdapTests : IAsyncDisposable
         // Back to normal: not locked out.
         _directory.RefuseBinds = false;
         Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "tess", Password)).Status);
+    }
+
+    [Fact]
+    public async Task A_failing_check_before_the_bind_is_a_503_and_never_sends_the_password()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        _directory.Add("uma", Password);
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "uma", Password)).Status);
+
+        // The check of the user (the metadata store) fails while the directory signs in.
+        _directory.DuringMayBind = () => throw new InvalidOperationException("The metadata store is down.");
+        var binds = _directory.Binds;
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await LoginAsync(server, "uma", Password)).Status);
+        Assert.Equal(binds, _directory.Binds);
+        Assert.Equal(("auth.login", "user", "uma", "LDAP: the directory is unavailable"), (await Audit(admin, "outcome=failure"))[0]);
+
+        _directory.DuringMayBind = null;
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "uma", Password)).Status);
+    }
+
+    [Fact]
+    public async Task A_user_disabled_while_the_directory_searches_is_refused_before_the_bind()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        _directory.Add("val", Password);
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "val", Password)).Status);
+        var id = (await Users(admin)).Single(u => u.UserName == "val").Id;
+
+        // Enabled when the sign-in starts, disabled by the time the entry is found.
+        _directory.DuringMayBind = async () =>
+            (await admin.PatchAsJsonAsync($"/api/users/{id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+        var binds = _directory.Binds;
+        Assert.Equal(HttpStatusCode.Unauthorized, (await LoginAsync(server, "val", Password)).Status);
+        Assert.Equal(binds, _directory.Binds);
+        Assert.Equal(
+            ("auth.login", "user", "val", "LDAP: the user may not sign in (checked before the bind)"),
+            (await Audit(admin, "outcome=failure"))[0]);
     }
 
     [Fact]

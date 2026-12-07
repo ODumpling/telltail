@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging.Abstractions;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -15,6 +16,12 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
 
     /// <summary>Every bind as a user is turned down without judging the password (busy, unwilling to perform, ...).</summary>
     public bool RefuseBinds { get; set; }
+
+    /// <summary>
+    /// Runs inside <c>mayBind</c>, before the server's check: say, to change the user while the directory searches, or
+    /// to throw as a failing check would.
+    /// </summary>
+    public Func<Task>? DuringMayBind { get; set; }
 
     /// <summary>How many sign-ins asked the directory.</summary>
     public int Calls => Volatile.Read(ref _calls);
@@ -71,9 +78,20 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
             return new LdapResult(LdapOutcome.UnknownUser);
         }
 
-        if (!await mayBind(account.Entry.Id, cancellationToken))
+        var during = DuringMayBind;
+        async Task<bool> Check(string id, CancellationToken ct)
         {
-            return new LdapResult(LdapOutcome.Refused, Id: account.Entry.Id);
+            if (during is not null)
+            {
+                await during();
+            }
+
+            return await mayBind(id, ct);
+        }
+
+        if (await LdapDirectory.CheckMayBindAsync(Check, account.Entry.Id, NullLogger.Instance, cancellationToken) is { } notBound)
+        {
+            return notBound == LdapOutcome.Unavailable ? new LdapResult(notBound) : new LdapResult(notBound, Id: account.Entry.Id);
         }
 
         Interlocked.Increment(ref _binds);
