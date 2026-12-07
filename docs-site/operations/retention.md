@@ -7,6 +7,7 @@ Admins set how long data is kept under **Settings › Retention**:
 | Events | Forever |
 | Spans | Forever |
 | Metrics | Forever |
+| Profiles | Forever |
 | Audit log | 365 days |
 
 Each is a number of days, or empty for forever. The policy is stored in the metadata database, so it survives restarts and applies to every node.
@@ -20,15 +21,15 @@ On embedded storage you can also keep some events for a different time than the 
 | `@Level = 'Error'` | 90 |
 | `@Level = 'Debug'` | 3 |
 
-The first rule an event matches decides how long it is kept; events matching no rule use the **Events** setting. Rules apply to events only, not spans or metrics. On ClickHouse the rules editor is hidden and only the Events, Spans and Metrics settings apply.
+The first rule an event matches decides how long it is kept; events matching no rule use the **Events** setting. Rules apply to events only, not spans, metrics or profiles. On ClickHouse the rules editor is hidden and only the Events, Spans, Metrics and Profiles settings apply.
 
 ## When data is deleted
 
-A retention pass runs at startup and then every `Storage:Retention:Interval` (default 1 hour). **Run now** on Settings › Retention (or `POST /api/retention/run`) runs one immediately. The last run's time and what it deleted (events, spans and metric data points counted apart) show on **Settings › Storage**, next to [storage usage](/operations/storage-usage). While a [cutover to ClickHouse](/operations/migration) runs, embedded retention skips its passes (the last run says so); the next pass after it catches up.
+A retention pass runs at startup and then every `Storage:Retention:Interval` (default 1 hour). **Run now** on Settings › Retention (or `POST /api/retention/run`) runs one immediately. The last run's time and what it deleted (events, spans, metric data points and profile samples counted apart) show on **Settings › Storage**, next to [storage usage](/operations/storage-usage). While a [cutover to ClickHouse](/operations/migration) runs, embedded retention skips its passes (the last run says so); the next pass after it catches up.
 
 Deletion is coarse, so data can outlive its cutoff for a while:
 
-- **Embedded storage** keeps recent data in a hot table and periodically seals it into compressed Parquet segment files (`Storage:Seal:Interval`, default 15 minutes, or `Storage:Seal:MaxRows`, default 1,000,000 rows). Retention deletes whole segments whose newest event (span, data point) is older than the cutoff; rows still in the hot table wait for the next seal. Files are removed once no running query can still be reading them.
+- **Embedded storage** keeps recent data in a hot table and periodically seals it into compressed Parquet segment files (`Storage:Seal:Interval`, default 15 minutes, or `Storage:Seal:MaxRows`, default 1,000,000 rows; profile samples also once their stacks add up to `Storage:Seal:MaxProfileStackBytes`, default 1 GiB; a seal sorts the whole hot table, so sealing that much can take a few GB of memory: lower it on hosts with little RAM, a value of 0 or less counting as 1, a seal at every check). Retention deletes whole segments whose newest event (span, data point, profile) is older than the cutoff; rows still in the hot table wait for the next seal. Files are removed once no running query can still be reading them.
   With rules set, a pass also rewrites segments that hold expired events, without them.
 - **ClickHouse** tables are partitioned by day. Each pass sets the tables' TTL from the policy and drops whole daily partitions past the cutoff. Changing a TTL briefly stops ClickHouse's TTL merges; every pass restarts them, in case a crash left them stopped, once the table's TTL is the policy's and no TTL change (its `MATERIALIZE TTL` mutation) is pending. A TTL change that keeps failing therefore leaves them stopped (expired rows then go with their daily partition): check `system.mutations` for its `latest_fail_reason`. In scaled mode passes run one at a time across nodes, a manual run included.
   A ClickHouse TTL can't reach past 2106-02-07 06:28:15 UTC, so rows timestamped after that date, or whose retention reaches past it, expire on that date (earlier than the policy says).
@@ -42,8 +43,8 @@ Embedded storage seals small segments often. In the background, the segments of 
 ## API
 
 ```http
-GET  /api/retention        → { "eventsDays": 30, "spansDays": 7, "metricsDays": 30, "auditDays": 365, "lastRun": {...} }
-PUT  /api/retention        { "eventsDays": 30, "spansDays": 7, "metricsDays": 30, "auditDays": 365,
+GET  /api/retention        → { "eventsDays": 30, "spansDays": 7, "metricsDays": 30, "profilesDays": 7, "auditDays": 365, "lastRun": {...} }
+PUT  /api/retention        { "eventsDays": 30, "spansDays": 7, "metricsDays": 30, "profilesDays": 7, "auditDays": 365,
                              "eventRules": [{ "filter": "@Level = 'Debug'", "days": 3 }] }
 POST /api/retention/run
 ```

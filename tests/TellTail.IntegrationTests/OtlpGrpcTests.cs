@@ -87,6 +87,19 @@ public sealed class OtlpGrpcTests(TellTailFactory factory) : IClassFixture<TellT
         Assert.Equal(StatusCode.ResourceExhausted, ex.StatusCode);
     }
 
+    // Profiles are refused at the first row past the queue's capacity, before the rest are built.
+    [Fact]
+    public async Task Profiles_with_more_rows_than_the_queue_holds_are_resource_exhausted()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Ingest:QueueCapacity"] = "1" });
+
+        var ex = await Assert.ThrowsAsync<RpcException>(() =>
+            Invoker(server).AsyncUnaryCall(OtlpGrpc.ExportProfiles, null, new(cancellationToken: Ct), ProfileIngestTests.Request("big")).ResponseAsync);
+
+        Assert.Equal(StatusCode.ResourceExhausted, ex.StatusCode);
+        Assert.Contains("at most 1", ex.Status.Detail, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Empty_url_turns_otlp_grpc_off()
     {

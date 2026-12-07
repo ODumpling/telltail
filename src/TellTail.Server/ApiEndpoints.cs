@@ -23,6 +23,7 @@ public static class ApiEndpoints
         api.MapServicePerformanceEndpoints();
         api.MapQueryEndpoints();
         api.MapMetricEndpoints();
+        api.MapProfileEndpoints();
         api.MapPropertyEndpoints();
         api.MapApiKeyEndpoints();
         api.MapStorageAdminEndpoints();
@@ -50,6 +51,7 @@ public static class ApiEndpoints
         app.MapClefIngest();
         app.MapGelfIngest();
         app.MapOtlpHttp();
+        app.MapPprofIngest();
         app.MapOtlpGrpc();
 
         return app;

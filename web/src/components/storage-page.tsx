@@ -103,6 +103,12 @@ export function StoragePage() {
           ) : (
             <SegmentsTable segments={data.metrics.segments} rowsLabel="Data points" label="Metric segments" />
           )}
+          <h3 className="mt-2 text-base font-semibold tracking-tight">Profile segments</h3>
+          {data.profiles.segments.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No sealed profile segments yet.</p>
+          ) : (
+            <SegmentsTable segments={data.profiles.segments} rowsLabel="Samples" label="Profile segments" />
+          )}
         </>
       )}
     </section>
@@ -110,7 +116,7 @@ export function StoragePage() {
 }
 
 function StorageStats({ usage }: { usage: StorageUsage }) {
-  const { spans, metrics } = usage
+  const { spans, metrics, profiles } = usage
   const stats = [
     { label: 'Total events', value: formatCount(usage.totalRows), detail: 'Hot table and segments' },
     { label: 'Total spans', value: formatCount(spans.totalRows), detail: 'Hot table and segments' },
@@ -119,11 +125,16 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
       value: formatCount(metrics.totalRows),
       detail: `Hot table and segments · ${formatBytes(metrics.totalBytes)}`,
     },
+    {
+      label: 'Profile samples',
+      value: formatCount(profiles.totalRows),
+      detail: `Hot table and segments · ${formatBytes(profiles.totalBytes)}`,
+    },
     { label: 'On disk', value: formatBytes(usage.totalBytes), detail: 'Hot database and segment files' },
     {
       label: 'Hot table',
-      value: formatCount(usage.hotRows + spans.hotRows + metrics.hotRows),
-      detail: `${formatCount(usage.hotRows)} events · ${formatCount(spans.hotRows)} spans · ${formatCount(metrics.hotRows)} metric data points not yet sealed · ${formatBytes(usage.hotBytes)}`,
+      value: formatCount(usage.hotRows + spans.hotRows + metrics.hotRows + profiles.hotRows),
+      detail: `${formatCount(usage.hotRows)} events · ${formatCount(spans.hotRows)} spans · ${formatCount(metrics.hotRows)} metric data points · ${formatCount(profiles.hotRows)} profile samples not yet sealed · ${formatBytes(usage.hotBytes)}`,
     },
     {
       label: 'Event segments',
@@ -139,6 +150,11 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
       label: 'Metric segments',
       value: formatCount(metrics.segmentCount),
       detail: `${formatCount(metrics.segmentRows)} data points · ${formatBytes(metrics.segmentBytes)}`,
+    },
+    {
+      label: 'Profile segments',
+      value: formatCount(profiles.segmentCount),
+      detail: `${formatCount(profiles.segmentRows)} samples · ${formatBytes(profiles.segmentBytes)}`,
     },
   ]
 
