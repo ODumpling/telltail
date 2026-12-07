@@ -29,6 +29,7 @@ import {
   type AlertGroup,
   type AlertHistoryEntry,
   type AlertOperator,
+  type AlertRuleKind,
   type AlertRule,
   type AlertRuleInput,
   type Channel,
@@ -43,8 +44,17 @@ const formatTime = (iso: string | null) => (iso ? new Date(iso).toLocaleString()
 
 const formatValue = (value: number | null) => (value === null ? '—' : value.toLocaleString(undefined, { maximumFractionDigits: 3 }))
 
-/** Short, human-readable condition: `> 3 in 1m`. */
-const conditionText = (rule: AlertRule) => `${rule.operator} ${rule.threshold.toLocaleString()} in ${rule.window}`
+/** Short, human-readable condition: `> 3 in 1m`, or `New or regressed error groups in api, prod`. */
+const conditionText = (rule: AlertRule) =>
+  rule.kind === 'errorGroups'
+    ? `New or regressed error groups${errorGroupScope(rule)}`
+    : `${rule.operator} ${rule.threshold.toLocaleString()} in ${rule.window}`
+
+/** ` in service api, environment prod`, or nothing for an error-group rule without filters. */
+const errorGroupScope = (rule: Pick<AlertRule, 'service' | 'environment'>) => {
+  const parts = [rule.service ? `service ${rule.service}` : null, rule.environment ? `environment ${rule.environment}` : null].filter(Boolean)
+  return parts.length > 0 ? ` in ${parts.join(', ')}` : ''
+}
 
 export function AlertsPage() {
   const { data, isPending, isError } = useQuery(alertsQuery)
@@ -61,7 +71,8 @@ export function AlertsPage() {
           <h1 className="text-xl font-semibold tracking-tight">Alerts</h1>
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">
             Each rule counts matching events (or computes one aggregate) over a recent window, on a schedule, and
-            notifies its channels when the condition starts and stops being met.
+            notifies its channels when the condition starts and stops being met, or tells them about new and regressed
+            error groups.
           </p>
         </div>
         {canEdit && editing === null && (
@@ -315,20 +326,32 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
         {rule.title}
       </h2>
       <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm">
-        <dt className="text-muted-foreground">Query</dt>
-        <dd className="font-mono text-xs leading-5 break-all">{rule.query || 'all events'}</dd>
-        {narrowedBy && (
+        {rule.kind === 'errorGroups' ? (
           <>
-            <dt className="text-muted-foreground">Signals</dt>
-            <dd>{narrowedBy}</dd>
+            <dt className="text-muted-foreground">Watches</dt>
+            <dd>
+              {conditionText(rule)}, checked every {rule.interval}. Each group fires once when it is new and again when it
+              regresses; ignored groups never.
+            </dd>
+          </>
+        ) : (
+          <>
+            <dt className="text-muted-foreground">Query</dt>
+            <dd className="font-mono text-xs leading-5 break-all">{rule.query || 'all events'}</dd>
+            {narrowedBy && (
+              <>
+                <dt className="text-muted-foreground">Signals</dt>
+                <dd>{narrowedBy}</dd>
+              </>
+            )}
+            <dt className="text-muted-foreground">Condition</dt>
+            <dd>
+              {conditionText(rule)}, checked every {rule.interval}
+            </dd>
+            <dt className="text-muted-foreground">Suppression</dt>
+            <dd>{rule.suppressFor === '0s' ? 'Notify once per firing' : `At most one firing notification per ${rule.suppressFor}`}</dd>
           </>
         )}
-        <dt className="text-muted-foreground">Condition</dt>
-        <dd>
-          {conditionText(rule)}, checked every {rule.interval}
-        </dd>
-        <dt className="text-muted-foreground">Suppression</dt>
-        <dd>{rule.suppressFor === '0s' ? 'Notify once per firing' : `At most one firing notification per ${rule.suppressFor}`}</dd>
         <dt className="text-muted-foreground">Notifies</dt>
         <dd>{notifies.length > 0 ? notifies.join(', ') : 'No channels: state is tracked here only'}</dd>
         {state.firingSince && (
@@ -534,6 +557,9 @@ function GroupRow({ rule, group, canEdit }: { rule: AlertRule; group: AlertGroup
 
 type FormState = {
   title: string
+  kind: AlertRuleKind
+  service: string
+  environment: string
   query: string
   operator: AlertOperator
   threshold: string
@@ -547,6 +573,9 @@ type FormState = {
 
 const toForm = (rule: AlertRule | null): FormState => ({
   title: rule?.title ?? '',
+  kind: rule?.kind ?? 'query',
+  service: rule?.service ?? '',
+  environment: rule?.environment ?? '',
   query: rule?.query ?? "@Level = 'Error'",
   operator: rule?.operator ?? '>',
   threshold: rule ? String(rule.threshold) : '10',
@@ -561,8 +590,10 @@ const toForm = (rule: AlertRule | null): FormState => ({
 function validate(form: FormState): Record<string, string> {
   const errors: Record<string, string> = {}
   if (!form.title.trim()) errors.title = 'Enter a title.'
-  if (form.threshold.trim() === '' || !Number.isFinite(Number(form.threshold))) errors.threshold = 'Enter a number.'
-  for (const field of ['window', 'interval', 'suppressFor'] as const) {
+  // An error-group rule has no condition, window or suppression: only its interval is checked.
+  const errorGroups = form.kind === 'errorGroups'
+  if (!errorGroups && (form.threshold.trim() === '' || !Number.isFinite(Number(form.threshold)))) errors.threshold = 'Enter a number.'
+  for (const field of errorGroups ? (['interval'] as const) : (['window', 'interval', 'suppressFor'] as const)) {
     if (!durationPattern.test(form[field].trim())) errors[field] = 'Enter a duration such as 30s, 5m, 1h or 1d.'
   }
   return errors
@@ -604,7 +635,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
   function submit(event: FormEvent) {
     event.preventDefault()
     const next = validate(form)
-    if (missingSignals.length > 0) next.signalIds = 'Remove the chosen signals that no longer exist, or the rule would match more than chosen.'
+    if (missingSignals.length > 0 && form.kind !== 'errorGroups') next.signalIds = 'Remove the chosen signals that no longer exist, or the rule would match more than chosen.'
     setErrors(next)
     if (Object.keys(next).length > 0) return
     save.mutate({
@@ -617,7 +648,11 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       suppressFor: form.suppressFor.trim(),
       muted: form.muted,
       channelIds: form.channelIds,
-      signalIds: form.signalIds,
+      // An error-group rule takes no signals (the server refuses them).
+      signalIds: form.kind === 'errorGroups' ? [] : form.signalIds,
+      kind: form.kind,
+      service: form.kind === 'errorGroups' ? form.service.trim() || null : null,
+      environment: form.kind === 'errorGroups' ? form.environment.trim() || null : null,
     })
   }
 
@@ -676,107 +711,163 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       )}
 
       {field(
-        'query',
-        'Query',
-        <Textarea
-          id={`${id}-query`}
-          value={form.query}
-          onChange={(e) => set('query', e.target.value)}
-          spellCheck={false}
-          className="min-h-10 font-mono"
-          aria-invalid={!!errors.query}
-          aria-describedby={describedBy('query', true)}
-        />,
-        <>
-          A filter counts the events it matches (<code className="font-mono">@Level = 'Error'</code>). For another
-          number, use one aggregate (<code className="font-mono">select avg(Elapsed) where @Service = 'api'</code>).
-          Add <code className="font-mono">group by @Service</code> to check each service on its own: each group fires,
-          resolves and notifies separately, and at most a server-set number of groups (100 by default) is checked, those
-          furthest past the threshold first.
-        </>,
+        'kind',
+        'Fires on',
+        <select
+          id={`${id}-kind`}
+          value={form.kind}
+          onChange={(e) => set('kind', e.target.value as AlertRuleKind)}
+          className={`${selectClass} w-fit`}
+          aria-describedby={describedBy('kind', true)}
+        >
+          <option value="query">A query’s value</option>
+          <option value="errorGroups">New or regressed error groups</option>
+        </select>,
+        form.kind === 'errorGroups'
+          ? 'Fires once for each error group that appears, and again when a resolved one comes back; ignored groups never fire. Each notification lists the groups with links to them.'
+          : 'Evaluates a query over a recent window and fires while its value meets the condition.',
       )}
 
-      <fieldset className="flex flex-col gap-2">
-        <legend className="mb-2 text-sm font-medium">Condition</legend>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm text-muted-foreground">Fire when the value is</span>
-          <select
-            aria-label="Operator"
-            value={form.operator}
-            onChange={(e) => set('operator', e.target.value as AlertOperator)}
-            className={`${selectClass} w-20 font-mono`}
-          >
-            {alertOperators.map((op) => (
-              <option key={op} value={op}>
-                {op}
-              </option>
-            ))}
-          </select>
-          <Input
-            aria-label="Threshold"
-            inputMode="decimal"
-            value={form.threshold}
-            onChange={(e) => set('threshold', e.target.value)}
-            className="w-28 tabular-nums"
-            aria-invalid={!!errors.threshold}
-            aria-describedby={errors.threshold ? errorId('threshold') : undefined}
-          />
-          <span className="text-sm text-muted-foreground">over the last</span>
-          <Input
-            aria-label="Window"
-            value={form.window}
-            onChange={(e) => set('window', e.target.value)}
-            className="w-24 font-mono"
-            autoComplete="off"
-            aria-invalid={!!errors.window}
-            aria-describedby={errors.window ? errorId('window') : undefined}
-          />
+      {form.kind === 'errorGroups' ? (
+        <div className="flex flex-wrap gap-6">
+          {field(
+            'service',
+            'Service',
+            <Input
+              id={`${id}-service`}
+              value={form.service}
+              onChange={(e) => set('service', e.target.value)}
+              className="w-56"
+              autoComplete="off"
+              aria-invalid={!!errors.service}
+              aria-describedby={describedBy('service', true)}
+            />,
+            'Optional: only groups seen in this service.',
+          )}
+          {field(
+            'environment',
+            'Environment',
+            <Input
+              id={`${id}-environment`}
+              value={form.environment}
+              onChange={(e) => set('environment', e.target.value)}
+              className="w-56"
+              autoComplete="off"
+              aria-invalid={!!errors.environment}
+              aria-describedby={describedBy('environment', true)}
+            />,
+            'Optional: only groups seen in this environment.',
+          )}
         </div>
-        {fieldError('operator')}
-        {fieldError('threshold')}
-        {fieldError('window')}
-      </fieldset>
+      ) : (
+        <>
+        {field(
+          'query',
+          'Query',
+          <Textarea
+            id={`${id}-query`}
+            value={form.query}
+            onChange={(e) => set('query', e.target.value)}
+            spellCheck={false}
+            className="min-h-10 font-mono"
+            aria-invalid={!!errors.query}
+            aria-describedby={describedBy('query', true)}
+          />,
+          <>
+            A filter counts the events it matches (<code className="font-mono">@Level = 'Error'</code>). For another
+            number, use one aggregate (<code className="font-mono">select avg(Elapsed) where @Service = 'api'</code>).
+            Add <code className="font-mono">group by @Service</code> to check each service on its own: each group fires,
+            resolves and notifies separately, and at most a server-set number of groups (100 by default) is checked, those
+            furthest past the threshold first.
+          </>,
+        )}
+
+        <fieldset className="flex flex-col gap-2">
+          <legend className="mb-2 text-sm font-medium">Condition</legend>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-muted-foreground">Fire when the value is</span>
+            <select
+              aria-label="Operator"
+              value={form.operator}
+              onChange={(e) => set('operator', e.target.value as AlertOperator)}
+              className={`${selectClass} w-20 font-mono`}
+            >
+              {alertOperators.map((op) => (
+                <option key={op} value={op}>
+                  {op}
+                </option>
+              ))}
+            </select>
+            <Input
+              aria-label="Threshold"
+              inputMode="decimal"
+              value={form.threshold}
+              onChange={(e) => set('threshold', e.target.value)}
+              className="w-28 tabular-nums"
+              aria-invalid={!!errors.threshold}
+              aria-describedby={errors.threshold ? errorId('threshold') : undefined}
+            />
+            <span className="text-sm text-muted-foreground">over the last</span>
+            <Input
+              aria-label="Window"
+              value={form.window}
+              onChange={(e) => set('window', e.target.value)}
+              className="w-24 font-mono"
+              autoComplete="off"
+              aria-invalid={!!errors.window}
+              aria-describedby={errors.window ? errorId('window') : undefined}
+            />
+          </div>
+          {fieldError('operator')}
+          {fieldError('threshold')}
+          {fieldError('window')}
+        </fieldset>
+        </>
+      )}
 
       <div className="flex flex-wrap gap-6">
         {field('interval', 'Check every', durationInput('interval'), 'At least 10s.')}
-        {field(
-          'suppressFor',
-          'Suppress for',
-          durationInput('suppressFor'),
-          'After a firing notification, wait this long before another (a reminder if still firing). 0s: once per firing.',
-        )}
+        {form.kind !== 'errorGroups' &&
+          field(
+            'suppressFor',
+            'Suppress for',
+            durationInput('suppressFor'),
+            'After a firing notification, wait this long before another (a reminder if still firing). 0s: once per firing.',
+          )}
       </div>
 
-      <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('signalIds', true)}>
-        <legend className="mb-2 text-sm font-medium">Signals</legend>
-        {missingSignals.length > 0 && (
-          <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
-            <span>
-              {missingSignals.length === 1 ? '1 chosen signal no longer exists.' : `${missingSignals.length} chosen signals no longer exist.`}
-            </span>
-            <Button type="button" variant="outline" size="sm" onClick={removeMissingSignals}>
-              Remove {missingSignals.length === 1 ? 'it' : 'them'}
-            </Button>
-          </div>
-        )}
-        {signalsFailed && form.signalIds.length === 0 ? (
-          <p className="text-sm text-muted-foreground">Couldn’t load signals.</p>
-        ) : signals === undefined ? (
-          <p className="text-sm text-muted-foreground">{signalsFailed ? 'Couldn’t load signals; the rule keeps its signals.' : 'Loading signals…'}</p>
-        ) : signals.length === 0 ? (
-          <p id={`${id}-signalIds-hint`} className="text-sm text-muted-foreground">
-            No signals yet. Save filters as signals on the Events page to narrow rules by them.
-          </p>
-        ) : (
-          <>
-            <SignalChecklist signals={signals} selected={form.signalIds} onChange={(ids) => set('signalIds', ids)} label="Narrow by signals" />
+      {form.kind !== 'errorGroups' && (
+        <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('signalIds', true)}>
+          <legend className="mb-2 text-sm font-medium">Signals</legend>
+          {missingSignals.length > 0 && (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+              <span>
+                {missingSignals.length === 1 ? '1 chosen signal no longer exists.' : `${missingSignals.length} chosen signals no longer exist.`}
+              </span>
+              <Button type="button" variant="outline" size="sm" onClick={removeMissingSignals}>
+                Remove {missingSignals.length === 1 ? 'it' : 'them'}
+              </Button>
+            </div>
+          )}
+          {signalsFailed && form.signalIds.length === 0 ? (
+            <p className="text-sm text-muted-foreground">Couldn’t load signals.</p>
+          ) : signals === undefined ? (
+            <p className="text-sm text-muted-foreground">{signalsFailed ? 'Couldn’t load signals; the rule keeps its signals.' : 'Loading signals…'}</p>
+          ) : signals.length === 0 ? (
             <p id={`${id}-signalIds-hint`} className="text-sm text-muted-foreground">
-              Narrows the query: any checked signal of a group, and every group. Editing a signal changes the rules that use it.
+              No signals yet. Save filters as signals on the Events page to narrow rules by them.
             </p>
-          </>
-        )}
-        {fieldError('signalIds')}
-      </fieldset>
+          ) : (
+            <>
+              <SignalChecklist signals={signals} selected={form.signalIds} onChange={(ids) => set('signalIds', ids)} label="Narrow by signals" />
+              <p id={`${id}-signalIds-hint`} className="text-sm text-muted-foreground">
+                Narrows the query: any checked signal of a group, and every group. Editing a signal changes the rules that use it.
+              </p>
+            </>
+          )}
+          {fieldError('signalIds')}
+        </fieldset>
+      )}
 
       <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('channelIds', true)}>
         <legend className="mb-2 text-sm font-medium">Notify</legend>

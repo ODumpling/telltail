@@ -1501,7 +1501,19 @@ export type AlertRuleInput = {
   channelIds: number[]
   /** Signals that narrow the query (OR within a group, AND across groups); a signal in use can't be deleted. */
   signalIds: number[]
+  /**
+   * `query` (the default): the query against the condition over the window. `errorGroups`: fires once for each error
+   * group that is new or regressed (ignored groups never; resolved ones when they regress), listing them; it has no
+   * query, condition, window, suppression or signals.
+   */
+  kind?: AlertRuleKind
+  /** An `errorGroups` rule: only groups with occurrences from this service. */
+  service?: string | null
+  /** An `errorGroups` rule: only groups with occurrences from this environment. */
+  environment?: string | null
 }
+
+export type AlertRuleKind = 'query' | 'errorGroups'
 
 export type AlertState = {
   status: 'ok' | 'firing'

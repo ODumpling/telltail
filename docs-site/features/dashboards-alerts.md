@@ -23,7 +23,7 @@ select count(*) where @Level >= 'Error' group by @Service
 
 ## Alerts
 
-An alert rule turns a query into one number, compares it with a threshold on a schedule, and notifies channels when the condition starts and stops holding.
+An alert rule turns a query into one number, compares it with a threshold on a schedule, and notifies channels when the condition starts and stops holding. A rule of the other kind, [new or regressed error groups](#new-or-regressed-error-groups), notifies them of errors not seen before and of resolved ones that come back.
 
 ### Rules
 
@@ -83,11 +83,22 @@ select percentile(Elapsed, 95) where @Service = 'checkout' group by `http.route`
 - **Mute** on a group (Editors) silences just that group; muting the rule silences all of them. **Remove** (Editors) forgets a group: its state, mute and deliveries, with no resolve sent (its history records `removed`); it is tracked afresh if the results have it again, and a delivery for it that is waiting to retry stops. The rule's page lists its groups with their state, value and since when; its history (200 entries shared by its groups) labels each entry with its group and can be narrowed to one.
 - The [webhook payload](#webhook-payload) carries `group`, whose `id` is stable for the group's values (`rule.id` and `group.id` together identify what fired).
 
+### New or regressed error groups
+
+A rule of the kind **New or regressed error groups** has no query, condition, window, suppression or signals: on its interval it reads the [error groups](/features/error-groups) that became new (on their first occurrence) or regressed (a resolved group occurring again) since its last check, and fires if there are any. Each group fires once, and once more for each regression; ignored groups never fire, also when new, and resolved groups only when they regress. **Service** and **Environment** (optional) narrow it to groups with occurrences from them.
+
+- One notification per check lists the groups (title, `new` or `regressed`, and a link to the group's page), at most 50, with how many were found; its value is that count. Its link opens the one group, or the Errors page (of the rule's service) when there are several.
+- There are no reminders and no resolve notification: the rule shows **Firing** after a check that found groups and **OK** after one that found none.
+- A check reads up to 30 seconds before it runs, so a group recorded at that moment is read by the next check. A check that couldn't deliver to any channel reads the same groups again next time, with any new ones; when some channels got it, the others aren't sent it again. Muted, or without channels, the groups are recorded in the history and passed over.
+- A rule made (or turned into this kind) reads from then on: groups that appeared before don't fire.
+
+A query rule on `@ErrorGroup` (`select count(*) where has(@ErrorGroup) group by @ErrorGroup`) counts occurrences per group but doesn't know a group's status: it fires for resolved and ignored groups too, and can't tell a new group from an old one.
+
 **Test** sends a test notification to a rule's channels, or to one channel.
 
 Everyone can see rules, their state and history; Editors and Admins create, edit, mute, delete and test them. Delivery error details (which can echo a channel URL) are shown to Editors and Admins only.
 
-Set `Alerts:PublicUrl` to the address users reach TellTail at, and notifications link to the Events page filtered by the rule's query, signals and window.
+Set `Alerts:PublicUrl` to the address users reach TellTail at, and notifications link to the Events page filtered by the rule's query, signals and window (an error-group rule's, to the Errors page and each group's page).
 
 ## Channels
 
@@ -121,9 +132,12 @@ Teams cards are markdown: formatting characters in rule titles and queries (`*`,
   "rule": {
     "id": 7,
     "title": "Checkout errors",
+    "kind": "query",
     "query": "@Level >= 'Error'",
     "condition": "count(*) > 10 in 5m",
-    "signals": [{ "id": 3, "title": "Checkout", "group": "Service", "filter": "@Service = 'checkout'" }]
+    "signals": [{ "id": 3, "title": "Checkout", "group": "Service", "filter": "@Service = 'checkout'" }],
+    "service": null,
+    "environment": null
   },
   "group": { "id": "9f0c2b6e4d1a7c35e8b2f4a6d0c9e1b3", "name": "@Service = checkout", "values": { "@Service": "checkout" }, "shortened": [] },
   "value": 12,
@@ -132,11 +146,13 @@ Teams cards are markdown: formatting characters in rule titles and queries (`*`,
   "window": "5m",
   "firingSince": "2026-12-03T12:00:00+00:00",
   "at": "2026-12-03T12:00:00+00:00",
-  "url": "https://logs.example.com/events?filter=..."
+  "url": "https://logs.example.com/events?filter=...",
+  "errorGroups": null,
+  "errorGroupsFound": null
 }
 ```
 
-`status` is `firing`, `resolved` or `test`; `rule.signals` lists the signals narrowing the query (empty for none); `group` is the group of a [grouped rule](#grouped-rules) (`id`: stable for its values; `name`; `values`: each group key and its value, null when missing; `shortened`: the keys whose value in `values` was cut short, as very long values are, so it stands for a longer one), null otherwise; `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
+`status` is `firing`, `resolved` or `test`; `rule.signals` lists the signals narrowing the query (empty for none); `group` is the group of a [grouped rule](#grouped-rules) (`id`: stable for its values; `name`; `values`: each group key and its value, null when missing; `shortened`: the keys whose value in `values` was cut short, as very long values are, so it stands for a longer one), null otherwise; `url` is null without `Alerts:PublicUrl`. `rule.kind` is `query` or `errorGroups`; for an [error-group rule](#new-or-regressed-error-groups), `rule.service` and `rule.environment` are its filters (null for none), `errorGroups` lists the groups found (`fingerprint`, `title`, `status`: `new` or `regressed`, `url`: the group's page, null without `Alerts:PublicUrl`), at most 50, and `errorGroupsFound` counts them all; both are null for a query rule (an empty list for a test). Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
 
 ```python
 import hmac, hashlib, time
@@ -181,6 +197,7 @@ Paging and issue channels take a title and a body template; leave them empty for
 | `{{firingSince}}`, `{{at}}` | When the firing started (empty for a test) and when the rule was evaluated, as `2026-12-03 12:00:00 UTC` |
 | `{{link}}` | The Events page for the rule's events; empty without `Alerts:PublicUrl` |
 | `{{signals}}` | The signals narrowing the query, in words; empty for none |
+| `{{errorGroups}}` | An [error-group rule](#new-or-regressed-error-groups)'s groups, on the lines after it: `- title (new): link` each (the fingerprint instead of the link without `Alerts:PublicUrl`), then how many more were found; empty for other rules. Titles are escaped as other values are; links are inserted as they are |
 
 The default title is `{{summary}}` for paging channels and `[{{status}}] {{title}}` for issue channels; the default body is:
 
@@ -192,6 +209,7 @@ Group: {{group.name}}
 Firing since: {{firingSince}}
 Signals: {{signals}}
 Query: {{rule.query}}
+Error groups: {{errorGroups}}
 Events: {{link}}
 ```
 
