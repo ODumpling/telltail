@@ -120,9 +120,14 @@ public sealed partial class ClickHouseEventStore : IErrorGroupQuery
             parameters.AddParameter("environment", environment);
         }
 
-        if (fingerprints is not null)
+        if (fingerprints is { Count: 0 })
         {
-            conditions.Add("has({fingerprints:Array(String)}, assumeNotNull(error_group))");
+            conditions.Add("0");
+        }
+        else if (fingerprints is not null)
+        {
+            // IN, on the column itself, so its bloom filter index skips granules without them.
+            conditions.Add("error_group IN {fingerprints:Array(String)}");
             parameters.AddParameter("fingerprints", fingerprints.ToArray());
         }
 
