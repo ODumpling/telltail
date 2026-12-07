@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { CircleAlert, ScrollText } from 'lucide-react'
+import { CircleAlert, Flame, ScrollText } from 'lucide-react'
 import { ExplainWithAssistant } from '@/components/assistant'
 import { LevelBadge } from '@/components/level-badge'
 import { Badge } from '@/components/ui/badge'
@@ -25,6 +25,7 @@ import {
   type Waterfall,
   type WaterfallRow,
 } from '@/lib/trace'
+import { profileSearch } from '@/lib/profiles'
 
 // Distinct hues for up to eight services; more wrap around.
 const serviceColors = [
@@ -313,6 +314,7 @@ function SpanDetails({ span, logs }: { span: Span; logs: TraceLogs }) {
     return `${us < 0 ? '−' : '+'}${formatDuration(Math.abs(us) * 1000)}`
   }
   const spanLogs = logs.bySpan.get(span.spanId) ?? []
+  const profile = profileSearch(span)
   return (
     <aside aria-label="Span details" className="min-h-0 overflow-y-auto rounded-md border p-4 text-sm">
       <h2 className="font-semibold break-words">{span.name}</h2>
@@ -336,6 +338,12 @@ function SpanDetails({ span, logs }: { span: Span; logs: TraceLogs }) {
           {span.parentSpanId ?? '—'}
         </Field>
       </dl>
+      {profile && (
+        <Link to="/profiles" search={profile} className={`mt-3 inline-flex items-center gap-1.5 text-xs ${linkClass}`}>
+          <Flame className="size-3.5" aria-hidden />
+          View profile
+        </Link>
+      )}
       <section aria-label="Span logs" className="mt-4">
         <div className="mb-1.5 flex items-baseline justify-between gap-2">
           <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Logs</h3>

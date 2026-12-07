@@ -9,12 +9,13 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Options;
 using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
+using OpenTelemetry.Proto.Collector.Profiles.V1Development;
 using OpenTelemetry.Proto.Collector.Trace.V1;
 
 namespace TellTail.Server;
 
 /// <summary>
-/// OTLP/gRPC ingest: the logs, trace and metrics <c>Export</c> methods on their own HTTP/2 listener (<see cref="IngestOptions.OtlpGrpcUrl"/>),
+/// OTLP/gRPC ingest: the logs, trace, metrics and profiles <c>Export</c> methods on their own HTTP/2 listener (<see cref="IngestOptions.OtlpGrpcUrl"/>),
 /// sharing the mapping, API key auth (the same headers, sent as gRPC metadata) and limits with OTLP/HTTP.
 /// </summary>
 /// <remarks>
@@ -32,6 +33,9 @@ public static class OtlpGrpc
 
     public static readonly Method<ExportMetricsServiceRequest, ExportMetricsServiceResponse> ExportMetrics =
         Export(ExportMetricsServiceRequest.Descriptor, ExportMetricsServiceRequest.Parser, ExportMetricsServiceResponse.Parser);
+
+    public static readonly Method<ExportProfilesServiceRequest, ExportProfilesServiceResponse> ExportProfiles =
+        Export(ExportProfilesServiceRequest.Descriptor, ExportProfilesServiceRequest.Parser, ExportProfilesServiceResponse.Parser);
 
     public static WebApplicationBuilder AddOtlpGrpc(this WebApplicationBuilder builder)
     {
@@ -305,6 +309,12 @@ public sealed class OtlpGrpcService
         return response ?? throw Error(failure!);
     }
 
+    private static async Task<ExportProfilesServiceResponse> ExportProfilesAsync(ExportProfilesServiceRequest request, ServerCallContext call)
+    {
+        var (response, failure) = await OtlpEndpoints.ExportProfilesAsync(call.GetHttpContext(), request, call.CancellationToken);
+        return response ?? throw Error(failure!);
+    }
+
     private static RpcException Error(StoreFailure failure) => new(new Status(
         failure.StatusCode switch
         {
@@ -322,6 +332,7 @@ public sealed class OtlpGrpcService
             context.AddUnaryMethod(OtlpGrpc.ExportLogs, [], (_, request, call) => ExportLogsAsync(request, call));
             context.AddUnaryMethod(OtlpGrpc.ExportTraces, [], (_, request, call) => ExportTracesAsync(request, call));
             context.AddUnaryMethod(OtlpGrpc.ExportMetrics, [], (_, request, call) => ExportMetricsAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.ExportProfiles, [], (_, request, call) => ExportProfilesAsync(request, call));
         }
     }
 }

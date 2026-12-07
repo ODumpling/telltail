@@ -12,7 +12,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Postgres
 {
     [DbContext(typeof(PostgresMetadataDbContext))]
-    [Migration("20261207200902_AssistantSettings")]
+    [Migration("20261207203810_AssistantSettings")]
     partial class AssistantSettings
     {
         /// <inheritdoc />
@@ -1338,6 +1338,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasColumnType("integer");
 
                     b.Property<int?>("MetricsDays")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("ProfilesDays")
                         .HasColumnType("integer");
 
                     b.Property<int?>("SpansDays")

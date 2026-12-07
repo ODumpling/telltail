@@ -21,6 +21,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:DataPath` | `data` | Data folder; relative paths resolve against the content root (the app folder for services). The Docker image sets `/data`, the Linux service `/var/lib/telltail`, the Windows service `C:\ProgramData\TellTail` |
 | `Storage:Seal:Interval` | `00:15:00` | Seal the hot table into a Parquet segment once its oldest unsealed row has waited this long (embedded store) |
 | `Storage:Seal:MaxRows` | `1000000` | ... or once the hot table holds this many rows |
+| `Storage:Seal:MaxProfileStackBytes` | `1073741824` | ... and profile samples also once their stacks' sizes (names' UTF-8 bytes plus 32 a frame) add up to this many bytes (1 GiB): a seal sorts the whole hot table, so sealing 1 GiB of stacks can take a few GB of memory; lower it on hosts with little RAM. Values of 0 or less count as 1 (a seal at every check, about each second, while there are hot profile samples), as `MaxRows` does |
 | `Storage:Retention:Interval` | `01:00:00` | Time between [retention](/operations/retention) passes (one also runs at startup) |
 | `Storage:Compaction:Enabled` | `true` | Merge small segments of a finished UTC hour, then of a finished UTC day, in the background (embedded store; leader node only in scaled mode) |
 | `Storage:Compaction:Interval` | `00:10:00` | Time between compaction passes (one also runs at startup) |

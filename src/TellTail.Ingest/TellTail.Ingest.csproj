@@ -12,6 +12,8 @@
   <ItemGroup>
     <!-- Vendored OTLP protos (see Otlp/Protos/README.md); messages only, gRPC services are generated where they are hosted. -->
     <Protobuf Include="Otlp\Protos\**\*.proto" ProtoRoot="Otlp\Protos" GrpcServices="None" />
+    <!-- Vendored pprof profile.proto (see Pprof/Protos/README.md). -->
+    <Protobuf Include="Pprof\Protos\*.proto" ProtoRoot="Pprof\Protos" GrpcServices="None" />
   </ItemGroup>
 
 </Project>

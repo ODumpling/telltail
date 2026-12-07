@@ -188,6 +188,29 @@ describe('Trace page', () => {
     })
   })
 
+  it('links a slow span to its service’s profiles while it ran, and not a fast one', async () => {
+    const slow = span({ spanId: '00f067aa0ba902b7', name: 'render', start: '2026-12-03T12:00:00.000250Z', durationNs: 40_000_000 })
+    const fast = span({ spanId: '00f067aa0ba902b8', parentSpanId: slow.spanId, name: 'cache get', durationNs: 2_000_000 })
+    stubApi(() => Response.json({ traceId, spans: [slow, fast], truncated: false }))
+    const user = userEvent.setup()
+    const { router } = renderApp(`/traces/${traceId}`)
+
+    const details = await screen.findByRole('complementary', { name: 'Span details' })
+    await user.click(within(screen.getByRole('list', { name: 'Spans' })).getByRole('button', { name: /^cache get/ }))
+    expect(within(details).queryByRole('link', { name: 'View profile' })).not.toBeInTheDocument()
+    await user.click(within(screen.getByRole('list', { name: 'Spans' })).getByRole('button', { name: /^render/ }))
+    await user.click(within(details).getByRole('link', { name: 'View profile' }))
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/profiles'))
+    expect(router.state.location.search).toMatchObject({
+      service: 'checkout',
+      traceId,
+      spanId: '00f067aa0ba902b7',
+      from: '2026-12-03T12:00:00.000Z',
+      to: '2026-12-03T12:00:00.041Z',
+    })
+  })
+
   it('shows the server’s reason when loading the trace hits a limit', async () => {
     stubApi(() => Response.json({ title: 'Query timed out', detail: 'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.', code: 'query_timeout' }, { status: 503 }))
 

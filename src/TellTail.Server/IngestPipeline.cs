@@ -2,6 +2,7 @@ using Microsoft.Extensions.Options;
 using System.Globalization;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Ingest.Pipelines;
 
@@ -9,7 +10,7 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Ingest endpoints → bounded <see cref="IngestQueue"/> → <see cref="BatchWriter"/> → <see cref="IEventStore"/> /
-/// <see cref="ISpanStore"/> / <see cref="IMetricStore"/>.
+/// <see cref="ISpanStore"/> / <see cref="IMetricStore"/> / <see cref="IProfileStore"/>.
 /// </summary>
 public static class IngestPipeline
 {
@@ -142,6 +143,23 @@ public static class IngestPipeline
 
         var redacted = (await http.RedactorAsync(cancellationToken)).Apply(points);
         return await http.TryStoreAsync(queue => (queue.TryEnqueue(redacted, out var committed), committed), "data points", cancellationToken);
+    }
+
+    /// <summary>
+    /// <see cref="TryStoreAsync(HttpContext, IReadOnlyList{LogEvent}, CancellationToken)"/> for profile samples (redaction
+    /// applies to their labels and resource); rows that redaction makes the same are merged (<see cref="ProfileSample.Merge"/>).
+    /// </summary>
+    public static async Task<StoreFailure?> TryStoreAsync(
+        this HttpContext http, IReadOnlyList<ProfileSample> samples, CancellationToken cancellationToken)
+    {
+        if (samples.Count == 0)
+        {
+            return null;
+        }
+
+        var redacted = (await http.RedactorAsync(cancellationToken)).Apply(samples);
+        var rows = ReferenceEquals(redacted, samples) ? samples : ProfileSample.Merge(redacted);
+        return await http.TryStoreAsync(queue => (queue.TryEnqueue(rows, out var committed), committed), "profile samples", cancellationToken);
     }
 
     private static ValueTask<Ingest.Redaction.Redactor> RedactorAsync(this HttpContext http, CancellationToken cancellationToken) =>

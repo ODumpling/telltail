@@ -3,8 +3,8 @@ using TellTail.Core.Storage;
 
 namespace TellTail.Storage.Embedded;
 
-// Retention: drop whole segments whose newest row is older than their signal's cutoff (events, spans and metric data
-// points each have their own catalog and cutoff; all are deleted in one transaction). Per-filter event rules rewrite the
+// Retention: drop whole segments whose newest row is older than their signal's cutoff (events, spans, metric data
+// points and profile samples each have their own catalog and cutoff; all are deleted in one transaction). Per-filter event rules rewrite the
 // segments holding expired events instead (DuckDbEventStore.Rewrite.cs).
 //
 // Catalog first, file second. Deleting the catalog rows is the switch point: queries that start after
@@ -44,8 +44,9 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Deletes every event segment whose newest event is older than every age the policy could keep it for (the events
-    /// age and each rule's), every span segment whose newest span started before <c>now - policy.Spans</c>, and every
-    /// metric segment whose newest data point is older than <c>now - policy.Metrics</c>,
+    /// age and each rule's), every span segment whose newest span started before <c>now - policy.Spans</c>, every
+    /// metric segment whose newest data point is older than <c>now - policy.Metrics</c>, and every
+    /// profile segment whose newest profile started before <c>now - policy.Profiles</c>,
     /// catalog row and file. A segment holding any newer row is kept whole, unless the policy has event rules: then each
     /// segment holding events a rule (or the events age) has expired is rewritten without them.
     /// </summary>
@@ -57,7 +58,8 @@ public sealed partial class DuckDbEventStore
         DateTimeOffset? eventsDropBefore = policy.LongestEventAge is { } longest ? now - longest : null;
         DateTimeOffset? spansCutoff = policy.Spans is { } spansAge ? now - spansAge : null;
         DateTimeOffset? metricsCutoff = policy.Metrics is { } metricsAge ? now - metricsAge : null;
-        if (eventsDropBefore is null && spansCutoff is null && metricsCutoff is null && policy.EventRules.Count == 0)
+        DateTimeOffset? profilesCutoff = policy.Profiles is { } profilesAge ? now - profilesAge : null;
+        if (eventsDropBefore is null && spansCutoff is null && metricsCutoff is null && profilesCutoff is null && policy.EventRules.Count == 0)
         {
             return RetentionResult.Nothing;
         }
@@ -70,13 +72,15 @@ public sealed partial class DuckDbEventStore
                 return RetentionResult.PausedResult;
             }
 
-            var expired = await DeleteExpiredSegmentsAsync(eventsDropBefore, spansCutoff, metricsCutoff, cancellationToken);
+            var expired = await DeleteExpiredSegmentsAsync(eventsDropBefore, spansCutoff, metricsCutoff, profilesCutoff, cancellationToken);
             var result = new RetentionResult(
                 eventsCutoff, expired.Count, expired.Sum(s => s.Rows), expired.Sum(s => s.Bytes), spansCutoff)
             {
                 SpansDeleted = expired.Where(s => s.Signal == SpanSignal).Sum(s => s.Rows),
                 MetricPointsDeleted = expired.Where(s => s.Signal == MetricSignal).Sum(s => s.Rows),
                 MetricsCutoff = metricsCutoff,
+                ProfileSamplesDeleted = expired.Where(s => s.Signal == ProfileSignal).Sum(s => s.Rows),
+                ProfilesCutoff = profilesCutoff,
             };
             if (policy.EventRules.Count == 0)
             {
@@ -103,7 +107,8 @@ public sealed partial class DuckDbEventStore
     }
 
     private async Task<List<(Signal Signal, long Rows, long Bytes)>> DeleteExpiredSegmentsAsync(
-        DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff, DateTimeOffset? metricsCutoff, CancellationToken cancellationToken)
+        DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff, DateTimeOffset? metricsCutoff, DateTimeOffset? profilesCutoff,
+        CancellationToken cancellationToken)
     {
         var expired = new List<(Signal Signal, long Rows, long Bytes)>();
         var files = new List<string>();
@@ -114,7 +119,7 @@ public sealed partial class DuckDbEventStore
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
             await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-            foreach (var (signal, cutoff) in new[] { (EventSignal, eventsCutoff), (SpanSignal, spansCutoff), (MetricSignal, metricsCutoff) })
+            foreach (var (signal, cutoff) in new[] { (EventSignal, eventsCutoff), (SpanSignal, spansCutoff), (MetricSignal, metricsCutoff), (ProfileSignal, profilesCutoff) })
             {
                 if (cutoff is null)
                 {

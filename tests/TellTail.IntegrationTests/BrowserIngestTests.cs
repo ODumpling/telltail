@@ -302,6 +302,34 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_public_key_sends_no_profiles()
+    {
+        var (_, token) = await CreatePublicKey([Page]);
+        var otlp = new ByteArrayContent(Google.Protobuf.MessageExtensions.ToByteArray(ProfileIngestTests.Request("browser")));
+        otlp.Headers.ContentType = new("application/x-protobuf");
+        var pprof = new ByteArrayContent(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "fixtures", "cpu.pb.gz")));
+        pprof.Headers.ContentType = new("application/octet-stream");
+
+        foreach (var (path, content) in new (string, HttpContent)[] { ("/v1development/profiles", otlp), ("/ingest/pprof", pprof) })
+        {
+            var response = await SendTo(path, token, content);
+            Assert.True(response.StatusCode == HttpStatusCode.Forbidden, $"{path}: {response.StatusCode}");
+            Assert.Null(Header(response, "Access-Control-Allow-Origin"));
+            var preflight = await Preflight(path, Page, "content-type");
+            Assert.NotEqual(HttpStatusCode.NoContent, preflight.StatusCode);
+            Assert.Null(Header(preflight, "Access-Control-Allow-Origin"));
+        }
+
+        var grpc = await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => OtlpGrpcTests.Invoker(_server).AsyncUnaryCall(
+            OtlpGrpc.ExportProfiles, null, new(new() { { "authorization", $"Bearer {token}" }, { "origin", Page } }, cancellationToken: Ct),
+            ProfileIngestTests.Request("browser")).ResponseAsync);
+        Assert.Equal(Grpc.Core.StatusCode.PermissionDenied, grpc.StatusCode);
+
+        var types = await _admin.GetFromJsonAsync<JsonElement>("/api/profiles/types", Ct);
+        Assert.Empty(types.GetProperty("types").EnumerateArray());
+    }
+
+    [Fact]
     public async Task A_public_key_in_the_query_string_works_too()
     {
         // As navigator.sendBeacon sends it: no headers, a text body.

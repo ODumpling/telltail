@@ -11,7 +11,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261207200858_AssistantSettings")]
+    [Migration("20261207203806_AssistantSettings")]
     partial class AssistantSettings
     {
         /// <inheritdoc />
@@ -1303,6 +1303,9 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasColumnType("INTEGER");
 
                     b.Property<int?>("MetricsDays")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("ProfilesDays")
                         .HasColumnType("INTEGER");
 
                     b.Property<int?>("SpansDays")

@@ -19,6 +19,9 @@ public sealed record RetentionPolicy(TimeSpan? Events, TimeSpan? Spans)
     /// <summary>How long metric data points are kept; <c>null</c> keeps them forever.</summary>
     public TimeSpan? Metrics { get; init; }
 
+    /// <summary>How long profile samples are kept (by the profile's start); <c>null</c> keeps them forever.</summary>
+    public TimeSpan? Profiles { get; init; }
+
     /// <summary>Per-filter event ages, in priority order.</summary>
     public IReadOnlyList<RetentionRule> EventRules { get; init; } = [];
 
@@ -30,9 +33,9 @@ public sealed record RetentionPolicy(TimeSpan? Events, TimeSpan? Spans)
 /// <summary>Events matching <paramref name="Filter"/> (a TQL filter) are kept for <paramref name="Age"/>.</summary>
 public sealed record RetentionRule(Predicate Filter, TimeSpan Age);
 
-/// <summary>What one retention pass removed (event, span and metric segments together).</summary>
+/// <summary>What one retention pass removed (event, span, metric and profile segments together).</summary>
 /// <param name="EventsCutoff">Events older than this were eligible; <c>null</c> when events are kept forever.</param>
-/// <param name="RowsDeleted">Events, spans and metric data points; <see cref="SpansDeleted"/> and <see cref="MetricPointsDeleted"/> say how many were spans and points.</param>
+/// <param name="RowsDeleted">Events, spans, metric data points and profile samples; <see cref="SpansDeleted"/>, <see cref="MetricPointsDeleted"/> and <see cref="ProfileSamplesDeleted"/> say how many were spans, points and samples.</param>
 /// <param name="SpansCutoff">Spans older than this were eligible; <c>null</c> when spans are kept forever.</param>
 /// <param name="SegmentsRewritten">Segments rewritten without their expired rows (per-filter rules).</param>
 public sealed record RetentionResult(
@@ -53,9 +56,15 @@ public sealed record RetentionResult(
     /// <summary>Metric data points older than this were eligible; <c>null</c> when they are kept forever.</summary>
     public DateTimeOffset? MetricsCutoff { get; init; }
 
+    /// <summary>Profile samples among <see cref="RowsDeleted"/>.</summary>
+    public long ProfileSamplesDeleted { get; init; }
+
+    /// <summary>Profiles started before this were eligible; <c>null</c> when they are kept forever.</summary>
+    public DateTimeOffset? ProfilesCutoff { get; init; }
+
     /// <summary>The pass was skipped; see <see cref="PausedResult"/>.</summary>
     public bool Paused { get; init; }
 
     /// <summary>Events among <see cref="RowsDeleted"/>.</summary>
-    public long EventsDeleted => RowsDeleted - SpansDeleted - MetricPointsDeleted;
+    public long EventsDeleted => RowsDeleted - SpansDeleted - MetricPointsDeleted - ProfileSamplesDeleted;
 }
