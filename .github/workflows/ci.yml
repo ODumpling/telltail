@@ -200,7 +200,7 @@ jobs:
           load: true
           tags: telltail:ci-arm64
           cache-from: type=gha,scope=arm64
-          cache-to: type=gha,mode=max,scope=arm64
+          cache-to: type=gha,mode=min,scope=arm64
 
       - name: Check arm64 native libraries
         run: |

@@ -214,6 +214,12 @@ internal sealed partial class S3BucketReader(
     /// <summary>For the health check: the last object given up, until an object is next read to its end.</summary>
     private string? _gaveUp;
 
+    /// <summary>
+    /// Whether <see cref="_gaveUp"/> was set from the saved progress: once a term, by its first poll that lists the bucket,
+    /// so a restart or a new leader is still degraded by an object given up before it (and once cleared, it stays so).
+    /// </summary>
+    private bool _gaveUpRestored;
+
     /// <summary>The input's saved state: when it starts from, and the objects read, part-way read or failing.</summary>
     private sealed record State(DateTimeOffset? Since, Dictionary<string, S3InputObject> Objects);
 
@@ -274,6 +280,7 @@ internal sealed partial class S3BucketReader(
         var listed = new HashSet<string>(StringComparer.Ordinal);
         var waiting = 0;
         var now = time.GetUtcNow();
+        S3InputObject? lastGivenUp = null;
         try
         {
             await foreach (var item in store.ListAsync(options.PrefixOrEmpty, cancellationToken))
@@ -289,6 +296,10 @@ internal sealed partial class S3BucketReader(
                 if (read is { Completed: true })
                 {
                     done.Add(item);
+                    if (read.Unreadable && (lastGivenUp is null || read.UpdatedAt > lastGivenUp.UpdatedAt))
+                    {
+                        lastGivenUp = read;
+                    }
                 }
                 else if (read?.RetryAt is { } retryAt && retryAt > now)
                 {
@@ -305,6 +316,17 @@ internal sealed partial class S3BucketReader(
         {
             metrics.Failed(_name, "list");
             throw new S3PollException($"Listing the bucket failed: {ex.Message}", ex);
+        }
+
+        if (!_gaveUpRestored)
+        {
+            _gaveUpRestored = true;
+            if (lastGivenUp is { } given)
+            {
+                // Saved as the give-up said it, with the key (a download's failure) or without (a corrupt or too large object).
+                var error = given.Error ?? "Can't be read.";
+                _gaveUp ??= $"{(error.Contains(given.Key, StringComparison.Ordinal) ? error : $"{given.Key}: {error}")} Given up until it changes.";
+            }
         }
 
         await ForgetUnlistedAsync(state, listed, cancellationToken);
@@ -621,10 +643,12 @@ internal sealed partial class S3BucketReader(
 
     /// <summary>
     /// For the health check: an object was given up. Its poll is degraded whatever is read after it in that poll
-    /// (<see cref="_objectError"/>), and the polls after it too until another object is read to its end (<see cref="_gaveUp"/>).
+    /// (<see cref="_objectError"/>), and the polls after it too until another object is read to its end (<see cref="_gaveUp"/>,
+    /// set again from the saved progress by a restart or a new leader).
     /// </summary>
     private void GaveUp(string error)
     {
+        // Also when the give-up save changed nothing (another leader finished the object first): degraded until another is read.
         _gaveUp = error;
         _objectError ??= error;
     }

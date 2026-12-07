@@ -278,6 +278,32 @@ public sealed class S3InputTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task An_object_given_up_before_a_restart_shows_in_health_until_another_is_read()
+    {
+        _bucket.Put("app/bad.gz", Encoding.UTF8.GetBytes("not gzip at all"));
+        var server = Start(new Dictionary<string, string>());
+        await Reader(server, ReaderOptions(), new RecordingSink()).PollAsync(_bucket, Ct, Ct);
+        Assert.True(Assert.Single(await ObjectsAsync(server)).Unreadable);
+
+        // A new term (a restart or a new leader) on the same database: its first poll is degraded by it.
+        var status = new InputStatus("s3", "archive");
+        using var term = new CancellationTokenSource();
+        var run = Reader(server, ReaderOptions(pollInterval: TimeSpan.FromMilliseconds(100)), new RecordingSink(), status).RunAsync(term.Token);
+        await Until(() => status.LastError is not null || status.LastSuccessAt is not null);
+        Assert.Null(status.LastSuccessAt);
+        Assert.Contains("app/bad.gz: Not gzip, or corrupt. Given up until it changes.", status.LastError, StringComparison.Ordinal);
+
+        // Another object read to its end: healthy, and still so the poll after (not degraded again by the saved row).
+        _bucket.Put("app/good.json", Lines("good"));
+        await Until(() => status.LastSuccessAt is not null);
+        var healthy = status.LastSuccessAt;
+        await Until(() => status.LastSuccessAt > healthy);
+        Assert.Null(status.LastError);
+        await term.CancelAsync();
+        await run;
+    }
+
+    [Fact]
     public async Task A_row_resumed_uncompressed_and_then_read_as_gzip_completes_once()
     {
         // Lines 1 to 3, the first stored before by an uncompressed read (to byte 5) at the same ETag.

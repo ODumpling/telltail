@@ -269,6 +269,9 @@ public sealed class InputPayloadTests
                 // a/x.log and b/x.log would both be moved to archive/x.log.
                 new S3BucketOptions { Name = "move-a", Bucket = "arch", Prefix = "a/", AfterRead = S3AfterRead.Move, MoveToPrefix = "archive/" },
                 new S3BucketOptions { Name = "move-b", Bucket = "arch", Prefix = "b/", AfterRead = S3AfterRead.Move, MoveToPrefix = "archive/" },
+
+                // The AWS European Sovereign Cloud (amazonaws.eu) is AWS too: refused rather than missed.
+                new S3BucketOptions { Name = "aws-eu", Bucket = "shared", Prefix = "a/", ServiceUrl = "https://s3.eusc-de-east-1.amazonaws.eu" },
             ],
         };
 
@@ -283,6 +286,8 @@ public sealed class InputPayloadTests
                 "Ingest:S3:Buckets:9:Prefix 'x/' overlaps the prefix 'x/' of input 'norm-a' on the same bucket: both would read (and store) the same objects.",
                 "Ingest:S3:Buckets:11:Prefix 'a/' overlaps the prefix 'a/' of input 'aws-a' on the same bucket: both would read (and store) the same objects.",
                 "Ingest:S3:Buckets:13:MoveToPrefix 'archive/' overlaps the MoveToPrefix 'archive/' of input 'move-a' on the same bucket (one starts with the other): objects moved by both could get the same key, one overwriting the other.",
+                "Ingest:S3:Buckets:14:Prefix 'a/' overlaps the prefix 'a/' of input 'aws-a' on the same bucket: both would read (and store) the same objects.",
+                "Ingest:S3:Buckets:14:Prefix 'a/' overlaps the prefix 'a/' of input 'aws-b' on the same bucket: both would read (and store) the same objects.",
             ],
             result.Failures);
     }

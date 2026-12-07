@@ -126,14 +126,17 @@ public sealed class S3BucketOptions
 
     /// <summary>
     /// Where the bucket is, for telling two inputs on one bucket apart: the normalised service URL and the bucket. Any AWS
-    /// endpoint (a host under <c>amazonaws.com</c>, as <c>https://s3.eu-west-1.amazonaws.com</c>) is AWS, as unset is: a
-    /// bucket name is AWS-wide, whatever the region or endpoint it is reached by.
+    /// endpoint (a host under <c>amazonaws.com</c>, as <c>https://s3.eu-west-1.amazonaws.com</c>, <c>amazonaws.com.cn</c> or
+    /// <c>amazonaws.eu</c>) is AWS, as unset is: a bucket name is partition-wide, whatever the region or endpoint it is reached
+    /// by, and counting the partitions as one can only refuse more.
     /// </summary>
     internal (string Endpoint, string Bucket) Location => (IsAws(Endpoint) ? "" : Endpoint, Bucket?.Trim() ?? "");
 
     private static bool IsAws(string endpoint) =>
         Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
-        && (uri.Host.EndsWith(".amazonaws.com", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".amazonaws.com.cn", StringComparison.OrdinalIgnoreCase));
+        && (uri.Host.EndsWith(".amazonaws.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.EndsWith(".amazonaws.com.cn", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.EndsWith(".amazonaws.eu", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// A service URL as saved and compared, so writing it another way (the scheme's or host's case, the default port, a
