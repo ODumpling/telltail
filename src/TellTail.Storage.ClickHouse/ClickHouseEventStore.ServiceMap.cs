@@ -19,6 +19,12 @@ public sealed partial class ClickHouseEventStore
     // window in memory.
     private const long SpillBytes = 512L * 1024 * 1024;
 
+    private static Dictionary<string, object> SpillSettings() => new()
+    {
+        ["max_bytes_before_external_group_by"] = SpillBytes,
+        ["max_bytes_before_external_sort"] = SpillBytes,
+    };
+
     /// <inheritdoc />
     /// <remarks>
     /// Each span once (the first copy, as <see cref="GetTraceAsync"/>: a GROUP BY rather than a sort). Instead of joining
@@ -109,7 +115,6 @@ public sealed partial class ClickHouseEventStore
             GROUP BY is_edge, edge_source, call_target, call_kind
             ORDER BY is_edge, requests DESC, call_kind, call_target NULLS FIRST, edge_source NULLS FIRST
             LIMIT {{query.Limit + 1}} BY is_edge
-            SETTINGS max_bytes_before_external_group_by = {{SpillBytes}}, max_bytes_before_external_sort = {{SpillBytes}}
             """;
 
         return await ReadAsync(sql, parameters, async reader =>
@@ -135,6 +140,6 @@ public sealed partial class ClickHouseEventStore
             }
 
             return ServiceMap.Create(nodes, edges, query.Limit);
-        }, cancellationToken);
+        }, cancellationToken, settings: SpillSettings());
     }
 }

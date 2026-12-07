@@ -435,11 +435,13 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// connection may drop), the server is told to stop the query through <paramref name="killer"/> (a client whose own
     /// timeout leaves the kill time): dropping the HTTP request alone leaves it running. A <paramref name="client"/> on
     /// <see cref="ClickHouseHttp.CreateClient"/> also reads the response body with <paramref name="cancellationToken"/>,
-    /// so a body that stalls ends the read, and closes its connection, when the token cancels.
+    /// so a body that stalls ends the read, and closes its connection, when the token cancels. <paramref name="settings"/>
+    /// are set for this query on top of the read settings.
     /// </summary>
     internal static async Task<T> ReadAsync<T>(
         ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters,
-        Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null)
+        Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null,
+        IReadOnlyDictionary<string, object>? settings = null)
     {
         var id = queryId ?? Guid.NewGuid().ToString();
         var killed = 0;
@@ -457,7 +459,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         ClickHouseHttp.ReadBodiesWith(cancellationToken);
         try
         {
-            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = ReadSettings() }, cancellationToken);
+            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = ReadSettings(settings) }, cancellationToken);
             return await read(reader);
         }
         catch
@@ -468,23 +470,33 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
     }
 
-    /// <summary><see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?)"/> with this store's clients.</summary>
+    /// <summary><see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?, IReadOnlyDictionary{string, object}?)"/> with this store's clients.</summary>
     internal Task<T> ReadAsync<T>(
-        string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null) =>
-        ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId);
+        string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null,
+        IReadOnlyDictionary<string, object>? settings = null) =>
+        ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId, settings);
 
     // A filter at the length limit can name attributes hundreds of times (a = b or a = b or ..., a + a + ...), and
     // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b), twice
     // that in a trace search (which writes the filter twice). So reads allow far more query text and syntax tree than
     // ClickHouse's defaults, and parser backtracking as headroom for long chains (a % a % ... = b) and the doubled
     // trace search filter (#210). A new dictionary per query: the client may keep or change the one it is given.
-    private static Dictionary<string, object> ReadSettings() => new()
+    private static Dictionary<string, object> ReadSettings(IReadOnlyDictionary<string, object>? extra = null)
     {
-        ["max_query_size"] = 16 * 1024 * 1024,
-        ["max_ast_elements"] = 5_000_000,
-        ["max_expanded_ast_elements"] = 50_000_000,
-        ["max_parser_backtracks"] = 20_000_000,
-    };
+        var settings = new Dictionary<string, object>
+        {
+            ["max_query_size"] = 16 * 1024 * 1024,
+            ["max_ast_elements"] = 5_000_000,
+            ["max_expanded_ast_elements"] = 50_000_000,
+            ["max_parser_backtracks"] = 20_000_000,
+        };
+        foreach (var (name, value) in extra ?? new Dictionary<string, object>())
+        {
+            settings[name] = value;
+        }
+
+        return settings;
+    }
 
     private static async Task KillAsync(ClickHouseClient client, string queryId)
     {
