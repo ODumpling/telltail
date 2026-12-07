@@ -1,4 +1,5 @@
 using TellTail.Core.Filters;
+using TellTail.Core.Pipelines;
 using TellTail.Core.Redaction;
 
 namespace TellTail.Data.ApiKeys;
@@ -41,6 +42,9 @@ public sealed class ApiKey
 
     /// <summary>Ingest filters for events ingested with this key, tested after the global filters.</summary>
     public List<IngestFilter> IngestFilters { get; set; } = [];
+
+    /// <summary>Parsing pipeline for events ingested with this key, run after the global pipeline.</summary>
+    public List<PipelineProcessor> Pipeline { get; set; } = [];
 
     public ApiKeyPermissions Permissions { get; set; } = ApiKeyPermissions.Ingest;
 

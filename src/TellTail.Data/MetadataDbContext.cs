@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using TellTail.Core.Filters;
+using TellTail.Core.Pipelines;
 using TellTail.Core.Redaction;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
@@ -16,6 +17,7 @@ using TellTail.Data.Forwarding;
 using TellTail.Data.HttpChecks;
 using TellTail.Data.IngestFilters;
 using TellTail.Data.Pins;
+using TellTail.Data.Pipelines;
 using TellTail.Data.Plugins;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Redaction;
@@ -40,6 +42,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<RedactionSettings> RedactionSettings => Set<RedactionSettings>();
 
     public DbSet<IngestFilterSettings> IngestFilterSettings => Set<IngestFilterSettings>();
+
+    public DbSet<PipelineSettings> PipelineSettings => Set<PipelineSettings>();
 
     public DbSet<ForwardingOutput> ForwardingOutputs => Set<ForwardingOutput>();
 
@@ -97,6 +101,11 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         filters.Property(f => f.Id).ValueGeneratedNever();
         filters.Property(f => f.Filters).HasConversion(FiltersConverter, FiltersComparer);
         filters.HasData(new IngestFilterSettings());
+
+        var pipelines = modelBuilder.Entity<PipelineSettings>();
+        pipelines.Property(p => p.Id).ValueGeneratedNever();
+        pipelines.Property(p => p.Processors).HasConversion(PipelineConverter, PipelineComparer);
+        pipelines.HasData(new PipelineSettings());
 
         var output = modelBuilder.Entity<ForwardingOutput>();
         output.Property(o => o.Name).HasMaxLength(ForwardingOutput.MaxNameLength);
@@ -317,6 +326,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                     v => new Dictionary<string, string>(v)));
         apiKey.Property(k => k.RedactionRules).HasConversion(RulesConverter, RulesComparer).HasDefaultValue(new List<RedactionRule>());
         apiKey.Property(k => k.IngestFilters).HasConversion(FiltersConverter, FiltersComparer).HasDefaultValue(new List<IngestFilter>());
+        apiKey.Property(k => k.Pipeline).HasConversion(PipelineConverter, PipelineComparer).HasDefaultValue(new List<PipelineProcessor>());
     }
 
     // Rule lists are stored as one JSON text column: [{"Pattern":"*password*","Action":"Mask"}, ...].
@@ -340,4 +350,15 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         (a, b) => a!.SequenceEqual(b!),
         v => v.Aggregate(0, (hash, filter) => HashCode.Combine(hash, filter)),
         v => new List<IngestFilter>(v));
+
+    // Pipelines in their own JSON form (Pipeline.Json): [{"type":"extract","field":"@Message","pattern":"..."}, ...].
+    private static readonly ValueConverter<List<PipelineProcessor>, string> PipelineConverter = new(
+        v => Pipeline.Serialize(v),
+        v => Pipeline.Deserialize(v));
+
+    // Processors hold lists (compared by reference), so pipelines compare by their JSON.
+    private static readonly ValueComparer<List<PipelineProcessor>> PipelineComparer = new(
+        (a, b) => Pipeline.SameAs(a!, b!),
+        v => Pipeline.Serialize(v).GetHashCode(StringComparison.Ordinal),
+        v => Pipeline.Deserialize(Pipeline.Serialize(v)));
 }

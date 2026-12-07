@@ -1,4 +1,8 @@
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Globalization;
+using TellTail.Core.Pipelines;
+using TellTail.Ingest.Pipelines;
 
 namespace TellTail.Server;
 
@@ -15,6 +19,10 @@ public sealed class IngestMetrics
     private readonly Histogram<double> _commitDuration;
     private readonly Counter<long> _gelfChunksDropped;
     private readonly Counter<long> _filtered;
+    private readonly Counter<long> _processorRuns;
+    private readonly Counter<long> _processorMatches;
+    private readonly Counter<long> _processorFailures;
+    private readonly Histogram<double> _processorDuration;
 
     public IngestMetrics(IMeterFactory meterFactory)
     {
@@ -30,6 +38,14 @@ public sealed class IngestMetrics
             "telltail.ingest.gelf.chunks.dropped", "{chunk}", "Chunks of chunked GELF UDP messages ignored while reassembling.");
         _filtered = _meter.CreateCounter<long>(
             "telltail.ingest.events.filtered", "{event}", "Events dropped at ingest by the global or an API key's ingest filters.");
+        _processorRuns = _meter.CreateCounter<long>(
+            "telltail.ingest.pipeline.processor.runs", "{event}", "Events a parsing pipeline processor ran on (its condition matched, or it has none).");
+        _processorMatches = _meter.CreateCounter<long>(
+            "telltail.ingest.pipeline.processor.matches", "{event}", "Events a parsing pipeline processor changed as asked (its pattern matched, its JSON parsed, ...).");
+        _processorFailures = _meter.CreateCounter<long>(
+            "telltail.ingest.pipeline.processor.failures", "{event}", "Events a parsing pipeline processor failed on (the event is kept and tagged).");
+        _processorDuration = _meter.CreateHistogram<double>(
+            "telltail.ingest.pipeline.processor.duration", "s", "Time a parsing pipeline processor took on one batch, its condition included.");
     }
 
     /// <param name="scope"><c>global</c> or <c>key</c> (the list that dropped them), recorded as the <c>scope</c> tag.</param>
@@ -38,6 +54,50 @@ public sealed class IngestMetrics
     /// </param>
     internal void Filtered(string scope, string mode, int events) =>
         _filtered.Add(events, new KeyValuePair<string, object?>("scope", scope), new KeyValuePair<string, object?>("mode", mode));
+
+    /// <summary>
+    /// Records one batch's counts for each processor of <paramref name="pipeline"/>, tagged <c>pipeline</c> (<c>global</c> or
+    /// <c>key</c>), <c>processor</c> (its position) and <c>type</c>.
+    /// </summary>
+    internal void PipelineRan(CompiledPipeline pipeline, PipelineCounters counters)
+    {
+        for (var i = 0; i < pipeline.Processors.Count; i++)
+        {
+            if (counters.Ticks[i] == 0 && counters.Runs[i] == 0)
+            {
+                continue;
+            }
+
+            var processor = pipeline.Processors[i];
+            var tags = new TagList
+            {
+                { "pipeline", pipeline.Name },
+                { "processor", Position(processor.Index) },
+                { "type", processor.Type },
+            };
+            if (counters.Runs[i] > 0)
+            {
+                _processorRuns.Add(counters.Runs[i], tags);
+            }
+
+            if (counters.Matches[i] > 0)
+            {
+                _processorMatches.Add(counters.Matches[i], tags);
+            }
+
+            if (counters.Failures[i] > 0)
+            {
+                _processorFailures.Add(counters.Failures[i], tags);
+            }
+
+            _processorDuration.Record(Stopwatch.GetElapsedTime(0, counters.Ticks[i]).TotalSeconds, tags);
+        }
+
+        static string Position(int index) => index < Positions.Length ? Positions[index] : index.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static readonly string[] Positions =
+        [.. Enumerable.Range(0, Pipeline.MaxGlobalProcessors).Select(i => i.ToString(CultureInfo.InvariantCulture))];
 
     /// <summary><c>telltail.ingest.syslog.*</c>.</summary>
     internal ListenerMetrics Syslog { get; }

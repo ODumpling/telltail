@@ -523,6 +523,12 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<int>("Permissions")
                         .HasColumnType("integer");
 
+                    b.Property<string>("Pipeline")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("RedactionRules")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
@@ -878,6 +884,27 @@ namespace TellTail.Data.Migrations.Postgres
                     b.HasKey("EventId");
 
                     b.ToTable("PinnedEvents");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Pipelines.PipelineSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Processors")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("PipelineSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            Processors = "[]"
+                        });
                 });
 
             modelBuilder.Entity("TellTail.Data.Plugins.PluginInstance", b =>

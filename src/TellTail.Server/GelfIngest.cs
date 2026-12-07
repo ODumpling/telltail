@@ -54,11 +54,12 @@ public sealed class GelfListeners : NetworkListeners<GelfListenerOptions>
         IngestQueue queue,
         IngestRedaction redaction,
         IngestFilters filters,
+        ParsingPipelines pipelines,
         IngestMetrics metrics,
         IHostEnvironment environment,
         TimeProvider time,
         ILogger<GelfListeners> logger)
-        : base("GELF", "GELF", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Gelf, ingestOptions, queue, redaction, filters, environment, time, logger)
+        : base("GELF", "GELF", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Gelf, ingestOptions, queue, redaction, filters, pipelines, environment, time, logger)
     {
         _metrics = metrics;
         _started = time.GetTimestamp();

@@ -25,6 +25,7 @@ public static class IngestPipeline
         builder.Services.AddSingleton<IngestQueue>();
         builder.Services.AddSingleton<IngestRedaction>();
         builder.Services.AddSingleton<IngestFilters>();
+        builder.Services.AddSingleton<ParsingPipelines>();
         builder.AddEventForwarding();
         builder.Services.AddHostedService<BatchWriter>();
         builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
@@ -69,10 +70,10 @@ public static class IngestPipeline
     /// (<c>Retry-After</c> is already set), or <c>null</c> once stored.
     /// </summary>
     /// <remarks>
-    /// Ingest filters (<see cref="IngestFilters"/>) and then redaction rules (<see cref="IngestRedaction"/>) are applied
-    /// here, so every ingest format and live tail see filtered, redacted events; filtered events still count as accepted.
-    /// The syslog and GELF listeners, which have no request, apply the global filters and default rules themselves
-    /// (<see cref="NetworkListeners{TOptions}"/>).
+    /// Parsing pipelines (<see cref="ParsingPipelines"/>), ingest filters (<see cref="IngestFilters"/>) and then redaction
+    /// rules (<see cref="IngestRedaction"/>) are applied here, so every ingest format and live tail see parsed, filtered,
+    /// redacted events; filtered events still count as accepted. The syslog and GELF listeners and plugins, which have no
+    /// request, apply the global pipeline, filters and default rules themselves (<see cref="NetworkListeners{TOptions}"/>).
     /// </remarks>
     public static async Task<StoreFailure?> TryStoreAsync(
         this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
@@ -82,7 +83,9 @@ public static class IngestPipeline
             return null;
         }
 
-        events = await http.RequestServices.GetRequiredService<IngestFilters>().ApplyAsync(events, http.GetApiKey(), cancellationToken);
+        var key = http.GetApiKey();
+        events = await http.RequestServices.GetRequiredService<ParsingPipelines>().ApplyAsync(events, key, cancellationToken);
+        events = await http.RequestServices.GetRequiredService<IngestFilters>().ApplyAsync(events, key, cancellationToken);
         if (events.Count == 0)
         {
             return null;

@@ -1,0 +1,380 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Pipelines;
+using TellTail.Data;
+using TellTail.Data.Users;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>Parsing pipelines: global (<c>/api/pipelines</c>), per key (<c>/api/apikeys/{id}/pipeline</c>) and the test run.</summary>
+public sealed class ParsingPipelineTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task The_global_pipeline_parses_events_from_every_http_format_before_filters_and_redaction()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        object[] processors =
+        [
+            new { type = "extract", pattern = @"^%{word:verb} %{uripath:path} %{int:status}" },
+            new { type = "kv", condition = "@Message like '%=%'" },
+            new { type = "level", field = "lvl", mapping = new Dictionary<string, string> { ["notice"] = "Information" } },
+            new { type = "remove", fields = new[] { "lvl" } },
+        ];
+        var saved = await admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        var dto = (await admin.GetFromJsonAsync<PipelineEndpoints.PipelineDto>("/api/pipelines", Ct))!;
+        Assert.Equal(["extract", "kv", "level", "remove"], dto.Processors.Select(p => p.Type));
+        Assert.Equal("@Message", dto.Processors[0].Field);
+        Assert.Null(dto.Processors[0].Delimiter);
+
+        // Filters see what the pipeline extracted; redaction masks extracted secrets.
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/ingest-filters", new { filters = new[] { new { filter = "path = '/health'", mode = "drop" } } }, Ct)).StatusCode);
+
+        var run = Run();
+        var ingest = factory.CreateClient();
+        var json = $$"""
+            [{"message":"GET /orders 200","Run":"{{run}}"},
+             {"message":"GET /health 200","Run":"{{run}}"},
+             {"message":"login user=ada password=hunter2 lvl=warn","Run":"{{run}}"}]
+            """;
+        Assert.Equal(HttpStatusCode.OK, (await ingest.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+        var clef = $$"""{"@t":"2026-12-06T10:00:00Z","@m":"POST /cart 201","Run":"{{run}}"}""";
+        Assert.Equal(HttpStatusCode.Created, (await ingest.PostAsync("/ingest/clef", new StringContent(clef), Ct)).StatusCode);
+        var gelf = $$"""{"version":"1.1","host":"h","short_message":"PUT /items 204","_Run":"{{run}}"}""";
+        Assert.Equal(HttpStatusCode.Accepted, (await ingest.PostAsync("/ingest/gelf", new StringContent(gelf), Ct)).StatusCode);
+        var otlp = OtlpIngestTests.Request(run);
+        otlp.ResourceLogs[0].ScopeLogs[0].LogRecords[0].Body = new() { StringValue = "DELETE /old 404" };
+        Assert.Equal(HttpStatusCode.OK, (await ingest.PostAsync("/v1/logs", OtlpIngestTests.Protobuf(otlp), Ct)).StatusCode);
+
+        var events = (await EventsOfRun(factory, run)).ToDictionary(e => e.Message);
+        const string Login = "login user=ada password=[REDACTED] lvl=warn";
+        Assert.Equal(["DELETE /old 404", "GET /orders 200", "POST /cart 201", "PUT /items 204", Login], events.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(200, events["GET /orders 200"].Attributes["status"].GetInt32());
+        Assert.Equal("/cart", events["POST /cart 201"].Attributes["path"].GetString());
+        Assert.Equal("PUT", events["PUT /items 204"].Attributes["verb"].GetString());
+        Assert.Equal(404, events["DELETE /old 404"].Attributes["status"].GetInt32());
+
+        var login = events[Login];
+        Assert.Equal("ada", login.Attributes["user"].GetString());
+        Assert.Equal("[REDACTED]", login.Attributes["password"].GetString());
+        Assert.Equal("Warning", login.Level);
+        Assert.False(login.Attributes.ContainsKey("lvl"));
+
+        // Every event that didn't match the extraction is kept, and tagged.
+        Assert.Equal("global[0] extract: the pattern didn't match", login.Attributes[Pipeline.ErrorAttribute].GetString());
+        Assert.False(events["GET /orders 200"].Attributes.ContainsKey(Pipeline.ErrorAttribute));
+    }
+
+    [Fact]
+    public async Task A_keys_pipeline_runs_after_the_global_one_on_that_keys_events()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        var created = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "nginx" }, Ct))
+            .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "set", field = "stage", value = "global" } } }, Ct)).StatusCode);
+        object[] own =
+        [
+            new { type = "rename", field = "stage", to = "first" },
+            new { type = "split", delimiter = "|", columns = new[] { "client", "", "@Service" } },
+            new { type = "timestamp", field = "client", formats = new[] { "unix" }, ignoreFailure = true },
+        ];
+        var saved = await admin.PutAsJsonAsync($"/api/apikeys/{created.ApiKey.Id}/pipeline", new { processors = own }, Ct);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        var listed = Assert.Single((await admin.GetFromJsonAsync<List<ApiKeyEndpoints.ApiKeyDto>>("/api/apikeys", Ct))!);
+        Assert.Equal(["rename", "split", "timestamp"], listed.Pipeline.Select(p => p.Type));
+
+        var run = Run();
+        var json = $$"""[{"message":"10.0.0.1 | x | web","Run":"{{run}}"}]""";
+        var withKey = factory.CreateClient();
+        withKey.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", created.Token);
+        Assert.Equal(HttpStatusCode.OK, (await withKey.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+
+        var events = await EventsOfRun(factory, run);
+        var keyed = Assert.Single(events, e => e.ApiKeyId is not null);
+        Assert.Equal("global", keyed.Attributes["first"].GetString());
+        Assert.False(keyed.Attributes.ContainsKey("stage"));
+        Assert.Equal("10.0.0.1", keyed.Attributes["client"].GetString());
+        Assert.Equal("web", keyed.Service);
+
+        // The failed timestamp ignores failures: not tagged.
+        Assert.False(keyed.Attributes.ContainsKey(Pipeline.ErrorAttribute));
+
+        var plain = Assert.Single(events, e => e.ApiKeyId is null);
+        Assert.Equal("global", plain.Attributes["stage"].GetString());
+        Assert.Null(plain.Service);
+    }
+
+    [Fact]
+    public async Task Syslog_listener_events_go_through_the_global_pipeline()
+    {
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>
+        {
+            ["Ingest:Syslog:Listeners:0:Protocol"] = "Udp",
+            ["Ingest:Syslog:Listeners:0:Port"] = "0",
+            ["Ingest:Syslog:Listeners:0:Address"] = "127.0.0.1",
+        });
+        var admin = factory.CreateAuthenticatedClient();
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "kv" } } }, Ct)).StatusCode);
+
+        var run = Run();
+        var endPoint = factory.Services.GetRequiredService<SyslogListeners>().EndPoints[0];
+        using var udp = new UdpClient();
+        await udp.SendAsync(Encoding.UTF8.GetBytes($"<14>1 - host app - - - run={run} job=backup"), endPoint, Ct);
+
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        List<EventDto> events;
+        do
+        {
+            await Task.Delay(50, Ct);
+            events = await EventsWith(admin, "run", run);
+        }
+        while (events.Count == 0 && DateTime.UtcNow < deadline);
+
+        Assert.Equal("backup", Assert.Single(events).Attributes["job"].GetString());
+    }
+
+    [Fact]
+    public async Task Invalid_processors_get_errors_by_position_and_setting()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        object[] processors =
+        [
+            new { type = "extract", pattern = "(?<=x)y" },
+            new { type = "nope" },
+            new { type = "kv", condition = "A = " },
+            new { type = "timestamp", field = "t", timeZone = "Nowhere/Here" },
+            new { type = "set", field = "@Timestamp", value = "x" },
+            new { type = "level" },
+        ];
+        var response = await admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors;
+        Assert.Equal(
+            ["processors[0].pattern", "processors[1].type", "processors[2].condition", "processors[3].timeZone", "processors[4].field"],
+            errors.Keys.Order(StringComparer.Ordinal));
+        Assert.Empty((await admin.GetFromJsonAsync<PipelineEndpoints.PipelineDto>("/api/pipelines", Ct))!.Processors);
+
+        var tooMany = Enumerable.Repeat(new { type = "kv" }, Pipeline.MaxKeyProcessors + 1).ToArray();
+        var created = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "k" }, Ct))
+            .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        response = await admin.PutAsJsonAsync($"/api/apikeys/{created.ApiKey.Id}/pipeline", new { processors = tooMany }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("processors", (await response.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors.Keys);
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.PutAsJsonAsync("/api/apikeys/999/pipeline", new { processors = Array.Empty<object>() }, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task The_test_runs_a_draft_on_a_line_or_an_event_with_a_trace_and_saves_nothing()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        object[] draft =
+        [
+            new { type = "extract", pattern = @"^%{iso8601:ts} %{level:lvl} %{greedy:@Message}$" },
+            new { type = "timestamp", field = "ts" },
+            new { type = "level", field = "lvl" },
+            new { type = "remove", fields = new[] { "ts", "lvl" } },
+            new { type = "json", condition = "@Message like '%{%'" },
+        ];
+        var response = await admin.PostAsJsonAsync("/api/pipelines/test", new { processors = draft, line = "2026-12-01T10:30:00Z WARN disk almost full" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<TestResult>(Ct))!;
+
+        Assert.Equal("2026-12-01T10:30:00Z WARN disk almost full", result.Input.Message);
+        Assert.Equal("disk almost full", result.Output.Message);
+        Assert.Equal("Warning", result.Output.Level);
+        Assert.Equal(new DateTimeOffset(2026, 12, 1, 10, 30, 0, TimeSpan.Zero), result.Output.Timestamp);
+        Assert.Empty(result.Output.Attributes);
+        Assert.Equal(["applied", "applied", "applied", "applied", "skipped"], result.Steps.Select(s => s.Outcome));
+        Assert.Contains(result.Steps[0].Changes, c => c.Field == "@Message" && c.After!.Value.GetString() == "disk almost full");
+        Assert.Contains(result.Steps[0].Changes, c => c.Field == "ts" && c.Before is null);
+        Assert.Equal(["@Timestamp"], result.Steps[1].Changes.Select(c => c.Field));
+
+        // An event (CLEF here), and a failure.
+        response = await admin.PostAsJsonAsync(
+            "/api/pipelines/test",
+            new { processors = new[] { new { type = "json" } }, @event = new Dictionary<string, object> { ["@t"] = "2026-12-01T00:00:00Z", ["@m"] = "no json" } },
+            Ct);
+        result = (await response.Content.ReadFromJsonAsync<TestResult>(Ct))!;
+        var step = Assert.Single(result.Steps);
+        Assert.Equal(("failed", "there is no JSON object"), (step.Outcome, step.Error));
+        Assert.Equal("global[0] json: there is no JSON object", result.Output.Attributes[Pipeline.ErrorAttribute].GetString());
+
+        // As a key's pipeline: the saved global pipeline runs first.
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/pipelines", new { processors = new[] { new { type = "kv" } } }, Ct)).StatusCode);
+        response = await admin.PostAsJsonAsync(
+            "/api/pipelines/test", new { processors = new[] { new { type = "rename", field = "a", to = "b" } }, line = "a=1", scope = "key" }, Ct);
+        result = (await response.Content.ReadFromJsonAsync<TestResult>(Ct))!;
+        Assert.Equal([("global", "kv"), ("key", "rename")], result.Steps.Select(s => (s.Pipeline, s.Type)));
+        Assert.Equal("1", result.Output.Attributes["b"].GetString());
+
+        // Invalid drafts and inputs.
+        response = await admin.PostAsJsonAsync("/api/pipelines/test", new { processors = new[] { new { type = "kv" } } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("event", (await response.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors.Keys);
+        response = await admin.PostAsJsonAsync("/api/pipelines/test", new { processors = new[] { new { type = "extract" } }, line = "x" }, Ct);
+        Assert.Contains("processors[0].pattern", (await response.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors.Keys);
+
+        // Nothing was stored by the tests.
+        Assert.Empty((await admin.GetFromJsonAsync<EventPageDto>("/api/events?limit=10", Ct))!.Events);
+    }
+
+    [Fact]
+    public async Task The_named_patterns_are_listed()
+    {
+        await using var factory = new TellTailFactory();
+        var patterns = await factory.CreateAuthenticatedClient().GetFromJsonAsync<List<PipelineEndpoints.NamedPatternDto>>("/api/pipelines/patterns", Ct);
+
+        Assert.Contains(patterns!, p => p is { Name: "int", Type: "number" });
+        Assert.Contains(patterns!, p => p is { Name: "ip", Type: "string" });
+    }
+
+    [Fact]
+    public async Task Processors_are_counted_by_pipeline_position_and_type()
+    {
+        await using var factory = new TellTailFactory();
+        var meters = factory.Services.GetRequiredService<IMeterFactory>();
+        var counts = new ConcurrentDictionary<string, long>();
+        var durations = new ConcurrentBag<string>();
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Scope == meters && instrument.Name.StartsWith("telltail.ingest.pipeline.", StringComparison.Ordinal))
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
+        {
+            var tag = tags.ToArray().ToDictionary(t => t.Key, t => t.Value);
+            counts.AddOrUpdate($"{instrument.Name[(instrument.Name.LastIndexOf('.') + 1)..]} {tag["pipeline"]}[{tag["processor"]}] {tag["type"]}", value, (_, total) => total + value);
+        });
+        listener.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
+            durations.Add($"{tags.ToArray().Single(t => t.Key == "processor").Value}"));
+        listener.Start();
+
+        var admin = factory.CreateAuthenticatedClient();
+        object[] processors = [new { type = "kv", condition = "Parse = true" }, new { type = "json" }];
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct)).StatusCode);
+
+        var json = """[{"message":"a=1","Parse":true},{"message":"nothing","Parse":true},{"message":"b=2"},{"message":"{\"c\":3}"}]""";
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+
+        Assert.Equal(2, counts["runs global[0] kv"]);
+        Assert.Equal(1, counts["matches global[0] kv"]);
+        Assert.Equal(1, counts["failures global[0] kv"]);
+        Assert.Equal(4, counts["runs global[1] json"]);
+        Assert.Equal(1, counts["matches global[1] json"]);
+        Assert.Equal(3, counts["failures global[1] json"]);
+        Assert.Equal(["0", "1"], durations.Order());
+    }
+
+    [Fact]
+    public async Task Another_nodes_change_applies_after_the_refresh_interval_and_broken_processors_are_skipped()
+    {
+        var clock = new OffsetTime();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services => services.AddSingleton<TimeProvider>(clock));
+        var admin = factory.CreateAuthenticatedClient();
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "set", field = "v", value = 1 } } }, Ct)).StatusCode);
+
+        var ingest = factory.CreateClient();
+        async Task<EventDto> SendAsync()
+        {
+            var run = Run();
+            var response = await ingest.PostAsync(
+                "/api/ingest/json", new StringContent($$"""[{"message":"m","Run":"{{run}}"}]""", Encoding.UTF8, "application/json"), Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return Assert.Single(await EventsOfRun(factory, run));
+        }
+
+        Assert.Equal(1, (await SendAsync()).Attributes["v"].GetInt32());
+
+        // Another node saves (straight to the metadata store): a valid processor, and one that no longer compiles.
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var settings = await db.PipelineSettings.SingleAsync(Ct);
+            settings.Processors =
+            [
+                new ExtractProcessor { Pattern = "(?<=broken)" },
+                new SetProcessor { Field = "v", Value = JsonSerializer.SerializeToElement(2) },
+            ];
+            await db.SaveChangesAsync(Ct);
+        }
+
+        Assert.Equal(1, (await SendAsync()).Attributes["v"].GetInt32());
+        clock.Offset = ParsingPipelines.RefreshInterval;
+        var refreshed = await SendAsync();
+        Assert.Equal(2, refreshed.Attributes["v"].GetInt32());
+        Assert.False(refreshed.Attributes.ContainsKey(Pipeline.ErrorAttribute));
+    }
+
+    [Fact]
+    public async Task Only_admins_can_see_change_or_test_pipelines()
+    {
+        await using var factory = new TellTailFactory();
+        foreach (var role in new[] { Role.Viewer, Role.Editor })
+        {
+            var client = factory.CreateAuthenticatedClient(role);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/pipelines", Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/pipelines/patterns", Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/pipelines", new { processors = Array.Empty<object>() }, Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/pipelines/test", new { processors = Array.Empty<object>(), line = "x" }, Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/apikeys/1/pipeline", new { processors = Array.Empty<object>() }, Ct)).StatusCode);
+        }
+
+        // Cookie requests that change state need the CSRF header, the test run too.
+        var noCsrf = factory.CreateAuthenticatedClient();
+        noCsrf.DefaultRequestHeaders.Remove("X-TellTail-Csrf");
+        Assert.Equal(HttpStatusCode.BadRequest, (await noCsrf.PostAsJsonAsync("/api/pipelines/test", new { processors = Array.Empty<object>(), line = "x" }, Ct)).StatusCode);
+    }
+
+    private static string Run() => Guid.NewGuid().ToString("N");
+
+    private static async Task<List<EventDto>> EventsOfRun(TellTailFactory factory, string run) =>
+        await EventsWith(factory.CreateAuthenticatedClient(), "Run", run);
+
+    private static async Task<List<EventDto>> EventsWith(HttpClient client, string attribute, string value)
+    {
+        var page = await client.GetFromJsonAsync<EventPageDto>("/api/events?limit=1000", Ct);
+        return [.. page!.Events.Where(e => e.Attributes.TryGetValue(attribute, out var r) && r.ValueKind == JsonValueKind.String && r.GetString() == value)];
+    }
+
+    private sealed record ValidationProblem(Dictionary<string, string[]> Errors);
+
+    private sealed record TestResult(EventDto Input, EventDto Output, List<StepResult> Steps);
+
+    private sealed record StepResult(string Pipeline, int Index, string Type, string Outcome, string? Error, List<ChangeResult> Changes);
+
+    private sealed record ChangeResult(string Field, JsonElement? Before, JsonElement? After);
+
+    /// <summary>The system clock moved forward by <see cref="Offset"/>.</summary>
+    private sealed class OffsetTime : TimeProvider
+    {
+        public TimeSpan Offset { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
+    }
+}
