@@ -630,6 +630,15 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // Timestamps are stored and compared to the microsecond, like the embedded store (and the live-tail predicate).
     private static DateTime Microseconds(DateTimeOffset time) => new(time.UtcTicks - time.UtcTicks % 10, DateTimeKind.Utc);
 
+    // Stored span starts lie in the range a Date holds (ingest refuses others), so the service map's and service
+    // performance's bounds are clamped to it: they then always prune partitions (no identity()), and stay in DateTime64's
+    // range.
+    private static readonly DateTimeOffset StoredFrom = DateTimeOffset.UnixEpoch;
+    private static readonly DateTimeOffset StoredTo = new(2149, 6, 7, 0, 0, 0, TimeSpan.Zero);
+
+    private static DateTime StoredMicroseconds(DateTimeOffset time) =>
+        Microseconds(time < StoredFrom ? StoredFrom : time > StoredTo ? StoredTo : time);
+
     private static DateTimeOffset Utc(object value) => value switch
     {
         DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)),

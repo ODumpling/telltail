@@ -112,7 +112,10 @@ public sealed partial class DuckDbEventStore
                        CASE WHEN k.part = 0 THEN '{ServiceMapNodeKinds.Service}' ELSE l.target_kind END AS target_kind,
                        CASE WHEN k.part = 1 AND l.renamable THEN l.trace_id || ':' || l.span_id END AS rename_key,
                        k.part = 1 AND l.is_child = 1 AS hint, l.parent_service,
-                       CASE WHEN l.target_kind = '{ServiceMapNodeKinds.External}' THEN l.parent_peer END AS parent_peer,
+                       -- A call named only by its address takes the parent's peer.service when it has no service or is
+                       -- in the parent's (not one from another service's span around it).
+                       CASE WHEN l.target_kind = '{ServiceMapNodeKinds.External}' AND (l.service IS NULL OR l.parent_service = l.service)
+                            THEN l.parent_peer END AS parent_peer,
                        l.duration_ns, l.status
                 FROM linked l CROSS JOIN (VALUES (0), (1)) k(part)
                 WHERE l.in_range AND CASE

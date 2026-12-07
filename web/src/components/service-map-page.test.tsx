@@ -188,7 +188,7 @@ describe('Service map page', () => {
     await user.click(within(details).getByRole('link', { name: 'View traces' }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/traces'))
     expect(router.state.location.search).toMatchObject({
-      filter: "@Service = 'checkout' and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql')",
+      filter: "(@Service = 'checkout' or not has(@Service)) and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql')",
       // The range the server mapped, as it picked it.
       from: map.from,
       to: map.to,

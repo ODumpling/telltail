@@ -148,29 +148,17 @@ export function ratePerSecond(stats: ServiceMapStats, map: Pick<ServiceMap, 'fro
   return seconds > 0 ? stats.requests / seconds : 0
 }
 
-/** `12.3/s`, `0.05/s`, `<0.01/s`. */
-export function formatRate(perSecond: number): string {
-  if (perSecond === 0) return '0/s'
-  if (perSecond < 0.01) return '<0.01/s'
-  return `${perSecond >= 100 ? perSecond.toFixed(0) : perSecond >= 10 ? perSecond.toFixed(1) : perSecond.toFixed(2)}/s`
-}
-
 /** Failed share of the calls, as a fraction. */
 export const errorRate = (stats: ServiceMapStats) => (stats.requests ? stats.errors / stats.requests : 0)
-
-/** `0%`, `0.4%`, `12%`. */
-export function formatPercent(fraction: number): string {
-  const percent = fraction * 100
-  if (percent === 0) return '0%'
-  if (percent < 0.1) return '<0.1%'
-  return `${percent < 10 ? percent.toFixed(1) : percent.toFixed(0)}%`
-}
 
 const and = (...clauses: (string | null)[]) => (clauses.some((c) => c === null) ? null : clauses.reduce<string>((a, c) => appendFilter(a, c!), ''))
 const or = (...clauses: (string | null)[]) => (clauses.some((c) => c === null) ? null : `(${clauses.join(' or ')})`)
 
 /** A span of this service; `not has(@Service)` for spans without one. */
 const inService = (name: string | null) => (name === null ? 'not has(@Service)' : propertyFilter({ builtIn: 'Service' }, name, 'include'))
+
+/** A span of the calling service: in it, or without a service (a call without one is the service's around it). */
+const fromService = (name: string | null) => (name === null ? inService(null) : or(inService(name), inService(null)))
 
 const attribute = (key: string, value: string) => propertyFilter({ path: [key] }, value, 'include')
 
@@ -201,12 +189,13 @@ export function nodeFilter(node: Pick<ServiceMapNode, 'kind' | 'name'>): string 
 
 /**
  * Span TQL for the traces behind a call: between services, spans of the callee (trace search can't also ask for the
- * caller), or the caller's client spans naming it; to something that sends no spans, the caller's spans calling it.
+ * caller), or the caller's client spans naming it; to something that sends no spans, the caller's spans calling it. A
+ * calling span may have no service (the map counts it as the service's around it), so the caller's spans include those.
  */
 export function edgeFilter(edge: Pick<ServiceMapEdge, 'source' | 'target' | 'targetKind'>): string | null {
   if (edge.target === null) return edge.targetKind === 'service' ? inService(null) : null
-  if (edge.targetKind === 'service') return or(inService(edge.target), and(inService(edge.source), attribute('peer.service', edge.target)))
-  return and(inService(edge.source), callsTo(edge.targetKind, edge.target))
+  if (edge.targetKind === 'service') return or(inService(edge.target), and(fromService(edge.source), attribute('peer.service', edge.target)))
+  return and(fromService(edge.source), callsTo(edge.targetKind, edge.target))
 }
 
 /** Only the failed spans of `filter`. */

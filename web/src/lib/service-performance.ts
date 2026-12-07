@@ -3,7 +3,7 @@ import { appendFilter, literal, propertyFilter } from '@/lib/property-filter'
 import { rangePresets } from '@/lib/time-range'
 import { formatDuration } from '@/lib/trace'
 
-// formatRate and formatPercent match the service map's (#166); whichever merges second can share one copy.
+// formatRate, formatPercent and defaultRangeLabel are shared with the service map.
 
 /** `12.3/s`, `0.05/s`, `<0.01/s`. */
 export function formatRate(perSecond: number): string {

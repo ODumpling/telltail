@@ -13,6 +13,8 @@ A request belongs to its span's service (`service.name`), and its **operation** 
 
 Services whose spans carry no kind (every span `Unspecified` or `Internal`) count their root spans only. A child span with a parent in another service would be an entry into the service too, but telling that takes a join over the trace, which these one-pass queries don't make. Spans without a service are listed as **unknown**, and spans whose service name is empty as **(empty)**; neither has a page of its own.
 
+The [service map](/features/service-map) counts a service's requests differently, so its numbers can differ from these: it links each span to its parent and counts entry spans of any kind (a root, a span whose parent isn't stored or is in another service, or a server or consumer span called by a client or producer span of its own service). A server or consumer span whose parent is another span of its own service (an internal span, say) is a request here but not there; an internal or client span whose parent is in another service is one there but not here.
+
 A request sent more than once (an export retried after a lost response) counts once, as its first stored copy, like the trace list and waterfall. A service's page filters by service (and operation) before it picks the copy, so if a request's copies differ in service or name, the page counts the copy that matches, where the **Services** list (`GET /api/traces/services`) counts the first.
 
 ## Numbers

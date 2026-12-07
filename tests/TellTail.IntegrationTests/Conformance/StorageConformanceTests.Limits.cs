@@ -44,31 +44,39 @@ public abstract partial class StorageConformanceTests<TBackend>
         stalled.Stalled = false;
         var clickHouse = data.Server.Services.GetService<ClickHouseEventStore>() is not null;
         var limits = data.Server.Services.GetRequiredService<IOptions<QueryLimitOptions>>().Value;
-        foreach (var (name, request) in reads)
+        var timeout = limits.Timeout;
+        try
         {
-            // On ClickHouse the service map's query takes 130-230 ms on CI over no spans, nearly all of it analysis and
-            // planning (its pipeline ran in 1-7 ms): it answers under a 2 s timeout here, on the same server, while the
-            // 200 ms one stopped it above. Each attempt's server time is reported.
-            var serviceMap = clickHouse && name == "service map";
-            limits.Timeout = serviceMap ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
-            var since = serviceMap ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
-            HttpStatusCode status;
-            var attempts = 0;
-            do
+            foreach (var (name, request) in reads)
             {
-                attempts++;
-                using var response = await data.Client.SendAsync(request(), Ct);
-                status = response.StatusCode;
-            }
-            while (status == HttpStatusCode.ServiceUnavailable && attempts < 5);
+                // On ClickHouse the service map's query takes 130-230 ms on CI over no spans, nearly all of it analysis and
+                // planning (its pipeline ran in 1-7 ms): it answers under a 2 s timeout here, on the same server, while the
+                // 200 ms one stopped it above. Each attempt's server time is reported.
+                var serviceMap = clickHouse && name == "service map";
+                limits.Timeout = serviceMap ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
+                var since = serviceMap ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+                HttpStatusCode status;
+                var attempts = 0;
+                do
+                {
+                    attempts++;
+                    using var response = await data.Client.SendAsync(request(), Ct);
+                    status = response.StatusCode;
+                }
+                while (status == HttpStatusCode.ServiceUnavailable && attempts < 5);
 
-            if (since != 0)
-            {
-                await ClickHouseQueryLog.ReportServiceMapAsync(data, since, $"no spans, after a cancelled one ({attempts} attempts, {status})", Ct);
-            }
+                if (since != 0)
+                {
+                    await ClickHouseQueryLog.ReportServiceMapAsync(data, since, $"no spans, after a cancelled one ({attempts} attempts, {status})", Ct);
+                }
 
-            // No span of the trace looked up is stored (404).
-            Assert.True((int)status is >= 200 and < 300 || (name == "traces detail" && status == HttpStatusCode.NotFound), $"{name}: {status}");
+                // No span of the trace looked up is stored (404).
+                Assert.True((int)status is >= 200 and < 300 || (name == "traces detail" && status == HttpStatusCode.NotFound), $"{name}: {status}");
+            }
+        }
+        finally
+        {
+            limits.Timeout = timeout;
         }
     }
 

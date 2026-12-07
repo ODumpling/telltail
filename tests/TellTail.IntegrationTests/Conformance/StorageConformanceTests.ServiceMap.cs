@@ -270,6 +270,30 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task The_service_map_names_a_call_by_its_address_under_a_client_span_of_another_service()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                // s1's client span naming foo around s2's client span naming only its address: s2 calls x.internal, not
+                // foo (s1's peer.service names s1's call, not s2's).
+                Span(TraceC, "0000000000000001", T0.AddSeconds(10), 100, service: "s1", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceC, "0000000000000002", T0.AddSeconds(10), 50, parent: "0000000000000001", service: "s1", kind: SpanKinds.Client), ("peer.service", "foo")),
+                WithAttributes(Span(TraceC, "0000000000000003", T0.AddSeconds(10), 20, parent: "0000000000000002", service: "s2", kind: SpanKinds.Client), ("server.address", "x.internal")),
+            });
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.Equal(
+            ["s2 -> external:x.internal 1 20", "s1 -> service:s2 1 20"],
+            map.Edges.Select(e => $"{e.Source ?? "(none)"} -> {e.TargetKind}:{e.Target} {e.Stats.Requests} {e.Stats.P50Ns / 1e6}"));
+        Assert.Equal(
+            ["external:x.internal 1", "service:s1 1", "service:s2 1"],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name ?? "(none)"} {n.Stats?.Requests}"));
+    }
+
+    [Fact]
     public async Task The_service_map_defaults_to_the_maximum_range_when_shorter_than_an_hour()
     {
         var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRange"] = "00:30:00" });

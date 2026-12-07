@@ -11,8 +11,6 @@ import {
   edgePath,
   errorRate,
   failedOnly,
-  formatPercent,
-  formatRate,
   kindLabels,
   layoutServiceMap,
   nodeFilter,
@@ -23,7 +21,8 @@ import {
   type LaidOutEdge,
   type LaidOutNode,
 } from '@/lib/service-map'
-import { rangePresets, type TimeRange } from '@/lib/time-range'
+import { defaultRangeLabel, formatPercent, formatRate } from '@/lib/service-performance'
+import { type TimeRange } from '@/lib/time-range'
 import { formatDuration } from '@/lib/trace'
 
 type Selection = { type: 'node' | 'edge'; key: string } | null
@@ -145,12 +144,6 @@ export function ServiceMapPage() {
       </div>
     </div>
   )
-}
-
-/** The picker's label for the range the server picked: its preset, once it has answered with one that long. */
-function defaultRangeLabel(map: ServiceMap | undefined) {
-  const ms = map ? Date.parse(map.to) - Date.parse(map.from) : undefined
-  return rangePresets.find((p) => p.ms === ms)?.label ?? 'Default range'
 }
 
 /** A node's numbers in a few words, for its accessible name. */

@@ -10,11 +10,6 @@ namespace TellTail.Storage.ClickHouse;
 // The service map: one pass over the spans of the lookup window, no join (see GetServiceMapAsync).
 public sealed partial class ClickHouseEventStore
 {
-    // Stored span starts lie in the range a Date holds (ingest refuses others), so the lookup window is clamped to it:
-    // its bounds then always prune partitions, and stay in DateTime64's range.
-    private static readonly DateTimeOffset StoredFrom = DateTimeOffset.UnixEpoch;
-    private static readonly DateTimeOffset StoredTo = new(2149, 6, 7, 0, 0, 0, TimeSpan.Zero);
-
     // The kinds of span that make a call, and that answer one.
     private const string Calling = $"'{SpanKinds.Client}', '{SpanKinds.Producer}'";
     private const string Receiving = $"'{SpanKinds.Server}', '{SpanKinds.Consumer}'";
@@ -42,8 +37,9 @@ public sealed partial class ClickHouseEventStore
         var parameters = new ClickHouseParameterCollection();
         var range = TimeConditions(query.From, query.To, parameters, "start");
         var (windowFrom, windowTo) = query.LookupWindow;
-        parameters.AddParameter("window_from", Microseconds(windowFrom < StoredFrom ? StoredFrom : windowFrom));
-        parameters.AddParameter("window_to", Microseconds(windowTo > StoredTo ? StoredTo : windowTo));
+        // The lookup window is clamped to the stored range (StoredMicroseconds), so its bounds always prune partitions.
+        parameters.AddParameter("window_from", StoredMicroseconds(windowFrom));
+        parameters.AddParameter("window_to", StoredMicroseconds(windowTo));
 
         var dialect = ClickHouseDialect.Instance;
         string Attribute(string name)
@@ -72,23 +68,25 @@ public sealed partial class ClickHouseEventStore
                    quantilesExactInclusiveMerge(0.5, 0.95, 0.99)(call_durations) AS latency
             FROM (
                 -- Part 0: entry spans. Part 1: under a span's own key, a call to something that sends no spans; under its
-                -- parent's key (is_hint), what the span around a renamable call names: the service it calls (peer.service,
-                -- for a call named only by its address) and the service it is in (for a call without one). Each edge's
-                -- calls, a renamable one apart (rename_key) with its hint row; a hint whose span is no call is dropped.
+                -- parent's key (its hint row: part 1, is_child 1), what the span around a renamable call names: the
+                -- service it calls (peer.service, for a call named only by its address that has no service or is in the
+                -- parent's) and the service it is in (for a call without one). Each edge's calls, a renamable one apart
+                -- (rename_key) with its hint row; a hint whose span is no call is dropped. Every column here is a
+                -- grouping key, an aggregate or made of them: the hint condition is written into each aggregate.
                 SELECT if(part = 0, is_child = 1 AND parent_found = 1, true) AS has_source,
                        if(part = 0, parent_service, span_service) AS row_source,
                        if(part = 0, span_service, span_target) AS row_target,
                        if(part = 0, '{{ServiceMapNodeKinds.Service}}', target_kind) AS row_kind,
                        if(part = 1 AND renamable, concat(trace_id, ':', span_id), '') AS rename_key,
-                       part = 1 AND is_child = 1 AS is_hint,
-                       anyIf(parent_service, is_hint) AS hint_service,
-                       anyIf(parent_peer, is_hint AND target_kind = '{{ServiceMapNodeKinds.External}}') AS hint_peer,
+                       anyIf(parent_service, part = 1 AND is_child = 1) AS hint_service,
+                       anyIf(parent_peer, part = 1 AND is_child = 1 AND target_kind = '{{ServiceMapNodeKinds.External}}'
+                                          AND (isNull(span_service) OR ifNull(parent_service = span_service, 0))) AS hint_peer,
                        coalesce(row_source, hint_service) AS call_source,
                        coalesce(hint_peer, row_target) AS call_target,
                        if(isNotNull(hint_peer), '{{ServiceMapNodeKinds.Service}}', row_kind) AS call_kind,
-                       countIf(NOT is_hint) AS call_requests,
-                       countIf(NOT is_hint AND span_status = '{{SpanStatuses.Error}}') AS call_errors,
-                       quantilesExactInclusiveStateIf(0.5, 0.95, 0.99)(toFloat64(span_duration), NOT is_hint) AS call_durations
+                       countIf(part = 0 OR is_child = 0) AS call_requests,
+                       countIf((part = 0 OR is_child = 0) AND span_status = '{{SpanStatuses.Error}}') AS call_errors,
+                       quantilesExactInclusiveStateIf(0.5, 0.95, 0.99)(toFloat64(span_duration), part = 0 OR is_child = 0) AS call_durations
                 FROM (
                     SELECT trace_id, span_id, is_child, parent_id, span_service, span_duration, span_status, in_range,
                            span_target, target_kind, renamable, receiving,

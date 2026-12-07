@@ -4,8 +4,6 @@ import {
   edgeFilter,
   edgePath,
   failedOnly,
-  formatPercent,
-  formatRate,
   layoutServiceMap,
   nodeFilter,
   nodeKey,
@@ -101,13 +99,17 @@ describe('filters', () => {
 
   it('finds the traces behind a call', () => {
     expect(edgeFilter({ source: 'frontend', target: 'checkout', targetKind: 'service' })).toBe(
-      "(@Service = 'checkout' or @Service = 'frontend' and `peer.service` = 'checkout')",
+      "(@Service = 'checkout' or (@Service = 'frontend' or not has(@Service)) and `peer.service` = 'checkout')",
     )
     expect(edgeFilter({ source: null, target: 'checkout', targetKind: 'service' })).toBe(
       "(@Service = 'checkout' or not has(@Service) and `peer.service` = 'checkout')",
     )
     expect(edgeFilter({ source: 'checkout', target: 'api.example.com', targetKind: 'external' })).toBe(
-      "@Service = 'checkout' and @Kind in ['Client', 'Producer'] and (`server.address` = 'api.example.com' or `net.peer.name` = 'api.example.com')",
+      "(@Service = 'checkout' or not has(@Service)) and @Kind in ['Client', 'Producer'] and (`server.address` = 'api.example.com' or `net.peer.name` = 'api.example.com')",
+    )
+    // A call without a service counts as the service's around it, so the caller's spans include those without one.
+    expect(edgeFilter({ source: null, target: 'redis', targetKind: 'database' })).toBe(
+      "not has(@Service) and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'redis' or `db.system` = 'redis')",
     )
     expect(failedOnly("(@Service = 'a' or @Service = 'b')")).toBe("(@Service = 'a' or @Service = 'b') and @Status = 'Error'")
   })
@@ -116,14 +118,5 @@ describe('filters', () => {
 describe('numbers', () => {
   it('rates calls per second over the range', () => {
     expect(ratePerSecond(stats(7200), { from: '2026-12-03T12:00:00Z', to: '2026-12-03T13:00:00Z' })).toBe(2)
-    expect(formatRate(2)).toBe('2.00/s')
-    expect(formatRate(12.34)).toBe('12.3/s')
-    expect(formatRate(1234.5)).toBe('1235/s')
-    expect(formatRate(0.001)).toBe('<0.01/s')
-    expect(formatRate(0)).toBe('0/s')
-    expect(formatPercent(0)).toBe('0%')
-    expect(formatPercent(0.0004)).toBe('<0.1%')
-    expect(formatPercent(0.0123)).toBe('1.2%')
-    expect(formatPercent(0.5)).toBe('50%')
   })
 })
