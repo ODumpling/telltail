@@ -22,7 +22,7 @@ public sealed class FakeLlmServer : IAsyncDisposable
     public const string DefaultAnswer = """{"query": "@Level = 'Error'", "explanation": "Error events."}""";
 
     private readonly WebApplication _app;
-    private readonly ConcurrentQueue<(int Status, string Text, JsonNode? Body)> _replies = new();
+    private readonly ConcurrentQueue<(int Status, string Text, JsonNode? Body, TimeSpan Delay)> _replies = new();
 
     private FakeLlmServer(WebApplication app) => _app = app;
 
@@ -46,7 +46,12 @@ public sealed class FakeLlmServer : IAsyncDisposable
             var body = await reader.ReadToEndAsync();
             server.Requests.Enqueue(new Request(
                 http.Request.Path, http.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString(), StringComparer.OrdinalIgnoreCase), body));
-            var (status, text, json) = server._replies.TryDequeue(out var reply) ? reply : (200, server.DefaultText, null);
+            var (status, text, json, delay) = server._replies.TryDequeue(out var reply) ? reply : (200, server.DefaultText, null, TimeSpan.Zero);
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, CancellationToken.None);
+            }
+
             http.Response.StatusCode = status;
             http.Response.ContentType = "application/json";
             if (status is 503 or 529)
@@ -89,14 +94,17 @@ public sealed class FakeLlmServer : IAsyncDisposable
     {
         foreach (var (status, text) in replies)
         {
-            _replies.Enqueue((status, text, null));
+            _replies.Enqueue((status, text, null, TimeSpan.Zero));
         }
     }
 
     public void Reply(params string[] texts) => Reply([.. texts.Select(t => (200, t))]);
 
     /// <summary>Queues a reply with this whole body.</summary>
-    public void ReplyJson(int status, JsonNode body) => _replies.Enqueue((status, "", body));
+    public void ReplyJson(int status, JsonNode body) => _replies.Enqueue((status, "", body, TimeSpan.Zero));
+
+    /// <summary>Queues the model's text with 200, sent after <paramref name="delay"/>.</summary>
+    public void ReplyAfter(TimeSpan delay, string text) => _replies.Enqueue((200, text, null, delay));
 
     /// <summary>Clears queued replies and recorded requests, and restores <see cref="DefaultText"/>.</summary>
     public void Reset()

@@ -621,6 +621,10 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<DateTimeOffset?>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
                     b.HasKey("Id");
 
                     b.ToTable("AssistantSettings");
@@ -631,7 +635,8 @@ namespace TellTail.Data.Migrations.Postgres
                             Id = 1,
                             DataSharing = false,
                             Enabled = false,
-                            Provider = 0
+                            Provider = 0,
+                            Version = 0
                         });
                 });
 

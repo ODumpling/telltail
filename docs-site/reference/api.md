@@ -301,7 +301,7 @@ See [HTTP checks](/features/http-checks). Header values are never returned: chec
 
 ## Assistant
 
-See [Assistant](/features/assistant). Off until an Admin sets an endpoint and turns it on; while off, the `POST` endpoints are `404` with `code: "assistant_off"`. Each user gets `Assistant:RequestsPerHour` requests to `query`, `explain-query` and `explain` together (`429`, `code: "assistant_rate_limited"`, `retryAfter` in seconds). The endpoint failing is a `502` and not answering in `Assistant:Timeout` a `504`, with the reason in `title`.
+See [Assistant](/features/assistant). Off until an Admin sets an endpoint and turns it on; while off, the `POST` endpoints are `404` with `code: "assistant_off"`. Each user gets `Assistant:RequestsPerHour` requests to `query`, `explain-query` and `explain` together (`429`, `code: "assistant_rate_limited"`, `retryAfter` in seconds). The endpoint failing is a `502` and not answering in `Assistant:Timeout` (one deadline for every call a request makes) a `504`, with the reason in `title`.
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
@@ -309,8 +309,8 @@ See [Assistant](/features/assistant). Off until an Admin sets an endpoint and tu
 | `POST` | `/api/assistant/query` | Viewer | `{ question, target?, query? }` (`target` `events`, the default: a filter or a `select` query; `spans`: a span filter; `query`: the one in the box, for context) → `{ query, explanation }`. The query parses (the model is asked once more with the parser's error if not); nothing is run. `422` when the model couldn't write one that parses |
 | `POST` | `/api/assistant/explain-query` | Viewer | `{ query, target? }` → `{ explanation }`: why the query doesn't parse (sends only the query and the parser's error); `400` if it parses |
 | `POST` | `/api/assistant/explain` | Viewer | `{ eventId }` or `{ traceId }` → `{ explanation }`: sends the event or trace, redacted and shortened, to the endpoint (audited as `assistant.explain`). `403` (`code: "data_sharing_off"`) unless data sharing is on; `404` if it isn't stored |
-| `GET` | `/api/assistant/settings` | Admin | `{ enabled, provider, baseUrl, model, hasApiKey, dataSharing, defaultAnthropicModel, defaultAnthropicBaseUrl, updatedAt }`. The API key is never returned |
-| `PUT` | `/api/assistant/settings` | Admin | `{ enabled?, provider?, baseUrl?, model?, apiKey?, dataSharing? }` (left out: unchanged; `provider` `openai-compatible` or `anthropic`; `apiKey` `""` removes it). Changing the provider or the URL's scheme, host or port needs the key entered again (or removed). Audited as `assistant.update` (the URL's host, never the key) |
+| `GET` | `/api/assistant/settings` | Admin | `{ enabled, provider, baseUrl, model, hasApiKey, dataSharing, defaultAnthropicModel, defaultAnthropicBaseUrl, updatedAt, version }`. The API key is never returned; `version` goes up on every save |
+| `PUT` | `/api/assistant/settings` | Admin | `{ enabled?, provider?, baseUrl?, model?, apiKey?, dataSharing?, version? }` (left out: unchanged; `provider` `openai-compatible` or `anthropic`; `apiKey` `""` removes it, else printable ASCII without spaces; `baseUrl` without a user name or `@` in its address). Changing the provider or the URL's scheme, host or port needs the key entered again (or removed). `409` when `version` (the one the edit started from) isn't the saved one, or another save got in first. Audited as `assistant.update` (the URL's host, never the key) |
 
 ## Plugins
 

@@ -16,7 +16,10 @@ public sealed class AssistantOptions : OutboundNetworkOptions
     /// <summary>Most <see cref="MaxOutputTokens"/>.</summary>
     public const int MaxOutputTokensLimit = 64_000;
 
-    /// <summary>How long one request to the endpoint may take, the answer included.</summary>
+    /// <summary>
+    /// How long a user's request to the assistant may take: one deadline (<see cref="AssistantDeadline"/>) for every call it
+    /// makes to the endpoint, retries and asking again included.
+    /// </summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>The most tokens the model may write per answer (its reasoning included, where the model reasons first).</summary>

@@ -15,7 +15,13 @@ import {
 
 /** Settings › Assistant (Admins): the language model endpoint, and whether the assistant and data sharing are on. */
 export function AssistantSettingsPage() {
-  const { data, isPending, isError } = useQuery(assistantSettingsQuery)
+  const { data, isPending, isError, refetch } = useQuery(assistantSettingsQuery)
+  // Bumped to start the form again from the latest settings (after someone else saved them).
+  const [generation, setGeneration] = useState(0)
+  const reload = async () => {
+    await refetch()
+    setGeneration((g) => g + 1)
+  }
 
   return (
     <section aria-labelledby="assistant-heading" className="flex flex-col gap-4">
@@ -35,13 +41,13 @@ export function AssistantSettingsPage() {
           Couldn’t load assistant settings. Check that the server is running, then reload.
         </p>
       ) : (
-        <AssistantForm settings={data} />
+        <AssistantForm key={generation} settings={data} onReload={() => void reload()} />
       )}
     </section>
   )
 }
 
-function AssistantForm({ settings }: { settings: AssistantSettings }) {
+function AssistantForm({ settings, onReload }: { settings: AssistantSettings; onReload: () => void }) {
   const queryClient = useQueryClient()
   const id = useId()
   const [provider, setProvider] = useState<AssistantProvider>(settings.provider)
@@ -51,7 +57,10 @@ function AssistantForm({ settings }: { settings: AssistantSettings }) {
   const [removeKey, setRemoveKey] = useState(false)
   const [enabled, setEnabled] = useState(settings.enabled)
   const [dataSharing, setDataSharing] = useState(settings.dataSharing)
+  // The version this edit started from: a save over someone else's newer one is refused (409), not mixed with it.
+  const [version, setVersion] = useState(settings.version)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [conflict, setConflict] = useState(false)
   const anthropic = provider === 'anthropic'
 
   const save = useMutation({
@@ -60,10 +69,16 @@ function AssistantForm({ settings }: { settings: AssistantSettings }) {
       setErrors({})
       setApiKey('')
       setRemoveKey(false)
+      setVersion(saved.version)
       queryClient.setQueryData(assistantSettingsQuery.queryKey, saved)
       void queryClient.invalidateQueries({ queryKey: assistantStatusQuery.queryKey, exact: true })
     },
     onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        setErrors({})
+        setConflict(true)
+        return
+      }
       const fieldErrors = error instanceof ApiError ? error.errors : {}
       setErrors(
         Object.keys(fieldErrors).length > 0
@@ -83,6 +98,7 @@ function AssistantForm({ settings }: { settings: AssistantSettings }) {
       apiKey: removeKey ? '' : apiKey.trim() || undefined,
       enabled,
       dataSharing,
+      version,
     })
   }
 
@@ -244,6 +260,14 @@ function AssistantForm({ settings }: { settings: AssistantSettings }) {
         <p role="alert" className="text-sm text-destructive">
           {errors.form}
         </p>
+      )}
+      {conflict && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive">
+          <p>Someone else saved these settings since you opened them, so yours weren’t saved. Reload to see theirs, then make your changes again.</p>
+          <Button type="button" variant="outline" size="sm" onClick={onReload}>
+            Reload
+          </Button>
+        </div>
       )}
 
       <div className="flex items-center gap-3">

@@ -22,7 +22,8 @@ namespace TellTail.Data.Migrations.Sqlite
                     Model = table.Column<string>(type: "TEXT", maxLength: 200, nullable: true),
                     ApiKey = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: true),
                     DataSharing = table.Column<bool>(type: "INTEGER", nullable: false),
-                    UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: true)
+                    UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: true),
+                    Version = table.Column<int>(type: "INTEGER", nullable: false)
                 },
                 constraints: table =>
                 {
@@ -31,8 +32,8 @@ namespace TellTail.Data.Migrations.Sqlite
 
             migrationBuilder.InsertData(
                 table: "AssistantSettings",
-                columns: new[] { "Id", "ApiKey", "BaseUrl", "DataSharing", "Enabled", "Model", "Provider", "UpdatedAt" },
-                values: new object[] { 1, null, null, false, false, null, 0, null });
+                columns: new[] { "Id", "ApiKey", "BaseUrl", "DataSharing", "Enabled", "Model", "Provider", "UpdatedAt", "Version" },
+                values: new object[] { 1, null, null, false, false, null, 0, null, 0 });
         }
 
         /// <inheritdoc />

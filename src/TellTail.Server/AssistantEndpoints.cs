@@ -22,7 +22,8 @@ namespace TellTail.Server;
 /// <item><c>POST /explain-query</c> (Viewers): why a query doesn't parse; sends the query and the parser's error only.</item>
 /// <item><c>POST /explain</c> (Viewers, data sharing on): one event or trace, read with the caller's access, redacted
 /// with the current redaction rules and shortened, then explained; audited.</item>
-/// <item><c>GET</c>/<c>PUT /settings</c> (Admins): the endpoint; the API key is write-only.</item>
+/// <item><c>GET</c>/<c>PUT /settings</c> (Admins): the endpoint; the API key is write-only. A save from an older
+/// <c>version</c>, or racing another, is 409.</item>
 /// </list>
 /// Off, the use endpoints are 404 (<c>assistant_off</c>); explaining with data sharing off is 403 (<c>data_sharing_off</c>).
 /// Each user gets <c>Assistant:RequestsPerHour</c> requests (429 past it); the endpoint failing is 502, timing out 504.
@@ -111,13 +112,17 @@ public static class AssistantEndpoints
         var computed = spans ? null : await db.LoadComputedFieldsAsync(cancellationToken);
         var names = spans ? [] : await PropertyNamesAsync(properties, options.Value.MaxPropertyNames, cancellationToken);
         (string Query, string Error)? previous = null;
+
+        // Both attempts (and their retries) share one Assistant:Timeout.
+        var deadline = client.StartDeadline();
         try
         {
             // One retry: the parser's error usually tells the model exactly what to fix.
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 var user = AssistantPrompts.QueryUser(question, spans, current, names, computed?.Names ?? [], previous);
-                var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.QuerySystem, user, AssistantPrompts.QuerySchema(), AssistantPrompts.QueryEffort), cancellationToken);
+                var answer = await client.CompleteAsync(
+                    settings, new AssistantPrompt(AssistantPrompts.QuerySystem, user, AssistantPrompts.QuerySchema(), AssistantPrompts.QueryEffort), deadline, cancellationToken);
                 var (query, explanation) = AssistantPrompts.ParseQueryAnswer(answer);
                 if (query is null)
                 {
@@ -276,18 +281,25 @@ public static class AssistantEndpoints
 
         var host = AssistantClient.EndpointOf(settings).Host;
         var details = string.Create(CultureInfo.InvariantCulture, $"Sent {document.Length} characters (redacted) to {host}");
+        // Recorded whatever happens, the caller leaving included (CancellationToken.None): the data was sent, or may have been.
+        string answer;
         try
         {
-            var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.ExplainSystem, document, Effort: AssistantPrompts.ExplainEffort, Cache: false), cancellationToken);
-            await audit.RecordAsync(AuditActions.AssistantExplain, target, details, cancellationToken: cancellationToken);
-            return TypedResults.Ok(new ExplanationDto(answer));
+            answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.ExplainSystem, document, Effort: AssistantPrompts.ExplainEffort, Cache: false), cancellationToken);
         }
         catch (AssistantException ex)
         {
-            // The data may have reached the endpoint even though no answer came back.
             await audit.RecordAsync(AuditActions.AssistantExplain, target, details, AuditOutcome.Failure, cancellationToken: CancellationToken.None);
             return Failed(ex);
         }
+        catch (OperationCanceledException)
+        {
+            await audit.RecordAsync(AuditActions.AssistantExplain, target, details, AuditOutcome.Failure, cancellationToken: CancellationToken.None);
+            throw;
+        }
+
+        await audit.RecordAsync(AuditActions.AssistantExplain, target, details, cancellationToken: CancellationToken.None);
+        return TypedResults.Ok(new ExplanationDto(answer));
     }
 
     private static async Task<IResult> GetSettings(MetadataDbContext db, CancellationToken cancellationToken) =>
@@ -297,6 +309,11 @@ public static class AssistantEndpoints
         AssistantSettingsInput input, MetadataDbContext db, AssistantClient client, IAuditLog audit, TimeProvider time, CancellationToken cancellationToken)
     {
         var settings = await db.AssistantSettings.SingleAsync(cancellationToken);
+        if (input.Version is { } version && version != settings.Version)
+        {
+            return Conflict();
+        }
+
         var before = Snapshot.Of(settings);
         var errors = new Dictionary<string, string[]>();
 
@@ -325,9 +342,10 @@ public static class AssistantEndpoints
         }
 
         var apiKey = input.ApiKey is null ? settings.ApiKey : input.ApiKey.Trim() is { Length: > 0 } key ? key : null;
-        if (apiKey is not null && (apiKey.Length > AssistantSettings.MaxApiKeyLength || apiKey.Any(char.IsControl)))
+        // It goes in a header as is: printable ASCII only, no spaces.
+        if (apiKey is not null && (apiKey.Length > AssistantSettings.MaxApiKeyLength || apiKey.Any(c => c is < '!' or > '~')))
         {
-            errors["apiKey"] = [$"Use at most {AssistantSettings.MaxApiKeyLength} characters, without line breaks or control characters."];
+            errors["apiKey"] = [$"Use at most {AssistantSettings.MaxApiKeyLength} characters: letters, digits and ASCII punctuation, without spaces."];
         }
 
         // A saved key only ever goes where it was entered for: changing the provider, or the scheme, host or port requests go
@@ -369,10 +387,26 @@ public static class AssistantEndpoints
         settings.Enabled = enabled;
         settings.DataSharing = input.DataSharing ?? settings.DataSharing;
         settings.UpdatedAt = time.GetUtcNow();
-        await db.SaveChangesAsync(cancellationToken);
+
+        // Saved only where the version is still the one read above: two Admins saving at once can't mix their changes
+        // (a new URL with the old key, say).
+        settings.Version++;
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return Conflict();
+        }
+
         await audit.RecordAsync(AuditActions.AssistantUpdate, SettingsTarget, Changes(before, Snapshot.Of(settings)), cancellationToken: cancellationToken);
         return TypedResults.Ok(ToDto(settings));
     }
+
+    private static IResult Conflict() => TypedResults.Problem(
+        statusCode: StatusCodes.Status409Conflict,
+        title: "The assistant settings were saved elsewhere since you opened them. Reload them, then make your changes again.");
 
     /// <summary>Whether a query parses where it would run; null if it does, else the parser's message (with where).</summary>
     internal static string? Check(string query, bool spans, ComputedFields? computed)
@@ -463,7 +497,8 @@ public static class AssistantEndpoints
         s.DataSharing,
         AssistantClient.DefaultAnthropicModel,
         AssistantClient.AnthropicBaseUrl,
-        s.UpdatedAt);
+        s.UpdatedAt,
+        s.Version);
 
     // The URL can hold a token in its path, so only its host is recorded; the key never is.
     private static string Changes(Snapshot before, Snapshot after)
@@ -549,13 +584,15 @@ public static class AssistantEndpoints
         bool DataSharing,
         string DefaultAnthropicModel,
         string DefaultAnthropicBaseUrl,
-        DateTimeOffset? UpdatedAt);
+        DateTimeOffset? UpdatedAt,
+        int Version);
 
     /// <param name="Provider"><c>openai-compatible</c> or <c>anthropic</c>.</param>
     /// <param name="BaseUrl">Empty removes it.</param>
     /// <param name="Model">Empty removes it (Anthropic then uses its default).</param>
     /// <param name="ApiKey">Null (or left out) keeps the saved key; empty removes it.</param>
-    public sealed record AssistantSettingsInput(string? Provider, string? BaseUrl, string? Model, string? ApiKey, bool? Enabled, bool? DataSharing);
+    /// <param name="Version">The version the edit started from: a newer save refuses it (409). Null skips the check.</param>
+    public sealed record AssistantSettingsInput(string? Provider, string? BaseUrl, string? Model, string? ApiKey, bool? Enabled, bool? DataSharing, int? Version = null);
 }
 
 /// <summary>

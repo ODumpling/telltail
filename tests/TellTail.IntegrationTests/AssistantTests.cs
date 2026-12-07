@@ -7,10 +7,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Redaction;
 using TellTail.Core.Traces;
 using TellTail.Data;
 using TellTail.Data.Assistant;
 using TellTail.Data.Audit;
+using TellTail.Data.Redaction;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -65,12 +67,22 @@ public sealed class AssistantFixture : IAsyncLifetime
 
         var page = await Server.CreateAuthenticatedClient().GetFromJsonAsync<EventPageDto>("/api/events?filter=" + Uri.EscapeDataString("has(CustomerEmail)"), Ct);
         SignupEventId = Assert.Single(page!.Events).Id.ToString();
+
+        await using var scope = Server.Services.CreateAsyncScope();
+        _redactionRules = await scope.ServiceProvider.GetRequiredService<RedactionSettingsService>().GetDefaultsAsync(Ct);
     }
 
-    /// <summary>The assistant back to its defaults (off, no endpoint or key) and the fake with no replies or requests.</summary>
+    private IReadOnlyList<RedactionRule> _redactionRules = [];
+
+    /// <summary>
+    /// The assistant back to its defaults (off, no endpoint or key), the default redaction rules back to the server's
+    /// first ones, and the fake with no replies or requests.
+    /// </summary>
     public async Task ResetAsync()
     {
         await using var scope = Server.Services.CreateAsyncScope();
+        await scope.ServiceProvider.GetRequiredService<RedactionSettingsService>().SaveDefaultsAsync(_redactionRules, Ct);
+        scope.ServiceProvider.GetRequiredService<IngestRedaction>().Invalidate();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         var settings = await db.AssistantSettings.SingleAsync(Ct);
         settings.Enabled = false;
@@ -147,6 +159,36 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
         using var client = new AssistantClient(Options.Create(new AssistantOptions()), NullLogger<AssistantClient>.Instance);
         Assert.Contains("AllowLoopback", client.Validate("http://127.0.0.1:11434/v1"), StringComparison.Ordinal);
         Assert.Null(client.Validate("https://models.example.com/v1"));
+        Assert.Null(client.Validate("https://models.example.com/v1/@team"));
+
+        // An @ in the authority is refused even with an empty user name (UserInfo is then empty).
+        Assert.NotNull(client.Validate("https://@models.example.com/v1"));
+        Assert.NotNull(client.Validate("https://user@models.example.com/v1"));
+        Assert.NotNull(client.Validate("https://:@models.example.com"));
+    }
+
+    [Fact]
+    public async Task A_save_from_an_older_version_is_refused_and_api_keys_must_be_printable_ascii()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var opened = await Settings(admin);
+        var saved = await Enable(admin, "openai-compatible");
+        Assert.Equal(opened.Version + 1, saved.Version);
+
+        // Another Admin's form, opened before that save: refused, nothing changed.
+        var stale = await admin.PutAsJsonAsync("/api/assistant/settings", new { baseUrl = "https://models.example.com/v1", apiKey = "sk-other", version = opened.Version }, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal(_llm.Url + "/v1", (await Settings(admin)).BaseUrl);
+        var current = await admin.PutAsJsonAsync("/api/assistant/settings", new { model = "m2", version = saved.Version }, Ct);
+        current.EnsureSuccessStatusCode();
+        Assert.Equal(saved.Version + 1, (await current.Content.ReadFromJsonAsync<AssistantEndpoints.AssistantSettingsDto>(Ct))!.Version);
+
+        foreach (var key in new[] { "sk-with space", "sk-ключ", "sk- x", "sk-\u007f" })
+        {
+            Assert.Contains("apiKey", (await Errors(await admin.PutAsJsonAsync("/api/assistant/settings", new { apiKey = key }, Ct))).Keys);
+        }
+
+        (await admin.PutAsJsonAsync("/api/assistant/settings", new { apiKey = "sk-proj_A1.b2~c3+/=" }, Ct)).EnsureSuccessStatusCode();
     }
 
     [Fact]
@@ -167,7 +209,7 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
         (await admin.PutAsJsonAsync("/api/assistant/settings", new { enabled = false, baseUrl = "https://models.example.com/v1", apiKey = "" }, Ct)).EnsureSuccessStatusCode();
         Assert.False((await Settings(admin)).HasApiKey);
 
-        var entries = (await AuditAsync(AuditActions.AssistantUpdate)).Where(e => e.Id > since).ToList();
+        var entries = await AuditAsync(AuditActions.AssistantUpdate, since);
         Assert.Equal(["Turned on; URL: 127.0.0.1; Model: local-model; API key set", "Model: other-model", "Turned off; URL: models.example.com; API key removed"], entries.Select(e => e.Details));
         Assert.All(entries, e => Assert.DoesNotContain(ApiKey, e.Details!, StringComparison.Ordinal));
     }
@@ -317,6 +359,10 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
     [InlineData("claude-opus-4-7", true)]
     [InlineData("claude-sonnet-4-6", true)]
     [InlineData("anthropic.claude-opus-5-5", true)]
+    [InlineData("claude-opus-5.5", true)]
+    [InlineData("claude-sonnet-4.6", true)]
+    [InlineData("claude-opus-6-0", false)]
+    [InlineData("claude-haiku-4.5", false)]
     [InlineData("claude-haiku-4-5", false)]
     [InlineData("claude-sonnet-4-5-20250929", false)]
     [InlineData("claude-opus-4-5", false)]
@@ -337,6 +383,7 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
         var id = fixture.SignupEventId;
         await Enable(admin, "openai-compatible");
         var viewer = NewUser();
+        var since = await LastAuditIdAsync();
 
         var off = await viewer.PostAsJsonAsync("/api/assistant/explain", new { eventId = id }, Ct);
         Assert.Equal(HttpStatusCode.Forbidden, off.StatusCode);
@@ -359,7 +406,8 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
         Assert.DoesNotContain("ada@example.com", sent, StringComparison.Ordinal);
         Assert.DoesNotContain("hunter22", sent, StringComparison.Ordinal);
         Assert.Contains("[REDACTED]", sent, StringComparison.Ordinal);
-        Assert.Contains(await AuditAsync(AuditActions.AssistantExplain), e => e.TargetType == AuditTargets.Event && e.TargetId == id);
+        var audited = Assert.Single(await AuditAsync(AuditActions.AssistantExplain, since));
+        Assert.Equal((AuditTargets.Event, id, AuditOutcome.Success), (audited.TargetType, audited.TargetId, audited.Outcome));
 
         Assert.Equal(HttpStatusCode.NotFound, (await viewer.PostAsJsonAsync("/api/assistant/explain", new { eventId = Guid.NewGuid() }, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await viewer.PostAsJsonAsync("/api/assistant/explain", new { eventId = id, traceId = new string('a', 32) }, Ct)).StatusCode);
@@ -491,6 +539,96 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
     }
 
     [Fact]
+    public async Task A_max_tokens_too_large_for_the_model_points_at_the_setting_and_the_switch_waits_for_an_answer()
+    {
+        await Enable(_server.CreateAuthenticatedClient(), "openai-compatible", model: "capped-model");
+        var user = NewUser();
+
+        // Refused for its value: not sent again with max_completion_tokens, which a server may ignore (losing the cap).
+        _llm.ReplyJson(400, Error("max_tokens is too large: 8192. This model supports at most 4096 completion tokens, whereas you provided 8192.", param: "max_tokens", code: "invalid_value"));
+        var capped = await user.PostAsJsonAsync("/api/assistant/query", new { question = "errors" }, Ct);
+        Assert.Equal(HttpStatusCode.BadGateway, capped.StatusCode);
+        Assert.Contains("Assistant:MaxOutputTokens", await capped.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.True(Assert.Single(_llm.Requests).Json.TryGetProperty("max_tokens", out _));
+
+        // Unsupported, but the retry with max_completion_tokens fails too: not remembered, so the next request sends max_tokens.
+        _llm.Requests.Clear();
+        _llm.ReplyJson(400, Error("Unsupported parameter: 'max_tokens'.", param: "max_tokens", code: "unsupported_parameter"));
+        _llm.Reply((500, "Internal error"));
+        Assert.Equal(HttpStatusCode.BadGateway, (await user.PostAsJsonAsync("/api/assistant/query", new { question = "errors" }, Ct)).StatusCode);
+        (await user.PostAsJsonAsync("/api/assistant/query", new { question = "errors" }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(["max_tokens", "max_completion_tokens", "max_tokens"], _llm.Requests.Select(r => r.Json.TryGetProperty("max_tokens", out _) ? "max_tokens" : "max_completion_tokens"));
+    }
+
+    [Theory]
+    [InlineData("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.", null, null, false, "Unsupported")]
+    [InlineData("Invalid request", "max_tokens", "unsupported_parameter", false, "Unsupported")]
+    [InlineData("This model takes max_completion_tokens.", null, null, false, "Unsupported")]
+    [InlineData("max_tokens is too large: 8192. This model supports at most 4096 completion tokens.", "max_tokens", null, false, "Cap")]
+    [InlineData("Invalid value", "max_tokens", "invalid_value", false, "Cap")]
+    [InlineData("max_completion_tokens is too large: 8192.", "max_completion_tokens", null, true, "Cap")]
+    [InlineData("Unknown model 'x'.", "model", null, false, "None")]
+    [InlineData("messages must not be empty", null, null, true, "None")]
+    public void A_400_about_the_output_cap_is_read_as_unsupported_or_as_its_value(string message, string? param, string? code, bool completionTokens, string expected)
+    {
+        var body = JsonSerializer.SerializeToElement(Error(message, param, code));
+        Assert.Equal(expected, AssistantClient.MaxTokensErrorOf(body, completionTokens).ToString());
+    }
+
+    [Fact]
+    public async Task One_deadline_covers_every_call_a_request_makes()
+    {
+        using var client = new AssistantClient(
+            Options.Create(new AssistantOptions { AllowLoopback = true, Timeout = TimeSpan.FromSeconds(2) }), NullLogger<AssistantClient>.Instance);
+        var settings = new AssistantSettings { Enabled = true, BaseUrl = _llm.Url + "/v1", Model = "local-model" };
+        var prompt = new AssistantPrompt("system", "question");
+        _llm.ReplyAfter(TimeSpan.FromSeconds(1.2), "first");
+        _llm.ReplyAfter(TimeSpan.FromSeconds(1.2), "second");
+
+        // Each call alone fits in the timeout; the two together don't.
+        var deadline = client.StartDeadline();
+        Assert.Equal("first", await client.CompleteAsync(settings, prompt, deadline, Ct));
+        var late = await Assert.ThrowsAsync<AssistantException>(() => client.CompleteAsync(settings, prompt, deadline, Ct));
+        Assert.Equal(504, late.Status);
+    }
+
+    [Fact]
+    public async Task An_explanation_the_caller_leaves_is_audited_as_a_failure()
+    {
+        await Enable(_server.CreateAuthenticatedClient(), "openai-compatible", dataSharing: true);
+        var since = await LastAuditIdAsync();
+        _llm.ReplyAfter(TimeSpan.FromSeconds(5), "Too late.");
+
+        // The caller leaves once the event has been sent.
+        using var leave = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var explain = NewUser().PostAsJsonAsync("/api/assistant/explain", new { eventId = fixture.SignupEventId }, leave.Token);
+        for (var i = 0; i < 100 && _llm.Requests.IsEmpty; i++)
+        {
+            await Task.Delay(50, Ct);
+        }
+
+        Assert.Single(_llm.Requests);
+        await leave.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => explain);
+
+        // Recorded once the server sees the request aborted.
+        List<AuditEntry> entries = [];
+        for (var i = 0; i < 50 && entries.Count == 0; i++)
+        {
+            await Task.Delay(100, Ct);
+            entries = await AuditAsync(AuditActions.AssistantExplain, since);
+        }
+
+        var entry = Assert.Single(entries);
+        Assert.Equal((AuditTargets.Event, fixture.SignupEventId, AuditOutcome.Failure), (entry.TargetType, entry.TargetId, entry.Outcome));
+    }
+
+    private static JsonObject Error(string message, string? param = null, string? code = null) => new()
+    {
+        ["error"] = new JsonObject { ["message"] = message, ["type"] = "invalid_request_error", ["param"] = param, ["code"] = code },
+    };
+
+    [Fact]
     public async Task A_blocked_address_is_not_named_to_the_user()
     {
         // Saved directly: the settings endpoint refuses it, but a host name can resolve to such an address.
@@ -564,11 +702,12 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
     private static async Task<AssistantEndpoints.AssistantSettingsDto> Settings(HttpClient admin) =>
         (await admin.GetFromJsonAsync<AssistantEndpoints.AssistantSettingsDto>("/api/assistant/settings", Ct))!;
 
-    private async Task<List<AuditEntry>> AuditAsync(string action)
+    /// <summary>This test's entries: those for <paramref name="action"/> after <paramref name="since"/> (<see cref="LastAuditIdAsync"/>).</summary>
+    private async Task<List<AuditEntry>> AuditAsync(string action, long since)
     {
         await using var scope = _server.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        return await db.AuditEntries.AsNoTracking().Where(e => e.Action == action).OrderBy(e => e.Id).ToListAsync(Ct);
+        return await db.AuditEntries.AsNoTracking().Where(e => e.Action == action && e.Id > since).OrderBy(e => e.Id).ToListAsync(Ct);
     }
 
     private async Task<long> LastAuditIdAsync()

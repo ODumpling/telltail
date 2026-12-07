@@ -602,6 +602,10 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<DateTimeOffset?>("UpdatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
                     b.HasKey("Id");
 
                     b.ToTable("AssistantSettings");
@@ -612,7 +616,8 @@ namespace TellTail.Data.Migrations.Sqlite
                             Id = 1,
                             DataSharing = false,
                             Enabled = false,
-                            Provider = 0
+                            Provider = 0,
+                            Version = 0
                         });
                 });
 

@@ -134,6 +134,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         assistant.Property(a => a.BaseUrl).HasMaxLength(Assistant.AssistantSettings.MaxUrlLength);
         assistant.Property(a => a.Model).HasMaxLength(Assistant.AssistantSettings.MaxModelLength);
         assistant.Property(a => a.ApiKey).HasMaxLength(Assistant.AssistantSettings.MaxApiKeyLength);
+        assistant.Property(a => a.Version).IsConcurrencyToken();
         assistant.HasData(new AssistantSettings());
 
         var lookup = modelBuilder.Entity<LookupTable>();

@@ -765,6 +765,8 @@ export type AssistantSettings = {
   defaultAnthropicModel: string
   defaultAnthropicBaseUrl: string
   updatedAt: string | null
+  /** Goes up on every save; sent back with a save, which is refused (409) if someone saved since. */
+  version: number
 }
 
 /** Left-out fields stay as they are; `apiKey: ''` removes the key. */
@@ -775,6 +777,8 @@ export type AssistantSettingsInput = {
   model?: string
   apiKey?: string
   dataSharing?: boolean
+  /** The version the edit started from: a newer save refuses it (409, `ApiError.status`). */
+  version?: number
 }
 
 export const assistantSettingsQuery = queryOptions({

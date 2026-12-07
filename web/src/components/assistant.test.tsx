@@ -232,6 +232,7 @@ const settings: AssistantSettings = {
   defaultAnthropicModel: 'claude-opus-5-5',
   defaultAnthropicBaseUrl: 'https://api.anthropic.com',
   updatedAt: '2026-12-07T10:00:00Z',
+  version: 3,
 }
 
 describe('Assistant settings', () => {
@@ -240,7 +241,10 @@ describe('Assistant settings', () => {
       { enabled: false, dataSharing: false },
       {
         'GET /api/assistant/settings': () => Response.json(settings),
-        'PUT /api/assistant/settings': (init) => Response.json({ ...settings, ...JSON.parse(String(init!.body)), hasApiKey: true }),
+        'PUT /api/assistant/settings': (init) => {
+          const input = JSON.parse(String(init!.body)) as { version: number }
+          return Response.json({ ...settings, ...input, hasApiKey: true, version: input.version + 1 })
+        },
       },
     )
     const user = userEvent.setup()
@@ -260,9 +264,37 @@ describe('Assistant settings', () => {
     await waitFor(() => expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(2))
 
     const [first, second] = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([, init]) => JSON.parse(String(init!.body)))
-    expect(first).toEqual({ provider: 'openai-compatible', baseUrl: 'http://models:8000/v1', model: 'local-model', enabled: true, dataSharing: false })
-    expect(second).toMatchObject({ apiKey: 'new-secret' })
+    expect(first).toEqual({ provider: 'openai-compatible', baseUrl: 'http://models:8000/v1', model: 'local-model', enabled: true, dataSharing: false, version: 3 })
+    // From the version the first save returned.
+    expect(second).toMatchObject({ apiKey: 'new-secret', version: 4 })
     await waitFor(() => expect(key).toHaveValue(''))
+  })
+
+  it('says when someone else saved meanwhile and reloads their settings', async () => {
+    let current = settings
+    stubApi(
+      { enabled: false, dataSharing: false },
+      {
+        'GET /api/assistant/settings': () => Response.json(current),
+        'PUT /api/assistant/settings': () =>
+          Response.json({ title: 'The assistant settings were saved elsewhere since you opened them.', status: 409 }, { status: 409 }),
+      },
+    )
+    const user = userEvent.setup()
+    renderApp('/settings/assistant')
+
+    const model = await screen.findByLabelText('Model')
+    await user.clear(model)
+    await user.type(model, 'mine')
+    current = { ...settings, model: 'theirs', version: 4 }
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText(/Someone else saved these settings since you opened them/)).toBeInTheDocument()
+    expect(screen.queryByText('Saved.')).not.toBeInTheDocument()
+    expect(model).toHaveValue('mine')
+
+    await user.click(screen.getByRole('button', { name: 'Reload' }))
+    await waitFor(() => expect(screen.getByLabelText('Model')).toHaveValue('theirs'))
+    expect(screen.queryByText(/Someone else saved these settings/)).not.toBeInTheDocument()
   })
 
   it('is for Admins only', async () => {

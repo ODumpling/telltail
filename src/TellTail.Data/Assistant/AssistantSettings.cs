@@ -47,4 +47,7 @@ public sealed class AssistantSettings
     public bool DataSharing { get; set; }
 
     public DateTimeOffset? UpdatedAt { get; set; }
+
+    /// <summary>Goes up on every save. A concurrency token: a save based on an older read is refused.</summary>
+    public int Version { get; set; }
 }

@@ -31,15 +31,28 @@ public sealed class AssistantException(string message, int status = StatusCodes.
 }
 
 /// <summary>
+/// When a user's request to the assistant must be answered by: <c>Assistant:Timeout</c> after it started, shared by every
+/// call to the endpoint it makes (asking again, retries). Start one with <see cref="AssistantClient.StartDeadline"/>.
+/// </summary>
+public readonly record struct AssistantDeadline(long Started, TimeSpan Timeout)
+{
+    /// <summary>The time left; zero or less once it has passed.</summary>
+    public TimeSpan Remaining => Timeout - Stopwatch.GetElapsedTime(Started);
+}
+
+/// <summary>
 /// Sends prompts to the configured language model endpoint: a chat completions API (<c>POST {base}/chat/completions</c>)
 /// or the Anthropic Messages API (<c>POST {base}/v1/messages</c>). Guarded because the server makes the request: http(s)
 /// only, no proxy, no redirects, connects only to addresses <see cref="OutboundAddressPolicy"/> allows (checked on the
-/// resolved address), <c>Assistant:Timeout</c> per request (a retry included) and a cap on how much of a response is
-/// read. The API key goes only in its header; it is never logged, and errors never echo the endpoint's response body.
+/// resolved address), <c>Assistant:Timeout</c> per user request (an <see cref="AssistantDeadline"/> shared by every call,
+/// retries included) and a cap on how much of a response is read. The API key goes only in its header; it is never
+/// logged, and errors never echo the endpoint's response body.
 /// <para>
-/// At most one retry, within the timeout: after a 503 or 529 (overloaded), waiting as long as <c>retry-after</c> asks if
-/// that leaves the retry at least as long again; and for chat completions, after a 400 that names <c>max_tokens</c> (some
-/// hosted reasoning models take only <c>max_completion_tokens</c>), with that instead, remembered for the URL and model.
+/// At most one retry per call, within the deadline: after a 503 or 529 (overloaded), waiting as long as
+/// <c>retry-after</c> asks if that leaves the retry at least as long again; and for chat completions, after a 400 saying
+/// <c>max_tokens</c> isn't supported (some hosted reasoning models take only <c>max_completion_tokens</c>), with that
+/// instead, remembered for the URL and model once that retry is answered. A 400 refusing the cap's value (too large for
+/// the model) isn't retried: its error points at <c>Assistant:MaxOutputTokens</c>.
 /// </para>
 /// </summary>
 public sealed partial class AssistantClient : IDisposable
@@ -86,7 +99,7 @@ public sealed partial class AssistantClient : IDisposable
     private readonly OutboundAddressPolicy _policy;
     private readonly ILogger<AssistantClient> _logger;
 
-    // Chat completions URLs and models that refused max_tokens with a 400: they are sent max_completion_tokens.
+    // Chat completions URLs and models that refused max_tokens as unsupported, then answered with max_completion_tokens.
     private readonly ConcurrentDictionary<string, bool> _completionTokens = new(StringComparer.Ordinal);
 
     public AssistantClient(IOptions<AssistantOptions> options, ILogger<AssistantClient> logger)
@@ -117,12 +130,22 @@ public sealed partial class AssistantClient : IDisposable
             return $"Use at most {AssistantSettings.MaxUrlLength} characters.";
         }
 
-        if (uri.Query.Length > 0 || uri.Fragment.Length > 0 || uri.UserInfo.Length > 0)
+        // An empty user name (https://@host) leaves UserInfo empty: the authority as written is checked too.
+        if (uri.Query.Length > 0 || uri.Fragment.Length > 0 || uri.UserInfo.Length > 0 || Authority(url).Contains('@'))
         {
             return "Enter the base URL without a query string, fragment or user name; the API key has its own field.";
         }
 
         return _policy.CheckHost(uri);
+    }
+
+    /// <summary>The authority of an absolute URL as written: from after <c>://</c> to the first <c>/</c>, <c>\</c>, <c>?</c> or <c>#</c>.</summary>
+    private static ReadOnlySpan<char> Authority(string url)
+    {
+        var start = url.IndexOf("://", StringComparison.Ordinal);
+        var rest = start < 0 ? url.AsSpan() : url.AsSpan(start + 3);
+        var end = rest.IndexOfAny(['/', '\\', '?', '#']);
+        return end < 0 ? rest : rest[..end];
     }
 
     /// <summary>The model the endpoint is sent: the saved one, else (Anthropic) <see cref="DefaultAnthropicModel"/>.</summary>
@@ -143,25 +166,42 @@ public sealed partial class AssistantClient : IDisposable
     /// <summary>Whether <paramref name="endpoint"/> is the Claude API itself, not a gateway or another platform.</summary>
     public static bool IsClaudeApi(Uri endpoint) => endpoint.Host.Equals(AnthropicHost, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Whether <paramref name="model"/> is known to take <c>output_config.effort</c>.</summary>
+    /// <summary>
+    /// Whether <paramref name="model"/> is known to take <c>output_config.effort</c>. Dots count as dashes, so a
+    /// gateway's <c>claude-opus-5.5</c> matches <c>claude-opus-5-5</c>; ids not known yet get no effort.
+    /// </summary>
     public static bool TakesEffort(string model)
     {
-        var at = model.IndexOf("claude-", StringComparison.Ordinal);
-        return at >= 0 && EffortModels.Any(m => model.AsSpan(at).StartsWith(m, StringComparison.Ordinal));
+        var id = model.Replace('.', '-');
+        var at = id.IndexOf("claude-", StringComparison.Ordinal);
+        return at >= 0 && EffortModels.Any(m => id.AsSpan(at).StartsWith(m, StringComparison.Ordinal));
     }
 
-    /// <summary>Sends <paramref name="prompt"/> and returns the model's text answer.</summary>
+    /// <summary>A deadline <c>Assistant:Timeout</c> from now, for every call one user request makes.</summary>
+    public AssistantDeadline StartDeadline() => new(Stopwatch.GetTimestamp(), _options.Timeout);
+
+    /// <summary>Sends <paramref name="prompt"/> and returns the model's text answer, within <c>Assistant:Timeout</c> from now.</summary>
     /// <exception cref="AssistantException">The endpoint failed, refused, timed out or answered with nothing usable.</exception>
-    public async Task<string> CompleteAsync(AssistantSettings settings, AssistantPrompt prompt, CancellationToken cancellationToken)
+    public Task<string> CompleteAsync(AssistantSettings settings, AssistantPrompt prompt, CancellationToken cancellationToken) =>
+        CompleteAsync(settings, prompt, StartDeadline(), cancellationToken);
+
+    /// <summary>Sends <paramref name="prompt"/> and returns the model's text answer, by <paramref name="deadline"/>.</summary>
+    /// <exception cref="AssistantException">The endpoint failed, refused, timed out or answered with nothing usable.</exception>
+    public async Task<string> CompleteAsync(AssistantSettings settings, AssistantPrompt prompt, AssistantDeadline deadline, CancellationToken cancellationToken)
     {
         var model = ModelOf(settings) ?? throw new AssistantException("No model is set; an Admin sets one in Settings › Assistant.", StatusCodes.Status409Conflict);
         var endpoint = EndpointOf(settings);
         var anthropic = settings.Provider == AssistantProvider.Anthropic;
         var tokensKey = $"{endpoint}\n{model}";
         var completionTokens = !anthropic && _completionTokens.ContainsKey(tokensKey);
+        var switched = false;
+        if (deadline.Remaining <= TimeSpan.Zero)
+        {
+            throw TimedOut(deadline);
+        }
+
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(_options.Timeout);
-        var started = Stopwatch.GetTimestamp();
+        timeout.CancelAfter(deadline.Remaining);
         try
         {
             for (var attempt = 0; ; attempt++)
@@ -173,34 +213,48 @@ public sealed partial class AssistantClient : IDisposable
                 var body = await ReadJsonAsync(response, timeout.Token);
                 if (response.IsSuccessStatusCode)
                 {
-                    return anthropic ? AnthropicText(body) : ChatText(body);
+                    var text = anthropic ? AnthropicText(body) : ChatText(body);
+
+                    // Remembered only once the endpoint took max_completion_tokens: one that ignores it would lose the cap.
+                    if (switched)
+                    {
+                        _completionTokens[tokensKey] = true;
+                    }
+
+                    return text;
                 }
 
                 // Only the status and the error's type are logged: an error message can quote part of the key.
                 LogRefused(settings.Provider, (int)response.StatusCode, ErrorType(body));
+                var tokensError = response.StatusCode == HttpStatusCode.BadRequest ? MaxTokensErrorOf(body, completionTokens) : MaxTokensError.None;
                 if (attempt == 0)
                 {
-                    if (RetryDelay(response, _options.Timeout - Stopwatch.GetElapsedTime(started)) is { } delay)
+                    if (RetryDelay(response, deadline.Remaining) is { } delay)
                     {
                         await Task.Delay(delay, timeout.Token);
                         continue;
                     }
 
-                    if (!anthropic && !completionTokens && response.StatusCode == HttpStatusCode.BadRequest && NamesMaxTokens(body))
+                    if (!anthropic && !completionTokens && tokensError == MaxTokensError.Unsupported)
                     {
-                        completionTokens = _completionTokens[tokensKey] = true;
+                        completionTokens = switched = true;
                         continue;
                     }
                 }
 
-                throw new AssistantException(Refused(response.StatusCode));
+                throw new AssistantException(tokensError == MaxTokensError.Cap
+                    ? $"The assistant's endpoint refused the output limit of {_options.MaxOutputTokens} tokens as too large for the model (400). An Admin can lower Assistant:MaxOutputTokens."
+                    : Refused(response.StatusCode));
             }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new AssistantException($"The assistant's endpoint didn't answer within {_options.Timeout.TotalSeconds:0} seconds.", StatusCodes.Status504GatewayTimeout);
+            throw TimedOut(deadline);
         }
     }
+
+    private static AssistantException TimedOut(AssistantDeadline deadline) =>
+        new($"The assistant's endpoint didn't answer within {deadline.Timeout.TotalSeconds:0} seconds.", StatusCodes.Status504GatewayTimeout);
 
     /// <summary>How long to wait before retrying an overloaded answer (503, 529); null not to retry it.</summary>
     /// <param name="remaining">The time left of <c>Assistant:Timeout</c>: the retry must get at least as long as the wait.</param>
@@ -327,11 +381,47 @@ public sealed partial class AssistantClient : IDisposable
         }
     }
 
-    private static bool NamesMaxTokens(JsonElement body) =>
-        body.ValueKind == JsonValueKind.Object && body.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
-        && ((error.TryGetProperty("param", out var param) && param.ValueEquals("max_tokens"))
-            || (error.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String
-                && message.GetString()!.Contains("max_tokens", StringComparison.Ordinal)));
+    /// <summary>What a chat completions 400 says about the output cap.</summary>
+    internal enum MaxTokensError
+    {
+        /// <summary>Nothing (or the error isn't about the cap).</summary>
+        None,
+
+        /// <summary><c>max_tokens</c> isn't supported: send <c>max_completion_tokens</c> instead.</summary>
+        Unsupported,
+
+        /// <summary>The cap that was sent was refused for its value (too large for the model, say).</summary>
+        Cap,
+    }
+
+    /// <summary>
+    /// Reads a 400's <c>error</c>: <see cref="MaxTokensError.Unsupported"/> when it is about <c>max_tokens</c> and says it is
+    /// unsupported (<c>code: unsupported_parameter</c>, or "unsupported"/"not supported" in the message), or its message
+    /// names <c>max_completion_tokens</c>; <see cref="MaxTokensError.Cap"/> when it is otherwise about the cap that was sent.
+    /// </summary>
+    /// <param name="completionTokens">The request sent <c>max_completion_tokens</c>, not <c>max_tokens</c>.</param>
+    internal static MaxTokensError MaxTokensErrorOf(JsonElement body, bool completionTokens)
+    {
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("error", out var error) || error.ValueKind != JsonValueKind.Object)
+        {
+            return MaxTokensError.None;
+        }
+
+        var param = error.TryGetProperty("param", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+        var code = error.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+        var message = error.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()! : "";
+        var sent = completionTokens ? "max_completion_tokens" : "max_tokens";
+        if (param != sent && !message.Contains(sent, StringComparison.Ordinal))
+        {
+            return !completionTokens && message.Contains("max_completion_tokens", StringComparison.Ordinal) ? MaxTokensError.Unsupported : MaxTokensError.None;
+        }
+
+        var unsupported = code == "unsupported_parameter"
+            || message.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("not supported", StringComparison.OrdinalIgnoreCase)
+            || (!completionTokens && message.Contains("max_completion_tokens", StringComparison.Ordinal));
+        return unsupported ? MaxTokensError.Unsupported : MaxTokensError.Cap;
+    }
 
     private static string AnthropicText(JsonElement body)
     {
