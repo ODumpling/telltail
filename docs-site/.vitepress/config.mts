@@ -67,6 +67,7 @@ export default defineConfig({
           { text: 'Service performance', link: '/features/service-performance' },
           { text: 'Service map', link: '/features/service-map' },
           { text: 'Metrics', link: '/features/metrics' },
+          { text: 'Profiles', link: '/features/profiles' },
           { text: 'Live tail and signals', link: '/features/live-tail-signals' },
           { text: 'Computed fields', link: '/features/computed-fields' },
           { text: 'Dashboards and alerts', link: '/features/dashboards-alerts' },

@@ -1342,6 +1342,9 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<int?>("MetricsDays")
                         .HasColumnType("INTEGER");
 
+                    b.Property<int?>("ProfilesDays")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int?>("SpansDays")
                         .HasColumnType("INTEGER");
 

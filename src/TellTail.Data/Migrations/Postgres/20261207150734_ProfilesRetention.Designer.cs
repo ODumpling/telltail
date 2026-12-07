@@ -12,8 +12,8 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Postgres
 {
     [DbContext(typeof(PostgresMetadataDbContext))]
-    [Migration("20261207155419_AnomalyDetection")]
-    partial class AnomalyDetection
+    [Migration("20261207150734_ProfilesRetention")]
+    partial class ProfilesRetention
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -214,52 +214,6 @@ namespace TellTail.Data.Migrations.Postgres
                     b.ToTable("AspNetUserTokens", (string)null);
                 });
 
-            modelBuilder.Entity("TellTail.Data.Alerts.AlertBaseline", b =>
-                {
-                    b.Property<int>("RuleId")
-                        .HasColumnType("integer");
-
-                    b.Property<string>("SeriesId")
-                        .HasMaxLength(32)
-                        .HasColumnType("character varying(32)");
-
-                    b.Property<string>("Basis")
-                        .IsRequired()
-                        .HasMaxLength(32)
-                        .HasColumnType("character varying(32)");
-
-                    b.Property<DateTimeOffset>("ComputedAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<DateTimeOffset>("HistoryFrom")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<DateTimeOffset>("LearnedFrom")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<string>("Name")
-                        .HasMaxLength(1000)
-                        .HasColumnType("character varying(1000)");
-
-                    b.Property<int>("Samples")
-                        .HasColumnType("integer");
-
-                    b.Property<bool>("Shortened")
-                        .HasColumnType("boolean");
-
-                    b.Property<string>("Slots")
-                        .IsRequired()
-                        .HasColumnType("text");
-
-                    b.Property<string>("Values")
-                        .HasMaxLength(4000)
-                        .HasColumnType("character varying(4000)");
-
-                    b.HasKey("RuleId", "SeriesId");
-
-                    b.ToTable("AlertBaselines", (string)null);
-                });
-
             modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
                 {
                     b.Property<int>("RuleId")
@@ -268,9 +222,6 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<string>("Id")
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
-
-                    b.Property<DateTimeOffset?>("BandlessSince")
-                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Channels")
                         .IsRequired()
@@ -281,9 +232,6 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.Property<DateTimeOffset?>("FiringSince")
                         .HasColumnType("timestamp with time zone");
-
-                    b.Property<double?>("LastExpected")
-                        .HasColumnType("double precision");
 
                     b.Property<DateTimeOffset?>("LastNotifiedAt")
                         .HasColumnType("timestamp with time zone");
@@ -374,39 +322,6 @@ namespace TellTail.Data.Migrations.Postgres
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
 
-                    b.Property<string>("AnomalyDirection")
-                        .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("character varying(16)");
-
-                    b.Property<double>("AnomalyMinDeviation")
-                        .HasColumnType("double precision");
-
-                    b.Property<TimeSpan>("AnomalyMinHistory")
-                        .HasColumnType("interval");
-
-                    b.Property<double>("AnomalySensitivity")
-                        .HasColumnType("double precision");
-
-                    b.Property<DateTimeOffset?>("BandlessSince")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<string>("BaselineBasis")
-                        .HasMaxLength(32)
-                        .HasColumnType("character varying(32)");
-
-                    b.Property<string>("BaselineError")
-                        .HasMaxLength(1000)
-                        .HasColumnType("character varying(1000)");
-
-                    b.Property<DateTimeOffset?>("BaselineRefreshedAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<string>("Condition")
-                        .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("character varying(16)");
-
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -443,9 +358,6 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.Property<DateTimeOffset?>("LastEvaluatedAt")
                         .HasColumnType("timestamp with time zone");
-
-                    b.Property<double?>("LastExpected")
-                        .HasColumnType("double precision");
 
                     b.Property<DateTimeOffset?>("LastNotifiedAt")
                         .HasColumnType("timestamp with time zone");
@@ -1380,6 +1292,9 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<int?>("MetricsDays")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("ProfilesDays")
+                        .HasColumnType("integer");
+
                     b.Property<int?>("SpansDays")
                         .HasColumnType("integer");
 
@@ -1698,15 +1613,6 @@ namespace TellTail.Data.Migrations.Postgres
                     b.HasOne("TellTail.Data.Users.TellTailUser", null)
                         .WithMany()
                         .HasForeignKey("UserId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
-            modelBuilder.Entity("TellTail.Data.Alerts.AlertBaseline", b =>
-                {
-                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
-                        .WithMany()
-                        .HasForeignKey("RuleId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

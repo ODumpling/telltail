@@ -39,6 +39,7 @@ public sealed class MigratedBackend : StorageBackend
         await store.SealAsync(TestContext.Current.CancellationToken);
         await store.SealSpansAsync(TestContext.Current.CancellationToken);
         await store.SealMetricsAsync(TestContext.Current.CancellationToken);
+        await store.SealProfilesAsync(TestContext.Current.CancellationToken);
         if (EventMigrationState.Read(server.DataPath) is null)
         {
             using var migration = await StartAsync(server.DataPath);

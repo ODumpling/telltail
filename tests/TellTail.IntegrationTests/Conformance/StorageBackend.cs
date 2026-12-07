@@ -7,13 +7,16 @@ using Microsoft.Extensions.DependencyInjection;
 using Testcontainers.ClickHouse;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
-/// <summary>One batch of a data set: JSON posted to the ingest API, or events, spans or metric data points appended to the store as they are.</summary>
-public sealed record Batch(string? Json, IReadOnlyList<LogEvent>? Events, IReadOnlyList<Span>? Spans = null, IReadOnlyList<MetricPoint>? Points = null)
+/// <summary>One batch of a data set: JSON posted to the ingest API, or events, spans, metric data points or profile samples appended to the store as they are.</summary>
+public sealed record Batch(
+    string? Json, IReadOnlyList<LogEvent>? Events, IReadOnlyList<Span>? Spans = null, IReadOnlyList<MetricPoint>? Points = null,
+    IReadOnlyList<ProfileSample>? Samples = null)
 {
     public static implicit operator Batch(string json) => new(json, null);
 
@@ -22,6 +25,8 @@ public sealed record Batch(string? Json, IReadOnlyList<LogEvent>? Events, IReadO
     public static implicit operator Batch(Span[] spans) => new(null, null, spans);
 
     public static implicit operator Batch(MetricPoint[] points) => new(null, null, null, points);
+
+    public static implicit operator Batch(ProfileSample[] samples) => new(null, null, null, null, samples);
 }
 
 /// <summary>The events the ingest writer commits, as the live tail receives them.</summary>
@@ -73,6 +78,8 @@ public sealed class Dataset(TellTailFactory server, CommittedEvents committed)
     public ITraceQuery Traces => Server.Services.GetRequiredService<ITraceQuery>();
 
     public IMetricQuery Metrics => Server.Services.GetRequiredService<IMetricQuery>();
+
+    public IProfileQuery Profiles => Server.Services.GetRequiredService<IProfileQuery>();
 
     /// <summary>Every event written so far, as committed (before the store saw it).</summary>
     public CommittedEvents Committed => committed;
@@ -130,7 +137,7 @@ public abstract class StorageBackend : IAsyncLifetime
     }
 
     /// <summary>
-    /// Called between batches. Embedded seals what is hot (events, spans and metric points) into segments, so reads merge segments and the hot table;
+    /// Called between batches. Embedded seals what is hot (events, spans, metric points and profile samples) into segments, so reads merge segments and the hot table;
     /// ClickHouse has one table, so nothing.
     /// </summary>
     public abstract Task CheckpointAsync(TellTailFactory server);
@@ -182,6 +189,10 @@ public abstract class StorageBackend : IAsyncLifetime
             {
                 await dataset.Server.Services.GetRequiredService<IMetricStore>().AppendAsync(points, TestContext.Current.CancellationToken);
             }
+            else if (batches[i].Samples is { } samples)
+            {
+                await dataset.Server.Services.GetRequiredService<IProfileStore>().AppendAsync(samples, TestContext.Current.CancellationToken);
+            }
             else
             {
                 await dataset.Store.AppendAsync(batches[i].Events!, TestContext.Current.CancellationToken);
@@ -221,6 +232,7 @@ public class EmbeddedBackend : StorageBackend
         await store.SealAsync(TestContext.Current.CancellationToken);
         await store.SealSpansAsync(TestContext.Current.CancellationToken);
         await store.SealMetricsAsync(TestContext.Current.CancellationToken);
+        await store.SealProfilesAsync(TestContext.Current.CancellationToken);
     }
 
     protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
@@ -251,6 +263,7 @@ public sealed class BloomEmbeddedBackend : EmbeddedBackend
         var segment = await store.SealAsync(TestContext.Current.CancellationToken);
         await store.SealSpansAsync(TestContext.Current.CancellationToken);
         await store.SealMetricsAsync(TestContext.Current.CancellationToken);
+        await store.SealProfilesAsync(TestContext.Current.CancellationToken);
         var sidecar = segment?.Bloom is { } bloom ? Path.Combine(server.DataPath, bloom) : null;
         switch (sidecar is null ? -1 : Interlocked.Increment(ref _seals) % 4)
         {
