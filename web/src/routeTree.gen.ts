@@ -28,6 +28,7 @@ import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-lo
 import { Route as SettingsBackupRouteImport } from './routes/settings.backup'
 import { Route as SettingsForwardingRouteImport } from './routes/settings.forwarding'
 import { Route as SettingsIngestFiltersRouteImport } from './routes/settings.ingest-filters'
+import { Route as SettingsLookupTablesRouteImport } from './routes/settings.lookup-tables'
 import { Route as SettingsPinnedEventsRouteImport } from './routes/settings.pinned-events'
 import { Route as SettingsPipelinesRouteImport } from './routes/settings.pipelines'
 import { Route as SettingsPluginsRouteImport } from './routes/settings.plugins'
@@ -135,6 +136,11 @@ const SettingsIngestFiltersRoute = SettingsIngestFiltersRouteImport.update({
   path: '/ingest-filters',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsLookupTablesRoute = SettingsLookupTablesRouteImport.update({
+  id: '/lookup-tables',
+  path: '/lookup-tables',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsPinnedEventsRoute = SettingsPinnedEventsRouteImport.update({
   id: '/pinned-events',
   path: '/pinned-events',
@@ -208,6 +214,7 @@ export interface FileRoutesByFullPath {
   '/settings/backup': typeof SettingsBackupRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
+  '/settings/lookup-tables': typeof SettingsLookupTablesRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/pipelines': typeof SettingsPipelinesRoute
   '/settings/plugins': typeof SettingsPluginsRoute
@@ -239,6 +246,7 @@ export interface FileRoutesByTo {
   '/settings/backup': typeof SettingsBackupRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
+  '/settings/lookup-tables': typeof SettingsLookupTablesRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/pipelines': typeof SettingsPipelinesRoute
   '/settings/plugins': typeof SettingsPluginsRoute
@@ -272,6 +280,7 @@ export interface FileRoutesById {
   '/settings/backup': typeof SettingsBackupRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
+  '/settings/lookup-tables': typeof SettingsLookupTablesRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/pipelines': typeof SettingsPipelinesRoute
   '/settings/plugins': typeof SettingsPluginsRoute
@@ -306,6 +315,7 @@ export interface FileRouteTypes {
     | '/settings/backup'
     | '/settings/forwarding'
     | '/settings/ingest-filters'
+    | '/settings/lookup-tables'
     | '/settings/pinned-events'
     | '/settings/pipelines'
     | '/settings/plugins'
@@ -337,6 +347,7 @@ export interface FileRouteTypes {
     | '/settings/backup'
     | '/settings/forwarding'
     | '/settings/ingest-filters'
+    | '/settings/lookup-tables'
     | '/settings/pinned-events'
     | '/settings/pipelines'
     | '/settings/plugins'
@@ -369,6 +380,7 @@ export interface FileRouteTypes {
     | '/settings/backup'
     | '/settings/forwarding'
     | '/settings/ingest-filters'
+    | '/settings/lookup-tables'
     | '/settings/pinned-events'
     | '/settings/pipelines'
     | '/settings/plugins'
@@ -538,6 +550,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsIngestFiltersRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/lookup-tables': {
+      id: '/settings/lookup-tables'
+      path: '/lookup-tables'
+      fullPath: '/settings/lookup-tables'
+      preLoaderRoute: typeof SettingsLookupTablesRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/pinned-events': {
       id: '/settings/pinned-events'
       path: '/pinned-events'
@@ -625,6 +644,7 @@ interface SettingsRouteChildren {
   SettingsBackupRoute: typeof SettingsBackupRoute
   SettingsForwardingRoute: typeof SettingsForwardingRoute
   SettingsIngestFiltersRoute: typeof SettingsIngestFiltersRoute
+  SettingsLookupTablesRoute: typeof SettingsLookupTablesRoute
   SettingsPinnedEventsRoute: typeof SettingsPinnedEventsRoute
   SettingsPipelinesRoute: typeof SettingsPipelinesRoute
   SettingsPluginsRoute: typeof SettingsPluginsRoute
@@ -643,6 +663,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsBackupRoute: SettingsBackupRoute,
   SettingsForwardingRoute: SettingsForwardingRoute,
   SettingsIngestFiltersRoute: SettingsIngestFiltersRoute,
+  SettingsLookupTablesRoute: SettingsLookupTablesRoute,
   SettingsPinnedEventsRoute: SettingsPinnedEventsRoute,
   SettingsPipelinesRoute: SettingsPipelinesRoute,
   SettingsPluginsRoute: SettingsPluginsRoute,

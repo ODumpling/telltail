@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { ArrowDown, ArrowUp, Play, Plus, Trash2 } from 'lucide-react'
 import { QueryEditor } from '@/components/query-editor'
 import { Badge } from '@/components/ui/badge'
@@ -10,6 +11,7 @@ import { Textarea } from '@/components/ui/textarea'
 import {
   apiKeysQuery,
   errorsFrom,
+  lookupTablesQuery,
   namedPatternsQuery,
   pipelineQuery,
   saveApiKeyPipeline,
@@ -43,6 +45,17 @@ const processorTypes: readonly { type: ProcessorType; label: string; help: strin
   { type: 'set', label: 'Set', help: 'Sets a field to a value, or to another field’s value.' },
   { type: 'timestamp', label: 'Timestamp', help: 'Sets @Timestamp from a field, trying each format in turn.' },
   { type: 'level', label: 'Level', help: 'Sets @Level from a field, through a mapping or common spellings.' },
+  {
+    type: 'geoip',
+    label: 'GeoIP',
+    help: 'Looks up an IP address’s country, region, city, location and network (ASN) in the server’s GeoIP databases. Private and reserved addresses are left alone.',
+  },
+  { type: 'useragent', label: 'User agent', help: 'Parses a User-Agent header into browser, operating system and device.' },
+  {
+    type: 'lookup',
+    label: 'Lookup table',
+    help: 'Finds the row of an uploaded lookup table whose key column matches the field, and copies its other columns into attributes.',
+  },
 ]
 
 /** Each type's settings, in the order they're shown. */
@@ -56,6 +69,9 @@ const settingsOf: Record<ProcessorType, readonly Setting[]> = {
   set: ['field', 'value'],
   timestamp: ['field', 'formats', 'timeZone'],
   level: ['field', 'mapping'],
+  geoip: ['field', 'target'],
+  useragent: ['field', 'target'],
+  lookup: ['field', 'table', 'keyColumn', 'columns', 'prefix', 'ignoreCase'],
 }
 
 type Setting =
@@ -74,6 +90,9 @@ type Setting =
   | 'formats'
   | 'timeZone'
   | 'mapping'
+  | 'table'
+  | 'keyColumn'
+  | 'ignoreCase'
 
 type ValueKind = 'text' | 'json' | 'copy'
 
@@ -99,6 +118,9 @@ type Draft = {
   formats: string
   timeZone: string
   mapping: string
+  table: string
+  keyColumn: string
+  ignoreCase: boolean
   /**
    * A saved processor this server can't read (`type` is the type it was saved with): its stored JSON text, kept and sent
    * back untouched.
@@ -135,6 +157,9 @@ function newDraft(id: number, type: ProcessorType): Draft {
     formats: 'iso8601',
     timeZone: '',
     mapping: '',
+    table: '',
+    keyColumn: '',
+    ignoreCase: false,
   }
 }
 
@@ -170,6 +195,9 @@ function fromProcessor(p: PipelineProcessor, id: number): Draft {
     value: valueKind === 'copy' ? (p.copyFrom ?? '') : valueKind === 'text' ? String(p.value ?? '') : JSON.stringify(p.value),
     formats: (p.formats ?? ['iso8601']).join('\n'),
     timeZone: p.timeZone ?? '',
+    table: p.table ?? '',
+    keyColumn: p.keyColumn ?? '',
+    ignoreCase: p.ignoreCase ?? false,
     mapping: Object.entries(p.mapping ?? {})
       .map(([from, to]) => `${from} = ${to}`)
       .join('\n'),
@@ -199,6 +227,9 @@ function toProcessor(d: Draft): { processor: PipelineProcessor } | { errors: Row
   if (has('fields')) p.fields = list(d.fields, ',').filter(Boolean)
   if (has('formats')) p.formats = list(d.formats, /\r?\n/).filter(Boolean)
   if (has('timeZone') && d.timeZone.trim()) p.timeZone = d.timeZone.trim()
+  if (has('table')) p.table = d.table.trim()
+  if (has('keyColumn')) p.keyColumn = d.keyColumn.trim()
+  if (has('ignoreCase')) p.ignoreCase = d.ignoreCase
   if (has('mapping')) {
     const mapping: Record<string, string> = {}
     for (const line of list(d.mapping, /\r?\n/).filter(Boolean)) {
@@ -279,9 +310,10 @@ export function PipelinesPage() {
         </h2>
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
           Processors turn plain-text messages into fields as events arrive: extract with patterns, parse JSON or
-          key=value pairs, set the time and level, rename, remove and set fields. They run in order, each on the events
-          its condition matches, after the minimum level and before ingest filters and redaction. A processor that
-          fails keeps the event and tags it with <code>PipelineError</code>. Spans are not processed.
+          key=value pairs, set the time and level, rename, remove and set fields, and enrich events with IP locations,
+          parsed user agents and values from <Link to="/settings/lookup-tables" className="underline underline-offset-2">lookup tables</Link>. They run in order,
+          each on the events its condition matches, after the minimum level and before ingest filters and redaction. A
+          processor that fails keeps the event and tags it with <code>PipelineError</code>. Spans are not processed.
         </p>
       </div>
 
@@ -504,7 +536,34 @@ const settingLabels: Record<Setting, string> = {
   formats: 'Formats',
   timeZone: 'Time zone',
   mapping: 'Mapping',
+  table: 'Lookup table',
+  keyColumn: 'Key column',
+  ignoreCase: 'Ignore case',
 }
+
+/** Labels and hints that differ for one type (a lookup's prefix names attributes, not keys). */
+const typeLabels: Partial<Record<ProcessorType, Partial<Record<Setting, string>>>> = {
+  lookup: { prefix: 'Attribute prefix', columns: 'Columns to copy' },
+}
+
+const typeHints: Partial<Record<ProcessorType, Partial<Record<Setting, string>>>> = {
+  geoip: {
+    field: 'An attribute holding an IP address (IPv4 or IPv6, a port after it is fine).',
+    target: 'An object attribute; dotted names such as client_geo.city query its keys. Empty: the field’s name + _geo.',
+  },
+  useragent: {
+    field: 'An attribute holding a User-Agent header.',
+    target: 'An object attribute; dotted names such as ua_ua.browser query its keys. Empty: the field’s name + _ua.',
+  },
+  lookup: {
+    field: 'The attribute (or built-in) whose value is looked up.',
+    keyColumn: 'The table’s column the value must match.',
+    columns: 'Comma-separated. Empty: every column but the key column.',
+    prefix: 'Put before each column’s name, such as team_.',
+  },
+}
+
+const labelOf = (type: ProcessorType, setting: Setting) => typeLabels[type]?.[setting] ?? settingLabels[setting]
 
 const settingHints: Partial<Record<Setting, string>> = {
   field: 'A built-in such as @Message, or an attribute name.',
@@ -541,10 +600,14 @@ function ProcessorCard({
   const n = index + 1
   const help = processorTypes.find((t) => t.type === row.type)?.help
   const errorId = (setting: string) => `${id}-${setting}-error`
+  const tables = useQuery({ ...lookupTablesQuery, enabled: row.type === 'lookup' })
 
-  function text(setting: Exclude<Setting, 'trim' | 'value'>, options: { multiline?: boolean; placeholder?: string } = {}): ReactNode {
+  function text(
+    setting: Exclude<Setting, 'trim' | 'value' | 'ignoreCase'>,
+    options: { multiline?: boolean; placeholder?: string; choices?: readonly string[]; choose?: string } = {},
+  ): ReactNode {
     const error = errors[setting]
-    const hint = settingHints[setting]
+    const hint = typeHints[row.type]?.[setting] ?? settingHints[setting]
     const inputId = `${id}-${setting}`
     const describedBy = [error ? errorId(setting) : null, hint ? `${inputId}-hint` : null].filter(Boolean).join(' ') || undefined
     const props = {
@@ -558,9 +621,26 @@ function ProcessorCard({
     return (
       <div key={setting} className="flex flex-col gap-1">
         <Label htmlFor={inputId}>
-          {settingLabels[setting]} {n}
+          {labelOf(row.type, setting)} {n}
         </Label>
-        {options.multiline ? (
+        {options.choices ? (
+          <select
+            id={inputId}
+            value={row[setting]}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={describedBy}
+            className={selectClass}
+            onChange={(e) => onChange({ [setting]: e.target.value }, setting)}
+          >
+            <option value="">{options.choose}</option>
+            {/* A saved value that isn't there (any more) stays selectable, so it isn't changed unseen. */}
+            {[...(row[setting] && !options.choices.includes(row[setting]) ? [row[setting]] : []), ...options.choices].map((choice) => (
+              <option key={choice} value={choice}>
+                {choice}
+              </option>
+            ))}
+          </select>
+        ) : options.multiline ? (
           <Textarea {...props} rows={3} className="font-mono" onChange={(e) => onChange({ [setting]: e.target.value }, setting)} />
         ) : (
           <Input {...props} className="font-mono" onChange={(e) => onChange({ [setting]: e.target.value }, setting)} />
@@ -584,12 +664,39 @@ function ProcessorCard({
             {settingLabels.trim} {n}
           </label>
         )
+      case 'ignoreCase':
+        return (
+          <label key={name} className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={row.ignoreCase}
+              onChange={(e) => onChange({ ignoreCase: e.target.checked }, 'ignoreCase')}
+              className="size-4"
+            />
+            {settingLabels.ignoreCase} {n} <span className="text-muted-foreground">(when matching the key)</span>
+          </label>
+        )
       case 'value':
         return <ValueSetting key={name} row={row} n={n} error={errors.value} errorId={errorId('value')} onChange={onChange} />
       case 'pattern':
         return text(name, { placeholder: '^%{ip:client} %{word:method} %{uripath:path} %{int:status}' })
+      case 'table':
+        // While the tables load (or if they can't), the name can still be typed.
+        return tables.data
+          ? text(name, { choices: tables.data.map((t) => t.name), choose: tables.data.length ? 'Choose a table' : 'No tables: upload one first' })
+          : text(name, { placeholder: 'teams' })
+      case 'keyColumn': {
+        const columns = tables.data?.find((t) => t.name === row.table)?.columns
+        return columns ? text(name, { choices: columns, choose: 'Choose a column' }) : text(name, { placeholder: 'service' })
+      }
       case 'columns':
-        return text(name, { placeholder: 'client, , path' })
+        return text(name, { placeholder: row.type === 'lookup' ? 'team, owner' : 'client, , path' })
+      case 'prefix':
+        return text(name, { placeholder: row.type === 'lookup' ? 'team_' : undefined })
+      case 'target':
+        return text(name, {
+          placeholder: row.type === 'geoip' ? 'client_geo' : row.type === 'useragent' ? 'browser' : undefined,
+        })
       case 'formats':
       case 'mapping':
         return text(name, { multiline: true, placeholder: name === 'mapping' ? 'notice = Information' : undefined })

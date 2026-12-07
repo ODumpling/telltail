@@ -8,6 +8,7 @@ export const settingsSections: readonly {
     | '/settings/redaction'
     | '/settings/ingest-filters'
     | '/settings/pipelines'
+    | '/settings/lookup-tables'
     | '/settings/forwarding'
     | '/settings/plugins'
     | '/settings/retention'
@@ -25,6 +26,7 @@ export const settingsSections: readonly {
   { to: '/settings/redaction', label: 'Redaction', minimum: 'Admin' },
   { to: '/settings/ingest-filters', label: 'Ingest filters', minimum: 'Admin' },
   { to: '/settings/pipelines', label: 'Pipelines', minimum: 'Admin' },
+  { to: '/settings/lookup-tables', label: 'Lookup tables', minimum: 'Admin' },
   { to: '/settings/forwarding', label: 'Forwarding', minimum: 'Admin' },
   { to: '/settings/plugins', label: 'Plugins', minimum: 'Admin' },
   { to: '/settings/retention', label: 'Retention', minimum: 'Admin' },
