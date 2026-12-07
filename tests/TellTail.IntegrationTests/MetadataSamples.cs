@@ -168,9 +168,10 @@ internal static class MetadataSamples
             FiringSince = new DateTimeOffset(2026, 12, 1, 11, 59, 0, TimeSpan.FromHours(2)),
             FiringNotified = true,
             Muted = true,
-            Channels = [new AlertGroupChannel { ChannelId = channelId, Revision = 7, FiringNotified = true, LastNotifiedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero) }],
+            Channels = [new AlertGroupChannel { ChannelId = channelId, Revision = 7, FiringNotified = true, LastNotifiedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero), ResolveReason = "The baseline learned the new level as normal" }],
         });
-        // A learned baseline: a group's, with an hour of the week from weeks, one from days and the rest unknown.
+        // A learned baseline: a group's, with an hour of the week from weeks, one from days and the rest unknown, learned
+        // since a level shift.
         var expected = new double?[BaselineSlots.Count];
         var spread = new double?[BaselineSlots.Count];
         (expected[0], spread[0], expected[1], spread[1]) = (4.5, 1.25, 0, 1);
@@ -187,7 +188,7 @@ internal static class MetadataSamples
             LearnedFrom = new DateTimeOffset(2026, 11, 10, 9, 0, 0, TimeSpan.Zero),
             Shortened = true,
             Samples = 672,
-            Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2)),
+            Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2), new DateTimeOffset(2026, 11, 28, 6, 0, 0, TimeSpan.Zero)),
         });
 
         // An error group (the sample ingests no exception), with every status column set.

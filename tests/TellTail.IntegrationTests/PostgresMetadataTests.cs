@@ -328,6 +328,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             {
                 var stored = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertGroups.AsNoTracking().SingleAsync(Ct);
                 Assert.Equal(["@Service"], stored.Shortened);
+                Assert.Equal("The baseline learned the new level as normal", Assert.Single(stored.Channels).ResolveReason);
                 var errorGroupsRule = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AsNoTracking()
                     .SingleAsync(r => r.Title == "New errors", Ct);
                 Assert.NotNull(errorGroupsRule.ErrorGroupsCheckedUntil);
@@ -342,6 +343,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                     .SingleAsync(b => b.RuleId == anomalyStored.Id, Ct);
                 Assert.Equal((672, true, "wd"), (baseline.Samples, baseline.Shortened, baseline.Slots.Sources[..2]));
                 AssertSameTime(new DateTimeOffset(2026, 11, 10, 9, 0, 0, TimeSpan.Zero), baseline.LearnedFrom);
+                AssertSameTime(new DateTimeOffset(2026, 11, 28, 6, 0, 0, TimeSpan.Zero), Assert.NotNull(baseline.Slots.ShiftedAt));
                 Assert.Equal(
                     ((double?)4.5, (double?)1.25, (double?)0, (double?)1, (double?)null),
                     (baseline.Slots.Expected[0], baseline.Slots.Spread[0], baseline.Slots.Expected[1], baseline.Slots.Spread[1], baseline.Slots.Expected[2]));

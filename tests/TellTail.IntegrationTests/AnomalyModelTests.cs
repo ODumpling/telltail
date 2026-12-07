@@ -569,21 +569,96 @@ public sealed class AnomalyModelTests
     }
 
     [Theory]
+    [InlineData(1)]
     [InlineData(10)]
     [InlineData(60)]
-    public void An_outage_keeps_firing_and_coming_back_doesnt(int windowMinutes)
+    public void A_second_level_shift_learns_the_latest_level(int windowMinutes)
     {
-        // 50 events a minute, none for 8 days, then back: it once learned the outage as the new normal after 3–4 days
-        // (stopped firing) and then fired on the recovery.
+        // N(200, 20), then 1.5× (noise too) and, 5 days later, 1.5× that. Shifts were looked for over the last 21 days first
+        // and the first found returned: the first step's start, so the baseline learned both levels as one and its spread
+        // took both (twice the second level's own): +5σ was caught on 0–25% of windows for about a week. The latest level
+        // that holds two days is learned now.
         var window = TimeSpan.FromMinutes(windowMinutes);
         var random = new Random(windowMinutes);
+        var step = Sunday.AddDays(28).AddHours(13);
+        var second = step.AddDays(5);
+        var (fired, caught, judged) = Rolling(
+            window, step, 16, TimeSpan.FromHours(windowMinutes == 1 ? 24 : windowMinutes == 10 ? 12 : 6), counts: false,
+            at => at < step ? Normal(random, 200, 20) : at < second ? Normal(random, 300, 30) : Normal(random, 450, 45),
+            at => at < second ? 150 : 225);
+
+        Assert.All(judged, j => Assert.Equal(1, j));
+        var days = Days(fired, caught, from: 0);
+        Assert.True(fired[5] > 0.5, $"fired by day: {days}");
+        Assert.True(fired.Skip(8).All(f => f <= 0.1), $"fired by day: {days}");
+
+        // A day of 1h windows is 24: a few more or fewer of them caught moves it a lot.
+        Assert.True(caught.Skip(8).All(c => c > (windowMinutes == 60 ? 0.35 : 0.5)) && caught.Skip(8).Average() > 0.55, $"+5σ caught by day: {days}");
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(60)]
+    public void A_trend_isnt_learned_as_one_level(int windowMinutes)
+    {
+        // N(200, 20), then growing by a tenth of that a day. Once well outside the bands before it, it was found to be a
+        // level shift and learned from where it started: a band as wide as the trend had gone, which fired on nothing and
+        // caught 0–28% of +5σ from day 9 to day 20 (1h: 0–12%). A trending stretch is no level: it fires, or is learned in
+        // steps of a few days, so the band stays near where it is now.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + 1);
+        var start = Sunday.AddDays(28).AddHours(13);
+        double Level(DateTimeOffset at) => at < start ? 1 : 1 + (0.1 * (at - start).TotalDays);
+        var (fired, caught, _) = Rolling(
+            window, start, 21, TimeSpan.FromHours(windowMinutes == 10 ? 12 : 6), counts: false,
+            at => Normal(random, 200 * Level(at), 20), _ => 100);
+
+        // Learned in steps of a few days, so the day after one catches less (and a day of 1h windows is 24 of them).
+        var days = Days(fired, caught, from: 9);
+        Assert.True(caught.Skip(9).Average() > (windowMinutes == 60 ? 0.5 : 0.7) && caught.Skip(9).All(c => c > 0.2), $"+5σ caught by day: {days}");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(10)]
+    public void An_incident_that_comes_and_goes_isnt_learned_as_normal(int windowMinutes)
+    {
+        // N(200, 20), but from one day on 40% of windows (at random) are 2×. Over a third of the windows outside on one
+        // side looked like a level shift, learned from day 6: the incident's windows stopped firing, and the band (both
+        // levels) caught +5σ on 8–19% of the others. Since the shift, many of its hours' values are still at the old level:
+        // an incident, not a level.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + 2);
+        var start = Sunday.AddDays(28).AddHours(13);
+        var (fired, caught, _) = Rolling(
+            window, start, 12, TimeSpan.FromHours(windowMinutes == 1 ? 24 : 12), counts: false,
+            at => at >= start && random.NextDouble() < 0.4 ? Normal(random, 400, 40) : Normal(random, 200, 20), _ => 100);
+
+        // The incident's windows (40%) fire, and +5σ on the others too (caught: on all windows).
+        var days = Days(fired, caught, from: 0);
+        Assert.True(fired.All(f => f > 0.3), $"fired by day: {days}");
+        Assert.True(caught.All(c => c > 0.7), $"+5σ caught by day: {days}");
+    }
+
+    [Theory]
+    [InlineData(10, 8)]
+    [InlineData(60, 8)]
+    [InlineData(10, 20)]
+    [InlineData(60, 20)]
+    public void An_outage_keeps_firing_and_coming_back_doesnt(int windowMinutes, int length)
+    {
+        // 50 events a minute, none for 8 or 20 days, then back: it once learned the outage as the new normal after 3–4 days
+        // (stopped firing) and then fired on the recovery; then, once it was half the lookback (14 days), still did.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + length);
         var stop = Sunday.AddDays(28).AddHours(13);
-        var (fired, _, _) = Rolling(
-            window, stop, 22, TimeSpan.FromHours(windowMinutes == 10 ? 12 : 8), counts: true,
-            at => at >= stop && at < stop.AddDays(8) ? 0 : Poisson(random, 50 * windowMinutes), _ => 0);
+        var (fired, _, judged) = Rolling(
+            window, stop, length + 6, TimeSpan.FromHours(windowMinutes == 10 ? 12 : 8), counts: true,
+            at => at >= stop && at < stop.AddDays(length) ? 0 : Poisson(random, 50 * windowMinutes), _ => 0);
         var days = Days(fired, fired, from: 0);
-        Assert.True(fired.Take(8).All(f => f >= 0.95), $"fired by day: {days}");
-        Assert.True(fired.Skip(8).All(f => f <= 0.05), $"fired by day: {days}");
+        Assert.All(judged, j => Assert.Equal(1, j));
+        Assert.True(fired.Take(length).All(f => f >= 0.95), $"fired by day: {days}");
+        Assert.True(fired.Skip(length).All(f => f <= 0.05), $"fired by day: {days}");
     }
 
     [Theory]
