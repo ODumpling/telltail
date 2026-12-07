@@ -31,6 +31,7 @@ function useSignedIn(redirect?: string) {
 const ssoErrors = {
   denied: 'Your account can’t sign in to TellTail. Ask an admin for access.',
   failed: 'Single sign-on didn’t complete. Try again.',
+  busy: 'Too many sign-ins from your network. Try again in a minute.',
 }
 
 export function LoginPage() {

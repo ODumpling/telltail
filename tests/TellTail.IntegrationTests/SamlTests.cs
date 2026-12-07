@@ -9,6 +9,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Tokens.Saml2;
 using TellTail.Data;
 using TellTail.Server;
 
@@ -329,12 +330,74 @@ public sealed class SamlTests : IAsyncDisposable
 
         Assert.Equal("/events", (await CompleteAsync(started[0])).Headers.Location!.OriginalString);
 
-        // Starting more than that drops the unfinished ones.
+        // Starting more than that drops the oldest unfinished one only.
         (_, var another) = await StartAsync(server, browser);
         (_, var last) = await StartAsync(server, browser);
-        Assert.Equal("/login?error=failed", (await CompleteAsync(another)).Headers.Location!.OriginalString);
         Assert.Equal("/login?error=failed", (await CompleteAsync(started[1])).Headers.Location!.OriginalString);
-        Assert.Equal("/events", (await CompleteAsync(last)).Headers.Location!.OriginalString);
+        foreach (var requestId in new[] { started[2], another, last })
+        {
+            Assert.Equal("/events", (await CompleteAsync(requestId)).Headers.Location!.OriginalString);
+        }
+    }
+
+    [Fact]
+    public async Task Unfinished_sign_ins_keep_the_cookie_header_under_4_kb()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+
+        // A browser whose cookies the test keeps, to see the Cookie header it sends.
+        var browser = server.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = false });
+        var jar = new Dictionary<string, string>(StringComparer.Ordinal);
+        string CookieHeader() => string.Join("; ", jar.Select(c => $"{c.Key}={c.Value}"));
+        async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request)
+        {
+            using (request)
+            {
+                if (jar.Count > 0)
+                {
+                    request.Headers.Add("Cookie", CookieHeader());
+                }
+
+                var response = await browser.SendAsync(request, Ct);
+                foreach (var header in response.Headers.TryGetValues("Set-Cookie", out var values) ? values : [])
+                {
+                    var pair = header.Split(';')[0].Split('=', 2);
+                    if (pair[1].Length == 0)
+                    {
+                        jar.Remove(pair[0]);
+                    }
+                    else
+                    {
+                        jar[pair[0]] = pair[1];
+                    }
+                }
+
+                return response;
+            }
+        }
+
+        // The longest page kept, started over and over: the oldest are dropped.
+        var longest = "/events?q=" + new string('y', SamlAuthentication.MaxRedirectLength - 10);
+        var started = new List<string>();
+        for (var i = 0; i < 2 * SamlAuthentication.MaxPendingSignIns; i++)
+        {
+            var start = await SendAsync(new HttpRequestMessage(HttpMethod.Get, $"/api/auth/saml/login?redirect={Uri.EscapeDataString(longest)}"));
+            Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
+            started.Add(FakeSamlIdp.ReadRequest(start.Headers.Location!).Id);
+            Assert.True(CookieHeader().Length < 4096, $"Cookie header of {CookieHeader().Length} bytes");
+        }
+
+        Assert.InRange(jar.Count, 3, SamlAuthentication.MaxPendingSignIns);
+        Assert.DoesNotContain($"TellTail.Saml.{started[0]}", jar.Keys);
+
+        // The latest still completes, back to that page.
+        var acs = await SendAsync(new HttpRequestMessage(HttpMethod.Post, "/api/auth/saml/acs")
+        {
+            Content = Form(FakeSamlIdp.Encode(_idp.Respond(Valid(started[^1])))),
+        });
+        var complete = await SendAsync(new HttpRequestMessage(HttpMethod.Get, acs.Headers.Location));
+        Assert.Equal(longest, complete.Headers.Location!.OriginalString);
     }
 
     [Fact]
@@ -853,21 +916,142 @@ public sealed class SamlTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Starting_assertion_consumer_and_completion_share_the_login_rate_limit()
+    public async Task An_aborted_request_doesnt_cancel_the_early_metadata_fetch()
+    {
+        var server = MetadataServer();
+        server.CreateAuthenticatedClient();
+        Assert.Equal("/events", (await SignInAsync(server, Valid)).Response.Headers.Location!.OriginalString);
+
+        // The identity provider rotates its certificate while its metadata is slow to come; the first response signed
+        // with the new one fetches the metadata early, and its browser gives up meanwhile.
+        var next = FakeSamlIdp.CreateCertificate("idp-next.test");
+        _idp.PublishedCertificate = next;
+        var fetching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _idp.BeforeMetadata = async cancellationToken =>
+        {
+            fetching.TrySetResult();
+            await slow.Task.WaitAsync(cancellationToken);
+        };
+
+        var (browser, requestId) = await StartAsync(server);
+        using var abort = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var posting = browser.PostAsync("/api/auth/saml/acs", Form(FakeSamlIdp.Encode(_idp.Respond(Valid(requestId) with { SignWith = next }))), abort.Token);
+        await fetching.Task.WaitAsync(Ct);
+        await abort.CancelAsync();
+
+        // Let the metadata come only once the request is gone (a fetch tied to it would be cancelled by now).
+        _idp.BeforeMetadata = null;
+        slow.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => posting);
+
+        // The fetch went on regardless: the new certificate is trusted within the minute, from that one fetch.
+        var signedIn = false;
+        for (var attempt = 0; attempt < 50 && !signedIn; attempt++)
+        {
+            var (_, response) = await SignInAsync(server, id => Valid(id) with { NameId = $"a-{attempt}", SignWith = next });
+            signedIn = response.Headers.Location!.OriginalString == "/events";
+            if (!signedIn)
+            {
+                await Task.Delay(100, Ct);
+            }
+        }
+
+        Assert.True(signedIn);
+        Assert.Equal(2, _idp.MetadataFetches);
+    }
+
+    [Fact]
+    public async Task Any_subject_confirmation_may_be_the_valid_bearer_one()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+
+        Saml2SubjectConfirmation Expired(string requestId) => new(
+            new Uri(FakeSamlIdp.Bearer),
+            new Saml2SubjectConfirmationData
+            {
+                Recipient = new Uri(FakeSamlIdp.AcsUrl),
+                InResponseTo = new Saml2Id(requestId),
+                NotOnOrAfter = DateTime.UtcNow.AddMinutes(-10),
+            });
+        Saml2SubjectConfirmation SenderVouches(string _) => new(new Uri("urn:oasis:names:tc:SAML:2.0:cm:sender-vouches"));
+        Saml2SubjectConfirmation OtherRecipient(string requestId) => new(
+            new Uri(FakeSamlIdp.Bearer),
+            new Saml2SubjectConfirmationData
+            {
+                Recipient = new Uri("https://elsewhere.test/acs"),
+                InResponseTo = new Saml2Id(requestId),
+                NotOnOrAfter = DateTime.UtcNow.AddMinutes(5),
+            });
+
+        var i = 0;
+        foreach (var first in new Func<string, Saml2SubjectConfirmation>[] { Expired, SenderVouches, OtherRecipient })
+        {
+            var (_, ok) = await SignInAsync(server, id => Valid(id) with { NameId = $"c-{i++}", ConfirmationsBefore = [first(id)] });
+            Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+        }
+
+        // None valid: refused.
+        await AssertRefusedAsync(
+            server,
+            id => _idp.Respond(Valid(id) with { Recipient = "https://elsewhere.test/acs", ConfirmationsBefore = [Expired(id), SenderVouches(id)] }),
+            "no valid subject confirmation (wrong recipient, request or time)");
+    }
+
+    [Fact]
+    public async Task Saml_sign_in_has_its_own_rate_limit_apart_from_password_login()
     {
         var settings = Settings();
-        settings["Auth:LoginAttemptsPerMinute"] = "3";
+        settings["Auth:LoginAttemptsPerMinute"] = "1";
         var server = Track(TellTailFactory.With(settings));
         var browser = Browser(server);
+        var password = server.CreateClient();
+        password.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        Task<HttpResponseMessage> PasswordLoginAsync() =>
+            password.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = "nope nope nope" }, Ct);
 
+        // Password login used up: SAML sign-in, with three times the attempts, still works.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await PasswordLoginAsync()).StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await PasswordLoginAsync()).StatusCode);
+
+        // A sign-in takes two: starting it and the assertion consumer (completing it takes none).
         var (_, requestId) = await StartAsync(server, browser);
         var acs = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(requestId))));
         Assert.Equal(HttpStatusCode.SeeOther, acs.StatusCode);
-        Assert.Equal(HttpStatusCode.Redirect, (await browser.GetAsync(acs.Headers.Location, Ct)).StatusCode);
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(HttpStatusCode.Redirect, (await browser.GetAsync(acs.Headers.Location, Ct)).StatusCode);
+        }
 
-        Assert.Equal(HttpStatusCode.TooManyRequests, (await browser.GetAsync("/api/auth/saml/login", Ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.TooManyRequests, (await browser.GetAsync(acs.Headers.Location, Ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.TooManyRequests, (await PostAsync(browser, "x")).StatusCode);
+        (_, requestId) = await StartAsync(server, browser);
+
+        // Used up: the browser lands on the login page, which says why, rather than on a bare 429.
+        var start = await browser.GetAsync("/api/auth/saml/login", Ct);
+        Assert.Equal(HttpStatusCode.SeeOther, start.StatusCode);
+        Assert.Equal("/login?error=busy", start.Headers.Location!.OriginalString);
+        var refused = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(requestId))));
+        Assert.Equal(HttpStatusCode.SeeOther, refused.StatusCode);
+        Assert.Equal("/login?error=busy", refused.Headers.Location!.OriginalString);
+    }
+
+    [Fact]
+    public async Task Password_login_used_up_by_saml_sign_ins_isnt()
+    {
+        var settings = Settings();
+        settings["Auth:LoginAttemptsPerMinute"] = "1";
+        var server = Track(TellTailFactory.With(settings));
+        var browser = Browser(server);
+        for (var i = 0; i < 3; i++)
+        {
+            await browser.GetAsync("/api/auth/saml/login", Ct);
+        }
+
+        Assert.Equal("/login?error=busy", (await browser.GetAsync("/api/auth/saml/login", Ct)).Headers.Location!.OriginalString);
+        var password = server.CreateClient();
+        password.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        var login = await password.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = "nope nope nope" }, Ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, login.StatusCode);
     }
 
     [Fact]

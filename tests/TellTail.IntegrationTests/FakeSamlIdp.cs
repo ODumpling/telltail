@@ -34,7 +34,7 @@ public sealed class FakeSamlIdp : HttpMessageHandler
     public const string Persistent = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
     public const string Transient = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient";
 
-    private const string Bearer = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
+    public const string Bearer = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 
     /// <summary>The identity provider's signing certificate, with its private key.</summary>
     public X509Certificate2 Certificate { get; } = CreateCertificate("idp.test");
@@ -50,6 +50,9 @@ public sealed class FakeSamlIdp : HttpMessageHandler
 
     /// <summary>Changes the metadata as served (to wrap it in an aggregate, say).</summary>
     public Func<string, string>? ServeMetadata { get; set; }
+
+    /// <summary>Runs before the metadata is served, with the request's token (to make it slow, say).</summary>
+    public Func<CancellationToken, Task>? BeforeMetadata { get; set; }
 
     private int _metadataFetches;
 
@@ -126,6 +129,13 @@ public sealed class FakeSamlIdp : HttpMessageHandler
                 AuthenticationInstant = now,
             };
             response.CreateSecurityToken(descriptor, statement, new Saml2SubjectConfirmation(new Uri(Bearer), confirmationData));
+            var confirmations = response.Saml2SecurityToken.Assertion.Subject.SubjectConfirmations;
+            var valid = confirmations.ToList();
+            confirmations.Clear();
+            foreach (var confirmation in assertion.ConfirmationsBefore.Concat(valid))
+            {
+                confirmations.Add(confirmation);
+            }
         }
 
         var xml = new Saml2PostBinding().Bind(response).XmlDocument.OuterXml;
@@ -172,24 +182,29 @@ public sealed class FakeSamlIdp : HttpMessageHandler
         return entity.ToXmlDocument().OuterXml;
     }
 
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         if (request.RequestUri!.AbsoluteUri != MetadataUrl)
         {
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 
         Interlocked.Increment(ref _metadataFetches);
-        if (MetadataDown)
+        if (BeforeMetadata is { } before)
         {
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { RequestMessage = request });
+            await before(cancellationToken);
         }
 
-        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        if (MetadataDown)
+        {
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { RequestMessage = request };
+        }
+
+        return new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(ServeMetadata is { } serve ? serve(Metadata()) : Metadata(), Encoding.UTF8, "application/samlmetadata+xml"),
             RequestMessage = request,
-        });
+        };
     }
 
     /// <summary>What a response asserts, and how it's signed; defaults make a valid one for <see cref="RequestId"/>.</summary>
@@ -237,6 +252,9 @@ public sealed class FakeSamlIdp : HttpMessageHandler
 
         /// <summary>Key transport algorithm (default: the library's, RSA-OAEP).</summary>
         public string? KeyEncryption { get; init; }
+
+        /// <summary>Subject confirmations put before the valid bearer one.</summary>
+        public Saml2SubjectConfirmation[] ConfirmationsBefore { get; init; } = [];
 
         public Saml2StatusCodes Status { get; init; } = Saml2StatusCodes.Success;
     }

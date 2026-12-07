@@ -228,6 +228,15 @@ describe('Login', () => {
     expect(within(form).getByRole('alert')).toHaveTextContent('Your account can’t sign in to TellTail. Ask an admin for access.')
   })
 
+  it('explains a rate-limited single sign-on', async () => {
+    stubApi(() => ({ ...signedOut, saml: { displayName: 'Acme SAML' } }))
+
+    renderApp('/login?error=busy')
+
+    const form = await screen.findByRole('form', { name: 'Sign in' })
+    expect(within(form).getByRole('alert')).toHaveTextContent('Too many sign-ins from your network. Try again in a minute.')
+  })
+
   it('skips setup and login when sign-in is disabled', async () => {
     stubApi(() => ({ enabled: false, setupRequired: false, user: null }))
 

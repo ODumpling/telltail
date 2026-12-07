@@ -33,8 +33,13 @@ internal sealed class SamlUnavailableException(string message, Exception? inner 
 /// is kept, or, with none, sign-in fails at once without another request. Configured certificates, when set, are
 /// trusted instead of the metadata's; without them, a signature no metadata certificate verifies fetches the metadata
 /// early (<see cref="RefreshEarlyAsync"/>) to pick up a rotated certificate.
+/// <para>
+/// Fetches run on the application's stopping token (and <see cref="FetchTimeout"/>), never on the request's: a client
+/// that gives up can't cancel the fetch every request waiting behind it needs, nor waste an early refresh.
+/// </para>
 /// </summary>
-internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpClientFactory clients, TimeProvider time, ILogger<SamlIdentityProvider> logger)
+internal sealed class SamlIdentityProvider(
+    IOptions<SamlOptions> options, IHttpClientFactory clients, TimeProvider time, IHostApplicationLifetime lifetime, ILogger<SamlIdentityProvider> logger)
 {
     public const string HttpClientName = "TellTail.Saml.Metadata";
 
@@ -49,10 +54,12 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
     private const string MetadataNamespace = "urn:oasis:names:tc:SAML:2.0:metadata";
 
     private readonly SemaphoreSlim _refresh = new(1, 1);
-    private SamlIdpDescriptor? _current;
 
-    /// <summary>UTC ticks before which the metadata isn't fetched again (0: fetch now).</summary>
-    private long _refreshAt;
+    /// <summary>The metadata as last fetched, and when to fetch it again, replaced together.</summary>
+    private Fetched _fetched = new(null, 0);
+
+    /// <summary>The identity provider as configured, without metadata.</summary>
+    private SamlIdpDescriptor? _configured;
 
     /// <summary>UTC ticks before which <see cref="RefreshEarlyAsync"/> doesn't fetch.</summary>
     private long _earlyRefreshAt;
@@ -66,7 +73,7 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
     {
         if (Options.IdpMetadataUri is not { } url)
         {
-            return _current ??= new SamlIdpDescriptor(Options.IdpEntityId!, Options.IdpSsoUri!, Options.IdpCertificates);
+            return _configured ??= new SamlIdpDescriptor(Options.IdpEntityId!, Options.IdpSsoUri!, Options.IdpCertificates);
         }
 
         if (Fresh() is { } fresh)
@@ -82,7 +89,7 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
                 return current;
             }
 
-            return await RefreshAsync(url, Volatile.Read(ref _current), cancellationToken);
+            return await RefreshAsync(url, Volatile.Read(ref _fetched).Metadata);
         }
         finally
         {
@@ -93,7 +100,8 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
     /// <summary>
     /// Fetches the metadata again ahead of time, at most once per <see cref="RetryAfterFailure"/>, when a response's
     /// signature matched none of <paramref name="used"/>'s certificates; the new descriptor when its certificates
-    /// differ, else null.
+    /// differ, else null. A caller that gives up before the fetch starts gives its turn back; a fetch that fails
+    /// keeps it taken, so a down metadata server isn't asked again at every forged response.
     /// </summary>
     public async Task<SamlIdpDescriptor?> RefreshEarlyAsync(SamlIdpDescriptor used, CancellationToken cancellationToken)
     {
@@ -104,15 +112,26 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
 
         var now = time.GetUtcNow().UtcTicks;
         var allowedAt = Volatile.Read(ref _earlyRefreshAt);
-        if (now < allowedAt || Interlocked.CompareExchange(ref _earlyRefreshAt, now + RetryAfterFailure.Ticks, allowedAt) != allowedAt)
+        var taken = now + RetryAfterFailure.Ticks;
+        if (now < allowedAt || Interlocked.CompareExchange(ref _earlyRefreshAt, taken, allowedAt) != allowedAt)
         {
             return null;
         }
 
-        await _refresh.WaitAsync(cancellationToken);
         try
         {
-            var current = Volatile.Read(ref _current);
+            await _refresh.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Nothing was fetched: the next response with an unknown signature may.
+            Interlocked.CompareExchange(ref _earlyRefreshAt, allowedAt, taken);
+            throw;
+        }
+
+        try
+        {
+            var current = Volatile.Read(ref _fetched).Metadata;
             if (current is not null && current != used && !SameCertificates(current, used))
             {
                 // Another request refreshed it meanwhile.
@@ -120,7 +139,7 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
             }
 
             logger.LogInformation("A SAML response's signature matched no known certificate of the identity provider: fetching its metadata early");
-            var fetched = await RefreshAsync(url, current, cancellationToken);
+            var fetched = await RefreshAsync(url, current);
             return SameCertificates(fetched, used) ? null : fetched;
         }
         catch (SamlUnavailableException)
@@ -136,28 +155,31 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
     /// <summary>The metadata when it needn't be fetched yet; throws when the last fetch failed with nothing fetched before.</summary>
     private SamlIdpDescriptor? Fresh()
     {
-        var current = Volatile.Read(ref _current);
-        if (time.GetUtcNow().UtcTicks >= Volatile.Read(ref _refreshAt))
+        var fetched = Volatile.Read(ref _fetched);
+        if (time.GetUtcNow().UtcTicks >= fetched.RefreshAt)
         {
             return null;
         }
 
-        return current ?? throw new SamlUnavailableException("The identity provider's metadata can't be fetched (retried after a minute).");
+        return fetched.Metadata ?? throw new SamlUnavailableException("The identity provider's metadata can't be fetched (retried after a minute).");
     }
 
-    /// <summary>Fetches the metadata (holding <see cref="_refresh"/>); on failure keeps <paramref name="current"/>, or throws without one.</summary>
-    private async Task<SamlIdpDescriptor> RefreshAsync(Uri url, SamlIdpDescriptor? current, CancellationToken cancellationToken)
+    /// <summary>
+    /// Fetches the metadata (holding <see cref="_refresh"/>, until the application stops or <see cref="FetchTimeout"/>);
+    /// on failure keeps <paramref name="current"/>, or throws without one.
+    /// </summary>
+    private async Task<SamlIdpDescriptor> RefreshAsync(Uri url, SamlIdpDescriptor? current)
     {
+        var stopping = lifetime.ApplicationStopping;
         try
         {
-            var fetched = await FetchAsync(url, cancellationToken);
-            Volatile.Write(ref _current, fetched);
-            Volatile.Write(ref _refreshAt, (time.GetUtcNow() + Options.IdpMetadataRefreshInterval).UtcTicks);
+            var fetched = await FetchAsync(url, stopping);
+            Volatile.Write(ref _fetched, new Fetched(fetched, (time.GetUtcNow() + Options.IdpMetadataRefreshInterval).UtcTicks));
             return fetched;
         }
-        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception e) when (!stopping.IsCancellationRequested)
         {
-            Volatile.Write(ref _refreshAt, (time.GetUtcNow() + RetryAfterFailure).UtcTicks);
+            Volatile.Write(ref _fetched, new Fetched(current, (time.GetUtcNow() + RetryAfterFailure).UtcTicks));
             if (current is null)
             {
                 logger.LogError(e, "Can't fetch the SAML identity provider's metadata from {Url}: SAML sign-in is unavailable (retried in {Retry})", url, RetryAfterFailure);
@@ -168,6 +190,9 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
             return current;
         }
     }
+
+    /// <summary>The metadata fetched (null: none yet) and the UTC ticks before which it isn't fetched again (0: fetch now).</summary>
+    private sealed record Fetched(SamlIdpDescriptor? Metadata, long RefreshAt);
 
     private static bool SameCertificates(SamlIdpDescriptor a, SamlIdpDescriptor b) =>
         a.Certificates.Select(c => c.Thumbprint).Order(StringComparer.Ordinal).SequenceEqual(b.Certificates.Select(c => c.Thumbprint).Order(StringComparer.Ordinal), StringComparer.Ordinal);
@@ -412,7 +437,8 @@ internal sealed class SamlServiceProvider(
             return Refused("signed with SHA-1");
         }
 
-        // Required: SAML profiles (4.1.4.2) leave it out only of an unsigned response around an unencrypted assertion.
+        // Stricter than the spec, on purpose: the response's Issuer is required. SAML profiles (4.1.4.2) let an unsigned
+        // response around an unencrypted assertion leave it out, but the identity providers TellTail supports send it.
         if (!string.Equals(response.Issuer, provider.EntityId, StringComparison.Ordinal))
         {
             logger.LogWarning("SAML response refused: the response's issuer is {Issuer}, not {EntityId}", response.Issuer, provider.EntityId);
@@ -620,6 +646,25 @@ internal sealed class SamlServiceProvider(
         }
     }
 
+    /// <summary>When a state cookie's sign-in expires (so the oldest is the first to expire); null when it's unreadable or expired.</summary>
+    public DateTimeOffset? StateExpiry(string? cookie)
+    {
+        if (string.IsNullOrEmpty(cookie))
+        {
+            return null;
+        }
+
+        try
+        {
+            _state.Unprotect(cookie, out var expires);
+            return expires > time.GetUtcNow() ? expires : null;
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>A validated identity, protected for the trip from the assertion consumer to the sign-in (<see cref="TicketLifetime"/>).</summary>
     public string ProtectTicket(SamlIdentity identity) => _ticket.Protect(JsonSerializer.Serialize(identity), time.GetUtcNow() + TicketLifetime);
 
@@ -710,16 +755,25 @@ internal sealed class SamlServiceProvider(
             CheckEncryptionAlgorithms();
         }
 
-        /// <summary>The library's expiry check of the first confirmation, allowing for the clock skew; <see cref="IsValidBearer"/> checks them fully later.</summary>
+        /// <summary>
+        /// The library's expiry check, which looks at the first confirmation only: here, refused when every confirmation
+        /// has expired (allowing for the clock skew), so a valid bearer one after an expired or other one still counts.
+        /// <see cref="IsValidBearer"/> checks them fully later, and one of them must pass.
+        /// </summary>
         protected override void ValidateSubjectConfirmationExpiration(XmlElement subjectElement)
         {
-            var data = subjectElement["SubjectConfirmation", AssertionNamespace]?["SubjectConfirmationData", AssertionNamespace];
-            if (data?.GetAttribute("NotOnOrAfter") is { Length: > 0 } value
-                && DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var notOnOrAfter)
-                && notOnOrAfter + clockSkew <= time.GetUtcNow())
+            var confirmations = subjectElement.ChildNodes.OfType<XmlElement>()
+                .Where(e => e.LocalName == "SubjectConfirmation" && e.NamespaceURI == AssertionNamespace)
+                .ToList();
+            if (confirmations.Count > 0 && confirmations.All(Expired))
             {
                 throw new Refusal("expired or not yet valid");
             }
+
+            bool Expired(XmlElement confirmation) =>
+                confirmation["SubjectConfirmationData", AssertionNamespace]?.GetAttribute("NotOnOrAfter") is { Length: > 0 } value
+                && DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var notOnOrAfter)
+                && notOnOrAfter + clockSkew <= time.GetUtcNow();
         }
 
         private void CheckEncryptionAlgorithms()

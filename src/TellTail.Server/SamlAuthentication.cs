@@ -1,7 +1,9 @@
 using System.Text;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
@@ -45,15 +47,31 @@ public static class SamlAuthentication
 
     /// <summary>
     /// Most sign-ins a browser may have started and not finished (one state cookie each, for parallel tabs). Starting one
-    /// more drops them all, so repeated clicks can't grow the cookies past the request header limit.
+    /// more drops the oldest, so repeated clicks can't grow the cookies past the request header limit.
     /// </summary>
     internal const int MaxPendingSignIns = 5;
 
     /// <summary>
-    /// Longest page to go back to after sign-in, JSON-escaped as the state cookie holds it; a longer one goes to the
-    /// default page instead, so the cookie stays far below the 4 KB browsers keep.
+    /// Most bytes the state cookies may add to a request's <c>Cookie</c> header, the new one included; past it, the
+    /// oldest are dropped. Far below the 8 KB of headers proxies commonly allow (nginx's default buffer), which a
+    /// stuck-at-400 browser couldn't clear by starting over, as that request would be refused too.
     /// </summary>
-    internal const int MaxRedirectLength = 1024;
+    internal const int MaxPendingStateBytes = 4000;
+
+    /// <summary>
+    /// Longest page to go back to after sign-in, JSON-escaped as the state cookie holds it; a longer one goes to the
+    /// default page instead, so each state cookie stays near 1 KB.
+    /// </summary>
+    internal const int MaxRedirectLength = 512;
+
+    /// <summary>
+    /// SAML sign-in's own rate limit (per client IP), apart from password login's: starting sign-in and the assertion
+    /// consumer each take one of <c>3 × Auth:LoginAttemptsPerMinute</c> a minute.
+    /// </summary>
+    internal const string RateLimit = "Saml";
+
+    /// <summary>Where a browser over <see cref="RateLimit"/> is sent: the login page says to try again shortly.</summary>
+    internal const string BusyRedirect = "/login?error=busy";
 
     /// <summary>External login provider of users linked to the identity provider <paramref name="entityId"/>.</summary>
     public static string LoginProvider(string entityId) => $"saml:{entityId}";
@@ -79,6 +97,10 @@ public static class SamlAuthentication
         builder.Services.AddScoped<SamlReplayGuard>();
         builder.Services.AddScoped<SamlSignIn>();
         builder.Services.AddHostedService<SettingsWarnings>();
+
+        var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
+        var perMinute = 3 * Math.Max(1, auth.LoginAttemptsPerMinute);
+        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new SignInRateLimit(perMinute)));
     }
 
     /// <summary>
@@ -88,16 +110,17 @@ public static class SamlAuthentication
     /// </summary>
     internal static void MapSamlEndpoints(this RouteGroupBuilder auth)
     {
-        // Anonymous: the browser has no session yet. Like the assertion consumer and /complete, under the login rate
-        // limit: each start costs a request to the identity provider (and, while its metadata is due, a fetch).
-        auth.MapGet("/saml/login", Login).WithName("SamlLogin").RequireRateLimiting(UserAuthentication.LoginRateLimit);
+        // Anonymous: the browser has no session yet. Under SAML's rate limit, like the assertion consumer: each start
+        // costs a request to the identity provider (and, while its metadata is due, a fetch).
+        auth.MapGet("/saml/login", Login).WithName("SamlLogin").RequireRateLimiting(RateLimit);
 
         // Anonymous: the identity provider's page posts the response here from another site; the response's signature
         // and the browser's state cookie (checked at /complete) authenticate it.
-        auth.MapPost("/saml/acs", AssertionConsumer).WithName("SamlAssertionConsumer").RequireRateLimiting(UserAuthentication.LoginRateLimit);
+        auth.MapPost("/saml/acs", AssertionConsumer).WithName("SamlAssertionConsumer").RequireRateLimiting(RateLimit);
 
-        // Anonymous: completes the sign-in for a validated response, with the browser's state cookie.
-        auth.MapGet("/saml/complete", Complete).WithName("SamlComplete").RequireRateLimiting(UserAuthentication.LoginRateLimit);
+        // Anonymous: completes the sign-in for a validated response, with the browser's state cookie. Not rate limited:
+        // it does nothing without a ticket the (rate-limited) assertion consumer issued.
+        auth.MapGet("/saml/complete", Complete).WithName("SamlComplete");
 
         // Anonymous: identity provider admins (and the identity provider itself) read it to register TellTail; it holds
         // only public values (entity ID, assertion consumer URL, public certificate).
@@ -120,19 +143,13 @@ public static class SamlAuthentication
         try
         {
             var (location, requestId) = await saml.CreateRequestAsync(cancellationToken);
-            var pending = http.Request.Cookies.Keys.Where(k => k.StartsWith(SamlServiceProvider.StateCookiePrefix, StringComparison.Ordinal)).ToList();
-            if (pending.Count >= MaxPendingSignIns)
-            {
-                foreach (var name in pending)
-                {
-                    http.Response.Cookies.Delete(name, StateCookie(http));
-                }
-            }
+            var name = SamlServiceProvider.StateCookiePrefix + requestId;
+            var value = saml.ProtectState(requestId, StateRedirect(redirect));
+            DropOldestStates(http, saml, CookieBytes(name, value));
 
             var options = StateCookie(http);
             options.MaxAge = SamlServiceProvider.StateLifetime;
-            http.Response.Cookies.Append(
-                SamlServiceProvider.StateCookiePrefix + requestId, saml.ProtectState(requestId, StateRedirect(redirect)), options);
+            http.Response.Cookies.Append(name, value, options);
             return TypedResults.Redirect(location.AbsoluteUri);
         }
         catch (SamlUnavailableException)
@@ -140,6 +157,36 @@ public static class SamlAuthentication
             return TypedResults.Redirect("/login?error=failed");
         }
     }
+
+    /// <summary>
+    /// Deletes the browser's state cookies that a new one of <paramref name="adding"/> bytes would take past
+    /// <see cref="MaxPendingSignIns"/> or <see cref="MaxPendingStateBytes"/>: unreadable and expired ones first, then
+    /// the oldest. So the latest sign-ins (tabs) keep working, and the <c>Cookie</c> header stays bounded.
+    /// </summary>
+    private static void DropOldestStates(HttpContext http, SamlServiceProvider saml, int adding)
+    {
+        var pending = http.Request.Cookies
+            .Where(c => c.Key.StartsWith(SamlServiceProvider.StateCookiePrefix, StringComparison.Ordinal))
+            .Select(c => (c.Key, Bytes: CookieBytes(c.Key, c.Value), Expires: saml.StateExpiry(c.Value)))
+            .OrderBy(c => c.Expires ?? DateTimeOffset.MinValue)
+            .ToList();
+        var count = pending.Count + 1;
+        var bytes = pending.Sum(c => c.Bytes) + adding;
+        foreach (var (key, size, expires) in pending)
+        {
+            if (expires is not null && count <= MaxPendingSignIns && bytes <= MaxPendingStateBytes)
+            {
+                break;
+            }
+
+            http.Response.Cookies.Delete(key, StateCookie(http));
+            count--;
+            bytes -= size;
+        }
+    }
+
+    /// <summary>What a cookie adds to the <c>Cookie</c> header: <c>name=value; </c>.</summary>
+    private static int CookieBytes(string name, string value) => name.Length + value.Length + 3;
 
     /// <summary>Where to go after sign-in: a same-app path (<see cref="OidcAuthentication.SafeRedirect"/>) of at most <see cref="MaxRedirectLength"/>.</summary>
     internal static string StateRedirect(string? redirect)
@@ -297,6 +344,26 @@ public static class SamlAuthentication
             httpContext.Response.Headers.Location = location;
             return Task.CompletedTask;
         }
+    }
+
+    /// <summary>
+    /// <see cref="RateLimit"/>: a fixed window per client IP, partitioned apart from password login (each policy keeps its
+    /// own), so neither can use up the other. Over it, the browser, which got here by a navigation or the identity
+    /// provider's form post, is sent to the login page to say so rather than shown a bare 429.
+    /// </summary>
+    private sealed class SignInRateLimit(int perMinute) : IRateLimiterPolicy<string>
+    {
+        public Func<OnRejectedContext, CancellationToken, ValueTask>? OnRejected { get; } = (context, _) =>
+        {
+            NoStore(context.HttpContext);
+            context.HttpContext.Response.StatusCode = StatusCodes.Status303SeeOther;
+            context.HttpContext.Response.Headers.Location = BusyRedirect;
+            return ValueTask.CompletedTask;
+        };
+
+        public RateLimitPartition<string> GetPartition(HttpContext httpContext) => RateLimitPartition.GetFixedWindowLimiter(
+            httpContext.Connection.RemoteIpAddress?.ToString() ?? "",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = perMinute, Window = TimeSpan.FromMinutes(1) });
     }
 
     /// <summary>At startup, logs the settings that work but are risky.</summary>

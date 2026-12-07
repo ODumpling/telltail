@@ -123,7 +123,7 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Auth:Enabled` | `true` | `false` opens every API and skips setup and sign-in (local development only; ingest keys unaffected) |
-| `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client IP per minute (a SAML sign-in uses three: its start, the assertion consumer and its completion) |
+| `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client IP per minute. SAML sign-in has its own limit, three times this: starting sign-in and the assertion consumer each take one |
 | `Auth:RequireHttps` | `false` | `true` takes UI and API requests over HTTPS only: plain HTTP is redirected (or refused with `403` when no HTTPS port is known), HTTPS responses send HSTS, and sign-in cookies are `Secure`. Ingest and `/health/*` stay on plain HTTP. See [HTTPS](/operations/security#https) |
 | `Auth:Oidc:Authority` | — | OIDC issuer URL. Setting it turns single sign-on on |
 | `Auth:Oidc:ClientId` | — | Client id at the provider |
@@ -165,7 +165,7 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | `Auth:Saml:BaseUrl` | — | TellTail's public URL as browsers reach it, such as `https://telltail.example.com` (required). The assertion consumer is `{BaseUrl}/api/auth/saml/acs` |
 | `Auth:Saml:EntityId` | — | TellTail's entity ID at the identity provider. Unset: `{BaseUrl}/api/auth/saml/metadata` |
 | `Auth:Saml:DisplayName` | `SAML single sign-on` | Sign-in button text: "Sign in with …" |
-| `Auth:Saml:NameIdFormat` | `urn:oasis:names:tc:SAML:2.0:nameid-format:persistent` | NameID format asked for, and the only one accepted; empty asks for none and accepts any (the identity provider's choice). Transient NameIDs are always refused |
+| `Auth:Saml:NameIdFormat` | `urn:oasis:names:tc:SAML:2.0:nameid-format:persistent` | NameID format asked for, and the only one accepted; empty asks for none and accepts any (the identity provider's choice), and then the same NameID value in two formats maps to one user. Transient NameIDs are always refused |
 | `Auth:Saml:AllowUnspecifiedNameIdFormat` | `false` | Also accept a NameID with no format, or `urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified`, while `NameIdFormat` is set; only for an identity provider that sends its persistent identifier so |
 | `Auth:Saml:UserNameAttribute` | — | Attribute naming new users (unset: their email, else the NameID) and, with `LinkLocalUsers`, matched to local user names (unset: the NameID) |
 | `Auth:Saml:EmailAttribute` | `email` | Attribute giving a new user's email |

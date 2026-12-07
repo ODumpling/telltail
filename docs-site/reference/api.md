@@ -70,7 +70,7 @@ See [Sending data](/ingest/).
 | `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie. With [LDAP](/operations/security#directory-sign-in-ldap) on, directory accounts sign in here too: `403` when the directory accepts the password but TellTail doesn't let the account in, `503` when the directory can't be reached |
 | `POST` | `/api/auth/logout` | Public | Clears the cookie (with an access token: nothing to sign out, `204`) |
 | `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
-| `GET` | `/api/auth/saml/login` | Public | Starts [SAML sign-in](/operations/security#single-sign-on-saml) (`?redirect=`): sets a state cookie and redirects to the identity provider; only when SAML is configured |
+| `GET` | `/api/auth/saml/login` | Public | Starts [SAML sign-in](/operations/security#single-sign-on-saml) (`?redirect=`): sets a state cookie and redirects to the identity provider; only when SAML is configured. Over [its rate limit](/operations/security#single-sign-on-saml), here and at the assertion consumer: `303` to `/login?error=busy` |
 | `POST` | `/api/auth/saml/acs` | Public | Assertion consumer: the identity provider posts `SAMLResponse` here (form, at most 512 KiB). Exempt from the CSRF header; validated, then `303` to `/api/auth/saml/complete` |
 | `GET` | `/api/auth/saml/complete` | Public | Finishes sign-in in the browser that started it (its state cookie), then redirects to `redirect` or `/login?error=…` |
 | `GET` | `/api/auth/saml/metadata` | Public | TellTail's SAML service provider metadata (XML): entity ID, assertion consumer URL, its certificate when `CertificateFile` is set |
