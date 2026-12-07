@@ -234,7 +234,7 @@ public sealed partial class DuckDbEventStore
         DuckDBConnection connection, Signal signal, Guid? id, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT {SegmentColumns} FROM {signal.Catalog}"
+        command.CommandText = $"SELECT {SegmentColumns}, archive_key, expiry_checked_at, expiry_policy FROM {signal.Catalog}"
             + (id is null ? "" : " WHERE id = $id")
             + " ORDER BY max_ts DESC, id DESC";
         if (id is not null)
@@ -258,7 +258,12 @@ public sealed partial class DuckDbEventStore
                 reader.GetFieldValue<DateTimeOffset>(8),
                 ReadShredded(reader.IsDBNull(9) ? null : reader.GetFieldValue<Dictionary<string, string>>(9)),
                 GetNullableString(reader, 10),
-                reader.IsDBNull(11) ? 0 : reader.GetInt32(11)));
+                reader.IsDBNull(11) ? 0 : reader.GetInt32(11),
+                GetNullableString(reader, 12))
+            {
+                ExpiryCheckedAt = reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
+                ExpiryPolicy = GetNullableString(reader, 14),
+            });
         }
 
         return segments;
@@ -348,11 +353,16 @@ public sealed partial class DuckDbEventStore
         var cataloged = new HashSet<string>(StringComparer.Ordinal);
         using (var command = connection.CreateCommand())
         {
-            command.CommandText = $"SELECT path, bloom FROM {signal.Catalog}";
+            // An archived segment's local file is left over from its archiving: no longer cataloged as such.
+            command.CommandText = $"SELECT path, bloom, archive_key IS NOT NULL FROM {signal.Catalog}";
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
-                cataloged.Add(reader.GetString(0));
+                if (!reader.GetBoolean(2))
+                {
+                    cataloged.Add(reader.GetString(0));
+                }
+
                 if (!reader.IsDBNull(1))
                 {
                     cataloged.Add(reader.GetString(1));
@@ -392,6 +402,13 @@ public sealed partial class DuckDbEventStore
         }
 
         await using var command = connection.CreateCommand();
+        if (catalog == EventSignal.Catalog && IdSought(search.Filter) is { } id)
+        {
+            // Archived segments record their id range (DuckDbEventStore.Archive.cs): an event lookup skips the rest unread.
+            where.Add("(min_id IS NULL OR $sought_id BETWEEN min_id AND max_id)");
+            command.Parameters.Add(new DuckDBParameter("sought_id", id));
+        }
+
         var oldestFirst = search.Order == EventOrder.OldestFirst;
         if (search.After is { } after)
         {
@@ -418,6 +435,14 @@ public sealed partial class DuckDbEventStore
 
         return segments;
     }
+
+    /// <summary>The event id <paramref name="filter"/> requires (<c>@Id = '...'</c>, alone or and-ed), if any.</summary>
+    private static Guid? IdSought(TellTail.Query.Predicate? filter) => filter switch
+    {
+        TellTail.Query.Comparison { Property: TellTail.Query.BuiltInProperty { Field: TellTail.Query.BuiltIn.Id }, Operator: TellTail.Query.ComparisonOperator.Equal, Value: TellTail.Query.UuidLiteral id } => id.Value,
+        TellTail.Query.AndPredicate and => IdSought(and.Left) ?? IdSought(and.Right),
+        _ => null,
+    };
 
     /// <summary>A segment file a query reads, the attributes it shreds and its format (<see cref="SegmentInfo.Format"/>).</summary>
     private sealed record SegmentFile(

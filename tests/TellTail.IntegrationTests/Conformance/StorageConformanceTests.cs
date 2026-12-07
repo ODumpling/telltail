@@ -50,6 +50,9 @@ public sealed class BloomEmbeddedConformanceTests(BloomEmbeddedBackend backend) 
 /// <summary>Embedded DuckDB, sealed then compacted into merged segments.</summary>
 public sealed class CompactedEmbeddedConformanceTests(CompactedEmbeddedBackend backend) : StorageConformanceTests<CompactedEmbeddedBackend>(backend);
 
+/// <summary>Embedded DuckDB, everything sealed then archived to object storage (a fake), read through a small cache.</summary>
+public sealed class ArchivedEmbeddedConformanceTests(ArchivedEmbeddedBackend backend) : StorageConformanceTests<ArchivedEmbeddedBackend>(backend);
+
 /// <summary>ClickHouse (Testcontainers).</summary>
 public sealed class ClickHouseConformanceTests(ClickHouseBackend backend) : StorageConformanceTests<ClickHouseBackend>(backend);
 

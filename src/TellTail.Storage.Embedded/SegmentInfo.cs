@@ -1,13 +1,14 @@
 namespace TellTail.Storage.Embedded;
 
 /// <summary>A sealed Parquet segment as recorded in the catalog.</summary>
-/// <param name="Path">File path relative to the data folder, with forward slashes.</param>
+/// <param name="Path">File path relative to the data folder, with forward slashes (also for an archived segment, which has no file there).</param>
 /// <param name="Shredded">Top-level attributes the file also stores as typed columns, by name.</param>
 /// <param name="Bloom">Its token bloom sidecar, relative like <paramref name="Path"/>; <c>null</c> when it has none.</param>
 /// <param name="Format">
 /// Which columns the file holds: <see cref="CurrentFormat"/>, or an older format, whose missing columns read NULL
 /// (0: written before error grouping, without <c>error_group</c>).
 /// </param>
+/// <param name="ArchiveKey">Its object's key when the segment is archived in object storage; <c>null</c> when it is local.</param>
 public sealed record SegmentInfo(
     Guid Id,
     string Path,
@@ -20,8 +21,15 @@ public sealed record SegmentInfo(
     DateTimeOffset SealedAt,
     IReadOnlyList<ShreddedProperty> Shredded,
     string? Bloom = null,
-    int Format = SegmentInfo.CurrentFormat)
+    int Format = SegmentInfo.CurrentFormat,
+    string? ArchiveKey = null)
 {
     /// <summary>The format segment files are written in: 1, with <c>error_group</c>.</summary>
     public const int CurrentFormat = 1;
+
+    /// <summary>Archived event segments: when per-filter retention last found no expired event in it.</summary>
+    internal DateTimeOffset? ExpiryCheckedAt { get; init; }
+
+    /// <summary>... under which rules (DuckDbEventStore.ExpiryFingerprint).</summary>
+    internal string? ExpiryPolicy { get; init; }
 }

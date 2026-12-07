@@ -33,6 +33,57 @@ public sealed class StorageOptions
 
     /// <summary>Token bloom sidecars that let text searches skip segments (embedded store).</summary>
     public BloomOptions Bloom { get; set; } = new();
+
+    /// <summary>Moving old sealed segments to S3-compatible object storage (embedded store); off by default.</summary>
+    public ArchiveOptions Archive { get; set; } = new();
+}
+
+/// <summary>
+/// Tiered storage for the embedded store: sealed segments whose newest row is older than <see cref="After"/> move to a
+/// bucket of an S3-compatible object store; queries over them download them into a bounded local cache. Configuration
+/// only (no API changes it), so only whoever configures the server can point it at an endpoint.
+/// </summary>
+public sealed class ArchiveOptions
+{
+    public const long DefaultCacheBytes = 10L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// Moves segments to the bucket (leader node only). Off: nothing new is archived, but segments already archived are
+    /// still read from (and deleted by retention in) <see cref="Bucket"/>, which must stay set while any are.
+    /// </summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>A segment is archived once its newest row is older than this; at least one hour.</summary>
+    public TimeSpan After { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>Time between archive passes (one also runs at startup).</summary>
+    public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>The bucket; required while <see cref="Enabled"/>, and while any segment is archived.</summary>
+    public string? Bucket { get; set; }
+
+    /// <summary>Object keys start with this (e.g. <c>telltail/</c>), then the segment's path in the data folder.</summary>
+    public string? Prefix { get; set; }
+
+    /// <summary>The service's URL for S3-compatible services other than AWS; unset is AWS.</summary>
+    public string? ServiceUrl { get; set; }
+
+    /// <summary>The region; unset: the usual sources (<c>AWS_REGION</c>, the profile), or <c>us-east-1</c> with a <see cref="ServiceUrl"/>.</summary>
+    public string? Region { get; set; }
+
+    /// <summary>Addresses the bucket in the path (<c>http://host/bucket/key</c>), as most self-hosted services need.</summary>
+    public bool ForcePathStyle { get; set; }
+
+    /// <summary>With <see cref="SecretAccessKey"/>; unset: the usual sources (environment, profile, instance or pod role).</summary>
+    public string? AccessKeyId { get; set; }
+
+    public string? SecretAccessKey { get; set; }
+
+    /// <summary>
+    /// Archived segments downloaded for queries are kept in <c>&lt;data&gt;/archive-cache</c> up to this many bytes, the
+    /// least recently used dropped first (segments a running query reads stay, even past it). Emptied at startup.
+    /// </summary>
+    public long CacheBytes { get; set; } = DefaultCacheBytes;
 }
 
 /// <summary>Seal triggers: whichever fires first seals the whole hot table.</summary>

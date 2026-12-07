@@ -84,6 +84,7 @@ export default defineConfig({
         items: [
           { text: 'Retention', link: '/operations/retention' },
           { text: 'Storage usage', link: '/operations/storage-usage' },
+          { text: 'Tiered storage', link: '/operations/tiered-storage' },
           { text: 'Event forwarding', link: '/operations/forwarding' },
           { text: 'Backup and restore', link: '/operations/backup' },
           { text: 'Security', link: '/operations/security' },

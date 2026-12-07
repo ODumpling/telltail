@@ -26,6 +26,8 @@ public static class EventStorage
     public static IHostApplicationBuilder AddEventStorage(this IHostApplicationBuilder builder)
     {
         builder.AddStorageOptions();
+        builder.Services.AddSingleton<IValidateOptions<StorageOptions>, ArchiveOptionsValidator>();
+        builder.Services.AddOptions<StorageOptions>().ValidateOnStart();
         builder.AddQueryLimits();
         var provider = builder.Configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.Provider)}"];
         var migration = provider is null ? ReadMigration(ResolveDataPath(builder)) : null;
@@ -36,10 +38,15 @@ public static class EventStorage
         }
         else if (provider.Equals(StorageOptions.EmbeddedProvider, StringComparison.OrdinalIgnoreCase))
         {
-            builder.Services.AddSingleton(sp => OpenEmbedded(
-                ResolveDataPath(sp),
-                sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties,
-                sp.GetRequiredService<IOptions<StorageOptions>>().Value.Bloom));
+            builder.Services.AddSingleton(sp =>
+            {
+                var store = OpenEmbedded(
+                    ResolveDataPath(sp),
+                    sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties,
+                    sp.GetRequiredService<IOptions<StorageOptions>>().Value.Bloom);
+                SegmentArchiving.UseConfiguredArchive(store, sp);
+                return store;
+            });
             builder.Services.AddSingleton(sp => new DualWriteStore(
                 sp.GetRequiredService<DuckDbEventStore>(), ResolveDataPath(sp), TimeProvider.System, sp.GetRequiredService<ILogger<DualWriteStore>>()));
             builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<DualWriteStore>());
@@ -55,6 +62,7 @@ public static class EventStorage
             builder.Services.AddHostedService<SegmentSealer>();
             builder.Services.AddSingleton<SegmentCompactor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentCompactor>());
+            builder.AddSegmentArchiving();
             builder.Services.AddSingleton(sp => new StorageMigration(
                 sp.GetRequiredService<DuckDbEventStore>(), sp.GetRequiredService<DualWriteStore>(), ResolveDataPath(sp), TimeProvider.System,
                 sp.GetRequiredService<ILogger<StorageMigration>>()));

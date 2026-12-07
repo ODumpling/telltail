@@ -149,7 +149,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default)
     {
         // Entered before the catalog is read: segment files this query lists aren't deleted until it ends.
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
 
         // One snapshot for catalog + hot: a seal committing in between can't hide or double rows.
@@ -158,14 +158,22 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         var files = new List<(string Path, int Format)>();
         await using (var list = connection.CreateCommand())
         {
-            list.CommandText = "SELECT path, format FROM span_segments";
+            // Archived segments whose trace id sidecar rules the trace out aren't downloaded.
+            list.CommandText = "SELECT path, format, CASE WHEN archive_key IS NOT NULL THEN bloom END FROM span_segments";
             await using var reader = await list.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
+                if (GetNullableString(reader, 2) is { } sidecar && LoadBloom(sidecar) is { } bloom && !bloom.MayContainKey(traceId))
+                {
+                    continue;
+                }
+
                 files.Add((reader.GetString(0), reader.IsDBNull(1) ? 0 : reader.GetInt32(1)));
             }
         }
 
+        var paths = await ReadPathsAsync([.. files.Select(f => f.Path)], cancellationToken);
+        files = [.. files.Select((f, i) => (paths[i], f.Format))];
         var source = $"SELECT {SpanColumns} FROM spans WHERE trace_id = $trace_id";
         if (files.Count > 0)
         {
@@ -222,7 +230,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
@@ -254,6 +262,44 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
 
         var order = search.Sort == TraceSort.Duration ? "duration_ns DESC, trace_id" : "start DESC, trace_id DESC";
         var where = conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions);
+        var inRange = segments.Select(s => s.Path).ToHashSet(StringComparer.Ordinal);
+        segments = await FetchAsync(segments, cancellationToken);
+        if (allSegments.Count != inRange.Count)
+        {
+            // Segments outside the range only hold spans of the traces matching in it: archived ones whose trace id
+            // sidecar rules all of those out aren't downloaded.
+            var outside = allSegments.Where(s => !inRange.Contains(s.Path)).ToList();
+            var sidecars = await ArchivedSidecarsAsync(connection, SpanSignal, cancellationToken);
+            if (outside.Any(s => sidecars.ContainsKey(s.Path)))
+            {
+                var traceIds = new List<string>();
+                await using (var candidates = connection.CreateCommand())
+                {
+                    candidates.CommandText = $"SELECT DISTINCT trace_id FROM ({Source(SpanColumns, segments)}) {where}";
+                    AddTimeParameters(candidates, search.From, search.To);
+                    foreach (var parameter in tql?.Parameters ?? [])
+                    {
+                        candidates.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+                    }
+
+                    await using var ids = await candidates.ExecuteReaderAsync(cancellationToken);
+                    while (await ids.ReadAsync(cancellationToken))
+                    {
+                        traceIds.Add(ids.GetString(0));
+                    }
+                }
+
+                outside = [.. outside.Where(s =>
+                    !sidecars.TryGetValue(s.Path, out var sidecar) || LoadBloom(sidecar) is not { } bloom || traceIds.Any(bloom.MayContainKey))];
+            }
+
+            allSegments = [.. segments, .. await FetchAsync(outside, cancellationToken)];
+        }
+        else
+        {
+            allSegments = segments;
+        }
+
         await using var command = connection.CreateCommand();
         // Candidates: traces with a matching span in range (any copy). Then their spans, each once (the copy the
         // waterfall shows), and the traces where one of those still matches. The root is the parentless span, else the

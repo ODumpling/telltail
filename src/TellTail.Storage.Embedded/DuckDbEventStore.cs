@@ -106,7 +106,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _connectionString = connectionString;
         _keepAlive = keepAlive;
         _lock = @lock;
-        _reaper = new SegmentFileReaper(dataPath);
+        _reaper = new SegmentFileReaper(dataPath, ArchivedDue);
         _hotRows = hotRows;
         _hotSpanRows = hotSpanRows;
         _hotMetricRows = hotMetricRows;
@@ -154,7 +154,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         {
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
-            command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema;
+            command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema;
             command.ExecuteNonQuery();
 
             RemoveUncommittedSegmentFiles(keepAlive, dataPath);
@@ -169,7 +169,9 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             var hotProfileRows = Convert.ToInt64(command.ExecuteScalar());
             command.CommandText = "SELECT coalesce(sum(stack_size), 0)::BIGINT FROM profile_samples";
             var hotProfileStackBytes = Convert.ToInt64(command.ExecuteScalar());
-            return new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows, hotMetricRows, hotProfileRows, hotProfileStackBytes);
+            var store = new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows, hotMetricRows, hotProfileRows, hotProfileStackBytes);
+            store.LoadArchived();
+            return store;
         }
         catch
         {
@@ -238,7 +240,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
         // Entered before the catalog is read: segment files this query lists aren't deleted until it ends.
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
 
         // One snapshot for catalog + hot: a seal committing in between can't hide or double rows.
@@ -282,6 +284,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
                 break;
             }
 
+            // Archived ones downloaded as their batch reaches them.
+            take = await FetchAsync(take, cancellationToken);
             var source = new QuerySource(read, take);
             var (relation, parameters) = source.Relation(this, hot: false, take);
             var batchTql = source.IsEmpty ? tql : SqlTranslator.Translate(search.Filter!, DuckDbDialect.Instance, columns: source.Column, now: now);

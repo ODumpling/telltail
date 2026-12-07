@@ -73,7 +73,12 @@ public sealed partial class DuckDbEventStore
             }
         }
 
-        var bloom = large ?? TokenBloom.Create(grams, falsePositiveRate);
+        return WriteSidecar(large ?? TokenBloom.Create(grams, falsePositiveRate), relativePath);
+    }
+
+    /// <summary>Writes <paramref name="bloom"/> as the sidecar of the segment at <paramref name="relativePath"/>, returning its relative path.</summary>
+    private string WriteSidecar(TokenBloom bloom, string relativePath)
+    {
         var bloomPath = BloomPathFor(relativePath);
         var path = FullPath(bloomPath);
         var tempPath = path + TempSuffix;

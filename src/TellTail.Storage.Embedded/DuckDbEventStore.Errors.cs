@@ -11,7 +11,7 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
 {
     public async Task<ErrorGroupList> ListErrorGroupsAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         // One snapshot for the catalogs and the hot tables: a seal committing meanwhile can't hide or double rows.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -59,7 +59,7 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
             return [];
         }
 
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
@@ -106,8 +106,8 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
         IReadOnlyList<string>? fingerprints, CancellationToken cancellationToken)
     {
         var range = new EventSearch { From = from, To = to };
-        var segments = await ListSegmentsToSearchAsync(connection, range, cancellationToken);
-        var spanSegments = await ListSegmentsToSearchAsync(connection, range, cancellationToken, SpanSignal.Catalog);
+        var segments = await FetchAsync(await ListSegmentsToSearchAsync(connection, range, cancellationToken), cancellationToken);
+        var spanSegments = await FetchAsync(await ListSegmentsToSearchAsync(connection, range, cancellationToken, SpanSignal.Catalog), cancellationToken);
         var (events, _) = new QuerySource([], segments).Relation(this, hot: true, segments);
         var spans = spanSegments.Count == 0
             ? "spans"

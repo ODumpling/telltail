@@ -150,7 +150,7 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
     /// <remarks>Hot points plus the metric segments overlapping the range, in one snapshot.</remarks>
     public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var source = await MetricSourceAsync(connection, "name, type, unit, description, temporality, monotonic, timestamp", query.From, query.To, cancellationToken);
@@ -194,7 +194,7 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
     public async Task<MetricAttributes> ListMetricAttributesAsync(
         string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var source = await MetricSourceAsync(connection, "name, timestamp, attributes, resource", from, to, cancellationToken);
@@ -227,7 +227,7 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
     /// </remarks>
     public async Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var readFrom = aggregation.ReadFrom;
@@ -301,7 +301,7 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
     private async Task<string> MetricSourceAsync(
         DuckDBConnection connection, string columns, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
     {
-        var segments = await ListSegmentsToSearchAsync(connection, new EventSearch { From = from, To = to }, cancellationToken, MetricSignal.Catalog);
+        var segments = await FetchAsync(await ListSegmentsToSearchAsync(connection, new EventSearch { From = from, To = to }, cancellationToken, MetricSignal.Catalog), cancellationToken);
         return segments.Count == 0
             ? $"SELECT {columns} FROM metric_points"
             : $"SELECT {columns} FROM metric_points UNION ALL SELECT {columns} FROM read_parquet([{string.Join(", ", segments.Select(s => Literal(FullPath(s.Path))))}])";

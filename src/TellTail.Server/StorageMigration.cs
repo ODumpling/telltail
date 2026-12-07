@@ -248,6 +248,11 @@ public sealed partial class StorageMigration(
             return Conflict("A migration was already started. Resume it, or delete migration/clickhouse.json in the data folder to start over.");
         }
 
+        if (store.ArchivedTotals.Segments is > 0 and var archived)
+        {
+            return Conflict($"{archived} segments are archived in object storage; the migration copies local segment files only. Migrating archived data isn't supported yet.");
+        }
+
         var (ok, message) = await ProbeAsync(target.ConnectionString, requireEmpty: true, cancellationToken);
         if (!ok)
         {

@@ -1,0 +1,91 @@
+# Tiered storage
+
+Keeping months of logs on the server's own disk gets expensive. With tiered storage, the embedded store moves sealed Parquet segments older than a few days to a bucket of an S3-compatible object store (AWS S3, MinIO, Ceph, Cloudflare R2, Backblaze B2 and the like) and reads them from there when a query needs them. Recent data stays on local disk, where it is fastest; old data costs what object storage costs.
+
+This is for the **embedded store** (single node, `Storage:Provider=Embedded`). On ClickHouse, use ClickHouse's own tiered storage instead: a storage policy with an S3 disk and a `TTL ... TO VOLUME` move. The server refuses to start with `Storage:Archive:Enabled=true` on ClickHouse.
+
+## Turning it on
+
+```json
+{
+  "Storage": {
+    "Archive": {
+      "Enabled": true,
+      "After": "7.00:00:00",
+      "Bucket": "telltail-archive",
+      "Prefix": "prod/"
+    }
+  }
+}
+```
+
+For a service other than AWS, add `ServiceUrl` (and usually `ForcePathStyle: true`):
+
+```bash
+Storage__Archive__Enabled=true
+Storage__Archive__Bucket=telltail-archive
+Storage__Archive__ServiceUrl=https://minio.storage.internal:9000
+Storage__Archive__ForcePathStyle=true
+Storage__Archive__AccessKeyId=...
+Storage__Archive__SecretAccessKey=...
+```
+
+Without `AccessKeyId` and `SecretAccessKey`, the usual sources are used: environment variables (`AWS_ACCESS_KEY_ID`, ...), the shared profile, or the instance or pod role (IAM roles for service accounts, EC2 instance profiles). The credentials need `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the prefix (plus `s3:GetObject` for the size check, which is a `HEAD` request). Give TellTail a bucket, or a prefix, of its own: it never lists the bucket, but it deletes the objects it wrote.
+
+All settings are in the [configuration reference](/reference/configuration#storage). On Kubernetes, the Helm chart's `archive` values set them (single mode only), with the credentials from a Secret (`archive.existingSecret`, keys `access-key-id` and `secret-access-key`).
+
+The archive's endpoint and credentials are configuration only: no API or page changes them, so only whoever configures the server decides where segment data goes and which network address the server connects to. The secret key is never logged.
+
+## What moves, and when
+
+A segment is archived once its **newest** row is older than `Storage:Archive:After` (7 days by default). Event, span, metric and profile segments all move the same way; what is still in the hot table (not sealed yet) never does. The archive job runs at startup and then every `Storage:Archive:Interval` (10 minutes), on the leader node only, one segment at a time:
+
+1. it records that an upload is under way (so an interrupted pass is cleaned up),
+2. uploads the segment (the upload carries its MD5 checksum, so the service refuses a body damaged on the way) and checks the object's size against the catalog's,
+3. switches the segment's catalog entry to the object, in one transaction,
+4. deletes the local file once no query that started before the switch still reads it.
+
+Whatever happens in between (a crash, a restart, the network failing), each segment is either local or archived, never neither or both: a pass stopped before step 3 leaves the segment local, and the next pass deletes the partial upload first; one stopped after it leaves a local file that the next startup deletes. Nothing is lost or read twice.
+
+The segment's **catalog entry stays local**: its time range, row count, services, and its sidecar files (the [token filter](/reference/configuration#storage) text searches use; for span segments, a filter of their trace ids written when they are archived; for event segments, the range of their event ids). Those let queries skip archived segments without downloading them.
+
+A segment is archived as it is: compaction has normally merged it into one segment per day long before, and compaction leaves archived segments alone. Passes are skipped while a [migration to ClickHouse](/operations/migration) copies segments, and while retention is paused for a cutover.
+
+## Queries over archived data
+
+Searches, aggregates, error groups, traces, metrics and profiles read archived segments transparently: a query that needs one downloads it into a local cache (`<data>/archive-cache`) and reads it from there with DuckDB, as it would a local segment. Downloading whole segments, rather than reading them over the network, keeps queries working the same whether the store is fast or slow, and keeps DuckDB's reads local.
+
+- **Only what a query needs is downloaded.** Segments outside its time range aren't; nor are segments the text filter rules out (`'timeout'`, `@Message ci_contains ...`), event lookups by id (opening an event) other than the one holding it, or trace lookups other than those holding the trace. A search newest-first stops downloading once its page is full, as it stops reading local segments.
+- **The cache** holds at most `Storage:Archive:CacheBytes` (10 GiB by default); once over, the least recently used segments are deleted. Segments a running query reads stay until it ends, so one query over more archived data than the cache holds still runs, and the cache is back within its size afterwards. Concurrent queries needing the same segment share one download. The cache is emptied at startup.
+- **Limits and cancellation apply.** Downloads count toward the query's time (`Query:Timeout`), and a cancelled or timed-out query stops its downloads (one another query also waits for carries on).
+- **The first query over an archived range is slower** (each segment is downloaded once), and a query over a long archived range downloads all of it. Narrow the time range or add a text filter on old data. Size the cache to the archived range people query most.
+
+A download that fails, or whose size doesn't match the catalog's, fails the query (a later query tries again).
+
+## Retention
+
+[Retention](/operations/retention) applies to archived segments as to local ones. A segment past its retention is removed from the catalog first; its object is deleted by the next archive pass, once no query still reads it. Per-filter rules rewrite an archived segment holding events they expired: it is downloaded, written again without those events as a new local segment (archived again later), and its old object deleted. Each archived segment remembers when the rules last found nothing to remove in it, so a pass downloads only segments where rows have aged past a rule since; adding or changing a rule makes the next pass check every archived event segment once. An event segment holding events a rule has already expired is archived only after retention has rewritten it.
+
+Deletes need the bucket: keep `Storage:Archive:Bucket` (and the credentials) set while any segment is archived, even with `Enabled=false`. With it set but `Enabled=false`, nothing new is archived, archived segments stay readable, and retention still deletes their objects. Without it, the server logs a warning at startup, and queries over archived segments fail.
+
+## Monitoring
+
+`GET /api/admin/storage` lists each segment with its `archiveKey` (`null` while it is local). The meter `TellTail.Storage` reports:
+
+| Metric | |
+|---|---|
+| `telltail.storage.archive.segments`, `telltail.storage.archive.bytes` | Segments in object storage now, and their bytes |
+| `telltail.storage.archive.segments.archived`, `telltail.storage.archive.bytes.archived` | Segments (bytes) moved to object storage |
+| `telltail.storage.archive.objects.deleted` | Archived objects deleted (retention, rewrites, interrupted uploads) |
+| `telltail.storage.archive.failures` | Archive passes that failed; the job logs why and tries again a minute later |
+| `telltail.storage.archive.cache.bytes` | Bytes in the cache now |
+| `telltail.storage.archive.cache.hits`, `telltail.storage.archive.cache.misses` | Archived segments a query found in the cache, or had to download |
+| `telltail.storage.archive.cache.evictions`, `telltail.storage.archive.cache.downloaded` | Segments dropped from the cache; bytes downloaded |
+| `telltail.storage.archive.cache.failures` | Downloads that failed |
+
+## Limits
+
+- **Don't change the bucket** while segments are archived: the catalog keeps each object's key, but not the bucket. Changing `Prefix` only affects segments archived from then on.
+- A segment is uploaded in one request, so at most 5 GiB (compaction keeps segments far smaller).
+- The [ClickHouse migration](/operations/migration) copies local segment files only, so it refuses to start (and to cut over) while any segment is archived.
+- [Backups](/operations/backup) cover the metadata database, not segments; the archived objects are only as durable as the bucket (turn on its versioning or replication if they must survive deletion there).

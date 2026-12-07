@@ -152,6 +152,25 @@ persistence:
   # Use an existing PersistentVolumeClaim instead of creating one.
   existingClaim: ""
 
+# Single mode: tiered storage (Storage:Archive). Sealed segments whose newest row is older than `after` move to a bucket of
+# an S3-compatible object store; queries over them download them into a cache on the volume, at most `cacheBytes`.
+# Scaled mode keeps events in ClickHouse: use ClickHouse's own tiered storage (storage policies) there.
+archive:
+  # Moves segments to the bucket. Off with `bucket` set: nothing new is archived, but archived segments stay readable
+  # (keep `bucket` set while any are).
+  enabled: false
+  after: "7.00:00:00"
+  bucket: ""
+  prefix: ""
+  # For S3-compatible services other than AWS, e.g. https://minio.storage.svc:9000 (usually with forcePathStyle: true).
+  serviceUrl: ""
+  region: ""
+  forcePathStyle: false
+  cacheBytes: 10737418240
+  # Secret with keys access-key-id and secret-access-key. Empty: the pod's own credentials (e.g. an IAM role for its
+  # service account).
+  existingSecret: ""
+
 resources: {}
 #  requests: { cpu: 250m, memory: 512Mi }
 #  limits: { memory: 2Gi }

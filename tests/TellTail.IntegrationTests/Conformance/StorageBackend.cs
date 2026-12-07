@@ -393,3 +393,31 @@ public sealed class ClickHouseBackend : StorageBackend
         return TellTailFactory.With(all, services);
     }
 }
+
+/// <summary>
+/// Embedded DuckDB with every batch sealed, then every segment (events, spans, metric points, profile samples) archived
+/// to object storage (an in-memory fake): reads download them through a cache too small to hold more than one, so
+/// queries evict as they go. Text searches prune by the sidecars, which stay local.
+/// </summary>
+public sealed class ArchivedEmbeddedBackend : EmbeddedBackend
+{
+    protected override async Task FinishAsync(Dataset dataset)
+    {
+        await CheckpointAsync(dataset.Server);
+        var store = dataset.Server.Services.GetRequiredService<DuckDbEventStore>();
+        var result = await store.ArchiveAsync(
+            DateTimeOffset.MaxValue, Core.Storage.RetentionPolicy.KeepForever, DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
+        Assert.False(result.Paused);
+        var segments = (await store.GetUsageAsync(TestContext.Current.CancellationToken)).Segments;
+        Assert.All(segments, s => Assert.NotNull(s.ArchiveKey));
+    }
+
+    protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
+        base.CreateServer(
+            new Dictionary<string, string>(settings) { ["Storage:Archive:Bucket"] = "conformance", ["Storage:Archive:CacheBytes"] = "1" },
+            s =>
+            {
+                s.AddSingleton<ISegmentArchive>(new FakeSegmentArchive());
+                services(s);
+            });
+}

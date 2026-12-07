@@ -108,6 +108,21 @@ internal sealed class TokenBloom
         return true;
     }
 
+    /// <summary>The hash a whole value (a trace id) is added under: its UTF-16 units folded (FNV-1a), then mixed.</summary>
+    public static ulong KeyHash(string key)
+    {
+        var h = 0xcbf29ce484222325UL;
+        foreach (var c in key)
+        {
+            h = (h ^ c) * 0x100000001b3UL;
+        }
+
+        return Hash(h);
+    }
+
+    /// <summary><c>false</c> when <paramref name="key"/> (added by its <see cref="KeyHash"/>) is not in the filter.</summary>
+    public bool MayContainKey(string key) => MayContainHash(KeyHash(key));
+
     /// <summary>
     /// <c>false</c> only when no event the filter matches can be in the segment, judged by its <c>@Message ci_contains</c>
     /// terms; <paramref name="lowered"/> maps each term to its DuckDB lower-case.

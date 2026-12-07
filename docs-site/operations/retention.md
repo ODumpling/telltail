@@ -31,6 +31,7 @@ Deletion is coarse, so data can outlive its cutoff for a while:
 
 - **Embedded storage** keeps recent data in a hot table and periodically seals it into compressed Parquet segment files (`Storage:Seal:Interval`, default 15 minutes, or `Storage:Seal:MaxRows`, default 1,000,000 rows; profile samples also once their stacks add up to `Storage:Seal:MaxProfileStackBytes`, default 1 GiB; a seal sorts the whole hot table, so sealing that much can take a few GB of memory: lower it on hosts with little RAM, a value of 0 or less counting as 1, a seal at every check). Retention deletes whole segments whose newest event (span, data point, profile) is older than the cutoff; rows still in the hot table wait for the next seal. Files are removed once no running query can still be reading them.
   With rules set, a pass also rewrites segments that hold expired events, without them.
+  Segments moved to object storage ([tiered storage](/operations/tiered-storage)) are deleted there too.
 - **ClickHouse** tables are partitioned by day. Each pass sets the tables' TTL from the policy and drops whole daily partitions past the cutoff. Changing a TTL briefly stops ClickHouse's TTL merges; every pass restarts them, in case a crash left them stopped, once the table's TTL is the policy's and no TTL change (its `MATERIALIZE TTL` mutation) is pending. A TTL change that keeps failing therefore leaves them stopped (expired rows then go with their daily partition): check `system.mutations` for its `latest_fail_reason`. In scaled mode passes run one at a time across nodes, a manual run included.
   A ClickHouse TTL can't reach past 2106-02-07 06:28:15 UTC, so rows timestamped after that date, or whose retention reaches past it, expire on that date (earlier than the policy says).
 
@@ -38,7 +39,7 @@ Deletion is coarse, so data can outlive its cutoff for a while:
 
 ## Compaction
 
-Embedded storage seals small segments often. In the background, the segments of each finished UTC hour are merged into one, then those of each finished UTC day (`Storage:Compaction:*`, on by default, every 10 minutes). Merging also drops events the policy has already expired. Each merge swaps the files in one catalog step, so searches and paging stay correct while it runs. Compaction pauses while a [migration](/operations/migration) to ClickHouse is copying segments.
+Embedded storage seals small segments often. In the background, the segments of each finished UTC hour are merged into one, then those of each finished UTC day (`Storage:Compaction:*`, on by default, every 10 minutes). Merging also drops events the policy has already expired. Each merge swaps the files in one catalog step, so searches and paging stay correct while it runs. Compaction pauses while a [migration](/operations/migration) to ClickHouse is copying segments. Segments moved to [object storage](/operations/tiered-storage) aren't compacted.
 
 ## API
 

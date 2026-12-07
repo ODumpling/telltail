@@ -112,6 +112,7 @@ public sealed partial class DuckDbEventStore
     {
         var expired = new List<(Signal Signal, long Rows, long Bytes)>();
         var files = new List<string>();
+        var archived = new List<(string Path, string Key)>();
 
         // Serialized with seals so the catalog has one writer at a time.
         await _sealLock.WaitAsync(cancellationToken);
@@ -127,13 +128,21 @@ public sealed partial class DuckDbEventStore
                 }
 
                 await using var delete = connection.CreateCommand();
-                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes, bloom";
+                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes, bloom, archive_key";
                 delete.Parameters.Add(new DuckDBParameter("cutoff", cutoff.Value));
                 await using var reader = await delete.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     expired.Add((signal, reader.GetInt64(1), reader.GetInt64(2)));
-                    files.Add(reader.GetString(0));
+                    if (GetNullableString(reader, 4) is { } key)
+                    {
+                        archived.Add((reader.GetString(0), key));
+                    }
+                    else
+                    {
+                        files.Add(reader.GetString(0));
+                    }
+
                     if (!reader.IsDBNull(3))
                     {
                         files.Add(reader.GetString(3));
@@ -146,6 +155,9 @@ public sealed partial class DuckDbEventStore
                 return expired;
             }
 
+            // Archived ones' objects: deleted by the archive job once no query can be reading them.
+            await RecordArchiveDeletesAsync(connection, archived.Select(a => a.Key), DateTimeOffset.UtcNow, cancellationToken);
+
             await transaction.CommitAsync(CancellationToken.None);
         }
         finally
@@ -153,7 +165,7 @@ public sealed partial class DuckDbEventStore
             _sealLock.Release();
         }
 
-        _reaper.Retire(files);
+        _reaper.Retire(files, archived.Select(a => a.Path));
         return expired;
     }
 
@@ -169,22 +181,29 @@ public sealed partial class DuckDbEventStore
             return rewrites;
         }
 
-        var shortest = policy.EventRules.Select(r => r.Age).Concat(policy.Events is { } age ? [age] : []).Min();
+        var ages = policy.EventRules.Select(r => r.Age).Concat(policy.Events is { } age ? [age] : []).ToList();
+        var shortest = ages.Min();
         var expiry = Expiry.For(EventSignal, policy, now)!;
+        var fingerprint = ExpiryFingerprint(policy);
+
+        // Archived segments (downloaded to be read) only where rows may have expired since they were last checked.
+        using var query = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        var candidates = (await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken))
-            .Where(s => s.MinTimestamp < now - shortest)
-            .ToDictionary(s => FullPath(s.Path));
-        if (candidates.Count == 0)
+        var listed = (await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken))
+            .Where(s => s.MinTimestamp < now - shortest && (s.ArchiveKey is null || MayHoldNewlyExpired(s, fingerprint, ages, now)))
+            .ToList();
+        if (listed.Count == 0)
         {
             return rewrites;
         }
 
+        var paths = await ReadPathsAsync([.. listed.Select(s => s.Path)], cancellationToken);
+        var candidates = listed.Select((s, i) => (Path: FullPath(paths[i]), Segment: s)).ToDictionary(c => c.Path, c => c.Segment);
         var holdingExpired = new List<SegmentInfo>();
         await using (var count = connection.CreateCommand())
         {
             count.CommandText =
-                $"SELECT DISTINCT filename FROM {SegmentRows(EventSignal, candidates.Values.Select(s => (s.Path, s.Format)), filename: true)} WHERE {expiry.Sql}";
+                $"SELECT DISTINCT filename FROM {SegmentRows(EventSignal, candidates.Select(c => (c.Key, c.Value.Format)), filename: true)} WHERE {expiry.Sql}";
             foreach (var parameter in expiry.Parameters)
             {
                 count.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
@@ -196,6 +215,8 @@ public sealed partial class DuckDbEventStore
                 holdingExpired.Add(candidates[reader.GetString(0)]);
             }
         }
+
+        await MarkExpiryCheckedAsync(connection, listed.Where(s => s.ArchiveKey is not null).Except(holdingExpired), fingerprint, now, cancellationToken);
 
         foreach (var segment in holdingExpired.OrderBy(s => s.MaxTimestamp))
         {
