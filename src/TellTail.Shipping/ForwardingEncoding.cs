@@ -7,6 +7,7 @@ using OpenTelemetry.Proto.Logs.V1;
 using OpenTelemetry.Proto.Resource.V1;
 using TellTail.Core.Events;
 using TellTail.Ingest.Otlp;
+using TellTail.Ingest.Text;
 
 namespace TellTail.Shipping;
 
@@ -21,7 +22,7 @@ namespace TellTail.Shipping;
 /// <c>deployment.environment.name</c> from the event's service and environment when the resource lacks them). Each event is a
 /// log record: timestamp → <c>time_unix_nano</c>, ingest time → <c>observed_time_unix_nano</c>, level → severity number
 /// and text, message → string body, properties → attributes (whole numbers as ints, objects as key/value lists), the
-/// template (when it differs from the message) → the <c>{OriginalFormat}</c> attribute, the exception →
+/// template (when it differs from the message, or is one alone: <see cref="EventPatterns.IsTemplateAlone"/>) → the <c>{OriginalFormat}</c> attribute, the exception →
 /// <c>exception.stacktrace</c>, trace and span ids → bytes. OTLP ingest maps these back, except that whole numbers beyond
 /// 64 bits become doubles and the resource keeps the added <c>service.name</c>.
 /// </para>
@@ -124,7 +125,7 @@ public static class ForwardingEncoding
             record.Attributes.Add(new KeyValue { Key = name, Value = ToAnyValue(value) });
         }
 
-        if (e.MessageTemplate != e.Message && !e.Attributes.ContainsKey(OtlpLogNormalizer.OriginalFormatAttribute))
+        if ((e.MessageTemplate != e.Message || EventPatterns.IsTemplateAlone(e)) && !e.Attributes.ContainsKey(OtlpLogNormalizer.OriginalFormatAttribute))
         {
             record.Attributes.Add(new KeyValue { Key = OtlpLogNormalizer.OriginalFormatAttribute, Value = new AnyValue { StringValue = e.MessageTemplate } });
         }

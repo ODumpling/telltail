@@ -1,7 +1,7 @@
 import { isRawJson } from '@/lib/json'
 
 /** Built-in event fields the drawer offers as filters, by TQL name (`@Level`, ...). */
-export type FilterBuiltIn = 'Level' | 'Service' | 'Environment' | 'TraceId' | 'SpanId' | 'EventType' | 'MessageTemplate'
+export type FilterBuiltIn = 'Level' | 'Service' | 'Environment' | 'TraceId' | 'SpanId' | 'EventType' | 'MessageTemplate' | 'Pattern'
 
 /**
  * What a click-to-filter clause compares: a built-in, an attribute by its key path (`['Customer', 'Tier']`), a
@@ -79,6 +79,15 @@ export function appendFilter(filter: string, clause: string): string {
   const current = filter.trim()
   if (!current) return clause
   return hasTopLevelOr(current) ? `(${current}) and ${clause}` : `${current} and ${clause}`
+}
+
+/**
+ * True when `filter` already narrows to `clause`: it is the clause, or ends with `and` the clause with no top-level
+ * `or` before it (`A or B and clause` reads `A or (B and clause)`, so appending would still narrow it).
+ */
+export function hasClause(filter: string, clause: string): boolean {
+  const current = filter.trim()
+  return current === clause || (current.endsWith(` and ${clause}`) && !hasTopLevelOr(current))
 }
 
 /** True when `or` appears outside parentheses, string literals and quoted names. */

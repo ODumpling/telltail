@@ -3,6 +3,7 @@ using TellTail.Core.Events;
 using TellTail.Core.Redaction;
 using TellTail.Core.Traces;
 using TellTail.Ingest.Redaction;
+using TellTail.Ingest.Text;
 
 namespace TellTail.Ingest.Tests;
 
@@ -72,6 +73,19 @@ public sealed class RedactorTests
 
         Assert.Equal($"Login ada with {Masked} and {{Token}}", redacted.Message);
         Assert.Equal(e.MessageTemplate, redacted.MessageTemplate);
+    }
+
+    [Fact]
+    public void A_message_rendered_again_without_its_only_property_keeps_its_templates_pattern()
+    {
+        var redactor = new Redactor(RedactionRuleSet.Empty, new RedactionRuleSet([new("token", RedactionAction.Drop)]));
+        var e = Event("Signed in with {Token}", "Signed in with tok-123", ("Token", "tok-123"));
+
+        var redacted = redactor.Redact(e);
+
+        Assert.Equal("Signed in with {Token}", redacted.Message);
+        Assert.True(redacted.ExplicitTemplate);
+        Assert.Equal(EventPatterns.Of(e), EventPatterns.Of(redacted));
     }
 
     [Fact]

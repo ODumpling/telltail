@@ -27,7 +27,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 {
     private const string Columns =
         "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, " +
-        "service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group";
+        "service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group, pattern";
 
     private static readonly string[] ColumnNames = Columns.Split(", ");
 
@@ -84,6 +84,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             new Dictionary<string, string>(e.Resource),
             e.ApiKeyId,
             e.ErrorGroup,
+            e.Pattern,
         });
 
         await _client.InsertBinaryAsync("events", ColumnNames, rows!, InsertOptionsFor(events.Count), cancellationToken);
@@ -141,6 +142,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
                     Resource = (Dictionary<string, string>)reader.GetValue(13),
                     ApiKeyId = reader.IsDBNull(14) ? null : Convert.ToUInt32(reader.GetValue(14), CultureInfo.InvariantCulture),
                     ErrorGroup = NullableString(reader, 15),
+                    Pattern = NullableString(reader, 16),
                 });
             }
 

@@ -27,6 +27,7 @@ Built-ins start with `@` and map to fixed fields of every event, span or metric 
 | `@MessageTemplate` | text | events | The message template |
 | `@Exception` | text | events | Exception text; may be missing |
 | `@EventType` | number | events | 32-bit hash of the message template |
+| `@Pattern` | text | events | The [log pattern](/features/log-patterns): 16 lowercase hex digits naming the message template, or for an event without one its message with what varies masked; missing for events stored before patterns |
 | `@Id` | UUID | events | The event's id. Compare with a UUID string |
 | `@TraceId` | text | events, spans | Trace id (lowercase hex); may be missing |
 | `@SpanId` | text | events, spans | Span id (lowercase hex); may be missing |
