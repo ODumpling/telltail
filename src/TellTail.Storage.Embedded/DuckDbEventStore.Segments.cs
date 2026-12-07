@@ -362,7 +362,6 @@ public sealed partial class DuckDbEventStore
             where.Add(RangesCondition(command, ranges, "max_ts", "min_ts"));
         }
 
-
         if (search.From is not null)
         {
             where.Add("max_ts >= $from");

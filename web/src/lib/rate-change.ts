@@ -51,22 +51,32 @@ export const baselineOptions: { value: BaselineOption; label: string }[] = [
   { value: 'range', label: 'The whole range shown' },
 ]
 
-const day = 24 * 60 * 60 * 1000
-
 const shift = ({ from, to }: TimeWindow, ms: number): TimeWindow => ({
   from: new Date(Date.parse(from) - ms).toISOString(),
   to: new Date(Date.parse(to) - ms).toISOString(),
 })
 
-/** The baseline window for `spike`; `range` is the whole span the histogram shows. */
+// The same local time `days` calendar days earlier: across a daylight saving change that is 23 or 25 hours a day.
+const daysEarlier = (iso: string, days: number) => {
+  const date = new Date(iso)
+  date.setDate(date.getDate() - days)
+  return date.toISOString()
+}
+
+const shiftDays = ({ from, to }: TimeWindow, days: number): TimeWindow => ({ from: daysEarlier(from, days), to: daysEarlier(to, days) })
+
+/**
+ * The baseline window for `spike`; `range` is the whole span the histogram shows. `day` and `week` are the same local
+ * time a day or a week earlier, so a daylight saving change between them doesn't move it by an hour.
+ */
 export function baselineWindow(option: BaselineOption, spike: TimeWindow, range: TimeWindow): TimeWindow {
   switch (option) {
     case 'previous':
       return shift(spike, Date.parse(spike.to) - Date.parse(spike.from))
     case 'day':
-      return shift(spike, day)
+      return shiftDays(spike, 1)
     case 'week':
-      return shift(spike, 7 * day)
+      return shiftDays(spike, 7)
     case 'range':
       return range
   }

@@ -4,6 +4,8 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
 
@@ -91,8 +93,8 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
 
         var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
 
-        // Team, @Level and @EventType didn't change: not compared, and no 0 point rows.
-        Assert.Equal(2, result.GetProperty("properties").GetInt32());
+        // The four built-ins (always), Code and Color; Team didn't change, so it isn't compared. No 0 point rows.
+        Assert.Equal(6, result.GetProperty("properties").GetInt32());
         Assert.Equal(["Code=503 5/0 +0.25 z2.39", "Color=red 13/7 +0.3 z1.9", "Color=blue 7/13 -0.3 z-1.9"], Changes(result));
         Assert.False(result.GetProperty("truncated").GetBoolean());
     }
@@ -123,6 +125,41 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
             ],
             Changes(all));
         Assert.False(all.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task An_analysis_that_waits_too_long_for_its_turn_is_a_busy_503()
+    {
+        // Half of Query:Timeout is the longest an analysis waits for one of the gate's turns.
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:Timeout"] = "00:00:00.4" });
+        var client = server.CreateAuthenticatedClient();
+        var gate = server.Services.GetRequiredService<RateChangeGate>();
+        var held = new List<RateChangeGate.Analysis>();
+        for (var i = 0; i < RateChangeGate.Analyses; i++)
+        {
+            held.Add(Assert.IsType<RateChangeGate.Analysis>(await gate.EnterAsync(TimeSpan.Zero, Ct)));
+        }
+
+        using (var busy = await client.GetAsync("/api/events/rate-change?" + Spike, Ct))
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, busy.StatusCode);
+            var problem = await busy.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.Equal(("busy", "Other rate change analyses are running. Try again in a moment."), (problem.GetProperty("code").GetString(), problem.GetProperty("detail").GetString()));
+        }
+
+        // One turn free: the next analysis runs.
+        held[0].Dispose();
+        held[0].Dispose(); // once only
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/events/rate-change?" + Spike, Ct)).StatusCode);
+
+        // It gave its turn back, and disposing twice gave back one: one turn free, not two.
+        using (var again = await gate.EnterAsync(TimeSpan.FromSeconds(2), Ct))
+        {
+            Assert.NotNull(again);
+            Assert.Null(await gate.EnterAsync(TimeSpan.FromMilliseconds(100), Ct));
+        }
+
+        held[1].Dispose();
     }
 
     // An event at hour:minute with these attributes (JSON members).

@@ -123,7 +123,7 @@ const result: RateChangeResult = {
 // The week before: past the server's Query:MaxRange, as a server keeping 7 days refuses it.
 const tooWide = { title: 'Time range too large', detail: 'Queries can cover at most 7 days. Pick a shorter time range.', code: 'range_too_large' }
 
-function stubApi({ refuseWeek = false } = {}) {
+function stubApi({ refuseWeek = false, busy = false } = {}) {
   const analyses: URLSearchParams[] = []
   vi.stubGlobal(
     'fetch',
@@ -146,6 +146,7 @@ function stubApi({ refuseWeek = false } = {}) {
         const params = new URL(url, 'http://x').searchParams
         analyses.push(params)
         if (refuseWeek && params.get('baselineFrom')?.startsWith('2026-11-26')) return Response.json(tooWide, { status: 400 })
+        if (busy) return Response.json({ title: 'Rate change analysis busy', detail: 'Other rate change analyses are running. Try again in a moment.', code: 'busy' }, { status: 503 })
         return Response.json(result)
       }
       if (url.startsWith('/api/events')) return Response.json({ events: [event], next: null })
@@ -155,10 +156,10 @@ function stubApi({ refuseWeek = false } = {}) {
   return analyses
 }
 
-// Drags from 10:10 to 10:15 (one pixel per second).
-function drag() {
+// Drags from 10:10 to 10:15, or from `left` seconds past 10:00 for `width` seconds (one pixel per second).
+function drag(left = 600, width = 300) {
   const u: FakePlot = {
-    select: { left: 600, width: 300 },
+    select: { left, width },
     posToVal: (px) => Date.parse('2026-12-03T10:00:00Z') / 1000 + px,
     setSelect: () => {},
   }
@@ -248,20 +249,20 @@ describe('Rate change', () => {
     await screen.findByRole('table', { name: 'Property values whose share changed most' })
     const from = screen.getByLabelText('Spike from')
     const to = screen.getByLabelText('to')
-    expect(from).toHaveValue(toLocalInput('2026-12-03T10:00:00Z'))
-    expect(to).toHaveValue(toLocalInput('2026-12-03T11:00:00Z'))
+    expect(from).toHaveValue(toLocalInput('2026-12-03T10:00:00Z', { seconds: true }))
+    expect(to).toHaveValue(toLocalInput('2026-12-03T11:00:00Z', { seconds: true }))
 
     // An end before the start is refused.
     await user.clear(to)
-    await user.type(to, toLocalInput('2026-12-03T09:00:00Z'))
+    await user.type(to, toLocalInput('2026-12-03T09:00:00Z', { seconds: true }))
     await user.click(screen.getByRole('button', { name: 'Compare this window' }))
     expect(screen.getByRole('alert')).toHaveTextContent('Give a spike start before its end.')
     expect(analyses).toHaveLength(1)
 
     await user.clear(from)
-    await user.type(from, toLocalInput('2026-12-03T10:10:00Z'))
+    await user.type(from, toLocalInput('2026-12-03T10:10:00Z', { seconds: true }))
     await user.clear(to)
-    await user.type(to, toLocalInput('2026-12-03T10:15:00Z'))
+    await user.type(to, toLocalInput('2026-12-03T10:15:00Z', { seconds: true }))
     await user.keyboard('{Enter}')
 
     await waitFor(() => expect(analyses).toHaveLength(2))
@@ -275,6 +276,55 @@ describe('Rate change', () => {
     await waitFor(() => expect(plots[0].selects.at(-1)).toEqual({ left: 600, width: 300 }))
     expect(screen.getByRole('option', { name: 'The whole range shown' })).toBeEnabled()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('shows a short spike to the second and keeps the bound not edited exactly', async () => {
+    const analyses = stubApi()
+    const user = userEvent.setup()
+    renderApp(`/events?${range}`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    // 10:10:05 to 10:10:20: both in the same minute.
+    await user.click(screen.getByRole('button', { name: 'Compare' }))
+    drag(605, 15)
+    await screen.findByRole('table', { name: 'Property values whose share changed most' })
+    expect([analyses[0].get('from'), analyses[0].get('to')]).toEqual(['2026-12-03T10:10:05.000Z', '2026-12-03T10:10:20.000Z'])
+    const from = screen.getByLabelText('Spike from')
+    const to = screen.getByLabelText('to')
+    expect(from).toHaveValue(toLocalInput('2026-12-03T10:10:05Z', { seconds: true }))
+    expect(to).toHaveValue(toLocalInput('2026-12-03T10:10:20Z', { seconds: true }))
+    expect(from).toHaveAttribute('step', '1')
+
+    // Submitted as shown, it is the same window, not an empty one.
+    await user.click(screen.getByRole('button', { name: 'Compare this window' }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    // Only the end edited: the start stays 10:10:05.
+    await user.clear(to)
+    await user.type(to, toLocalInput('2026-12-03T10:10:40Z', { seconds: true }))
+    await user.click(screen.getByRole('button', { name: 'Compare this window' }))
+    await waitFor(() => expect(analyses).toHaveLength(2))
+    expect([analyses[1].get('from'), analyses[1].get('to')]).toEqual(['2026-12-03T10:10:05.000Z', '2026-12-03T10:10:40.000Z'])
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('keeps a bound with milliseconds exactly when the other is edited', async () => {
+    const analyses = stubApi()
+    const user = userEvent.setup()
+    renderApp(`/events?from=2026-12-03T10%3A00%3A00.250Z&to=2026-12-03T11%3A00%3A00.000Z`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    await user.click(screen.getByRole('button', { name: 'Compare' }))
+    await user.click(screen.getByRole('button', { name: 'Compare the whole range' }))
+    await screen.findByRole('table', { name: 'Property values whose share changed most' })
+    expect(analyses[0].get('from')).toBe('2026-12-03T10:00:00.250Z')
+
+    const to = screen.getByLabelText('to')
+    await user.clear(to)
+    await user.type(to, toLocalInput('2026-12-03T10:30:00Z', { seconds: true }))
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(analyses).toHaveLength(2))
+    expect([analyses[1].get('from'), analyses[1].get('to')]).toEqual(['2026-12-03T10:00:00.250Z', '2026-12-03T10:30:00.000Z'])
   })
 
   it('shows why the server refused a baseline', async () => {
@@ -291,6 +341,17 @@ describe('Rate change', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Queries can cover at most 7 days. Pick a shorter time range.')
     expect(screen.queryByRole('table', { name: 'Property values whose share changed most' })).not.toBeInTheDocument()
+  })
+
+  it('says when the server is busy with other analyses', async () => {
+    stubApi({ busy: true })
+    renderApp(`/events?${range}`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    drag()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Other rate change analyses are running. Try again in a moment.')
   })
 
   it('drops the comparison when the time range changes', async () => {

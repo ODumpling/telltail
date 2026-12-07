@@ -134,11 +134,16 @@ export function RateChangePanel({
   )
 }
 
-/** The spike's bounds as inputs, so it can be picked from the keyboard too (to the minute). */
+/**
+ * The spike's bounds as inputs, so it can be picked from the keyboard too (to the second). A bound left as shown keeps
+ * its exact time, so editing one doesn't round the other.
+ */
 function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange: (spike: TimeWindow) => void }) {
   const id = useId()
-  const [from, setFrom] = useState(toLocalInput(spike.from))
-  const [to, setTo] = useState(toLocalInput(spike.to))
+  const shownFrom = toLocalInput(spike.from, { seconds: true })
+  const shownTo = toLocalInput(spike.to, { seconds: true })
+  const [from, setFrom] = useState(shownFrom)
+  const [to, setTo] = useState(shownTo)
   const [error, setError] = useState<string | null>(null)
   return (
     <form
@@ -146,7 +151,10 @@ function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange:
       className="flex flex-wrap items-center gap-2"
       onSubmit={(e) => {
         e.preventDefault()
-        const next = { from: fromLocalInput(from), to: fromLocalInput(to) }
+        const next = {
+          from: from === shownFrom ? spike.from : fromLocalInput(from),
+          to: to === shownTo ? spike.to : fromLocalInput(to),
+        }
         if (!next.from || !next.to || next.from >= next.to) {
           setError('Give a spike start before its end.')
           return
@@ -161,6 +169,7 @@ function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange:
       <Input
         id={`${id}-from`}
         type="datetime-local"
+        step="1"
         className="h-8 w-auto"
         value={from}
         onChange={(e) => setFrom(e.target.value)}
@@ -173,6 +182,7 @@ function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange:
       <Input
         id={`${id}-to`}
         type="datetime-local"
+        step="1"
         className="h-8 w-auto"
         value={to}
         onChange={(e) => setTo(e.target.value)}

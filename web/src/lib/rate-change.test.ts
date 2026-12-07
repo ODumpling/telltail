@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { parseJson } from '@/lib/json'
 import {
   baselineWindow,
@@ -37,6 +37,19 @@ describe('baselineWindow', () => {
     expect(baselineWindow('day', spike, shown)).toEqual({ from: '2026-12-02T10:10:00.000Z', to: '2026-12-02T10:15:00.000Z' })
     expect(baselineWindow('week', spike, shown)).toEqual({ from: '2026-11-26T10:10:00.000Z', to: '2026-11-26T10:15:00.000Z' })
     expect(baselineWindow('range', spike, shown)).toEqual(shown)
+  })
+
+  it('keeps the local time of day across a daylight saving change', () => {
+    vi.stubEnv('TZ', 'America/New_York')
+    try {
+      // 10:00-11:00 EDT on 8 March 2026, the day clocks went forward: a day and a week earlier are 10:00 EST (an hour
+      // later in UTC), not 09:00.
+      const sunday = { from: '2026-03-08T14:00:00.000Z', to: '2026-03-08T15:00:00.000Z' }
+      expect(baselineWindow('day', sunday, shown)).toEqual({ from: '2026-03-07T15:00:00.000Z', to: '2026-03-07T16:00:00.000Z' })
+      expect(baselineWindow('week', sunday, shown)).toEqual({ from: '2026-03-01T15:00:00.000Z', to: '2026-03-01T16:00:00.000Z' })
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })
 

@@ -39,9 +39,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal("2026-12-03T11:00:00.0000000+00:00 2026-12-03T12:00:00.0000000+00:00", $"{Time(result, "baselineFrom")} {Time(result, "baselineTo")}");
         Assert.Equal((20, 10), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
-        // @Level, @Service, @EventType, then Region, Customer.Tier and Code: not @Environment (none has one, so it didn't
-        // change) nor RequestId (every value differs).
-        Assert.Equal(6, result.GetProperty("properties").GetInt32());
+        // The four built-ins (always; none has an @Environment, so it has no rows), then Region, Customer.Tier and Code: not
+        // RequestId (every value differs).
+        Assert.Equal(7, result.GetProperty("properties").GetInt32());
         Assert.False(result.GetProperty("truncated").GetBoolean());
         // All significant; largest change first, ties by events in the spike, then by name and value.
         Assert.Equal(
@@ -77,8 +77,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((12, 3), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
         Assert.True(result.GetProperty("truncated").GetBoolean());
         // Failures: all of the spike, a third of the baseline. Handled requests: none in the spike, two thirds of the
-        // baseline (Customer.Tier=free is past the limit). @Service and Region didn't change (web, us): not compared.
-        Assert.Equal(4, result.GetProperty("properties").GetInt32());
+        // baseline (Customer.Tier=free is past the limit). @Service is compared (a built-in) but didn't change; Region
+        // didn't either (web, us), so it isn't compared.
+        Assert.Equal(6, result.GetProperty("properties").GetInt32());
         Assert.Equal(
             [
                 "@EventType=Upstream failed 12/1 +0.667", "@Level=Error 12/1 +0.667", "Code=503 12/1 +0.667", "Customer.Tier=gold 12/1 +0.667",
@@ -124,13 +125,64 @@ public abstract partial class StorageConformanceTests<TBackend>
         var result = await RateChangeAsync(data, RateSpike);
 
         Assert.Equal((612, 600), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
-        // @Level, @EventType and Code: not @Service (api throughout), A0-A12 (x throughout) nor RequestId.
-        Assert.Equal(3, result.GetProperty("properties").GetInt32());
+        // The four built-ins and Code: not A0-A12 (x throughout) nor RequestId.
+        Assert.Equal(5, result.GetProperty("properties").GetInt32());
         Assert.Equal(
             [
                 "@EventType=Handled request 600/600 -0.02", "@Level=Information 600/600 -0.02",
                 "@EventType=Upstream failed 12/0 +0.02", "@Level=Error 12/0 +0.02", "Code=503 12/0 +0.02",
             ],
+            Changes(result));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Rate_change_finds_a_burst_at_the_start_of_a_slice_under_steady_traffic(bool upstream)
+    {
+        // One request every 6 s over 11:00-13:00, and 60 failing ones (with an Upstream only they have, when upstream) in
+        // the spike's first minute: the 120 requests after them in the first fifth of the spike outnumber them, so the
+        // newest events of each fifth miss the burst; the minute's count doesn't.
+        var id = 0;
+        string Event(DateTimeOffset at, string extra = "") =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request", "RequestId": "r{{id++}}"{{extra}} }""";
+
+        var start = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
+        var background = Enumerable.Range(0, 1200).Select(i => Event(start.AddSeconds(i * 6))).ToList();
+        var burst = Enumerable.Range(0, 60).Select(i => Event(start.AddHours(1).AddSeconds(i), """, "level": "Error" """ + (upstream ? """, "Upstream": "payments" """ : "")));
+        var data = await Backend.DatasetAsync(upstream ? "rate-change-burst-upstream" : "rate-change-burst",
+            "[" + string.Join(",", background.Take(600)) + "]",
+            "[" + string.Join(",", burst) + "]",
+            "[" + string.Join(",", background.Skip(600)) + "]");
+
+        var result = await RateChangeAsync(data, RateSpike);
+
+        Assert.Equal((660, 600), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
+        Assert.Equal(upstream ? 5 : 4, result.GetProperty("properties").GetInt32());
+        Assert.Equal(
+            ["@Level=Information 600/600 -0.091", "@Level=Error 60/0 +0.091", .. upstream ? new[] { "Upstream=payments 60/0 +0.091" } : []],
+            Changes(result));
+    }
+
+    [Fact]
+    public async Task Rate_change_breaks_ties_at_the_per_property_cut_by_events_then_value()
+    {
+        // Shard 1-15 on two spike events each (the same change, 2/30), none in the baseline: the 10 compared are 1-10, as
+        // numbers, on every store; 11 changed as much, so the result is truncated.
+        string Event(int hour, int minute, string extra = "") =>
+            $$"""{ "timestamp": "2026-12-03T{{hour}}:{{minute:00}}:00Z", "service": "api", "messageTemplate": "Handled request", "message": "Handled request"{{extra}} }""";
+
+        var baseline = Enumerable.Range(0, 30).Select(i => Event(11, i));
+        var spike = Enumerable.Range(0, 30).Select(i => Event(12, i, $", \"Shard\": {1 + (i % 15)}"));
+        var data = await Backend.DatasetAsync("rate-change-ties", "[" + string.Join(",", baseline) + "]", "[" + string.Join(",", spike.Take(15)) + "]", "[" + string.Join(",", spike.Skip(15)) + "]");
+
+        var result = await RateChangeAsync(data, RateSpike);
+
+        Assert.Equal(5, result.GetProperty("properties").GetInt32());
+        Assert.True(result.GetProperty("truncated").GetBoolean());
+        // Ranked equal, so by value as JSON text.
+        Assert.Equal(
+            [.. new[] { 1, 10, 2, 3, 4, 5, 6, 7, 8, 9 }.Select(shard => $"Shard={shard} 2/0 +0.067")],
             Changes(result));
     }
 
