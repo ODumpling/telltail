@@ -309,7 +309,10 @@ export type EventPattern = {
   trend: number[] | null
 }
 
-/** The patterns of the events a search finds, the most events first; `truncated` when `groups` has more than listed. */
+/**
+ * The patterns of the events a search finds, the most events first; `truncated` when `groups` has more than listed;
+ * `trendsOmitted` when they are listed without trends (`Query:MaxRows` can't hold them).
+ */
 export type EventPatterns = {
   total: number
   groups: number
@@ -319,6 +322,7 @@ export type EventPatterns = {
   bucket: string | null
   times: string[]
   patterns: EventPattern[]
+  trendsOmitted: boolean
 }
 
 /** Patterns listed by the events page (the server's default; at most 200). */

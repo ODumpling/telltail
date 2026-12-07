@@ -81,6 +81,15 @@ export function appendFilter(filter: string, clause: string): string {
   return hasTopLevelOr(current) ? `(${current}) and ${clause}` : `${current} and ${clause}`
 }
 
+/**
+ * True when `filter` already narrows to `clause`: it is the clause, or ends with `and` the clause with no top-level
+ * `or` before it (`A or B and clause` reads `A or (B and clause)`, so appending would still narrow it).
+ */
+export function hasClause(filter: string, clause: string): boolean {
+  const current = filter.trim()
+  return current === clause || (current.endsWith(` and ${clause}`) && !hasTopLevelOr(current))
+}
+
 /** True when `or` appears outside parentheses, string literals and quoted names. */
 function hasTopLevelOr(filter: string): boolean {
   let depth = 0

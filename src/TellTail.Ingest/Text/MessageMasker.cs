@@ -11,23 +11,29 @@ namespace TellTail.Ingest.Text;
 /// <para>
 /// What is masked, and its placeholder: JWTs <c>&lt;jwt&gt;</c>, URLs (scheme and host kept, path, query and fragment
 /// <c>/&lt;path&gt;</c>), e-mail addresses <c>&lt;email&gt;</c>, GUIDs <c>&lt;guid&gt;</c>, dates and times
-/// (<c>2026-12-07T10:00:00Z</c>, <c>2026/12/07 10:00:00,123</c>, <c>10:00:00</c>) <c>&lt;ts&gt;</c>, MAC addresses
-/// <c>&lt;mac&gt;</c>, IPv4 and IPv6 addresses <c>&lt;ip&gt;</c>, Unix paths of two or more segments and Windows paths
-/// <c>&lt;path&gt;</c>, quoted text (<c>'…'</c>, <c>"…"</c>, <c>`…`</c>, curly quotes; up to 500 characters on one
-/// line, opening at the start of a word) <c>&lt;str&gt;</c>, hex (<c>0x1f</c>, or 8 or more hex digits with a digit
-/// and a letter) <c>&lt;hex&gt;</c>, random-looking ids (12 or more letters and digits alternating at least three
-/// times, or 20 or more with a digit) <c>&lt;id&gt;</c>, Kubernetes pod name suffixes (<c>payments-7d9f8c6b5-x2k4p</c>
-/// to <c>payments-&lt;pod&gt;</c>), the value of a <c>key=value</c> pair that isn't a plain word <c>&lt;*&gt;</c> (or the
-/// placeholder of what it is), and numbers (<c>42</c>, <c>1.5</c>, <c>1,024</c>, also inside words: <c>v2</c> to
-/// <c>v&lt;n&gt;</c>) <c>&lt;n&gt;</c>. Runs of whitespace become one space. The placeholders are those error grouping's
-/// message normalisation uses, plus <c>&lt;ts&gt;</c>, <c>&lt;ip&gt;</c>, <c>&lt;mac&gt;</c>, <c>&lt;id&gt;</c> and
+/// (<c>2026-12-07T10:00:00Z</c>, <c>2026/12/07 10:00:00,123</c>, <c>10:00:00</c>, and with a month name:
+/// <c>07/Dec/2026:10:00:00 +0000</c>, <c>Dec  7 10:00:00</c>, <c>Mon Dec 07 10:00:00 2026</c>,
+/// <c>Mon, 07 Dec 2026 10:00:00 GMT</c>) <c>&lt;ts&gt;</c>, MAC addresses <c>&lt;mac&gt;</c>, IPv4 and IPv6 addresses
+/// <c>&lt;ip&gt;</c>, Unix paths of two or more segments and Windows paths <c>&lt;path&gt;</c>, quoted text
+/// (<c>'…'</c>, <c>"…"</c>, <c>`…`</c>, curly quotes; up to 500 characters on one line, opening at the start of a word)
+/// <c>&lt;str&gt;</c>, except a key (<c>{"level":</c>) and the value of a key (<c>"level":"info"</c>,
+/// <c>msg="request done"</c>), whose text is masked like any other and keeps its quotes, hex (<c>0x1f</c>, or 7 or more
+/// hex digits with a digit and a letter) <c>&lt;hex&gt;</c>, random-looking ids (12 or more letters and digits
+/// alternating at least three times, or 20 or more with a digit) <c>&lt;id&gt;</c>, Kubernetes pod name suffixes
+/// (<c>payments-7d9f8c6b5-x2k4p</c> to <c>payments-&lt;pod&gt;</c>), the value of a <c>key=value</c> pair that isn't a
+/// plain word <c>&lt;*&gt;</c> (or the placeholder of what it is), and numbers (<c>42</c>, <c>1.5</c>, <c>1,024</c>,
+/// also ending words: <c>v2</c> to <c>v&lt;n&gt;</c>, but not the one run of digits inside a name: <c>k8s</c>)
+/// <c>&lt;n&gt;</c>. Runs of whitespace become one space. The placeholders are those error grouping's message
+/// normalisation uses, plus <c>&lt;ts&gt;</c>, <c>&lt;ip&gt;</c>, <c>&lt;mac&gt;</c>, <c>&lt;id&gt;</c> and
 /// <c>&lt;*&gt;</c>.
 /// </para>
 /// <para>
 /// Deterministic and linear: one pass over the first <see cref="MaxInputLength"/> characters, where each position is
-/// read a bounded number of times (every look-ahead stops within a word, or within a fixed number of characters), with no
-/// regular expressions. The result is at most <see cref="MaxLength"/> characters, then <c>…</c> when cut (never inside a
-/// placeholder or between the halves of a surrogate pair).
+/// read a bounded number of times: every look-ahead stops within a word, within a fixed number of characters or within
+/// the value of a pair, or is remembered and not read again (the closing quote of each kind of quote, the end of a URL
+/// and of a Windows path), and the text inside a quote, a URL's host or a pair's value is masked once more on its own.
+/// No regular expressions. The result is at most <see cref="MaxLength"/> characters, then <c>…</c> when cut (never inside
+/// a placeholder or between the halves of a surrogate pair).
 /// </para>
 /// </remarks>
 public static class MessageMasker
@@ -54,6 +60,10 @@ public static class MessageMasker
 
     // Kubernetes generates pod template hashes and pod suffixes from this alphabet (no vowels, no 0, 1 or 3).
     private const string PodAlphabet = "bcdfghjklmnpqrstvwxz2456789";
+
+    // Month and weekday names in dates, three letters each.
+    private const string Months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    private const string Weekdays = "MonTueWedThuFriSatSun";
 
     /// <summary>
     /// <paramref name="message"/> with what varies masked (see <see cref="MessageMasker"/>): at most
@@ -90,6 +100,11 @@ public static class MessageMasker
         // can still close (the scan hit its length limit) or can't (it hit a line break, the end, or a closing quote
         // followed by a letter or digit). Each character is then scanned about once per kind of quote, however many open.
         private (int Stop, bool Final)[]? _quotes;
+
+        // The last scans for where a URL and a Windows path end (see Scan): a value's tries at a URL or path that doesn't
+        // stop where the value does (k=a://k=a://...) would otherwise read the rest of the text again for each pair.
+        private Scanned _urlEnd = Scanned.None;
+        private Scanned _windowsPathEnd = Scanned.None;
 
         // Whole-input checks that let most messages skip the rarer matchers.
         private readonly bool _hasAt = text.Contains('@');
@@ -165,7 +180,9 @@ public static class MessageMasker
 
             if (IsQuote(c) && OpensQuote(previous, i) && Quoted(i, end) is { Length: > 0 } quoted)
             {
-                return quoted;
+                // A key (JSON or a dictionary) or the value after one names or says something: its text is masked like
+                // any other, rather than the whole of it varying.
+                return IsKey(i, quoted.Length, end) || IsKeyedValue(i) ? Contents(i, quoted.Length) : quoted;
             }
 
             if (c == '=' && i > 0 && Value(i, end) is { Length: > 0 } pair)
@@ -183,10 +200,14 @@ public static class MessageMasker
                 return token;
             }
 
-            // Numbers inside words too (v2, user42), from the start of a run of digits.
+            // Numbers inside words too (v2, user42), from the start of a run of digits; but not the one run of digits inside a
+            // name (k8s, i18n, log4j), kept as it is.
             if (char.IsAsciiDigit(c) && !char.IsAsciiDigit(previous))
             {
-                return new Match(Number(i, end), "<n>");
+                var number = Number(i, end);
+                return char.IsLetter(previous) && InName(i, number, end)
+                    ? new Match(number, _text.Slice(i, number).ToString())
+                    : new Match(number, "<n>");
             }
 
             return default;
@@ -199,6 +220,11 @@ public static class MessageMasker
             if (_hasJwt && c == 'e' && !IsTokenCharacter(previous) && Jwt(i, end) is > 0 and var jwt)
             {
                 return new Match(jwt, "<jwt>");
+            }
+
+            if (char.IsAsciiLetter(c) && NamedDate(i, end) is > 0 and var named)
+            {
+                return new Match(named, "<ts>");
             }
 
             if (_hasScheme && char.IsAsciiLetter(c) && Url(i, end) is { Length: > 0 } url)
@@ -295,7 +321,7 @@ public static class MessageMasker
 
             if (IsQuote(first))
             {
-                return Quoted(i + 1, end) is { Length: > 0 } quoted ? new Match(quoted.Length + 1, "=" + quoted.Output) : default;
+                return Quoted(i + 1, end) is { Length: > 0 } quoted ? new Match(quoted.Length + 1, "=" + Contents(i + 1, quoted.Length).Output) : default;
             }
 
             // A whole token (a URL with its own query string, a number list), up to where a value ends.
@@ -392,6 +418,84 @@ public static class MessageMasker
             return default;
         }
 
+        // The quoted text of the given length at i with its contents masked like any text, its quotes kept; <str> when that
+        // would be too long.
+        private Match Contents(int i, int length)
+        {
+            var masked = new StringBuilder(length);
+            return new Scanner(_text[(i + 1)..(i + length - 1)], masked).Run() && masked.Length + 2 <= MaxLength
+                ? new Match(length, _text[i] + masked.ToString() + _text[i + length - 1])
+                : new Match(length, "<str>");
+        }
+
+        // Quoted text at i of the given length that is a key: after { or , (a JSON object's or a dictionary's) and
+        // followed by ':'.
+        private bool IsKey(int i, int length, int end) =>
+            i + length < end && _text[i + length] == ':' && Before(i) is '{' or ',';
+
+        // Quoted text at i that is a key's value: after ':' (and maybe spaces) that closes a quoted key ("key": "value").
+        private bool IsKeyedValue(int i)
+        {
+            var k = i - 1;
+            while (k >= 0 && char.IsWhiteSpace(_text[k]))
+            {
+                k--;
+            }
+
+            return k >= 1 && _text[k] == ':' && _text[k - 1] is '"' or '\'' or '”' or '’';
+        }
+
+        // The last character before i that isn't whitespace, or ' ' at the start. Only asked for quoted text that matched,
+        // so each run of whitespace is read once.
+        private char Before(int i)
+        {
+            var k = i - 1;
+            while (k >= 0 && char.IsWhiteSpace(_text[k]))
+            {
+                k--;
+            }
+
+            return k >= 0 ? _text[k] : ' ';
+        }
+
+        // Where a URL (url) or a Windows path that goes on at from ends, reading no further than end, trailing punctuation
+        // left out but not before floor. The scan to the first character that ends it is kept (the last per kind) and
+        // reused when asked again from inside it: the matchers ask from left to right, so each character is scanned about
+        // once per kind however many tries (a URL in each value of k=a://k=a://...) reach it.
+        private int Scan(ref Scanned last, int from, int end, int floor, bool url)
+        {
+            if (from < last.From || from > last.At)
+            {
+                var at = from;
+                while (at < _text.Length && !(url ? IsUrlEnd(_text[at]) : IsWindowsPathEnd(_text[at])))
+                {
+                    at++;
+                }
+
+                var trim = at;
+                while (trim > from && IsTrailing(_text[trim - 1], url))
+                {
+                    trim--;
+                }
+
+                last = new Scanned(from, at, trim);
+            }
+
+            if (last.At > end)
+            {
+                // Only when a value is matched whole (Whole): the value's own characters.
+                var stop = end;
+                while (stop > floor && IsTrailing(_text[stop - 1], url))
+                {
+                    stop--;
+                }
+
+                return stop;
+            }
+
+            return last.At <= floor ? last.At : Math.Max(last.Trim, floor);
+        }
+
         // eyJ<base64url>.<base64url>.<base64url, maybe empty>
         private int Jwt(int i, int end)
         {
@@ -439,17 +543,9 @@ public static class MessageMasker
 
             var scheme = _text[i..j];
             var authorityStart = j + 3;
-            var stop = authorityStart;
-            while (stop < end && !IsUrlEnd(_text[stop]))
-            {
-                stop++;
-            }
 
             // Trailing punctuation ends a sentence rather than the URL.
-            while (stop > authorityStart && _text[stop - 1] is '.' or ',' or ';' or ':' or ')' or ']' or '!' or '?')
-            {
-                stop--;
-            }
+            var stop = Scan(ref _urlEnd, authorityStart, end, authorityStart, url: true);
 
             if (stop == authorityStart)
             {
@@ -576,7 +672,8 @@ public static class MessageMasker
             return length;
         }
 
-        // A date (yyyy-MM-dd or yyyy/MM/dd) with an optional time, or a time (h:mm:ss), with optional fraction and zone.
+        // A date (yyyy-MM-dd or yyyy/MM/dd) with an optional time, a date with a month name (DayMonthYear), or a time
+        // (h:mm:ss), with optional fraction and zone.
         private int Timestamp(int i, int end)
         {
             var j = i;
@@ -594,6 +691,10 @@ public static class MessageMasker
                     j += 1 + time;
                 }
             }
+            else if (DayMonthYear(j, end) is > 0 and var date)
+            {
+                j += date;
+            }
             else if (Time(j, end, afterDate: false) is > 0 and var time)
             {
                 j += time;
@@ -604,6 +705,130 @@ public static class MessageMasker
             }
 
             return j < end && char.IsLetterOrDigit(_text[j]) ? 0 : j - i;
+        }
+
+        // A day, a month name and a year: dd/Mon/yyyy:hh:mm:ss[ ±hhmm] (web server access logs: 07/Dec/2026:10:00:00 +0000)
+        // or dd Mon yyyy[ hh:mm[:ss]][ zone] (e-mail and HTTP dates: 07 Dec 2026 10:00:00 GMT).
+        private int DayMonthYear(int i, int end)
+        {
+            var day = Digits(i, end, 2) ? 2 : i < end && char.IsAsciiDigit(_text[i]) ? 1 : 0;
+            var j = i + day;
+            if (day == 0 || j >= end || _text[j] is not ('/' or ' ') || !IsName(j + 1, end, Months))
+            {
+                return 0;
+            }
+
+            var separator = _text[j];
+            j += 4;
+            if (!(j < end && _text[j] == separator && Digits(j + 1, end, 4)))
+            {
+                return 0;
+            }
+
+            j += 5;
+            if (separator == '/')
+            {
+                if (!(j < end && _text[j] == ':' && Time(j + 1, end, afterDate: false) is > 0 and var time))
+                {
+                    return 0;
+                }
+
+                return j + 1 + time + Zone(j + 1 + time, end) - i;
+            }
+
+            if (j + 1 < end && _text[j] == ' ' && Time(j + 1, end, afterDate: true) is > 0 and var clock)
+            {
+                j += 1 + clock;
+            }
+
+            return j + Zone(j, end) - i;
+        }
+
+        // A date led by its month name, maybe after a weekday, with its time: Mon dd hh:mm:ss[ yyyy] (syslog's
+        // Dec  7 10:00:00, ctime's Mon Dec  7 10:00:00 2026), or a weekday, then DayMonthYear (Mon, 07 Dec 2026 10:00:00 GMT).
+        private int NamedDate(int i, int end)
+        {
+            var j = i;
+            if (IsName(j, end, Weekdays))
+            {
+                j += 3;
+                if (j < end && _text[j] == ',')
+                {
+                    j++;
+                }
+
+                j += Spaces(j, end);
+                if (j == i + 3 || j >= end)
+                {
+                    return 0;
+                }
+
+                if (char.IsAsciiDigit(_text[j]))
+                {
+                    return DayMonthYear(j, end) is > 0 and var date && !(j + date < end && char.IsLetterOrDigit(_text[j + date])) ? j + date - i : 0;
+                }
+            }
+
+            if (!IsName(j, end, Months))
+            {
+                return 0;
+            }
+
+            j += 3;
+            var spaces = Spaces(j, end);
+            j += spaces;
+            var day = Digits(j, end, 2) ? 2 : j < end && char.IsAsciiDigit(_text[j]) ? 1 : 0;
+            j += day;
+            var time = spaces > 0 && day > 0 && Spaces(j, end) == 1 ? Time(j + 1, end, afterDate: false) : 0;
+            if (time == 0)
+            {
+                return 0;
+            }
+
+            j += 1 + time;
+            if (Spaces(j, end) == 1 && Digits(j + 1, end, 4) && !(j + 5 < end && char.IsLetterOrDigit(_text[j + 5])))
+            {
+                j += 5;
+            }
+
+            return j < end && char.IsLetterOrDigit(_text[j]) ? 0 : j - i;
+        }
+
+        // One or two spaces at i (syslog pads a day to two characters with one), or 0.
+        private int Spaces(int i, int end) =>
+            i < end && _text[i] == ' ' ? i + 1 < end && _text[i + 1] == ' ' ? 2 : 1 : 0;
+
+        // A three-letter name of names (Months or Weekdays) at i, in any case, not followed by a letter.
+        private bool IsName(int i, int end, string names)
+        {
+            if (i + 3 > end || (i + 3 < end && char.IsLetter(_text[i + 3])))
+            {
+                return false;
+            }
+
+            for (var k = 0; k < names.Length; k += 3)
+            {
+                if (_text.Slice(i, 3).Equals(names.AsSpan(k, 3), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // A zone after a space: ±hhmm, GMT or UTC; or 0.
+        private int Zone(int i, int end)
+        {
+            if (!(i + 1 < end && _text[i] == ' '))
+            {
+                return 0;
+            }
+
+            var length = _text[i + 1] is '+' or '-' && Digits(i + 2, end, 4) ? 5
+                : _text[(i + 1)..end].StartsWith("GMT", StringComparison.Ordinal) || _text[(i + 1)..end].StartsWith("UTC", StringComparison.Ordinal) ? 3
+                : 0;
+            return length > 0 && !(i + 1 + length < end && char.IsLetterOrDigit(_text[i + 1 + length])) ? 1 + length : 0;
         }
 
         // h:mm:ss or hh:mm:ss (a date's time may skip the seconds), a fraction (. or ,) and a zone (Z, ±hh[:]mm, ±hh).
@@ -828,20 +1053,40 @@ public static class MessageMasker
                 return 0;
             }
 
-            while (j < end && !char.IsWhiteSpace(_text[j]) && !IsQuote(_text[j]) && _text[j] is not ('<' or '>' or '|'))
-            {
-                j++;
-            }
-
-            while (j > i + 3 && _text[j - 1] is '.' or ',' or ';' or ':' or ')' or ']')
-            {
-                j--;
-            }
-
-            return j - i;
+            return Scan(ref _windowsPathEnd, j, end, i + 3, url: false) - i;
         }
 
-        // 0x1f, or 8+ hex digits with both a digit and a letter; a whole word.
+        // Digits at i (length of them, after a letter) that are part of a name: only digits, followed by a letter, and the
+        // only digits of the word (k8s, but not a1b2c3, nor the trailing digits of user42). Reads back and on to the word's
+        // end or another digit, so the word's characters are read about twice however many runs it has.
+        private bool InName(int i, int length, int end)
+        {
+            var after = i + length;
+            if (!Digits(i, end, length) || after >= end || !char.IsLetter(_text[after]))
+            {
+                return false;
+            }
+
+            var k = i - 1;
+            while (k >= 0 && char.IsLetter(_text[k]))
+            {
+                k--;
+            }
+
+            if (k >= 0 && char.IsDigit(_text[k]))
+            {
+                return false;
+            }
+
+            while (after < end && char.IsLetter(_text[after]))
+            {
+                after++;
+            }
+
+            return !(after < end && char.IsDigit(_text[after]));
+        }
+
+        // 0x1f, or 7+ hex digits with both a digit and a letter (a short commit id); a whole word.
         private int Hex(int i, int end)
         {
             var j = i;
@@ -864,7 +1109,7 @@ public static class MessageMasker
                 j++;
             }
 
-            return j - i >= 8 && digit && letter && !(j < end && char.IsLetterOrDigit(_text[j])) ? j - i : 0;
+            return j - i >= 7 && digit && letter && !(j < end && char.IsLetterOrDigit(_text[j])) ? j - i : 0;
         }
 
         // A random-looking run of letters and digits: 12+ alternating at least three times, or 20+ with a digit.
@@ -969,6 +1214,13 @@ public static class MessageMasker
 
     private readonly record struct Match(int Length, string Output);
 
+    // A forward scan (Scanner.Scan): no character in [From, At) ends what was scanned for, and At does (or is the text's
+    // end); [Trim, At) is the trailing punctuation just before At, Trim not before From.
+    private readonly record struct Scanned(int From, int At, int Trim)
+    {
+        public static Scanned None => new(0, -1, 0);
+    }
+
     private static bool IsQuote(char c) => c is '\'' or '"' or '`' or '‘' or '“';
 
     private static int QuoteKind(char open) => open switch
@@ -1001,6 +1253,11 @@ public static class MessageMasker
     private static bool IsPathNeighbour(char c) => char.IsLetterOrDigit(c) || c is '_' or '/' or ':' or '.' or '<' or '>' or '~' or '-';
 
     private static bool IsUrlEnd(char c) => char.IsWhiteSpace(c) || IsQuote(c) || c is '<' or '>' or '’' or '”';
+
+    private static bool IsWindowsPathEnd(char c) => char.IsWhiteSpace(c) || IsQuote(c) || c is '<' or '>' or '|';
+
+    // Punctuation that ends a sentence rather than a URL or path (a URL's ! and ? too).
+    private static bool IsTrailing(char c, bool url) => c is '.' or ',' or ';' or ':' or ')' or ']' || (url && c is '!' or '?');
 
     // Also '=': a value never holds another pair (a=b=c is two), so masking a value never nests.
     private static bool IsValueEnd(char c) => IsQuote(c) || c is ',' or ';' or '&' or '|' or ')' or ']' or '}' or '>' or '=';

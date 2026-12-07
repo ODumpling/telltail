@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using TellTail.Core.Events;
+using TellTail.Ingest;
 using TellTail.Ingest.Text;
 
 namespace TellTail.IntegrationTests;
@@ -10,7 +11,8 @@ namespace TellTail.IntegrationTests;
 /// <summary>Log patterns: <c>@Pattern</c> filters and <c>GET /api/events/patterns</c>.</summary>
 public abstract partial class StorageConformanceTests<TBackend>
 {
-    // Ingest gives each event its pattern; the events appended as they are stand for events stored before patterns.
+    // Ingest gives each event its pattern; the events appended as they are stand for events stored before patterns: two
+    // of one message template, with its event type (a plain line from then has its own type, so it groups alone).
     private static readonly Batch[] PatternData =
     [
         """
@@ -23,8 +25,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         """,
         new[]
         {
-            LegacyEvent("2026-12-05T11:00:00Z", "Legacy run 1", 7),
-            LegacyEvent("2026-12-05T11:20:00Z", "Legacy run 2", 7),
+            LegacyEvent("2026-12-05T11:00:00Z", LegacyTemplate, "Legacy run 1"),
+            LegacyEvent("2026-12-05T11:20:00Z", LegacyTemplate, "Legacy run 2"),
         },
         """
         [
@@ -39,6 +41,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     private const string PatternRange = "from=2026-12-05T10:00:00Z&to=2026-12-05T12:00:00Z";
 
     private const string ClosedText = "Connection from <ip> closed after <n> ms";
+
+    private const string LegacyTemplate = "Legacy run {Run}";
+
+    private static readonly uint LegacyType = MessageTemplates.Hash(LegacyTemplate);
 
     private static readonly string SignedIn = EventPatterns.Of("User {Id} signed in", "User 1 signed in").Key;
     private static readonly string Closed = EventPatterns.Of("Connection from 10.0.0.1 closed after 52 ms", "Connection from 10.0.0.1 closed after 52 ms").Key;
@@ -70,7 +76,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             [
                 $"{SignedIn}||User {{Id}} signed in|True|4|User 4 signed in|@Pattern = '{SignedIn}'",
                 $"{Closed}||{ClosedText}|False|3|Connection from 10.0.0.9 closed after 1200 ms|@Pattern = '{Closed}'",
-                "|7|Legacy run <n>|False|2|Legacy run 2|@EventType = 7 and @Pattern = null",
+                $"|{LegacyType}|{LegacyTemplate}|True|2|Legacy run 2|@EventType = {LegacyType} and @Pattern = null",
                 $"{Started}||Started|False|1|Started|@Pattern = '{Started}'",
             ],
             result.GetProperty("patterns").EnumerateArray().Select(p => string.Join('|',
@@ -86,6 +92,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         // Two hours: 5-minute buckets are the narrowest that fit 40.
         Assert.Equal("5m", result.GetProperty("bucket").GetString());
+        Assert.False(result.GetProperty("trendsOmitted").GetBoolean());
         var times = result.GetProperty("times").EnumerateArray().Select(t => t.GetDateTimeOffset()).ToList();
         Assert.Equal(24, times.Count);
         Assert.Equal(DateTimeOffset.Parse("2026-12-05T10:00:00Z", CultureInfo.InvariantCulture), times[0]);
@@ -97,7 +104,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             string.Join(',', trends[text].Select((c, i) => (c, i)).Where(x => x.c > 0).Select(x => $"{times[x.i].UtcDateTime:HH:mm}={x.c}"));
         Assert.Equal("10:00=1,10:30=1,11:05=1,11:50=1", Buckets("User {Id} signed in"));
         Assert.Equal("10:05=1,10:40=1,11:55=1", Buckets(ClosedText));
-        Assert.Equal("11:00=1,11:20=1", Buckets("Legacy run <n>"));
+        Assert.Equal("11:00=1,11:20=1", Buckets(LegacyTemplate));
         Assert.Equal("11:45=1", Buckets("Started"));
     }
 
@@ -111,7 +118,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         // 10:31 is in (inclusive), 11:05 out (exclusive).
         var range = await PatternsAsync("from=2026-12-05T10:31:00Z&to=2026-12-05T11:05:00Z");
         Assert.Equal(3, range.GetProperty("total").GetInt64());
-        Assert.Equal([$"{ClosedText}|1", "Legacy run <n>|1", "User {Id} signed in|1"], Counts(range));
+        Assert.Equal([$"{ClosedText}|1", $"{LegacyTemplate}|1", "User {Id} signed in|1"], Counts(range));
 
         static IEnumerable<string> Counts(JsonElement result) =>
             result.GetProperty("patterns").EnumerateArray()
@@ -160,6 +167,50 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task Patterns_are_listed_without_trends_when_max_rows_cant_hold_them()
+    {
+        // Four patterns, and room for 8 rows: not two buckets each plus the edges.
+        var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRows"] = "8" });
+        await Backend.SeedAsync(data, PatternData);
+        using var response = await data.Client.GetAsync("/api/events/patterns?" + PatternRange, Ct);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+
+        Assert.True(result.GetProperty("trendsOmitted").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, result.GetProperty("bucket").ValueKind);
+        Assert.Equal(
+            [$"{SignedIn}|4|User 4 signed in", $"{Closed}|3|Connection from 10.0.0.9 closed after 1200 ms"],
+            result.GetProperty("patterns").EnumerateArray().Take(2)
+                .Select(p => $"{p.GetProperty("key").GetString()}|{p.GetProperty("count").GetInt64()}|{p.GetProperty("sample").GetString()}"));
+        Assert.All(result.GetProperty("patterns").EnumerateArray(), p => Assert.Equal(JsonValueKind.Null, p.GetProperty("trend").ValueKind));
+    }
+
+    [Fact]
+    public async Task Pattern_samples_are_each_patterns_latest_event_however_old()
+    {
+        // Many newer events of one pattern: the others' latest events are past the newest few read for samples.
+        var data = Backend.New();
+        var at = DateTimeOffset.Parse("2026-12-05T11:00:00Z", CultureInfo.InvariantCulture);
+        var flood = Enumerable.Range(0, 300)
+            .Select(i => LegacyEvent(at.AddSeconds(i).ToString("O"), "Flood {N}", $"Flood {i}") with { Pattern = "00000000000000aa" })
+            .ToArray();
+        await Backend.SeedAsync(data, PatternData[0], flood);
+        using var response = await data.Client.GetAsync("/api/events/patterns?" + PatternRange, Ct);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+
+        string[] expected =
+        [
+            "00000000000000aa|Flood {N}|Flood 299",
+            $"{SignedIn}|User {{Id}} signed in|User 2 signed in",
+            $"{Closed}|{ClosedText}|Connection from 192.168.1.20 closed after 7 ms",
+        ];
+        Assert.Equal(
+            expected.Order(StringComparer.Ordinal),
+            result.GetProperty("patterns").EnumerateArray()
+                .Select(p => $"{p.GetProperty("key").GetString()}|{p.GetProperty("text").GetString()}|{p.GetProperty("sample").GetString()}")
+                .Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task Patterns_of_an_empty_range_are_none()
     {
         var result = await PatternsAsync("from=2020-01-01T00:00:00Z&to=2020-01-02T00:00:00Z");
@@ -192,7 +243,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         return await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
     }
 
-    private static LogEvent LegacyEvent(string timestamp, string message, uint templateHash)
+    private static LogEvent LegacyEvent(string timestamp, string template, string message)
     {
         var time = DateTimeOffset.Parse(timestamp, CultureInfo.InvariantCulture);
         return new LogEvent
@@ -201,9 +252,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             Timestamp = time,
             IngestedAt = time,
             Level = "Information",
-            MessageTemplate = message,
+            MessageTemplate = template,
             Message = message,
-            TemplateHash = templateHash,
+            TemplateHash = MessageTemplates.Hash(template),
         };
     }
 }

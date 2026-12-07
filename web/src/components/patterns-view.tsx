@@ -4,7 +4,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { EventPattern, EventPatterns } from '@/lib/api'
-import { formatShare, sortPatterns, type PatternSort } from '@/lib/patterns'
+import { formatShare, labelText, sortPatterns, type PatternSort } from '@/lib/patterns'
 
 const defaultSort: PatternSort = { by: 'count', descending: true }
 
@@ -94,6 +94,7 @@ export function PatternsView({
           ? `The ${data.patterns.length.toLocaleString()} largest of ${data.groups.toLocaleString()} patterns`
           : `${data.groups.toLocaleString()} ${data.groups === 1 ? 'pattern' : 'patterns'}`}{' '}
         in {data.total.toLocaleString()} {data.total === 1 ? 'event' : 'events'}.
+        {data.trendsOmitted && ' Trends are left out: the server’s row limit (Query:MaxRows) can’t hold them for this many patterns.'}
       </p>
       <div className="min-h-0 flex-1 overflow-auto rounded-md border">
         <Table aria-label="Log patterns">
@@ -140,13 +141,13 @@ export function PatternsView({
                   )}
                 </TableCell>
                 <TableCell className="text-right align-top whitespace-nowrap">
-                  <Button variant="ghost" size="icon-xs" aria-label={`Include pattern ${pattern.text}`} title="Only this pattern" onClick={() => onFilter(pattern)}>
+                  <Button variant="ghost" size="icon-xs" aria-label={`Include pattern ${labelText(pattern.text)}`} title="Only this pattern" onClick={() => onFilter(pattern)}>
                     <Plus aria-hidden />
                   </Button>
-                  <Button variant="ghost" size="icon-xs" aria-label={`Exclude pattern ${pattern.text}`} title="Leave this pattern out" onClick={() => onExclude(pattern)}>
+                  <Button variant="ghost" size="icon-xs" aria-label={`Exclude pattern ${labelText(pattern.text)}`} title="Leave this pattern out" onClick={() => onExclude(pattern)}>
                     <Minus aria-hidden />
                   </Button>
-                  <Button variant="ghost" size="icon-xs" aria-label={`View events of pattern ${pattern.text}`} title="List this pattern’s events" onClick={() => onViewEvents(pattern)}>
+                  <Button variant="ghost" size="icon-xs" aria-label={`View events of pattern ${labelText(pattern.text)}`} title="List this pattern’s events" onClick={() => onViewEvents(pattern)}>
                     <List aria-hidden />
                   </Button>
                 </TableCell>

@@ -18,3 +18,12 @@ export function sortPatterns(patterns: EventPattern[], sort: PatternSort): Event
       : sign * a.text.localeCompare(b.text) || b.count - a.count,
   )
 }
+
+// Longest pattern text an action's accessible name repeats.
+const maxLabelText = 80
+
+/** A pattern's text for an accessible name: at most {@link maxLabelText} characters, then `…`. */
+export function labelText(text: string): string {
+  const characters = Array.from(text)
+  return characters.length <= maxLabelText ? text : `${characters.slice(0, maxLabelText).join('')}…`
+}

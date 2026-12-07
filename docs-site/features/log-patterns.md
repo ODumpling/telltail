@@ -6,7 +6,7 @@
 
 Every event gets a pattern when it is ingested, stored with it as [`@Pattern`](/query/reference#built-in-properties):
 
-- **An event with a message template** (CLEF `@mt`, or `messageTemplate` in JSON) has its template as its pattern: `Order {OrderId} shipped to {Country}`. Every event of a template shares a pattern, whatever its values.
+- **An event with a message template** (CLEF `@mt`, or `messageTemplate` in JSON) has its template as its pattern: `Order {OrderId} shipped to {Country}`. Every event of a template shares a pattern, whatever its values, and with or without them: an event whose properties are all missing (so its message reads as its template) keeps the template's pattern. That also makes a plain message with a `{Name}` in it (a name of letters, digits and `_`; not `{}`, `{user.id}` or JSON) its own template, left unmasked.
 - **An event without one** (plain text from syslog, a file or `message` alone) has its message with what varies masked:
 
 | Message | Pattern |
@@ -16,34 +16,37 @@ Every event gets a pattern when it is ingested, stored with it as [`@Pattern`](/
 | `GET https://api.example.com/v1/users/42?expand=true failed` | `GET https://api.example.com/<path> failed` |
 | `Opened /var/log/app/2026-12-07.log for writing` | `Opened <path> for writing` |
 | `Started at 2026-12-07T10:00:00Z` | `Started at <ts>` |
+| `10.0.0.7 - - [07/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 200` | `<ip> - - [<ts>] <str> <n>` |
 | `Order 3f2504e0-4f89-11d3-9a0c-0305e82c3301 shipped` | `Order <guid> shipped` |
 | `Can't open 'report final.pdf': not found` | `Can't open <str>: not found` |
 | `status=500 took=12ms id=abc123 host=10.0.0.1:443` | `status=<n> took=<*> id=<*> host=<ip>:<n>` |
+| `msg="user 42 signed in" peer="10.0.0.1"` | `msg="user <n> signed in" peer="<ip>"` |
+| `{"level":"warn","msg":"cache miss","key":"user:42"}` | `{"level":"warn","msg":"cache miss","key":"user:<n>"}` |
 | `Pod payments-7d9f8c6b5-x2k4p restarted` | `Pod payments-<pod> restarted` |
 
 What is masked:
 
 | Placeholder | Masks |
 | --- | --- |
-| `<n>` | Numbers: `42`, `1.5`, `1,024`, also inside a word (`v2` → `v<n>`) |
-| `<ts>` | Dates and times: `2026-12-07T10:00:00Z`, `2026/12/07 10:00:00,123`, `10:00:00` (a time needs its seconds) |
+| `<n>` | Numbers: `42`, `1.5`, `1,024`, also ending a word (`v2` → `v<n>`, `utf8` → `utf<n>`) or in a word with several runs of digits (`a1b2` → `a<n>b<n>`); the one run of digits inside a name stays (`k8s`, `i18n`, `log4j`) |
+| `<ts>` | Dates and times: `2026-12-07T10:00:00Z`, `2026/12/07 10:00:00,123`, `10:00:00` (a time needs its seconds), and with a month name: `07/Dec/2026:10:00:00 +0000` (access logs), `Dec  7 10:00:00` (syslog), `Mon Dec 07 10:00:00 2026`, `Mon, 07 Dec 2026 10:00:00 GMT`, `7 Dec 2026` (a month name without a day and year, or a time, stays) |
 | `<ip>` | IPv4 and IPv6 addresses, with a `/prefix` |
 | `<mac>` | MAC addresses |
 | `<email>` | E-mail addresses |
 | `<path>` | Unix paths of two or more segments, Windows and UNC paths, and a URL's path, query and fragment (its scheme and host stay) |
-| `<guid>` | GUIDs, with or without braces |
-| `<hex>` | `0x1f`, or eight or more hex digits with both a digit and a letter (commit and trace ids) |
+| `<guid>` | GUIDs (braces around one stay: `{<guid>}`) |
+| `<hex>` | `0x1f`, or seven or more hex digits with both a digit and a letter (commit ids, short ones too, and trace ids) |
 | `<id>` | Random-looking ids: twelve or more letters and digits that alternate at least three times, or twenty or more with a digit |
 | `<jwt>` | JSON web tokens |
-| `<str>` | Quoted text (`'…'`, `"…"`, `` `…` ``, curly quotes) of at most 500 characters on one line, when the quote opens a word |
+| `<str>` | Quoted text (`'…'`, `"…"`, `` `…` ``, curly quotes) of at most 500 characters on one line, when the quote opens a word; but a key (`{"level":`, `{'host':`) and a key's value (`"level":"info"`, `msg="request done"`) keep their quotes and have their text masked like any other, so JSON and `key="value"` messages that say different things don't share a pattern |
 | `-<pod>` | A Kubernetes pod name's generated suffix |
 | `<*>` | The value of a `key=value` pair that is neither a plain word nor one of the above; `status=ok` stays as it is |
 
 Runs of whitespace become one space. Only the first 4096 characters of a message are read, and a pattern is at most 500 characters (then `…`); a template longer than that is cut the same way.
 
-Masking is plain text matching, so it doesn't know what a word means: `retry 3 of 5` and `retry 4 of 5` share a pattern, but `cache hit` and `cache miss` don't, and neither do messages whose words change (a name that is not quoted). Send a message template for full control over what groups together.
+Masking is plain text matching, so it doesn't know what a word means: `retry 3 of 5` and `retry 4 of 5` share a pattern, but `cache hit` and `cache miss` don't, and neither do messages whose words change (a name that is not quoted, or one in a JSON or `key="value"` value). Send a message template for full control over what groups together.
 
-`@Pattern` is a key, 16 lowercase hex digits, the same for the same template or masked text on every server and version of the masking (a change to it would come with new keys, not new meanings for old ones). Templated and untemplated patterns never share a key, even when their text is the same.
+`@Pattern` is a key, 16 lowercase hex digits, the same for the same template or masked text on every server and version of the masking (a change to it would come with new keys, not new meanings for old ones). Templated and untemplated patterns never share a key, even when their text is the same. If working out a pattern ever fails, the event is stored without one rather than refused, counted by the `telltail.ingest.pattern.failed` metric and logged at most once a minute.
 
 ## The Patterns view
 
@@ -51,7 +54,7 @@ On **Events**, pick **Patterns** next to the time range. The view uses the same 
 
 - **Pattern**: the template or masked message, with what varies highlighted (a template's `{holes}`, a message's `<placeholders>`), and the latest event's message under it. A **Template** badge marks a message template.
 - **Events** and **Share**: the pattern's events, and their part of every matching event.
-- **Trend**: the pattern's events over the time range, in at most 40 buckets shared by every pattern (without a start, from the first day with events). Each line is scaled to its own peak, so compare shapes, not heights.
+- **Trend**: the pattern's events over the time range, in at most 40 buckets shared by every pattern (without a start, from the day of the oldest event). Each line is scaled to its own peak, so compare shapes, not heights. Every bucket of every listed pattern is a row, so the buckets are fewer when `Query:MaxRows` is small; when it can't hold two buckets for each pattern, the patterns are listed without trends and the view says so.
 
 Sort by events or by pattern text by clicking a column header. When there are more patterns than listed, the line above the table says how many. Each row has three actions:
 
@@ -74,4 +77,4 @@ The API serves the view as [`GET /api/events/patterns`](/reference/api#events-an
 
 ## Events stored before patterns
 
-Events stored before your server had patterns have none (`@Pattern = null`). The view groups them by [event type](/query/reference#built-in-properties) (`@EventType`) instead, with an **Event type** badge and a filter such as `@EventType = 7 and @Pattern = null`; their text is the latest event's template, or its message masked. Nothing needs migrating: new events get patterns as they arrive, and older events age out by [retention](/operations/retention). Older embedded segment files keep reading their events without a pattern; compaction and retention rewrite them in the current format, still without one.
+Events stored before your server had patterns have none (`@Pattern = null`). The view groups them by [event type](/query/reference#built-in-properties) (`@EventType`) instead, with an **Event type** badge and a filter such as `@EventType = 3735928559 and @Pattern = null`; their text is the latest event's template, or its message masked. An event type is a hash of the template, and a plain-text event's template is its message, so older templated events group as their template does, but older plain lines don't cluster: `User 42 signed in` and `User 7 signed in` stored before patterns are two groups of one event each. Nothing needs migrating: new events get patterns as they arrive, and older events age out by [retention](/operations/retention). Older embedded segment files keep reading their events without a pattern; compaction and retention rewrite them in the current format, still without one.

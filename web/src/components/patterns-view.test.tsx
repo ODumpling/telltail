@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import type { EventPattern, EventPatterns } from '@/lib/api'
 import { PatternText } from '@/components/patterns-view'
-import { formatShare, sortPatterns } from '@/lib/patterns'
+import { formatShare, labelText, sortPatterns } from '@/lib/patterns'
 
 function pattern(overrides: Partial<EventPattern>): EventPattern {
   return {
@@ -29,6 +29,7 @@ const result = (patterns: EventPattern[], overrides: Partial<EventPatterns> = {}
   bucket: '5m',
   times: ['2026-12-05T10:00:00Z', '2026-12-05T10:05:00Z', '2026-12-05T10:10:00Z'],
   patterns,
+  trendsOmitted: false,
   ...overrides,
 })
 
@@ -151,6 +152,43 @@ describe('Patterns view', () => {
     expect(router.state.location.search).toMatchObject({
       filter: "(@Service = 'api' or @Service = 'web') and not (@EventType = 7 and @Pattern = null) and @Pattern = 'bbbbbbbbbbbbbbbb'",
     })
+  })
+
+  it('narrows again when the filter ends with the clause after a top-level or', async () => {
+    stubApi({
+      '/api/version': version,
+      '/api/events/patterns': () => Response.json(result([closed])),
+    })
+    const user = userEvent.setup()
+    const typed = "@Service = 'a' or @Service = 'b' and @Pattern = 'bbbbbbbbbbbbbbbb'"
+    const { router } = renderApp(`/events?view=patterns&filter=${encodeURIComponent(typed)}`)
+    await screen.findByRole('table', { name: 'Log patterns' })
+
+    await user.click(screen.getByRole('button', { name: 'Include pattern Connection from <ip> closed after <n> ms' }))
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ filter: `(${typed}) and @Pattern = 'bbbbbbbbbbbbbbbb'` }),
+    )
+  })
+
+  it('names actions with the pattern cut to 80 characters', async () => {
+    const long = pattern({ text: `Request ${'x'.repeat(200)} failed` })
+    stubApi({ '/api/version': version, '/api/events/patterns': () => Response.json(result([long])) })
+    renderApp('/events?view=patterns')
+    await screen.findByRole('table', { name: 'Log patterns' })
+
+    expect(screen.getByRole('button', { name: `Include pattern Request ${'x'.repeat(72)}…` })).toBeInTheDocument()
+    expect(labelText('short')).toBe('short')
+    expect(labelText('😀'.repeat(81))).toBe(`${'😀'.repeat(80)}…`)
+  })
+
+  it('says when trends are left out', async () => {
+    stubApi({
+      '/api/version': version,
+      '/api/events/patterns': () =>
+        Response.json(result([{ ...closed, trend: null }], { bucket: null, times: [], trendsOmitted: true })),
+    })
+    renderApp('/events?view=patterns')
+    expect(await screen.findByText(/Trends are left out/)).toBeInTheDocument()
   })
 
   it('sorts by events or by pattern, either way', async () => {

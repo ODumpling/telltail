@@ -31,7 +31,7 @@ import {
 import { saveFile, type ExportOption } from '@/lib/export'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { firstLine, formatTimestamp } from '@/lib/format'
-import { appendFilter } from '@/lib/property-filter'
+import { appendFilter, hasClause } from '@/lib/property-filter'
 import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
@@ -158,10 +158,9 @@ export function EventsPage() {
   const showView = (next: 'events' | 'patterns') =>
     void navigate({ search: (prev) => ({ ...prev, view: next === 'patterns' ? 'patterns' : undefined, event: undefined }) })
 
-  // A pattern's events: narrowed to them here, left out, or listed (a filter that already ends with the clause keeps it once).
+  // A pattern's events: narrowed to them here, left out, or listed (a filter that already narrows to the clause keeps it once).
   const narrowTo = (clause: string, next: 'events' | 'patterns') => {
-    const current = filter.trim()
-    const narrowed = current === clause || current.endsWith(` and ${clause}`) ? current : appendFilter(filter, clause)
+    const narrowed = hasClause(filter, clause) ? filter.trim() : appendFilter(filter, clause)
     void navigate({ search: (prev) => ({ ...prev, filter: narrowed, view: next === 'patterns' ? 'patterns' : undefined, event: undefined }) })
   }
   const patternActions = {

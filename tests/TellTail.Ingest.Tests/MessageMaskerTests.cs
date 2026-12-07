@@ -21,7 +21,14 @@ public sealed class MessageMaskerTests
     [InlineData("2026-12-07 10:00:00,123 INFO Ready", "<ts> INFO Ready")]
     [InlineData("[2026/12/07 10:00:00] Ready", "[<ts>] Ready")]
     [InlineData("Backup of 2026-12-07 done", "Backup of <ts> done")]
-    [InlineData("Dec  7 10:00:01 host sshd[812]: Accepted publickey", "Dec <n> <ts> host sshd[<n>]: Accepted publickey")]
+    [InlineData("Dec  7 10:00:01 host sshd[812]: Accepted publickey", "<ts> host sshd[<n>]: Accepted publickey")]
+    [InlineData("10.0.0.1 - - [07/Dec/2026:10:00:00 +0000] ok", "<ip> - - [<ts>] ok")]
+    [InlineData("[Mon Dec 07 10:00:00.123456 2026] [core:error] boom", "[<ts>] [core:error] boom")]
+    [InlineData("Expires Mon, 07 Dec 2026 10:00:00 GMT now", "Expires <ts> now")]
+    [InlineData("Since 7 Dec 2026", "Since <ts>")]
+    [InlineData("Wed Jan  1 00:00:01 2025 ok", "<ts> ok")]
+    [InlineData("May the force be with you", "May the force be with you")]
+    [InlineData("Mon Dec 07 is not a time", "Mon Dec <n> is not a time")]
     [InlineData("Elapsed 00:00:01.250", "Elapsed <ts>")]
     [InlineData("Meeting at 12:30", "Meeting at <n>:<n>")]
     // Addresses.
@@ -58,7 +65,11 @@ public sealed class MessageMaskerTests
     [InlineData("Words deadbeef and cafebabe stay", "Words deadbeef and cafebabe stay")]
     [InlineData("Request Xk9aQ2LmZ0pR7t done", "Request <id> done")]
     [InlineData("ULID 01ARZ3NDEKTSV4RRFFQ69G5FAV seen", "ULID <id> seen")]
-    [InlineData("Uses x509Certificate and utf8mb4", "Uses x<n>Certificate and utf<n>mb<n>")]
+    [InlineData("Uses x509Certificate and utf8mb4", "Uses x509Certificate and utf<n>mb<n>")]
+    [InlineData("Deployed to k8s.io with i18n and log4j", "Deployed to k8s.io with i18n and log4j")]
+    [InlineData("Nodes a1b2c3 and nvme0n1 and user42", "Nodes a<n>b<n>c<n> and nvme<n>n<n> and user<n>")]
+    [InlineData("Commit 4f3a9b2 merged", "Commit <hex> merged")]
+    [InlineData("Words facade1 and decaf stay", "Words <hex> and decaf stay")]
     [InlineData("Token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl expired", "Token <jwt> expired")]
     [InlineData("Pod payments-7d9f8c6b5-x2k4p restarted", "Pod payments-<pod> restarted")]
     [InlineData("Pod web-0 restarted", "Pod web-<n> restarted")]
@@ -67,14 +78,17 @@ public sealed class MessageMaskerTests
     [InlineData("Unknown command \"deploy --force\"", "Unknown command <str>")]
     [InlineData("Can't open 'report final.pdf': not found", "Can't open <str>: not found")]
     [InlineData("It's the user's call, isn't it", "It's the user's call, isn't it")]
-    [InlineData("Payload {\"id\":42,\"name\":\"Ada\"}", "Payload {<str>:<n>,<str>:<str>}")]
+    [InlineData("Payload {\"id\":42,\"name\":\"Ada\"}", "Payload {\"id\":<n>,\"name\":\"Ada\"}")]
+    [InlineData("{\"level\": \"info\", \"user\": \"u-42\", \"tags\": [\"a b\"]}", "{\"level\": \"info\", \"user\": \"u-<n>\", \"tags\": [<str>]}")]
+    [InlineData("{'retries': 3, 'host': '10.0.0.1'}", "{'retries': <n>, 'host': '<ip>'}")]
     [InlineData("Said “hello there” and ‘bye’", "Said <str> and <str>")]
     [InlineData("Escaped \"a \\\"b\\\" c\" ok", "Escaped <str> ok")]
     [InlineData("Unclosed \"quote here", "Unclosed \"quote here")]
     // key=value pairs.
     [InlineData("status=ok method=GET user=ada", "status=ok method=GET user=ada")]
     [InlineData("status=500 took=12ms id=abc123 host=10.0.0.1:443", "status=<n> took=<*> id=<*> host=<ip>:<n>")]
-    [InlineData("msg=\"request done\" path=/api/v1/x", "msg=<str> path=<path>")]
+    [InlineData("msg=\"request done\" path=/api/v1/x", "msg=\"request done\" path=<path>")]
+    [InlineData("msg=\"user 42 signed in from 10.0.0.1\"", "msg=\"user <n> signed in from <ip>\"")]
     [InlineData("a=b=c x==y z!=1", "a=b=c x==y z!=<n>")]
     [InlineData("url=https://example.com/a?b=1 ok", "url=https://example.com/<path> ok")]
     [InlineData("when=2026-12-07T10:00:00Z", "when=<ts>")]
@@ -111,16 +125,43 @@ public sealed class MessageMaskerTests
     }
 
     [Fact]
+    public void Structured_messages_keep_their_keys_and_what_their_values_say()
+    {
+        // JSON and logfmt: the keys stay, and a quoted value is masked like any text rather than replaced whole, so
+        // messages that say different things don't share a pattern...
+        Assert.NotEqual(
+            MessageMasker.Mask("{\"level\":\"info\",\"msg\":\"request done\"}"),
+            MessageMasker.Mask("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"));
+        Assert.NotEqual(MessageMasker.Mask("{\"msg\":\"request done\"}"), MessageMasker.Mask("{\"msg\":\"cache miss\"}"));
+        Assert.NotEqual(MessageMasker.Mask("msg=\"starting server\""), MessageMasker.Mask("msg=\"request failed\""));
+        Assert.Equal("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:<n>\"}", MessageMasker.Mask("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"));
+
+        // ... while the numbers, ids and addresses in them still vary.
+        string[][] same =
+        [
+            ["{\"msg\":\"user 42 signed in\",\"id\":\"3f2504e0-4f89-11d3-9a0c-0305e82c3301\"}", "{\"msg\":\"user 7 signed in\",\"id\":\"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\"}"],
+            ["msg=\"took 12ms\" peer=\"10.0.0.1:443\"", "msg=\"took 340ms\" peer=\"10.0.0.2:8443\""],
+            ["10.0.0.1 - - [07/Dec/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200", "10.0.0.9 - - [21/Jan/2027:23:59:59 -0500] \"GET /x HTTP/1.1\" 404"],
+            ["Dec  7 10:00:00 web-01 cron[1]: ok", "Jan 21 23:59:59 web-02 cron[22]: ok"],
+        ];
+
+        foreach (var lines in same)
+        {
+            Assert.Single(lines.Select(MessageMasker.Mask).Distinct());
+        }
+    }
+
+    [Fact]
     public void Masks_real_world_lines()
     {
         (string Line, string Masked)[] lines =
         [
             ("127.0.0.1 - frank [10/Oct/2026:13:55:36 -0700] \"GET /apache_pb.gif HTTP/1.0\" 200 2326",
-                "<ip> - frank [<n>/Oct/<n>:<ts> -<n>] <str> <n> <n>"),
+                "<ip> - frank [<ts>] <str> <n> <n>"),
             ("Dec  7 10:15:01 web-01 CRON[4321]: (root) CMD (/usr/lib/php/sessionclean)",
-                "Dec <n> <ts> web-<n> CRON[<n>]: (root) CMD (<path>)"),
+                "<ts> web-<n> CRON[<n>]: (root) CMD (<path>)"),
             ("level=info ts=2026-12-07T10:00:00.000Z caller=main.go:42 msg=\"Server listening\" addr=0.0.0.0:9090",
-                "level=info ts=<ts> caller=<*> msg=<str> addr=<ip>:<n>"),
+                "level=info ts=<ts> caller=<*> msg=\"Server listening\" addr=<ip>:<n>"),
             ("Exception in thread \"main\" java.lang.NullPointerException at com.acme.Orders.place(Orders.java:88)",
                 "Exception in thread <str> java.lang.NullPointerException at com.acme.Orders.place(Orders.java:<n>)"),
             ("Npgsql.NpgsqlException (0x80004005): Failed to connect to 10.0.3.4:5432",
@@ -189,6 +230,14 @@ public sealed class MessageMaskerTests
         { "windows paths", string.Concat(Enumerable.Repeat("C:\\", 30_000)) },
         { "pairs", string.Concat(Enumerable.Repeat("a=", 50_000)) },
         { "pair values", "k=" + string.Concat(Enumerable.Repeat("1:", 50_000)) },
+        { "pair urls", string.Concat(Enumerable.Repeat("k=a://", 683)) + ":" },
+        { "pair windows paths", string.Concat(Enumerable.Repeat("k=C:\a", 683)) + "." },
+        { "pair url punctuation", string.Concat(Enumerable.Repeat("k=a://", 300)) + new string('.', 2000) + "x" },
+        { "keys", string.Concat(Enumerable.Repeat("{\"a\":", 20_000)) },
+        { "keyed values", string.Concat(Enumerable.Repeat("\"a\": \"", 20_000)) },
+        { "name digits", string.Concat(Enumerable.Repeat("ab1", 30_000)) },
+        { "month dates", string.Concat(Enumerable.Repeat("Mon Dec  7 ", 10_000)) },
+        { "day month dates", string.Concat(Enumerable.Repeat("07/Dec/2026:", 10_000)) },
         { "pods", string.Concat(Enumerable.Repeat("a-bcdfgh2-", 10_000)) },
         { "hex", string.Concat(Enumerable.Repeat("a1", 50_000)) },
         { "guid prefixes", string.Concat(Enumerable.Repeat("aaaaaaaa-aaaa-", 10_000)) },
@@ -201,16 +250,13 @@ public sealed class MessageMaskerTests
     [MemberData(nameof(Hostile))]
     public void Hostile_input_takes_linear_time(string name, string message)
     {
-        // Every input is cut to MaxInputLength, and one pass over that takes well under a millisecond; a superlinear
-        // matcher would take seconds on these.
-        MessageMasker.Mask(message);
-        var watch = Stopwatch.StartNew();
-        for (var i = 0; i < 100; i++)
-        {
-            MessageMasker.Mask(message);
-        }
-
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"{name}: 100 masks took {watch.Elapsed}");
+        // Every input is cut to MaxInputLength. A plain message as long is the yardstick: a hostile one may take a few
+        // times as long (more matchers try at each position), never the hundred times a superlinear matcher takes. The
+        // floor keeps a fast machine's noise from failing it.
+        var plain = string.Concat(Enumerable.Repeat("User 42 signed in from 10.0.0.7 at 2026-12-07T10:00:00Z ", 80))[..MessageMasker.MaxInputLength];
+        var yardstick = Math.Max(PerMask(plain), 0.05);
+        var took = PerMask(message);
+        Assert.True(took <= 5 * yardstick, $"{name}: {took:0.000} ms a mask, a plain message {yardstick:0.000} ms");
     }
 
     [Fact]
@@ -268,6 +314,30 @@ public sealed class MessageMaskerTests
         Assert.Equal("9fe6f51291dbbd63", plain.Key);
     }
 
+    [Theory]
+    [InlineData("Value is {X}")]
+    [InlineData("Took {Elapsed:0.0} ms on {@Host}")]
+    [InlineData("Saw {{literal}} then {X}")]
+    public void A_template_whose_properties_are_missing_keeps_its_pattern(string template)
+    {
+        // Rendered without its properties, the message is the template: still the template's pattern, not a masked one.
+        var missing = EventPatterns.Of(template, template);
+        Assert.True(missing.Templated);
+        Assert.Equal(EventPatterns.Of(template, "rendered with them").Key, missing.Key);
+    }
+
+    [Theory]
+    [InlineData("Got {} from { } and {{X}} and {a b}")]
+    [InlineData("Payload {\"id\":42}")]
+    [InlineData("{\"level\":\"info\",\"msg\":\"request done\"}")]
+    [InlineData("Route /users/{user.id} hit")]
+    [InlineData("Unclosed {X")]
+    public void Plain_text_with_braces_but_no_property_is_masked(string message)
+    {
+        Assert.False(MessageTemplates.HasProperty(message));
+        Assert.False(EventPatterns.Of(message, message).Templated);
+    }
+
     [Fact]
     public void Long_templates_are_cut_for_display_but_keyed_whole()
     {
@@ -295,6 +365,25 @@ public sealed class MessageMaskerTests
         var assigned = EventPatterns.Assign([Event("Disk 91% full", "Disk 91% full"), Event("Hi {Name}", "Hi Ada")]);
         Assert.Equal(EventPatterns.Of("Disk 5% full", "Disk 5% full").Key, assigned[0].Pattern);
         Assert.Equal(EventPatterns.Of("Hi {Name}", "Hi Grace").Key, assigned[1].Pattern);
+    }
+
+    // Milliseconds a mask of message takes: the best of a few rounds, so a pause in one doesn't count.
+    private static double PerMask(string message)
+    {
+        MessageMasker.Mask(message);
+        var best = double.MaxValue;
+        for (var round = 0; round < 5; round++)
+        {
+            var watch = Stopwatch.StartNew();
+            for (var i = 0; i < 20; i++)
+            {
+                MessageMasker.Mask(message);
+            }
+
+            best = Math.Min(best, watch.Elapsed.TotalMilliseconds / 20);
+        }
+
+        return best;
     }
 
     private static double Time(string message)
