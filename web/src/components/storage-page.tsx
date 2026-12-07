@@ -1,18 +1,30 @@
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { RefreshCw } from 'lucide-react'
 import { RetentionRunSummary } from '@/components/retention-run'
 import { StorageMigrationSection } from '@/components/storage-migration'
+import { StorageUsageSection } from '@/components/storage-usage'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { authStateQuery, storageQuery, type Segment, type StorageUsage } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { formatBytes, formatCount } from '@/lib/format'
+import { defaultUsageRange } from '@/lib/storage-usage'
 
 export function StoragePage() {
   const { data, isPending, isError, isFetching, refetch } = useQuery(storageQuery)
   const { data: auth } = useQuery(authStateQuery)
-  const canChangeRetention = hasRole(auth, 'Admin')
+  const isAdmin = hasRole(auth, 'Admin')
+  const search = useSearch({ from: '/settings/storage' })
+  const navigate = useNavigate({ from: '/settings/storage' })
+  // When the usage breakdown's range ends: set on a new range and on Refresh, so its views and links share one span.
+  const [usageNow, setUsageNow] = useState(() => Date.now())
+
+  const refresh = () => {
+    void refetch()
+    setUsageNow(Date.now())
+  }
 
   return (
     <section aria-labelledby="storage-heading" className="flex flex-col gap-4">
@@ -26,7 +38,7 @@ export function StoragePage() {
             folder.
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+        <Button variant="outline" size="sm" onClick={refresh} disabled={isFetching}>
           <RefreshCw className={isFetching ? 'animate-spin' : undefined} aria-hidden />
           Refresh
         </Button>
@@ -41,10 +53,30 @@ export function StoragePage() {
       ) : (
         <>
           <StorageStats usage={data} />
+          {isAdmin && (
+            <StorageUsageSection
+              range={search.range ?? defaultUsageRange}
+              by={search.by ?? 'service'}
+              sort={search.sort ?? 'bytes'}
+              now={usageNow}
+              onChange={(change) => {
+                if (change.range) setUsageNow(Date.now())
+                void navigate({
+                  search: (prev) => ({
+                    ...prev,
+                    ...(change.range && { range: change.range === defaultUsageRange ? undefined : change.range }),
+                    ...(change.by && { by: change.by === 'service' ? undefined : change.by }),
+                    ...(change.sort && { sort: change.sort === 'events' ? 'events' : undefined }),
+                  }),
+                  replace: true,
+                })
+              }}
+            />
+          )}
           <div className="flex flex-col gap-1">
             <h3 className="text-base font-semibold tracking-tight">Retention</h3>
             <RetentionRunSummary run={data.lastRetentionRun} />
-            {canChangeRetention && (
+            {isAdmin && (
               <p className="text-sm">
                 <Link to="/settings/retention" className="underline underline-offset-4 hover:text-foreground">
                   Retention settings
@@ -52,7 +84,7 @@ export function StoragePage() {
               </p>
             )}
           </div>
-          {canChangeRetention && <StorageMigrationSection />}
+          {isAdmin && <StorageMigrationSection />}
           <h3 className="mt-2 text-base font-semibold tracking-tight">Event segments</h3>
           {data.segments.length === 0 ? (
             <p className="text-sm text-muted-foreground">No sealed event segments yet.</p>

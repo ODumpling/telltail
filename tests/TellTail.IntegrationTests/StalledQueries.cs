@@ -48,6 +48,9 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEv
     public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
         RunAsync(ct => events.ListPropertiesAsync(sampleSize, ct), cancellationToken);
 
+    public Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => events.UsageAsync(query, ct), cancellationToken);
+
     public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.GetTraceAsync(traceId, limit, ct), cancellationToken);
 

@@ -168,6 +168,12 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Length(string text) => $"toFloat64(lengthUTF8({text}))";
 
+    // length counts bytes.
+    public string ByteLength(string text) => $"toInt64(length({text}))";
+
+    public string MapByteLength(string column) =>
+        $"toInt64(arraySum(tql_k -> length(tql_k), mapKeys({column})) + arraySum(tql_v -> length(tql_v), mapValues({column})))";
+
     public string Substring(string text, string start, string? length) =>
         length is null ? $"substringUTF8({text}, {start})" : $"substringUTF8({text}, {start}, {length})";
 

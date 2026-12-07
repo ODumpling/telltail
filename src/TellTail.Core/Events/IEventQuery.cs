@@ -24,6 +24,14 @@ public interface IEventQuery
     /// <see cref="InvalidOperationException"/> whose message is for the server log (it may name the store's server).
     /// </summary>
     Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => Task.FromResult(CaseMapping.Embedded);
+
+    /// <summary>
+    /// Events and their estimated stored bytes (<see cref="Query.Sql.SqlTranslator.EventBytes"/>) over a time range,
+    /// grouped by <see cref="EventUsageQuery.By"/>, in one scan. A store that can't break usage down throws
+    /// <see cref="NotSupportedException"/>.
+    /// </summary>
+    Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This store doesn't break down storage usage.");
 }
 
 /// <summary>Parameters for <see cref="IEventQuery.AggregateAsync"/>.</summary>

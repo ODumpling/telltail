@@ -1,4 +1,4 @@
-import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
+import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query'
 import { bucketCount, bucketFor, extentBucket, histogramExtent, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
 import { isRawJson, parseJson, type RawJson } from '@/lib/json'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
@@ -909,6 +909,62 @@ export const storageQuery = queryOptions({
   queryKey: ['admin', 'storage'],
   queryFn: () => getJson<StorageUsage>('/api/admin/storage'),
 })
+
+/** What a storage usage breakdown groups events by (`signal`: each saved signal; `time`: events over time). */
+export type UsageBy = 'service' | 'level' | 'eventType' | 'signal' | 'time'
+
+/** Events and their estimated bytes (each event's text uncompressed; a share, not a size on disk). */
+export type UsageAmount = { events: number; bytes: number }
+
+/**
+ * One group: `key` is the service or level (null: no service), the event type (a number), the bucket start (ISO) or
+ * the signal id; `label` a message template of the event type, or the signal's title.
+ */
+export type UsageGroup = UsageAmount & { key: string | number | null; label: string | null }
+
+export type StorageUsageBreakdown = {
+  by: UsageBy
+  from: string
+  to: string
+  /** Every event in the range (`by=signal` with no signal counted: 0, nothing is read). */
+  total: UsageAmount
+  /** The largest groups; time: buckets with events, oldest first; signals: every signal counted. */
+  groups: UsageGroup[]
+  /** The groups past `top` together; null when none are (and for time and signals). */
+  other: (UsageAmount & { groups: number }) | null
+  /** `by=time`: the bucket width. */
+  bucketMs: number | null
+  /** `by=signal`: signals not counted (filter no longer parses, or past the first 50 or 32,000 characters of filters). */
+  skipped: number
+}
+
+/**
+ * Admins: the events of [`from`, `to`) broken down by `by`, the `top` largest by `sort`; `bytes: false` counts
+ * events only (every `bytes` 0), a lighter scan. Each is a scan of the range, so a result is kept for 5 minutes, isn't
+ * refetched on focus, and stays on screen while the next range or grouping loads (a new range, as Refresh sets, is a new
+ * query).
+ */
+export const storageUsageQuery = (params: {
+  by: UsageBy
+  from: string
+  to: string
+  sort?: 'bytes' | 'events'
+  top?: number
+  bytes?: false
+}) =>
+  queryOptions({
+    queryKey: ['admin', 'storage', 'usage', params],
+    queryFn: () => {
+      const search = new URLSearchParams({ by: params.by, from: params.from, to: params.to })
+      if (params.sort) search.set('sort', params.sort)
+      if (params.top) search.set('top', String(params.top))
+      if (params.bytes === false) search.set('bytes', 'false')
+      return getJson<StorageUsageBreakdown>(`/api/admin/storage/usage?${search}`)
+    },
+    staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
+    placeholderData: keepPreviousData,
+  })
 
 /** Connection details for a ClickHouse server's HTTP interface. */
 export type ClickHouseConnection = {
