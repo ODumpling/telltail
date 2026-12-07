@@ -111,6 +111,11 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `PUT` | `/api/pipelines` | Admin | `{ processors: [{ type, condition, ignoreFailure, ... }] }` → `{ processors, warnings }`; see [Parsing pipelines](/ingest/pipelines#api) |
 | `GET` | `/api/pipelines/patterns` | Admin | The named patterns: `[{ name, pattern, type, description }]` |
 | `POST` | `/api/pipelines/test` | Admin | `{ processors, line` or `event, scope, keyId? }` → `{ input, output, steps, warnings }`: runs a draft pipeline on a sample; nothing is saved |
+| `GET` | `/api/lookup-tables` | Admin | `[{ name, columns, rows, bytes, createdAt, updatedAt, usedBy }]`: the lookup tables, and the pipelines that use each; see [Enrichment](/ingest/enrichment#api) |
+| `GET` | `/api/lookup-tables/{name}` | Admin | One table, with `preview`: its first 20 rows |
+| `GET` | `/api/lookup-tables/{name}/csv` | Admin | The table's CSV file |
+| `PUT` | `/api/lookup-tables/{name}` | Admin | The CSV file (the body, or the multipart file `file`) → the table: `201` added, `200` replaced; `400` not a valid table, `413` over 10 MiB, `409` over the limits or dropping a column a pipeline uses |
+| `DELETE` | `/api/lookup-tables/{name}` | Admin | `204`; `409` while a pipeline uses it |
 | `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays, lastRun }` |
 | `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays }` (null = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |

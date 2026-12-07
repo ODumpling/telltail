@@ -1,0 +1,160 @@
+# Enrichment
+
+Three [parsing pipeline](/ingest/pipelines) processors add what an event doesn't say itself, as it arrives:
+
+| Type | What it does | Settings |
+| --- | --- | --- |
+| [`geoip`](#ip-geolocation-geoip) | Looks an IP address up in local GeoIP databases: country, region, city, location, network | `field`, `target` (default the field's name + `_geo`) |
+| [`useragent`](#user-agents-useragent) | Parses a `User-Agent` header: browser, operating system, device | `field`, `target` (default the field's name + `_ua`) |
+| [`lookup`](#lookup-tables-lookup) | Copies the columns of an uploaded table's matching row into attributes | `field`, `table`, `keyColumn`, `columns`, `prefix`, `ignoreCase` |
+
+They are processors like the others: they take a condition, run in order, show what they did in the **Test** pane, are counted in the [pipeline metrics](/ingest/pipelines#metrics) and share the pipelines' time budget. They never call out to the network: every lookup is in memory on the node that ingests the event. When what they look things up in is missing (no GeoIP database, a table that isn't there), they do nothing; ingest never fails because of them.
+
+`geoip` and `useragent` store one **object** attribute (`target`), holding only what is known; query its keys with a dotted path: `client_geo.country_code = 'NO'`, `group by ua_ua.browser`. Run them after the processors that extract their field (an `extract` with `%{ip:client}`, a `json` that sets `user_agent`). An existing attribute named `target` is replaced, as `json` with a target does.
+
+## IP geolocation (geoip)
+
+```json
+{ "type": "geoip", "field": "client" }
+```
+
+On `{"client": "81.2.69.160:51234"}` this sets something like (the values depend on the database):
+
+```json
+"client_geo": {
+  "country_code": "GB", "country": "United Kingdom", "region_code": "ENG", "region": "England",
+  "city": "London", "latitude": 51.5142, "longitude": -0.0931, "asn": 20712, "as_org": "Andrews & Arnold Ltd"
+}
+```
+
+| Key | From | |
+| --- | --- | --- |
+| `country_code`, `country` | City or country database | ISO 3166-1 code, English name |
+| `region_code`, `region` | City database | The first subdivision (state, province, ...) |
+| `city` | City database | English name |
+| `latitude`, `longitude` | City database | Approximate: a city's or a region's centre, not the client's |
+| `asn`, `as_org` | ASN database | Autonomous system number (a number) and its organisation |
+
+The field may hold an IPv4 or IPv6 address, with a port or without: `203.0.113.9`, `203.0.113.9:443`, `2001:db8::1`, `[2001:db8::1]:443`. IPv4-mapped IPv6 addresses (`::ffff:203.0.113.9`) are read as IPv4. Text that isn't an address fails the processor (`not an IP address`): give it a condition, or set **ignore failure**, when the field isn't always one.
+
+**Private, loopback and reserved addresses** produce nothing and aren't looked up: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `100.64.0.0/10`, link-local, multicast, documentation and benchmarking ranges, and their IPv6 counterparts (`fc00::/7`, `fe80::/10`, `::1`, `2001:db8::/32`, ...). Nor does an address the databases don't know.
+
+### Databases
+
+TellTail bundles no GeoIP data. Download MaxMind DB (`.mmdb`) files and point the server at them:
+
+| Setting | Database |
+| --- | --- |
+| `Enrichment:GeoIp:CityDatabase` | A city database (country, region, city, location). A country database works too: it gives the country only |
+| `Enrichment:GeoIp:AsnDatabase` | An ASN database (network number and organisation) |
+| `Enrichment:GeoIp:CheckInterval` | How often the files are checked for changes (default `00:01:00`) |
+
+Paths are relative to the data folder (`Storage:DataPath`), or absolute. Either database may be left out: with only an ASN database, events get `asn` and `as_org`.
+
+Free databases in this format:
+
+- **GeoLite2** City, Country and ASN, from MaxMind: they need a free account and a license key, and their license asks you to keep them up to date. MaxMind's `geoipupdate` tool downloads and updates them.
+- **DB-IP Lite** (IP to City Lite, IP to Country Lite, IP to ASN Lite), from DB-IP: monthly downloads without an account, under the Creative Commons Attribution 4.0 license, which asks you to credit DB-IP where you show the data.
+
+Commercial versions of both are more accurate and use the same format.
+
+```bash
+# Docker: put the files in the data volume
+docker run -p 5341:80 -v telltail:/data \
+  -e Enrichment__GeoIp__CityDatabase=geoip/GeoLite2-City.mmdb \
+  -e Enrichment__GeoIp__AsnDatabase=geoip/GeoLite2-ASN.mmdb telltail
+```
+
+The databases are read into memory (a city database takes 50 to 130 MB). Every `CheckInterval` the server checks each file's size and modification time and reads a changed file again, so a cron job or `geoipupdate` can replace it in place, with no restart; write the new file next to it and rename it over the old one. A file that doesn't read (half written, or not a database) is logged and the one read before stays in use. In a cluster, each node reads its own files: give every node the same ones.
+
+Without a database, a `geoip` processor can still be saved: saving and the test warn that it does nothing on this server, and the server logs it once. Likewise when a configured file isn't there or doesn't read: the warning names the setting and why.
+
+## User agents (useragent)
+
+```json
+{ "type": "useragent", "field": "user_agent", "target": "client" }
+```
+
+On `Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1` this sets:
+
+```json
+"client": {
+  "browser": "Mobile Safari", "browser_version": "17.5", "os": "iOS", "os_version": "17.5",
+  "device_type": "mobile", "device_brand": "Apple", "device_model": "iPhone"
+}
+```
+
+| Key | |
+| --- | --- |
+| `browser`, `browser_version` | `Chrome` `131.0.0`, `Firefox` `133.0`, `curl` `8.5.0`, `Googlebot` `2.1`, ... |
+| `os`, `os_version` | `Windows` `10`, `Mac OS X` `14.5`, `iOS` `17.5`, `Android` `14`, `Linux`, ... |
+| `device_type` | `desktop`, `mobile`, `tablet` or `bot` |
+| `device_brand`, `device_model` | `Apple` `iPhone`, `Samsung` `SM-S918B`, ... (not for desktops and bots) |
+
+Parsing uses the community-maintained [ua-parser](https://github.com/ua-parser/uap-core) regular expressions (the UAParser.Core library, Apache 2.0 licensed), which ship with the server; an upgrade brings newer ones. `device_type` is worked out from the device and system: crawlers are `bot`, iPads and Android devices without `Mobile` are `tablet`, phones and other mobile systems `mobile`, and Windows, macOS, Linux and ChromeOS `desktop`; it is left out when it can't be told. What isn't known is left out (an empty object isn't stored, so a missing `target` means nothing was recognised).
+
+Only the first 1,024 characters are parsed. Each node keeps the last 10,000 distinct user agents it parsed, so repeated ones cost almost nothing; a new one takes tens of microseconds. The processor never fails.
+
+## Lookup tables (lookup)
+
+A lookup table is a CSV file uploaded under **Settings › Lookup tables**: the first row names the columns, and each row after it maps a key to values. A `lookup` processor finds the row whose `keyColumn` equals the field's value and copies the row's other columns into attributes.
+
+With this table, named `services`:
+
+```csv
+service,team,owner,tier
+billing,payments,ada@example.com,1
+web,frontend,grace@example.com,2
+```
+
+the processor
+
+```json
+{ "type": "lookup", "field": "@Service", "table": "services", "keyColumn": "service", "columns": ["team", "tier"], "prefix": "svc_" }
+```
+
+adds `svc_team = "payments"` and `svc_tier = "1"` to events from `billing`. Without `columns`, every column but the key column is copied; `prefix` is put before each column's name (so it can't start with `@`). Values are text, as in the file. An empty cell sets nothing, and a column copied over an existing attribute replaces it.
+
+- The field's value is read as text (a number as written: `200`). It must equal the key exactly, or ignoring case with `ignoreCase`. Empty keys never match.
+- When several rows have the same key, the **first** one is used. Saving a pipeline (and the test) warns about a table with repeated keys, saying how many rows can never match.
+- A value no row has, or a missing field, does nothing; the processor never fails.
+- Saving a pipeline refuses (`400`) a `lookup` whose table, key column or columns aren't there: upload the table first.
+
+### Uploading tables
+
+Admins upload, replace, download and delete tables under **Settings › Lookup tables**, which also shows each table's columns, size, first rows and the pipelines that use it. Names are 1 to 64 lower-case letters, digits, `-` and `_`, starting with a letter or digit; pipelines refer to a table by name, so it can't be renamed (upload it under the new name, change the pipelines, then delete the old one).
+
+The file is UTF-8 CSV ([RFC 4180](https://www.rfc-editor.org/rfc/rfc4180)): cells separated by commas and rows by line breaks (`\n`, `\r\n` or `\r`). A cell in double quotes can hold commas, line breaks and quotes (doubled: `""`); white space around a quoted cell's quotes is ignored, white space in a plain cell is kept. Column names are trimmed and must be unique and not empty. A leading byte order mark and blank lines are skipped. A row with fewer cells than the header gets empty ones; a row with more is refused. An upload that isn't a valid table is refused with the line that's wrong.
+
+| Limit | |
+| --- | --- |
+| One table | 10 MiB, 200,000 rows, 64 columns, 4,000 characters per cell, 200 per column name |
+| All tables | 100 tables, 50 MiB together |
+
+Every node holds every table in memory, which is why their total is capped.
+
+- **Replacing** a table takes effect at once on the node that saves it, and within about 10 seconds on the others; events stored before keep the values they were given. A replacement that lacks a column a pipeline's `lookup` names (its key column, or one in `columns`) is refused (`409`, naming the pipelines): change those processors first.
+- **Deleting** a table a pipeline uses is refused (`409`, naming each pipeline and processor). Remove or change those processors first.
+
+Lookup tables are stored in the metadata database and are part of [metadata backups](/operations/backup). The audit log records uploads, replacements and deletions with the table's name and shape (columns, rows, size), never its contents.
+
+## Enrichment and redaction
+
+[Redaction](/ingest/redaction) runs after the pipelines and matches properties by name, so it doesn't reach what an enrichment processor derives from a redacted field. When the field is one the redaction rules mask or drop, saving the pipeline (and the test) warns on that processor that the location and network, the browser and device, or the looked-up columns are stored unredacted, naming the attributes no rule matches. Add rules for them, or don't enrich that field.
+
+## API
+
+```http
+GET    /api/lookup-tables                    [{ name, columns, rows, bytes, createdAt, updatedAt, usedBy: [{ keyId, keyTitle, index }] }]
+GET    /api/lookup-tables/{name}             the same for one table, with preview: its first 20 rows
+GET    /api/lookup-tables/{name}/csv         the CSV file
+PUT    /api/lookup-tables/{name}             the CSV file, as the body or as the multipart file "file"
+DELETE /api/lookup-tables/{name}
+```
+
+All are Admin only. `PUT` answers `201` with the table when it adds one and `200` when it replaces one; a file that isn't a valid table gets `400` with the reason under `errors.file` (a bad name under `errors.name`), one over 10 MiB `413`, and one past the limits on all tables, or a replacement that drops a column in use, `409`. `DELETE` answers `204`, or `409` while a pipeline uses the table. In `usedBy`, `keyId` is null for the global pipeline, and `index` is the processor's position.
+
+```bash
+curl -X PUT http://localhost:5341/api/lookup-tables/services \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: text/csv" --data-binary @services.csv
+```
