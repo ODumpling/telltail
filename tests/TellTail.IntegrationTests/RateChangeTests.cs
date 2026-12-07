@@ -69,13 +69,14 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     {
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "2" });
         var client = server.CreateAuthenticatedClient();
-        var events = string.Join(",", Enumerable.Range(0, 6).Select(i =>
+        var events = string.Join(",", Enumerable.Range(0, 9).Select(i =>
             $$"""{ "timestamp": "2026-12-03T12:{{i:00}}:00Z", "message": "m", "Shard": "s{{i % 3}}" }"""));
         (await client.PostAsync("/api/ingest/json", new StringContent($"[{events}]", Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
 
         var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
 
-        // @Level Information, @EventType and Shard's three values all rose from nothing; two are returned.
+        // @Level Information, @EventType and Shard's three values (on 3 events each, so they repeat) all rose from
+        // nothing; two are returned.
         Assert.Equal(2, result.GetProperty("changes").GetArrayLength());
         Assert.True(result.GetProperty("truncated").GetBoolean());
     }
@@ -103,21 +104,21 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     [Fact]
     public async Task Changes_on_a_few_events_are_not_significant_whatever_their_z_score()
     {
-        // 600 baseline events, 2 from each of 300 users, and 60 spike events, 2 from each of u0-u29: each of those 30
-        // users' share rose 3 points, z 2.85, on 2 events.
+        // 600 baseline events from a bot, and 20 spike events, 10 from the bot and 2 from each of u0-u4: each of those 5
+        // users' share rose 10 points, z 7.76 (far over the cut for the 6 values), on 2 events.
         await using var server = TellTailFactory.With(new Dictionary<string, string>());
         var client = server.CreateAuthenticatedClient();
         var start = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
-        var events = Enumerable.Range(0, 600).Select(i => At(start.AddSeconds(i * 6), $"\"User\": \"u{i % 300}\""))
-            .Concat(Enumerable.Range(0, 60).Select(i => At(start.AddHours(1).AddMinutes(i), $"\"User\": \"u{i % 30}\"")));
+        var events = Enumerable.Range(0, 600).Select(i => At(start.AddSeconds(i * 6), "\"User\": \"bot\""))
+            .Concat(Enumerable.Range(0, 20).Select(i => At(start.AddHours(1).AddMinutes(i), $"\"User\": \"{(i < 10 ? $"u{i / 2}" : "bot")}\"")));
         await IngestAsync(client, events);
 
         var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
 
         Assert.Equal(
-            [.. new[] { 0, 1, 10, 11, 12, 13, 14, 15, 16, 17 }.Select(user => $"User=u{user} 2/2 +0.03 z2.85")],
+            ["User=bot 10/600 -0.5 z-17.46 significant", .. Enumerable.Range(0, 5).Select(user => $"User=u{user} 2/0 +0.1 z7.76")],
             Changes(result));
-        Assert.True(result.GetProperty("truncated").GetBoolean());
+        Assert.False(result.GetProperty("truncated").GetBoolean());
     }
 
     [Theory]
