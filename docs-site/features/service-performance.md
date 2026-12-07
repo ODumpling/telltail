@@ -13,7 +13,7 @@ A request belongs to its span's service (`service.name`), and its **operation** 
 
 Services whose spans carry no kind (every span `Unspecified` or `Internal`) count their root spans only. A child span with a parent in another service would be an entry into the service too, but telling that takes a join over the trace, which these one-pass queries don't make. Spans without a service are listed as **unknown**, and spans whose service name is empty as **(empty)**; neither has a page of its own.
 
-A request sent more than once (an export retried after a lost response) counts once, as its first stored copy, like the trace list and waterfall.
+A request sent more than once (an export retried after a lost response) counts once, as its first stored copy, like the trace list and waterfall. A service's page filters by service (and operation) before it picks the copy, so if a request's copies differ in service or name, the page counts the copy that matches, where the **Services** list (`GET /api/traces/services`) counts the first.
 
 ## Numbers
 

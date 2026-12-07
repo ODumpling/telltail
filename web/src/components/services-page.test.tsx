@@ -84,7 +84,11 @@ const series: ServiceSeries = {
   points: [{ start: '2026-12-03T12:01:00Z', stats: stats(120, 6, 40e6) }],
 }
 
-function stubApi() {
+const later = (time: string, minutes: number) => (minutes ? new Date(Date.parse(time) + minutes * 60_000).toISOString() : time)
+
+/** With `moving`, each read of the operations list without a range reads a minute later (a relative range moving on). */
+function stubApi({ moving = false } = {}) {
+  let reads = 0
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = new URL(String(input), 'http://localhost')
     if (url.pathname === '/api/auth/state') return signedIn()
@@ -93,7 +97,14 @@ function stubApi() {
     if (url.pathname.endsWith('/operations')) {
       // The asked-for operation's numbers, listed or not.
       const operation = url.searchParams.get('operation')
-      return Response.json({ ...operations, selected: operation === null ? null : ([...operations.operations, hidden].find((o) => o.name === operation) ?? null) })
+      const shift = moving && !url.searchParams.has('from') ? reads++ : 0
+      return Response.json({
+        ...operations,
+        from: later(from, shift),
+        to: later(to, shift),
+        previousFrom: later(previousFrom, shift),
+        selected: operation === null ? null : ([...operations.operations, hidden].find((o) => o.name === operation) ?? null),
+      })
     }
     if (url.pathname.endsWith('/latency')) return Response.json({ ...latency, operation: url.searchParams.get('operation') })
     if (url.pathname.endsWith('/series')) return Response.json(series)
@@ -181,8 +192,28 @@ describe('Service page', () => {
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
 
     // The charts and histogram are read again although their range (and so their keys) didn't change.
-    await waitFor(() => expect(counts().every((n) => n >= 2)).toBe(true))
+    await waitFor(() => expect(counts()).toEqual([2, 2, 2]))
     expect(await screen.findByRole('region', { name: 'Latency histogram' })).toBeInTheDocument()
+  })
+
+  it('refreshes a relative range over the new window only', async () => {
+    const fetchMock = stubApi({ moving: true })
+    const user = userEvent.setup()
+    renderApp('/services/checkout?operation=GET%20%2Frare')
+    await screen.findByRole('region', { name: 'Latency histogram' })
+    const panels = ['/latency', '/series']
+    const ends = (suffix: string) => requested(fetchMock, suffix).map((u) => Date.parse(u.searchParams.get('to')!))
+    const selected = () => requested(fetchMock, '/operations').filter((u) => u.searchParams.has('operation'))
+    await waitFor(() => expect([...panels.map((p) => ends(p)), selected().map((u) => Date.parse(u.searchParams.get('to')!))]).toEqual([[Date.parse(to)], [Date.parse(to)], [Date.parse(to)]]))
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    // The list reads the window as it is now; the panels and the unlisted operation's numbers read that window, and not the old one again.
+    const next = Date.parse(later(to, 1))
+    await waitFor(() => expect(panels.map((p) => ends(p))).toEqual([[Date.parse(to), next], [Date.parse(to), next]]))
+    await waitFor(() => expect(selected().map((u) => Date.parse(u.searchParams.get('to')!))).toEqual([Date.parse(to), next]))
+    expect(requested(fetchMock, '/operations').filter((u) => !u.searchParams.has('operation'))).toHaveLength(2)
+    expect(await screen.findByText('1 error')).toBeInTheDocument()
   })
 
   it('shows the numbers of an operation past the ones listed', async () => {
@@ -191,7 +222,13 @@ describe('Service page', () => {
 
     expect(await screen.findByText('1 error')).toBeInTheDocument()
     expect(screen.queryByText(/^No numbers/)).toBeNull()
-    expect(requested(fetchMock, '/operations').at(-1)!.searchParams.get('operation')).toBe('GET /rare')
+    // The list is read without it; its own numbers on their own, over the range the list read.
+    const [list, ...rest] = requested(fetchMock, '/operations')
+    expect(list.searchParams.has('operation')).toBe(false)
+    expect(rest).toHaveLength(1)
+    expect(rest[0].searchParams.get('operation')).toBe('GET /rare')
+    expect(rest[0].searchParams.get('limit')).toBe('1')
+    expect(Date.parse(rest[0].searchParams.get('to')!)).toBe(Date.parse(to))
   })
 
   it('reads a blank operation as every operation', async () => {
@@ -250,6 +287,9 @@ describe('Service page', () => {
     await user.click(within(ops).getByRole('button', { name: 'POST /pay' }))
     await waitFor(() => expect(router.state.location.search).toMatchObject({ operation: 'POST /pay' }))
     await waitFor(() => expect(requested(fetchMock, '/latency').at(-1)!.searchParams.get('operation')).toBe('POST /pay'))
+    await waitFor(() => expect(requested(fetchMock, '/series').at(-1)!.searchParams.get('operation')).toBe('POST /pay'))
+    // A listed operation: its row has its numbers, so the list isn't read again (nor its numbers on their own).
+    expect(requested(fetchMock, '/operations')).toHaveLength(1)
     const bucket = await screen.findByRole('link', { name: /^10 ms – 20 ms/ })
     expect(new URL(bucket.getAttribute('href')!, 'http://localhost').searchParams.get('filter')).toBe(
       "@Service = 'checkout' and @Name = 'POST /pay' and @Duration >= 10 and @Duration < 20",

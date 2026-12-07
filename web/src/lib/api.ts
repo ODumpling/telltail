@@ -1586,15 +1586,22 @@ export const serviceQueriesKey = (service: string) => ['traces', 'services', ser
 
 /**
  * As {@link servicePerformanceQuery}, per operation (span name) of one service; with `operation`, that operation's
- * numbers as `selected` too (listed or not).
+ * numbers as `selected` too (listed or not); at most `limit` operations (the server's default when undefined).
  */
-export const serviceOperationsQuery = (service: string, range: TimeRange, sort: PerformanceSort = 'requests', operation?: string) =>
+export const serviceOperationsQuery = (
+  service: string,
+  range: TimeRange,
+  sort: PerformanceSort = 'requests',
+  operation?: string,
+  limit?: number,
+) =>
   queryOptions({
-    queryKey: [...serviceQueriesKey(service), 'operations', { ...range, sort, operation }],
+    queryKey: [...serviceQueriesKey(service), 'operations', { ...range, sort, operation, limit }],
     queryFn: () => {
       const params = rangeParams(range)
       params.set('sort', sort)
       if (operation !== undefined) params.set('operation', operation)
+      if (limit !== undefined) params.set('limit', String(limit))
       return getJson<ServiceOperations>(`${servicePath(service)}/operations?${params}`)
     },
     staleTime: Infinity,
@@ -2357,14 +2364,6 @@ export type MetricList = { metrics: MetricInfo[]; truncated: boolean }
 
 /** Attribute and resource attribute names on a metric's newest data points. */
 export type MetricAttributes = { attributes: string[]; resource: string[] }
-
-const rangeParams = (range: TimeRange) => {
-  const bounds = resolveTimeRange(range)
-  const params = new URLSearchParams()
-  if (bounds.from) params.set('from', bounds.from)
-  if (bounds.to) params.set('to', bounds.to)
-  return params
-}
 
 /** Metrics with a data point in the range, by name then type (`GET /api/metrics`). */
 export const metricsQuery = (range: TimeRange = {}) =>

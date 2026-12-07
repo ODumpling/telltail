@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { ListTree, RefreshCw, X } from 'lucide-react'
@@ -10,7 +10,6 @@ import {
   queryErrorMessage,
   serviceLatencyQuery,
   serviceOperationsQuery,
-  serviceQueriesKey,
   serviceSeriesQuery,
   type PerformanceRow,
   type PerformanceSort,
@@ -41,24 +40,35 @@ export function ServicePage({ service }: { service: string }) {
   )
   const navigate = useNavigate({ from: '/services/$service' })
   const queryClient = useQueryClient()
-  // A new order or operation keeps the list (and the range the panels show) until the new one arrives; the panels then
-  // read the range it did.
-  const operations = useQuery({ ...serviceOperationsQuery(service, range, sort, operation), placeholderData: keepPreviousData })
+  // Refreshes so far: in the keys of the queries that follow the list, so a refresh reads them again (over the list's
+  // new range) even when that range is the same.
+  const [refreshes, setRefreshes] = useState(0)
+  const followList = <T extends { queryKey: readonly unknown[] }>(options: T) => ({ ...options, queryKey: [...options.queryKey, refreshes] as const })
+  // A new order keeps the list (and the range the panels show) until the new one arrives; the panels then read the range
+  // it did. The operation isn't in the list's key, so choosing one doesn't read the list again before the panels.
+  const operationsQuery = serviceOperationsQuery(service, range, sort)
+  const operations = useQuery({ ...operationsQuery, placeholderData: keepPreviousData })
   const data = operations.data
   const shown = useMemo<TimeRange | null>(() => (data ? { from: data.from, to: data.to } : null), [data])
   const ready = shown !== null && !operations.isPlaceholderData
-  const latency = useQuery({ ...serviceLatencyQuery(service, operation, shown ?? {}), enabled: ready })
-  const series = useQuery({ ...serviceSeriesQuery(service, operation, shown ?? {}), enabled: ready })
-  // The operation's own numbers (listed or not); its row meanwhile, while they load.
-  const selected =
-    operation === undefined
-      ? data?.total
-      : data?.selected?.name === operation
-        ? data.selected
-        : data?.operations.find((o) => o.name === operation)
+  const latency = useQuery({ ...followList(serviceLatencyQuery(service, operation, shown ?? {})), enabled: ready })
+  const series = useQuery({ ...followList(serviceSeriesQuery(service, operation, shown ?? {})), enabled: ready })
+  // The operation's own numbers: its row when listed, else read on their own (past the limit) alongside the panels.
+  const listed = operation === undefined ? undefined : data?.operations.find((o) => o.name === operation)
+  const unlisted = useQuery({
+    ...followList(serviceOperationsQuery(service, shown ?? {}, sort, operation, 1)),
+    enabled: ready && operation !== undefined && listed === undefined,
+  })
+  const selected = operation === undefined ? data?.total : (listed ?? unlisted.data?.selected)
+  const selectedPending = operation !== undefined && listed === undefined && (!ready || unlisted.isPending)
 
-  // Every panel: on a fixed range their keys don't change, so resetting the list alone would leave them as they were.
-  const reload = () => void queryClient.resetQueries({ queryKey: serviceQueriesKey(service) })
+  // The list again; the panels and an unlisted operation's numbers wait for its range (a relative one moves on) under
+  // new keys, so they're read again also on a fixed range, and never over the old window (refetching them as they are
+  // would).
+  const reload = () => {
+    setRefreshes((n) => n + 1)
+    void queryClient.resetQueries({ queryKey: operationsQuery.queryKey, exact: true })
+  }
   const applyRange = (next: TimeRange) =>
     void navigate({ search: (prev) => ({ ...prev, range: next.range, from: next.from, to: next.to }) })
   const applySort = (next: PerformanceSort) =>
@@ -118,7 +128,11 @@ export function ServicePage({ service }: { service: string }) {
         <>
           {selected ? (
             <Tiles row={selected} />
-          ) : operations.isPlaceholderData ? (
+          ) : listed === undefined && unlisted.error ? (
+            <p role="alert" className="text-sm text-destructive">
+              {queryErrorMessage(unlisted.error, `Couldn’t load the numbers of ${operation}. Refresh to try again.`)}
+            </p>
+          ) : operations.isPlaceholderData || selectedPending ? (
             <div className="h-24" aria-hidden />
           ) : (
             <p className="text-sm text-muted-foreground">No numbers for {operation}: it has no requests in this time range or the one before.</p>
