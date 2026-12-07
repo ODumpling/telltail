@@ -844,9 +844,10 @@ public static partial class SqlTranslator
         private int _reads;
 
         // body, with each of the JSON properties read once for it (see ISqlDialect.ReadEach); exact: also read with JsonInteger.
+        // A node can be in the list twice: every reference to a computed field shares its parsed definition ($p = $p).
         private string ReadEach(IReadOnlyList<Property> properties, bool exact, Func<string> body)
         {
-            properties = [.. properties.Where(p => !_read.ContainsKey(p))];
+            properties = [.. properties.Where(p => !_read.ContainsKey(p)).Distinct(ReferenceEqualityComparer.Instance).Cast<Property>()];
             if (properties.Count == 0)
             {
                 return body();

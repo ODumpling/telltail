@@ -351,15 +351,18 @@ const nextClauses = {
   limit: [],
 } as const
 
+/** A computed field for completion: its name, and whether it stands for an attribute (so `typeof()` takes it). */
+export type ComputedName = { name: string; attribute: boolean }
+
 /**
  * Autocomplete: built-ins, computed fields, attribute paths and resource keys (quoted where TQL needs it) where a
  * property can go, their common values after a comparison, and keywords/operators after an operand. `catalog` and
- * `computed` (the computed fields' names) are read on each call, so they can arrive after the editor is created.
+ * `computed` (the computed fields) are read on each call, so they can arrive after the editor is created.
  */
 export function tqlCompletions(
   catalog: () => PropertyCatalog | undefined,
   names: readonly string[] = builtIns,
-  computed: () => readonly string[] | undefined = () => undefined,
+  computed: () => readonly ComputedName[] | undefined = () => undefined,
 ) {
   return (context: CompletionContext): CompletionResult | null => {
     const text = context.state.sliceDoc(0, context.pos)
@@ -478,7 +481,9 @@ export function tqlCompletions(
       ...(havingOnly ? [] : names)
         .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
         .map((name) => ({ label: `@${name}`, type: 'constant' })),
-      ...(attributesOnly || havingOnly ? [] : (computed() ?? [])).map((name) => ({ label: `$${name}`, type: 'variable', detail: 'computed' })),
+      ...(havingOnly ? [] : (computed() ?? []))
+        .filter((field) => !attributesOnly || field.attribute)
+        .map(({ name }) => ({ label: `$${name}`, type: 'variable', detail: 'computed' })),
       ...(havingOnly ? [] : (data?.attributes ?? [])).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []

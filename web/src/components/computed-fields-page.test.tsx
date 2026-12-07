@@ -155,15 +155,18 @@ describe('Computed fields', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     const actor = userEvent.setup()
 
-    renderApp('/settings/computed-fields')
+    const { queryClient } = renderApp('/settings/computed-fields')
     await actor.click(await screen.findByRole('button', { name: 'Delete $user' }))
     expect(window.confirm).toHaveBeenCalledWith('Delete the computed field $user? Queries that use it will stop working.')
     expect(await screen.findByRole('alert')).toHaveTextContent('$user is in use, so it can’t be deleted: signal “Alice”. Change them first.')
 
+    // Event details' values of the fields, cached from before, are read again.
+    queryClient.setQueryData(['event-computed', 'e1'], [{ name: 'user', value: 'alice', error: null }])
     inUse = false
     await actor.click(screen.getByRole('button', { name: 'Delete $user' }))
     await waitFor(() => expect(sent(fetchMock, 'DELETE', '/api/computed-fields/1')).toHaveLength(2))
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(queryClient.getQueryState(['event-computed', 'e1'])?.isInvalidated).toBe(true)
   })
 
   it('says when there are none', async () => {

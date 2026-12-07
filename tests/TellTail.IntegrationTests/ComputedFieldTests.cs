@@ -8,6 +8,9 @@ using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
+using TellTail.Data;
+using TellTail.Data.Computed;
+using TellTail.Data.Signals;
 using TellTail.Data.Users;
 using TellTail.Server;
 using static TellTail.Server.ComputedFieldEndpoints;
@@ -92,6 +95,8 @@ public sealed class ComputedFieldTests : IAsyncDisposable
             (new { name = "x", kind = "lookup" }, "kind", "regex or expression", null),
             (new { name = "x", kind = "regex", source = "@Message", pattern = "" }, "pattern", "Enter a pattern", null),
             (new { name = "x", kind = "regex", source = "@Message", pattern = "a(b" }, "pattern", "", (1, 1)),
+            (new { name = "x", kind = "regex", source = "@Message", pattern = "([a-z]*)+=" }, "pattern", "can't be repeated with *, + or {n,m} in extract()", (0, 8)),
+            (new { name = "x", kind = "expression", expression = "extract(@Message, 'k(x?)*')" }, "expression", "can't be repeated with *, + or {n,m} in extract()", (20, 4)),
             (new { name = "x", kind = "regex", source = "", pattern = "a" }, "source", "Enter the text property", null),
             (new { name = "x", kind = "regex", source = "Bytes + 1", pattern = "a" }, "source", "", null),
             (new { name = "x", kind = "expression", expression = "" }, "expression", "Enter an expression", null),
@@ -128,6 +133,105 @@ public sealed class ComputedFieldTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
         Assert.Contains("already 100 computed fields", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
     }
+
+    // Changes to fields, and saves that use them, hold one lock from their checks to their commit. Here the test holds
+    // it and makes a change meanwhile: what waits for it (run in its own scope, as a request would) checks what the test
+    // committed, not what was there before.
+    [Fact]
+    public async Task A_create_waiting_for_another_sees_the_hundred_it_made()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        for (var i = 0; i < Query.ComputedFields.MaxCount - 1; i++)
+        {
+            await CreateAsync(editor, new { name = $"f{i}", kind = "expression", expression = $"Bytes + {i}" });
+        }
+
+        var create = await WhileLockedAsync(
+            services => services.GetRequiredService<ComputedFieldService>().CreateAsync(new ComputedFieldInput("late", "expression", Expression: "a"), Ct),
+            db => db.ComputedFields.Add(Field("last")));
+
+        Assert.StartsWith("There are already 100 computed fields", create.Conflict, StringComparison.Ordinal);
+        Assert.Equal(Query.ComputedFields.MaxCount, (await editor.GetFromJsonAsync<List<ComputedFieldDto>>("/api/computed-fields", Ct))!.Count);
+    }
+
+    [Fact]
+    public async Task A_delete_rename_or_redefinition_waiting_for_a_save_sees_what_it_saved()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var user = await CreateAsync(editor, User);
+        var kb = await CreateAsync(editor, new { name = "kb", kind = "expression", expression = "Bytes / 1024" });
+        static Signal Saved(string filter) => new() { Title = filter, Filter = filter, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow };
+
+        var delete = await WhileLockedAsync(
+            services => services.GetRequiredService<ComputedFieldService>().DeleteAsync(user.Id, Ct),
+            db => db.Signals.Add(Saved("$user = 'alice'")));
+        Assert.StartsWith("$user is in use, so it can't be deleted", delete.Conflict, StringComparison.Ordinal);
+
+        var rename = await WhileLockedAsync(
+            services => services.GetRequiredService<ComputedFieldService>().UpdateAsync(kb.Id, new ComputedFieldInput("kib", "expression", Expression: "Bytes / 1024"), Ct),
+            db => db.Signals.Add(Saved("$kb > 1")));
+        Assert.StartsWith("$kb is in use, so it can't be renamed", rename.Conflict, StringComparison.Ordinal);
+
+        var redefine = await WhileLockedAsync(
+            services => services.GetRequiredService<ComputedFieldService>().UpdateAsync(kb.Id, new ComputedFieldInput("kb", "expression", Expression: "lower(@Message)"), Ct),
+            db => db.Signals.Add(Saved("$kb * 2 > 1")));
+        Assert.StartsWith("With this definition, what uses $kb would no longer work", redefine.Conflict, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Saves_that_use_a_field_wait_for_its_delete()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var user = await CreateAsync(editor, User);
+        Action<MetadataDbContext> deleteUser = db => db.ComputedFields.Remove(db.ComputedFields.Single(f => f.Name == "user"));
+
+        var signal = await WhileLockedAsync(services => services.GetRequiredService<SignalService>().CreateAsync(new SignalInput("Alice", "$user = 'alice'"), Ct), deleteUser);
+        Assert.Contains("Unknown computed field $user", Assert.Single(signal.Errors!["filter"]), StringComparison.Ordinal);
+
+        await CreateAsync(editor, User);
+        var rule = await WhileLockedAsync(
+            services => services.GetRequiredService<AlertRuleService>().CreateAsync(new AlertRuleInput("Per user", "select count(*) group by $user", ">", 5, "5m", "1m", "5m", false, []), Ct),
+            deleteUser);
+        Assert.Contains("Unknown computed field $user", Assert.Single(rule.Errors!.Errors["query"]), StringComparison.Ordinal);
+
+        await CreateAsync(editor, User);
+        var dashboard = await WhileLockedAsync(
+            services => services.GetRequiredService<DashboardService>().CreateAsync(
+                new DashboardInput("Users", "1h", null, [new PanelInput("By user", "select count(*) group by $user", "table", 12, 2)]), Ct),
+            deleteUser);
+        Assert.Contains("Unknown computed field $user", Assert.Single(dashboard.Errors!.Values.SelectMany(e => e)), StringComparison.Ordinal);
+    }
+
+    // Runs action in a scope of its own while the test holds the computed field lock: it must wait until change (made
+    // under the lock) commits.
+    private async Task<T> WhileLockedAsync<T>(Func<IServiceProvider, Task<T>> action, Action<MetadataDbContext> change)
+    {
+        await using var scope = _server.Services.CreateAsyncScope();
+        await using var other = _server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        Task<T> waiting;
+        await using (var locked = await db.LockComputedFieldsAsync(Ct))
+        {
+            waiting = Task.Run(() => action(other.ServiceProvider), Ct);
+            await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromMilliseconds(500), Ct));
+            Assert.False(waiting.IsCompleted, "It didn't wait for the lock.");
+            change(db);
+            await db.SaveChangesAsync(Ct);
+            await locked.CommitAsync(Ct);
+        }
+
+        return await waiting;
+    }
+
+    private static ComputedField Field(string name) => new()
+    {
+        Name = name,
+        NormalizedName = ComputedField.Normalize(name),
+        Kind = ComputedFieldKind.Expression,
+        Expression = "Bytes",
+        CreatedAt = DateTimeOffset.UtcNow,
+        UpdatedAt = DateTimeOffset.UtcNow,
+    };
 
     [Fact]
     public async Task A_field_in_use_cannot_be_deleted_renamed_or_redefined_to_break_what_uses_it()

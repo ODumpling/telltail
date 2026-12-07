@@ -67,6 +67,13 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("$outcome = 'error'", "c,d")]
     [InlineData("$outcome = 'ok' and $user = 'alice'", "a")]
     [InlineData("not ($outcome = 'ok')", "c,d")]
+    [InlineData("$route = $route", "a,b,c")]
+    [InlineData("$route != $route", "d,e")]
+    [InlineData("$route = $route and not ($route != $ROUTE)", "a,b,c")]
+    [InlineData("$user = $user", "a,b,c,e")]
+    [InlineData("$user != $user", "d")]
+    [InlineData("$outcome = $outcome and $kb = $kb", "a,b,c")]
+    [InlineData("$kb != $kb", "d,e")]
     public async Task Computed_fields_filter_like_the_definitions_written_out(string filter, string expected)
     {
         var data = await ComputedDatasetAsync();
@@ -120,6 +127,80 @@ public abstract partial class StorageConformanceTests<TBackend>
         var page = await data.Client.GetFromJsonAsync<JsonElement>($"/api/events?limit=1000&signals={signal}", Ct);
         Assert.Equal(["a", "c"], page.GetProperty("events").EnumerateArray().Select(e => e.GetProperty("message").GetString()![..1]).Order(StringComparer.Ordinal));
         Assert.Equal(HttpStatusCode.NoContent, (await data.Client.DeleteAsync($"/api/signals/{signal}", Ct)).StatusCode);
+    }
+
+    private static readonly Batch[] ExtractData =
+    [
+        """
+        [
+          { "timestamp": "2026-12-03T11:00:00Z", "message": "a", "Text": "key=v" },
+          { "timestamp": "2026-12-03T11:01:00Z", "message": "b", "Text": "Zoë 😀 ÄBC" },
+          { "timestamp": "2026-12-03T11:02:00Z", "message": "c", "Text": "line1\nline2 user=bob" },
+          { "timestamp": "2026-12-03T11:03:00Z", "message": "d", "Text": "<a><b>" },
+          { "timestamp": "2026-12-03T11:04:00Z", "message": "e", "Text": "b" },
+          { "timestamp": "2026-12-03T11:05:00Z", "message": "f", "Text": "ERROR id=7 Error id=8" },
+          { "timestamp": "2026-12-03T11:06:00Z", "message": "g", "Text": 42 }
+        ]
+        """,
+    ];
+
+    /// <summary>
+    /// What <c>extract(Text, pattern)</c> gives for each event of <see cref="ExtractData"/> that it matches, as
+    /// <c>tag=value</c> (the rest give null): the same in each store and in live tail.
+    /// </summary>
+    [Theory]
+    [InlineData(@"\d+", "c=1;f=7")]
+    [InlineData(@"(a)|(b)", "c=;d=a;e=")]
+    [InlineData(@"(?:(a)|(b))+", "c=;d=a;e=")]
+    [InlineData(@"<(.+)>", "d=a><b")]
+    [InlineData(@"<(.+?)>", "d=a")]
+    [InlineData(@"(?U)<(.+)>", "d=a")]
+    [InlineData(@"(?U)<(.+?)>", "d=a><b")]
+    [InlineData(@"line1(.)", "")]
+    [InlineData(@"(?s)line1(.)", "c=\n")]
+    [InlineData(@"(.+)", "a=key=v;b=Zoë 😀 ÄBC;c=line1;d=<a><b>;e=b;f=ERROR id=7 Error id=8")]
+    [InlineData(@"^(line\d)$", "")]
+    [InlineData(@"(?m)^(line\d)$", "c=line1")]
+    [InlineData(@"(?m)(\w+)$", "a=v;b=BC;c=line1;e=b;f=8")]
+    [InlineData(@"Zo(.)", "b=ë")]
+    [InlineData(@"(.) Ä", "b=😀")]
+    [InlineData(@"(\p{So}+)", "b=😀")]
+    [InlineData(@"(?i)(äbc)", "b=ÄBC")]
+    [InlineData(@"(?i)(error) id=(\d)", "f=ERROR")]
+    [InlineData(@"(?i)error id=(\d)", "f=7")]
+    [InlineData(@"Error id=(\d)", "f=8")]
+    [InlineData(@"(k|key)", "a=k")]
+    [InlineData(@"(k|key)=", "a=key")]
+    [InlineData(@"id=(7|7 E)", "f=7")]
+    [InlineData(@"(a*)?", "a=;b=;c=;d=;e=;f=")]
+    [InlineData(@"user(?:=(\w*))?", "c=bob")]
+    [InlineData(@"(?:(\w)\d)+", "c=e")]
+    public async Task Extract_gives_the_same_text_everywhere(string pattern, string expected)
+    {
+        var data = await Backend.DatasetAsync("extract", ExtractData);
+        var want = expected.Split(';', StringSplitOptions.RemoveEmptyEntries).Order(StringComparer.Ordinal).ToArray();
+        var extract = $"extract(Text, {new StringLiteral(pattern, default)})";
+
+        // The stores, as a group by key.
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = $"select count(*) where {extract} != null group by @Message, {extract}" }, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
+        var rows = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").EnumerateArray()
+            .Select(r => $"{r[0].GetString()}={r[1].GetString()}").Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(want, rows);
+
+        // Live tail, as a filter.
+        var live = data.Committed.ToArray();
+        var mapping = await data.Query.CaseMappingAsync(Ct);
+        foreach (var e in live)
+        {
+            var value = want.FirstOrDefault(w => w[0] == e.Message[0])?[2..];
+            var filter = value is null ? $"{extract} = null" : $"{extract} = {new StringLiteral(value, default)}";
+            Assert.True(EventPredicate.Compile(TqlParser.Parse(filter), mapping)(e), $"{e.Message}: {filter}");
+
+            // The stores, as a filter.
+            var page = await data.Client.GetFromJsonAsync<JsonElement>($"/api/events?limit=1000&filter={Uri.EscapeDataString(filter)}", Ct);
+            Assert.Contains(page.GetProperty("events").EnumerateArray(), m => m.GetProperty("message").GetString() == e.Message);
+        }
     }
 
     private async Task<Dataset> ComputedDatasetAsync()

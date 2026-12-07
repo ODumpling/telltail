@@ -34,6 +34,8 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     public async Task<(Dashboard? Dashboard, Dictionary<string, string[]>? Errors)> CreateAsync(
         DashboardInput input, CancellationToken cancellationToken = default)
     {
+        // One that uses computed fields is checked and saved holding their lock, so none it uses goes meanwhile.
+        await using var locked = UsesComputedFields(input) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var now = time.GetUtcNow();
         var dashboard = new Dashboard { Title = "", CreatedAt = now };
         if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken)) is { } errors)
@@ -44,6 +46,11 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         dashboard.UpdatedAt = now;
         db.Dashboards.Add(dashboard);
         await db.SaveChangesAsync(cancellationToken);
+        if (locked is not null)
+        {
+            await locked.CommitAsync(cancellationToken);
+        }
+
         return (dashboard, null);
     }
 
@@ -55,6 +62,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     public async Task<(Dashboard? Before, Dashboard? Dashboard, Dictionary<string, string[]>? Errors, bool Conflict)> UpdateAsync(
         int id, DashboardInput input, CancellationToken cancellationToken = default)
     {
+        await using var locked = UsesComputedFields(input) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var dashboard = await db.Dashboards.SingleOrDefaultAsync(d => d.Id == id, cancellationToken);
         if (dashboard is null)
         {
@@ -96,8 +104,16 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             return (null, null, null, true);
         }
 
+        if (locked is not null)
+        {
+            await locked.CommitAsync(cancellationToken);
+        }
+
         return (before, dashboard, null, false);
     }
+
+    private static bool UsesComputedFields(DashboardInput input) =>
+        ComputedFieldStore.UseComputedFields(input.Panels?.Select(p => p?.Query) ?? []);
 
     /// <summary>False if it doesn't exist.</summary>
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>

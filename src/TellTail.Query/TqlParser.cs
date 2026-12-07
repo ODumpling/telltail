@@ -1219,16 +1219,17 @@ public static partial class TqlParser
                 throw new TqlException($"extract() takes its regular expression as a quoted string, such as {Example}.", arguments[1].Span);
             }
 
-            CheckRegex(pattern);
+            CheckRegex(pattern, extract: true);
             return CheckDepth(new FunctionCall(TqlFunction.Extract, [source, pattern], span));
         }
 
-        // A TqlRegex pattern, its errors pointing at the characters of the string literal in the query.
-        private void CheckRegex(StringLiteral pattern)
+        // A TqlRegex pattern (extract: extract()'s, see TqlRegex.CompileExtract), its errors pointing at the characters of
+        // the string literal in the query.
+        private void CheckRegex(StringLiteral pattern, bool extract = false)
         {
             try
             {
-                TqlRegex.Compile(pattern.Value);
+                _ = extract ? TqlRegex.CompileExtract(pattern.Value) : TqlRegex.Compile(pattern.Value);
             }
             catch (TqlException e)
             {

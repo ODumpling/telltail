@@ -139,6 +139,7 @@ public sealed class ComputedFieldTests
     [InlineData("if a = 1 then true else false", "holds a number or text; this is a boolean", 0, 29)]
     [InlineData("a b", "Expected the end of the definition", 2, 1)]
     [InlineData("extract(@Message, '(?<n>a)')", "Named groups aren't supported", 19, 3)]
+    [InlineData("extract(@Message, '([a-z]*)+=')", "can't be repeated with *, + or {n,m} in extract()", 19, 8)]
     public void Reports_definition_errors(string definition, string message, int start, int length)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseComputedField(definition));
@@ -205,6 +206,7 @@ public sealed class ComputedFieldTests
     [InlineData("extract(@Message, a) = 'x'", "takes its regular expression as a quoted string", 18, 1)]
     [InlineData("extract(5, 'a') = 'x'", "extract() works on text; 5 is a number", 8, 1)]
     [InlineData("extract(@Message, 'a(') = 'x'", "Missing ')'", 20, 1)]
+    [InlineData("extract(@Message, 'k(x?)*=') = 'x'", "can't be repeated with *, + or {n,m} in extract()", 20, 4)]
     [InlineData("extract(@Message, 'a') > 1", "is text and 1 is a number", 0, 26)]
     public void Reports_extract_errors(string tql, string message, int start, int length)
     {
@@ -255,6 +257,23 @@ public sealed class ComputedFieldTests
 
             Assert.Equal(expected.Sql, actual.Sql);
             Assert.Equal(expected.Parameters, actual.Parameters);
+        }
+    }
+
+    // Every reference to a field shares its parsed definition, so a comparison can hold the same property node twice
+    // (read once for both sides); what it matches is checked in StorageConformanceTests.
+    [Theory]
+    [InlineData("$path = $path")]
+    [InlineData("$path != $path")]
+    [InlineData("$path = $path and ($path != $PATH or $path in [1, 'a'])")]
+    [InlineData("$path = Http.Request.Path")]
+    [InlineData("$outcome = $outcome or $kb != $kb")]
+    [InlineData("$user = $user and lower($user) != $user")]
+    public void Translates_a_field_used_twice(string tql)
+    {
+        foreach (ISqlDialect dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            Assert.NotEmpty(SqlTranslator.Translate(TqlParser.Parse(tql, computed: Fields), dialect).Sql);
         }
     }
 

@@ -274,6 +274,13 @@ public sealed class TqlRegexTests
     [InlineData(@"(?s)a(.)", "a\n", "\n")]
     [InlineData(@"a(.)", "a\n", null)]
     [InlineData("", "abc", "")]
+    [InlineData(@"(a*)?", "aa", "aa")]
+    [InlineData(@"(a*)?", "b", "")]
+    [InlineData(@"u(?:=(\w*))?", "u=", "")]
+    [InlineData(@"(?:(a?)b)+", "abb", "")]
+    [InlineData(@"(?:(a)|b)+", "ab", "a")]
+    [InlineData(@"(?:(a)?)+", "aa", "a")]
+    [InlineData(@"(a?){3}", "aaaa", "a")]
     public void Extracts_what_re2_extracts(string pattern, string value, string? expected)
     {
         var matcher = TqlRegex.Compile(pattern);
@@ -281,6 +288,44 @@ public sealed class TqlRegexTests
         Assert.Equal(expected, matcher.Extract(value));
         Assert.Equal(expected, matcher.LinearExtract(value));
     }
+
+    // A repeat that can run twice over something that can match empty text, around a group that can too: RE2 keeps the
+    // group's last non-empty text, .NET its last (empty) one, so extract() refuses them; matching doesn't care.
+    [Theory]
+    [InlineData(@"([a-z]*)+=", 0, 8)]
+    [InlineData(@"(a?)+", 0, 4)]
+    [InlineData(@"(a*)+", 0, 4)]
+    [InlineData(@"(a|)+", 0, 4)]
+    [InlineData(@"(x?)*y", 0, 4)]
+    [InlineData(@"(a*)*", 0, 4)]
+    [InlineData(@"(a|b|)*", 0, 6)]
+    [InlineData(@"(a*){1,}", 0, 4)]
+    [InlineData(@"(a*){2,3}", 0, 4)]
+    [InlineData(@"x((a)?)*", 1, 6)]
+    [InlineData(@"(?:(a?)?)+", 3, 4)]
+    [InlineData(@"(?:b|(\b))+", 5, 4)]
+    [InlineData(@"(?:(a)|(b?))*", 7, 4)]
+    public void Extraction_refuses_empty_groups_in_repeats(string pattern, int start, int length)
+    {
+        var error = Assert.Throws<TqlException>(() => TqlRegex.CompileExtract(pattern));
+
+        Assert.Contains("A capturing group that can match empty text can't be repeated", error.Message, StringComparison.Ordinal);
+        Assert.Equal(new TextSpan(start, length), error.Span);
+        Assert.NotNull(TqlRegex.Compile(pattern));
+    }
+
+    // Repeats that run at most once, groups that can't match empty, repeats of what can't, and repeats of non-capturing
+    // groups extract the same text in both engines.
+    [Theory]
+    [InlineData(@"(a*)?")]
+    [InlineData(@"(a*){0,1}")]
+    [InlineData(@"(a*){1}")]
+    [InlineData(@"(a+)+")]
+    [InlineData(@"(?:(a)|)+")]
+    [InlineData(@"(?:(a?)b)+")]
+    [InlineData(@"((?:[a-z]*)+)=")]
+    [InlineData(@"(?:a*)+(b*)")]
+    public void Extraction_takes_other_groups_and_repeats(string pattern) => Assert.NotNull(TqlRegex.CompileExtract(pattern));
 
     [Theory]
     [InlineData(@"user=(\w+)", 1)]

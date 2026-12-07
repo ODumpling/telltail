@@ -262,7 +262,12 @@ describe('tqlCompletions with computed fields', () => {
   const withFields = (text: string, explicit = false) => {
     const pos = text.indexOf('|')
     const doc = text.replace('|', '')
-    const result = tqlCompletions(() => catalog, undefined, () => ['user', 'kb'])(new CompletionContext(EditorState.create({ doc }), pos, explicit))
+    const fields = [
+      { name: 'user', attribute: false },
+      { name: 'kb', attribute: false },
+      { name: 'route', attribute: true },
+    ]
+    const result = tqlCompletions(() => catalog, undefined, () => fields)(new CompletionContext(EditorState.create({ doc }), pos, explicit))
     return result?.options.map((o) => o.label) ?? []
   }
 
@@ -271,6 +276,11 @@ describe('tqlCompletions with computed fields', () => {
     expect(withFields('a = 1 and |', true)).toEqual(expect.arrayContaining(['$user', '$kb', 'extract']))
     expect(withFields('$user |', true)).toEqual(expect.arrayContaining(['like', 'in', 'and']))
     expect(withFields('select sum(|', true)).toContain('$kb')
+  })
+
+  it('offers only those that stand for an attribute where only attributes go', () => {
+    expect(withFields('typeof(|', true)).toContain('$route')
+    expect(withFields('typeof($|').filter((l) => l.startsWith('$'))).toEqual(['$route'])
   })
 
   it('leaves them out where only attributes go, and without any', () => {

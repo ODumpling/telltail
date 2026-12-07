@@ -24,6 +24,8 @@ namespace TellTail.Query;
 /// choose it (alternatives in order, greedy repeats as long as they can be, lazy ones such as <c>*?</c>, or every repeat
 /// under <c>(?U)</c>, as short); of that match its first capturing group <c>(...)</c>, or the whole match when the pattern
 /// has none. A group that didn't take part in the match gives empty text. Groups are numbered by where they open.
+/// <see cref="CompileExtract"/> refuses a capturing group that can match empty text inside a repeat that can run more
+/// than once over empty text (<c>([a-z]*)+</c>): RE2 keeps the group's last non-empty text, .NET its last (empty) one.
 /// </para>
 /// <para>
 /// Rejected, because RE2 lacks them or the two engines would disagree: backreferences, lookaround, atomic and named
@@ -81,7 +83,7 @@ public static class TqlRegex
         }
 
         var parser = new Parser(pattern);
-        var matcher = new Matcher(pattern, parser.Run(), parser.Groups);
+        var matcher = new Matcher(pattern, parser.Run(), parser.Groups, parser.EmptyGroupInRepeat);
         if (Cache.Count >= CacheSize)
         {
             Cache.Clear();
@@ -89,6 +91,13 @@ public static class TqlRegex
 
         return Cache.GetOrAdd(pattern, matcher);
     }
+
+    /// <summary>
+    /// Checks <paramref name="pattern"/> as <c>extract()</c>'s pattern (see <see cref="Matcher.ForExtract"/>) and builds
+    /// the equivalent .NET matcher.
+    /// </summary>
+    /// <exception cref="TqlException">The pattern is invalid, unsupported, or unsupported for extraction.</exception>
+    public static Matcher CompileExtract(string pattern) => Compile(pattern).ForExtract();
 
     private const int CacheSize = 256;
 
@@ -110,9 +119,13 @@ public static class TqlRegex
         // The same for Extract.
         private volatile bool _linearFirstExtract;
 
-        internal Matcher(string pattern, string translated, int groups)
+        // A capturing group that can match empty text, repeated where the engines extract different text (see Parser).
+        private readonly TextSpan? _emptyGroupInRepeat;
+
+        internal Matcher(string pattern, string translated, int groups, TextSpan? emptyGroupInRepeat)
         {
             Groups = groups;
+            _emptyGroupInRepeat = emptyGroupInRepeat;
             _backtracking = new Regex(translated, RegexOptions.CultureInvariant, BacktrackingTimeout);
             _linear = new(() => LinearOf(translated));
             _capturing = new(() =>
@@ -142,6 +155,20 @@ public static class TqlRegex
                 return null;
             }
         }
+
+        /// <summary>
+        /// This matcher, checked for <see cref="Extract"/>: it may not repeat (with <c>*</c>, <c>+</c>, <c>{n,}</c> or
+        /// <c>{n,m}</c>, m &gt; 1) something that can match empty text around a capturing group that can too, such as
+        /// <c>([a-z]*)+</c> or <c>(x?)*</c>, where RE2 and .NET extract different text.
+        /// </summary>
+        /// <exception cref="TqlException">It does; the span is the group's, in the pattern.</exception>
+        public Matcher ForExtract() => _emptyGroupInRepeat is { } group
+            ? throw new TqlException(
+                "A capturing group that can match empty text can't be repeated with *, + or {n,m} in extract(), as the stores and "
+                    + "live tail would extract different text; make the group match at least one character (([a-z]+)* rather than "
+                    + "([a-z]*)*), move the repeat inside the group, or use (?:...) if it needn't capture.",
+                group)
+            : this;
 
         /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>.</summary>
         public bool IsMatch(string value)
@@ -263,8 +290,8 @@ public static class TqlRegex
     }
 
     // A translated piece: .NET text that is one atom when Atomic, its estimated size, and the product of the repeat
-    // counts nested in it.
-    private readonly record struct Node(string Text, long Size, long Repeats, bool Atomic, bool CannotRepeat = false);
+    // counts nested in it. Empty: it can match empty text; EmptyGroup: the first capturing group in it that can.
+    private readonly record struct Node(string Text, long Size, long Repeats, bool Atomic, bool CannotRepeat = false, bool Empty = false, TextSpan? EmptyGroup = null);
 
     // capture: keeps capturing groups and lazy repeats (for extraction); else every group is non-capturing and every
     // repeat greedy, which matches the same values.
@@ -276,6 +303,9 @@ public static class TqlRegex
 
         /// <summary>The capturing groups read (all of them, after <see cref="Run"/>).</summary>
         public int Groups { get; private set; }
+
+        /// <summary>The first capturing group that makes the pattern unfit for extraction (see <see cref="Matcher.ForExtract"/>).</summary>
+        public TextSpan? EmptyGroupInRepeat { get; private set; }
 
         public string Run()
         {
@@ -313,7 +343,9 @@ public static class TqlRegex
             after = flags;
             return branches.Count == 1
                 ? branches[0]
-                : new Node(string.Join('|', branches.Select(b => b.Text)), branches.Sum(b => b.Size) + branches.Count, branches.Max(b => b.Repeats), Atomic: false);
+                : new Node(
+                    string.Join('|', branches.Select(b => b.Text)), branches.Sum(b => b.Size) + branches.Count, branches.Max(b => b.Repeats), Atomic: false,
+                    Empty: branches.Any(b => b.Empty), EmptyGroup: branches.Select(b => b.EmptyGroup).FirstOrDefault(g => g is not null));
         }
 
         private Node Concatenation(ref Flags flags)
@@ -323,9 +355,15 @@ public static class TqlRegex
             var count = 0;
             Node? last = null;
 
+            // Whether every piece before the last can match empty text, whether the last can (as repeated, once it is),
+            // and the first capturing group in them that can.
+            var emptyBefore = true;
+            var lastEmpty = true;
+            TextSpan? emptyGroup = null;
+
             while (_position < pattern.Length && Peek() is not ('|' or ')'))
             {
-                if (TryQuantifier(out var quantifier, out var count1, out var length))
+                if (TryQuantifier(out var quantifier, out var count1, out var length, out var min, out var many))
                 {
                     var start = _position;
                     _position += length;
@@ -346,7 +384,7 @@ public static class TqlRegex
                         quantifier += "?";
                     }
 
-                    if (TryQuantifier(out _, out _, out var again))
+                    if (TryQuantifier(out _, out _, out var again, out _, out _))
                     {
                         throw Error("A repeat can't follow another repeat; wrap the first in (?:...).", _position, again);
                     }
@@ -356,6 +394,16 @@ public static class TqlRegex
                     {
                         throw Error($"Nested repeats exceed {MaxRepeat} in total.", start, length);
                     }
+
+                    // A repeat that can run more than once over something that can match empty text, holding a group
+                    // that can too: .NET's engine keeps the group's text from a last, empty run and RE2 from the last
+                    // non-empty one (([a-z]*)+= on "key=v": '' against "key"). Only extraction can tell.
+                    if (many && target.Empty && target.EmptyGroup is { } group)
+                    {
+                        EmptyGroupInRepeat ??= group;
+                    }
+
+                    lastEmpty = min == 0 || target.Empty;
 
                     // Replace the last atom with its repeated form.
                     text.Length -= target.Text.Length;
@@ -374,23 +422,27 @@ public static class TqlRegex
                 repeats = Math.Max(repeats, node.Repeats);
                 last = node;
                 count++;
+                (emptyBefore, lastEmpty) = (emptyBefore && lastEmpty, node.Empty);
+                emptyGroup ??= node.EmptyGroup;
                 if (size > MaxSize)
                 {
                     throw Error(TooLarge, 0, pattern.Length);
                 }
             }
 
-            return new Node(text.ToString(), size, repeats, Atomic: count == 1 && last is { Atomic: true });
+            return new Node(text.ToString(), size, repeats, Atomic: count == 1 && last is { Atomic: true }, Empty: emptyBefore && lastEmpty, EmptyGroup: emptyGroup);
         }
 
-        // * + ? {n} {n,} {n,m}; count is the most repetitions (or the least when unbounded), as RE2 counts nesting.
-        private bool TryQuantifier(out string quantifier, out long count, out int length)
+        // * + ? {n} {n,} {n,m}; count is the most repetitions (or the least when unbounded), as RE2 counts nesting; min
+        // the least; many whether it can repeat more than once.
+        private bool TryQuantifier(out string quantifier, out long count, out int length, out long min, out bool many)
         {
-            (quantifier, count, length) = ("", 1, 0);
+            (quantifier, count, length, min, many) = ("", 1, 0, 0, false);
             switch (Peek())
             {
                 case '*' or '+' or '?':
                     (quantifier, length) = (pattern[_position].ToString(), 1);
+                    (min, many) = (pattern[_position] == '+' ? 1 : 0, pattern[_position] != '?');
                     return true;
                 case '{':
                     var close = pattern.IndexOf('}', _position);
@@ -409,7 +461,7 @@ public static class TqlRegex
                     }
 
                     length = close - _position + 1;
-                    var min = ParseCount(minText);
+                    min = ParseCount(minText);
                     var max = maxText.Length == 0 ? -1 : ParseCount(maxText);
                     if (min > MaxRepeat || max > MaxRepeat || (max >= 0 && max < min))
                     {
@@ -417,7 +469,7 @@ public static class TqlRegex
                     }
 
                     quantifier = max < 0 ? $"{{{min},}}" : min == max ? $"{{{min}}}" : $"{{{min},{max}}}";
-                    count = max < 0 ? min : max;
+                    (count, many) = (max < 0 ? min : max, max is < 0 or > 1);
                     return true;
                 default:
                     return false;
@@ -470,7 +522,7 @@ public static class TqlRegex
             }
         }
 
-        private static Node Anchor(string text) => new(text, 1, 1, Atomic: true, CannotRepeat: true);
+        private static Node Anchor(string text) => new(text, 1, 1, Atomic: true, CannotRepeat: true, Empty: true);
 
         // (...), (?:...), (?flags), (?flags:...).
         private Node Group(ref Flags flags)
@@ -505,7 +557,7 @@ public static class TqlRegex
                             // (?flags): applies to the rest of the enclosing group; nothing to repeat.
                             flags = inner;
                             _depth--;
-                            return new Node("", 0, 1, Atomic: false, CannotRepeat: true);
+                            return new Node("", 0, 1, Atomic: false, CannotRepeat: true, Empty: true);
                         }
 
                         break;
@@ -526,7 +578,8 @@ public static class TqlRegex
 
             _position++;
             _depth--;
-            return new Node($"{(capture && capturing ? "(" : "(?:")}{node.Text})", node.Size + 1, node.Repeats, Atomic: true);
+            var emptyGroup = capturing && node.Empty ? new TextSpan(start, _position - start) : node.EmptyGroup;
+            return new Node($"{(capture && capturing ? "(" : "(?:")}{node.Text})", node.Size + 1, node.Repeats, Atomic: true, Empty: node.Empty, EmptyGroup: emptyGroup);
         }
 
         // After "(?": flags [imsU]* ['-' [imsU]+] then ')' (true) or ':' (false).

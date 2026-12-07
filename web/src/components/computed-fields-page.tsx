@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent, type ReactNode } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Plus } from 'lucide-react'
 import { selectClass } from '@/components/alert-channels'
 import { Badge } from '@/components/ui/badge'
@@ -98,6 +98,14 @@ export function ComputedFieldsPage() {
 
 const typeLabels = { text: 'Text', number: 'Number', property: 'Any value' } as const
 
+/** After a change: the fields, and every event's values of them (event details), are out of date. */
+function invalidateFields(queryClient: QueryClient) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: computedFieldsQuery.queryKey }),
+    queryClient.invalidateQueries({ queryKey: ['event-computed'] }),
+  ])
+}
+
 function FieldRow({ field, canEdit, editing, onEdit }: { field: ComputedField; canEdit: boolean; editing: boolean; onEdit: () => void }) {
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
@@ -105,7 +113,7 @@ function FieldRow({ field, canEdit, editing, onEdit }: { field: ComputedField; c
     mutationFn: () => deleteComputedField(field.id),
     onMutate: () => setError(null),
     onError: (e) => setError(errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.'),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: computedFieldsQuery.queryKey }),
+    onSettled: () => invalidateFields(queryClient),
   })
 
   return (
@@ -193,7 +201,7 @@ function FieldForm({ field, onDone }: { field: ComputedField | null; onDone: () 
   const save = useMutation({
     mutationFn: (input: ComputedFieldInput) => (field ? updateComputedField(field.id, input) : createComputedField(input)),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: computedFieldsQuery.queryKey })
+      void invalidateFields(queryClient)
       onDone()
     },
     onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the field. Try again.')),

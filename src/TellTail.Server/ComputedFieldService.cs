@@ -28,7 +28,9 @@ public sealed record ComputedFieldChange(
 /// Validates and stores computed fields (<see cref="ComputedField"/>). A field that signals, alert rules or dashboard
 /// panels use can't be deleted or renamed, and its definition can't change so that any of them stops parsing: each is
 /// refused (a conflict naming them). Saved workspace queries and query history aren't checked, like any query they fail
-/// with a clear error when run.
+/// with a clear error when run. Each change holds <see cref="ComputedFieldStore.LockComputedFieldsAsync"/> from its
+/// checks to its commit, as do saves of signals, alert rules and dashboards that use computed fields, so neither those
+/// checks nor the limit of <see cref="TellTail.Query.ComputedFields.MaxCount"/> fields can race another change.
 /// </summary>
 public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time)
 {
@@ -44,6 +46,7 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
 
     public async Task<ComputedFieldChange> CreateAsync(ComputedFieldInput input, CancellationToken cancellationToken = default)
     {
+        await using var locked = await db.LockComputedFieldsAsync(cancellationToken);
         if (await db.ComputedFields.CountAsync(cancellationToken) >= TellTail.Query.ComputedFields.MaxCount)
         {
             return new(null, Conflict: $"There are already {TellTail.Query.ComputedFields.MaxCount} computed fields; delete one first.");
@@ -58,11 +61,12 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
         }
 
         db.ComputedFields.Add(field);
-        return await SaveAsync(field, null, cancellationToken);
+        return await SaveAsync(field, null, locked, cancellationToken);
     }
 
     public async Task<ComputedFieldChange> UpdateAsync(int id, ComputedFieldInput input, CancellationToken cancellationToken = default)
     {
+        await using var locked = await db.LockComputedFieldsAsync(cancellationToken);
         var field = await db.ComputedFields.SingleOrDefaultAsync(f => f.Id == id, cancellationToken);
         if (field is null)
         {
@@ -109,12 +113,13 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
         }
 
         field.UpdatedAt = time.GetUtcNow();
-        return await SaveAsync(field, before, cancellationToken);
+        return await SaveAsync(field, before, locked, cancellationToken);
     }
 
     /// <summary>The field as it was, or a conflict (it is in use); <c>Field</c> null and no conflict: no such field.</summary>
     public async Task<ComputedFieldChange> DeleteAsync(int id, CancellationToken cancellationToken = default)
     {
+        await using var locked = await db.LockComputedFieldsAsync(cancellationToken);
         var field = await db.ComputedFields.SingleOrDefaultAsync(f => f.Id == id, cancellationToken);
         if (field is null)
         {
@@ -138,15 +143,17 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
             return new(null);
         }
 
+        await locked.CommitAsync(cancellationToken);
         return new(field);
     }
 
     // A unique name taken meanwhile (by another request) is a name error, as if it had been taken before.
-    private async Task<ComputedFieldChange> SaveAsync(ComputedField field, ComputedField? before, CancellationToken cancellationToken)
+    private async Task<ComputedFieldChange> SaveAsync(ComputedField field, ComputedField? before, ComputedFieldLock locked, CancellationToken cancellationToken)
     {
         try
         {
             await db.SaveChangesAsync(cancellationToken);
+            await locked.CommitAsync(cancellationToken);
         }
         catch (DbUpdateConcurrencyException) when (before is not null)
         {
@@ -254,7 +261,7 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
         {
             try
             {
-                TqlRegex.Compile(pattern);
+                TqlRegex.CompileExtract(pattern);
             }
             catch (TqlException ex)
             {

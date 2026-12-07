@@ -33,6 +33,8 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
     public async Task<(Signal? Signal, Dictionary<string, string[]>? Errors)> CreateAsync(
         SignalInput input, CancellationToken cancellationToken = default)
     {
+        // One that uses computed fields is checked and saved holding their lock, so none it uses goes meanwhile.
+        await using var locked = ComputedFieldStore.UseComputedFields(input.Filter) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var now = time.GetUtcNow();
         var signal = new Signal { Title = "", Filter = "", CreatedAt = now };
         if (await ApplyAsync(input, signal, cancellationToken) is { } errors)
@@ -43,6 +45,11 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         signal.UpdatedAt = now;
         db.Signals.Add(signal);
         await db.SaveChangesAsync(cancellationToken);
+        if (locked is not null)
+        {
+            await locked.CommitAsync(cancellationToken);
+        }
+
         return (signal, null);
     }
 
@@ -54,6 +61,7 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
     public async Task<(Signal? Before, Signal? Signal, Dictionary<string, string[]>? Errors, GroupRename? Renamed)> UpdateAsync(
         int id, SignalInput input, CancellationToken cancellationToken = default)
     {
+        await using var locked = ComputedFieldStore.UseComputedFields(input.Filter) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var signal = await db.Signals.SingleOrDefaultAsync(s => s.Id == id, cancellationToken);
         if (signal is null)
         {
@@ -98,6 +106,11 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
             {
                 renamed = new GroupRename(SignalFilter.GroupName([.. others, before])!, group, respelled + others.Count(s => s.Group == group) + 1);
             }
+        }
+
+        if (locked is not null)
+        {
+            await locked.CommitAsync(cancellationToken);
         }
 
         return (before, signal, null, renamed);

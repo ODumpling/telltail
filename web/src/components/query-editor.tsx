@@ -126,7 +126,8 @@ export function QueryEditor({
   const catalog = target === 'events' ? eventCatalog : undefined
   // Span filters can't use computed fields.
   const { data: computedFields } = useQuery({ ...computedFieldsQuery, enabled: target === 'events' })
-  const computed = target === 'events' ? computedFields?.map((f) => f.name) : undefined
+  // A field that stands for an attribute (not a built-in, @...) is one typeof() takes.
+  const computed = target === 'events' ? computedFields?.map((f) => ({ name: f.name, attribute: f.type === 'property' && !f.definition.startsWith('@') })) : undefined
   // Read by the long-lived editor extensions, so they always see the latest values.
   const latest = useRef({ catalog, computed, onChange, onSubmit, history })
   useEffect(() => {
