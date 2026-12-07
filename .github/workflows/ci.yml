@@ -52,14 +52,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [clickhouse, migrated, embedded-conformance, slow, other]
+        shard: [clickhouse, migrated, embedded-a, embedded-b, other]
     env:
-      # clickhouse and migrated each start their own ClickHouse containers; slow is the slowest of the remaining classes.
+      # clickhouse and migrated each start their own ClickHouse containers. Each conformance class runs its tests one after
+      # another (one xUnit collection), so the five embedded ones are split over two shards to keep the longest chain short.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
-        embedded-conformance: EmbeddedConformanceTests SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests BloomEmbeddedConformanceTests CompactedEmbeddedConformanceTests
-        slow: BrowserIngestTests WindowsSignInTests AlertGroupTests SamlTests RoleTests S3InputTests AlertTests HttpCheckTests
+        embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests
+        embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
     steps:
       - uses: actions/checkout@v7
 
@@ -67,7 +68,8 @@ jobs:
         with:
           global-json-file: global.json
 
-      - uses: actions/cache@v6
+      # Only restored here: the format job saves the cache, so the shards don't race to save the same key.
+      - uses: actions/cache/restore@v6
         with:
           path: ~/.nuget/packages
           key: nuget-${{ runner.os }}-${{ hashFiles('global.json', '**/Directory.Build.props', '**/*.csproj') }}
@@ -89,11 +91,17 @@ jobs:
           SHARD_COUNT: ${{ strategy.job-total }}
           RESULTS: ${{ runner.temp }}/test-results
         run: |
-          shards=0 found= args=()
+          shards=0 found= args=() listed=()
           while read -r name classes; do
             [ -n "$name" ] || continue
             name=${name%:} shards=$((shards + 1))
             for class in $classes; do
+              # A renamed class would quietly move to "other" and undo the balance; one listed twice would run twice.
+              if ! grep -rqE "class $class\b" tests/TellTail.IntegrationTests --include='*.cs'; then
+                echo "::error::TEST_SHARDS names $class, which isn't a class in tests/TellTail.IntegrationTests."
+                exit 1
+              fi
+              listed+=("$class")
               if [ "$SHARD" = other ]; then
                 args+=(--filter-not-class "TellTail.IntegrationTests.$class")
               elif [ "$SHARD" = "$name" ]; then
@@ -102,6 +110,11 @@ jobs:
             done
             if [ "$SHARD" = "$name" ]; then found=1; fi
           done <<< "$TEST_SHARDS"
+          dupes=$(printf '%s\n' "${listed[@]}" | sort | uniq -d)
+          if [ -n "$dupes" ]; then
+            echo "::error::TEST_SHARDS names these classes more than once: $dupes"
+            exit 1
+          fi
           # Every shard in TEST_SHARDS has a job, or its classes would run nowhere.
           if [ "$SHARD_COUNT" != $((shards + 1)) ]; then
             echo "::error::The matrix has $SHARD_COUNT shards, TEST_SHARDS names $shards plus \"other\": add the missing ones to the matrix."
