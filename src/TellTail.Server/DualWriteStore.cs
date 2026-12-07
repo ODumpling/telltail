@@ -1,4 +1,5 @@
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Migration.Events;
@@ -16,7 +17,7 @@ namespace TellTail.Server;
 /// (<see cref="WriteClickHouseFirst"/>) ClickHouse decides each batch's outcome until the restart switches stores.
 /// </summary>
 public sealed partial class DualWriteStore(DuckDbEventStore embedded, string dataPath, TimeProvider time, ILogger<DualWriteStore> logger)
-    : IEventStore, ISpanStore, IDisposable
+    : IEventStore, ISpanStore, IMetricStore, IDisposable
 {
     private static readonly TimeSpan PauseAfterFailure = TimeSpan.FromSeconds(30);
 
@@ -35,6 +36,9 @@ public sealed partial class DualWriteStore(DuckDbEventStore embedded, string dat
 
     public Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default) =>
         WriteAsync("spans", t => t.AppendAsync(spans, cancellationToken), () => embedded.AppendAsync(spans, cancellationToken), cancellationToken);
+
+    public Task AppendAsync(IReadOnlyList<MetricPoint> points, CancellationToken cancellationToken = default) =>
+        WriteAsync("metric points", t => t.AppendAsync(points, cancellationToken), () => embedded.AppendAsync(points, cancellationToken), cancellationToken);
 
     /// <summary>
     /// Waits for the batch being written (if any) and holds every later one until disposed. Once this returns, every

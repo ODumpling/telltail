@@ -2,6 +2,7 @@ using System.IO.Compression;
 using Google.Protobuf;
 using Microsoft.AspNetCore.Http.Features;
 using OpenTelemetry.Proto.Collector.Logs.V1;
+using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Trace.V1;
 using TellTail.Ingest;
 using TellTail.Ingest.Otlp;
@@ -9,7 +10,7 @@ using TellTail.Ingest.Otlp;
 namespace TellTail.Server;
 
 /// <summary>
-/// OTLP/HTTP ingest (<c>POST /v1/logs</c>, <c>POST /v1/traces</c>): binary protobuf or OTLP/JSON, optionally gzip-compressed, authenticated
+/// OTLP/HTTP ingest (<c>POST /v1/logs</c>, <c>POST /v1/traces</c>, <c>POST /v1/metrics</c>): binary protobuf or OTLP/JSON, optionally gzip-compressed, authenticated
 /// like every other ingest endpoint (API key via <c>Authorization: Bearer</c> or the compat header).
 /// </summary>
 /// <remarks>
@@ -28,6 +29,7 @@ public static class OtlpEndpoints
     {
         app.MapPost($"{Prefix}/logs", IngestLogs).WithName("OtlpLogs").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         app.MapPost($"{Prefix}/traces", IngestTraces).WithName("OtlpTraces").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        app.MapPost($"{Prefix}/metrics", IngestMetrics).WithName("OtlpMetrics").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         return app;
     }
 
@@ -38,6 +40,10 @@ public static class OtlpEndpoints
     private static Task<IResult> IngestTraces(HttpContext http, CancellationToken cancellationToken) =>
         IngestAsync<ExportTraceServiceRequest>(http, cancellationToken, async (request, encoding) =>
             Respond(await ExportTracesAsync(http, request, cancellationToken), encoding));
+
+    private static Task<IResult> IngestMetrics(HttpContext http, CancellationToken cancellationToken) =>
+        IngestAsync<ExportMetricsServiceRequest>(http, cancellationToken, async (request, encoding) =>
+            Respond(await ExportMetricsAsync(http, request, cancellationToken), encoding));
 
     /// <summary>
     /// Normalizes a logs request, applies the request's API key and stores the events: the response (with
@@ -79,6 +85,27 @@ public static class OtlpEndpoints
         if (batch.Rejected > 0)
         {
             response.PartialSuccess = new ExportTracePartialSuccess { RejectedSpans = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+        }
+
+        return (response, null);
+    }
+
+    /// <summary><see cref="ExportLogsAsync"/> for metric data points (gauges, sums and histograms; see <see cref="OtlpMetricNormalizer"/>).</summary>
+    internal static async Task<(ExportMetricsServiceResponse? Response, StoreFailure? Failure)> ExportMetricsAsync(
+        HttpContext http, ExportMetricsServiceRequest request, CancellationToken cancellationToken)
+    {
+        var batch = OtlpMetricNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        var key = http.GetApiKey();
+        var accepted = key is null ? batch.Points : ApiKeyIngest.Apply(batch.Points, key);
+        if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
+        {
+            return (null, failure);
+        }
+
+        var response = new ExportMetricsServiceResponse();
+        if (batch.Rejected > 0)
+        {
+            response.PartialSuccess = new ExportMetricsPartialSuccess { RejectedDataPoints = batch.Rejected, ErrorMessage = batch.Error ?? "" };
         }
 
         return (response, null);

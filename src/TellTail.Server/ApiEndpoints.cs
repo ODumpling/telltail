@@ -21,6 +21,7 @@ public static class ApiEndpoints
         api.MapEventEndpoints();
         api.MapTraceEndpoints();
         api.MapQueryEndpoints();
+        api.MapMetricEndpoints();
         api.MapPropertyEndpoints();
         api.MapApiKeyEndpoints();
         api.MapStorageAdminEndpoints();
