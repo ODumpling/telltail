@@ -26,6 +26,8 @@
   <ItemGroup>
     <!-- Shared with the web tests: click-to-filter TQL generated there must parse and match here. -->
     <None Include="..\..\web\src\lib\property-filter.cases.json" Link="fixtures\property-filters.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The pprof fixture the ingest tests build and check (PprofFixture). -->
+    <None Include="..\TellTail.Ingest.Tests\Fixtures\cpu.pb.gz" Link="fixtures\cpu.pb.gz" CopyToOutputDirectory="PreserveNewest" />
     <None Update="telltail-realm.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

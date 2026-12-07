@@ -114,6 +114,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events/export?format=json&" + query.TrimStart('?'), Ct));
             await AssertRangeTooLargeAsync(await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = Param(query, "from"), to = Param(query, "to") }, Ct));
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
+
+            // Profiles have no default range: an open end is checked like the events'.
+            foreach (var path in ProfilePaths)
+            {
+                await AssertRangeTooLargeAsync(await data.Client.GetAsync(path + "&" + query.TrimStart('?'), Ct));
+            }
+
             if (query.Contains("from=", StringComparison.Ordinal))
             {
                 // Service performance defaults to the hour before to (Query:MaxRange when shorter).
@@ -139,6 +146,11 @@ public abstract partial class StorageConformanceTests<TBackend>
         {
             Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync(path + "?" + within, Ct)).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync(path, Ct)).StatusCode);
+        }
+
+        foreach (var path in ProfilePaths)
+        {
+            Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync(path + "&" + within, Ct)).StatusCode);
         }
 
         // Lookups by id and autocomplete aren't ranged.
@@ -180,6 +192,9 @@ public abstract partial class StorageConformanceTests<TBackend>
     private static readonly string[] ServicePerformancePaths =
         ["/api/traces/services", "/api/traces/services/api/operations", "/api/traces/services/api/latency", "/api/traces/services/api/series"];
 
+    private static readonly string[] ProfilePaths =
+        ["/api/profiles/types?", "/api/profiles/flamegraph?type=cpu:nanoseconds", "/api/profiles/series?type=cpu:nanoseconds"];
+
     /// <summary>One request per read endpoint (fresh each time: a request message is sent once).</summary>
     private static IEnumerable<(string Name, Func<HttpRequestMessage> Request)> ReadRequests(string eventId) =>
     [
@@ -196,5 +211,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("service operations", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services/api/operations")),
         ("service latency", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services/api/latency?operation=GET")),
         ("service series", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services/api/series")),
+        ("profile types", () => new HttpRequestMessage(HttpMethod.Get, "/api/profiles/types")),
+        ("flame graph", () => new HttpRequestMessage(HttpMethod.Get, "/api/profiles/flamegraph?type=cpu:nanoseconds")),
+        ("profile series", () => new HttpRequestMessage(HttpMethod.Get, "/api/profiles/series?type=cpu:nanoseconds&from=2026-12-03T10:00:00Z")),
     ];
 }
