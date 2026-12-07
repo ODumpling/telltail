@@ -42,7 +42,7 @@ public sealed class BackupTests : IDisposable
         "WorkspaceDefaults", "WorkspaceSignals", "Workspaces",
     ];
 
-    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "UsedSamlMessages"];
+    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "S3InputObjects", "S3Inputs", "UsedSamlMessages"];
 
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
 
@@ -807,7 +807,10 @@ public sealed class BackupTests : IDisposable
         return await client.PostAsync("/api/admin/backup/restore", form, Ct);
     }
 
-    /// <summary>Every table a backup holds (not the audit log, which each request adds to, or the sign-in keys) as sorted JSON rows.</summary>
+    /// <summary>
+    /// Every table a backup holds (not the audit log, which each request adds to, the sign-in keys, the used SAML messages or
+    /// the object storage inputs' progress) as sorted JSON rows.
+    /// </summary>
     internal static async Task<Dictionary<string, List<string>>> DumpAsync(TellTailFactory server)
     {
         using var scope = server.Services.CreateScope();
@@ -815,6 +818,8 @@ public sealed class BackupTests : IDisposable
         dump.Remove("AuditEntries");
         dump.Remove("DataProtectionKeys");
         dump.Remove("UsedSamlMessages");
+        dump.Remove("S3Inputs");
+        dump.Remove("S3InputObjects");
         return dump;
     }
 
