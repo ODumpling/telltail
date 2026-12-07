@@ -47,8 +47,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         });
         var page = await restarted.CreateAuthenticatedClient().GetFromJsonAsync<EventPageDto>("/api/events", Ct);
         Assert.Equal("before restart", Assert.Single(page!.Events).Message);
-        // One row per ClickHouseSchema step (the last, 4, adds metric_points).
-        Assert.Equal("4", (await Row(ch, $"SELECT count() FROM `{database}`.schema_migrations"))[0]!.ToString());
+        Assert.Equal(ClickHouseSchema.Versions.Count.ToString(CultureInfo.InvariantCulture), (await Row(ch, $"SELECT count() FROM `{database}`.schema_migrations"))[0]!.ToString());
     }
 
     [Fact]

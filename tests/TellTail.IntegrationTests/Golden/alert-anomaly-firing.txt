@@ -131,9 +131,12 @@
   "rule": {
     "id": 7,
     "title": "Checkout <errors> & timeouts",
+    "kind": "query",
     "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
     "condition": "avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h",
     "signals": [],
+    "service": null,
+    "environment": null,
     "anomaly": {
       "sensitivity": 3,
       "direction": "above",
@@ -153,7 +156,9 @@
   "window": "1h",
   "firingSince": "2026-12-03T12:00:00+00:00",
   "at": "2026-12-03T12:00:00+00:00",
-  "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A00%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+  "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A00%3A00Z&to=2026-12-03T12%3A00%3A00Z",
+  "errorGroups": null,
+  "errorGroupsFound": null
 }
 == email subject ==
 [FIRING] Checkout <errors> & timeouts: avg(Elapsed) = 312.5, expected 180 (avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h)
@@ -186,3 +191,11 @@ Sent by TellTail
 <p><a href="https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&amp;from=2026-12-03T11%3A00%3A00Z&amp;to=2026-12-03T12%3A00%3A00Z">Open events</a></p>
 <p style="color: #777; font-size: 12px;">Sent by TellTail</p>
 </body></html>
+== default body template ==
+Firing: Checkout <errors> & timeouts
+Value: 312.5
+Condition: avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h
+Expected: 180 (usual range 120 to 240)
+Firing since: 2026-12-03 12:00:00 UTC
+Query: select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100
+Events: https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A00%3A00Z&to=2026-12-03T12%3A00%3A00Z

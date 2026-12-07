@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using TellTail.Data.Alerts;
 using TellTail.Data.Signals;
 using TellTail.Query;
 
@@ -25,6 +26,9 @@ namespace TellTail.Alerts;
 /// An anomaly rule: the value its baseline expected (<c>120</c>); null for a threshold rule, a test, or a series still learning.
 /// </param>
 /// <param name="Band">An anomaly rule: the usual range around <paramref name="Expected"/> (<c>95 to 145</c>); null with it.</param>
+/// <param name="ErrorGroups">
+/// An error-group rule's firing: the groups found, each with its page (null without <c>Alerts:PublicUrl</c>); null otherwise.
+/// </param>
 public sealed record AlertMessage(
     AlertNotification Notification,
     string Title,
@@ -41,13 +45,28 @@ public sealed record AlertMessage(
     string? Signals = null,
     string? Group = null,
     string? Expected = null,
-    string? Band = null)
+    string? Band = null,
+    IReadOnlyList<AlertMessageErrorGroup>? ErrorGroups = null)
 {
     public AlertNotificationKind Kind => Notification.Kind;
+
+    /// <summary>What <see cref="Link"/> opens, as a button or link says it: <c>Open events</c>, or <c>Open errors</c> for an error-group rule.</summary>
+    public string LinkLabel => Notification.Rule.Kind == AlertRuleKind.ErrorGroups ? "Open errors" : "Open events";
+
+    /// <summary>
+    /// How many error groups an error-group rule found: more than <see cref="ErrorGroups"/> lists when past
+    /// <see cref="ErrorGroupAlerts.MaxListed"/>.
+    /// </summary>
+    public long ErrorGroupsFound => Notification.Value is { } found ? (long)found : ErrorGroups?.Count ?? 0;
 
     public static AlertMessage From(AlertNotification n, string? publicUrl)
     {
         var rule = n.Rule;
+        if (rule.Kind == AlertRuleKind.ErrorGroups)
+        {
+            return ErrorGroupsMessage(n, publicUrl);
+        }
+
         var title = n.Group is { } group ? $"{rule.Title} — {group.Name}" : rule.Title;
         var valueName = ValueNameOf(rule.Query, n.Computed);
         var condition = AlertCondition.Describe(rule, valueName);
@@ -73,6 +92,43 @@ public sealed record AlertMessage(
             expected,
             band is null ? null : $"{AlertCondition.Number(band.Lower)} to {AlertCondition.Number(band.Upper)}");
     }
+
+    /// <summary>
+    /// An error-group rule's message: the value is how many groups were found, the condition says which (with the rule's
+    /// service and environment), the summary names the first few, and the link opens the one group's page, or the Errors
+    /// page (of the rule's service) for more.
+    /// </summary>
+    private static AlertMessage ErrorGroupsMessage(AlertNotification n, string? publicUrl)
+    {
+        var rule = n.Rule;
+        var condition = ErrorGroupAlerts.Describe(rule);
+        var groups = n.ErrorGroups ?? [];
+        var count = n.Value is { } v ? (long)v : groups.Count;
+        var value = n.Kind == AlertNotificationKind.Test ? null : count.ToString(CultureInfo.InvariantCulture);
+        var named = string.Join("; ", groups.Take(3).Select(g => g.Title)) + (count > 3 ? "; …" : "");
+        var (status, summary) = n.Kind switch
+        {
+            AlertNotificationKind.Firing => ("Firing", $"[FIRING] {rule.Title}: {count} {condition}{(groups.Count > 0 ? ": " + named : "")}"),
+            AlertNotificationKind.Resolved => ("Resolved", $"[RESOLVED] {rule.Title}"),
+            _ => ("Test", $"[TEST] {rule.Title}: test notification from TellTail"),
+        };
+        var root = Root(publicUrl);
+        var listed = groups.Select(g => new AlertMessageErrorGroup(
+            g.Fingerprint, g.Title, g.Regressed ? "regressed" : "new", root is null ? null : $"{root}/errors/{g.Fingerprint}")).ToList();
+        var link = root is null ? null
+            : listed is [{ Link: { } one }] && count == 1 ? one
+            : $"{root}/errors" + (rule.ErrorGroupService is { } service ? $"?service={Uri.EscapeDataString(service)}" : "");
+        return new AlertMessage(
+            n, rule.Title, status, summary, "error groups", value, condition, AlertDuration.Format(rule.Interval), Time(n.At),
+            n.FiringSince is { } since && n.Kind != AlertNotificationKind.Test ? Time(since) : null, "", link, ErrorGroups: listed);
+    }
+
+    // The public URL's root (no final `/`), if it is an absolute http(s) URL.
+    private static string? Root(string? publicUrl) =>
+        !string.IsNullOrWhiteSpace(publicUrl) && Uri.TryCreate(publicUrl.Trim(), UriKind.Absolute, out var root)
+            && (root.Scheme == Uri.UriSchemeHttp || root.Scheme == Uri.UriSchemeHttps)
+            ? root.GetLeftPart(UriPartial.Path).TrimEnd('/')
+            : null;
 
     /// <summary><c>2026-12-03 12:00:00 UTC</c>.</summary>
     public static string Time(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
@@ -236,3 +292,8 @@ public sealed record AlertMessage(
         }
     }
 }
+
+/// <summary>One group an error-group rule's notification lists.</summary>
+/// <param name="Status"><c>new</c> or <c>regressed</c>.</param>
+/// <param name="Link">The group's page; null without <c>Alerts:PublicUrl</c>.</param>
+public sealed record AlertMessageErrorGroup(string Fingerprint, string Title, string Status, string? Link);

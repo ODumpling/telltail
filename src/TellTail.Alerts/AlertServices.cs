@@ -35,6 +35,7 @@ public static class AlertServices
         services.AddSingleton<AlertNotifications>();
         services.AddSingleton<AlertDeliveryGate>();
         services.AddScoped<AlertEvaluator>();
+        services.AddScoped<ErrorGroupAlerts>();
         services.AddScoped<AlertRuleService>();
         services.AddScoped<NotificationChannelService>();
         services.AddSingleton<AlertRunner>();

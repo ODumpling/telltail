@@ -320,6 +320,9 @@ public sealed partial class TemplateService(
         rule.Muted,
         rule.Signals.Count == 0 ? null : [.. rule.Signals.Select(s => s.Title).Order(TemplateDocuments.NameComparer)],
         rule.Channels.Count == 0 ? null : [.. rule.Channels.Select(c => c.Name).Order(TemplateDocuments.NameComparer)],
+        rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : null,
+        rule.ErrorGroupService,
+        rule.ErrorGroupEnvironment,
         rule.Condition == AlertConditionKind.Anomaly
             ? new AnomalyTemplate(rule.AnomalySensitivity, AlertCondition.Name(rule.AnomalyDirection), AlertDuration.Format(rule.AnomalyMinHistory), rule.AnomalyMinDeviation)
             : null);
@@ -802,6 +805,9 @@ public sealed partial class TemplateService(
                 match?.Muted ?? template.Muted,
                 channelIds,
                 signalIds,
+                template.Kind,
+                template.Service,
+                template.Environment,
                 template.Anomaly is { } anomaly ? new AlertAnomalyInput(anomaly.Sensitivity, anomaly.Direction, anomaly.MinHistory, anomaly.MinDeviation) : null);
             return await ApplyAsync<AlertRuleTemplate>(
                 AlertItem,

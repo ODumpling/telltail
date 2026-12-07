@@ -64,6 +64,9 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
     /// shortened, as very long values are), null otherwise. <c>rule.anomaly</c> is an anomaly rule's settings (null for a
     /// threshold rule, whose <c>operator</c> and <c>threshold</c> apply); <c>expected</c> what its baseline expected of
     /// the series (<c>value</c>, and the band <c>lower</c> to <c>upper</c>), null for a threshold rule, a test or a series still learning.
+    /// For an error-group rule (<c>rule.kind</c> <c>errorGroups</c>, with its <c>service</c> and <c>environment</c>):
+    /// <c>errorGroups</c> lists the groups found (<c>fingerprint</c>, <c>title</c>, <c>status</c> <c>new</c> or
+    /// <c>regressed</c>, <c>url</c>), at most 50, and <c>errorGroupsFound</c> counts them all; both null otherwise.
     /// </summary>
     public static object Payload(AlertMessage m)
     {
@@ -78,9 +81,12 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
             {
                 id = rule.Id,
                 title = rule.Title,
+                kind = rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
                 query = rule.Query,
                 condition = m.Condition,
                 signals = rule.Signals.OrderBy(s => s.Id).Select(s => new { id = s.Id, title = s.Title, group = s.Group, filter = s.Filter }),
+                service = rule.ErrorGroupService,
+                environment = rule.ErrorGroupEnvironment,
                 anomaly = rule.Condition == AlertConditionKind.Anomaly
                     ? new
                     {
@@ -100,6 +106,8 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
             firingSince = n.FiringSince,
             at = n.At,
             url = m.Link,
+            errorGroups = m.ErrorGroups?.Select(g => new { fingerprint = g.Fingerprint, title = g.Title, status = g.Status, url = g.Link }),
+            errorGroupsFound = m.ErrorGroups is null ? (long?)null : m.ErrorGroupsFound,
         };
     }
 

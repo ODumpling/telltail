@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -123,7 +124,11 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
             facts.Add(("Firing since", since));
         }
 
-        facts.Add(("Query", m.Query.Length == 0 ? "(all events)" : m.Query));
+        if (m.ErrorGroups is null)
+        {
+            facts.Add(("Query", m.Query.Length == 0 ? "(all events)" : m.Query));
+        }
+
         if (m.Signals is { } signals)
         {
             facts.Add(("Signals", signals));
@@ -147,9 +152,24 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
             text.Append(name).Append(": ").Append(value).Append('\n');
         }
 
+        if (m.ErrorGroups is { Count: > 0 } groups)
+        {
+            text.Append("\nError groups:\n");
+            foreach (var g in groups)
+            {
+                text.Append("- ").Append(g.Title).Append(" (").Append(g.Status)
+                    .Append(g.Link is { } at ? $"): {at}" : $", {g.Fingerprint})").Append('\n');
+            }
+
+            if (m.ErrorGroupsFound > groups.Count)
+            {
+                text.Append(CultureInfo.InvariantCulture, $"- …and {m.ErrorGroupsFound - groups.Count} more\n");
+            }
+        }
+
         if (m.Link is { } link)
         {
-            text.Append("\nOpen events: ").Append(link).Append('\n');
+            text.Append('\n').Append(m.LinkLabel).Append(": ").Append(link).Append('\n');
         }
 
         return text.Append("\n-- \nSent by TellTail\n").ToString();
@@ -175,9 +195,26 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
         }
 
         html.Append("</table>\n");
+        if (m.ErrorGroups is { Count: > 0 } groups)
+        {
+            html.Append("<p style=\"margin: 12px 0 4px; color: #555;\"><b>Error groups</b></p>\n<ul style=\"margin: 0; padding-left: 20px;\">\n");
+            foreach (var g in groups)
+            {
+                var title = g.Link is { } at ? $"<a href=\"{E(at)}\">{E(g.Title)}</a>" : $"{E(g.Title)} <code>{E(g.Fingerprint)}</code>";
+                html.Append($"<li>{title} ({E(g.Status)})</li>\n");
+            }
+
+            if (m.ErrorGroupsFound > groups.Count)
+            {
+                html.Append(CultureInfo.InvariantCulture, $"<li>…and {m.ErrorGroupsFound - groups.Count} more</li>\n");
+            }
+
+            html.Append("</ul>\n");
+        }
+
         if (m.Link is { } link)
         {
-            html.Append($"<p><a href=\"{E(link)}\">Open events</a></p>\n");
+            html.Append($"<p><a href=\"{E(link)}\">{E(m.LinkLabel)}</a></p>\n");
         }
 
         return html.Append("<p style=\"color: #777; font-size: 12px;\">Sent by TellTail</p>\n</body></html>\n").ToString();

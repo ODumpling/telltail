@@ -211,7 +211,7 @@ public sealed class ChannelTests : IAsyncLifetime
         Assert.Contains("Alerts:Email:Host", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("kind")[0].GetString());
     }
 
-    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test", "group-firing", "group-resolved", "anomaly-firing", "anomaly-group-firing"];
+    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test", "group-firing", "group-resolved", "error-groups-firing", "anomaly-firing", "anomaly-group-firing"];
 
     /// <summary>Each channel's rendering of a notification, against <c>Golden/alert-{case}.txt</c> (set <c>UPDATE_GOLDEN=1</c> to rewrite).</summary>
     [Theory]
@@ -240,6 +240,12 @@ public sealed class ChannelTests : IAsyncLifetime
             ];
         }
 
+        if (name == "error-groups-firing")
+        {
+            // New and regressed groups: listed (titles escaped), past the list a count, the link to the Errors page of the service.
+            (rule.Kind, rule.Query, rule.ErrorGroupService, rule.Interval) = (AlertRuleKind.ErrorGroups, "", "checkout", TimeSpan.FromMinutes(1));
+        }
+
         // A group of a grouped rule: named in the title, a fact of its own and the payload; the link narrowed to it.
         if (name.StartsWith("anomaly-", StringComparison.Ordinal))
         {
@@ -263,6 +269,14 @@ public sealed class ChannelTests : IAsyncLifetime
             "group-resolved" => new AlertNotification(AlertNotificationKind.Resolved, rule, null, T0.AddHours(1), T0, Group: group),
             "anomaly-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0) { Band = Band },
             "anomaly-group-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0, Group: group) { Band = Band },
+            "error-groups-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 3, T0, T0)
+            {
+                ErrorGroups =
+                [
+                    new("0123456789abcdef", "System.InvalidOperationException: Order <b>|*1*</b> has no lines", "System.InvalidOperationException", "Orders.OrderService.PlaceAsync", false),
+                    new("fedcba9876543210", "PaymentDeclined: card declined", "PaymentDeclined", "POST /pay", true),
+                ],
+            },
             "firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0),
             "reminder" => new AlertNotification(AlertNotificationKind.Firing, rule, 280, T0.AddMinutes(30), T0, Reminder: true),
             "resolved" => new AlertNotification(AlertNotificationKind.Resolved, rule, null, T0.AddHours(1), T0),
@@ -278,6 +292,7 @@ public sealed class ChannelTests : IAsyncLifetime
             .Append("== email subject ==\n").Append(mime.Subject).Append('\n')
             .Append("== email text ==\n").Append(EmailNotifier.Text(message))
             .Append("== email html ==\n").Append(EmailNotifier.Html(message))
+            .Append("== default body template ==\n").Append(AlertTemplate.Render(AlertTemplate.DefaultBody, message)).Append('\n')
             .ToString().ReplaceLineEndings("\n");
 
         var path = Path.Combine(GoldenDirectory(), $"alert-{name}.txt");

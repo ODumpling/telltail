@@ -63,7 +63,9 @@ public sealed class SlackNotifier(AlertHttpSender http) : IAlertNotifier
                 ["text"] = new JsonObject
                 {
                     ["type"] = "mrkdwn",
-                    ["text"] = $"*Query*\n```{Truncate(Escape(m.Query.Length == 0 ? "(all events)" : m.Query), 2900)}```",
+                    ["text"] = m.ErrorGroups is { } groups
+                        ? ErrorGroupsText(groups, m.ErrorGroupsFound)
+                        : $"*Query*\n```{Truncate(Escape(m.Query.Length == 0 ? "(all events)" : m.Query), 2900)}```",
                 },
             },
         };
@@ -77,7 +79,7 @@ public sealed class SlackNotifier(AlertHttpSender http) : IAlertNotifier
                     new JsonObject
                     {
                         ["type"] = "button",
-                        ["text"] = new JsonObject { ["type"] = "plain_text", ["text"] = "Open events" },
+                        ["text"] = new JsonObject { ["type"] = "plain_text", ["text"] = m.LinkLabel },
                         ["url"] = link,
                     },
                 },
@@ -86,6 +88,41 @@ public sealed class SlackNotifier(AlertHttpSender http) : IAlertNotifier
 
         return new JsonObject { ["text"] = Escape(m.Summary), ["blocks"] = blocks };
     }
+
+    // One line per group, whole lines only (a cut link would break), then how many more were found than shown.
+    private static string ErrorGroupsText(IReadOnlyList<AlertMessageErrorGroup> groups, long count)
+    {
+        if (groups.Count == 0)
+        {
+            return "*Error groups*\n(none: a test lists none)";
+        }
+
+        var text = new System.Text.StringBuilder("*Error groups*");
+        var shown = 0;
+        foreach (var line in groups.Select(ErrorGroupLine))
+        {
+            if (text.Length + line.Length > 2800)
+            {
+                break;
+            }
+
+            text.Append('\n').Append(line);
+            shown++;
+        }
+
+        if (count > shown)
+        {
+            text.Append($"\n…and {count - shown} more");
+        }
+
+        return text.ToString();
+    }
+
+    // `• <link|title> (new)`: the title escaped (a `|` would end the link text, so it is shown as ǀ).
+    private static string ErrorGroupLine(AlertMessageErrorGroup g) =>
+        g.Link is { } link
+            ? $"• <{link}|{Truncate(Escape(g.Title).Replace('|', 'ǀ'), 200)}> ({g.Status})"
+            : $"• {Truncate(Escape(g.Title), 200)} ({g.Status}, `{g.Fingerprint}`)";
 
     private static string Icon(AlertMessage m) => m.Kind switch
     {

@@ -103,9 +103,12 @@
   "rule": {
     "id": 7,
     "title": "Checkout <errors> & timeouts",
+    "kind": "query",
     "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
     "condition": "avg(Elapsed) >= 250 in 5m",
     "signals": [],
+    "service": null,
+    "environment": null,
     "anomaly": null
   },
   "group": null,
@@ -116,7 +119,9 @@
   "window": "5m",
   "firingSince": "2026-12-03T12:00:00+00:00",
   "at": "2026-12-03T13:00:00+00:00",
-  "url": null
+  "url": null,
+  "errorGroups": null,
+  "errorGroupsFound": null
 }
 == email subject ==
 [RESOLVED] Checkout <errors> & timeouts: avg(Elapsed) = no value (avg(Elapsed) >= 250 in 5m)
@@ -144,3 +149,9 @@ Sent by TellTail
 </table>
 <p style="color: #777; font-size: 12px;">Sent by TellTail</p>
 </body></html>
+== default body template ==
+Resolved: Checkout <errors> & timeouts
+Value: no value
+Condition: avg(Elapsed) >= 250 in 5m
+Firing since: 2026-12-03 12:00:00 UTC
+Query: select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100

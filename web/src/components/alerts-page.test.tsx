@@ -191,6 +191,44 @@ describe('Alerts', () => {
     expect(screen.queryByRole('form', { name: 'New alert rule' })).not.toBeInTheDocument()
   })
 
+  it('creates a rule for new or regressed error groups, with only the fields it uses', async () => {
+    const actor = userEvent.setup()
+    let rules: AlertRule[] = []
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json(rules),
+      'POST /api/alerts': (init) => {
+        const created = rule({ ...(JSON.parse(String(init?.body)) as Partial<AlertRule>), id: 7 })
+        rules = [created]
+        return Response.json(created, { status: 201 })
+      },
+      'GET /api/alerts/7/history': () => Response.json([]),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New rule' }))
+    const form = screen.getByRole('form', { name: 'New alert rule' })
+    await actor.type(within(form).getByLabelText('Title'), 'New errors')
+    await actor.selectOptions(within(form).getByLabelText('Fires on'), 'errorGroups')
+
+    expect(within(form).queryByLabelText('Query')).not.toBeInTheDocument()
+    expect(within(form).queryByLabelText('Threshold')).not.toBeInTheDocument()
+    expect(within(form).queryByLabelText('Suppress for')).not.toBeInTheDocument()
+    expect(within(form).queryByRole('group', { name: 'Signals' })).not.toBeInTheDocument()
+    await actor.type(within(form).getByLabelText('Service'), ' billing ')
+    await actor.click(within(form).getByRole('button', { name: 'Create rule' }))
+
+    expect(await screen.findByRole('button', { name: 'New errors' })).toBeInTheDocument()
+    expect(body(fetchMock, 'POST', '/api/alerts')).toMatchObject({
+      title: 'New errors',
+      kind: 'errorGroups',
+      service: 'billing',
+      environment: null,
+      interval: '1m',
+      signalIds: [],
+    })
+    expect(screen.getByText('New or regressed error groups in service billing')).toBeInTheDocument()
+  })
+
   it('narrows a rule by grouped signals and shows how they combine', async () => {
     const actor = userEvent.setup()
     let current = rule({ signalIds: [1] })

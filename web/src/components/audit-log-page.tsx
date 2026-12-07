@@ -75,6 +75,7 @@ const actionLabels: Record<string, string> = {
   'storage.cutover': 'Cut over to ClickHouse',
   'event.pin': 'Event pinned',
   'event.unpin': 'Event unpinned',
+  'error_group.status': 'Error group status changed',
   'query_history.clear': 'Query history cleared',
 }
 

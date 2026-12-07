@@ -239,7 +239,8 @@ public static class AlertEndpoints
 
         var signals = rule!.Signals.Count > 0 ? $"; signals: {string.Join(", ", rule.Signals.Select(s => s.Title).Order())}" : "";
         var anomaly = rule.Condition == AlertConditionKind.Anomaly ? $"; anomaly: {AlertCondition.Describe(rule, "value")}" : "";
-        await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), $"Query: {rule.Query}{signals}{anomaly}", cancellationToken: cancellationToken);
+        var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}{anomaly}";
+        await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), created, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken)));
     }
@@ -304,6 +305,9 @@ public static class AlertEndpoints
         var changed = new (string Name, bool Changed)[]
         {
             ("title", before.Title != after.Title),
+            ("kind", before.Kind != after.Kind),
+            ("service", before.ErrorGroupService != after.ErrorGroupService),
+            ("environment", before.ErrorGroupEnvironment != after.ErrorGroupEnvironment),
             ("query", before.Query != after.Query),
             ("condition", before.Condition != after.Condition || before.Operator != after.Operator || !before.Threshold.Equals(after.Threshold)),
             ("anomaly", after.Condition == AlertConditionKind.Anomaly && before.Condition == AlertConditionKind.Anomaly
@@ -423,6 +427,9 @@ public static class AlertEndpoints
             rule.Condition == AlertConditionKind.Anomaly && groups is null ? rule.LastExpected : null),
         rule.CreatedAt,
         rule.UpdatedAt,
+        rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
+        rule.ErrorGroupService,
+        rule.ErrorGroupEnvironment,
         rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? []) : null);
     }
 
@@ -495,6 +502,9 @@ public static class AlertEndpoints
 
     /// <param name="ChannelIds">The channels notified (see <c>GET /api/alerts/channels</c>).</param>
     /// <param name="SignalIds">The signals narrowing the query (OR within a group, AND across groups).</param>
+    /// <param name="Kind"><c>query</c>, or <c>errorGroups</c> (new or regressed error groups; no query, condition, window or signals).</param>
+    /// <param name="Service">An error-group rule's service; null for any (and for a query rule).</param>
+    /// <param name="Environment">An error-group rule's environment; null for any (and for a query rule).</param>
     /// <param name="Anomaly">An anomaly rule's settings and baseline state; null for a threshold rule.</param>
     public sealed record AlertRuleDto(
         int Id,
@@ -511,6 +521,9 @@ public static class AlertEndpoints
         AlertStateDto State,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
+        string Kind = "query",
+        string? Service = null,
+        string? Environment = null,
         AlertAnomalyDto? Anomaly = null);
 
     /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>

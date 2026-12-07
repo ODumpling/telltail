@@ -77,6 +77,10 @@ public sealed record ChannelTemplate(
 /// <summary>An alert rule; its signals and channels by title and name.</summary>
 /// <param name="Operator"><c>&gt;</c>, <c>&gt;=</c>, <c>&lt;</c> or <c>&lt;=</c>.</param>
 /// <param name="SuppressFor">Least time between firing notifications; null: <c>0s</c>.</param>
+/// <param name="Kind"><c>errorGroups</c> for a new-or-regressed error group rule (whose query, operator, threshold, window and
+/// suppression are not used); null for a query rule.</param>
+/// <param name="Service">An error-group rule's service, if it has one.</param>
+/// <param name="Environment">An error-group rule's environment, if it has one.</param>
 /// <param name="Anomaly">An anomaly condition (the operator and threshold are then unused); null: the threshold.</param>
 public sealed record AlertRuleTemplate(
     string Title,
@@ -89,6 +93,9 @@ public sealed record AlertRuleTemplate(
     bool Muted = false,
     IReadOnlyList<string>? Signals = null,
     IReadOnlyList<string>? Channels = null,
+    string? Kind = null,
+    string? Service = null,
+    string? Environment = null,
     AnomalyTemplate? Anomaly = null);
 
 /// <summary>An alert rule's anomaly condition (see the alerts docs).</summary>

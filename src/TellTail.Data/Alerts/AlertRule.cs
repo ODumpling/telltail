@@ -37,6 +37,19 @@ public enum AnomalyDirection
     Below,
 }
 
+/// <summary>What a rule watches.</summary>
+public enum AlertRuleKind
+{
+    /// <summary>A TQL query's value, compared with a threshold.</summary>
+    Query,
+
+    /// <summary>
+    /// Error groups that are new or regressed since the last evaluation (optionally of one service or environment): each
+    /// such group fires once, in the notification of the evaluation that finds it.
+    /// </summary>
+    ErrorGroups,
+}
+
 /// <summary>A rule's last evaluated condition.</summary>
 public enum AlertStatus
 {
@@ -49,7 +62,8 @@ public enum AlertStatus
 
 /// <summary>
 /// An alert rule: a TQL query reduced to one number over the last <see cref="Window"/>, compared with
-/// <see cref="Threshold"/> every <see cref="Interval"/>, plus the channels to notify. Also holds the rule's evaluation state
+/// <see cref="Threshold"/> every <see cref="Interval"/>, plus the channels to notify; or, of <see cref="AlertRuleKind.ErrorGroups"/>,
+/// the error groups that became new or regressed since the last evaluation. Also holds the rule's evaluation state
 /// (written only by the scheduler), so state survives restarts.
 /// </summary>
 public sealed class AlertRule : IAlertSeriesState
@@ -57,9 +71,31 @@ public sealed class AlertRule : IAlertSeriesState
     public const int MaxTitleLength = 200;
     public const int MaxErrorLength = 1000;
 
+    /// <summary>Longest <see cref="ErrorGroupService"/> and <see cref="ErrorGroupEnvironment"/>.</summary>
+    public const int MaxErrorGroupFilterLength = 200;
+
     public int Id { get; set; }
 
     public required string Title { get; set; }
+
+    /// <summary>
+    /// What the rule watches. Of <see cref="AlertRuleKind.ErrorGroups"/>, <see cref="Query"/> is empty and it has no
+    /// signals, operator, threshold, window, suppression or groups: it fires when an evaluation finds error groups that
+    /// became new or regressed (<see cref="ErrorGroupsCheckedUntil"/>), and never resolves.
+    /// </summary>
+    public AlertRuleKind Kind { get; set; }
+
+    /// <summary>Of <see cref="AlertRuleKind.ErrorGroups"/>: only groups with occurrences from this service; null for any.</summary>
+    public string? ErrorGroupService { get; set; }
+
+    /// <summary>Of <see cref="AlertRuleKind.ErrorGroups"/>: only groups with occurrences from this environment; null for any.</summary>
+    public string? ErrorGroupEnvironment { get; set; }
+
+    /// <summary>
+    /// Of <see cref="AlertRuleKind.ErrorGroups"/>: the end of the span of metadata times (group made, regressed) the last
+    /// evaluation read; the next reads from there, so every group is found once. Set when the rule becomes one.
+    /// </summary>
+    public DateTimeOffset? ErrorGroupsCheckedUntil { get; set; }
 
     /// <summary>
     /// A TQL filter (events matching it are counted) or a <c>select</c> with one aggregate, optionally grouped by

@@ -354,6 +354,17 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Error_group_rules_take_no_anomaly_condition()
+    {
+        var response = await _client.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "New errors", kind = "errorGroups", interval = "1m", channelIds = new[] { _hook }, anomaly = new { sensitivity = 3 } },
+            Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("anomaly", out _));
+    }
+
+    [Fact]
     public async Task Threshold_rules_have_no_anomaly_chart()
     {
         var response = await _client.PostAsJsonAsync("/api/alerts", new

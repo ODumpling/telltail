@@ -46,6 +46,12 @@ public sealed record AlertNotification(
     /// </summary>
     public Anomaly.AnomalyBand? Band { get; init; }
 
+    /// <summary>
+    /// An error-group rule's firing: the groups it found new or regressed (at most <see cref="ErrorGroupAlerts.MaxListed"/>;
+    /// <see cref="Value"/> counts them all). Null for every other notification.
+    /// </summary>
+    public IReadOnlyList<AlertErrorGroup>? ErrorGroups { get; init; }
+
     /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
     public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;
 }
