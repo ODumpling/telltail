@@ -1,10 +1,10 @@
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { RefreshCw, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TimeRangePicker } from '@/components/time-range-picker'
-import { queryErrorMessage, serviceMapQuery, type ServiceMap, type ServiceMapStats } from '@/lib/api'
+import { queryErrorMessage, serviceMapQuery, type ServiceMap, type ServiceMapNode, type ServiceMapStats } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
 import {
   edgeFilter,
@@ -23,19 +23,20 @@ import {
   type LaidOutEdge,
   type LaidOutNode,
 } from '@/lib/service-map'
-import type { TimeRange } from '@/lib/time-range'
+import { rangePresets, type TimeRange } from '@/lib/time-range'
 import { formatDuration } from '@/lib/trace'
 
 type Selection = { type: 'node' | 'edge'; key: string } | null
 
-/** The range a map without one in the URL shows. */
-const defaultRange: TimeRange = { range: '1h' }
-
-/** Services and the calls between them in the time range, from trace spans; a node or call opens its numbers and traces. */
+/**
+ * Services and the calls between them in the time range, from trace spans; a node or call opens its numbers and traces.
+ * Without a range in the URL, the server picks it (the last hour, or less when its maximum range is shorter), and the
+ * page shows the range it mapped.
+ */
 export function ServiceMapPage() {
   const { range: preset, from, to } = useSearch({ from: '/service-map' })
   const range = useMemo<TimeRange>(
-    () => (preset || from || to ? { ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) } : defaultRange),
+    () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
   )
   const navigate = useNavigate({ from: '/service-map' })
@@ -45,15 +46,27 @@ export function ServiceMapPage() {
   const [selected, setSelected] = useState<Selection>(null)
   const [hovered, setHovered] = useState<Selection>(null)
   const layout = useMemo(() => (data ? layoutServiceMap(data) : null), [data])
+  const page = useRef<HTMLDivElement>(null)
+  const isDefault = !range.range && !range.from && !range.to
+  // Traces links cover the range mapped: the server's own when it picked it.
+  const linkRange = useMemo<TimeRange>(() => (isDefault && data ? { from: data.from, to: data.to } : range), [isDefault, data, range])
 
   const reload = () => void queryClient.resetQueries({ queryKey: query.queryKey, exact: true })
   const applyRange = (next: TimeRange) => {
     setSelected(null)
     void navigate({ search: { range: next.range, from: next.from, to: next.to } })
   }
+  // Escape closes the details; focus in them goes back to the map's tab stop.
+  const keyDown = (e: KeyboardEvent) => {
+    // Only from the page itself, not from a popover it opened (in a portal).
+    if (e.key !== 'Escape' || !selected || e.defaultPrevented || !page.current?.contains(e.target as Node)) return
+    const inDetails = page.current?.querySelector('aside')?.contains(document.activeElement) ?? false
+    setSelected(null)
+    if (inDetails) page.current?.querySelector<SVGGElement>('svg [tabindex="0"]')?.focus()
+  }
 
   return (
-    <div className="flex h-svh flex-col gap-4 p-6">
+    <div ref={page} className="flex h-svh flex-col gap-4 p-6" onKeyDown={keyDown}>
       <div className="flex items-start justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Service map</h1>
@@ -69,7 +82,7 @@ export function ServiceMapPage() {
           )}
         </div>
         <div className="flex shrink-0 gap-2">
-          <TimeRangePicker value={range} onChange={applyRange} allTime={false} />
+          <TimeRangePicker value={range} onChange={applyRange} allTime={false} emptyLabel={defaultRangeLabel(data)} />
           <Button variant="outline" size="sm" onClick={reload} disabled={isFetching}>
             <RefreshCw className={isFetching ? 'animate-spin' : undefined} aria-hidden />
             Refresh
@@ -103,11 +116,25 @@ export function ServiceMapPage() {
           )}
         </div>
         {data && selected && (
-          <DetailsPanel map={data} edges={layout!.edges} nodes={layout!.nodes} selection={selected} range={range} onSelect={setSelected} />
+          <DetailsPanel map={data} edges={layout!.edges} nodes={layout!.nodes} selection={selected} range={linkRange} onSelect={setSelected} />
         )}
       </div>
     </div>
   )
+}
+
+/** The picker's label for the range the server picked: its preset, once it has answered with one that long. */
+function defaultRangeLabel(map: ServiceMap | undefined) {
+  const ms = map ? Date.parse(map.to) - Date.parse(map.from) : undefined
+  return rangePresets.find((p) => p.ms === ms)?.label ?? 'Default range'
+}
+
+/** A node's numbers in a few words, for its accessible name. */
+function nodeSummary(node: ServiceMapNode) {
+  const { stats } = node
+  if (stats) return `${stats.requests.toLocaleString()} requests, ${formatPercent(errorRate(stats))} errors, p95 ${formatDuration(stats.p95Ns)}`
+  if (node.truncated) return 'not among the busiest'
+  return node.kind === 'service' ? 'calls out only' : 'no calls in the range'
 }
 
 function MapCanvas({
@@ -151,6 +178,13 @@ function MapCanvas({
   const [active, setActive] = useState<string | null>(null)
   const current = active !== null && order.includes(active) ? active : order[0]
   const elements = useRef(new Map<string, SVGGElement>())
+  // The node with focus; kept when it leaves the page on a refetch that drops it, so focus moves to the first node.
+  const focused = useRef<string | null>(null)
+  useEffect(() => {
+    if (focused.current === null || order.includes(focused.current)) return
+    focused.current = null
+    if (!document.activeElement || document.activeElement === document.body) elements.current.get(order[0])?.focus()
+  }, [order])
   const keyDown = (key: string) => (e: KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
@@ -234,7 +268,7 @@ function MapCanvas({
             }}
             role="button"
             tabIndex={key === current ? 0 : -1}
-            aria-label={`${name} (${kindLabels[node.kind]})`}
+            aria-label={`${name} (${kindLabels[node.kind]}): ${nodeSummary(node)}`}
             aria-pressed={isSelected}
             transform={`translate(${x} ${y})`}
             className={`group cursor-pointer outline-none ${dim(key) ?? ''}`}
@@ -246,10 +280,15 @@ function MapCanvas({
             onMouseEnter={() => onHover(selection)}
             onMouseLeave={() => onHover(null)}
             onFocus={() => {
+              focused.current = key
               setActive(key)
               onHover(selection)
             }}
-            onBlur={() => onHover(null)}
+            onBlur={(e) => {
+              // Not when it was removed (the refetch case above).
+              if (e.currentTarget.isConnected) focused.current = null
+              onHover(null)
+            }}
           >
             <title>{name}</title>
             {/* The keyboard focus ring, just outside the box. */}

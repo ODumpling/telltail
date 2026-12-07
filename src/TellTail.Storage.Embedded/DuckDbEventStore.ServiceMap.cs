@@ -39,8 +39,8 @@ public sealed partial class DuckDbEventStore
         string Attribute(string name)
         {
             var parameter = "attr_" + command.Parameters.Count;
-            command.Parameters.Add(new DuckDBParameter(parameter, dialect.JsonPath([name])));
-            return $"nullif({dialect.JsonValue("attributes", dialect.Parameter(parameter, SqlType.String), SqlType.String)}, '')";
+            command.Parameters.Add(new DuckDBParameter(parameter, dialect.JsonMember(name)));
+            return $"nullif({dialect.JsonMemberString("attributes", dialect.Parameter(parameter, SqlType.String))}, '')";
         }
 
         // Of a client or producer span: what it calls when nothing it calls sends spans (ServiceMapQuery).
@@ -66,9 +66,10 @@ public sealed partial class DuckDbEventStore
                        max(CASE WHEN is_child = 0 THEN 1 ELSE 0 END) OVER w AS parent_found,
                        max(CASE WHEN is_child = 0 THEN service END) OVER w AS parent_service,
                        max(CASE WHEN is_child = 0 THEN kind END) OVER w AS parent_kind,
-                       -- Of a span's children: whether one is a server or consumer span; and their least and greatest
-                       -- service and whether one has none, which tell in the same sort whether one is in another service.
-                       max(CASE WHEN is_child = 1 AND kind IN ({Receiving}) THEN 1 ELSE 0 END) OVER w AS server_child,
+                       -- Of a span's children: whether one makes or answers a call (a client, producer, server or consumer
+                       -- span); and their least and greatest service and whether one has none, which tell in the same sort
+                       -- whether one is in another service.
+                       max(CASE WHEN is_child = 1 AND kind IN ({Receiving}, {Calling}) THEN 1 ELSE 0 END) OVER w AS call_child,
                        min(CASE WHEN is_child = 1 THEN service END) OVER w AS child_service_min,
                        max(CASE WHEN is_child = 1 THEN service END) OVER w AS child_service_max,
                        max(CASE WHEN is_child = 1 AND service IS NULL THEN 1 ELSE 0 END) OVER w AS child_without_service
@@ -95,9 +96,10 @@ public sealed partial class DuckDbEventStore
                     WHEN k.part = 0 THEN CASE WHEN l.is_child = 1 THEN l.parent_found = 0 OR l.parent_service IS DISTINCT FROM l.service
                                                                        OR (l.kind IN ({Receiving}) AND l.parent_kind IN ({Calling}))
                                               ELSE l.parent_id IS NULL END
-                    -- A call to something that sends no spans: a client or producer span without a child entry span (no
-                    -- server or consumer child, and none in another service).
-                    ELSE l.is_child = 0 AND coalesce(l.peer, l.db, l.messaging, l.address) IS NOT NULL AND l.server_child = 0
+                    -- A call to something that sends no spans: a client or producer span none of whose children makes or
+                    -- answers a call or is in another service (internal children in its own service, such as a connection,
+                    -- leave the call standing).
+                    ELSE l.is_child = 0 AND coalesce(l.peer, l.db, l.messaging, l.address) IS NOT NULL AND l.call_child = 0
                          AND NOT coalesce(CASE WHEN l.service IS NULL THEN l.child_service_min IS NOT NULL
                                                ELSE l.child_without_service = 1 OR l.child_service_min <> l.service OR l.child_service_max <> l.service END,
                                           false)

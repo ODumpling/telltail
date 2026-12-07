@@ -43,6 +43,14 @@ public sealed class ClickHouseDialect : ISqlDialect
         _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
     });
 
+    // The member's name itself: the JSON functions take a key as an argument and find the first member of that name, as
+    // JSONExtractRaw does in a path's walk (Raw). A string has nothing for Repair to change, and a column that isn't an
+    // object (or that the parser can't read) has no member ('Null'), where the walk finds nothing ('').
+    public string JsonMember(string key) => key;
+
+    public string JsonMemberString(string column, string member) =>
+        $"if(JSONType({column}, {member}) = 'String', JSONExtractString({column}, {member}), NULL)";
+
     // expression of the raw text at path in column, walked once (a filter at the length limit repeats paths hundreds of
     // times) as tql_r; a value ReadEach read is walked already.
     private static string ReadOnce(string column, string path, Func<string, string> expression) => path switch

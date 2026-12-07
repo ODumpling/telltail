@@ -13,15 +13,20 @@ import {
   type TimeRange,
 } from '@/lib/time-range'
 
-/** Relative presets (incl. all time, unless `allTime` is false) plus an absolute from/to form, in a popover. */
+/**
+ * Relative presets (incl. all time, unless `allTime` is false) plus an absolute from/to form, in a popover. Without a
+ * range, the button says `emptyLabel` (by default, all time).
+ */
 export function TimeRangePicker({
   value,
   onChange,
   allTime = true,
+  emptyLabel,
 }: {
   value: TimeRange
   onChange: (range: TimeRange) => void
   allTime?: boolean
+  emptyLabel?: string
 }) {
   const [open, setOpen] = useState(false)
   const choose = (range: TimeRange) => {
@@ -29,13 +34,14 @@ export function TimeRangePicker({
     setOpen(false)
   }
   const isAll = !value.range && !value.from && !value.to
+  const label = isAll && emptyLabel !== undefined ? emptyLabel : describeTimeRange(value)
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm" aria-label={`Time range: ${describeTimeRange(value)}`}>
+        <Button variant="outline" size="sm" aria-label={`Time range: ${label}`}>
           <Clock aria-hidden />
-          {describeTimeRange(value)}
+          {label}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="flex w-80 flex-col gap-4">

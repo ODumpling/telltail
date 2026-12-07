@@ -22,6 +22,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     {
         var data = await ServiceMapDatasetAsync();
 
+        var since = data.Traces is ClickHouseEventStore ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
         var map = await ServiceMapAsync(data, MapRange);
 
         Assert.False(map.Truncated);
@@ -72,6 +73,8 @@ public abstract partial class StorageConformanceTests<TBackend>
             {
                 clickHouse.ServiceMapSpillBytes = spillBytes;
             }
+
+            await ClickHouseQueryLog.ReportServiceMapAsync(data, since, "the conformance map, then spilling", Ct);
         }
     }
 
@@ -105,6 +108,50 @@ public abstract partial class StorageConformanceTests<TBackend>
         // Shop's root and the server span of its call to itself.
         Assert.Equal(
             ["service:shop 2", "service:loner 1", "service:payments 1"],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
+    }
+
+    [Fact]
+    public async Task The_service_map_counts_nested_client_spans_once_and_names_calls_by_string_attributes_only()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                // A database client span inside another (an SDK's span around the driver's): one call.
+                Span(TraceC, "0000000000000001", T0.AddSeconds(10), 100, service: "shop", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceC, "0000000000000002", T0.AddSeconds(10), 50, parent: "0000000000000001", service: "shop", kind: SpanKinds.Client), ("db.system", "mssql")),
+                WithAttributes(Span(TraceC, "0000000000000003", T0.AddSeconds(10), 40, parent: "0000000000000002", service: "shop", kind: SpanKinds.Client), ("db.system", "mssql")),
+                // A client span naming orders around one that orders answers: one call, counted by orders' server span.
+                Span(TraceD, "0000000000000004", T0.AddSeconds(11), 100, service: "web", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceD, "0000000000000005", T0.AddSeconds(11), 60, parent: "0000000000000004", service: "web", kind: SpanKinds.Client), ("peer.service", "orders")),
+            },
+            new[]
+            {
+                WithAttributes(Span(TraceD, "0000000000000006", T0.AddSeconds(11), 50, parent: "0000000000000005", service: "web", kind: SpanKinds.Client), ("server.address", "orders.internal")),
+                Span(TraceD, "0000000000000007", T0.AddSeconds(11), 40, parent: "0000000000000006", service: "orders", kind: SpanKinds.Server),
+                // Attributes that aren't strings name nothing: the first string one does, with its escapes read.
+                Span(TraceE, "0000000000000008", T0.AddSeconds(12), 100, service: "api", kind: SpanKinds.Server),
+                Span(TraceE, "0000000000000009", T0.AddSeconds(12), 30, parent: "0000000000000008", service: "api", kind: SpanKinds.Client) with
+                {
+                    Attributes = new Dictionary<string, JsonElement>
+                    {
+                        ["peer.service"] = JsonSerializer.SerializeToElement(5),
+                        ["db.system.name"] = JsonSerializer.SerializeToElement(true),
+                        ["db.system"] = JsonSerializer.SerializeToElement(new[] { "mysql" }),
+                        ["messaging.system"] = JsonSerializer.SerializeToElement(new { kafka = "kafka" }),
+                        ["server.address"] = JsonSerializer.SerializeToElement("api \"é\" ☃"),
+                    },
+                },
+            });
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.Equal(
+            ["shop -> database:mssql 1 40", "api -> external:api \"é\" ☃ 1 30", "web -> service:orders 1 40"],
+            map.Edges.Select(e => $"{e.Source} -> {e.TargetKind}:{e.Target} {e.Stats.Requests} {e.Stats.P50Ns / 1e6}"));
+        Assert.Equal(
+            ["database:mssql 1", "external:api \"é\" ☃ 1", "service:api 1", "service:orders 1", "service:shop 1", "service:web 1"],
             map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
     }
 
@@ -160,9 +207,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         var map = await ServiceMapAsync(data, MapRange);
 
         Assert.True(map.Truncated);
-        // The busiest edge and node, and the edge's other end without numbers.
+        // The busiest edge and node, and the edge's other end: the next busiest node, which the store returns past the
+        // limit, so with its numbers (ServiceMapTests covers an end without them).
         Assert.Equal([("frontend", "checkout")], map.Edges.Select(e => (e.Source, e.Target)));
-        Assert.Equal([("checkout", true, false), ("frontend", false, true)], map.Nodes.Select(n => (n.Name, n.Stats is not null, n.Truncated)));
+        Assert.Equal([("checkout", true, false), ("frontend", true, false)], map.Nodes.Select(n => (n.Name, n.Stats is not null, n.Truncated)));
 
         // No from: the hour before to (or now).
         var hour = await ServiceMapAsync(data, $"to={Uri.EscapeDataString(T0.AddHours(1).ToString("O"))}");

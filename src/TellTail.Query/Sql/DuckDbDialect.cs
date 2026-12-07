@@ -30,6 +30,11 @@ public sealed class DuckDbDialect : ISqlDialect
         };
     }
 
+    // A JSON Pointer to the member: JsonValue reads any path in one step already.
+    public string JsonMember(string key) => JsonPath([key]);
+
+    public string JsonMemberString(string column, string member) => JsonValue(column, member, SqlType.String);
+
     public string MapValue(string column, string key) => $"map_extract_value({column}, {key})";
 
     public string JsonIsNull(string column, string path) => $"coalesce(json_type({column}, {path}), 'NULL') = 'NULL'";

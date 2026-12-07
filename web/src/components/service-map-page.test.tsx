@@ -36,21 +36,74 @@ const mapUrls = (fetchMock: ReturnType<typeof stubApi>) =>
   fetchMock.mock.calls.map(([input]) => String(input)).filter((u) => u.startsWith('/api/traces/service-map?')).map((u) => new URL(u, 'http://localhost'))
 
 describe('Service map page', () => {
-  it('draws services and calls for the last hour by default', async () => {
+  it('draws services and calls for the range the server picks by default', async () => {
     const fetchMock = stubApi(() => Response.json(map))
 
     renderApp('/service-map')
 
     const canvas = await screen.findByRole('group', { name: 'Service map' })
-    expect(within(canvas).getByRole('button', { name: 'checkout (Service)' })).toHaveTextContent('2.00/s · 1.0% err · p95 180 ms')
-    expect(within(canvas).getByRole('button', { name: 'postgresql (Database)' })).toHaveTextContent('1.00/s · 0% err · p95 5.00 ms')
-    expect(within(canvas).getByRole('button', { name: 'frontend (Service)' })).toHaveTextContent('Calls out only')
+    expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toHaveTextContent('2.00/s · 1.0% err · p95 180 ms')
+    expect(within(canvas).getByRole('button', { name: /^postgresql \(Database\)/ })).toHaveTextContent('1.00/s · 0% err · p95 5.00 ms')
+    expect(within(canvas).getByRole('button', { name: /^frontend \(Service\)/ })).toHaveTextContent('Calls out only')
     expect(within(canvas).getByRole('button', { name: 'Calls from frontend to checkout' })).toBeInTheDocument()
+    // A node's name says its numbers too.
+    expect(within(canvas).getByRole('button', { name: 'checkout (Service): 7,200 requests, 1.0% errors, p95 180 ms' })).toBeInTheDocument()
+    expect(within(canvas).getByRole('button', { name: 'frontend (Service): calls out only' })).toBeInTheDocument()
 
+    // No bounds sent: the server's default (an hour, or its maximum range when shorter), named once it answers.
     const url = mapUrls(fetchMock).at(-1)!
-    expect(Date.parse(url.searchParams.get('to')!) - Date.parse(url.searchParams.get('from')!)).toBe(60 * 60_000)
+    expect([url.searchParams.has('from'), url.searchParams.has('to')]).toEqual([false, false])
     expect(screen.getByRole('button', { name: 'Time range: Last hour' })).toBeInTheDocument()
     expect(screen.getByRole('navigation', { name: 'Main' })).toHaveTextContent('Service map')
+  })
+
+  it('shows a shorter range the server picked, and links traces to it', async () => {
+    const short = { ...map, from: '2026-12-03T12:30:00Z' }
+    stubApi(() => Response.json(short))
+    const user = userEvent.setup()
+    const { router } = renderApp('/service-map')
+
+    await user.click(await screen.findByRole('button', { name: /^checkout \(Service\)/ }))
+
+    expect(screen.getByRole('button', { name: 'Time range: Default range' })).toBeInTheDocument()
+    expect(screen.getByText(/^Spans starting/)).toHaveTextContent(
+      `Spans starting ${new Date(short.from).toLocaleString()} to ${new Date(short.to).toLocaleString()}`,
+    )
+    await user.click(screen.getByRole('link', { name: 'View traces' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/traces'))
+    expect(router.state.location.search).toMatchObject({ from: short.from, to: short.to })
+  })
+
+  it('closes the details with Escape, returning focus to the map', async () => {
+    stubApi(() => Response.json(map))
+    const user = userEvent.setup()
+    renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+
+    await user.click(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ }))
+    const details = screen.getByRole('complementary', { name: 'Details' })
+    within(details).getByRole('button', { name: 'Close details' }).focus()
+    await user.keyboard('{Escape}')
+
+    expect(screen.queryByRole('complementary', { name: 'Details' })).toBeNull()
+    expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toHaveFocus()
+  })
+
+  it('moves focus to the first node when a refetch drops the focused one', async () => {
+    let body = map
+    stubApi(() => Response.json(body))
+    const user = userEvent.setup()
+    const { queryClient } = renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+    within(canvas).getByRole('button', { name: /^frontend \(Service\)/ }).focus()
+    await user.keyboard('{End}')
+    expect(within(canvas).getByRole('button', { name: /^postgresql \(Database\)/ })).toHaveFocus()
+
+    body = { ...map, nodes: map.nodes.filter((n) => n.name !== 'postgresql'), edges: map.edges.slice(0, 1) }
+    await queryClient.refetchQueries({ queryKey: ['traces', 'service-map'] })
+
+    await waitFor(() => expect(within(canvas).queryByRole('button', { name: /^postgresql/ })).toBeNull())
+    expect(within(canvas).getByRole('button', { name: /^frontend \(Service\)/ })).toHaveFocus()
   })
 
   it('shows a node’s numbers and links to its traces in the same range', async () => {
@@ -58,7 +111,7 @@ describe('Service map page', () => {
     const user = userEvent.setup()
     const { router } = renderApp('/service-map?range=24h')
 
-    await user.click(await screen.findByRole('button', { name: 'checkout (Service)' }))
+    await user.click(await screen.findByRole('button', { name: /^checkout \(Service\)/ }))
 
     const details = screen.getByRole('complementary', { name: 'Details' })
     expect(within(details).getByRole('heading', { name: 'checkout' })).toBeInTheDocument()
@@ -101,7 +154,9 @@ describe('Service map page', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/traces'))
     expect(router.state.location.search).toMatchObject({
       filter: "@Service = 'checkout' and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql')",
-      range: '1h',
+      // The range the server mapped, as it picked it.
+      from: map.from,
+      to: map.to,
     })
   })
 
@@ -127,21 +182,21 @@ describe('Service map page', () => {
     const user = userEvent.setup()
     renderApp('/service-map')
     const canvas = await screen.findByRole('group', { name: 'Service map' })
-    const node = (name: string) => within(canvas).getByRole('button', { name })
+    const node = (name: RegExp) => within(canvas).getByRole('button', { name })
 
     // Reading order: frontend, then checkout, then postgresql; calls are reached from the details instead.
-    expect(within(canvas).getAllByRole('button').filter((b) => b.getAttribute('tabindex') === '0')).toEqual([node('frontend (Service)')])
+    expect(within(canvas).getAllByRole('button').filter((b) => b.getAttribute('tabindex') === '0')).toEqual([node(/^frontend \(Service\)/)])
     expect(within(canvas).getByRole('button', { name: 'Calls from frontend to checkout' })).toHaveAttribute('tabindex', '-1')
-    node('frontend (Service)').focus()
+    node(/^frontend \(Service\)/).focus()
 
     await user.keyboard('{ArrowRight}')
-    expect(node('checkout (Service)')).toHaveFocus()
-    expect(node('checkout (Service)')).toHaveAttribute('tabindex', '0')
-    expect(node('frontend (Service)')).toHaveAttribute('tabindex', '-1')
+    expect(node(/^checkout \(Service\)/)).toHaveFocus()
+    expect(node(/^checkout \(Service\)/)).toHaveAttribute('tabindex', '0')
+    expect(node(/^frontend \(Service\)/)).toHaveAttribute('tabindex', '-1')
     await user.keyboard('{End}')
-    expect(node('postgresql (Database)')).toHaveFocus()
+    expect(node(/^postgresql \(Database\)/)).toHaveFocus()
     await user.keyboard('{ArrowDown}')
-    expect(node('postgresql (Database)')).toHaveFocus()
+    expect(node(/^postgresql \(Database\)/)).toHaveFocus()
     await user.keyboard('{Home}{ArrowRight}{Enter}')
 
     const details = screen.getByRole('complementary', { name: 'Details' })
@@ -149,7 +204,7 @@ describe('Service map page', () => {
     await user.click(within(details).getByRole('button', { name: /postgresql/ }))
     expect(within(details).getByRole('heading', { name: 'checkout → postgresql' })).toBeInTheDocument()
     // A visible ring when focused from the keyboard.
-    expect(node('checkout (Service)').querySelector('rect')).toHaveClass('group-focus-visible:block')
+    expect(node(/^checkout \(Service\)/).querySelector('rect')).toHaveClass('group-focus-visible:block')
   })
 
   it('says when a node was left out by the limit, and shows the range mapped', async () => {
@@ -164,9 +219,9 @@ describe('Service map page', () => {
     expect(screen.getByText(/^Spans starting/)).toHaveTextContent(
       `Spans starting ${new Date(map.from).toLocaleString()} to ${new Date(map.to).toLocaleString()}`,
     )
-    expect(within(canvas).getByRole('button', { name: 'frontend (Service)' })).toHaveTextContent('Not among the busiest')
+    expect(within(canvas).getByRole('button', { name: /^frontend \(Service\)/ })).toHaveTextContent('Not among the busiest')
 
-    await user.click(within(canvas).getByRole('button', { name: 'frontend (Service)' }))
+    await user.click(within(canvas).getByRole('button', { name: /^frontend \(Service\)/ }))
     expect(screen.getByRole('complementary', { name: 'Details' })).toHaveTextContent('Not among the busiest nodes; stats omitted.')
   })
 

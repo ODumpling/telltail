@@ -15,8 +15,11 @@ namespace TellTail.Core.Traces;
 /// the server span's).
 /// </para>
 /// <para>
-/// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span with no child entry span stored (none in
-/// another service, and no server or consumer child) is a call to something that sends no spans, named by the first
+/// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span none of whose stored children makes or
+/// answers a call (a client, producer, server or consumer span) or belongs to another service is a call to something
+/// that sends no spans: only internal (or unspecified) children in its own service, such as a connection or DNS
+/// lookup, leave the call standing, and of nested client spans only the innermost counts. (A client span under an
+/// internal span under a client span, such as a retry, still counts twice.) It is named by the first
 /// string attribute it has of <c>peer.service</c> (a
 /// <see cref="ServiceMapNodeKinds.Service"/>), <c>db.system.name</c> or <c>db.system</c> (a
 /// <see cref="ServiceMapNodeKinds.Database"/>), <c>messaging.system</c> (<see cref="ServiceMapNodeKinds.Messaging"/>),
@@ -97,13 +100,15 @@ public sealed record ServiceMap(IReadOnlyList<ServiceMapNode> Nodes, IReadOnlyLi
     /// <paramref name="edges"/> (busiest first), truncated when either has more; plus, after the nodes, one without
     /// <see cref="ServiceMapNode.Stats"/> for every end of a kept edge that isn't among them: a service that only called
     /// others in the range, or, when there are more nodes than the limit, possibly a node the limit left out
-    /// (<see cref="ServiceMapNode.Truncated"/>; the stores return one node past the limit, so which isn't known).
+    /// (<see cref="ServiceMapNode.Truncated"/>; the stores return one node past the limit, so which isn't known). An end
+    /// that is one of the nodes past the limit is added with its numbers.
     /// </summary>
     public static ServiceMap Create(IReadOnlyList<ServiceMapNode> nodes, IReadOnlyList<ServiceMapEdge> edges, int limit)
     {
         var keptEdges = edges.Take(limit).ToList();
         var all = nodes.Take(limit).ToList();
         var nodesTruncated = nodes.Count > limit;
+        var past = nodes.Skip(limit).ToDictionary(n => (n.Kind, n.Name));
         var known = all.Select(n => (n.Kind, n.Name)).ToHashSet();
         foreach (var edge in keptEdges)
         {
@@ -111,7 +116,7 @@ public sealed record ServiceMap(IReadOnlyList<ServiceMapNode> Nodes, IReadOnlyLi
             {
                 if (known.Add((kind, name)))
                 {
-                    all.Add(new ServiceMapNode(name, kind, null, nodesTruncated));
+                    all.Add(past.GetValueOrDefault((kind, name)) ?? new ServiceMapNode(name, kind, null, nodesTruncated));
                 }
             }
         }
