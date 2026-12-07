@@ -5,7 +5,7 @@ import { Activity, Bell, Layers, LayoutDashboard, ListTree, LogOut, Network, Scr
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { authStateQuery, logout, versionQuery } from '@/lib/api'
-import { hasRole } from '@/lib/auth'
+import { hasRole, signedOut } from '@/lib/auth'
 import { useWorkspace } from '@/lib/workspaces'
 
 type NavItem = { to: string; label: string; icon: LucideIcon }
@@ -114,6 +114,8 @@ function SignedInUser() {
       setFailed(true)
       return
     }
+    // Not signed straight back in by the login page's automatic Windows sign-in.
+    signedOut.set(true)
     // Cached data is dropped at the next sign-in; clearing it now would make the page refetch (and 401) before it unmounts.
     queryClient.setQueryData(authStateQuery.queryKey, { ...data, user: null })
     await navigate({ to: '/login' })

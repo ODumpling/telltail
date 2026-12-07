@@ -1,6 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
@@ -65,13 +64,11 @@ public static class SamlAuthentication
     internal const int MaxRedirectLength = 512;
 
     /// <summary>
-    /// SAML sign-in's own rate limit (per client IP), apart from password login's: starting sign-in and the assertion
+    /// SAML sign-in's own rate limit (<see cref="ExternalSignIn.ClientLimit"/>), apart from password login's: starting sign-in and the assertion
     /// consumer each take one of <c>3 × Auth:LoginAttemptsPerMinute</c> a minute.
     /// </summary>
     internal const string RateLimit = "Saml";
 
-    /// <summary>Where a browser over <see cref="RateLimit"/> is sent: the login page says to try again shortly.</summary>
-    internal const string BusyRedirect = "/login?error=busy";
 
     /// <summary>External login provider of users linked to the identity provider <paramref name="entityId"/>.</summary>
     public static string LoginProvider(string entityId) => $"saml:{entityId}";
@@ -100,7 +97,7 @@ public static class SamlAuthentication
 
         var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
         var perMinute = 3 * Math.Max(1, auth.LoginAttemptsPerMinute);
-        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new SignInRateLimit(perMinute)));
+        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new ExternalSignIn.BrowserRateLimit(RateLimit, perMinute)));
     }
 
     /// <summary>
@@ -344,26 +341,6 @@ public static class SamlAuthentication
             httpContext.Response.Headers.Location = location;
             return Task.CompletedTask;
         }
-    }
-
-    /// <summary>
-    /// <see cref="RateLimit"/>: a fixed window per client IP, partitioned apart from password login (each policy keeps its
-    /// own), so neither can use up the other. Over it, the browser, which got here by a navigation or the identity
-    /// provider's form post, is sent to the login page to say so rather than shown a bare 429.
-    /// </summary>
-    private sealed class SignInRateLimit(int perMinute) : IRateLimiterPolicy<string>
-    {
-        public Func<OnRejectedContext, CancellationToken, ValueTask>? OnRejected { get; } = (context, _) =>
-        {
-            NoStore(context.HttpContext);
-            context.HttpContext.Response.StatusCode = StatusCodes.Status303SeeOther;
-            context.HttpContext.Response.Headers.Location = BusyRedirect;
-            return ValueTask.CompletedTask;
-        };
-
-        public RateLimitPartition<string> GetPartition(HttpContext httpContext) => RateLimitPartition.GetFixedWindowLimiter(
-            httpContext.Connection.RemoteIpAddress?.ToString() ?? "",
-            _ => new FixedWindowRateLimiterOptions { PermitLimit = perMinute, Window = TimeSpan.FromMinutes(1) });
     }
 
     /// <summary>At startup, logs the settings that work but are risky.</summary>

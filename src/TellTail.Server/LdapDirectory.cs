@@ -24,6 +24,15 @@ public interface ILdapDirectory
     /// </summary>
     Task<LdapResult> AuthenticateAsync(
         string userName, string password, Func<string, CancellationToken, Task<bool>> mayBind, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Finds the one entry <paramref name="filter"/> matches under <see cref="LdapOptions.SearchBase"/> (bound as the
+    /// service account; <c>{0}</c>, <c>{1}</c>, ... are <paramref name="values"/>, escaped) and reads its groups, without
+    /// binding as it: for a user another sign-in (Windows) already authenticated. The outcome is
+    /// <see cref="LdapOutcome.Success"/> with the entry, <see cref="LdapOutcome.UnknownUser"/>,
+    /// <see cref="LdapOutcome.Ambiguous"/> or <see cref="LdapOutcome.Unavailable"/>.
+    /// </summary>
+    Task<LdapResult> FindAsync(string filter, string[] values, CancellationToken cancellationToken);
 }
 
 public enum LdapOutcome
@@ -68,11 +77,14 @@ public enum LdapOutcome
 /// (<c>objectGUID:</c>, <c>entryUUID:</c>), else the normalized DN (<c>dn:</c>); it keys the user's link.
 /// <see cref="UserName"/> is the first value of <see cref="LdapOptions.UserNameAttribute"/>, trimmed (a new user's name);
 /// <see cref="UserNameValues"/> are all its values as the directory holds them (linking needs exactly one).
-/// <see cref="Groups"/> are group DNs.
+/// <see cref="Groups"/> are group DNs. <see cref="Sid"/> is Active Directory's <c>objectSid</c> (<c>S-1-5-21-...</c>),
+/// when the entry has one: Windows sign-in binds a Windows account to its entry by it.
 /// </summary>
 public sealed record LdapEntry(string DistinguishedName, string Id, string? UserName, string? Email, IReadOnlyList<string> Groups)
 {
     public IReadOnlyList<string> UserNameValues { get; init; } = UserName is null ? [] : [UserName];
+
+    public string? Sid { get; init; }
 }
 
 /// <summary>
@@ -119,6 +131,18 @@ internal sealed class LdapDirectory : ILdapDirectory
             throw new ArgumentException("A password holding a NUL character would bind anonymously.", nameof(password));
         }
 
+        return await RunAsync(token => CallAsync(Options.UserFilter, [userName], password, mayBind, token), cancellationToken);
+    }
+
+    public Task<LdapResult> FindAsync(string filter, string[] values, CancellationToken cancellationToken) =>
+        RunAsync(token => CallAsync(filter, values, password: null, mayBind: null, token), cancellationToken);
+
+    /// <summary>
+    /// Runs one directory call on a thread-pool thread, within <see cref="LdapOptions.MaxConcurrentSignIns"/> and
+    /// <see cref="LdapOptions.SignInTimeout"/> (else <see cref="LdapOutcome.Unavailable"/>).
+    /// </summary>
+    private async Task<LdapResult> RunAsync(Func<CancellationToken, Task<LdapResult>> call, CancellationToken cancellationToken)
+    {
         if (!_signIns.Wait(0, CancellationToken.None))
         {
             _logger.LogWarning(
@@ -139,7 +163,7 @@ internal sealed class LdapDirectory : ILdapDirectory
                 // Released when the directory call really ends, not when the request stops waiting for it.
                 try
                 {
-                    return await SignInAsync(userName, password, mayBind, token);
+                    return await call(token);
                 }
                 finally
                 {
@@ -262,10 +286,16 @@ internal sealed class LdapDirectory : ILdapDirectory
         return connection;
     }
 
-    private async Task<LdapResult> SignInAsync(
-        string userName, string password, Func<string, CancellationToken, Task<bool>> mayBind, CancellationToken cancellationToken)
+    /// <summary>
+    /// Finds the one entry <paramref name="filter"/> (filled with <paramref name="values"/>; the first also stands in for
+    /// the user name in the group filter) matches and reads its groups; then, given a <paramref name="password"/>, asks
+    /// <paramref name="mayBind"/> and binds as the entry with it. Without one (a lookup), it never binds as the entry.
+    /// </summary>
+    private async Task<LdapResult> CallAsync(
+        string filter, string[] values, string? password, Func<string, CancellationToken, Task<bool>>? mayBind, CancellationToken cancellationToken)
     {
         var o = Options;
+        var userName = values is [var typed, ..] ? typed : "";
         var step = "connect";
         try
         {
@@ -301,7 +331,7 @@ internal sealed class LdapDirectory : ILdapDirectory
 
             cancellationToken.ThrowIfCancellationRequested();
             step = "search for the user";
-            var (found, outcome) = FindUser(connection, o, userName);
+            var (found, outcome) = FindUser(connection, o, LdapFilter.Format(filter, values));
             if (found is null)
             {
                 return new LdapResult(outcome);
@@ -320,6 +350,12 @@ internal sealed class LdapDirectory : ILdapDirectory
             {
                 step = "search for the user's groups";
                 groups = FindGroups(connection, o, found.DistinguishedName, name ?? userName);
+            }
+
+            var entry = new LdapEntry(found.DistinguishedName, id, name, Single(found, o.EmailAttribute), groups) { UserNameValues = names, Sid = SidOf(found) };
+            if (password is null || mayBind is null)
+            {
+                return LdapResult.Succeeded(entry);
             }
 
             // Whichever of the entry's names was typed, a disabled or locked-out user's password is never sent to the
@@ -350,8 +386,7 @@ internal sealed class LdapDirectory : ILdapDirectory
                 return new LdapResult(failure, Id: id);
             }
 
-            return LdapResult.Succeeded(
-                new LdapEntry(found.DistinguishedName, id, name, Single(found, o.EmailAttribute), groups) { UserNameValues = names });
+            return LdapResult.Succeeded(entry);
         }
         catch (OperationCanceledException)
         {
@@ -406,15 +441,15 @@ internal sealed class LdapDirectory : ILdapDirectory
         }
     }
 
-    private static (SearchResultEntry? Entry, LdapOutcome Outcome) FindUser(LdapConnection connection, LdapOptions o, string userName)
+    private static (SearchResultEntry? Entry, LdapOutcome Outcome) FindUser(LdapConnection connection, LdapOptions o, string filter)
     {
-        List<string> attributes = ["objectGUID", "entryUUID", o.UserNameAttribute, o.EmailAttribute];
+        List<string> attributes = ["objectGUID", "entryUUID", "objectSid", o.UserNameAttribute, o.EmailAttribute];
         if (string.IsNullOrEmpty(o.GroupSearchBase))
         {
             attributes.Add(o.MemberOfAttribute);
         }
 
-        var request = new SearchRequest(o.SearchBase, LdapFilter.Format(o.UserFilter, userName), SearchScope.Subtree, [.. attributes])
+        var request = new SearchRequest(o.SearchBase, filter, SearchScope.Subtree, [.. attributes])
         {
             SizeLimit = 2,
             TimeLimit = TimeLimitOf(o),
@@ -473,6 +508,10 @@ internal sealed class LdapDirectory : ILdapDirectory
             ? $"entryUUID:{uuid.ToLowerInvariant()}"
             : $"dn:{LdapFilter.NormalizeDn(entry.DistinguishedName)}";
     }
+
+    /// <summary>The entry's <c>objectSid</c> (Active Directory), as text; null when it has none, or several, or a malformed one.</summary>
+    private static string? SidOf(SearchResultEntry entry) =>
+        entry.Attributes["objectSid"]?.GetValues(typeof(byte[])) is [byte[] sid] ? SecurityIdentifiers.FromBinary(sid) : null;
 
     private static string? Single(SearchResultEntry entry, string attribute) =>
         Strings(entry, attribute) is [var value, ..] && !string.IsNullOrWhiteSpace(value) ? value.Trim() : null;
@@ -585,6 +624,17 @@ public static class LdapFilter
     /// </summary>
     public static string NormalizeDn(string dn) =>
         string.Join(',', RdnParts(dn).Select(p => $"{p.Type}={EscapeDnValue(Decode(p.Value))}")).ToLowerInvariant();
+
+    /// <summary>
+    /// The DNS domain a DN's <c>DC=</c> parts spell (<c>CN=alice,OU=Staff,DC=corp,DC=example,DC=com</c> →
+    /// <c>corp.example.com</c>, as written), or null when it has none.
+    /// </summary>
+    public static string? DnsDomainOf(string dn)
+    {
+        var labels = RdnParts(dn).Where(p => p.Type.Equals("dc", StringComparison.OrdinalIgnoreCase)).Select(p => Decode(p.Value)).ToList();
+        // A label holding a dot once unescaped (DC=corp\2Eexample) would spell a domain its parts don't: none, failing closed.
+        return labels.Count == 0 || labels.Any(l => l.Length == 0 || l.Contains('.', StringComparison.Ordinal)) ? null : string.Join('.', labels);
+    }
 
     /// <summary>The RDNs of <paramref name="dn"/> as (type, value), split on unescaped <c>,</c> and the first unescaped <c>=</c>.</summary>
     private static List<(string Type, string Value)> RdnParts(string dn)
