@@ -26,6 +26,8 @@ public static partial class AlertTemplate
         ("group.name", "The group in words (@Service = checkout); empty for an ungrouped rule"),
         ("value", "The evaluated value (no value if none); empty for a test"),
         ("threshold", "The rule's threshold"),
+        ("expected", "An anomaly rule: the value its baseline expected (120); empty otherwise"),
+        ("band", "An anomaly rule: the usual range around the expected value (95 to 145); empty otherwise"),
         ("condition", "The condition in words (count(*) > 3 in 1m)"),
         ("window", "The rule's window (1m)"),
         ("firingSince", "When the firing started (2026-12-03 12:00:00 UTC); empty for a test"),
@@ -45,6 +47,7 @@ public static partial class AlertTemplate
         "{{status}}: {{title}}\n" +
         "Value: {{value}}\n" +
         "Condition: {{condition}}\n" +
+        "Expected: {{expected}} (usual range {{band}})\n" +
         "Group: {{group.name}}\n" +
         "Firing since: {{firingSince}}\n" +
         "Signals: {{signals}}\n" +
@@ -159,6 +162,8 @@ public static partial class AlertTemplate
             "group.name" => m.Group ?? "",
             "value" => m.Value ?? "",
             "threshold" => n.Rule.Threshold.ToString(CultureInfo.InvariantCulture),
+            "expected" => m.Expected ?? "",
+            "band" => m.Band ?? "",
             "condition" => m.Condition,
             "window" => m.Window,
             "firingSince" => m.Kind == AlertNotificationKind.Test ? "" : m.FiringSince ?? "",

@@ -134,7 +134,8 @@
     "title": "Checkout <errors> & timeouts",
     "query": "select avg(Elapsed) where Elapsed > 100 group by @Service, Region",
     "condition": "avg(Elapsed) >= 250 in 5m",
-    "signals": []
+    "signals": [],
+    "anomaly": null
   },
   "group": {
     "id": "00ecebf90e23c362166bcde38a0f4bd0",
@@ -146,6 +147,7 @@
     "shortened": []
   },
   "value": null,
+  "expected": null,
   "operator": ">=",
   "threshold": 250,
   "window": "5m",

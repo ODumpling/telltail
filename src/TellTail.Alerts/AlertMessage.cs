@@ -21,6 +21,10 @@ namespace TellTail.Alerts;
 /// null if none.
 /// </param>
 /// <param name="Group">The group of a grouped rule, in words (<c>@Service = checkout</c>); null for an ungrouped rule.</param>
+/// <param name="Expected">
+/// An anomaly rule: the value its baseline expected (<c>120</c>); null for a threshold rule, a test, or a series still learning.
+/// </param>
+/// <param name="Band">An anomaly rule: the usual range around <paramref name="Expected"/> (<c>95 to 145</c>); null with it.</param>
 public sealed record AlertMessage(
     AlertNotification Notification,
     string Title,
@@ -35,7 +39,9 @@ public sealed record AlertMessage(
     string Query,
     string? Link,
     string? Signals = null,
-    string? Group = null)
+    string? Group = null,
+    string? Expected = null,
+    string? Band = null)
 {
     public AlertNotificationKind Kind => Notification.Kind;
 
@@ -46,11 +52,14 @@ public sealed record AlertMessage(
         var valueName = ValueNameOf(rule.Query, n.Computed);
         var condition = AlertCondition.Describe(rule, valueName);
         var value = n.Kind == AlertNotificationKind.Test ? null : n.Value?.ToString(CultureInfo.InvariantCulture) ?? "no value";
+        var band = n.Kind == AlertNotificationKind.Test ? null : n.Band;
+        var expected = band is null ? null : AlertCondition.Number(band.Expected);
+        var measured = expected is null ? $"{valueName} = {value} ({condition})" : $"{valueName} = {value}, expected {expected} ({condition})";
         var (status, summary) = n.Kind switch
         {
             AlertNotificationKind.Firing => (n.Reminder ? "Still firing" : "Firing",
-                $"[FIRING] {title}: {valueName} = {value} ({condition}){(n.Reminder ? ", still firing" : "")}"),
-            AlertNotificationKind.Resolved => ("Resolved", $"[RESOLVED] {title}: {valueName} = {value} ({condition})"),
+                $"[FIRING] {title}: {measured}{(n.Reminder ? ", still firing" : "")}"),
+            AlertNotificationKind.Resolved => ("Resolved", $"[RESOLVED] {title}: {measured}"),
             _ => ("Test", $"[TEST] {rule.Title}: test notification from TellTail"),
         };
         return new AlertMessage(
@@ -60,7 +69,9 @@ public sealed record AlertMessage(
                 ? MetricsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, n.Group)
                 : EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)], n.Group, n.Computed),
             SignalFilter.Describe(rule.Signals),
-            n.Group?.Name);
+            n.Group?.Name,
+            expected,
+            band is null ? null : $"{AlertCondition.Number(band.Lower)} to {AlertCondition.Number(band.Upper)}");
     }
 
     /// <summary><c>2026-12-03 12:00:00 UTC</c>.</summary>

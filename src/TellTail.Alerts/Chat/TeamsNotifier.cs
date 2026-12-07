@@ -33,6 +33,11 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
             facts.Add(Fact("Value", Escape($"{m.ValueName} = {value}")));
         }
 
+        if (m.Expected is { } expected)
+        {
+            facts.Add(Fact("Expected", Escape($"{expected} (usual range {m.Band})")));
+        }
+
         facts.Add(Fact("Condition", Escape(m.Condition)));
         facts.Add(Fact("Time", m.At));
         if (m.FiringSince is { } since && m.Kind != AlertNotificationKind.Test)

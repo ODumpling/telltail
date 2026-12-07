@@ -105,10 +105,12 @@
     "title": "Checkout <errors> & timeouts",
     "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
     "condition": "avg(Elapsed) >= 250 in 5m",
-    "signals": []
+    "signals": [],
+    "anomaly": null
   },
   "group": null,
   "value": null,
+  "expected": null,
   "operator": ">=",
   "threshold": 250,
   "window": "5m",

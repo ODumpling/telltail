@@ -152,10 +152,12 @@
         "group": "Service",
         "filter": "@Service = 'web'"
       }
-    ]
+    ],
+    "anomaly": null
   },
   "group": null,
   "value": 312.5,
+  "expected": null,
   "operator": ">=",
   "threshold": 250,
   "window": "5m",

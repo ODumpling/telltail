@@ -1,4 +1,8 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using TellTail.Alerts.Anomaly;
+using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Computed;
@@ -9,7 +13,8 @@ namespace TellTail.Alerts;
 
 /// <summary>
 /// A rule as submitted for create or update; every field is required except the channels, the signals and muted.
-/// <c>SignalIds</c>: signals that narrow the query (<see cref="SignalFilter.Combine"/>).
+/// <c>SignalIds</c>: signals that narrow the query (<see cref="SignalFilter.Combine"/>). <c>Anomaly</c>: judge the value
+/// against a learned baseline instead of a threshold (<c>Operator</c> and <c>Threshold</c> may then be left out).
 /// </summary>
 public sealed record AlertRuleInput(
     string? Title,
@@ -21,7 +26,16 @@ public sealed record AlertRuleInput(
     string? SuppressFor,
     bool? Muted,
     int[]? ChannelIds,
-    int[]? SignalIds = null);
+    int[]? SignalIds = null,
+    AlertAnomalyInput? Anomaly = null);
+
+/// <summary>
+/// An anomaly condition: fire when the value is more than <c>Sensitivity</c> (N, default 3) times the usual spread from
+/// what the rule's baseline expects, in <c>Direction</c> (<c>both</c>, the default, <c>above</c> or <c>below</c>), and
+/// by at least <c>MinDeviation</c> (default 0); learning (never firing) until the baseline has <c>MinHistory</c>
+/// (default 7d, or the lookback if shorter).
+/// </summary>
+public sealed record AlertAnomalyInput(double? Sensitivity = null, string? Direction = null, string? MinHistory = null, double? MinDeviation = null);
 
 /// <summary>
 /// Field errors for an <see cref="AlertRuleInput"/>; <c>QuerySpan</c> locates a query error. <c>Conflict</c>: the input
@@ -31,7 +45,8 @@ public sealed record AlertRuleInput(
 public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan, bool Conflict = false);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
-public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
+public sealed class AlertRuleService(
+    MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits)
 {
     /// <summary>Most channels per rule.</summary>
     public const int MaxChannels = 20;
@@ -41,6 +56,20 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     public static readonly TimeSpan MinInterval = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan MaxInterval = TimeSpan.FromDays(1);
     public static readonly TimeSpan MaxSuppress = TimeSpan.FromDays(30);
+
+    /// <summary>An anomaly rule's window: 1m to 1h (its baseline has hourly slots, each learned from window-wide values).</summary>
+    public static readonly TimeSpan MinAnomalyWindow = TimeSpan.FromMinutes(1);
+    public static readonly TimeSpan MaxAnomalyWindow = TimeSpan.FromHours(1);
+
+    /// <summary>Least <see cref="AlertRule.AnomalyMinHistory"/>; at most the lookback (<see cref="AnomalyBaselines.Lookback"/>).</summary>
+    public static readonly TimeSpan MinAnomalyHistory = TimeSpan.FromDays(1);
+
+    /// <summary>The default <see cref="AlertRule.AnomalyMinHistory"/>: a week (or the lookback if shorter).</summary>
+    public static readonly TimeSpan DefaultAnomalyHistory = TimeSpan.FromDays(7);
+
+    public const double DefaultSensitivity = 3;
+    public const double MinSensitivity = 0.5;
+    public const double MaxSensitivity = 50;
 
     /// <summary>With their channels, each channel's delivery state and their signals.</summary>
     public async Task<IReadOnlyList<AlertRule>> ListAsync(CancellationToken cancellationToken = default) =>
@@ -69,6 +98,18 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             .Select(g => new { RuleId = g.Key, Count = g.Count(), Firing = g.Count(x => x.Status == AlertStatus.Firing) })
             .ToListAsync(cancellationToken))
         .ToDictionary(g => g.RuleId, g => (g.Count, g.Firing));
+
+    /// <summary>
+    /// Each anomaly rule's stored baselines in brief (no slots), by rule: what they were learned for, when, and from when
+    /// their history starts.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)>>> BaselinesAsync(
+        int? id = null, CancellationToken cancellationToken = default) =>
+        (await db.AlertBaselines.AsNoTracking().Where(b => id == null || b.RuleId == id)
+            .Select(b => new { b.RuleId, b.Basis, b.ComputedAt, b.HistoryFrom })
+            .ToListAsync(cancellationToken))
+        .GroupBy(b => b.RuleId)
+        .ToDictionary(g => g.Key, g => g.Select(b => (b.Basis, b.ComputedAt, b.HistoryFrom)).ToList());
 
     /// <summary>Mutes or unmutes one group of a rule; null if the rule or group doesn't exist.</summary>
     public async Task<AlertGroupState?> SetGroupMutedAsync(int id, string groupId, bool muted, CancellationToken cancellationToken = default)
@@ -159,8 +200,13 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             Id = rule.Id,
             Title = rule.Title,
             Query = rule.Query,
+            Condition = rule.Condition,
             Operator = rule.Operator,
             Threshold = rule.Threshold,
+            AnomalySensitivity = rule.AnomalySensitivity,
+            AnomalyDirection = rule.AnomalyDirection,
+            AnomalyMinHistory = rule.AnomalyMinHistory,
+            AnomalyMinDeviation = rule.AnomalyMinDeviation,
             Window = rule.Window,
             Interval = rule.Interval,
             SuppressFor = rule.SuppressFor,
@@ -276,18 +322,53 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             querySpan = ex.Span;
         }
 
+        // An anomaly rule has no threshold: one sent is kept (so switching back restores it), else > 0.
+        var anomaly = input.Anomaly;
         var op = AlertCondition.Parse(input.Operator);
-        if (op is null)
+        if (op is null && anomaly is null)
         {
             errors["operator"] = ["Choose >, >=, < or <=."];
         }
 
-        if (input.Threshold is not { } threshold || !double.IsFinite(threshold))
+        var threshold = input.Threshold is { } given && double.IsFinite(given) ? given : (double?)null;
+        if (threshold is null && anomaly is null)
         {
             errors["threshold"] = ["Enter a number."];
         }
 
-        var window = Duration(input.Window, "window", MinWindow, MaxWindow, errors);
+        var window = anomaly is null
+            ? Duration(input.Window, "window", MinWindow, MaxWindow, errors)
+            : Duration(input.Window, "window", MinAnomalyWindow, MaxAnomalyWindow, errors, " An anomaly rule's baseline learns hour by hour, so its window is at most 1h.");
+        var lookback = AnomalyBaselines.Lookback(options.Value, limits.Value);
+        var sensitivity = anomaly?.Sensitivity ?? DefaultSensitivity;
+        var direction = AlertCondition.ParseDirection(anomaly?.Direction);
+        var minHistory = anomaly?.MinHistory is null ? (DefaultAnomalyHistory < lookback ? DefaultAnomalyHistory : lookback) : default;
+        var minDeviation = anomaly?.MinDeviation ?? 0;
+        if (anomaly is not null)
+        {
+            if (!double.IsFinite(sensitivity) || sensitivity < MinSensitivity || sensitivity > MaxSensitivity)
+            {
+                errors["sensitivity"] = [$"Enter a number from {MinSensitivity.ToString(CultureInfo.InvariantCulture)} to {MaxSensitivity.ToString(CultureInfo.InvariantCulture)}."];
+            }
+
+            if (direction is null)
+            {
+                errors["direction"] = ["Choose above, below or both."];
+            }
+
+            if (anomaly.MinHistory is not null)
+            {
+                minHistory = Duration(
+                    anomaly.MinHistory, "minHistory", MinAnomalyHistory, lookback, errors,
+                    " The baseline learns from at most the last Alerts:Anomaly:Lookback (and Query:MaxRange) of history.");
+            }
+
+            if (!double.IsFinite(minDeviation) || minDeviation < 0)
+            {
+                errors["minDeviation"] = ["Enter 0 or more."];
+            }
+        }
+
         var interval = Duration(input.Interval, "interval", MinInterval, MaxInterval, errors);
         var suppress = Duration(input.SuppressFor, "suppressFor", TimeSpan.Zero, MaxSuppress, errors);
 
@@ -326,8 +407,31 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
 
         rule.Title = title;
         rule.Query = query;
-        rule.Operator = op!.Value;
-        rule.Threshold = input.Threshold!.Value;
+        rule.Operator = op ?? AlertOperator.GreaterThan;
+        rule.Threshold = threshold ?? 0;
+        if (anomaly is null)
+        {
+            if (rule.Condition == AlertConditionKind.Anomaly)
+            {
+                // No longer an anomaly rule: its baselines go (the rule's are deleted with it otherwise).
+                (rule.BaselineRefreshedAt, rule.BaselineBasis, rule.BaselineError, rule.LastExpected) = (null, null, null, null);
+                if (rule.Id != 0)
+                {
+                    await db.AlertBaselines.Where(b => b.RuleId == rule.Id).ExecuteDeleteAsync(cancellationToken);
+                }
+            }
+
+            rule.Condition = AlertConditionKind.Threshold;
+        }
+        else
+        {
+            rule.Condition = AlertConditionKind.Anomaly;
+            rule.AnomalySensitivity = sensitivity;
+            rule.AnomalyDirection = direction!.Value;
+            rule.AnomalyMinHistory = minHistory;
+            rule.AnomalyMinDeviation = minDeviation;
+        }
+
         rule.Window = window;
         rule.Interval = interval;
         rule.SuppressFor = suppress;
@@ -339,14 +443,14 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         return null;
     }
 
-    private static TimeSpan Duration(string? text, string field, TimeSpan min, TimeSpan max, Dictionary<string, string[]> errors)
+    private static TimeSpan Duration(string? text, string field, TimeSpan min, TimeSpan max, Dictionary<string, string[]> errors, string why = "")
     {
         if (AlertDuration.TryParse(text, out var duration) && duration >= min && duration <= max)
         {
             return duration;
         }
 
-        errors[field] = [$"Enter a duration from {AlertDuration.Format(min)} to {AlertDuration.Format(max)}, such as 30s, 5m, 1h or 1d."];
+        errors[field] = [$"Enter a duration from {AlertDuration.Format(min)} to {AlertDuration.Format(max)}, such as 30s, 5m, 1h or 1d.{why}"];
         return default;
     }
 }

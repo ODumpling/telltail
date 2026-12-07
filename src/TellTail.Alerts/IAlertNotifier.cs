@@ -40,6 +40,12 @@ public sealed record AlertNotification(
     /// <summary>The computed fields the rule's query and signals may use, for the message's value name and link (none if null).</summary>
     public ComputedFields? Computed { get; init; }
 
+    /// <summary>
+    /// An anomaly rule's expected value and band for the series at <see cref="At"/>; null for a threshold rule, a test, or a
+    /// series still learning.
+    /// </summary>
+    public Anomaly.AnomalyBand? Band { get; init; }
+
     /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
     public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;
 }

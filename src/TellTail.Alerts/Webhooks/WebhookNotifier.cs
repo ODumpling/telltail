@@ -61,7 +61,9 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
     /// The JSON body: generic fields plus a one-line <c>text</c> summary for chat-style receivers. <c>group</c> is the
     /// group of a grouped rule (<c>id</c>: stable for its key, so <c>rule.id</c> + <c>group.id</c> identifies what fired;
     /// <c>name</c>; <c>values</c>: key column → value; <c>shortened</c>: the key columns whose value in <c>values</c> was
-    /// shortened, as very long values are), null otherwise.
+    /// shortened, as very long values are), null otherwise. <c>rule.anomaly</c> is an anomaly rule's settings (null for a
+    /// threshold rule, whose <c>operator</c> and <c>threshold</c> apply); <c>expected</c> what its baseline expected of
+    /// the series (<c>value</c>, and the band <c>lower</c> to <c>upper</c>), null for a threshold rule, a test or a series still learning.
     /// </summary>
     public static object Payload(AlertMessage m)
     {
@@ -79,9 +81,19 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
                 query = rule.Query,
                 condition = m.Condition,
                 signals = rule.Signals.OrderBy(s => s.Id).Select(s => new { id = s.Id, title = s.Title, group = s.Group, filter = s.Filter }),
+                anomaly = rule.Condition == AlertConditionKind.Anomaly
+                    ? new
+                    {
+                        sensitivity = rule.AnomalySensitivity,
+                        direction = AlertCondition.Name(rule.AnomalyDirection),
+                        minHistory = AlertDuration.Format(rule.AnomalyMinHistory),
+                        minDeviation = rule.AnomalyMinDeviation,
+                    }
+                    : null,
             },
             group = n.Group is { } group ? new { id = group.Id, name = group.Name, values = GroupValues(group), shortened = group.Shortened } : null,
             value = n.Value,
+            expected = n.Kind != AlertNotificationKind.Test && n.Band is { } band ? new { value = band.Expected, lower = band.Lower, upper = band.Upper } : null,
             @operator = AlertCondition.Symbol(rule.Operator),
             threshold = rule.Threshold,
             window = m.Window,

@@ -26,6 +26,9 @@ public sealed class ChannelTests : IAsyncLifetime
 {
     private static readonly DateTimeOffset T0 = new(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
 
+    // Expected 180, a spread of 20: usually 120 to 240 at N = 3.
+    private static readonly TellTail.Alerts.Anomaly.AnomalyBand Band = new(180, 20, 120, 240, 'w');
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private readonly SmtpReceiver _smtp = new();
@@ -208,7 +211,7 @@ public sealed class ChannelTests : IAsyncLifetime
         Assert.Contains("Alerts:Email:Host", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("kind")[0].GetString());
     }
 
-    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test", "group-firing", "group-resolved"];
+    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test", "group-firing", "group-resolved", "anomaly-firing", "anomaly-group-firing"];
 
     /// <summary>Each channel's rendering of a notification, against <c>Golden/alert-{case}.txt</c> (set <c>UPDATE_GOLDEN=1</c> to rewrite).</summary>
     [Theory]
@@ -238,11 +241,28 @@ public sealed class ChannelTests : IAsyncLifetime
         }
 
         // A group of a grouped rule: named in the title, a fact of its own and the payload; the link narrowed to it.
+        if (name.StartsWith("anomaly-", StringComparison.Ordinal))
+        {
+            // An anomaly rule: what the baseline expected and its usual range, instead of a threshold.
+            rule.Condition = AlertConditionKind.Anomaly;
+            rule.AnomalySensitivity = 3;
+            rule.AnomalyDirection = AnomalyDirection.Above;
+            rule.AnomalyMinHistory = TimeSpan.FromDays(7);
+            rule.AnomalyMinDeviation = 10;
+            rule.Window = TimeSpan.FromHours(1);
+            if (name == "anomaly-group-firing")
+            {
+                rule.Query = "select avg(Elapsed) where Elapsed > 100 group by @Service, Region";
+            }
+        }
+
         var group = AlertGroupKey.From([("@Service", JsonSerializer.SerializeToElement("checkout")), ("Region", JsonSerializer.SerializeToElement<string?>(null))]);
         var notification = name switch
         {
             "group-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0, Group: group),
             "group-resolved" => new AlertNotification(AlertNotificationKind.Resolved, rule, null, T0.AddHours(1), T0, Group: group),
+            "anomaly-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0) { Band = Band },
+            "anomaly-group-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0, Group: group) { Band = Band },
             "firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0),
             "reminder" => new AlertNotification(AlertNotificationKind.Firing, rule, 280, T0.AddMinutes(30), T0, Reminder: true),
             "resolved" => new AlertNotification(AlertNotificationKind.Resolved, rule, null, T0.AddHours(1), T0),

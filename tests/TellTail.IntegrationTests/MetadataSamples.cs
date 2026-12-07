@@ -83,6 +83,12 @@ internal static class MetadataSamples
         var alert = await admin.PostAsJsonAsync("/api/alerts", Alert(channelId), Ct);
         Assert.Equal(HttpStatusCode.Created, alert.StatusCode);
         var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var anomaly = await admin.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "Unusual errors", query = "select count(*) where @Level = 'Error' group by @Service", window = "1h", interval = "1m", suppressFor = "5m", channelIds = new[] { channelId }, anomaly = new { sensitivity = 4, direction = "above", minHistory = "3d", minDeviation = 2 } },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, anomaly.StatusCode);
+        var anomalyId = (await anomaly.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
         dashboardId = await CreateDashboard(admin, "Ops");
         var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
         Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
@@ -152,6 +158,23 @@ internal static class MetadataSamples
             FiringNotified = true,
             Muted = true,
             Channels = [new AlertGroupChannel { ChannelId = channelId, Revision = 7, FiringNotified = true, LastNotifiedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero) }],
+        });
+        // A learned baseline: a group's, with an hour of the week from weeks, one from days and the rest unknown.
+        var expected = new double?[BaselineSlots.Count];
+        var spread = new double?[BaselineSlots.Count];
+        (expected[0], spread[0], expected[1], spread[1]) = (4.5, 1.25, 0, 1);
+        var service = TellTail.Alerts.AlertGroupKey.From([("@Service", JsonSerializer.SerializeToElement("api"))]);
+        db.AlertBaselines.Add(new AlertBaseline
+        {
+            RuleId = anomalyId,
+            SeriesId = service.Id,
+            Name = service.Name,
+            Values = service.Values,
+            Basis = new string('b', AlertBaseline.BasisLength),
+            ComputedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero),
+            HistoryFrom = new DateTimeOffset(2026, 11, 3, 9, 0, 0, TimeSpan.Zero),
+            Samples = 672,
+            Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2)),
         });
         db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
         db.UsedSamlMessages.Add(new UsedSamlMessage { Id = new string('a', UsedSamlMessage.IdLength), ExpiresAt = new DateTimeOffset(2026, 12, 1, 12, 5, 0, TimeSpan.Zero) });

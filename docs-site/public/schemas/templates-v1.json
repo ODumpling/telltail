@@ -147,7 +147,24 @@
         "suppressFor": { "oneOf": [{ "$ref": "#/$defs/duration" }, { "type": "null" }], "description": "Least time between firing notifications; none: 0s." },
         "muted": { "type": "boolean", "description": "Whether a rule the import creates is muted; an update keeps the server's." },
         "signals": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Signals that narrow the query, by title." },
-        "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Channels to notify, by name." }
+        "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Channels to notify, by name." },
+        "anomaly": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["sensitivity", "direction", "minHistory"],
+              "additionalProperties": false,
+              "properties": {
+                "sensitivity": { "type": "number", "minimum": 0.5, "maximum": 50, "description": "N: fire when the value is more than N spreads from its baseline." },
+                "direction": { "enum": ["both", "above", "below"] },
+                "minHistory": { "$ref": "#/$defs/duration", "description": "History the baseline needs before the rule fires." },
+                "minDeviation": { "type": "number", "minimum": 0, "description": "Least deviation from the expected value that fires." }
+              }
+            },
+            { "type": "null" }
+          ],
+          "description": "An anomaly condition instead of the threshold (operator and threshold are then unused); the window must be 1m to 1h."
+        }
       }
     }
   }

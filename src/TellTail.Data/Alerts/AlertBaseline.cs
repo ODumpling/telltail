@@ -1,0 +1,49 @@
+namespace TellTail.Data.Alerts;
+
+/// <summary>
+/// What an anomaly rule (<see cref="AlertConditionKind.Anomaly"/>) learned about one series from its history: the
+/// expected value and usual spread for each hour of the week (<see cref="BaselineSlots"/>). One per rule for an
+/// ungrouped rule (<see cref="SeriesId"/> empty), one per group for a grouped one. Written only by the baseline job
+/// (<c>AnomalyBaselineJob</c>, on the leader), which replaces a rule's baselines whole on each refresh; deleted with the rule.
+/// </summary>
+public sealed class AlertBaseline
+{
+    /// <summary>Longest <see cref="Basis"/>: 32 lowercase hex digits.</summary>
+    public const int BasisLength = 32;
+
+    public int RuleId { get; set; }
+
+    /// <summary>Empty for an ungrouped rule; else the group's id (<see cref="AlertGroupState.Id"/>).</summary>
+    public required string SeriesId { get; set; }
+
+    /// <summary>The group in words (<see cref="AlertGroupState.Name"/>); null for an ungrouped rule.</summary>
+    public string? Name { get; set; }
+
+    /// <summary>The group's key as JSON (<see cref="AlertGroupState.Values"/>); null for an ungrouped rule.</summary>
+    public string? Values { get; set; }
+
+    /// <summary>The rule's basis (<see cref="AlertRule.BaselineBasis"/>) this was learned for; one that differs is not used.</summary>
+    public required string Basis { get; set; }
+
+    /// <summary>The end of the history it was learned from.</summary>
+    public DateTimeOffset ComputedAt { get; set; }
+
+    /// <summary>The start of the series' history (its first value, or the store's first event for an ungrouped count).</summary>
+    public DateTimeOffset HistoryFrom { get; set; }
+
+    /// <summary>Values (one per window-wide bucket) it was learned from.</summary>
+    public int Samples { get; set; }
+
+    public required BaselineSlots Slots { get; set; }
+}
+
+/// <summary>
+/// A baseline's hour-of-week slots (<see cref="Count"/>: hour 0 is Sunday 00:00–01:00 UTC): each one's expected value
+/// (median) and usual spread (scaled median absolute deviation, at least its floor), null where too little history was
+/// seen, and where they were learned from (<see cref="Sources"/>: <c>w</c> the same hour of the week, <c>d</c> the same hour of
+/// any day, <c>-</c> neither).
+/// </summary>
+public sealed record BaselineSlots(double?[] Expected, double?[] Spread, string Sources)
+{
+    public const int Count = 168;
+}

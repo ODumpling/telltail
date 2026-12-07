@@ -123,11 +123,16 @@ public sealed partial class AlertRunner(
         await db.Entry(rule).Collection(r => r.Signals).LoadAsync(cancellationToken);
         await db.Entry(rule).Collection(r => r.Groups).LoadAsync(cancellationToken);
 
+        // An anomaly rule's baselines, as the baseline job last stored them (read only).
+        var baselines = rule.Condition == AlertConditionKind.Anomaly
+            ? await db.AlertBaselines.AsNoTracking().Where(b => b.RuleId == ruleId).ToListAsync(cancellationToken)
+            : null;
+
         IReadOnlyList<AlertHistoryEntry> entries;
         try
         {
             var computed = await db.LoadComputedFieldsAsync(cancellationToken);
-            entries = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().EvaluateAsync(rule, now, computed, cancellationToken);
+            entries = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().EvaluateAsync(rule, now, computed, cancellationToken, baselines);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {

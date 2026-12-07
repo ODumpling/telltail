@@ -77,7 +77,7 @@ The fields are those of the API (see the [API reference](/reference/api)), witho
 | Signal | `title`, `filter`, `group` |
 | Dashboard | `title`, `timeRange`, `refreshInterval`, `panels` (`title`, `query`, `visualization`, `width`, `height`, in order) |
 | Channel | `name`, `kind`, `url`, `recipients`, `plugin` (the plugin instance's name), `severity`, `project`, `issueType`, `labels`, `username`, `titleTemplate`, `bodyTemplate`, `secrets` |
-| AlertRule | `title`, `query`, `operator`, `threshold`, `window`, `interval`, `suppressFor`, `muted`, `signals` and `channels` (by name) |
+| AlertRule | `title`, `query`, `operator`, `threshold`, `window`, `interval`, `suppressFor`, `muted`, `signals` and `channels` (by name), and `anomaly` (`sensitivity`, `direction`, `minHistory`, `minDeviation`) for an [anomaly rule](/features/dashboards-alerts#anomaly-rules) |
 
 Fields that are empty are left out of exports; left out of a template, they are empty (`muted`: `false`).
 

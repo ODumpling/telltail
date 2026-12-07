@@ -319,7 +319,10 @@ public sealed partial class TemplateService(
         AlertDuration.Format(rule.SuppressFor),
         rule.Muted,
         rule.Signals.Count == 0 ? null : [.. rule.Signals.Select(s => s.Title).Order(TemplateDocuments.NameComparer)],
-        rule.Channels.Count == 0 ? null : [.. rule.Channels.Select(c => c.Name).Order(TemplateDocuments.NameComparer)]);
+        rule.Channels.Count == 0 ? null : [.. rule.Channels.Select(c => c.Name).Order(TemplateDocuments.NameComparer)],
+        rule.Condition == AlertConditionKind.Anomaly
+            ? new AnomalyTemplate(rule.AnomalySensitivity, AlertCondition.Name(rule.AnomalyDirection), AlertDuration.Format(rule.AnomalyMinHistory), rule.AnomalyMinDeviation)
+            : null);
 
     /// <summary>
     /// The fields that differ between two templates of one object (<paramref name="before"/> null: a create, every field
@@ -798,7 +801,8 @@ public sealed partial class TemplateService(
                 template.SuppressFor ?? "0s",
                 match?.Muted ?? template.Muted,
                 channelIds,
-                signalIds);
+                signalIds,
+                template.Anomaly is { } anomaly ? new AlertAnomalyInput(anomaly.Sensitivity, anomaly.Direction, anomaly.MinHistory, anomaly.MinDeviation) : null);
             return await ApplyAsync<AlertRuleTemplate>(
                 AlertItem,
                 template.Title,

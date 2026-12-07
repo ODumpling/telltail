@@ -64,6 +64,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<AlertGroupState> AlertGroups => Set<AlertGroupState>();
 
+    public DbSet<AlertBaseline> AlertBaselines => Set<AlertBaseline>();
+
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
     public DbSet<Dashboard> Dashboards => Set<Dashboard>();
@@ -184,6 +186,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         rule.Property(r => r.Title).HasMaxLength(AlertRule.MaxTitleLength);
         rule.Property(r => r.Operator).HasConversion<string>().HasMaxLength(32);
         rule.Property(r => r.Status).HasConversion<string>().HasMaxLength(16);
+        rule.Property(r => r.Condition).HasConversion<string>().HasMaxLength(16);
+        rule.Property(r => r.AnomalyDirection).HasConversion<string>().HasMaxLength(16);
+        rule.Property(r => r.BaselineBasis).HasMaxLength(AlertBaseline.BasisLength);
+        rule.Property(r => r.BaselineError).HasMaxLength(AlertRule.MaxErrorLength);
 
         // Rule ↔ channel links (with each channel's delivery state): deleting a rule drops its links; a channel still
         // linked to a rule can't be deleted.
@@ -240,6 +246,23 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             v => JsonSerializer.Deserialize<List<AlertGroupChannel>>(v, (JsonSerializerOptions?)null) ?? new(),
             new ValueComparer<List<AlertGroupChannel>>(
                 (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, c) => HashCode.Combine(hash, c)), v => v.Select(c => new AlertGroupChannel { ChannelId = c.ChannelId, Revision = c.Revision, FiringNotified = c.FiringNotified, LastNotifiedAt = c.LastNotifiedAt, FiringSince = c.FiringSince, ResolveDueSince = c.ResolveDueSince }).ToList()));
+
+        // An anomaly rule's baselines (one per series): deleting the rule drops them.
+        var baseline = modelBuilder.Entity<AlertBaseline>();
+        baseline.ToTable("AlertBaselines");
+        baseline.HasKey(b => new { b.RuleId, b.SeriesId });
+        baseline.HasOne<AlertRule>().WithMany().HasForeignKey(b => b.RuleId).OnDelete(DeleteBehavior.Cascade);
+        baseline.Property(b => b.SeriesId).HasMaxLength(AlertGroupState.IdLength);
+        baseline.Property(b => b.Name).HasMaxLength(AlertGroupState.MaxNameLength);
+        baseline.Property(b => b.Values).HasMaxLength(AlertGroupState.MaxValuesLength);
+        baseline.Property(b => b.Basis).HasMaxLength(AlertBaseline.BasisLength);
+        baseline.Property(b => b.Slots).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<BaselineSlots>(v, (JsonSerializerOptions?)null)!,
+            new ValueComparer<BaselineSlots>(
+                (a, b) => JsonSerializer.Serialize(a, (JsonSerializerOptions?)null) == JsonSerializer.Serialize(b, (JsonSerializerOptions?)null),
+                v => v.Sources.GetHashCode(StringComparison.Ordinal),
+                v => new BaselineSlots(v.Expected.ToArray(), v.Spread.ToArray(), v.Sources)));
 
         var history = modelBuilder.Entity<AlertHistoryEntry>();
         history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);

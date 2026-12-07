@@ -25,8 +25,8 @@ public sealed class AuditTests : IAsyncDisposable
     private const string ClientIp = "203.0.113.7";
     private const string UserAgent = "audit-test/1.0";
 
-    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries, a pipeline test run (nothing saved or sent) and recording a run query in the caller's own history.</summary>
-    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "OtlpMetrics", "RunQuery", "RecordQuery", "TestPipeline"];
+    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries (an alert preview too), a pipeline test run (nothing saved or sent) and recording a run query in the caller's own history.</summary>
+    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "OtlpMetrics", "RunQuery", "RecordQuery", "TestPipeline", "PreviewAlert"];
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 

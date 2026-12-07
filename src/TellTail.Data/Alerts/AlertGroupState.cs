@@ -76,6 +76,9 @@ public sealed class AlertGroupState : IAlertSeriesState
 
     public double? LastValue { get; set; }
 
+    /// <summary>An anomaly rule: the value the group's baseline expected at the last evaluation; null while learning.</summary>
+    public double? LastExpected { get; set; }
+
     /// <summary>The last evaluation that returned this group.</summary>
     public DateTimeOffset LastSeenAt { get; set; }
 

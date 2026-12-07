@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TellTail.Alerts.Anomaly;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -114,11 +115,16 @@ public sealed partial class AlertEvaluator(
     /// <param name="now">The end of the window.</param>
     /// <param name="computed">The computed fields the query and signals may use, as they are now.</param>
     /// <param name="cancellationToken">Stops the evaluation.</param>
+    /// <param name="baselines">
+    /// An anomaly rule's baselines (<see cref="AlertBaseline"/>; those learned for another basis are ignored): a series
+    /// without a ready one is learning, and never fires.
+    /// </param>
     public async Task<IReadOnlyList<AlertHistoryEntry>> EvaluateAsync(
-        AlertRule rule, DateTimeOffset now, ComputedFields computed, CancellationToken cancellationToken)
+        AlertRule rule, DateTimeOffset now, ComputedFields computed, CancellationToken cancellationToken, IReadOnlyCollection<AlertBaseline>? baselines = null)
     {
         var entries = new List<AlertHistoryEntry>();
         rule.LastEvaluatedAt = now;
+        var order = AlertCondition.OrderOperator(rule);
         IReadOnlyList<GroupKey> groupBy;
         double? noData;
         double? value = null;
@@ -133,7 +139,7 @@ public sealed partial class AlertEvaluator(
                 {
                     groups = await QueryTimeout.RunAsync(
                         limits.Value.AlertTimeout,
-                        ct => MetricGroupsAsync(metrics, metric, rule.Operator, options.Value.GroupCap, now - rule.Window, now, now, ct),
+                        ct => MetricGroupsAsync(metrics, metric, order, options.Value.GroupCap, now - rule.Window, now, now, ct),
                         cancellationToken);
                 }
                 else
@@ -154,7 +160,7 @@ public sealed partial class AlertEvaluator(
                 {
                     groups = await QueryTimeout.RunAsync(
                         limits.Value.AlertTimeout,
-                        ct => GroupsAsync(events, query, rule.Operator, options.Value.GroupCap, now - rule.Window, now, now, ct),
+                        ct => GroupsAsync(events, query, order, options.Value.GroupCap, now - rule.Window, now, now, ct),
                         cancellationToken);
                 }
                 else
@@ -181,7 +187,11 @@ public sealed partial class AlertEvaluator(
         }
 
         rule.LastError = null;
-        var evaluation = new Evaluation { Computed = computed };
+        var evaluation = new Evaluation
+        {
+            Computed = computed,
+            Anomaly = rule.Condition == AlertConditionKind.Anomaly ? new AnomalyJudge(rule, baselines, now, noData == 0) : null,
+        };
         var delivered = groups is null
             ? await EvaluateRuleAsync(rule, value, now, evaluation, entries, cancellationToken)
             : await EvaluateGroupsAsync(rule, groupBy, noData, groups, now, evaluation, entries, cancellationToken);
@@ -250,7 +260,7 @@ public sealed partial class AlertEvaluator(
         return new AlertGroupResult(groups, result.Truncated);
     }
 
-    private static double? Combine(AggregateFunction function, AlertOperator op, double? a, double? b)
+    internal static double? Combine(AggregateFunction function, AlertOperator op, double? a, double? b)
     {
         if (a is not { } x)
         {
@@ -379,7 +389,8 @@ public sealed partial class AlertEvaluator(
         }
 
         rule.LastValue = value;
-        var met = value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
+        rule.LastExpected = evaluation.Anomaly?.Band("")?.Expected;
+        var met = Met(evaluation, rule, "", value);
         return await StepAsync(rule, Series.Of(rule, evaluation), value, met, now, entries, cancellationToken) | delivered;
     }
 
@@ -420,8 +431,9 @@ public sealed partial class AlertEvaluator(
 
         // Groups missing from the results first, so the ones dropped make room for new ones. No events, unless the result
         // was capped: then they may be past the cap instead, and are known to be below the threshold only if the last
-        // group returned is (and so is no events).
-        var missingKnown = !result.Capped || (result.Groups.Count > 0 && !Met(rule, result.Groups[^1].Value) && !Met(rule, noEvents));
+        // group returned is (and so is no events). An anomaly rule's groups each have their own baseline, so the last one
+        // returned says nothing about the others: they are unknown.
+        var missingKnown = !result.Capped || (evaluation.Anomaly is null && result.Groups.Count > 0 && !Met(evaluation, rule, "", result.Groups[^1].Value) && !Met(evaluation, rule, "", noEvents));
         var missingValue = result.Capped ? null : noEvents;
         foreach (var group in rule.Groups.Where(g => !returned.Contains(g.Id)).OrderBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal).ToList())
         {
@@ -438,10 +450,11 @@ public sealed partial class AlertEvaluator(
                 if (sameKeys)
                 {
                     group.LastValue = missingValue;
+                    group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
                 }
 
                 var (sent, cutShort) = await StepGroupAsync(
-                    rule, group, sameKeys ? missingValue : null, sameKeys && Met(rule, missingValue), now, evaluation, entries, cancellationToken);
+                    rule, group, sameKeys ? missingValue : null, sameKeys && Met(evaluation, rule, group.Id, missingValue), now, evaluation, entries, cancellationToken);
                 delivered |= sent;
                 if (cutShort)
                 {
@@ -461,7 +474,7 @@ public sealed partial class AlertEvaluator(
             var expired = now - MissingSince(rule, group) >= expiry;
             if (!sameKeys
                 || (group.Status == AlertStatus.Ok && !WithinSuppression(rule, group, now)
-                    && (expired || (!group.Muted && !Met(rule, noEvents) && !Unresolved(rule, group)))))
+                    && (expired || (!group.Muted && !Met(evaluation, rule, group.Id, noEvents) && !Unresolved(rule, group)))))
             {
                 if (sameKeys && expired && Owed(rule, group).ToList<IChannelDelivery>() is { Count: > 0 } owed)
                 {
@@ -537,7 +550,8 @@ public sealed partial class AlertEvaluator(
 
             group.LastSeenAt = now;
             group.LastValue = value;
-            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(rule, value), now, evaluation, entries, cancellationToken);
+            group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
+            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(evaluation, rule, group.Id, value), now, evaluation, entries, cancellationToken);
             delivered |= sent;
             if (cutShort)
             {
@@ -556,7 +570,9 @@ public sealed partial class AlertEvaluator(
             entries.Add(Entry(
                 rule, null, now, AlertHistoryKind.Capped, null, AlertDelivery.None,
                 result.Capped
-                    ? $"More than {cap} groups: only the {cap} furthest past the threshold are evaluated (Alerts:MaxGroupsPerRule)."
+                    ? evaluation.Anomaly is not null
+                        ? $"More than {cap} groups: only the {cap} with the {(AlertCondition.OrderOperator(rule) == AlertOperator.LessThan ? "lowest" : "highest")} values are evaluated (Alerts:MaxGroupsPerRule)."
+                        : $"More than {cap} groups: only the {cap} furthest past the threshold are evaluated (Alerts:MaxGroupsPerRule)."
                     : $"{limit} groups are tracked, the most a rule keeps (twice Alerts:MaxGroupsPerRule): new groups are evaluated once others resolve or go."));
         }
 
@@ -593,7 +609,10 @@ public sealed partial class AlertEvaluator(
         }
     }
 
-    private static bool Met(AlertRule rule, double? value) => value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
+    // Whether a series' value meets the rule's condition: its threshold, or (an anomaly rule) a deviation from the series' baseline.
+    private static bool Met(Evaluation evaluation, AlertRule rule, string seriesId, double? value) => evaluation.Anomaly is { } anomaly
+        ? anomaly.Met(seriesId, value)
+        : value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
 
     // Whether an OK group still has a resolve due to a channel of the rule (it failed, or was skipped, when the group resolved).
     private static bool Unresolved(AlertRule rule, AlertGroupState group) => Owed(rule, group).Any();
@@ -866,6 +885,7 @@ public sealed partial class AlertEvaluator(
             SingleAttempt = once.Count > 0 ? once : null,
             ChannelFiringSince = shown,
             Computed = evaluation.Computed,
+            Band = evaluation.Anomaly?.Band(series.Group?.Id ?? ""),
         };
 
         // A group's resolve stays due on a channel that failed (or was skipped): see Unresolved.
@@ -1045,5 +1065,33 @@ public sealed partial class AlertEvaluator(
 
         /// <summary>The computed fields the rule's query and signals may use.</summary>
         public ComputedFields? Computed { get; init; }
+
+        /// <summary>An anomaly rule's baselines, as they judge this evaluation; null for a threshold rule.</summary>
+        public AnomalyJudge? Anomaly { get; init; }
+    }
+
+    /// <summary>
+    /// Judges an anomaly rule's series at one time by their baselines: a series without a baseline of the rule's current
+    /// basis, or with too little history (<see cref="AlertRule.AnomalyMinHistory"/>), or whose hour has nothing expected
+    /// yet, is learning: no band, never met.
+    /// </summary>
+    private sealed class AnomalyJudge(AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, DateTimeOffset now, bool counts)
+    {
+        private readonly Dictionary<string, AlertBaseline> _baselines = Usable(rule, baselines);
+
+        /// <summary>What the series' baseline expects now; null while it is learning.</summary>
+        public AnomalyBand? Band(string seriesId) =>
+            _baselines.TryGetValue(seriesId, out var baseline) && AnomalyModel.Ready(baseline, rule.AnomalyMinHistory)
+                ? AnomalyModel.Band(baseline.Slots, now, rule.Window, rule.AnomalySensitivity, counts)
+                : null;
+
+        public bool Met(string seriesId, double? value) =>
+            Band(seriesId) is { } band && AnomalyModel.Deviates(band, value, rule.AnomalyDirection, rule.AnomalyMinDeviation);
+
+        private static Dictionary<string, AlertBaseline> Usable(AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines)
+        {
+            var basis = AnomalyBaselines.Basis(rule);
+            return (baselines ?? []).Where(b => b.Basis == basis).ToDictionary(b => b.SeriesId, StringComparer.Ordinal);
+        }
     }
 }
