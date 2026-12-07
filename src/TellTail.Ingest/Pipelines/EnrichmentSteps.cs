@@ -75,6 +75,13 @@ internal sealed class LookupStep(
         // A column the table no longer has (it was replaced) is skipped: the table's owner was told when replacing it.
         var keyIndex = data.ColumnIndex(keyColumn);
         var row = keyIndex < 0 ? -1 : data.Find(keyIndex, key, ignoreCase);
+        if (row == LookupTableData.NotIndexed)
+        {
+            // Never built here, on the ingest path: the source builds it in the background, and this event goes without.
+            services.LookupTables!.NotIndexed(table, keyColumn, ignoreCase);
+            return null;
+        }
+
         if (row < 0)
         {
             return null;

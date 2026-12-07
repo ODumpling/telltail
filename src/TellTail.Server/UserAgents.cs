@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using TellTail.Ingest.Pipelines;
 using UAParser;
 using UAParser.Objects;
@@ -42,7 +43,7 @@ public sealed partial class UserAgents : IUserAgentParser
     private static readonly string[] TvMarks =
     [
         "SMART-TV", "SmartTV", "Smart TV", "Web0S", "webOS.TV", "NetCast", "HbbTV", "BRAVIA", "GoogleTV", "Google TV", "Android TV", "AndroidTV",
-        "AppleTV", "Apple TV", "tvOS", "Roku", "CrKey", "AFT",
+        "AppleTV", "Apple TV", "tvOS", "Roku", "CrKey",
     ];
 
     private readonly ILogger<UserAgents> _logger;
@@ -166,18 +167,23 @@ public sealed partial class UserAgents : IUserAgentParser
     {
         foreach (var mark in TvMarks)
         {
-            var at = userAgent.IndexOf(mark, StringComparison.OrdinalIgnoreCase);
-            // AFT only as a Fire TV model: "; AFTMM Build/" (a word of its own, upper-case letters after AFT).
-            if (at >= 0 && (mark != "AFT"
-                || (at > 0 && userAgent[at - 1] is ' ' or ';' or '(' && at + 3 < userAgent.Length && char.IsAsciiLetterUpper(userAgent[at + 3]))))
+            if (userAgent.Contains(mark, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
 
         return (userAgent.Contains("Tizen", StringComparison.OrdinalIgnoreCase) && userAgent.Contains("TV", StringComparison.Ordinal))
-            || (device?.Model?.StartsWith("AFT", StringComparison.Ordinal) ?? false);
+            || (device?.Model?.StartsWith("AFT", StringComparison.Ordinal) ?? false)
+            || FireTvModel().IsMatch(userAgent);
     }
+
+    /// <summary>
+    /// A Fire TV model in the device part (in parentheses): a word of its own, AFT and upper-case letters or digits
+    /// (<c>; AFTMM Build/</c>), wherever it is (not only where <c>aft</c> first appears, as in <c>Minecraft/1.0 (...; AFTKA)</c>).
+    /// </summary>
+    [GeneratedRegex(@"\([^()]*\bAFT[A-Z0-9]+\b", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 100)]
+    private static partial Regex FireTvModel();
 
     private static string? Known(string? value) =>
         string.IsNullOrWhiteSpace(value) || string.Equals(value, Parser.Other, StringComparison.Ordinal) ? null : value.Trim();

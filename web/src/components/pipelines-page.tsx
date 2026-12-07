@@ -553,7 +553,7 @@ const typeHints: Partial<Record<ProcessorType, Partial<Record<Setting, string>>>
   },
   useragent: {
     field: 'An attribute holding a User-Agent header.',
-    target: 'An object attribute; dotted names such as ua_ua.browser query its keys. Empty: the field’s name + _ua.',
+    target: 'An object attribute; dotted names such as user_agent_ua.browser query its keys. Empty: the field’s name + _ua.',
   },
   lookup: {
     field: 'The attribute (or built-in) whose value is looked up.',

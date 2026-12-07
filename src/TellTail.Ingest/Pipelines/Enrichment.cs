@@ -43,6 +43,15 @@ public interface ILookupTableSource
 {
     /// <summary>The table, or null when there is none of that name (yet).</summary>
     LookupTableData? Find(string name);
+
+    /// <summary>
+    /// A lookup in the table <see cref="Find"/> returned found no index for its key column (a pipeline saved elsewhere
+    /// started using it before the tables here were refreshed): the event went without, and the source should build the
+    /// index, never on the caller's thread.
+    /// </summary>
+    void NotIndexed(string name, string keyColumn, bool ignoreCase)
+    {
+    }
 }
 
 /// <summary>What the GeoIP databases know of an address; every part may be missing.</summary>
@@ -126,7 +135,7 @@ public sealed class UserAgentInfo(
 
     public string? OsVersion { get; } = osVersion;
 
-    /// <summary><c>desktop</c>, <c>mobile</c>, <c>tablet</c> or <c>bot</c>.</summary>
+    /// <summary><c>desktop</c>, <c>mobile</c>, <c>tablet</c>, <c>tv</c> or <c>bot</c>.</summary>
     public string? DeviceType { get; } = deviceType;
 
     public string? DeviceBrand { get; } = deviceBrand;

@@ -21,6 +21,12 @@ public sealed class CsvException(string message, int line) : Exception(message)
 /// lookup). A row is found by hashing the key; its cells are read from the bytes only when it matches, and strings are
 /// built only for the cells asked for. So a table takes about its file's size, plus <see cref="IndexBytesPerRow"/> bytes
 /// per row for each index (<see cref="MemoryBytes"/>), not a string per cell.
+/// <para>
+/// A table parsed with <c>indexOnFirstLookup: false</c> (a node's held tables) builds indexes only in
+/// <see cref="Prepare"/>: a lookup by any other column is <see cref="NotIndexed"/>, so ingest never builds one, and the
+/// table holds only the indexes its owner asked for. Work for one request (a pipeline's test, a save's warnings) uses a
+/// <see cref="Temporary"/> view, whose other indexes are its own and freed with it.
+/// </para>
 /// </remarks>
 public sealed class LookupTableData
 {
@@ -32,21 +38,50 @@ public sealed class LookupTableData
     private const int PositionBits = 24;
     private const uint PositionMask = (1u << PositionBits) - 1;
 
+    /// <summary>The largest file (UTF-8, without a byte order mark) a slot can point into: every row's position + 1 fits in <see cref="PositionBits"/>.</summary>
+    private const int MaxDataBytes = (int)PositionMask - 1;
+
+    /// <summary>What <see cref="Find"/> returns when the table builds no index on lookup and has none for the column.</summary>
+    public const int NotIndexed = -2;
+
     private readonly byte[] _data;
     private readonly int _firstRow;
     private readonly Dictionary<string, int> _columns;
+    private readonly bool _indexOnFirstLookup;
     private readonly ConcurrentDictionary<(int Column, bool IgnoreCase), Lazy<Index>> _indexes = new();
 
-    private LookupTableData(string[] columns, byte[] data, int firstRow, int rows)
+    private LookupTableData(string[] columns, byte[] data, int firstRow, int rows, bool indexOnFirstLookup)
     {
         Columns = columns;
         _data = data;
         _firstRow = firstRow;
         RowCount = rows;
+        _indexOnFirstLookup = indexOnFirstLookup;
         _columns = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var i = 0; i < columns.Length; i++)
         {
             _columns[columns[i]] = i;
+        }
+    }
+
+    /// <summary>The same table (its bytes shared, not copied) with those of <paramref name="source"/>'s built indexes <paramref name="keep"/> takes.</summary>
+    private LookupTableData(LookupTableData source, bool indexOnFirstLookup, Func<(int Column, bool IgnoreCase), bool> keep)
+    {
+        Columns = source.Columns;
+        _data = source._data;
+        _firstRow = source._firstRow;
+        RowCount = source.RowCount;
+        _columns = source._columns;
+        _indexOnFirstLookup = indexOnFirstLookup;
+        foreach (var (key, index) in source._indexes)
+        {
+            if (index.IsValueCreated && keep(key))
+            {
+                var value = index.Value;
+                var built = new Lazy<Index>(() => value);
+                _ = built.Value;
+                _indexes[key] = built;
+            }
         }
     }
 
@@ -61,18 +96,41 @@ public sealed class LookupTableData
     /// <summary>The column's position, or -1 when the table has no such column.</summary>
     public int ColumnIndex(string column) => _columns.GetValueOrDefault(column, -1);
 
-    /// <summary>Builds the index for looking keys up in <paramref name="column"/> now (instead of at the first lookup).</summary>
+    /// <summary>The (column, case setting) pairs indexed so far.</summary>
+    public IEnumerable<(int Column, bool IgnoreCase)> Indexed => _indexes.Where(i => i.Value.IsValueCreated).Select(i => i.Key);
+
+    /// <summary>Whether the index for looking keys up in <paramref name="column"/> is built.</summary>
+    public bool IsIndexed(int column, bool ignoreCase) => _indexes.TryGetValue((column, ignoreCase), out var index) && index.IsValueCreated;
+
+    /// <summary>
+    /// A view of this table for one request (a pipeline's test, a save's warnings): it shares the bytes and the indexes
+    /// built so far, and builds any other index on its first lookup for itself only, so this table never holds it.
+    /// </summary>
+    public LookupTableData Temporary() => new(this, indexOnFirstLookup: true, _ => true);
+
+    /// <summary>
+    /// This table, as held (building no index on lookup), with only the indexes in <paramref name="used"/>, to drop those
+    /// no lookup uses any more: this one when it has no others.
+    /// </summary>
+    public LookupTableData Keeping(IReadOnlySet<(int Column, bool IgnoreCase)> used) =>
+        !_indexOnFirstLookup && Indexed.All(used.Contains) ? this : new(this, indexOnFirstLookup: false, used.Contains);
+
+    /// <summary>
+    /// Builds the index for looking keys up in <paramref name="column"/> now (instead of at the first lookup): the only way
+    /// a table parsed with <c>indexOnFirstLookup: false</c> gets one.
+    /// </summary>
     public void Prepare(int column, bool ignoreCase)
     {
         if (column >= 0 && column < Columns.Count)
         {
-            _ = IndexOf(column, ignoreCase);
+            _ = Build(column, ignoreCase);
         }
     }
 
     /// <summary>
     /// The row whose cell in <paramref name="column"/> is <paramref name="key"/> (the first such row), to read with
-    /// <see cref="Cell"/> or <see cref="Read"/>; -1 when none. Empty cells never match.
+    /// <see cref="Cell"/> or <see cref="Read"/>; -1 when none. Empty cells never match. <see cref="NotIndexed"/> when the
+    /// table builds no index on lookup and has none for the column (and nothing is built).
     /// </summary>
     public int Find(int column, string key, bool ignoreCase)
     {
@@ -81,7 +139,11 @@ public sealed class LookupTableData
             return -1;
         }
 
-        var index = IndexOf(column, ignoreCase);
+        if (IndexOf(column, ignoreCase) is not { } index)
+        {
+            return NotIndexed;
+        }
+
         var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var hash = string.GetHashCode(key, comparison);
         var slots = index.Slots;
@@ -146,7 +208,11 @@ public sealed class LookupTableData
     }
 
     /// <summary>How many rows have the same non-empty <paramref name="column"/> cell as a row before them (they never match).</summary>
-    public int Duplicates(int column, bool ignoreCase) => IndexOf(column, ignoreCase).Duplicates;
+    /// <remarks>
+    /// On a table that builds no index on lookup and has none for the column, the count is made with an index built for it
+    /// and dropped (a <see cref="Temporary"/> view keeps it for the request instead).
+    /// </remarks>
+    public int Duplicates(int column, bool ignoreCase) => (IndexOf(column, ignoreCase) ?? Fill(column, ignoreCase)).Duplicates;
 
     /// <summary>
     /// Parses a CSV file (RFC 4180): cells separated by commas, rows by CRLF, LF or CR; a cell in double quotes may hold
@@ -156,12 +222,19 @@ public sealed class LookupTableData
     /// are kept as written (not trimmed), but for white space around a quoted cell's quotes.
     /// </summary>
     /// <exception cref="CsvException">It isn't a CSV file a lookup table can be, or is over the limits in <see cref="LookupTables"/>.</exception>
-    public static LookupTableData Parse(string csv)
+    /// <param name="csv">The file.</param>
+    /// <param name="indexOnFirstLookup">
+    /// Whether a lookup by a column not indexed yet builds its index (else only <see cref="Prepare"/> builds one, and such a
+    /// lookup is <see cref="NotIndexed"/>).
+    /// </param>
+    public static LookupTableData Parse(string csv, bool indexOnFirstLookup = true)
     {
         var data = Encoding.UTF8.GetBytes(csv.StartsWith('﻿') ? csv[1..] : csv);
-        if (data.Length >= PositionMask)
+
+        // Uploads over LookupTables.MaxBytes are refused before this; here, a row's position must fit in an index slot.
+        if (data.Length > MaxDataBytes)
         {
-            throw new CsvException($"A lookup table can be at most {LookupTables.MaxBytes / (1024 * 1024)} MiB.", 1);
+            throw new CsvException($"The file is {data.Length:N0} bytes as UTF-8; a lookup table can be at most {MaxDataBytes:N0} bytes.", 1);
         }
 
         string[]? header = null;
@@ -207,7 +280,7 @@ public sealed class LookupTableData
 
         return header is null
             ? throw new CsvException("The file is empty: the first row must name the columns.", 1)
-            : new LookupTableData(header, data, firstRow, rows);
+            : new LookupTableData(header, data, firstRow, rows, indexOnFirstLookup);
     }
 
     /// <summary>
@@ -273,22 +346,28 @@ public sealed class LookupTableData
 
     private static bool IsBlank(ReadOnlySpan<CsvCell> record) => record.Length == 1 && record[0].Length == 0 && !record[0].Quoted;
 
-    private Index IndexOf(int column, bool ignoreCase) =>
-        _indexes.GetOrAdd((column, ignoreCase), key => new Lazy<Index>(() => Build(key.Column, key.IgnoreCase))).Value;
+    /// <summary>The column's index: built on first use when the table indexes on lookup, else only once <see cref="Prepare"/> built it (or null).</summary>
+    private Index? IndexOf(int column, bool ignoreCase) =>
+        _indexOnFirstLookup ? Build(column, ignoreCase)
+        : _indexes.TryGetValue((column, ignoreCase), out var index) && index.IsValueCreated ? index.Value : null;
+
+    /// <summary>The column's index, built (once, when several ask together) and kept.</summary>
+    private Index Build(int column, bool ignoreCase) =>
+        _indexes.GetOrAdd((column, ignoreCase), key => new Lazy<Index>(() => Fill(key.Column, key.IgnoreCase))).Value;
 
     /// <summary>
     /// Indexes the rows by their (non-empty) <paramref name="column"/> cell, the first row of each key only. Sized for the
     /// rows with a key, then again for the distinct keys when far fewer.
     /// </summary>
-    private Index Build(int column, bool ignoreCase)
+    private Index Fill(int column, bool ignoreCase)
     {
         var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var keyed = 0;
         ForEachKey(column, (_, _) => keyed++);
-        var index = Fill(keyed);
-        return index.Distinct * 2 < keyed ? Fill(index.Distinct) : index;
+        var index = Slots(keyed);
+        return index.Distinct * 2 < keyed ? Slots(index.Distinct) : index;
 
-        Index Fill(int keys)
+        Index Slots(int keys)
         {
             var slots = new uint[Math.Max(4, (int)Math.Min(int.MaxValue, (keys * 4L / 3) + 1))];
             var distinct = 0;

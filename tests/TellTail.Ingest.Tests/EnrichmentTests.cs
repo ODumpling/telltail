@@ -418,6 +418,63 @@ public sealed class EnrichmentTests
         Assert.True(allocated <= (3 * bytes) + (1 << 20), $"{allocated} bytes allocated for a {bytes}-byte file");
     }
 
+    // A held table builds indexes only when prepared: a lookup by another column builds nothing (and says so), a temporary
+    // view builds its own, and Keeping drops what no lookup uses.
+    [Fact]
+    public void A_held_table_builds_indexes_only_when_prepared_and_temporary_views_keep_theirs()
+    {
+        var table = LookupTableData.Parse("k,v\na,1\nb,1\nc,2\n", indexOnFirstLookup: false);
+        Assert.Equal(LookupTableData.NotIndexed, table.Find(0, "a", ignoreCase: false));
+        Assert.False(table.IsIndexed(0, ignoreCase: false));
+
+        table.Prepare(0, ignoreCase: false);
+        var bytes = table.MemoryBytes;
+        Assert.Equal("1", table.Cell(table.Find(0, "a", ignoreCase: false), 1));
+        Assert.Equal(LookupTableData.NotIndexed, table.Find(1, "2", ignoreCase: false));
+        Assert.Equal(LookupTableData.NotIndexed, table.Find(0, "A", ignoreCase: true));
+
+        // Counting repeated keys by another column builds an index for the count only.
+        Assert.Equal(1, table.Duplicates(1, ignoreCase: false));
+        Assert.Equal(bytes, table.MemoryBytes);
+
+        var view = table.Temporary();
+        Assert.True(view.IsIndexed(0, ignoreCase: false));
+        Assert.Equal("c", view.Cell(view.Find(1, "2", ignoreCase: false), 0));
+        Assert.Equal(1, view.Duplicates(1, ignoreCase: false));
+        Assert.True(view.IsIndexed(1, ignoreCase: false));
+        Assert.Equal(bytes, table.MemoryBytes);
+        Assert.Equal(new[] { (0, false) }, table.Indexed);
+
+        Assert.Same(table, table.Keeping(new HashSet<(int, bool)> { (0, false), (1, true) }));
+        var none = table.Keeping(new HashSet<(int, bool)>());
+        Assert.Empty(none.Indexed);
+        Assert.Equal(LookupTableData.NotIndexed, none.Find(0, "a", ignoreCase: false));
+        Assert.True(table.IsIndexed(0, ignoreCase: false));
+    }
+
+    [Fact]
+    public void A_lookup_by_a_column_the_held_table_hasnt_indexed_does_nothing_and_tells_the_source()
+    {
+        var tables = new FakeTables(indexOnFirstLookup: false, ("teams", "service,team\nbilling,one\n"));
+        var e = Run(Plain("m", ("svc", "billing")), Services(tables: tables), new LookupProcessor { Field = "svc", Table = "teams", KeyColumn = "service" });
+        Assert.False(e.Attributes.ContainsKey("team"));
+        Assert.Equal([("teams", "service", false)], tables.NotIndexedCalls);
+        Assert.False(tables.Find("teams")!.IsIndexed(0, ignoreCase: false));
+
+        tables.Find("teams")!.Prepare(0, ignoreCase: false);
+        e = Run(Plain("m", ("svc", "billing")), Services(tables: tables), new LookupProcessor { Field = "svc", Table = "teams", KeyColumn = "service" });
+        Assert.Equal("one", e.Attributes["team"].GetString());
+        Assert.Single(tables.NotIndexedCalls);
+    }
+
+    [Fact]
+    public void A_file_too_large_for_an_index_names_the_limit_it_hit()
+    {
+        var csv = "a\n" + new string('x', (1 << 24) - 3);
+        var message = Assert.Throws<CsvException>(() => LookupTableData.Parse(csv)).Message;
+        Assert.Equal("The file is 16,777,215 bytes as UTF-8; a lookup table can be at most 16,777,214 bytes.", message);
+    }
+
     [Theory]
     [InlineData("teams", true)]
     [InlineData("a", true)]
@@ -478,10 +535,19 @@ public sealed class EnrichmentTests
         }
     }
 
-    private sealed class FakeTables(params (string Name, string Csv)[] tables) : ILookupTableSource
+    private sealed class FakeTables(bool indexOnFirstLookup, params (string Name, string Csv)[] tables) : ILookupTableSource
     {
-        private readonly Dictionary<string, LookupTableData> _tables = tables.ToDictionary(t => t.Name, t => LookupTableData.Parse(t.Csv));
+        private readonly Dictionary<string, LookupTableData> _tables = tables.ToDictionary(t => t.Name, t => LookupTableData.Parse(t.Csv, indexOnFirstLookup));
+
+        public FakeTables(params (string Name, string Csv)[] tables)
+            : this(true, tables)
+        {
+        }
+
+        public List<(string Name, string KeyColumn, bool IgnoreCase)> NotIndexedCalls { get; } = [];
 
         public LookupTableData? Find(string name) => _tables.GetValueOrDefault(name);
+
+        public void NotIndexed(string name, string keyColumn, bool ignoreCase) => NotIndexedCalls.Add((name, keyColumn, ignoreCase));
     }
 }

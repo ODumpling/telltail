@@ -124,7 +124,8 @@ public sealed partial class ParsingPipelines(
         var steps = new List<StepTrace>();
         var state = new PipelineEvent(input);
 
-        // A draft's lookup may name a table no saved pipeline uses (so not held): it is read for this test only.
+        // A draft's lookup may name a table no saved pipeline uses (so not held): it is read for this test only. Either way
+        // it is a temporary view, so an index the draft looks up by is built for this test and never kept with the table.
         var drafted = new Dictionary<string, LookupTableData>(StringComparer.Ordinal);
         foreach (var table in draft.OfType<LookupProcessor>().Select(l => l.Table.Trim()).Distinct(StringComparer.Ordinal))
         {
@@ -369,6 +370,8 @@ public sealed partial class ParsingPipelines(
     private sealed class DraftTables(Dictionary<string, LookupTableData> drafted, ILookupTableSource? held) : ILookupTableSource
     {
         public LookupTableData? Find(string name) => drafted.GetValueOrDefault(name) ?? held?.Find(name);
+
+        public void NotIndexed(string name, string keyColumn, bool ignoreCase) => held?.NotIndexed(name, keyColumn, ignoreCase);
     }
 
     [LoggerMessage(LogLevel.Warning, "Parsing pipeline processors[{Index}] ({Scope}, {Type}) is not valid ({Setting}) and is skipped until it is fixed")]
