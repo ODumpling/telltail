@@ -23,12 +23,8 @@ public sealed class DocsReferenceTests
         {
             var name = "@" + field;
             Assert.True(rows.TryGetValue(name, out var row), $"{Page}: no row for {name} in the built-ins table.");
-            var target = (field.AppliesTo(TqlTarget.Events), field.AppliesTo(TqlTarget.Spans)) switch
-            {
-                (true, true) => "both",
-                (true, false) => "events",
-                _ => "spans",
-            };
+            string[] targets = [.. Enum.GetValues<TqlTarget>().Where(t => field.AppliesTo(t)).Select(t => t.ToString().ToLowerInvariant())];
+            var target = targets.Length == Enum.GetValues<TqlTarget>().Length ? "all" : string.Join(", ", targets);
             Assert.True(row[2] == target, $"{Page}: {name} applies to '{target}', the table says '{row[2]}'.");
             Assert.True(field.IsText() == (row[1] == "text"), $"{Page}: {name} is {(field.IsText() ? "" : "not ")}text, the table says '{row[1]}'.");
         }
@@ -125,7 +121,7 @@ public sealed class DocsReferenceTests
             limits["Computed field definitions one query's references add (each reference counts its definition's length)"]);
     }
 
-    /// <summary>Every line of every <c>```tql</c> block on every page is a valid filter (events or spans) or aggregate query.</summary>
+    /// <summary>Every line of every <c>```tql</c> block on every page is a valid filter (events or spans), aggregate or metric query.</summary>
     [Fact]
     public void Every_tql_example_in_the_docs_parses()
     {
@@ -159,6 +155,11 @@ public sealed class DocsReferenceTests
 
     private static string? Parses(string query)
     {
+        if (TqlParser.IsMetric(query))
+        {
+            return Try(() => TqlParser.ParseMetric(query));
+        }
+
         if (TqlParser.IsAggregate(query))
         {
             return Try(() => TqlParser.ParseAggregate(query, Computed));

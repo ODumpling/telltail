@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\TellTail.Ingest\TellTail.Ingest.csproj" />
+    <ProjectReference Include="..\..\src\TellTail.Storage.Embedded\TellTail.Storage.Embedded.csproj" />
     <Compile Include="..\Shared\SampleData.cs" Link="SampleData.cs" />
   </ItemGroup>
 

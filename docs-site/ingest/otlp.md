@@ -1,14 +1,14 @@
 # OpenTelemetry (OTLP)
 
-TellTail is an OTLP endpoint for **logs** and **traces** (metrics are not accepted). Point an OpenTelemetry SDK or Collector at it over HTTP or gRPC and send the API key as a header.
+TellTail is an OTLP endpoint for **logs**, **traces** and **metrics**. Point an OpenTelemetry SDK or Collector at it over HTTP or gRPC and send the API key as a header.
 
 ## OTLP/HTTP
 
-- `POST /v1/logs` and `POST /v1/traces` on the main port (`5341`).
+- `POST /v1/logs`, `POST /v1/traces` and `POST /v1/metrics` on the main port (`5341`).
 - Binary protobuf (`Content-Type: application/x-protobuf`) or OTLP/JSON (`application/json`), optionally `Content-Encoding: gzip`.
 - Responses follow the OTLP/HTTP spec in the request's encoding: `200` with an export response (with `partial_success` when some records were rejected), or an error with a `google.rpc.Status` body: `400` malformed, `413` too large, `415` unsupported content type or encoding, `429`/`503` + `Retry-After` when the ingest queue is full or the server is stopping.
 
-SDKs append `/v1/logs` and `/v1/traces` to a base endpoint, so give them the server root:
+SDKs append `/v1/logs`, `/v1/traces` and `/v1/metrics` to a base endpoint, so give them the server root:
 
 ```sh
 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
@@ -32,7 +32,7 @@ curl -X POST http://localhost:5341/v1/logs \
 ## OTLP/gRPC
 
 - Port `4317`, plaintext HTTP/2 (put a gRPC-capable TLS proxy in front for TLS, or use an `https` URL with a configured certificate). With `Kestrel:Endpoints` configured, the listener is added to those endpoints.
-- The logs and trace `Export` methods; gzip compression is supported.
+- The logs, trace and metrics `Export` methods; gzip compression is supported.
 - The API key goes in the `authorization` metadata (`Bearer tt_...`).
 - `Ingest:OtlpGrpcUrl` sets the listener (default `http://*:4317`); an empty value turns gRPC ingest off. Docker images must publish the port (`-p 4317:4317`).
 
@@ -67,6 +67,9 @@ service:
     traces:
       receivers: [otlp]
       exporters: [otlphttp/telltail]
+    metrics:
+      receivers: [otlp]
+      exporters: [otlphttp/telltail]
 ```
 
 For gRPC use the `otlp` exporter with `endpoint: telltail:4317` and `tls: { insecure: true }`.
@@ -84,7 +87,23 @@ For gRPC use the `otlp` exporter with `endpoint: telltail:4317` and `tls: { inse
 | Resource attributes | `@Resource.<key>`; `service.name` → `@Service`; `deployment.environment.name` (or the older `deployment.environment`) → `@Environment` |
 | Scope name and version, event name | Properties `otel.scope.name`, `otel.scope.version`, `event.name` |
 
-Spans map the same way for service, environment and resource; see [Traces](/features/traces) for span fields. Records that can't be stored (for example text containing NUL characters, ids of the wrong length, or a time after 2149-06-06) are rejected and counted in `partial_success`.
+Spans map the same way for service, environment and resource; see [Traces](/features/traces) for span fields. Metrics: see [How OTLP maps to metrics](#how-otlp-maps-to-metrics). Records that can't be stored (for example text containing NUL characters, ids of the wrong length, or a time after 2149-06-06) are rejected and counted in `partial_success`.
+
+## How OTLP maps to metrics
+
+Each data point is stored with its metric's name, description, unit and type, its time and start time (unknown when not given or after the point's time), its attributes, and the resource (`service.name` → `@Service`, `deployment.environment.name` or `deployment.environment` → `@Environment`) and scope (name and version) it came from. Query them in the [metrics explorer](/features/metrics) or with [metric queries](/query/reference#metric-queries).
+
+| OTLP | TellTail |
+| --- | --- |
+| Gauge | `gauge`: each point's value |
+| Sum | `sum`: the value, its temporality (delta or cumulative) and whether it is monotonic |
+| Histogram | `histogram`: count, sum, min, max, the explicit bounds and bucket counts, and the temporality |
+| Exponential histogram | Stored as a `histogram` with explicit bounds at every bucket edge: each exponential bucket becomes one bucket (negative buckets, the zero bucket from `-zero_threshold` to `zero_threshold`, or from 0 when there are no negative buckets so low percentiles aren't negative, then positive ones), with empty buckets below the lowest edge, in the gaps around the zero bucket and above the highest edge, so its precision is the histogram's scale. With a zero threshold of 0 the zero count is in the bucket ending at 0. An outermost edge past the largest double is left out (that bucket is unbounded); a point with a bucket that starts past it is rejected |
+| Summary | **Rejected**, counted in `partial_success`; configure the SDK or Collector to send histograms instead |
+
+Integer values are stored as doubles (exact up to 2^53). A point without a time is stored at the time received; one without a start time has an unknown start (cumulative resets are then only detected by a monotonic value dropping). Points flagged as having no recorded value are skipped. Rejected and counted in `partial_success`: points without a value, with a value (or histogram sum, min or max) that isn't a finite number, histograms whose bucket counts don't match their bounds or whose bounds aren't finite and increasing, histograms with more than 1024 buckets, histograms whose count, or bucket counts added up, are over 2^63 - 1, histograms whose bucket counts (with an exponential histogram's zero count) don't add up to their count, and exponential histograms whose zero threshold is negative or not a finite number, or with a bucket that starts past the largest double (the error names the bucket).
+
+Metric data points share the ingest queue, request limits, [API key settings](/ingest/#api-keys) (applied properties and the key id; a key's minimum level doesn't apply) and [redaction](/ingest/redaction) with logs and spans. [Parsing pipelines](/ingest/pipelines) and [ingest filters](/ingest/filters) are for events only.
 
 ## Limits
 
