@@ -18,10 +18,10 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: true
 
 jobs:
-  dotnet:
-    name: .NET build and test
+  dotnet-format:
+    name: .NET format check
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -38,22 +38,118 @@ jobs:
       - name: Restore
         run: dotnet restore
 
+      - name: Format check
+        run: dotnet format --verify-no-changes --no-restore
+
+  # The tests, split into shards run side by side, each building on its own runner (#278). TEST_SHARDS names the
+  # TellTail.IntegrationTests classes each shard runs ("shard: Class Class ..."); the "other" shard runs every other test
+  # in every test project, so a new or renamed class always runs somewhere. A shard named here must also be in the matrix
+  # (checked below). To rebalance, compare the shards' durations and the per-class times in their test-results artifacts.
+  dotnet-test:
+    name: .NET test (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [clickhouse, migrated, embedded-a, embedded-b, other]
+    env:
+      # clickhouse and migrated each start their own ClickHouse containers. Each conformance class runs its tests one after
+      # another (one xUnit collection), so the five embedded ones are split over two shards to keep the longest chain short.
+      TEST_SHARDS: |
+        clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests
+        migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
+        embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests
+        embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      # Only restored here: the format job saves the cache, so the shards don't race to save the same key.
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('global.json', '**/Directory.Build.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore
+
       # The web app has its own job; skip bundling it into wwwroot here.
       - name: Build
         run: dotnet build --no-restore -c Release -p:SkipWebBuild=true
 
-      - name: Format check
-        run: dotnet format --verify-no-changes --no-restore
-
       # A test host with no test finishing for 5 minutes is dumped and stopped (failing the run) instead of running into the
-      # job's timeout; the tests still running then are listed in a *_hang.log next to the dump. Tests running for over
-      # longRunningTestSeconds (xunit.runner.json) are reported in the diagnostic log, listed below on a failure.
+      # job's timeout; the tests still running then are listed in a *_hang.log next to the dump. xUnit's notices of tests
+      # running for 2 minutes (longRunningTestSeconds) reach only the test hosts' diagnostic logs, read further down.
       - name: Test
-        run: >-
-          dotnet test --no-build -c Release
-          --results-directory "${{ runner.temp }}/test-results"
-          --hangdump --hangdump-timeout 5m --hangdump-type Heap
-          --diagnostic --diagnostic-synchronous-write --diagnostic-verbosity Information --diagnostic-output-directory "${{ runner.temp }}/test-diagnostics"
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+          RESULTS: ${{ runner.temp }}/test-results
+        run: |
+          shards=0 found= args=() listed=()
+          while read -r name classes; do
+            [ -n "$name" ] || continue
+            name=${name%:} shards=$((shards + 1))
+            for class in $classes; do
+              # A renamed class would quietly move to "other" and undo the balance; one listed twice would run twice.
+              if ! grep -rqE "class $class\b" tests/TellTail.IntegrationTests --include='*.cs'; then
+                echo "::error::TEST_SHARDS names $class, which isn't a class in tests/TellTail.IntegrationTests."
+                exit 1
+              fi
+              listed+=("$class")
+              if [ "$SHARD" = other ]; then
+                args+=(--filter-not-class "TellTail.IntegrationTests.$class")
+              elif [ "$SHARD" = "$name" ]; then
+                args+=(--filter-class "TellTail.IntegrationTests.$class")
+              fi
+            done
+            if [ "$SHARD" = "$name" ]; then found=1; fi
+          done <<< "$TEST_SHARDS"
+          dupes=$(printf '%s\n' "${listed[@]}" | sort | uniq -d)
+          if [ -n "$dupes" ]; then
+            echo "::error::TEST_SHARDS names these classes more than once: $dupes"
+            exit 1
+          fi
+          # Every shard in TEST_SHARDS has a job, or its classes would run nowhere.
+          if [ "$SHARD_COUNT" != $((shards + 1)) ]; then
+            echo "::error::The matrix has $SHARD_COUNT shards, TEST_SHARDS names $shards plus \"other\": add the missing ones to the matrix."
+            exit 1
+          fi
+          if [ "$SHARD" = other ]; then
+            project=()
+          elif [ -n "$found" ]; then
+            project=(--project tests/TellTail.IntegrationTests)
+          else
+            echo "::error::Shard $SHARD isn't in TEST_SHARDS."
+            exit 1
+          fi
+          dotnet test --no-build -c Release "${project[@]}" "${args[@]}" \
+            --results-directory "$RESULTS" --report-xunit-xml \
+            --hangdump --hangdump-timeout 5m --hangdump-type Heap \
+            --diagnostic --diagnostic-verbosity Information --diagnostic-synchronous-write \
+            --diagnostic-output-directory "$RESULTS/diagnostics"
+
+      # Each test noticed running for 2 minutes or more, with the longest time noticed (it may have finished soon after):
+      # the likely culprits when a shard runs long, hangs or is cancelled. Also when cancelled, like the next step.
+      - name: List long-running tests
+        if: always()
+        run: |
+          shopt -s globstar nullglob
+          logs=("${{ runner.temp }}"/test-results/diagnostics/**/*.diag)
+          [ ${#logs[@]} -gt 0 ] || exit 0
+          long=$(sed -nE "s/.*\[Long Running Test\] '(.*)', Elapsed: ([0-9:.]+).*/\2\t\1/p" "${logs[@]}" \
+            | sort -t $'\t' -k2,2 -k1,1r | awk -F '\t' '!seen[$2]++' | sort -r)
+          [ -n "$long" ] || exit 0
+          echo "$long"
+          message=${long//'%'/%25}
+          message=${message//$'\r'/%0D}
+          message=${message//$'\n'/%0A}
+          echo "::warning title=Long-running tests::$message"
 
       # Also when cancelled: a late hang's dump can run into the job's timeout.
       - name: List tests running at a hang
@@ -68,27 +164,54 @@ jobs:
             echo "::error title=Test host hung::$message"
             cat "$log"
           done
-          grep -h "Long Running Test" "${{ runner.temp }}"/test-diagnostics/*.diag | tail -n 100 || true
 
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
-          name: hang-dumps
+          name: hang-dumps-${{ matrix.shard }}
           compression-level: 1
           path: |
             ${{ runner.temp }}/test-results/**/*_hang.log
             ${{ runner.temp }}/test-results/**/*_hang.dmp
-            ${{ runner.temp }}/test-diagnostics/*.diag
           if-no-files-found: ignore
           retention-days: 7
 
-      # Server-side time of the ClickHouse filters at the length limit (ClickHouseQueryLog), for comparing runs.
+      # Each test's and class's time (xUnit XML), for balancing the shards, and the test hosts' diagnostic logs.
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: clickhouse-limits
+          name: test-results-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/test-results/**/*.xml
+            ${{ runner.temp }}/test-results/diagnostics/**/*.diag
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # Server-side time of the ClickHouse filters at the length limit (ClickHouseQueryLog), for comparing runs. Written by
+      # the ClickHouse and migrated conformance classes; the clickhouse shard's keeps the name, the others' (migrated) are
+      # named after their shard so they can't clash.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.shard == 'clickhouse' && 'clickhouse-limits' || format('clickhouse-limits-{0}', matrix.shard) }}
           path: ${{ runner.temp }}/clickhouse-limits.txt
           if-no-files-found: ignore
+
+  # The one check to require: fails unless the format check and every test shard passed (a shard past its timeout too).
+  dotnet:
+    name: .NET build and test
+    if: always()
+    needs: [dotnet-format, dotnet-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check results
+        env:
+          FORMAT: ${{ needs.dotnet-format.result }}
+          TEST: ${{ needs.dotnet-test.result }}
+        run: |
+          echo "Format check: $FORMAT, tests: $TEST"
+          test "$FORMAT" = success && test "$TEST" = success
 
   web:
     name: Web lint, typecheck, test and build
