@@ -27,6 +27,8 @@
     <!-- Shared with the web tests: click-to-filter TQL generated there must parse and match here. -->
     <None Include="..\..\web\src\lib\property-filter.cases.json" Link="fixtures\property-filters.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="telltail-realm.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Names a test still running after longRunningTestSeconds in the log (a hang in CI). -->
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

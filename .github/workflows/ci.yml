@@ -46,12 +46,14 @@ jobs:
         run: dotnet format --verify-no-changes --no-restore
 
       # A test host with no test finishing for 5 minutes is dumped and stopped (failing the run) instead of running into the
-      # job's timeout; the tests still running then are listed in a *_hang.log next to the dump.
+      # job's timeout; the tests still running then are listed in a *_hang.log next to the dump. Tests running for over
+      # longRunningTestSeconds (xunit.runner.json) are reported in the diagnostic log, listed below on a failure.
       - name: Test
         run: >-
           dotnet test --no-build -c Release
           --results-directory "${{ runner.temp }}/test-results"
           --hangdump --hangdump-timeout 5m --hangdump-type Heap
+          --diagnostic --diagnostic-verbosity Information --diagnostic-output-directory "${{ runner.temp }}/test-diagnostics"
 
       # Also when cancelled: a late hang's dump can run into the job's timeout.
       - name: List tests running at a hang
@@ -66,6 +68,7 @@ jobs:
             echo "::error title=Test host hung::$message"
             cat "$log"
           done
+          grep -h "Long Running Test" "${{ runner.temp }}"/test-diagnostics/*.diag | tail -n 100 || true
 
       - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
@@ -75,6 +78,7 @@ jobs:
           path: |
             ${{ runner.temp }}/test-results/**/*_hang.log
             ${{ runner.temp }}/test-results/**/*_hang.dmp
+            ${{ runner.temp }}/test-diagnostics/*.diag
           if-no-files-found: ignore
           retention-days: 7
 
