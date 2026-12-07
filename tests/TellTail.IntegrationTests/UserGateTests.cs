@@ -75,9 +75,9 @@ public sealed class UserGateTests(PostgresFixture postgres) : IClassFixture<Post
     [Fact]
     public async Task A_user_change_waits_for_another_node_holding_the_gate_longer_than_the_command_timeout()
     {
-        // Commands time out after 2 s here; the change waits for the gate however long another node holds it, and the
-        // commands it runs once in keep the 2 s limit.
-        var connection = new NpgsqlConnectionStringBuilder(NewDatabase()) { CommandTimeout = 2 }.ToString();
+        // Commands time out after 5 s here; the change waits for the gate however long another node holds it, and the
+        // commands it runs once in keep the 5 s limit.
+        var connection = new NpgsqlConnectionStringBuilder(NewDatabase()) { CommandTimeout = 5 }.ToString();
         var commands = new CommandTimeouts();
         await using var server = TellTailFactory.With(
             Settings(connection),
@@ -91,21 +91,26 @@ public sealed class UserGateTests(PostgresFixture postgres) : IClassFixture<Post
 
         commands.Clear();
         var create = client.PostAsJsonAsync("/api/users", new { userName = "waited", password = TellTailFactory.AdminPassword, role = "Viewer" }, Ct);
-        await Task.Delay(TimeSpan.FromSeconds(4), Ct);
-        Assert.False(create.IsCompleted);
+        if (await Task.WhenAny(create, Task.Delay(TimeSpan.FromSeconds(8), Ct)) == create)
+        {
+            var outcome = create.IsCompletedSuccessfully
+                ? $"answered {(int)(await create).StatusCode}"
+                : $"ended {create.Status}: {create.Exception?.GetBaseException()}";
+            Assert.Fail($"The change {outcome} while another node held the gate.");
+        }
 
         await transaction.CommitAsync(Ct);
-        var response = await create;
+        var response = await create.WaitAsync(TimeSpan.FromSeconds(30), Ct);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         Assert.Equal(1, await CountAsync(server, db => db.Users.Where(u => u.UserName == "waited")));
 
-        // The gate's transaction: the lock without a timeout, then the change's commands with the 2 s one again.
+        // The gate's transaction: the lock without a timeout, then the change's commands with the 5 s one again.
         var locked = Assert.Single(commands.Snapshot(), c => c.Text.Contains("pg_advisory_xact_lock", StringComparison.Ordinal));
         Assert.Equal(0, locked.Timeout);
         var inGate = commands.Snapshot().Where(c => c.Transaction is not null && ReferenceEquals(c.Transaction, locked.Transaction)).ToList();
         var after = inGate.Skip(inGate.IndexOf(locked) + 1).ToList();
         Assert.NotEmpty(after);
-        Assert.All(after, c => Assert.Equal(2, c.Timeout));
+        Assert.All(after, c => Assert.Equal(5, c.Timeout));
     }
 
     [Fact]
@@ -128,7 +133,8 @@ public sealed class UserGateTests(PostgresFixture postgres) : IClassFixture<Post
 
         // Postgres cancels the waiting statement: nothing waits for the lock any more.
         await cancel.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => create);
+        // Bounded: a wait the cancellation doesn't end fails with a TimeoutException rather than hanging.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => create.WaitAsync(TimeSpan.FromSeconds(30), Ct));
         await WaitForAsync(() => GateWaitersAsync(connection), waiters => waiters == 0);
 
         await transaction.CommitAsync(Ct);
@@ -153,6 +159,18 @@ public sealed class UserGateTests(PostgresFixture postgres) : IClassFixture<Post
         });
         Assert.Equal(0, inside);
         Assert.Equal(30, db.Database.GetCommandTimeout());
+
+        // None set (null: the provider's default) is restored as it was.
+        db.Database.SetCommandTimeout(null);
+        var unset = db.Database.GetCommandTimeout();
+        await db.Database.WithoutCommandTimeoutAsync(() =>
+        {
+            inside = db.Database.GetCommandTimeout();
+            return Task.CompletedTask;
+        });
+        Assert.Equal(0, inside);
+        Assert.Equal(unset, db.Database.GetCommandTimeout());
+        db.Database.SetCommandTimeout(30);
 
         // Also when the wait fails (cancelled, or the connection lost).
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.Database.WithoutCommandTimeoutAsync(

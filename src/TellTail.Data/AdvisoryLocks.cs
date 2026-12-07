@@ -24,8 +24,11 @@ public static class AdvisoryLocks
             () => database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({key})", cancellationToken));
     }
 
-    /// <summary>Runs <paramref name="command"/> with no command timeout (0: unlimited), then restores the one set before.</summary>
-    public static async Task WithoutCommandTimeoutAsync(this DatabaseFacade database, Func<Task> command)
+    /// <summary>
+    /// Runs <paramref name="command"/> with no command timeout (0: unlimited), then restores the one set before. Only for
+    /// lock waits that the caller's cancellation can end: anything else keeps the timeout.
+    /// </summary>
+    internal static async Task WithoutCommandTimeoutAsync(this DatabaseFacade database, Func<Task> command)
     {
         var timeout = database.GetCommandTimeout();
         database.SetCommandTimeout(0);
