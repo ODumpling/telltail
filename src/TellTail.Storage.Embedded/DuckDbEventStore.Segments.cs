@@ -99,27 +99,40 @@ public sealed partial class DuckDbEventStore
     private sealed record Signal(string Table, string Folder, string Catalog, string Columns, string Time, string SortKey, string Levels)
     {
         /// <summary>
-        /// The columns a segment file of <paramref name="format"/> holds (<see cref="SegmentInfo.Format"/>), in
-        /// <see cref="Columns"/> order. Metric segments have no <c>error_group</c>, so every format holds all of theirs.
+        /// Columns segment files of older formats (<see cref="SegmentInfo.Format"/>) don't have: each one's name, DuckDB
+        /// type, and the format its files first hold it in.
         /// </summary>
+        public IReadOnlyList<(string Name, string Type, int Since)> Added { get; init; } = [];
+
+        /// <summary>The columns a segment file of <paramref name="format"/> holds, in <see cref="Columns"/> order.</summary>
         public string FileColumns(int format) =>
-            format >= SegmentInfo.CurrentFormat || !HasErrorGroup ? Columns : Columns[..Columns.LastIndexOf(", error_group", StringComparison.Ordinal)];
+            Added.All(a => a.Since <= format) ? Columns : string.Join(", ", ColumnList.Where(c => !Added.Any(a => a.Name == c && a.Since > format)));
 
         /// <summary>
         /// What a read selects from a segment file of <paramref name="format"/>: <see cref="Columns"/>, the ones the format
         /// predates as NULL.
         /// </summary>
         public string ReadColumns(int format) =>
-            format >= SegmentInfo.CurrentFormat || !HasErrorGroup ? Columns : FileColumns(format) + ", NULL::VARCHAR AS error_group";
+            Added.All(a => a.Since <= format)
+                ? Columns
+                : string.Join(", ", ColumnList.Select(c => Added.FirstOrDefault(a => a.Name == c && a.Since > format) is { Name: not null } a ? $"NULL::{a.Type} AS {c}" : c));
 
-        private bool HasErrorGroup => Columns.EndsWith(", error_group", StringComparison.Ordinal);
+        private IEnumerable<string> ColumnList => Columns.Split(", ");
     }
 
+    // Format 1 added the error group (events and spans), format 2 the event's log pattern. Metric and profile segments
+    // have the same columns in every format.
     private static readonly Signal EventSignal =
-        new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)");
+        new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)")
+        {
+            Added = [("error_group", "VARCHAR", 1), ("pattern", "VARCHAR", 2)],
+        };
 
     private static readonly Signal SpanSignal =
-        new("spans", SpanSegmentsFolder, "span_segments", SpanColumns, "start", "trace_id, start", "[]::VARCHAR[]");
+        new("spans", SpanSegmentsFolder, "span_segments", SpanColumns, "start", "trace_id, start", "[]::VARCHAR[]")
+        {
+            Added = [("error_group", "VARCHAR", 1)],
+        };
 
     private static readonly Signal MetricSignal =
         new("metric_points", MetricSegmentsFolder, "metric_segments", MetricColumns, "timestamp", "name, series_id, timestamp", "[]::VARCHAR[]");

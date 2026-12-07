@@ -82,7 +82,7 @@ The sidebar lists [signals](/features/live-tail-signals#signals): saved filters 
 | --- | --- |
 | CSV | A header row, then `timestamp, level, message, exception, service, environment, traceId, spanId, id, messageTemplate, properties, resource`; `properties` and `resource` are JSON objects. A value starting with `=`, `+`, `-`, `@` (or their full-width forms), a tab, a carriage return or a line feed gets a leading `'`, and so does such a start after a `;` or a line break inside a value (spreadsheets in `;` locales split there), so spreadsheets don't run it as a formula |
 | JSON | One array of events, each as `GET /api/events` returns it |
-| CLEF | One JSON object per line: `@t`, `@mt`, `@m`, `@l`, `@x`, `@i`, `@tr`, `@sp` and the properties (a leading `@` doubled). `Service`, `Environment` and `Resource` are added as properties unless one already has that name. The file can be sent back to [`/ingest/clef`](/ingest/http#clef); those three then stay properties (CLEF has no fields for them) |
+| CLEF | One JSON object per line: `@t`, `@mt`, `@m` (left out for a [message template](/features/log-patterns) that came alone, without its message and properties, so it is read back as a template), `@l`, `@x`, `@i`, `@tr`, `@sp` and the properties (a leading `@` doubled). `Service`, `Environment` and `Resource` are added as properties unless one already has that name. The file can be sent back to [`/ingest/clef`](/ingest/http#clef); those three then stay properties (CLEF has no fields for them) |
 
 The download is streamed, a page of events at a time, and runs under `Query:Timeout` like any search: a timeout before the download starts is a `503`, a later one cuts the connection, so the browser reports a failed download rather than saving a short file.
 

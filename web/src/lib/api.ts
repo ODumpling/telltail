@@ -161,6 +161,8 @@ export type LogEvent = {
   apiKeyId: number | null
   /** The error group fingerprint (`@ErrorGroup`); null without an exception, or stored before error grouping. */
   errorGroup?: string | null
+  /** The log pattern key (`@Pattern`); null or missing for events stored before patterns. */
+  pattern?: string | null
 }
 
 /** `next` is the cursor for the following page; null when there is none. */
@@ -290,6 +292,76 @@ export const eventsPageQuery = ({ filter, from, to }: { filter: string; from: st
     queryKey: ['events', 'page', { filter, from, to }],
     queryFn: () => searchEvents({ filter, from, to }),
     structuralSharing: false, // it would copy raw JSON numbers into plain objects
+  })
+
+/**
+ * One log pattern of `GET /api/events/patterns`. `key` is null for events stored before patterns, which group by
+ * `eventType`. `text` is the message template (`templated`) or the message with what varies masked (`<n>`, `<ip>`, ...);
+ * `filter` is the TQL that finds its events; `trend` counts them per bucket of {@link EventPatterns.times}.
+ */
+export type EventPattern = {
+  key: string | null
+  eventType: number | null
+  text: string
+  templated: boolean
+  count: number
+  sample: string
+  filter: string
+  trend: number[] | null
+}
+
+/**
+ * The patterns of the events a search finds, the most events first; `truncated` when `groups` has more than listed;
+ * `trendsOmitted` when they are listed without trends (`Query:MaxRows` can't hold them).
+ */
+export type EventPatterns = {
+  total: number
+  groups: number
+  truncated: boolean
+  from: string | null
+  to: string
+  bucket: string | null
+  times: string[]
+  patterns: EventPattern[]
+  trendsOmitted: boolean
+}
+
+/** Patterns listed by the events page (the server's default; at most 200). */
+export const patternsLimit = 50
+
+/**
+ * The log patterns of the events matching `filter` and the signals in the time range (a relative range is resolved
+ * when it runs). Fails like a search: {@link InvalidFilterError}, {@link QueryLimitError}. Reset it to rerun.
+ */
+export const patternsQuery = ({
+  filter = '',
+  range = {},
+  signals = noSignals,
+}: { filter?: string; range?: TimeRange; signals?: SelectedSignals } = {}) =>
+  queryOptions({
+    queryKey: ['patterns', { filter, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
+    queryFn: async (): Promise<EventPatterns> => {
+      const { from, to } = resolveTimeRange(range)
+      const params = new URLSearchParams({ limit: String(patternsLimit) })
+      if (filter) params.set('filter', filter)
+      if (signals.ids.length) params.set('signals', signals.ids.join(','))
+      if (from) params.set('from', from)
+      if (to) params.set('to', to)
+      const response = await fetch(`/api/events/patterns?${params}`, { headers: { Accept: 'application/json' } })
+      if (response.status === 401) throw new UnauthorizedError('/api/events/patterns failed: 401')
+      if (response.status === 403) throw new ForbiddenError('/api/events/patterns failed: 403')
+      const limited = await queryLimitError(response)
+      if (limited) throw limited
+      if (response.status === 400) {
+        const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
+        const message = problem?.errors?.filter?.[0]
+        if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+      }
+      if (!response.ok) throw new Error(`/api/events/patterns failed: ${response.status}`)
+      return (await response.json()) as EventPatterns
+    },
+    staleTime: Infinity,
+    gcTime: 0,
   })
 
 /** An event plus the server's JSON for it, copied as is. */

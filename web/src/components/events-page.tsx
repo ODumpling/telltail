@@ -6,6 +6,7 @@ import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
 import { AskButton, AskPanel, ExplainQueryError } from '@/components/assistant'
+import { PatternsView } from '@/components/patterns-view'
 import { EventDetails } from '@/components/event-details'
 import { ExportMenu } from '@/components/export-menu'
 import { EventHistogram, type CompareSelection } from '@/components/event-histogram'
@@ -22,15 +23,17 @@ import {
   exportEvents,
   InvalidFilterError,
   isAggregateQuery,
+  patternsQuery,
   queryErrorMessage,
   signalsQuery,
   type EventExportFormat,
+  type EventPattern,
   type LogEvent,
 } from '@/lib/api'
 import { saveFile, type ExportOption } from '@/lib/export'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { firstLine, formatTimestamp } from '@/lib/format'
-import { appendFilter } from '@/lib/property-filter'
+import { appendFilter, hasClause } from '@/lib/property-filter'
 import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
 import type { BaselineOption } from '@/lib/rate-change'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
@@ -43,7 +46,7 @@ const eventExportOptions: ExportOption<EventExportFormat>[] = [
 ]
 
 export function EventsPage() {
-  const { filter = '', signals: signalsParam, event: openId, range: preset, from, to } = useSearch({ from: '/events/' })
+  const { filter = '', signals: signalsParam, event: openId, view, range: preset, from, to } = useSearch({ from: '/events/' })
   const range = useMemo<TimeRange>(
     () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
@@ -72,17 +75,21 @@ export function EventsPage() {
   const signalsReady = selectedIds.length === 0 || (!signalList.isPending && (!unknownIds || checkedNow))
   // A `select ...` runs as an aggregate query (chart/table) instead of an event search.
   const aggregate = isAggregateQuery(filter)
+  // The log patterns of the matching events instead of the events (not for an aggregate query).
+  const patterns = view === 'patterns' && !aggregate
   const query = eventsInfiniteQuery({ filter, range, signals })
   const { data, error, isPending, isError, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
-    useInfiniteQuery({ ...query, enabled: !aggregate && signalsReady })
+    useInfiniteQuery({ ...query, enabled: !aggregate && !patterns && signalsReady })
   const selectQuery = aggregateQuery({ query: filter, range, signals })
   const results = useQuery({ ...selectQuery, enabled: aggregate && signalsReady })
+  const patternQuery = patternsQuery({ filter, range, signals })
+  const patternResults = useQuery({ ...patternQuery, enabled: patterns && signalsReady })
   const history = useMemo(() => data?.pages.flatMap((page) => page.events) ?? [], [data])
-  const activeError = aggregate ? results.error : error
+  const activeError = aggregate ? results.error : patterns ? patternResults.error : error
   const filterError = activeError instanceof InvalidFilterError ? activeError : null
   // Live mode streams new events matching the filter on top of the history, so it needs a valid filter and a range
   // that runs to now. Changing the filter starts a new stream.
-  const liveBlocked = aggregate ? 'aggregate' : filterError ? 'invalid' : to ? 'range' : null
+  const liveBlocked = aggregate ? 'aggregate' : patterns ? 'patterns' : filterError ? 'invalid' : to ? 'range' : null
   const liveFilter = filter.trim()
   const [paused, setPaused] = useState(false)
   const live = liveWanted && !liveBlocked && signalsReady
@@ -108,11 +115,15 @@ export function EventsPage() {
   const events = useMemo(() => (live ? mergeNewestFirst(feed.rows, history) : history), [live, feed.rows, history])
   const filtered = Boolean(filter) || signals.ids.length > 0
   const narrowed = Boolean(filtered || preset || from || to)
-  const refreshing = aggregate ? results.isFetching : isFetching && !isFetchingNextPage
+  const refreshing = aggregate ? results.isFetching : patterns ? patternResults.isFetching : isFetching && !isFetchingNextPage
 
   // Back to the first page: refetching in place would re-run every loaded page.
   const reload = () => {
     void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
+    if (patterns) {
+      void queryClient.resetQueries({ queryKey: patternQuery.queryKey, exact: true })
+      return
+    }
     void queryClient.resetQueries({ queryKey: aggregate ? selectQuery.queryKey : query.queryKey, exact: true })
     if (!aggregate) void queryClient.resetQueries({ queryKey: ['histogram'] })
   }
@@ -136,6 +147,7 @@ export function EventsPage() {
         filter: prev.filter,
         signals: prev.signals,
         event: prev.event,
+        view: prev.view,
         range: next.range,
         from: next.from,
         to: next.to,
@@ -153,6 +165,20 @@ export function EventsPage() {
   }, [knownIds, signalsParam, navigate])
 
   const openEvent = (id: string | undefined) => void navigate({ search: (prev) => ({ ...prev, event: id }) })
+
+  const showView = (next: 'events' | 'patterns') =>
+    void navigate({ search: (prev) => ({ ...prev, view: next === 'patterns' ? 'patterns' : undefined, event: undefined }) })
+
+  // A pattern's events: narrowed to them here, left out, or listed (a filter that already narrows to the clause keeps it once).
+  const narrowTo = (clause: string, next: 'events' | 'patterns') => {
+    const narrowed = hasClause(filter, clause) ? filter.trim() : appendFilter(filter, clause)
+    void navigate({ search: (prev) => ({ ...prev, filter: narrowed, view: next === 'patterns' ? 'patterns' : undefined, event: undefined }) })
+  }
+  const patternActions = {
+    onFilter: (p: EventPattern) => narrowTo(p.filter, 'patterns'),
+    onExclude: (p: EventPattern) => narrowTo(`not (${p.filter})`, 'patterns'),
+    onViewEvents: (p: EventPattern) => narrowTo(p.filter, 'events'),
+  }
 
   // The bounds the list was searched with, so the file has the list's events; live, the range up to now.
   // A mutation, so a lost session sends the user to sign in like any other request.
@@ -172,10 +198,12 @@ export function EventsPage() {
           <p className="mt-1 text-sm text-muted-foreground">
             {aggregate
               ? 'Aggregate query results.'
-              : narrowed
+              : patterns
+                ? `Log patterns of the ${narrowed ? 'matching ' : ''}events, the most events first.`
+                : narrowed
                 ? 'Matching events, newest first.'
                 : 'Structured log events, newest first.'}
-            {!aggregate && !live && data && events.length > 0 && (
+            {!aggregate && !patterns && !live && data && events.length > 0 && (
               <span className="tabular-nums">
                 {' '}
                 {events.length.toLocaleString()} loaded{hasNextPage ? ', scroll for more.' : '.'}
@@ -194,8 +222,34 @@ export function EventsPage() {
           )}
         </div>
         <div className="flex shrink-0 gap-2">
-          <TimeRangePicker value={range} onChange={applyRange} />
           {!aggregate && (
+            <div role="group" aria-label="View" className="flex">
+              <Button
+                variant={patterns ? 'outline' : 'secondary'}
+                size="sm"
+                className="rounded-r-none"
+                aria-pressed={!patterns}
+                onClick={() => showView('events')}
+              >
+                Events
+              </Button>
+              <Button
+                variant={patterns ? 'secondary' : 'outline'}
+                size="sm"
+                className="-ml-px rounded-l-none"
+                aria-pressed={patterns}
+                title="Group the matching events by message template, or by message with what varies masked"
+                onClick={() => {
+                  setLiveWanted(false)
+                  showView('patterns')
+                }}
+              >
+                Patterns
+              </Button>
+            </div>
+          )}
+          <TimeRangePicker value={range} onChange={applyRange} />
+          {!aggregate && !patterns && (
             <Button
               variant={live ? 'secondary' : 'outline'}
               size="sm"
@@ -239,7 +293,7 @@ export function EventsPage() {
             <RefreshCw className={refreshing ? 'animate-spin' : undefined} aria-hidden />
             Refresh
           </Button>
-          {!aggregate && (
+          {!aggregate && !patterns && (
             <ExportMenu
               // A new search clears an earlier export's error.
               key={`${filter}\n${signals.key}\n${preset ?? ''}\n${from ?? ''}\n${to ?? ''}`}
@@ -264,7 +318,7 @@ export function EventsPage() {
         }}
       />
       {/* Over the bounds the list's first page used; live mode adds rows past them, so it hides. */}
-      {!aggregate && !live && data && data.pages[0].events.length > 0 && (
+      {!aggregate && !patterns && !live && data && data.pages[0].events.length > 0 && (
         <EventHistogram
           filter={filter}
           signals={signals}
@@ -299,7 +353,7 @@ export function EventsPage() {
       <div className="flex min-h-0 flex-1 gap-4">
         <SignalsSidebar
           // Room for the list beside the details panel on narrower screens.
-          className={!aggregate && openId ? 'max-2xl:hidden' : undefined}
+          className={!aggregate && !patterns && openId ? 'max-2xl:hidden' : undefined}
           selected={selectedIds}
           onToggle={toggleSignal}
           currentFilter={aggregate ? '' : filter}
@@ -314,6 +368,16 @@ export function EventsPage() {
               </p>
             ) : (
               <AggregateResults result={results.data} />
+            )
+          ) : patterns ? (
+            patternResults.isPending ? (
+              <p className="text-sm text-muted-foreground">Finding patterns…</p>
+            ) : filterError ? null : patternResults.isError ? (
+              <p role="alert" className="text-sm text-destructive">
+                {queryErrorMessage(patternResults.error, 'Couldn’t load patterns. Check that the server is running, then refresh.')}
+              </p>
+            ) : (
+              <PatternsView data={patternResults.data} filtered={filtered} ranged={Boolean(preset || from || to)} {...patternActions} />
             )
           ) : isPending ? (
             <p className="text-sm text-muted-foreground">Loading events…</p>
@@ -345,7 +409,7 @@ export function EventsPage() {
             />
           )}
         </div>
-        {!aggregate && openId && (
+        {!aggregate && !patterns && openId && (
           <EventDetails
             key={openId}
             id={openId}

@@ -147,6 +147,7 @@ public static partial class SqlTranslator
         BuiltIn.Service => ("service", SqlType.String, true),
         BuiltIn.Environment => ("environment", SqlType.String, true),
         BuiltIn.ErrorGroup => ("error_group", SqlType.String, true),
+        BuiltIn.Pattern => ("pattern", SqlType.String, true),
         BuiltIn.EventType => ("template_hash", SqlType.Number, false),
         BuiltIn.Id => ("id", SqlType.Uuid, false),
         _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
