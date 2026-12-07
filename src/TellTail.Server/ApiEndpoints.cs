@@ -49,6 +49,7 @@ public static class ApiEndpoints
         api.MapErrorEndpoints();
         api.MapQueryHistoryEndpoints();
         api.MapAuditEndpoints();
+        api.MapAssistantEndpoints();
         app.MapClefIngest();
         app.MapGelfIngest();
         app.MapOtlpHttp();
