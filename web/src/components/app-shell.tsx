@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, Bell, ChartLine, Layers, LayoutDashboard, ListTree, LogOut, ScrollText, Settings, type LucideIcon } from 'lucide-react'
+import { Activity, Bell, ChartLine, Gauge, Layers, LayoutDashboard, ListTree, LogOut, ScrollText, Settings, type LucideIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { authStateQuery, logout, versionQuery } from '@/lib/api'
@@ -13,6 +13,7 @@ type NavItem = { to: string; label: string; icon: LucideIcon }
 const navItems: NavItem[] = [
   { to: '/events', label: 'Events', icon: ScrollText },
   { to: '/traces', label: 'Traces', icon: ListTree },
+  { to: '/services', label: 'Services', icon: Gauge },
   { to: '/metrics', label: 'Metrics', icon: ChartLine },
   { to: '/dashboards', label: 'Dashboards', icon: LayoutDashboard },
   { to: '/workspaces', label: 'Workspaces', icon: Layers },

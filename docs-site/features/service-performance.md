@@ -1,0 +1,67 @@
+# Service performance
+
+**Services** (in the sidebar) shows, from stored [trace](/features/traces) spans, how each service handles its requests: how many and how fast they come in, how many fail, and how long they take, each next to its change since the period as long just before the range. Pick a service for its operations, charts over time and a latency histogram whose bars open the matching traces.
+
+## What counts as a request
+
+A request is:
+
+- a span of kind `Server` or `Consumer` (an incoming call or a consumed message), or
+- a root span of any kind: one without a parent, or naming itself as its parent.
+
+A request belongs to its span's service (`service.name`), and its **operation** is its span name, such as `GET /orders/{id}`. Its latency is the span's duration, and it failed when its status is `Error`.
+
+Services whose spans carry no kind (every span `Unspecified` or `Internal`) count their root spans only. A child span with a parent in another service would be an entry into the service too, but telling that takes a join over the trace, which these one-pass queries don't make. Spans without a service are listed as **unknown**, and spans whose service name is empty as **(empty)**; neither has a page of its own.
+
+A request sent more than once (an export retried after a lost response) counts once, as its first stored copy, like the trace list and waterfall. A service's page filters by service (and operation) before it picks the copy, so if a request's copies differ in service or name, the page counts the copy that matches, where the **Services** list (`GET /api/traces/services`) counts the first.
+
+## Numbers
+
+| Number | Meaning |
+| --- | --- |
+| Requests | Requests starting in the range |
+| Rate | Requests per second over the range |
+| Errors, error rate | Failed requests, and their share of the requests |
+| p50, p95, p99 | Exact percentile durations, interpolated linearly between the closest ranks |
+
+Each number shows its change since the **previous period**, the same length just before the range: `+12%` or `−3.4%` (red when for the worse: more errors, a higher error rate or longer latency; green when for the better), `×15` past eleven times as much, `new` when the previous period had none, `none now` when the range has none. Hover over it for the previous value. A service or operation with requests in the previous period only is listed last, with no rate or percentiles.
+
+Without a range, the pages read the last hour (or `Query:MaxRange` when shorter) and show which; the previous period is read too, but isn't counted toward `Query:MaxRange`.
+
+## Services and operations
+
+The services list is sorted by requests, busiest first; click a column header to sort by errors, error rate or a percentile instead (the greatest first). Ties go to the busier previous period, then by name.
+
+A service's page shows:
+
+- its numbers against the previous period;
+- **Request rate**, **Error rate** and **Latency** (p50, p95, p99) over the range, per step (the shortest of 1 second to 7 days giving at most 60 steps). A step without requests is a zero rate and a gap in the other two;
+- the **latency histogram** (below);
+- its **operations**, with the same numbers: **Busiest**, **Slowest** (by p95) or **Most errors** first, or sorted by any column. Click an operation to narrow the numbers, charts and histogram to it, and **Traces** for its traces, slowest first. **Slowest traces** at the top does the same for the service (or chosen operation).
+
+At most 1000 services or operations are listed (or `Query:MaxRows`), and the page says when more were left out.
+
+## Latency histogram
+
+Requests per duration on a log scale, three buckets per decade (1, 2 and 5 of each unit) from 1 µs to 1000 s, plus one below 1 µs and one from 1000 s up; only the buckets from the fastest to the slowest with a request are shown. Bars show the share of the range's requests in each bucket, and a line on each the previous period's share, so a busier period doesn't dwarf the other.
+
+Clicking a bar opens **Traces** over the same range, slowest first, filtered to the bucket:
+
+```tql
+@Service = 'checkout' and @Name = 'GET /orders/{id}' and @Duration >= 20 and @Duration < 50
+```
+
+A bucket includes its lower bound and excludes its upper one, as the filter does. The trace list shows traces with any matching span: one whose request is in the bucket, but also one where another span of the service (an internal or client span with the same name) is.
+
+## API
+
+All take `from` (default an hour before `to`, or `Query:MaxRange` when shorter) and `to` (default now), are read like `GET /api/traces` (a signed-in user or a read key), stop at `Query:Timeout` and refuse a range past `Query:MaxRange` (`range_too_large`). Durations are in nanoseconds; `rate` is per second; `errorRate` and percentiles are null without requests. A service name with a `/` is sent escaped (`%2F`).
+
+- `GET /api/traces/services?from=&to=&sort=&limit=` → `{ from, to, previousFrom, services, truncated }`: each `{ name, current, previous }` with `{ requests, rate, errors, errorRate, p50Ns, p95Ns, p99Ns }`. `sort` is `requests` (default), `errors`, `errorRate`, `p50`, `p95` or `p99`; `limit` 1 to 1000 (default 1000).
+- `GET /api/traces/services/{service}/operations?from=&to=&sort=&limit=&operation=` → `{ from, to, previousFrom, service, total, selected, operations, truncated }`: the same per operation, the service's own numbers (`total`) and, given an `operation`, that operation's (`selected`), whether or not it is among those listed (null when it has no requests in either period). A blank `operation` is every operation, here and below.
+- `GET /api/traces/services/{service}/latency?from=&to=&operation=` → `{ from, to, previousFrom, service, operation, buckets }`: each `{ minNs, maxNs, current, previous }` (`maxNs` null for the last bucket).
+- `GET /api/traces/services/{service}/series?from=&to=&operation=` → `{ from, to, stepSeconds, service, operation, points }`: each `{ start, stats }` for a step with requests (the rate over the part of the step in the range).
+
+## How it's computed
+
+Both stores read the requests of the range and of the previous period in one pass, counting each period with conditional aggregation; a service's operations and its own numbers come from the same pass. On ClickHouse, which orders spans by service, then start, a service's queries read only its spans, and the aggregation that keeps one copy of each request spills to disk past 512 MiB. The embedded store's span segments are sorted by trace, then start, so its queries read every span stored in the two periods and keep the service's.

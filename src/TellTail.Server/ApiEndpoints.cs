@@ -20,6 +20,7 @@ public static class ApiEndpoints
         app.MapAccessTokenEndpoints();
         api.MapEventEndpoints();
         api.MapTraceEndpoints();
+        api.MapServicePerformanceEndpoints();
         api.MapQueryEndpoints();
         api.MapMetricEndpoints();
         api.MapPropertyEndpoints();
