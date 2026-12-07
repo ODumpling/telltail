@@ -24,14 +24,14 @@ metric rate(http.server.request.duration) group by time(1m), @Service
 
 ## Alerts
 
-An alert rule turns a query into one number, compares it with a threshold on a schedule, and notifies channels when the condition starts and stops holding.
+An alert rule turns a query into one number, compares it with a threshold (or [what is usual](#anomaly-rules)) on a schedule, and notifies channels when the condition starts and stops holding.
 
 ### Rules
 
 | Field | Meaning |
 | --- | --- |
 | Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one number aggregate (not `first` or `last`) and no `having`, `order by` or `limit`; it may `group by` properties to evaluate [each group on its own](#grouped-rules), or a [metric query](/query/reference#metric-queries) (grouped by attributes or built-ins, not `time()`; no signals) |
-| Condition | `>`, `>=`, `<` or `<=` a threshold |
+| Condition | `>`, `>=`, `<` or `<=` a threshold, or [deviates from baseline](#anomaly-rules) (learned from the query's history) |
 | Window | How far back each evaluation looks: 10s to 30d |
 | Interval | How often the rule is evaluated: 10s to 1d |
 | Suppress for | Least time between firing notifications: reminders while still firing, and a new fire soon after the last notification waits until it passes. 0 (no reminders) to 30d |
@@ -84,6 +84,43 @@ select percentile(Elapsed, 95) where @Service = 'checkout' group by `http.route`
 - Only a refusal of that one notification counts against the group rather than the channel: HTTP `400`, `413` or `422` (only `413` for paging and issue channels, see [Delivery and network policy](#delivery-and-network-policy)), or a plugin error saying it is too large (`tooLarge`; whether it is retried is up to its `retry`). The channel is still tried for the other groups (the refused resolve isn't sent again), and the rule keeps showing the channel's error even if a later group's notification gets through. Every other failure counts against the channel: any other status (`401`, `403`, `404`, `410`, `5xx`, …), a network error or timeout, every SMTP failure (sign-in, TLS or any reply), and any other plugin error, `retry: false` included (it may be the plugin's configuration, which every notification would hit).
 - **Mute** on a group (Editors) silences just that group; muting the rule silences all of them. **Remove** (Editors) forgets a group: its state, mute and deliveries, with no resolve sent (its history records `removed`); it is tracked afresh if the results have it again, and a delivery for it that is waiting to retry stops. The rule's page lists its groups with their state, value and since when; its history (200 entries shared by its groups) labels each entry with its group and can be narrowed to one.
 - The [webhook payload](#webhook-payload) carries `group`, whose `id` is stable for the group's values (`rule.id` and `group.id` together identify what fired).
+
+
+### Anomaly rules
+
+A threshold says what is too much; an anomaly rule learns what is usual and fires when the value leaves it. "Checkout errors are 4× their usual level for a Tuesday 14:00" fires where `count(*) > 50` never would on a quiet day, and doesn't fire on the busy Monday morning a threshold low enough for Sunday night would.
+
+Choose **Deviates from baseline** as the condition. Any rule query works: a filter (counted), a `select` with one aggregate, grouped or not, or a metric query.
+
+| Setting | Meaning |
+| --- | --- |
+| Sensitivity (N) | Fire when the value is more than N spreads from what is expected: 0.5 to 50, default 3. Higher fires less |
+| Direction | `above`, `below` or `both` (default): only spikes, only drops, or either |
+| Least history | How much history a series needs before it can fire: 1d to the lookback, default 7d. A weekly pattern needs two weeks to be learned as one (see below) |
+| Least deviation | Optional: the value must also be at least this far from the expected one (`0`: no minimum). Keeps small series quiet: 3 errors where 0 are usual may be many spreads away but not worth a page |
+| Window | 1m to 1h: each evaluation's value is the window ending then, compared with what the baseline expects of that hour |
+
+Operator and threshold are kept if given but unused.
+
+**How the baseline is learned.** The rule's query is read in window-wide buckets over the last `Alerts:Anomaly:Lookback` (28 days; at most `Query:MaxRange`). Each bucket belongs to the hour of the week (UTC) it falls in, so Monday 09:00 is learned from Mondays at 09:00:
+
+- **Expected** is the median of that hour's values, and the **spread** is their median absolute deviation (× 1.4826, so it matches a standard deviation for normal noise). Medians barely move for a few outliers, so a past incident doesn't teach the baseline to expect the next one.
+- An hour of the week needs values from at least 2 weeks. With less, it uses the same hour of every day instead (at least 2 days: daily seasonality only), and with less than that nothing is expected and the rule can't fire then.
+- The spread has a floor, so a perfectly steady series doesn't fire on the smallest change: 5% of the expected value, 5% of the series' typical size, and for counts the square root of the expected count (at least 1). Always 4 errors an hour: a spread of 2, so at N = 3 more than 10 fire.
+- The rule fires when the value is above expected + N × spread (direction `above` or `both`) or below expected − N × spread (`below` or `both`), and differs from expected by at least the least deviation. Otherwise it is **OK**. Firing, reminders, suppression, resolves and channels then work as for any rule.
+- A count with no events in a bucket is 0, from the series' first events on (for an ungrouped count: the first event in the store within the lookback). For other aggregates an empty bucket has no value, is left out of the baseline and never fires.
+
+**Learning.** Until a series has the least history (counted from its first events, or bucket for a group), its baseline is **Learning** and it doesn't fire; the rule page says when it will be ready. A new group learns at the next refresh and then needs the least history too.
+
+**Refreshing.** The leader learns each anomaly rule's baselines every `Alerts:Anomaly:RefreshInterval` (1h), and again within a minute when its query, window or signals change. Until then (**Pending**) the rule doesn't fire: a baseline learned for a different query is never used. Each refresh reads the history in ranges, each query within `Query:Timeout` and `Query:MaxRows` (a range whose rows are cut short is read again in halves), and stops at `Alerts:Anomaly:MaxRows` (100,000) rows in all: past that the oldest history is left out, and the chart says the history was shortened. A refresh that fails is shown on the rule and tried again at the next refresh; baselines learned before for the same query are kept and used meanwhile.
+
+**Grouped rules** learn one baseline per group, for at most `Alerts:MaxGroupsPerRule` groups (those with the most history; the chart says when others were left out). A group without a baseline yet has nothing expected and doesn't fire. When an evaluation has more groups than the cap, the ones with the highest values are evaluated (the lowest for direction `below`), and those left out keep their state.
+
+**Charts.** An anomaly rule's page charts its value over the last 3 days (up to 7) with the expected value, the band around it (expected ± N × spread) and a marker on each window that deviates; a grouped rule picks the group. The rule form's **Preview** learns the baseline from the history as it stands, before the rule is saved: what it shows is part of what it learned from, so it is a little more forgiving than live evaluation.
+
+**Notifications** say what was expected: `[FIRING] Checkout errors: count(*) = 54, expected 4 (count(*) deviates from baseline by > 3× spread (above or below) in 1h)`, with an **Expected** line (`4 (usual range 0 to 10)`). The [webhook payload](#webhook-payload) carries `rule.anomaly` and `expected`, and channel [templates](#templates) have the `expected` and `band` placeholders.
+
+Good to know: hours are UTC, so a daily peak tied to local time moves by an hour for the weeks after a daylight-saving change until the baseline catches up; holidays and releases look like anomalies (mute the rule, or raise N or the least deviation); a series that is mostly empty (rare errors) is often better served by a threshold.
 
 **Test** sends a test notification to a rule's channels, or to one channel.
 
@@ -138,7 +175,7 @@ Teams cards are markdown: formatting characters in rule titles and queries (`*`,
 }
 ```
 
-`status` is `firing`, `resolved` or `test`; `rule.signals` lists the signals narrowing the query (empty for none); `group` is the group of a [grouped rule](#grouped-rules) (`id`: stable for its values; `name`; `values`: each group key and its value, null when missing; `shortened`: the keys whose value in `values` was cut short, as very long values are, so it stands for a longer one), null otherwise; `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
+`status` is `firing`, `resolved` or `test`; `rule.signals` lists the signals narrowing the query (empty for none); `group` is the group of a [grouped rule](#grouped-rules) (`id`: stable for its values; `name`; `values`: each group key and its value, null when missing; `shortened`: the keys whose value in `values` was cut short, as very long values are, so it stands for a longer one), null otherwise; `rule.anomaly` is an [anomaly rule](#anomaly-rules)'s settings (`{ sensitivity, direction, minHistory, minDeviation }`; null for a threshold rule) and `expected` what its baseline expected (`{ value, lower, upper }`, the band it had to leave; null for a threshold rule or a test, and while the series is learning), while `operator` and `threshold` apply only to threshold rules; `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
 
 ```python
 import hmac, hashlib, time
@@ -179,6 +216,7 @@ Paging and issue channels take a title and a body template; leave them empty for
 | `{{rule.id}}`, `{{rule.name}}`, `{{rule.query}}` | The rule's id, title and query |
 | `{{group.id}}`, `{{group.name}}` | The group's id and name; empty for an ungrouped rule |
 | `{{value}}` | The evaluated value (`no value` if none); empty for a test |
+| `{{expected}}`, `{{band}}` | An [anomaly rule](#anomaly-rules)'s expected value (`4`) and usual range (`0 to 10`); empty for a threshold rule or a test |
 | `{{threshold}}`, `{{condition}}`, `{{window}}` | `3`, `count(*) > 3 in 1m`, `1m` |
 | `{{firingSince}}`, `{{at}}` | When the firing started (empty for a test) and when the rule was evaluated, as `2026-12-03 12:00:00 UTC` |
 | `{{link}}` | The Events page for the rule's events; empty without `Alerts:PublicUrl` |
@@ -190,6 +228,7 @@ The default title is `{{summary}}` for paging channels and `[{{status}}] {{title
 {{status}}: {{title}}
 Value: {{value}}
 Condition: {{condition}}
+Expected: {{expected}} (usual range {{band}})
 Group: {{group.name}}
 Firing since: {{firingSince}}
 Signals: {{signals}}
