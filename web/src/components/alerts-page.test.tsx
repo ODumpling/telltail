@@ -1,8 +1,21 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { Options } from 'uplot'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
-import type { AlertGroup, AlertHistoryEntry, AlertRule, Channel, Role, Signal } from '@/lib/api'
+import type { AlertAnomaly, AlertGroup, AlertHistoryEntry, AlertRule, AnomalyChart, Channel, Role, Signal } from '@/lib/api'
+
+// uPlot draws on a canvas jsdom doesn't have; record what the charts are given instead.
+const plots = vi.hoisted(() => [] as { options: Options; data: (number | null)[][] }[])
+vi.mock('uplot', () => ({
+  default: class {
+    constructor(options: Options, data: (number | null)[][]) {
+      plots.push({ options, data })
+    }
+    setSize() {}
+    destroy() {}
+  },
+}))
 
 type Handler = (init: RequestInit | undefined) => Response
 
@@ -700,5 +713,144 @@ describe('Alerts', () => {
     await actor.selectOptions(screen.getByRole('combobox', { name: 'Show history of' }), '@Service = old')
     expect(screen.getByRole('combobox', { name: 'Show history of' })).toHaveValue(old)
     expect(await within(await screen.findByRole('table', { name: 'History of Error spike' })).findByText('@Service = old')).toBeInTheDocument()
+  })
+
+  // Three hourly windows: the second (54 where 4 is usual) deviates.
+  const chart = (overrides: Partial<AnomalyChart> = {}): AnomalyChart => ({
+    window: '1h',
+    sensitivity: 3,
+    direction: 'both',
+    minDeviation: 0,
+    status: 'ready',
+    message: null,
+    historyFrom: '2026-11-12T00:00:00Z',
+    readyAt: '2026-11-19T00:00:00Z',
+    learnedAt: '2026-12-03T12:00:00Z',
+    groups: [{ id: '', name: null }],
+    group: '',
+    points: {
+      times: [Date.UTC(2026, 11, 3, 2), Date.UTC(2026, 11, 3, 3), Date.UTC(2026, 11, 3, 4)],
+      values: [4, 54, 5],
+      expected: [4, 4, 4],
+      lower: [0, 0, 0],
+      upper: [10, 10, 10],
+      anomalies: [false, true, false],
+    },
+    shortened: false,
+    capped: false,
+    ...overrides,
+  })
+
+  const anomaly = (overrides: Partial<AlertAnomaly['baseline']> = {}): AlertAnomaly => ({
+    sensitivity: 3,
+    direction: 'both',
+    minHistory: '7d',
+    minDeviation: 0,
+    baseline: { status: 'ready', refreshedAt: '2026-12-03T12:00:00Z', error: null, series: 1, ready: 1, readyAt: null, ...overrides },
+  })
+
+  it('creates an anomaly rule, previewing its baseline first', async () => {
+    const actor = userEvent.setup()
+    let rules: AlertRule[] = []
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json(rules),
+      'POST /api/alerts/preview': () => Response.json(chart({ direction: 'above', sensitivity: 4 })),
+      'POST /api/alerts': (init) => {
+        const sent = JSON.parse(String(init?.body)) as AlertRule & { anomaly: object }
+        const created = rule({ ...sent, id: 7, anomaly: { ...anomaly({ status: 'pending' }), ...sent.anomaly } })
+        rules = [created]
+        return Response.json(created, { status: 201 })
+      },
+      'GET /api/alerts/7/history': () => Response.json([]),
+      'GET /api/alerts/7/anomaly?days=3': () => Response.json(chart({ status: 'pending', message: 'The baseline hasn’t been learned yet.', points: null, groups: [] })),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New rule' }))
+    const form = screen.getByRole('form', { name: 'New alert rule' })
+    await actor.click(within(form).getByRole('radio', { name: 'Deviates from baseline' }))
+    expect(within(form).queryByLabelText('Threshold')).not.toBeInTheDocument()
+
+    await actor.type(within(form).getByLabelText('Title'), 'Unusual errors')
+    await actor.clear(within(form).getByLabelText('Window'))
+    await actor.type(within(form).getByLabelText('Window'), '1h')
+    await actor.clear(within(form).getByLabelText('Sensitivity'))
+    await actor.type(within(form).getByLabelText('Sensitivity'), '0')
+    await actor.click(within(form).getByRole('button', { name: 'Preview' }))
+    expect(within(form).getByText('Enter a number from 0.5 to 50.')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([u]) => String(u) === '/api/alerts/preview')).toBe(false)
+
+    await actor.clear(within(form).getByLabelText('Sensitivity'))
+    await actor.type(within(form).getByLabelText('Sensitivity'), '4')
+    await actor.selectOptions(within(form).getByLabelText('Direction'), 'above')
+    await actor.click(within(form).getByRole('button', { name: 'Preview' }))
+
+    // The preview charts the value, the expected value and the band, and marks what would have fired.
+    const preview = await within(form).findByRole('region', { name: 'Preview' })
+    expect(within(preview).getByRole('img', { name: /3 windows of 1h .+; 1 deviates from the band of 4 spreads/ })).toBeInTheDocument()
+    expect(within(preview).getByText(/only values above it fire/)).toBeInTheDocument()
+    expect(body(fetchMock, 'POST', '/api/alerts/preview')).toEqual({
+      query: "@Level = 'Error'",
+      window: '1h',
+      anomaly: { sensitivity: 4, direction: 'above', minHistory: '7d', minDeviation: 0 },
+      signalIds: [],
+      group: null,
+      days: 3,
+    })
+    await waitFor(() => expect(plots.length).toBeGreaterThan(0))
+    const plot = plots[plots.length - 1]
+    expect(plot.options.bands).toEqual([{ series: [3, 4], fill: expect.any(String) }])
+    expect(plot.options.series.map((s) => s.label)).toEqual([undefined, 'Value', 'Expected', 'Upper', 'Lower', 'Anomaly'])
+    expect(plot.data.slice(1)).toEqual([
+      [4, 54, 5],
+      [4, 4, 4],
+      [10, 10, 10],
+      [0, 0, 0],
+      [null, 54, null],
+    ])
+
+    await actor.click(within(form).getByRole('button', { name: 'Create rule' }))
+    expect(await screen.findByRole('button', { name: 'Unusual errors' })).toBeInTheDocument()
+    expect(body(fetchMock, 'POST', '/api/alerts')).toMatchObject({
+      title: 'Unusual errors',
+      window: '1h',
+      anomaly: { sensitivity: 4, direction: 'above', minHistory: '7d', minDeviation: 0 },
+    })
+    const row = screen.getByRole('button', { name: 'Unusual errors' }).closest('tr')!
+    expect(within(row).getByText('deviates > 4× spread (above) in 1h')).toBeInTheDocument()
+    expect(within(row).getByText('Baseline pending')).toBeInTheDocument()
+  })
+
+  it('shows an anomaly rule’s baseline: learning, what it expected, and the band over the days chosen', async () => {
+    const actor = userEvent.setup()
+    const learning = rule({
+      id: 2,
+      title: 'New service',
+      window: '1h',
+      anomaly: anomaly({ status: 'learning', readyAt: '2026-12-08T00:00:00Z', ready: 0 }),
+    })
+    const ready = rule({ window: '1h', anomaly: anomaly(), state: { ...rule().state, lastValue: 54, lastExpected: 4 } })
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([ready, learning]),
+      'GET /api/alerts/1/history': () => Response.json(history),
+      'GET /api/alerts/1/anomaly?days=3': () => Response.json(chart()),
+      'GET /api/alerts/1/anomaly?days=7': () => Response.json(chart()),
+    })
+
+    renderApp('/alerts')
+    const learningRow = (await screen.findByRole('button', { name: 'New service' })).closest('tr')!
+    expect(within(learningRow).getByText('Learning')).toBeInTheDocument()
+    const row = screen.getByRole('button', { name: 'Error spike' }).closest('tr')!
+    expect(within(row).getByText('deviates > 3× spread (above or below) in 1h')).toBeInTheDocument()
+    expect(within(row).queryByText('Learning')).not.toBeInTheDocument()
+
+    await actor.click(within(row).getByRole('button', { name: 'Error spike' }))
+    expect(await screen.findByText(/^Learned .+: ready\. Needs 7d of history to fire\.$/)).toBeInTheDocument()
+    expect(screen.getByText('4 at the last check (value 54)')).toBeInTheDocument()
+    const section = await screen.findByRole('region', { name: 'Value and baseline' })
+    expect(within(section).getByRole('img', { name: /1 deviates/ })).toBeInTheDocument()
+
+    await actor.selectOptions(within(section).getByRole('combobox', { name: 'Days shown' }), '7')
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u) === '/api/alerts/1/anomaly?days=7')).toBe(true))
   })
 })
