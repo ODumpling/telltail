@@ -11,7 +11,8 @@ namespace TellTail.IntegrationTests;
 /// client that went away), then runs on the real store with that cancelled token, which must refuse it. Counts the
 /// cancellations it saw.
 /// </summary>
-public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEventQuery, ITraceQuery
+public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServicePerformanceQuery performance)
+    : IEventQuery, ITraceQuery, IServicePerformanceQuery
 {
     private int _cancelled;
     private int _started;
@@ -25,7 +26,7 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEv
 
     /// <summary>
     /// Puts a <see cref="StalledQueries"/> in front of the store's <see cref="IEventQuery"/> and
-    /// <see cref="ITraceQuery"/>; resolve it as <see cref="StalledQueries"/>.
+    /// <see cref="ITraceQuery"/> (and <see cref="IServicePerformanceQuery"/>); resolve it as <see cref="StalledQueries"/>.
     /// </summary>
     public static void Register(IServiceCollection services)
     {
@@ -33,10 +34,11 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEv
         {
             // The query side of the configured store (the embedded store's writes go through DualWriteStore).
             var store = (object?)sp.GetService<DuckDbEventStore>() ?? sp.GetRequiredService<ClickHouseEventStore>();
-            return new StalledQueries((IEventQuery)store, (ITraceQuery)store);
+            return new StalledQueries((IEventQuery)store, (ITraceQuery)store, (IServicePerformanceQuery)store);
         });
         services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<StalledQueries>());
         services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<StalledQueries>());
+        services.AddSingleton<IServicePerformanceQuery>(sp => sp.GetRequiredService<StalledQueries>());
     }
 
     public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
@@ -50,6 +52,19 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEv
 
     public Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default) =>
         RunAsync(ct => events.UsageAsync(query, ct), cancellationToken);
+
+    public Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => performance.GetServicesAsync(query, ct), cancellationToken);
+
+    public Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => performance.GetOperationsAsync(query, ct), cancellationToken);
+
+    public Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => performance.GetLatencyHistogramAsync(query, ct), cancellationToken);
+
+    public Task<IReadOnlyList<RequestStatsPoint>> GetRequestSeriesAsync(
+        ServicePerformanceQuery query, TimeSpan step, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => performance.GetRequestSeriesAsync(query, step, ct), cancellationToken);
 
     public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.GetTraceAsync(traceId, limit, ct), cancellationToken);

@@ -23,6 +23,8 @@ import { Route as DashboardsIndexRouteImport } from './routes/dashboards.index'
 import { Route as DashboardsDashboardIdRouteImport } from './routes/dashboards.$dashboardId'
 import { Route as EventsIndexRouteImport } from './routes/events.index'
 import { Route as EventsEventIdRouteImport } from './routes/events.$eventId'
+import { Route as ServicesIndexRouteImport } from './routes/services.index'
+import { Route as ServicesServiceRouteImport } from './routes/services.$service'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsAccessTokensRouteImport } from './routes/settings.access-tokens'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
@@ -112,6 +114,16 @@ const EventsIndexRoute = EventsIndexRouteImport.update({
 const EventsEventIdRoute = EventsEventIdRouteImport.update({
   id: '/events/$eventId',
   path: '/events/$eventId',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ServicesIndexRoute = ServicesIndexRouteImport.update({
+  id: '/services/',
+  path: '/services/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ServicesServiceRoute = ServicesServiceRouteImport.update({
+  id: '/services/$service',
+  path: '/services/$service',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsIndexRoute = SettingsIndexRouteImport.update({
@@ -228,6 +240,7 @@ export interface FileRoutesByFullPath {
   '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
+  '/services/$service': typeof ServicesServiceRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
@@ -247,6 +260,7 @@ export interface FileRoutesByFullPath {
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
   '/events/': typeof EventsIndexRoute
+  '/services/': typeof ServicesIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/traces/': typeof TracesIndexRoute
   '/events/$eventId/context': typeof EventsEventIdContextRoute
@@ -263,6 +277,7 @@ export interface FileRoutesByTo {
   '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
+  '/services/$service': typeof ServicesServiceRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
@@ -282,6 +297,7 @@ export interface FileRoutesByTo {
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards': typeof DashboardsIndexRoute
   '/events': typeof EventsIndexRoute
+  '/services': typeof ServicesIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/traces': typeof TracesIndexRoute
   '/events/$eventId/context': typeof EventsEventIdContextRoute
@@ -300,6 +316,7 @@ export interface FileRoutesById {
   '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
+  '/services/$service': typeof ServicesServiceRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
@@ -319,6 +336,7 @@ export interface FileRoutesById {
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
   '/events/': typeof EventsIndexRoute
+  '/services/': typeof ServicesIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/traces/': typeof TracesIndexRoute
   '/events/$eventId_/context': typeof EventsEventIdContextRoute
@@ -338,6 +356,7 @@ export interface FileRouteTypes {
     | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
+    | '/services/$service'
     | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/audit-log'
@@ -357,6 +376,7 @@ export interface FileRouteTypes {
     | '/traces/$traceId'
     | '/dashboards/'
     | '/events/'
+    | '/services/'
     | '/settings/'
     | '/traces/'
     | '/events/$eventId/context'
@@ -373,6 +393,7 @@ export interface FileRouteTypes {
     | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
+    | '/services/$service'
     | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/audit-log'
@@ -392,6 +413,7 @@ export interface FileRouteTypes {
     | '/traces/$traceId'
     | '/dashboards'
     | '/events'
+    | '/services'
     | '/settings'
     | '/traces'
     | '/events/$eventId/context'
@@ -409,6 +431,7 @@ export interface FileRouteTypes {
     | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
+    | '/services/$service'
     | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/audit-log'
@@ -428,6 +451,7 @@ export interface FileRouteTypes {
     | '/traces/$traceId'
     | '/dashboards/'
     | '/events/'
+    | '/services/'
     | '/settings/'
     | '/traces/'
     | '/events/$eventId_/context'
@@ -446,9 +470,11 @@ export interface RootRouteChildren {
   WorkspacesRoute: typeof WorkspacesRoute
   DashboardsDashboardIdRoute: typeof DashboardsDashboardIdRoute
   EventsEventIdRoute: typeof EventsEventIdRoute
+  ServicesServiceRoute: typeof ServicesServiceRoute
   TracesTraceIdRoute: typeof TracesTraceIdRoute
   DashboardsIndexRoute: typeof DashboardsIndexRoute
   EventsIndexRoute: typeof EventsIndexRoute
+  ServicesIndexRoute: typeof ServicesIndexRoute
   TracesIndexRoute: typeof TracesIndexRoute
   EventsEventIdContextRoute: typeof EventsEventIdContextRoute
 }
@@ -551,6 +577,20 @@ declare module '@tanstack/react-router' {
       path: '/events/$eventId'
       fullPath: '/events/$eventId'
       preLoaderRoute: typeof EventsEventIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/services/': {
+      id: '/services/'
+      path: '/services'
+      fullPath: '/services/'
+      preLoaderRoute: typeof ServicesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/services/$service': {
+      id: '/services/$service'
+      path: '/services/$service'
+      fullPath: '/services/$service'
+      preLoaderRoute: typeof ServicesServiceRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings/': {
@@ -753,9 +793,11 @@ const rootRouteChildren: RootRouteChildren = {
   WorkspacesRoute: WorkspacesRoute,
   DashboardsDashboardIdRoute: DashboardsDashboardIdRoute,
   EventsEventIdRoute: EventsEventIdRoute,
+  ServicesServiceRoute: ServicesServiceRoute,
   TracesTraceIdRoute: TracesTraceIdRoute,
   DashboardsIndexRoute: DashboardsIndexRoute,
   EventsIndexRoute: EventsIndexRoute,
+  ServicesIndexRoute: ServicesIndexRoute,
   TracesIndexRoute: TracesIndexRoute,
   EventsEventIdContextRoute: EventsEventIdContextRoute,
 }

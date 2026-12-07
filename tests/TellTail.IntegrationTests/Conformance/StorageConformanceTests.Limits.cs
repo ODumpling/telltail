@@ -135,8 +135,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
             if (query.Contains("from=", StringComparison.Ordinal))
             {
-                // The service map defaults to the hour before to (Query:MaxRange when shorter).
+                // The service map and service performance default to the hour before to (Query:MaxRange when shorter).
                 await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces/service-map" + query, Ct));
+                foreach (var path in ServicePerformancePaths)
+                {
+                    await AssertRangeTooLargeAsync(await data.Client.GetAsync(path + query, Ct));
+                }
+
                 // Usage defaults to the last 24 hours, or Query:MaxRange when shorter.
                 await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/admin/storage/usage?by=time&" + query.TrimStart('?'), Ct));
             }
@@ -149,6 +154,12 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var count = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = "2026-12-03T10:00:00Z", to = "2026-12-03T11:00:00Z" }, Ct);
         Assert.Equal("[[2]]", (await count.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+
+        foreach (var path in ServicePerformancePaths)
+        {
+            Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync(path + "?" + within, Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync(path, Ct)).StatusCode);
+        }
 
         // Lookups by id and autocomplete aren't ranged.
         var first = (await data.PageAsync("?" + within)).Events[0];
@@ -186,6 +197,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.True(result.GetProperty("truncated").GetBoolean());
     }
 
+    private static readonly string[] ServicePerformancePaths =
+        ["/api/traces/services", "/api/traces/services/api/operations", "/api/traces/services/api/latency", "/api/traces/services/api/series"];
+
     /// <summary>One request per read endpoint (fresh each time: a request message is sent once).</summary>
     private static IEnumerable<(string Name, Func<HttpRequestMessage> Request)> ReadRequests(string eventId) =>
     [
@@ -199,5 +213,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("service map", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/service-map")),
         ("storage usage", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=service")),
         ("storage usage by signal", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=signal")),
+        ("service performance", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services")),
+        ("service operations", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services/api/operations")),
+        ("service latency", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services/api/latency?operation=GET")),
+        ("service series", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services/api/series")),
     ];
 }

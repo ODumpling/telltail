@@ -492,6 +492,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
 | Aggregate rows (`POST /api/query` `limit`) | default the query's `limit`, else 1000; max 10000 |
 | Traces per list (`GET /api/traces` `limit`) | default 100, max 1000 |
+| Services or operations per list (`GET /api/traces/services` `limit`) | default and max 1000 |
 | Spans per trace | 10000 |
 | Service map nodes and edges (`GET /api/traces/service-map`) | 1000 busiest each (plus the other ends of the kept edges as nodes) |
 
