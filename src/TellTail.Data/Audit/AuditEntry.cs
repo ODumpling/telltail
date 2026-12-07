@@ -85,6 +85,7 @@ public static class AuditActions
     public const string ApiKeyIngestFilterUpdate = "apikey.ingest_filter_update";
     public const string IngestFilterUpdate = "ingest_filter.update";
     public const string ApiKeyPipelineUpdate = "apikey.pipeline_update";
+    public const string ApiKeyBrowserUpdate = "apikey.browser_update";
     public const string PipelineUpdate = "pipeline.update";
     public const string LookupTableCreate = "lookup_table.create";
     public const string LookupTableUpdate = "lookup_table.update";

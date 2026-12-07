@@ -59,6 +59,8 @@ public sealed class AuditTests : IAsyncDisposable
         var userId = "";
         var keyId = 0;
         var token = "";
+        var publicKeyId = 0;
+        var publicToken = "";
         var alertId = 0;
         var dashboardId = 0;
         var signalId = 0;
@@ -112,6 +114,17 @@ public sealed class AuditTests : IAsyncDisposable
                 "/api/ingest-filters", new { filters = new[] { new { filter = "A = 1", mode = "drop" }, new { filter = "B = 2", mode = "drop" } } }, Ct)),
             ("SaveApiKeyPipeline", AuditActions.ApiKeyPipelineUpdate, () => admin.PutAsJsonAsync(
                 $"/api/apikeys/{keyId}/pipeline", new { processors = new[] { new { type = "set", field = "x", value = "secret-ish pipeline" } } }, Ct)),
+            ("SaveApiKeyBrowserAccess", AuditActions.ApiKeyBrowserUpdate, async () =>
+            {
+                var created = await admin.PostAsJsonAsync(
+                    "/api/apikeys", new { title = "shop", @public = true, allowedOrigins = new[] { "https://shop.example.com" } }, Ct);
+                var key = (await created.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+                (publicKeyId, publicToken) = (key.ApiKey.Id, key.Token);
+                return await admin.PutAsJsonAsync(
+                    $"/api/apikeys/{publicKeyId}/browser",
+                    new { allowedOrigins = new[] { "https://shop.example.com", "https://*.shop.example.com" }, clientRequestsPerMinute = 30 },
+                    Ct);
+            }),
             ("SavePipeline", AuditActions.PipelineUpdate, () => admin.PutAsJsonAsync(
                 "/api/pipelines", new { processors = new object[] { new { type = "kv" }, new { type = "extract", pattern = "user=%{word:secret_ish_user}" } } }, Ct)),
             ("SaveLookupTable", AuditActions.LookupTableCreate, () => admin.PutAsync(
@@ -319,7 +332,8 @@ public sealed class AuditTests : IAsyncDisposable
         await using var scope = _server.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         var adminUser = await db.Users.AsNoTracking().SingleAsync(Ct);
-        var key = await db.ApiKeys.AsNoTracking().SingleAsync(Ct);
+        var key = await db.ApiKeys.AsNoTracking().SingleAsync(k => k.Title == "ci", Ct);
+        var publicKey = await db.ApiKeys.AsNoTracking().SingleAsync(k => k.Id == publicKeyId, Ct);
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter, group" });
@@ -350,11 +364,13 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyPipelineUpdate, TargetName: "ci", Details: "1 processor (set); was 0 processors" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyCreate, TargetName: "shop", Details: "Permissions: ingest; public; origins: https://shop.example.com; requests per minute: default, per client: default" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyBrowserUpdate, TargetName: "shop", Details: "Added origins: https://*.shop.example.com; per client: default → 30" });
         Assert.Contains(entries, e => e is { Action: AuditActions.PipelineUpdate, TargetName: "Parsing pipeline", Details: "2 processors (kv, extract); was 0 processors" });
         Assert.Contains(entries, e => e is { Action: AuditActions.LookupTableCreate, TargetType: AuditTargets.LookupTable, TargetName: "teams", Details: "2 columns, 1 row, 1 KiB" });
         Assert.Contains(entries, e => e is { Action: AuditActions.LookupTableDelete, TargetName: "teams", Details: "2 columns, 1 row, 1 KiB" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, publicToken, publicKey.TokenHash, publicKey.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

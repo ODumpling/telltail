@@ -61,17 +61,18 @@ public static class ResourceCommands
             return ExitCodes.Ok;
         });
 
-        var file = FileOption("The key as JSON: {\"title\", \"permissions\": [\"ingest\", \"read\"], \"minimumLevel\", \"appliedProperties\"}");
+        var file = FileOption("The key as JSON: {\"title\", \"permissions\": [\"ingest\", \"read\"], \"minimumLevel\", \"appliedProperties\", \"public\", \"allowedOrigins\"}");
         var title = new Option<string?>("--title") { Description = "The key's title" };
         var permissions = new Option<string[]>("--permission") { Description = "ingest or read (repeatable; default ingest)" };
         permissions.AcceptOnlyFromAmong("ingest", "read");
         var minimumLevel = new Option<string?>("--minimum-level") { Description = "Drop events below this level" };
         var applied = new Option<string[]>("--property") { Description = "A property added to every event sent with the key: name=value (repeatable)" };
+        var origins = new Option<string[]>("--origin") { Description = "Make a public (browser) key, ingest only, usable from this origin: https://app.example.com or https://*.example.com (repeatable)" };
         var create = new Command(
             "create",
             "Create an API key, from -f or from options. Prints the key with its token: the only time the token is shown.")
         {
-            file, title, permissions, minimumLevel, applied,
+            file, title, permissions, minimumLevel, applied, origins,
         };
         create.WithAction(async (parse, cancellationToken) =>
         {
@@ -79,7 +80,7 @@ public static class ResourceCommands
             if (parse.GetValue(file) is { } path)
             {
                 if (parse.GetValue(title) is not null || parse.GetValue(permissions) is { Length: > 0 } || parse.GetValue(minimumLevel) is not null
-                    || parse.GetValue(applied) is { Length: > 0 })
+                    || parse.GetValue(applied) is { Length: > 0 } || parse.GetValue(origins) is { Length: > 0 })
                 {
                     throw CliException.Usage("Use -f or the key's options, not both.");
                 }
@@ -100,6 +101,8 @@ public static class ResourceCommands
                         permissions = parse.GetValue(permissions) is { Length: > 0 } given ? given : null,
                         minimumLevel = parse.GetValue(minimumLevel),
                         appliedProperties = IngestCommand.ParseProperties(parse.GetValue(applied) ?? []).ToDictionary(p => p.Key, p => p.Value.GetString()),
+                        @public = parse.GetValue(origins) is { Length: > 0 } ? true : (bool?)null,
+                        allowedOrigins = parse.GetValue(origins) is { Length: > 0 } allowed ? allowed : null,
                     },
                     CliApp.Web);
             }
