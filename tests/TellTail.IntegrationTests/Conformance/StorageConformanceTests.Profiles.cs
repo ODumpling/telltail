@@ -87,7 +87,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = await ProfilesAsync();
         var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", Service = "checkout", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
 
-        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 2, FlameGraph.MaxFrames, Ct);
+        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 2, FlameGraph.MaxStackSize, Ct);
 
         Assert.Equal((127L, 4L), (stacks.Total, stacks.StackCount));
         Assert.Equal(["main;handle;parse 65", "main;handle;render 37"], stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
@@ -97,16 +97,19 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Theory]
-    // The largest stacks first (3, 3, 2 and 2 frames): reading stops before the stack that would pass the frame limit.
-    [InlineData(7, new[] { "main;handle;parse 65", "main;handle;render 37" })]
-    [InlineData(8, new[] { "main;handle;parse 65", "main;handle;render 37", "main;idle 15" })]
-    [InlineData(2, new string[0])]
-    public async Task Stacks_past_the_frame_limit_are_left_out_of_the_flame_graph_but_counted_in_its_total(int maxFrames, string[] expected)
+    // The largest stacks first, each its names' bytes plus 32 a frame: parse 111, render 112, idle 72, gc 70 (295 with
+    // idle). Reading stops before the stack that would pass the size limit; gc, which would still fit, isn't read either.
+    [InlineData(223, new[] { "main;handle;parse 65", "main;handle;render 37" })]
+    [InlineData(294, new[] { "main;handle;parse 65", "main;handle;render 37" })]
+    [InlineData(295, new[] { "main;handle;parse 65", "main;handle;render 37", "main;idle 15" })]
+    [InlineData(110, new string[0])]
+    [InlineData(0, new string[0])]
+    public async Task Stacks_past_the_size_limit_are_left_out_of_the_flame_graph_but_counted_in_its_total(long maxSize, string[] expected)
     {
         var data = await ProfilesAsync();
         var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", Service = "checkout", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
 
-        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 10, maxFrames, Ct);
+        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 10, maxSize, Ct);
 
         Assert.Equal((127L, 4L), (stacks.Total, stacks.StackCount));
         Assert.Equal(expected, stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
@@ -236,6 +239,64 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal([(Pr0, 10L)], series.Select(p => (p.Time, p.Value)));
     }
 
+    // The probe: distinct stacks of 1024 frames of 512-character names (20 small pprof requests of them) made one flame
+    // graph read take 4.2 GB, the stores returning every top stack's frames before the frame limit applied. The stores
+    // now pick the stacks within the size budget from their stored sizes and read only those stacks' frames, and the
+    // names read are shared.
+    [Fact]
+    public async Task A_flame_graph_of_deep_stacks_of_long_names_reads_only_the_stacks_within_its_size_budget()
+    {
+        var data = Backend.New();
+        var names = Enumerable.Range(0, 1023).Select(i => $"{i:D4}{new string('n', 508)}").ToArray();
+        var samples = Enumerable.Range(0, 48)
+            .Select(i => Sample("deep", Pr0, 1000 - i, string.Join(';', [$"{i:D4}{new string('r', 508)}", .. names])))
+            .ToArray();
+        await Backend.SeedAsync(data, samples[..24], samples[24..]);
+        var size = samples[0].StackSize;
+        Assert.Equal(1024u * (512 + FlameGraph.FrameOverhead), size);
+        var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+        const long budget = 4 * 1024 * 1024;
+
+        var before = GC.GetTotalAllocatedBytes(precise: true);
+        var stacks = await data.Profiles.ReadStacksAsync(filter, FlameGraph.MaxStacks, budget, Ct);
+        var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+
+        Assert.Equal((int)(budget / size), stacks.Stacks.Count);
+        Assert.Equal(Enumerable.Range(0, stacks.Stacks.Count).Select(i => 1000L - i), stacks.Stacks.Select(s => s.Value));
+        Assert.Equal((48L, Enumerable.Range(0, 48).Sum(i => 1000L - i)), (stacks.StackCount, stacks.Total));
+        Assert.True(FlameGraph.Build(stacks).Truncated);
+        // Each name read is one string, however many stacks hold it.
+        Assert.Equal(stacks.Stacks.Count + 1023, stacks.Stacks.SelectMany(s => s.Stack).Distinct(ReferenceEqualityComparer.Instance).Count());
+        // The stacks read are 7 × 512 Ki characters; the 41 others were never read.
+        Assert.True(allocated < 48L * 1024 * 1024, $"Allocated {allocated / 1024 / 1024} MB.");
+    }
+
+    // A stack's size counts UTF-8 bytes (é 2, the emoji 4), as stored with it: every store cuts at the same stack. Rows of
+    // one stack in two profiles count its size once.
+    [Fact]
+    public async Task A_stacks_size_is_its_names_utf8_bytes_plus_a_frame_overhead()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(
+            data,
+            new[] { Sample("x", Pr0, 9, "main;é\U0001F600"), Sample("x", Pr0, 5, "main;b") },
+            new[] { Sample("y", Pr0, 9, "main;é\U0001F600") });
+        var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+        var first = 4 + 6 + (2 * FlameGraph.FrameOverhead);
+        Assert.Equal((uint)first, ProfileSample.SizeOf(["main", "é\U0001F600"]));
+
+        var exact = await data.Profiles.ReadStacksAsync(filter, 10, first, Ct);
+        var under = await data.Profiles.ReadStacksAsync(filter, 10, first - 1, Ct);
+        var both = await data.Profiles.ReadStacksAsync(filter, 10, first + 5 + (2 * FlameGraph.FrameOverhead), Ct);
+
+        Assert.Equal(["main;é\U0001F600 18"], exact.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+        Assert.Empty(under.Stacks);
+        Assert.Equal((23L, 2L), (under.Total, under.StackCount));
+        Assert.Equal(["main;é\U0001F600 18", "main;b 5"], both.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+        // Names are shared: both stacks' "main" is one string.
+        Assert.Same(both.Stacks[0].Stack[0], both.Stacks[1].Stack[0]);
+    }
+
     // Sums of values (stored before ingest dropped values past 2^53, or many of them) clamp to 2^53 in every read and
     // both stores, rather than failing (DuckDB's BIGINT cast) or wrapping (ClickHouse's Int64 sum).
     [Fact]
@@ -252,7 +313,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var types = await data.Client.GetFromJsonAsync<JsonElement>($"/api/profiles/types?{range}", Ct);
         var graph = await FlameGraphAsync(data, $"type=cpu:nanoseconds&{range}");
         var series = await data.Client.GetFromJsonAsync<JsonElement>($"/api/profiles/series?type=cpu:nanoseconds&{range}&step=3600", Ct);
-        var stacks = await data.Profiles.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) }, 10, FlameGraph.MaxFrames, Ct);
+        var stacks = await data.Profiles.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) }, 10, FlameGraph.MaxStackSize, Ct);
 
         Assert.Equal(max, Assert.Single(types.GetProperty("types").EnumerateArray()).GetProperty("total").GetInt64());
         Assert.Equal($"total {max}/0; -main {max}/0; --big {max}/{max}; --other {max}/{max}; --small 5/5", Render(graph));

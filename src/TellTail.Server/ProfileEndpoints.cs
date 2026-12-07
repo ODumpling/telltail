@@ -84,7 +84,7 @@ public static class ProfileEndpoints
             return tooWide;
         }
 
-        var stacks = await profiles.ReadStacksAsync(filter, limits.Value.CapRows(FlameGraph.MaxStacks), FlameGraph.MaxFrames, cancellationToken);
+        var stacks = await profiles.ReadStacksAsync(filter, limits.Value.CapRows(FlameGraph.MaxStacks), FlameGraph.MaxStackSize, cancellationToken);
         return TypedResults.Ok(FlameGraph.Build(stacks, maxNodes ?? FlameGraph.DefaultMaxNodes));
     }
 
@@ -187,10 +187,10 @@ public static class ProfileEndpoints
     /// gzip-compressed or not (also <c>Content-Encoding: gzip</c>). Query parameters say what the profile can't:
     /// <c>service</c>, <c>environment</c>, <c>time</c> (RFC 3339 or Unix seconds) and <c>duration</c> (seconds) override
     /// its own; each <c>label.&lt;key&gt;</c> is added to every sample. 200 with the rows stored and the samples dropped
-    /// (a value negative or past 2^53); 400 malformed (a NUL in a parameter or a sample type past 256 characters too),
-    /// 413 too large (also once its rows
-    /// are written out: <see cref="ProfileBudget.MaxExpandedChars"/>), 415 another Content-Encoding, 403 a public key; 429 and
-    /// 503 as for all ingest.
+    /// (a value negative or past 2^53); 400 malformed (a NUL in a parameter or a sample type past 256 characters too);
+    /// 413 too large: the body, its rows written out (<see cref="ProfileBudget.MaxChars"/>, in proportion to the profile's
+    /// size) or more rows than the ingest queue holds, refused as soon as they are built; 415 another Content-Encoding,
+    /// 403 a public key; 429 and 503 as for all ingest.
     /// </summary>
     private static async Task<IResult> IngestPprof(HttpContext http, CancellationToken cancellationToken)
     {
@@ -251,7 +251,7 @@ public static class ProfileEndpoints
                 return TooLarge();
             }
 
-            batch = PprofParser.Parse(body, options, DateTimeOffset.UtcNow);
+            batch = PprofParser.Parse(body, options, DateTimeOffset.UtcNow, http.RequestServices.GetRequiredService<IngestQueue>().Capacity);
         }
         catch (ProfileTooLargeException ex)
         {

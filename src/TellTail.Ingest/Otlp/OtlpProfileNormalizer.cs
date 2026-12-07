@@ -36,9 +36,12 @@ public static class OtlpProfileNormalizer
     private const int ProfileIdBytes = 16;
 
     /// <param name="maxDecompressedBytes">Most bytes of original pprof payloads decompressed for the whole request: the request body limit.</param>
-    public static ProfileBatch Normalize(ExportProfilesServiceRequest request, DateTimeOffset ingestedAt, long maxDecompressedBytes = DefaultMaxDecompressedBytes)
+    /// <param name="maxRows">Most rows the request may build (the ingest queue's capacity): past it the whole request is refused.</param>
+    /// <exception cref="ProfileTooLargeException">The request builds more than <paramref name="maxRows"/> rows (<see cref="ProfileTooLargeException.WholeRequest"/>).</exception>
+    public static ProfileBatch Normalize(
+        ExportProfilesServiceRequest request, DateTimeOffset ingestedAt, long maxDecompressedBytes = DefaultMaxDecompressedBytes, int maxRows = int.MaxValue)
     {
-        var budget = new ProfileBudget(maxDecompressedBytes);
+        var budget = new ProfileBudget(maxDecompressedBytes, request.CalculateSize(), maxRows);
         var tables = new Tables(request.Dictionary ?? new ProfilesDictionary(), budget);
         var samples = new List<ProfileSample>();
         var profiles = 0;
@@ -64,7 +67,7 @@ public static class OtlpProfileNormalizer
             foreach (var profile in resourceProfiles.ScopeProfiles.SelectMany(s => s.Profiles))
             {
                 profiles++;
-                var charged = budget.ExpandedChars;
+                var (charged, rows) = (budget.ExpandedChars, budget.Rows);
                 try
                 {
                     if (resourceError is not null)
@@ -76,9 +79,9 @@ public static class OtlpProfileNormalizer
                     samples.AddRange(batch.Samples);
                     dropped += batch.Dropped;
                 }
-                catch (Exception ex) when (ex is InvalidEventException or ArgumentException or InvalidDataException or ProfileTooLargeException)
+                catch (Exception ex) when (ex is InvalidEventException or ArgumentException or InvalidDataException or ProfileTooLargeException { WholeRequest: false })
                 {
-                    budget.RefundTo(charged);
+                    budget.RefundTo(charged, rows);
                     rejected++;
                     error ??= ex.Message;
                 }

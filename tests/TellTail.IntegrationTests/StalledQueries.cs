@@ -77,8 +77,8 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
     public Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default) =>
         RunAsync(ct => profiles.ListProfileTypesAsync(query, ct), cancellationToken);
 
-    public Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, int maxFrames, CancellationToken cancellationToken = default) =>
-        RunAsync(ct => profiles.ReadStacksAsync(filter, maxStacks, maxFrames, ct), cancellationToken);
+    public Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => profiles.ReadStacksAsync(filter, maxStacks, maxSize, ct), cancellationToken);
 
     public Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default) =>
         RunAsync(ct => profiles.ReadSeriesAsync(filter, step, ct), cancellationToken);

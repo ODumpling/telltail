@@ -60,7 +60,7 @@ public sealed class ProfileLimitsTests
         Assert.True(allocated < 64 * Megabyte, $"Allocated {allocated / Megabyte} MB.");
     }
 
-    // Each distinct row may hold 1024 frames of 512 characters: 58 KB of gzip became 500 rows and 2 GB. Rows past the
+    // Each distinct row could hold 1024 frames of 512 characters (now 128 KiB): 58 KB of gzip became 500 rows and 2 GB. Rows past the
     // request's budget of stack and label characters refuse the profile instead.
     [Fact]
     public void Many_distinct_deep_stacks_refuse_the_profile_past_the_budget()
@@ -73,18 +73,18 @@ public sealed class ProfileLimitsTests
             profile.Location.Add(new Location { Id = (ulong)i + 1, Line = { new Line { FunctionId = (ulong)i + 1 } } });
         }
 
-        for (var i = 0; i < 500; i++)
+        for (var i = 0; i < 700; i++)
         {
             var sample = new Sample { Value = { 1 } };
-            sample.LocationId.Add((ulong)i + 1); // a distinct leaf
             sample.LocationId.AddRange(Enumerable.Range(501, 1023).Select(id => (ulong)id));
+            sample.LocationId.Add((ulong)i + 1); // a distinct root (stacks are kept from the root)
             profile.Sample.Add(sample);
         }
 
         var bytes = profile.ToByteArray();
         var (exception, allocated) = Measure(() => Assert.Throws<ProfileTooLargeException>(() => PprofParser.Parse(bytes, new PprofOptions(), IngestedAt)));
 
-        Assert.Contains("64 Mi characters", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("characters of stacks, labels and resource attributes", exception.Message, StringComparison.Ordinal);
         Assert.True(allocated < 64 * Megabyte, $"Allocated {allocated / Megabyte} MB.");
     }
 
@@ -99,6 +99,30 @@ public sealed class ProfileLimitsTests
         var row = Assert.Single(PprofParser.Parse(profile.ToByteArray(), new PprofOptions(), IngestedAt).Samples);
 
         Assert.Equal(ProfileSampleBuilder.MaxFrameLength, Assert.Single(row.Stack).Length);
+    }
+
+    // The embedded store decompresses a stack column 2048 rows at a time, whichever of them a read needs: rows of
+    // 1024 frames of 512 characters made that 1 GB. A stack now stops before the frame that takes it past 128 KiB
+    // (its names' UTF-8 bytes plus 32 a frame), from the root, as past 1024 frames; OTLP alike.
+    [Theory]
+    [InlineData("f", 240)] // 512 + 32 bytes a frame
+    [InlineData("é", 124)] // 4 + 2 × 508 + 32
+    public void A_stack_is_cut_from_the_root_at_its_size_limit(string letter, int kept)
+    {
+        var profile = Pprof(out var s);
+        for (var i = 1; i <= 1024; i++)
+        {
+            profile.Function.Add(new Function { Id = (ulong)i, Name = s($"{i:D4}{string.Concat(Enumerable.Repeat(letter, 508))}") });
+            profile.Location.Add(new Location { Id = (ulong)i, Line = { new Line { FunctionId = (ulong)i } } });
+        }
+
+        profile.Sample.Add(new Sample { Value = { 1 }, LocationId = { Enumerable.Range(1, 1024).Select(i => (ulong)i) } });
+
+        var row = Assert.Single(PprofParser.Parse(profile.ToByteArray(), new PprofOptions(), IngestedAt).Samples);
+
+        Assert.Equal(kept, row.Stack.Count);
+        Assert.StartsWith("1024", row.Stack[0], StringComparison.Ordinal); // the root: pprof lists the leaf first
+        Assert.InRange(row.StackSize, (uint)ProfileSampleBuilder.MaxStackSize - 1100, (uint)ProfileSampleBuilder.MaxStackSize);
     }
 
     // OTLP samples share stacks by stack_index: each was rebuilt for every sample that had it.
@@ -150,10 +174,11 @@ public sealed class ProfileLimitsTests
         }
 
         var big = OtlpCpu();
-        for (var i = 0; i < 300; i++)
+        for (var i = 0; i < 700; i++)
         {
-            var stack = new OpenTelemetry.Proto.Profiles.V1Development.Stack { LocationIndices = { i + 1 } };
+            var stack = new OpenTelemetry.Proto.Profiles.V1Development.Stack();
             stack.LocationIndices.AddRange(Enumerable.Range(501, 1023));
+            stack.LocationIndices.Add(i + 1); // a distinct root
             dictionary.StackTable.Add(stack);
             big.Samples.Add(new OpenTelemetry.Proto.Profiles.V1Development.Sample { StackIndex = dictionary.StackTable.Count - 1, Values = { 1 } });
         }
@@ -164,7 +189,7 @@ public sealed class ProfileLimitsTests
         var batch = OtlpProfileNormalizer.Normalize(Otlp(dictionary, big, small), IngestedAt);
 
         Assert.Equal((2, 1), (batch.Profiles, batch.Rejected));
-        Assert.Contains("64 Mi characters", batch.Error, StringComparison.Ordinal);
+        Assert.Contains("characters of stacks, labels and resource attributes", batch.Error, StringComparison.Ordinal);
         Assert.Equal(5, Assert.Single(batch.Samples).Value);
     }
 
@@ -319,7 +344,7 @@ public sealed class ProfileLimitsTests
         var (batch, allocated) = Measure(() => OtlpProfileNormalizer.Normalize(request, IngestedAt));
 
         Assert.Equal((1, 1), (batch.Profiles, batch.Rejected));
-        Assert.Contains("64 Mi characters", batch.Error, StringComparison.Ordinal);
+        Assert.Contains("characters of stacks, labels and resource attributes", batch.Error, StringComparison.Ordinal);
         Assert.Empty(batch.Samples);
         Assert.True(allocated < 64 * Megabyte, $"Allocated {allocated / Megabyte} MB.");
 
@@ -328,7 +353,7 @@ public sealed class ProfileLimitsTests
         pprof.Function.Add(new Function { Id = 1, Name = s("main") });
         pprof.Location.Add(new Location { Id = 1, Line = { new Line { FunctionId = 1 } } });
         pprof.Sample.Add(new Sample { LocationId = { 1 }, Value = { 1 } });
-        var budget = new ProfileBudget(0);
+        var budget = new ProfileBudget(0, pprof.CalculateSize());
         PprofParser.Parse(pprof.ToByteArray(), new PprofOptions { Resource = new Dictionary<string, string> { ["k"] = new string('r', 200_000) } }, IngestedAt, budget);
         Assert.InRange(budget.ExpandedChars, 200_000, 200_200);
     }
@@ -513,6 +538,138 @@ public sealed class ProfileLimitsTests
         };
 
         Assert.Equal(2, ProfileSample.Merge([Row(IngestedAt), Row(IngestedAt.AddMinutes(1))]).Count);
+    }
+
+    // An 884 B gzip pprof (125 KB raw): one 512-character function recursing 1024 deep, in 120 samples that differ by
+    // one numeric label. Each is a row of 1024 frames: it stored 62.9M characters, 29,000 times what it sent. The budget
+    // is now in proportion to what a request sends.
+    [Fact]
+    public void A_small_profile_of_deep_repeated_stacks_is_refused_past_a_budget_in_proportion_to_its_size()
+    {
+        var profile = Pprof(out var s);
+        profile.Function.Add(new Function { Id = 1, Name = s(new string('f', 512)) });
+        profile.Location.Add(new Location { Id = 1, Line = { new Line { FunctionId = 1 } } });
+        for (var i = 0; i < 120; i++)
+        {
+            var sample = new Sample { Value = { 1 }, Label = { new Label { Key = s("n"), Num = i } } };
+            sample.LocationId.AddRange(Enumerable.Repeat(1UL, 1024));
+            profile.Sample.Add(sample);
+        }
+
+        var bytes = profile.ToByteArray();
+        Assert.InRange(bytes.Length, 120_000, 130_000);
+        var budget = new ProfileBudget(0, bytes.Length);
+        Assert.Equal(ProfileBudget.BaseChars + (ProfileBudget.CharsPerByte * bytes.Length), budget.MaxChars);
+
+        var (exception, allocated) = Measure(() => Assert.Throws<ProfileTooLargeException>(() => PprofParser.Parse(bytes, new PprofOptions(), IngestedAt, budget)));
+
+        Assert.Contains("characters of stacks, labels and resource attributes", exception.Message, StringComparison.Ordinal);
+        Assert.False(exception.WholeRequest);
+        Assert.InRange(budget.ExpandedChars, budget.MaxChars, budget.MaxChars + (1024 * 600));
+        Assert.True(allocated < 16 * Megabyte, $"Allocated {allocated / Megabyte} MB.");
+
+        // One such sample fits: a request may always store BaseChars.
+        var one = Pprof(out s);
+        one.Function.Add(new Function { Id = 1, Name = s(new string('f', 512)) });
+        one.Location.Add(new Location { Id = 1, Line = { new Line { FunctionId = 1 } } });
+        one.Sample.Add(new Sample { Value = { 1 }, LocationId = { Enumerable.Repeat(1UL, 1024) } });
+        Assert.Single(PprofParser.Parse(one.ToByteArray(), new PprofOptions(), IngestedAt).Samples);
+    }
+
+    // A real profile stores far less than its budget: CharsPerByte leaves room for deeper stacks and longer names.
+    [Fact]
+    public void A_real_profile_stays_well_within_its_budget()
+    {
+        var bytes = PprofParser.Decompress(File.ReadAllBytes(PprofFixture.Path()), long.MaxValue)!.Value;
+        var budget = new ProfileBudget(0, bytes.Length);
+
+        var batch = PprofParser.Parse(bytes, new PprofOptions(), IngestedAt, budget);
+
+        Assert.NotEmpty(batch.Samples);
+        Assert.True(budget.ExpandedChars < (ProfileBudget.CharsPerByte / 2) * bytes.Length, $"{budget.ExpandedChars} characters from {bytes.Length} bytes.");
+    }
+
+    // 29,000 samples of one 1024-deep stack (67 KB of gzip) took 3 s and allocated 948 MB: each sample's stack was
+    // rebuilt and rehashed. A location sequence is now built once per request, and sequences of the same frames share it.
+    [Fact]
+    public void A_pprof_stack_shared_by_many_samples_is_built_once()
+    {
+        var profile = Pprof(out var s);
+        for (var i = 1; i <= 1024; i++)
+        {
+            profile.Function.Add(new Function { Id = (ulong)i, Name = s($"function{i}") });
+            profile.Location.Add(new Location { Id = (ulong)i, Line = { new Line { FunctionId = (ulong)i } } });
+        }
+
+        // Location 1025 is another copy of 1024's frame: a sequence ending in it has the same stack.
+        profile.Location.Add(new Location { Id = 1025, Line = { new Line { FunctionId = 1024 } } });
+        var deep = Enumerable.Range(1, 1024).Select(i => (ulong)i).ToArray();
+        for (var i = 0; i < 5000; i++)
+        {
+            profile.Sample.Add(new Sample { Value = { 1 }, LocationId = { deep } });
+        }
+
+        profile.Sample.Add(new Sample { Value = { 1 }, LocationId = { deep[..^1].Append(1025UL) } });
+        profile.Sample.Add(new Sample { Value = { -1 }, LocationId = { 2, 3 } }); // dropped: its stack never built
+        var bytes = profile.ToByteArray();
+        var parsed = Perftools.Profiles.Profile.Parser.ParseFrom(bytes);
+        var parse = Measure(() => Perftools.Profiles.Profile.Parser.ParseFrom(bytes)).Allocated;
+
+        var (batch, allocated) = Measure(() => PprofParser.Parse(bytes, new PprofOptions(), IngestedAt));
+
+        var row = Assert.Single(batch.Samples);
+        Assert.Equal((5001L, 1024, 1), (row.Value, row.Stack.Count, batch.Dropped));
+        Assert.Equal("function1024", row.Stack[0]);
+        // Beyond parsing the protobuf (its location ids alone are 40 MB), a few megabytes.
+        Assert.True(allocated - parse < 8 * Megabyte, $"Allocated {(allocated - parse) / Megabyte} MB beyond the {parse / Megabyte} MB parse.");
+        Assert.NotNull(parsed);
+    }
+
+    // 600,000 one-sample profiles in 17.6 KB of gzip built 476,000 rows (467 MB) before the queue refused them. A
+    // request is now refused at the first row past the queue's capacity, the whole of it.
+    [Fact]
+    public void A_request_with_more_rows_than_the_queue_holds_is_refused_at_the_first_row_past_it()
+    {
+        var dictionary = new ProfilesDictionary { StringTable = { "", "cpu", "nanoseconds", "main" } };
+        dictionary.FunctionTable.Add(new OpenTelemetry.Proto.Profiles.V1Development.Function());
+        dictionary.FunctionTable.Add(new OpenTelemetry.Proto.Profiles.V1Development.Function { NameStrindex = 3 });
+        dictionary.LocationTable.Add(new OpenTelemetry.Proto.Profiles.V1Development.Location());
+        dictionary.LocationTable.Add(new OpenTelemetry.Proto.Profiles.V1Development.Location { Lines = { new OpenTelemetry.Proto.Profiles.V1Development.Line { FunctionIndex = 1 } } });
+        dictionary.StackTable.Add(new OpenTelemetry.Proto.Profiles.V1Development.Stack());
+        dictionary.StackTable.Add(new OpenTelemetry.Proto.Profiles.V1Development.Stack { LocationIndices = { 1 } });
+        var profiles = Enumerable.Range(0, 50_000).Select(_ =>
+        {
+            var profile = OtlpCpu();
+            profile.Samples.Add(new OpenTelemetry.Proto.Profiles.V1Development.Sample { StackIndex = 1, Values = { 1 } });
+            return profile;
+        }).ToArray();
+        var request = Otlp(dictionary, profiles);
+
+        var (exception, allocated) = Measure(() => Assert.Throws<ProfileTooLargeException>(() => OtlpProfileNormalizer.Normalize(request, IngestedAt, maxRows: 1000)));
+
+        Assert.True(exception.WholeRequest);
+        Assert.Contains("at most 1000", exception.Message, StringComparison.Ordinal);
+        Assert.True(allocated < 16 * Megabyte, $"Allocated {allocated / Megabyte} MB.");
+        Assert.Equal(1000, OtlpProfileNormalizer.Normalize(Otlp(dictionary, profiles[..1000]), IngestedAt, maxRows: 1000).Samples.Count);
+
+        // A rejected profile gives back its rows: here one, before its values summed past 2^53.
+        var broken = OtlpCpu();
+        broken.Samples.Add(new OpenTelemetry.Proto.Profiles.V1Development.Sample { StackIndex = 1, Values = { ProfileSample.MaxValue } });
+        broken.Samples.Add(new OpenTelemetry.Proto.Profiles.V1Development.Sample { StackIndex = 1, Values = { ProfileSample.MaxValue } });
+        var kept = Assert.Single(OtlpProfileNormalizer.Normalize(Otlp(dictionary, broken, profiles[0]), IngestedAt, maxRows: 1).Samples);
+        Assert.Equal(1, kept.Value);
+
+        // pprof too.
+        var pprof = Pprof(out var s);
+        pprof.Function.Add(new Function { Id = 1, Name = s("main") });
+        pprof.Location.Add(new Location { Id = 1, Line = { new Line { FunctionId = 1 } } });
+        for (var i = 0; i < 11; i++)
+        {
+            pprof.Sample.Add(new Sample { Value = { 1 }, LocationId = { 1 }, Label = { new Label { Key = s("n"), Num = i } } });
+        }
+
+        Assert.True(Assert.Throws<ProfileTooLargeException>(() => PprofParser.Parse(pprof.ToByteArray(), new PprofOptions(), IngestedAt, maxRows: 10)).WholeRequest);
+        Assert.Equal(11, PprofParser.Parse(pprof.ToByteArray(), new PprofOptions(), IngestedAt, maxRows: 11).Samples.Count);
     }
 
     private const string P0Trace = "4bf92f3577b34da6a3ce929d0e0e4736";

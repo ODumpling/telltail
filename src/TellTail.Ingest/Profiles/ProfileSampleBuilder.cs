@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 using TellTail.Core.Profiles;
 
 namespace TellTail.Ingest.Profiles;
@@ -20,6 +21,14 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
 
     /// <summary>Characters kept of a frame name.</summary>
     public const int MaxFrameLength = 512;
+
+    /// <summary>
+    /// Most <see cref="ProfileSample.StackSize"/> of a stack (its names' UTF-8 bytes plus
+    /// <see cref="FlameGraph.FrameOverhead"/> a frame): 128 KiB, 1024 frames of 96 bytes. Deeper frames are cut off, as past
+    /// <see cref="MaxFrames"/>. It bounds what a read of the stored stacks holds at once: the embedded store decompresses
+    /// a stack column 2048 rows at a time, whichever of them the read needs.
+    /// </summary>
+    public const int MaxStackSize = 128 * 1024;
 
     /// <summary>Labels kept per sample (the first by key, ordinal); the rest are dropped.</summary>
     public const int MaxLabels = 64;
@@ -97,6 +106,15 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
     /// <summary>Samples dropped for a value that is negative or past <see cref="ProfileSample.MaxValue"/>.</summary>
     public int Dropped { get; private set; }
 
+    /// <summary>Whether <see cref="Add"/> keeps <paramref name="value"/>: it is positive and at most <see cref="ProfileSample.MaxValue"/>.</summary>
+    public static bool Counts(long value) => value is > 0 and <= ProfileSample.MaxValue;
+
+    /// <summary>
+    /// What <see cref="Add"/> does with values none of which <see cref="Counts"/>, without their stack: zeros are skipped,
+    /// the rest counted in <see cref="Dropped"/>.
+    /// </summary>
+    internal void Drop(IEnumerable<long> values) => Dropped += values.Count(v => v != 0);
+
     /// <summary>
     /// Adds <paramref name="value"/> for <paramref name="stack"/>. A zero value is skipped; a negative one or one past
     /// <see cref="ProfileSample.MaxValue"/> is dropped. A <see cref="TraceIdLabel"/> or <see cref="SpanIdLabel"/> label
@@ -150,6 +168,7 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
             return;
         }
 
+        budget.ChargeRow();
         var row = new Dictionary<string, string>(stored, StringComparer.Ordinal);
         budget.Charge(stack.Cost + row.Sum(l => (long)ProfileBudget.ItemOverhead + l.Key.Length + l.Value.Length)
             + _rowCost + type.Length + unit.Length + (traceId?.Length ?? 0) + (spanId?.Length ?? 0));
@@ -209,17 +228,25 @@ internal sealed class ProfileStack
     /// <summary>
     /// The stack of <paramref name="locations"/> given leaf first, each a run of frames leaf first
     /// (<paramref name="framesOf"/>, already cut to <see cref="ProfileSampleBuilder.MaxFrameLength"/>): read from the
-    /// root end and stopped at <see cref="ProfileSampleBuilder.MaxFrames"/>, so a deep or repetitive stack costs no more
-    /// than the frames kept.
+    /// root end and stopped at <see cref="ProfileSampleBuilder.MaxFrames"/>, or before the frame that would take its
+    /// <see cref="ProfileSample.StackSize"/> past <see cref="ProfileSampleBuilder.MaxStackSize"/>, so a deep or
+    /// repetitive stack costs no more than the frames kept.
     /// </summary>
     public static ProfileStack FromLeafFirst<T>(IReadOnlyList<T> locations, Func<T, IReadOnlyList<string>> framesOf, ProfileBudget budget)
     {
         var frames = new List<string>(Math.Min(locations.Count, ProfileSampleBuilder.MaxFrames));
+        long size = 0;
         for (var i = locations.Count - 1; i >= 0 && frames.Count < ProfileSampleBuilder.MaxFrames; i--)
         {
             var lines = framesOf(locations[i]);
             for (var j = lines.Count - 1; j >= 0 && frames.Count < ProfileSampleBuilder.MaxFrames; j--)
             {
+                size += Encoding.UTF8.GetByteCount(lines[j]) + FlameGraph.FrameOverhead;
+                if (size > ProfileSampleBuilder.MaxStackSize)
+                {
+                    return new ProfileStack([.. frames], budget);
+                }
+
                 frames.Add(lines[j]);
             }
         }
@@ -230,19 +257,33 @@ internal sealed class ProfileStack
 
 /// <summary>
 /// What one ingest request may expand to, shared by all its profiles: the characters of the stacks, labels and the rest of the
-/// rows it stores (<see cref="MaxExpandedChars"/>), and the bytes of original pprof payloads it decompresses (the request
-/// body limit). Past either, the profile is refused (<see cref="ProfileTooLargeException"/>), so a small request can't
-/// expand into far more than it sent. It also remembers the hashes and cut copies of long strings the request repeats.
+/// rows it stores (<see cref="MaxChars"/>: in proportion to the bytes it sent, at most <see cref="MaxExpandedChars"/>), the
+/// rows it builds (<paramref name="maxRows"/>, the ingest queue's capacity), and the bytes of original pprof payloads it
+/// decompresses (the request body limit). Past the characters or payload bytes the profile is refused
+/// (<see cref="ProfileTooLargeException"/>), so a small request can't expand into far more than it sent; past the rows the
+/// whole request is (<see cref="ProfileTooLargeException.WholeRequest"/>): it could never be queued. It also remembers the
+/// hashes and cut copies of long strings the request repeats.
 /// </summary>
 /// <param name="maxDecompressedBytes">Bytes of gzip payloads that may be decompressed in all.</param>
-public sealed class ProfileBudget(long maxDecompressedBytes)
+/// <param name="requestBytes">The request's own bytes, uncompressed (a pprof profile, or an OTLP request as protobuf).</param>
+/// <param name="maxRows">Most rows the request may build.</param>
+public sealed class ProfileBudget(long maxDecompressedBytes, long requestBytes, int maxRows = int.MaxValue)
 {
     /// <summary>
-    /// Characters one request may store across all its rows: 64 Mi. A row costs its frames and labels, and also its own copy of
-    /// its profile's resource attributes, sample type, unit, profile id, service and environment; each frame, label and
-    /// resource attribute counts <see cref="ItemOverhead"/> more than its text.
+    /// Most characters one request may store across all its rows, however large: 64 Mi. A row costs its frames and labels, and
+    /// also its own copy of its profile's resource attributes, sample type, unit, profile id, service and environment; each
+    /// frame, label and resource attribute counts <see cref="ItemOverhead"/> more than its text.
     /// </summary>
     public const long MaxExpandedChars = 64L * 1024 * 1024;
+
+    /// <summary>Characters any request may store (1 Mi), before <see cref="CharsPerByte"/> for each byte it sent.</summary>
+    public const long BaseChars = 1024 * 1024;
+
+    /// <summary>
+    /// Characters a request may store per uncompressed byte it sent (or original pprof payload byte it had decompressed):
+    /// real profiles store 30 to 40 per byte.
+    /// </summary>
+    public const int CharsPerByte = 64;
 
     /// <summary>What a frame, label or resource attribute costs on top of its characters (its reference and separators).</summary>
     public const int ItemOverhead = 16;
@@ -255,9 +296,19 @@ public sealed class ProfileBudget(long maxDecompressedBytes)
     private readonly Dictionary<(string, int), string> _cut = new(CutComparer.Instance);
     private long _chars;
     private long _decompressed;
+    private int _rows;
 
     /// <summary>Characters charged so far.</summary>
     public long ExpandedChars => _chars;
+
+    /// <summary>Rows charged so far.</summary>
+    public int Rows => _rows;
+
+    /// <summary>
+    /// Characters the request may store: <see cref="BaseChars"/> plus <see cref="CharsPerByte"/> for each byte it sent or had
+    /// decompressed, at most <see cref="MaxExpandedChars"/>.
+    /// </summary>
+    public long MaxChars => Math.Min(MaxExpandedChars, BaseChars + (CharsPerByte * Math.Min(requestBytes + _decompressed, MaxExpandedChars)));
 
     /// <summary>Bytes that may still be decompressed.</summary>
     public long DecompressedBytesLeft => Math.Max(0, maxDecompressedBytes - _decompressed);
@@ -265,15 +316,33 @@ public sealed class ProfileBudget(long maxDecompressedBytes)
     internal void Charge(long chars)
     {
         _chars += chars;
-        if (_chars > MaxExpandedChars)
+        if (_chars > MaxChars)
         {
             throw new ProfileTooLargeException(
-                $"The profiles expand past {MaxExpandedChars / (1024 * 1024)} Mi characters of stacks, labels and resource attributes (every row stores its own copy); send fewer distinct stacks, labels or resource attributes per request.");
+                $"The profiles expand past {MaxChars} characters of stacks, labels and resource attributes (every row stores its own copy; "
+                + $"a request may store {BaseChars / 1024 / 1024} Mi plus {CharsPerByte} per byte it sends, at most {MaxExpandedChars / 1024 / 1024} Mi); "
+                + "send fewer distinct stacks, labels or resource attributes per request.");
         }
     }
 
-    /// <summary>Gives back what a refused profile charged (to <paramref name="chars"/>), so the request's other profiles may use it.</summary>
-    internal void RefundTo(long chars) => _chars = Math.Min(_chars, chars);
+    /// <summary>Charges a new row: past <paramref name="maxRows"/> the whole request is refused.</summary>
+    internal void ChargeRow()
+    {
+        if (++_rows > maxRows)
+        {
+            throw new ProfileTooLargeException($"Too many profile samples in one request; send at most {maxRows} per request.") { WholeRequest = true };
+        }
+    }
+
+    /// <summary>
+    /// Gives back what a refused profile charged (to <paramref name="chars"/> and <paramref name="rows"/>), so the request's
+    /// other profiles may use it.
+    /// </summary>
+    internal void RefundTo(long chars, int rows)
+    {
+        _chars = Math.Min(_chars, chars);
+        _rows = Math.Min(_rows, rows);
+    }
 
     internal void Decompressed(long bytes) => _decompressed += bytes;
 
@@ -321,5 +390,12 @@ public sealed class ProfileBudget(long maxDecompressedBytes)
     }
 }
 
-/// <summary>A profile (or the request it is in) expands past its <see cref="ProfileBudget"/>: 413 for pprof, a rejected profile for OTLP.</summary>
-public sealed class ProfileTooLargeException(string message) : Exception(message);
+/// <summary>
+/// A profile (or the request it is in) expands past its <see cref="ProfileBudget"/>: 413 for pprof, a rejected profile for
+/// OTLP (413 when <see cref="WholeRequest"/>).
+/// </summary>
+public sealed class ProfileTooLargeException(string message) : Exception(message)
+{
+    /// <summary>The request has more rows than the ingest queue holds: no part of it can be stored.</summary>
+    public bool WholeRequest { get; init; }
+}

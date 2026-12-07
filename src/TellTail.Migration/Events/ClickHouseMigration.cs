@@ -138,9 +138,9 @@ public sealed class ClickHouseMigration : IDisposable
             // with the same profile_id.
             "(profile_id, timestamp, profile_type, unit, stack_id, coalesce(trace_id, ''), coalesce(span_id, ''), labels, ingested_at)",
             "concat(profile_id, '/', profile_type, '/', unit, '/', toString(stack_id), '/', toString(ingested_at))",
-            "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels, resource, profile_id, ingested_at, api_key_id",
+            "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, stack_size, value, trace_id, span_id, labels, resource, profile_id, ingested_at, api_key_id",
             "timestamp DateTime64(6, 'UTC'), end_time DateTime64(6, 'UTC'), service Nullable(String), environment Nullable(String), " +
-            "profile_type String, unit String, stack_id UInt64, stack Array(String), value Int64, trace_id Nullable(String), span_id Nullable(String), " +
+            "profile_type String, unit String, stack_id UInt64, stack Array(String), stack_size UInt32, value Int64, trace_id Nullable(String), span_id Nullable(String), " +
             "labels String, resource Map(String, String), profile_id String, ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
             new Dictionary<string, string>(),
             []),

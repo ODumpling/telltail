@@ -11,7 +11,7 @@ namespace TellTail.Storage.ClickHouse;
 public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
 {
     private const string ProfileColumns =
-        "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels, resource, " +
+        "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, stack_size, value, trace_id, span_id, labels, resource, " +
         "profile_id, ingested_at, api_key_id";
 
     private static readonly string[] ProfileColumnNames = ProfileColumns.Split(", ");
@@ -33,6 +33,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             s.Unit,
             s.StackId,
             s.Stack.ToArray(),
+            s.StackSize,
             s.Value,
             s.TraceId,
             s.SpanId,
@@ -75,51 +76,61 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         }, cancellationToken);
     }
 
-    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, int maxFrames, CancellationToken cancellationToken = default)
+    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
         var where = ProfileConditions(filter, overlapping: true, parameters);
 
         parameters.AddParameter("limit", Math.Max(1, maxStacks));
-        // One aggregation of (stack_id, value) gives the top stacks, the total and the stack count; only those stacks'
-        // frames are read (the same top again, light columns only, picks their rows). Ties break on stack_id, as in DuckDB.
-        // The top is aggregated twice: rows inserted in between can change it, so a stack of p_top may find no frames.
-        // The LEFT JOIN keeps it (p_found 0, or null with join_use_nulls): it is left out, its value counts in the root's
-        // self and, as fewer stacks come back than matched, the flame graph says it was truncated.
-        var top = $"SELECT stack_id FROM profile_samples WHERE {where} GROUP BY stack_id ORDER BY sum(toInt128(value)) DESC, stack_id LIMIT {{limit:UInt32}}";
+        parameters.AddParameter("max_size", Math.Max(0, maxSize));
+        // One aggregation of the light columns gives the top stacks with their stored sizes, the total and the stack
+        // count; p_read is the size read up to and including each top stack (ties break on stack_id, as in DuckDB, so the
+        // cut is the same stack). Only the stacks within max_size have their frames read: the same top again picks their
+        // rows. The first stack past it comes back without frames (for the total and count when no stack fits) and ends
+        // the read. The top is aggregated twice: rows inserted in between can change it, so a stack within the budget may
+        // find no frames. The LEFT JOIN keeps it (p_found 0, or null with join_use_nulls): it is left out, its value counts
+        // in the root's self and, as fewer stacks come back than matched, the flame graph says it was truncated.
+        var top =
+            $$"""
+            SELECT p_id, p_sum, p_all, p_stacks, p_size,
+                   sum(p_size) OVER (ORDER BY p_sum DESC, p_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS p_read
+            FROM (
+                SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, toUInt64(max(stack_size)) AS p_size,
+                       sum(p_sum) OVER () AS p_all, count() OVER () AS p_stacks
+                FROM profile_samples WHERE {{where}} GROUP BY stack_id ORDER BY p_sum DESC, stack_id LIMIT {limit:UInt32}
+            )
+            """;
         var sql =
             $$"""
-            SELECT {{ClampedSum("p_sum")}} AS p_value, {{ClampedSum("p_all")}} AS p_total, p_stacks, p_stack, length(p_stack), p_found
-            FROM (
-                SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, sum(p_sum) OVER () AS p_all, count() OVER () AS p_stacks
-                FROM profile_samples WHERE {{where}} GROUP BY stack_id ORDER BY p_sum DESC, stack_id LIMIT {limit:UInt32}
-            ) AS p_top
+            SELECT {{ClampedSum("p_sum")}} AS p_value, {{ClampedSum("p_all")}} AS p_total, p_stacks, p_stack, toInt64(p_read) AS p_read_size, p_found
+            FROM ({{top}}) AS p_top
             LEFT JOIN (
                 SELECT stack_id AS p_frames_id, any(stack) AS p_stack, toUInt8(1) AS p_found FROM profile_samples
-                WHERE {{where}} AND stack_id IN ({{top}}) GROUP BY stack_id
+                WHERE {{where}} AND stack_id IN (SELECT p_id FROM ({{top}}) WHERE p_read <= {max_size:UInt64}) GROUP BY stack_id
             ) AS p_frames ON p_top.p_id = p_frames.p_frames_id
+            WHERE p_read - p_size <= {max_size:UInt64}
             ORDER BY p_sum DESC, p_id
             """;
         var (stacks, total, count) = await ReadAsync(sql, parameters, async reader =>
         {
             var result = new List<StackValue>();
-            long all = 0, distinct = 0, read = 0;
+            var names = new FrameNames();
+            long all = 0, distinct = 0;
             while (await reader.ReadAsync(cancellationToken))
             {
                 all = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
                 distinct = Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture);
+                if (Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture) > maxSize)
+                {
+                    break; // the rest count in the root's self; DuckDB stops at the same stack
+                }
+
                 if (reader.GetValue(5) is DBNull || Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture) == 0)
                 {
                     continue;
                 }
 
-                read += Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture);
-                if (read > maxFrames)
-                {
-                    break; // the rest count in the root's self; DuckDB stops at the same stack
-                }
-
-                var frames = ((System.Collections.IEnumerable)reader.GetValue(3)).Cast<object>().Select(f => f.ToString()!).ToList();
+                var frames = names.Share(((System.Collections.IEnumerable)reader.GetValue(3)).Cast<object>().Select(f => f.ToString()!));
                 result.Add(new StackValue(frames, Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture)));
             }
 

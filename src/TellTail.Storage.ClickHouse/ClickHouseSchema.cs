@@ -173,6 +173,7 @@ public static class ClickHouseSchema
 
         // Profile samples: one distinct stack of one profile per row, frames root first. A flame graph reads one service's
         // profile type over a time range and sums by stack_id; frames repeat across rows, so they are LowCardinality.
+        // stack_size (ProfileSample.StackSize) lets a read pick the stacks within its budget without reading frames.
         yield return (7,
             """
             CREATE TABLE IF NOT EXISTS profile_samples (
@@ -184,6 +185,7 @@ public static class ClickHouseSchema
                 unit         LowCardinality(String),
                 stack_id     UInt64,
                 stack        Array(LowCardinality(String)) CODEC(ZSTD),
+                stack_size   UInt32 CODEC(ZSTD),
                 value        Int64 CODEC(ZSTD),
                 trace_id     Nullable(String),
                 span_id      Nullable(String),

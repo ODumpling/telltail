@@ -4,8 +4,10 @@ using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Profiles.V1Development;
 using OpenTelemetry.Proto.Collector.Trace.V1;
+using TellTail.Core.Profiles;
 using TellTail.Ingest;
 using TellTail.Ingest.Otlp;
+using TellTail.Ingest.Profiles;
 
 namespace TellTail.Server;
 
@@ -127,7 +129,8 @@ public static class OtlpEndpoints
     /// <summary>
     /// <see cref="ExportLogsAsync"/> for profiles (see <see cref="OtlpProfileNormalizer"/>): <c>rejected_profiles</c> counts
     /// whole profiles; samples dropped for their value are reported in <c>error_message</c>. Original pprof payloads are
-    /// decompressed under one budget, the request body limit, for the whole request.
+    /// decompressed under one budget, the request body limit, for the whole request. A request that builds more rows than
+    /// the ingest queue holds is refused (413) as soon as it does, before the rest are built.
     /// </summary>
     internal static async Task<(ExportProfilesServiceResponse? Response, StoreFailure? Failure)> ExportProfilesAsync(
         HttpContext http, ExportProfilesServiceRequest request, CancellationToken cancellationToken)
@@ -136,7 +139,16 @@ public static class OtlpEndpoints
         var limit = BrowserIngest.BodyLimit(http)
             ?? http.RequestServices.GetRequiredService<Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>>().Value.Limits.MaxRequestBodySize
             ?? DefaultMaxBodyBytes;
-        var batch = OtlpProfileNormalizer.Normalize(request, DateTimeOffset.UtcNow, limit);
+        ProfileBatch batch;
+        try
+        {
+            batch = OtlpProfileNormalizer.Normalize(request, DateTimeOffset.UtcNow, limit, http.RequestServices.GetRequiredService<IngestQueue>().Capacity);
+        }
+        catch (ProfileTooLargeException ex) when (ex.WholeRequest)
+        {
+            return (null, new StoreFailure(StatusCodes.Status413PayloadTooLarge, ex.Message));
+        }
+
         var key = http.GetApiKey();
         var accepted = key is null ? batch.Samples : ApiKeyIngest.Apply(batch.Samples, key);
         if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)

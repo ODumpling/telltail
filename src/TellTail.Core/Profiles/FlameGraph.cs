@@ -9,7 +9,7 @@ namespace TellTail.Core.Profiles;
 /// <param name="Names">Function names the nodes and functions index into.</param>
 /// <param name="Truncated">
 /// Nodes or stacks were left out: the smallest subtrees past the node limit (their value stays in their parent's total,
-/// not its self: the total less the self and the kept children's totals), or stacks past the stack or frame limit (their
+/// not its self: the total less the self and the kept children's totals), or stacks past the stack or size limit (their
 /// samples count in the root's self).
 /// </param>
 /// <param name="Functions">The functions with the most self value (then total), each counted once per stack it is in.</param>
@@ -23,8 +23,18 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
     /// <summary>Most distinct stacks read for one flame graph (<c>Query:MaxRows</c> may lower it); smaller ones beyond count in the root only.</summary>
     public const int MaxStacks = 50_000;
 
-    /// <summary>Most frames read for one flame graph, over all its stacks: the largest stacks are read until the next would pass it.</summary>
-    public const int MaxFrames = 2_000_000;
+    /// <summary>
+    /// What a frame costs a read on top of its name's UTF-8 bytes (its reference and call tree node): see
+    /// <see cref="ProfileSample.SizeOf"/>.
+    /// </summary>
+    public const int FrameOverhead = 32;
+
+    /// <summary>
+    /// Most <see cref="ProfileSample.StackSize"/> read for one flame graph, over all its stacks: 64 MiB, so at most 2 Mi
+    /// frames or 64 MiB of names. The largest stacks are read until the next would pass it; the stores pick them from the
+    /// stored sizes before reading any frames, and the rest count in the root's self.
+    /// </summary>
+    public const long MaxStackSize = 64L * 1024 * 1024;
 
     /// <summary>Functions listed.</summary>
     public const int MaxFunctions = 200;

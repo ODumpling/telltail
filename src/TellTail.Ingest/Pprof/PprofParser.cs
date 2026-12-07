@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using Google.Protobuf;
 using Perftools.Profiles;
 using TellTail.Core.Profiles;
@@ -78,11 +79,14 @@ public static class PprofParser
         return output.GetBuffer().AsMemory(0, (int)output.Length);
     }
 
-    /// <summary>Parses an uncompressed profile (see <see cref="Decompress"/>) on its own budget (<see cref="ProfileBudget.MaxExpandedChars"/>).</summary>
+    /// <summary>
+    /// Parses an uncompressed profile (see <see cref="Decompress"/>) on its own budget: <see cref="ProfileBudget.MaxChars"/>
+    /// for its size, and at most <paramref name="maxRows"/> rows.
+    /// </summary>
     /// <exception cref="InvalidEventException">The profile is malformed.</exception>
-    /// <exception cref="ProfileTooLargeException">Its rows (stacks, labels, resource) expand past <see cref="ProfileBudget.MaxExpandedChars"/>.</exception>
-    public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt) =>
-        Parse(profileBytes, options, ingestedAt, new ProfileBudget(0));
+    /// <exception cref="ProfileTooLargeException">Its rows (stacks, labels, resource) expand past its budget, or are more than <paramref name="maxRows"/>.</exception>
+    public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt, int maxRows = int.MaxValue) =>
+        Parse(profileBytes, options, ingestedAt, new ProfileBudget(0, profileBytes.Length, maxRows));
 
     /// <summary>Parses an uncompressed profile, charging what it stores to <paramref name="budget"/> (shared with the rest of its request).</summary>
     public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt, ProfileBudget budget)
@@ -210,6 +214,12 @@ public static class PprofParser
         var builder = new ProfileSampleBuilder(
             new ProfileSampleBuilder.Profile(start, start + duration, options.Service, options.Environment, options.Resource, ProfileSampleBuilder.NewProfileId(), ingestedAt),
             budget);
+
+        // Each distinct location sequence is checked and its stack built (and hashed) once, however many samples have it.
+        var stacks = new Dictionary<ulong[], ProfileStack?>(LocationsComparer.Instance);
+        var known = stacks.GetAlternateLookup<ReadOnlySpan<ulong>>();
+        var byHash = new Dictionary<UInt128, ProfileStack>();
+        var ids = new ulong[16];
         foreach (var sample in profile.Sample)
         {
             if (sample.Value.Count != types.Count)
@@ -217,28 +227,50 @@ public static class PprofParser
                 throw new InvalidEventException($"A sample has {sample.Value.Count} values for {types.Count} sample types.");
             }
 
-            foreach (var id in sample.LocationId)
+            if (ids.Length < sample.LocationId.Count)
             {
-                if (!locations.ContainsKey(id))
-                {
-                    throw new InvalidEventException($"A sample refers to location {id}, which the profile doesn't have.");
-                }
+                ids = new ulong[Math.Max(sample.LocationId.Count, ids.Length * 2)];
             }
 
-            // A sample of only zero values adds nothing: its references are checked, its stack and labels never built.
-            var allZero = sample.Value.All(v => v == 0);
+            sample.LocationId.CopyTo(ids, 0);
+            var sequence = ids.AsSpan(0, sample.LocationId.Count);
+            if (!known.TryGetValue(sequence, out var stack))
+            {
+                foreach (var id in sequence)
+                {
+                    if (!locations.ContainsKey(id))
+                    {
+                        throw new InvalidEventException($"A sample refers to location {id}, which the profile doesn't have.");
+                    }
+                }
+
+                known[sequence] = null;
+            }
+
+            // A sample without a value that counts (only zero, negative or past 2^53) adds nothing: its references are
+            // checked and its values dropped, its stack and labels never built. So every stack built is in a row, charged
+            // to the budget when it is new.
+            var counts = sample.Value.Any(ProfileSampleBuilder.Counts);
             foreach (var label in sample.Label)
             {
                 Str(label.Key, "label.key");
                 Str(label.Str, "label.str");
             }
 
-            if (allZero)
+            if (!counts)
             {
+                builder.Drop(sample.Value);
                 continue;
             }
 
-            var stack = ProfileStack.FromLeafFirst(sample.LocationId, id => locations[id], budget);
+            if (stack is null)
+            {
+                // Two location sequences with the same frames share one stack: only distinct stacks are kept.
+                stack = ProfileStack.FromLeafFirst(sample.LocationId, id => locations[id], budget);
+                stack = byHash.TryGetValue(stack.Hash, out var same) ? same : byHash[stack.Hash] = stack;
+                known[sequence] = stack;
+            }
+
             var labels = new Dictionary<string, string>(profileLabels, StringComparer.Ordinal);
             foreach (var label in sample.Label)
             {
@@ -255,5 +287,26 @@ public static class PprofParser
         }
 
         return builder;
+    }
+
+    /// <summary>Location id sequences by value: the hash over their bytes (seeded per process), looked up by span.</summary>
+    private sealed class LocationsComparer : IEqualityComparer<ulong[]>, IAlternateEqualityComparer<ReadOnlySpan<ulong>, ulong[]>
+    {
+        public static readonly LocationsComparer Instance = new();
+
+        public bool Equals(ulong[]? x, ulong[]? y) => ReferenceEquals(x, y) || (x is not null && y is not null && x.AsSpan().SequenceEqual(y));
+
+        public int GetHashCode(ulong[] obj) => GetHashCode((ReadOnlySpan<ulong>)obj);
+
+        public bool Equals(ReadOnlySpan<ulong> alternate, ulong[] other) => alternate.SequenceEqual(other);
+
+        public int GetHashCode(ReadOnlySpan<ulong> alternate)
+        {
+            var hash = default(HashCode);
+            hash.AddBytes(MemoryMarshal.AsBytes(alternate));
+            return hash.ToHashCode();
+        }
+
+        public ulong[] Create(ReadOnlySpan<ulong> alternate) => alternate.ToArray();
     }
 }

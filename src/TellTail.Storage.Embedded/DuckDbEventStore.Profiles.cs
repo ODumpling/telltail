@@ -13,7 +13,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 {
     // Columns in the shared logical profile samples schema order.
     private const string ProfileColumns =
-        "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels, resource, " +
+        "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, stack_size, value, trace_id, span_id, labels, resource, " +
         "profile_id, ingested_at, api_key_id";
 
     private const string ProfileSchema =
@@ -27,6 +27,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
             unit         VARCHAR NOT NULL,
             stack_id     UBIGINT NOT NULL,
             stack        VARCHAR[] NOT NULL,
+            stack_size   UINTEGER NOT NULL,
             value        BIGINT NOT NULL,
             trace_id     VARCHAR,
             span_id      VARCHAR,
@@ -50,6 +51,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
             unit            VARCHAR,
             stack_id        UBIGINT,
             stack           VARCHAR[],
+            stack_size      UINTEGER,
             value           BIGINT,
             trace_id        VARCHAR,
             span_id         VARCHAR,
@@ -65,7 +67,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     private const string MoveStagedProfiles =
         $"""
         INSERT INTO profile_samples ({ProfileColumns})
-        SELECT timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels,
+        SELECT timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, stack_size, value, trace_id, span_id, labels,
                map(resource_keys, resource_values), profile_id, ingested_at, api_key_id
         FROM profile_samples_staging;
         DROP TABLE profile_samples_staging;
@@ -102,6 +104,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
                     .AppendValue(s.Unit)
                     .AppendValue(s.StackId)
                     .AppendValue(s.Stack.ToList())
+                    .AppendValue(s.StackSize)
                     .AppendValue(s.Value)
                     .AppendValue(s.TraceId)
                     .AppendValue(s.SpanId)
@@ -160,7 +163,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     /// Hot samples plus the profile segments overlapping the range from <see cref="ProfileFilter.ReadFrom"/> (profiles
     /// still running at its start), in one snapshot: the stacks and the total can't disagree.
     /// </remarks>
-    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, int maxFrames, CancellationToken cancellationToken = default)
+    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
         using var lease = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -168,40 +171,49 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         var source = await ProfileSourceAsync(connection, ProfileColumns, filter.ReadFrom, filter.To, cancellationToken);
         var where = ProfileConditions(filter, overlapping: true);
 
-        // One pass sums (stack_id, value) by stack, with the total and the stack count over every group; only the top
-        // stacks' frames are read, by a second scan limited to their ids. Ties break on stack_id, as in ClickHouse.
+        // One pass over the light columns sums (stack_id, value) by stack, with each stack's stored size, the total and
+        // the stack count over every group; p_read is the size read up to and including each top stack. Only the stacks
+        // within maxSize have their frames read, by a second scan limited to their ids; the first stack past it comes
+        // back without frames (for the total and count when no stack fits) and ends the read. Ties break on stack_id,
+        // and the cut is the same stack in ClickHouse.
         await using var command = connection.CreateCommand();
         command.CommandText =
             $"""
             WITH top AS MATERIALIZED (
-                SELECT stack_id, p_sum, sum(p_sum) OVER () AS p_all, count(*) OVER () AS p_stacks
-                FROM (SELECT stack_id, sum(value) AS p_sum FROM ({source}) WHERE {where} GROUP BY stack_id)
-                ORDER BY p_sum DESC, stack_id LIMIT $limit
+                SELECT stack_id, p_sum, p_all, p_stacks, p_size,
+                       sum(p_size) OVER (ORDER BY p_sum DESC, stack_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS p_read
+                FROM (
+                    SELECT stack_id, p_sum, p_size, sum(p_sum) OVER () AS p_all, count(*) OVER () AS p_stacks
+                    FROM (SELECT stack_id, sum(value) AS p_sum, max(stack_size) AS p_size FROM ({source}) WHERE {where} GROUP BY stack_id)
+                    ORDER BY p_sum DESC, stack_id LIMIT $limit
+                )
             )
-            SELECT {ClampedSum("top.p_sum")}, {ClampedSum("top.p_all")}, top.p_stacks, frames.p_stack, len(frames.p_stack)
-            FROM top JOIN (
+            SELECT {ClampedSum("top.p_sum")}, {ClampedSum("top.p_all")}, top.p_stacks, frames.p_stack, CAST(top.p_read AS BIGINT)
+            FROM top LEFT JOIN (
                 SELECT stack_id, any_value(stack) AS p_stack FROM ({source})
-                WHERE {where} AND stack_id IN (SELECT stack_id FROM top) GROUP BY stack_id
+                WHERE {where} AND stack_id IN (SELECT stack_id FROM top WHERE p_read <= $max_size) GROUP BY stack_id
             ) AS frames ON frames.stack_id = top.stack_id
+            WHERE top.p_read - top.p_size <= $max_size
             ORDER BY top.p_sum DESC, top.stack_id
             """;
         AddProfileParameters(command, filter, overlapping: true);
         command.Parameters.Add(new DuckDBParameter("limit", Math.Max(1, maxStacks)));
+        command.Parameters.Add(new DuckDBParameter("max_size", Math.Max(0, maxSize)));
 
-        long total = 0, count = 0, frames = 0;
+        long total = 0, count = 0;
         var stacks = new List<StackValue>();
+        var names = new FrameNames();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             total = reader.GetInt64(1);
             count = reader.GetInt64(2);
-            frames += reader.GetInt64(4);
-            if (frames > maxFrames)
+            if (reader.GetInt64(4) > maxSize)
             {
                 break; // the rest count in the root's self; ClickHouse stops at the same stack
             }
 
-            stacks.Add(new StackValue(reader.GetFieldValue<List<string>>(3), reader.GetInt64(0)));
+            stacks.Add(new StackValue(names.Share(reader.GetFieldValue<List<string>>(3)), reader.GetInt64(0)));
         }
 
         return new ProfileStacks(stacks, total, count);

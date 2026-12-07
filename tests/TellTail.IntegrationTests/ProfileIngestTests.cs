@@ -84,6 +84,29 @@ public sealed class ProfileIngestTests(TellTailFactory factory) : IClassFixture<
         Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty(field, out _));
     }
 
+    // Refused at the first row past the queue's capacity, before the rest are built: 600,000 one-sample OTLP profiles
+    // (17.6 KB of gzip) built 476,000 rows before the queue said 413.
+    [Fact]
+    public async Task A_request_of_more_rows_than_the_queue_holds_is_a_413()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Ingest:QueueCapacity"] = "1" });
+        var client = server.CreateClient();
+        var profile = Pprof(out var s);
+        profile.Function.Add(new Perftools.Profiles.Function { Id = 1, Name = s("main") });
+        profile.Location.Add(new Perftools.Profiles.Location { Id = 1, Line = { new Perftools.Profiles.Line { FunctionId = 1 } } });
+        profile.Sample.Add(new Perftools.Profiles.Sample { Value = { 1 }, LocationId = { 1 }, Label = { new Perftools.Profiles.Label { Key = s("n"), Str = s("a") } } });
+        profile.Sample.Add(new Perftools.Profiles.Sample { Value = { 1 }, LocationId = { 1 }, Label = { new Perftools.Profiles.Label { Key = s("n"), Str = s("b") } } });
+
+        var pprof = await client.PostAsync("/ingest/pprof", new ByteArrayContent(profile.ToByteArray()), Ct);
+        var otlp = await client.PostAsync("/v1development/profiles", Protobuf(Request(Service())), Ct);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, pprof.StatusCode);
+        Assert.Contains("send at most 1 per request", await pprof.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, otlp.StatusCode);
+        profile.Sample.RemoveAt(1);
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/ingest/pprof", new ByteArrayContent(profile.ToByteArray()), Ct)).StatusCode);
+    }
+
     [Fact]
     public async Task A_pprof_profile_expanding_past_the_budget_is_a_413()
     {
@@ -94,17 +117,18 @@ public sealed class ProfileIngestTests(TellTailFactory factory) : IClassFixture<
             profile.Location.Add(new Perftools.Profiles.Location { Id = (ulong)i + 1, Line = { new Perftools.Profiles.Line { FunctionId = (ulong)i + 1 } } });
         }
 
-        for (var i = 0; i < 300; i++)
+        for (var i = 0; i < 700; i++)
         {
-            var sample = new Perftools.Profiles.Sample { Value = { 1 }, LocationId = { (ulong)i + 1 } };
+            var sample = new Perftools.Profiles.Sample { Value = { 1 } };
             sample.LocationId.AddRange(Enumerable.Range(501, 1023).Select(id => (ulong)id));
+            sample.LocationId.Add((ulong)i + 1); // a distinct root (stacks are kept from the root)
             profile.Sample.Add(sample);
         }
 
         var response = await factory.CreateClient().PostAsync($"/ingest/pprof?service={Service()}", new ByteArrayContent(profile.ToByteArray()), Ct);
 
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
-        Assert.Contains("64 Mi characters", await response.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Contains("characters of stacks, labels and resource attributes", await response.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
     }
 
     [Fact]

@@ -19,9 +19,11 @@ public interface IProfileQuery
     /// <summary>
     /// The filter's samples summed by stack, largest first: at most <paramref name="maxStacks"/> stacks, with the total
     /// of every matching sample and how many distinct stacks matched. Reading stops before the first stack that would
-    /// take the frames read past <paramref name="maxFrames"/>, so a flame graph of many deep stacks stays bounded.
+    /// take the stacks' <see cref="ProfileSample.StackSize"/> past <paramref name="maxSize"/>, chosen from the stored
+    /// sizes before any frames are read, so a flame graph of many deep stacks or long names stays bounded in the
+    /// database and here alike. Frame names are shared (one string per distinct name).
     /// </summary>
-    Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, int maxFrames, CancellationToken cancellationToken = default);
+    Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// The filter's samples summed per time bucket of <paramref name="step"/> (aligned to whole multiples in UTC) by the
@@ -103,3 +105,29 @@ public sealed record StackValue(IReadOnlyList<string> Stack, long Value);
 
 /// <summary>A series bucket: its start and the summed value of profiles starting in it.</summary>
 public sealed record ProfilePoint(DateTimeOffset Time, long Value);
+
+/// <summary>
+/// Shares the frame names a store reads for one flame graph: one string per distinct name however many stacks hold it,
+/// so what a read keeps grows with its distinct names, not with every frame of every stack.
+/// </summary>
+public sealed class FrameNames
+{
+    private readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
+
+    /// <summary>Distinct names seen.</summary>
+    public int Count => _names.Count;
+
+    /// <summary><paramref name="frames"/> with each name replaced by the first equal one seen.</summary>
+    public string[] Share(IEnumerable<string> frames) => [.. frames.Select(Share)];
+
+    public string Share(string name)
+    {
+        if (_names.TryGetValue(name, out var shared))
+        {
+            return shared;
+        }
+
+        _names[name] = name;
+        return name;
+    }
+}
