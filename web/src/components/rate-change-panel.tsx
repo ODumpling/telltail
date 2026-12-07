@@ -15,7 +15,6 @@ import {
   formatChange,
   formatRatio,
   formatShare,
-  isSignificant,
   type BaselineOption,
   type RateChange,
   type TimeWindow,
@@ -123,9 +122,9 @@ export function RateChangePanel({
             </TableBody>
           </Table>
           {data.truncated && <p className="mt-1 text-xs text-muted-foreground">Showing the {data.changes.length} largest changes.</p>}
-          {data.changes.some((c) => !isSignificant(c)) && (
+          {data.changes.some((c) => !c.significant) && (
             <p className="mt-1 text-xs text-muted-foreground">
-              Changes marked “may be chance” rest on too few events to tell them from chance; they come last.
+              Changes marked “may be chance” rest on too few events to tell them from chance (5 at least, and more the more values were compared); they come last.
             </p>
           )}
         </div>
@@ -205,7 +204,7 @@ function ChangeRow({ change, onFilter }: { change: RateChange; onFilter: (clause
   const clause = changeClause(change)
   const value = displayValue(change)
   const up = change.change > 0
-  const significant = isSignificant(change)
+  const { significant } = change
   return (
     <TableRow className={significant ? undefined : 'text-muted-foreground'}>
       <TableCell className="font-mono text-xs">{change.property.name}</TableCell>
@@ -242,7 +241,7 @@ function ChangeRow({ change, onFilter }: { change: RateChange; onFilter: (clause
         {!significant && (
           <span
             className="ml-1 text-xs text-muted-foreground italic"
-            title={`Too few events to tell this change from chance (z = ${change.zScore?.toFixed(1)})`}
+            title={`Too few events to tell this change from chance${change.zScore === null ? '' : ` (z = ${change.zScore.toFixed(1)})`}`}
           >
             may be chance
           </span>

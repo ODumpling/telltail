@@ -24,10 +24,13 @@ export type RateChange = {
   ratio: number | null
   /** The change's two-proportion z-score; null when a window had no events. */
   zScore: number | null
+  /**
+   * Whether the change is too large to be chance, as the server judges it: the larger of its two event counts is at
+   * least 5, and its z-score is past 1.96 either way, more the more values were compared (or null: a window had no
+   * events).
+   */
+  significant: boolean
 }
-
-/** Whether a change is too large to be chance (95%, two-sided), or a window had no events to tell. */
-export const isSignificant = (change: RateChange) => change.zScore === null || Math.abs(change.zScore) >= 1.96
 
 export type RateChangeResult = {
   from: string

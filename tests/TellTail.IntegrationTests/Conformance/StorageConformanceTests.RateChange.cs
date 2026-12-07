@@ -43,7 +43,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         // RequestId (every value differs).
         Assert.Equal(7, result.GetProperty("properties").GetInt32());
         Assert.False(result.GetProperty("truncated").GetBoolean());
-        // All significant; largest change first, ties by events in the spike, then by name and value.
+        // The 0.6 changes are significant (z 3.16, over the 2.84 that 11 values compared need), the 0.4 ones not (z 2.07);
+        // significant first, then the largest change, ties by events in the spike, then by name and value.
         Assert.Equal(
             [
                 "@EventType=Upstream failed 12/0 +0.6", "@Level=Error 12/0 +0.6", "Code=503 12/0 +0.6", "Customer.Tier=gold 12/0 +0.6",
@@ -62,7 +63,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         var web = result.GetProperty("changes")[7];
         Assert.Equal((0.6, 0.2, 3.0), (web.GetProperty("share").GetDouble(), web.GetProperty("baselineShare").GetDouble(), Math.Round(web.GetProperty("ratio").GetDouble(), 9)));
         // (0.6 - 0.2) / sqrt(p (1 - p) (1/20 + 1/10)), p = 14/30 pooled.
-        Assert.Equal(2.070, Math.Round(web.GetProperty("zScore").GetDouble(), 3));
+        Assert.Equal((2.070, false), (Math.Round(web.GetProperty("zScore").GetDouble(), 3), web.GetProperty("significant").GetBoolean()));
+        Assert.True(level.GetProperty("significant").GetBoolean());
     }
 
     [Fact]
@@ -217,20 +219,22 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
-    public async Task Rate_change_compares_a_property_whose_sampled_change_is_under_the_reported_one()
+    public async Task Rate_change_compares_a_value_the_sample_sees_once_among_many_attributes_that_vary()
     {
         // A request every 0.6 s in the spike hour, one a minute with Upstream=payments (1%, none in the baseline hour's
         // request every 6 s). The sample takes the newest of each slice and bucket (the later half of a minute) and the
         // payments requests are in the earlier half but for 12:02's, so the sample sees it once: a change in its share
-        // under half a point.
+        // under half a point. N0-N13 are x in the first half of each spike minute and y in the second, and x and y in
+        // turn every 30 s in the baseline: half and half in both windows, but nearly all y in the spike's sample, so
+        // each shifted far more there than Upstream did.
         var id = 0;
-        string Event(DateTimeOffset at, string extra = "") =>
-            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request", "RequestId": "r{{id++}}"{{extra}} }""";
+        string Event(DateTimeOffset at, string noise, string extra = "") =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request", "RequestId": "r{{id++}}"{{string.Concat(Enumerable.Range(0, 14).Select(n => $", \"N{n}\": \"{noise}\""))}}{{extra}} }""";
 
         var hour = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
-        var baseline = Enumerable.Range(0, 600).Select(i => Event(hour.AddSeconds(i * 6)));
+        var baseline = Enumerable.Range(0, 600).Select(i => Event(hour.AddSeconds(i * 6), i % 10 < 5 ? "x" : "y"));
         var spike = Enumerable.Range(0, 6000)
-            .Select(i => Event(hour.AddHours(1).AddMilliseconds(i * 600), i % 100 == (i / 100 == 2 ? 60 : 10) ? """, "Upstream": "payments" """ : ""))
+            .Select(i => Event(hour.AddHours(1).AddMilliseconds(i * 600), i % 100 < 50 ? "x" : "y", i % 100 == (i / 100 == 2 ? 60 : 10) ? """, "Upstream": "payments" """ : ""))
             .ToList();
         var data = await Backend.DatasetAsync("rate-change-small-share",
             "[" + string.Join(",", baseline) + "]",
@@ -240,7 +244,77 @@ public abstract partial class StorageConformanceTests<TBackend>
         var result = await RateChangeAsync(data, RateSpike);
 
         Assert.Equal((6000, 600), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
+        // The built-ins and 12 attributes: 11 of N0-N13 and Upstream, in one of the places kept for an attribute with a
+        // value only one window's sample has.
+        Assert.Equal(16, result.GetProperty("properties").GetInt32());
         Assert.Equal(["Upstream=payments 60/0 +0.01"], Changes(result));
+    }
+
+    // Three analyses on three days. 4 December: a request every 6 s in the baseline hour and 700 in the spike hour, each
+    // from its own ClientIp but every seventh spike request from 6.6.6.6. 5 December: a request every 6 s over 11:00-13:00
+    // with its own Session, and 30 more over 12:58-13:00 from Session stuck. 6 December: a request a second over
+    // 11:59:30-12:00:30 and 600 in the second from 12:00:10, the first 100 failing with an Upstream only they have.
+    private Task<Dataset> RateChangeRepeatsDatasetAsync()
+    {
+        var id = 0;
+        string Event(DateTimeOffset at, string extra) =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request"{{extra}} }""";
+
+        var ips = new DateTimeOffset(2026, 12, 4, 11, 0, 0, TimeSpan.Zero);
+        var ipBaseline = Enumerable.Range(0, 600).Select(i => Event(ips.AddSeconds(i * 6), $", \"ClientIp\": \"10.1.{i / 250}.{i % 250}\""));
+        var ipSpike = Enumerable.Range(0, 700).Select(i =>
+            Event(ips.AddHours(1).AddTicks(i * 3600 * TimeSpan.TicksPerSecond / 700), $", \"ClientIp\": \"{(i % 7 == 0 ? "6.6.6.6" : $"10.2.{i / 250}.{i % 250}")}\""));
+
+        var sessions = new DateTimeOffset(2026, 12, 5, 11, 0, 0, TimeSpan.Zero);
+        var sessionBackground = Enumerable.Range(0, 1200).Select(i => Event(sessions.AddSeconds(i * 6), $", \"Session\": \"s{i}\"")).ToList();
+        var stuck = Enumerable.Range(0, 30).Select(i => Event(sessions.AddMinutes(118).AddSeconds((i * 4) + 1), """, "Session": "stuck" """));
+
+        var second = new DateTimeOffset(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
+        var steady = Enumerable.Range(-30, 60).Select(i => Event(second.AddSeconds(i), $", \"RequestId\": \"r{id++}\""));
+        var burst = Enumerable.Range(0, 600).Select(i =>
+            Event(second.AddSeconds(10).AddMilliseconds(i), $", \"RequestId\": \"r{id++}\"" + (i < 100 ? """, "level": "Error", "Upstream": "payments" """ : "")));
+
+        return Backend.DatasetAsync("rate-change-repeats",
+            "[" + string.Join(",", ipBaseline.Concat(sessionBackground.Take(600)).Concat(steady)) + "]",
+            "[" + string.Join(",", ipSpike.Concat(sessionBackground.Skip(600))) + "]",
+            "[" + string.Join(",", stuck.Concat(burst)) + "]");
+    }
+
+    [Fact]
+    public async Task Rate_change_compares_a_property_whose_values_differ_but_one_repeats()
+    {
+        var data = await RateChangeRepeatsDatasetAsync();
+
+        // A seventh of the spike from one address, whose other requests each have their own.
+        var ips = await RateChangeAsync(data, "from=2026-12-04T12:00:00Z&to=2026-12-04T13:00:00Z");
+        Assert.Equal((700, 600, 5), (ips.GetProperty("events").GetInt64(), ips.GetProperty("baselineEvents").GetInt64(), ips.GetProperty("properties").GetInt32()));
+        Assert.Equal(["ClientIp=6.6.6.6 100/0 +0.143"], Changes(ips));
+
+        // Three fifths of a two-minute spike from one session, against the whole two hours: the 20 other sessions in the
+        // spike changed by two points each, on one event each, so they may be chance.
+        var sessions = await RateChangeAsync(data, "from=2026-12-05T12:58:00Z&to=2026-12-05T13:00:00Z&baselineFrom=2026-12-05T11:00:00Z&baselineTo=2026-12-05T13:00:00Z");
+        Assert.Equal((50, 1230, 5), (sessions.GetProperty("events").GetInt64(), sessions.GetProperty("baselineEvents").GetInt64(), sessions.GetProperty("properties").GetInt32()));
+        Assert.True(sessions.GetProperty("truncated").GetBoolean());
+        var changes = Changes(sessions);
+        Assert.Equal(("Session=stuck 30/30 +0.576", 10), (changes[0], changes.Length));
+        bool[] significant = [true, .. Enumerable.Repeat(false, 9)];
+        Assert.Equal(significant, sessions.GetProperty("changes").EnumerateArray().Select(c => c.GetProperty("significant").GetBoolean()));
+    }
+
+    [Fact]
+    public async Task Rate_change_finds_a_burst_at_the_start_of_a_busy_second()
+    {
+        // The 30 s spike's buckets are seconds, which aren't counted again: the burst's second holds 600 events, the
+        // failures the oldest of them.
+        var data = await RateChangeRepeatsDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2026-12-06T12:00:00Z&to=2026-12-06T12:00:30Z");
+
+        Assert.Equal((630, 30), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
+        Assert.Equal(5, result.GetProperty("properties").GetInt32()); // the built-ins and Upstream: not RequestId
+        Assert.Equal(
+            ["@Level=Information 530/30 -0.159", "@Level=Error 100/0 +0.159", "Upstream=payments 100/0 +0.159"],
+            Changes(result));
     }
 
     [Fact]

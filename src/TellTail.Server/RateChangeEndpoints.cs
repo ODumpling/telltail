@@ -21,11 +21,13 @@ namespace TellTail.Server;
 /// The sample is the newest <see cref="SlicePerSample"/> events of each of <see cref="SampleSlices"/> equal slices of
 /// the window and of its <see cref="HotBuckets"/> buckets that most outnumber the other window's rate (a burst, wherever
 /// it is), and, when the hottest of those holds more events than that, of the hottest of <see cref="HistogramBuckets"/>
-/// finer buckets in it (a burst behind newer steady events): per window, a histogram, at most 11 searches and one more
-/// histogram. The properties compared are <see cref="BuiltIns"/>, always, then the attributes and resource keys whose
-/// sampled values shifted most between the windows (by the largest two-proportion z-score of any value, or of the
-/// property being there at all), leaving out the ones whose sampled values didn't shift at all and the ones with a
-/// different value on nearly every sampled event (request ids). At most <see cref="RateChangeGate.Analyses"/> analyses run
+/// finer buckets in it (a burst behind newer steady events), and the oldest of that finer bucket (or of the hottest
+/// bucket, when it is a second and can't be split) when it holds more (a burst at the start of a busy second): per
+/// window, a histogram, at most 12 searches and one more histogram. The properties compared are <see cref="BuiltIns"/>,
+/// always, then the attributes and resource keys whose sampled values shifted most between the windows (by the largest
+/// two-proportion z-score of any value, or of the property being there at all; a few places kept for ones with a value
+/// only one sample has), leaving out the ones whose sampled values didn't shift at all and the ones with a different
+/// value on nearly every sampled event, none repeating (request ids). At most <see cref="RateChangeGate.Analyses"/> analyses run
 /// at once across requests, each at most <see cref="RateChangeGate.QueriesPerAnalysis"/> store queries at a time.
 /// </remarks>
 public static class RateChangeEndpoints
@@ -68,14 +70,38 @@ public static class RateChangeEndpoints
     /// </summary>
     public const double MinChange = 0.005;
 
-    /// <summary>A change whose z-score is at least this large (95% two-sided) is ranked before the ones that aren't.</summary>
+    /// <summary>
+    /// The smallest z-score (95% two-sided) of a significant change, when one value is compared: more values need more
+    /// (<see cref="SignificantZ"/>).
+    /// </summary>
     public const double Significant = 1.96;
 
-    // Properties sampled fewer times than this are kept even when every value differs (too few to tell).
-    private const int MinUniqueSample = 10;
+    /// <summary>
+    /// The fewest events a value has in one of the windows for its change to be significant: a few events swing a small
+    /// window's share by more than the z-score allows for.
+    /// </summary>
+    public const int MinSignificantEvents = 5;
 
-    // Distinct values per sampled event at or past which a property is left out (a request id, a timestamp).
+    /// <summary>
+    /// Of <see cref="MaxAttributes"/>, how many go to attributes with a value only one window's sample has (a new or
+    /// vanished value the sample saw once or twice, so its sampled shift is small) before others that shifted more.
+    /// </summary>
+    public const int OneWindowAttributes = 4;
+
+    /// <summary>As <see cref="OneWindowAttributes"/>, of <see cref="MaxResourceKeys"/>.</summary>
+    public const int OneWindowResourceKeys = 1;
+
+    // Events of one window's sample with the same value at which a property's values repeat: one that repeats is
+    // compared however many of its values differ (a client address most requests have their own of, but one sends a
+    // seventh of the spike). Properties sampled fewer times are kept, as too few to tell.
+    private const int RepeatEvents = 3;
+
+    // Distinct values per sampled event at or past which a property whose values don't repeat is left out (a request
+    // id, a timestamp).
     private const double NearlyUniqueShare = 0.9;
+
+    // The tail probability below which LowerTailQuantile's approximation holds.
+    private const double LowTail = 0.02425;
 
     /// <summary>Built-ins compared, always, in this order.</summary>
     public static readonly IReadOnlyList<BuiltIn> BuiltIns = [BuiltIn.Level, BuiltIn.Service, BuiltIn.Environment, BuiltIn.EventType];
@@ -100,7 +126,7 @@ public static class RateChangeEndpoints
     /// <c>baselineTo</c>; default the window as long just before <c>from</c>) to the spike window (<c>from</c> to
     /// <c>to</c>, both required): at most <c>limit</c> (default <see cref="DefaultLimit"/>, max <see cref="MaxLimit"/>
     /// and <c>Query:MaxRows</c>), <c>truncated</c> when more changed. Changes under <see cref="MinChange"/> are left
-    /// out; significant ones (<see cref="Significant"/>) come first, then the largest change; at most
+    /// out; significant ones (<see cref="IsSignificant"/>) come first, then the largest change; at most
     /// <see cref="ValuesShown"/> per property unless the limit leaves room. Windows include their start and exclude their
     /// end; they may overlap but not be the same. <c>Query:MaxRange</c> applies to the span from the earlier start to the
     /// later end.
@@ -244,12 +270,17 @@ public static class RateChangeEndpoints
             var more = rows.Count > perProperty && Math.Abs(Change(rows[perProperty], total, totalBaseline)) >= MinChange;
             return (
                 Rows: rows.Take(perProperty).Select(r => Row(property, r, total, totalBaseline, labelled)).OfType<RateChangeRowDto>().Where(Reported).ToList(),
+                Compared: Math.Min(rows.Count, perProperty),
                 More: more);
         }, cancellationToken)));
 
+        // Significant against every value compared, reported or not: the more there are, the more a chance swing one of
+        // them has, so the larger the z-score needed.
+        var cut = SignificantZ(found.Sum(f => f.Compared));
         // Changes are rounded, so ones equal but for floating-point error (1 - 1/3 and 2/3) tie.
         var ranked = found.SelectMany(f => f.Rows)
-            .OrderByDescending(r => r.ZScore is not { } z || Math.Abs(z) >= Significant)
+            .Select(r => r with { Significant = IsSignificant(r.Events, r.BaselineEvents, r.ZScore, cut) })
+            .OrderByDescending(r => r.Significant)
             .ThenByDescending(r => Math.Round(Math.Abs(r.Change), 9))
             .ThenByDescending(r => r.Events)
             .ThenBy(r => r.Property.Name, StringComparer.Ordinal)
@@ -367,32 +398,51 @@ public static class RateChangeEndpoints
 
     /// <summary>
     /// The bucket to look into for a burst: the hottest (<see cref="Hottest"/>) when it has more events than its sample
-    /// takes and is wider than its own buckets (<see cref="BucketWidth"/>); otherwise null.
+    /// takes; otherwise null. One that <see cref="Bucket.Splits"/> has its events counted again in finer buckets; one
+    /// that can't (a second) has its oldest events sampled instead.
     /// </summary>
     internal static Bucket? ZoomBucket(IReadOnlyList<Bucket> buckets, double otherRate, int perRange) =>
-        Hottest(buckets, otherRate).Take(1).Where(b => b.Events > perRange && BucketWidth(b.Window) < b.Window.To - b.Window.From)
-            .Select(b => (Bucket?)b).FirstOrDefault();
+        Hottest(buckets, otherRate).Take(1).Where(b => b.Events > perRange).Select(b => (Bucket?)b).FirstOrDefault();
 
     /// <summary>
     /// A window's sample: up to <paramref name="parts"/>' per-range newest events of each of its ranges and, when it has
-    /// a <see cref="SampleParts.Zoom"/> bucket, of that bucket's hottest bucket (its events counted in
-    /// <see cref="HistogramBuckets"/> finer ones: a burst behind newer steady events in its bucket); each event once
-    /// (the ranges overlap).
+    /// a <see cref="SampleParts.Zoom"/> bucket, of the hottest bucket in it (its events counted in
+    /// <see cref="HistogramBuckets"/> finer ones: a burst behind newer steady events in its bucket); of that finer
+    /// bucket when it holds more than a search takes, or of the zoom bucket itself when it can't be split, the oldest
+    /// too (a burst at the start of a busy second). Each event once (the ranges overlap).
     /// </summary>
     private static async Task<IReadOnlyList<LogEvent>> SampleAsync(
         IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, SampleParts parts, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        Task<IReadOnlyList<LogEvent>> Search(TimeWindow range) => gate.RunAsync(
-            () => events.SearchAsync(new EventSearch { Filter = filter, From = range.From, To = range.To, Limit = parts.PerRange, Now = now }, cancellationToken),
+        Task<IReadOnlyList<LogEvent>> Search(TimeWindow range, EventOrder order) => gate.RunAsync(
+            () => events.SearchAsync(
+                new EventSearch { Filter = filter, From = range.From, To = range.To, Limit = parts.PerRange, Order = order, Now = now }, cancellationToken),
             cancellationToken);
 
+        // The zoom bucket's newest events are sampled already: it is one of the window's hot buckets.
         async Task<IReadOnlyList<LogEvent>> ZoomAsync(Bucket bucket)
         {
+            if (!bucket.Splits)
+            {
+                return await Search(bucket.Window, EventOrder.OldestFirst);
+            }
+
             var finer = await gate.RunAsync(() => HistogramAsync(events, filter, bucket.Window, now, cancellationToken), cancellationToken);
-            return Hottest(finer, parts.OtherRate).Select(b => (Bucket?)b).FirstOrDefault() is { } hottest ? await Search(hottest.Window) : [];
+            if (Hottest(finer, parts.OtherRate).Select(b => (Bucket?)b).FirstOrDefault() is not { } hottest)
+            {
+                return [];
+            }
+
+            var newest = Search(hottest.Window, EventOrder.NewestFirst);
+            var oldest = hottest.Events > parts.PerRange ? Search(hottest.Window, EventOrder.OldestFirst) : Task.FromResult<IReadOnlyList<LogEvent>>([]);
+            return [.. await newest, .. await oldest];
         }
 
-        var samples = await Task.WhenAll([.. parts.Ranges.Select(Search), .. parts.Zoom is { } zoom ? [ZoomAsync(zoom)] : Array.Empty<Task<IReadOnlyList<LogEvent>>>()]);
+        var samples = await Task.WhenAll(
+        [
+            .. parts.Ranges.Select(range => Search(range, EventOrder.NewestFirst)),
+            .. parts.Zoom is { } zoom ? [ZoomAsync(zoom)] : Array.Empty<Task<IReadOnlyList<LogEvent>>>(),
+        ]);
         return [.. samples.SelectMany(s => s).DistinctBy(e => e.Id)];
     }
 
@@ -408,17 +458,24 @@ public static class RateChangeEndpoints
     }
 
     /// <summary>A time bucket of a window (cut to it) and its events.</summary>
-    internal readonly record struct Bucket(TimeWindow Window, long Events);
+    internal readonly record struct Bucket(TimeWindow Window, long Events)
+    {
+        /// <summary>Whether it is wider than the buckets its events would be counted in again (<see cref="BucketWidth"/>).</summary>
+        public bool Splits => BucketWidth(Window) < Window.To - Window.From;
+    }
 
     /// <summary>
     /// The properties to compare: <see cref="BuiltIns"/> (always: a sample can miss a change their queries find, and
     /// unchanged values aren't reported), then up to <see cref="MaxAttributes"/> attribute paths with a scalar value and
     /// <see cref="MaxResourceKeys"/> resource keys, the ones whose sampled values shifted most between
-    /// <paramref name="spike"/> and <paramref name="baseline"/> first. Left out: attributes and keys none of whose values
-    /// (nor whether they are there at all) changed share at all in the samples (the per-property query applies
-    /// <see cref="MinChange"/>: a sample sees a small change a few times, if at all), and those with a different value
-    /// on nearly every sampled event (<see cref="NearlyUniqueShare"/> of them, in at least <see cref="MinUniqueSample"/>;
-    /// each event once: overlapping windows sample some events twice).
+    /// <paramref name="spike"/> and <paramref name="baseline"/> first, but for <see cref="OneWindowAttributes"/> and
+    /// <see cref="OneWindowResourceKeys"/> places kept for ones with a value only one sample has (a small change, which
+    /// a sample sees once or twice, shifts less than noise in attributes that vary). Left out: attributes and keys none
+    /// of whose values (nor whether they are there at all) changed share at all in the samples (the per-property query
+    /// applies <see cref="MinChange"/>: a sample sees a small change a few times, if at all), and those with a
+    /// different value on nearly every sampled event (<see cref="NearlyUniqueShare"/> of them, each event once:
+    /// overlapping windows sample some events twice) none of which repeats (in <see cref="RepeatEvents"/> events of a
+    /// sample), once sampled that often.
     /// </summary>
     internal static IReadOnlyList<Property> Candidates(IReadOnlyList<LogEvent> spike, IReadOnlyList<LogEvent> baseline)
     {
@@ -451,8 +508,8 @@ public static class RateChangeEndpoints
         return
         [
             .. BuiltIns.Select(b => new BuiltInProperty(b, default)),
-            .. Top(attributes.Values, MaxAttributes, sizes).Select(t => new AttributeProperty(t.Path, default)),
-            .. Top(resource.Values, MaxResourceKeys, sizes).Select(t => new ResourceProperty(t.Path[0], default)),
+            .. Top(attributes.Values, MaxAttributes, OneWindowAttributes, sizes).Select(t => new AttributeProperty(t.Path, default)),
+            .. Top(resource.Values, MaxResourceKeys, OneWindowResourceKeys, sizes).Select(t => new ResourceProperty(t.Path[0], default)),
         ];
     }
 
@@ -488,16 +545,27 @@ public static class RateChangeEndpoints
         return tally;
     }
 
-    private static IEnumerable<Tally> Top(IEnumerable<Tally> tallies, int count, (int Spike, int Baseline) sizes) =>
-        tallies.Where(t => !t.NearlyUnique)
+    /// <summary>
+    /// Up to <paramref name="count"/> of <paramref name="tallies"/> that shifted (and aren't nearly unique), most first,
+    /// but for <paramref name="oneWindow"/> places for the ones that shifted most of those with a value only one
+    /// window's sample has.
+    /// </summary>
+    private static IEnumerable<Tally> Top(IEnumerable<Tally> tallies, int count, int oneWindow, (int Spike, int Baseline) sizes)
+    {
+        var ranked = tallies.Where(t => !t.NearlyUnique)
             .Select(t => (Tally: t, Shift: t.Shift(sizes)))
             .Where(t => t.Shift.Change > 0)
             .OrderByDescending(t => t.Shift.Z)
             .ThenByDescending(t => t.Shift.Change)
             .ThenByDescending(t => t.Tally.Events)
             .ThenBy(t => string.Join('.', t.Tally.Path), StringComparer.Ordinal)
-            .Take(count)
-            .Select(t => t.Tally);
+            .Select(t => t.Tally)
+            .ToList();
+        var picked = ranked.Take(count - oneWindow).Concat(ranked.Skip(count - oneWindow).Where(t => t.OneWindow).Take(oneWindow)).ToHashSet();
+        // Any places left go to the next most shifted.
+        picked.UnionWith(ranked.Where(t => !picked.Contains(t)).Take(count - picked.Count));
+        return ranked.Where(picked.Contains);
+    }
 
     // A property's sampled values: how many events of each window's sample had each, and how many events had it.
     private sealed class Tally(string[] path)
@@ -510,10 +578,16 @@ public static class RateChangeEndpoints
         public int Events { get; private set; }
 
         /// <summary>
-        /// Whether at least <see cref="NearlyUniqueShare"/> of its events had a value no other had (request ids), in at
-        /// least <see cref="MinUniqueSample"/> events.
+        /// Whether at least <see cref="NearlyUniqueShare"/> of its events (at least <see cref="RepeatEvents"/>) had a
+        /// value no other had (request ids) and no value repeats: none is in <see cref="RepeatEvents"/> events of
+        /// either window's sample.
         /// </summary>
-        public bool NearlyUnique => Events >= MinUniqueSample && _values.Count >= NearlyUniqueShare * Events;
+        public bool NearlyUnique =>
+            Events >= RepeatEvents && _values.Count >= NearlyUniqueShare * Events
+            && !_values.Values.Any(v => v.Spike >= RepeatEvents || v.Baseline >= RepeatEvents);
+
+        /// <summary>Whether one of its values is in one window's sample and not the other's.</summary>
+        public bool OneWindow => _values.Values.Any(v => (v.Spike == 0) != (v.Baseline == 0));
 
         /// <summary>Counts <paramref name="value"/> in a window's sample; <paramref name="again"/>: an event already counted in the other.</summary>
         public void Add(bool inSpike, bool again, string value)
@@ -566,6 +640,35 @@ public static class RateChangeEndpoints
         return error > 0 ? change / error : change == 0 ? 0 : null;
     }
 
+    /// <summary>
+    /// Whether a change of a value with <paramref name="events"/> and <paramref name="baselineEvents"/> and z-score
+    /// <paramref name="z"/> is significant: one of its counts is at least <see cref="MinSignificantEvents"/>, and its
+    /// z-score at least <paramref name="cut"/> either way (<see cref="SignificantZ"/>) or null (a window had no events).
+    /// </summary>
+    internal static bool IsSignificant(long events, long baselineEvents, double? z, double cut) =>
+        Math.Max(events, baselineEvents) >= MinSignificantEvents && (z is not { } score || Math.Abs(score) >= cut);
+
+    /// <summary>
+    /// The z-score a change needs when <paramref name="compared"/> values were compared: the 5% chance of a change that
+    /// large (two-sided) shared among them (Bonferroni), at least <see cref="Significant"/>. 1.96 for one value, 2.81 for
+    /// 10, 3.48 for 100.
+    /// </summary>
+    internal static double SignificantZ(int compared)
+    {
+        // Each tail of each value's share of 5%.
+        var tail = 0.025 / Math.Max(compared, 1);
+        return tail >= LowTail ? Significant : Math.Max(Significant, -LowerTailQuantile(tail));
+    }
+
+    // The standard normal quantile of p < LowTail (negative): Acklam's rational approximation of its lower tail,
+    // relative error under 1.2e-9.
+    private static double LowerTailQuantile(double p)
+    {
+        var q = Math.Sqrt(-2 * Math.Log(p));
+        return (((((-7.784894002430293e-03 * q - 3.223964580411365e-01) * q - 2.400758277161838e+00) * q - 2.549671010422411e+00) * q + 4.374664141464968e+00) * q + 2.938163982698783e+00)
+            / ((((7.784695709041462e-03 * q + 3.224671290700398e-01) * q + 2.445134137142996e+00) * q + 3.754408661907416e+00) * q + 1);
+    }
+
     // A count over its window's events, at most 1: events ingested late into a window between its total and a
     // property's query could make it more.
     private static double Share(long count, long total) => total > 0 ? Math.Min((double)count / total, 1) : 0;
@@ -589,7 +692,7 @@ public static class RateChangeEndpoints
         var baselineShare = Share(baseline, baselineEvents);
         return new RateChangeRowDto(
             PropertyDto(property), value, labelled ? row[3] as string : null, count, baseline, share, baselineShare, share - baselineShare,
-            baselineShare > 0 ? share / baselineShare : null, ZScore(count, events, baseline, baselineEvents));
+            baselineShare > 0 ? share / baselineShare : null, ZScore(count, events, baseline, baselineEvents), Significant: false);
     }
 
     // A row's change in share: its spike events (column 1) over the spike's, less its baseline events (column 2) over the baseline's.
@@ -662,14 +765,15 @@ public static class RateChangeEndpoints
 
     /// <summary>
     /// A property value: its events and share in each window (a share at most 1), <paramref name="Change"/> (share
-    /// minus baseline share), <paramref name="Ratio"/> (share over baseline share; null when it had no baseline events)
-    /// and <paramref name="ZScore"/> (the two-proportion z-score of the change; null when a window had no events).
-    /// <paramref name="Value"/> is text for a text built-in or resource key, a number for <c>@EventType</c>, and the JSON
-    /// value for an attribute; <paramref name="Label"/> is an <c>@EventType</c>'s message template.
+    /// minus baseline share), <paramref name="Ratio"/> (share over baseline share; null when it had no baseline events),
+    /// <paramref name="ZScore"/> (the two-proportion z-score of the change; null when a window had no events) and
+    /// <paramref name="Significant"/> (<see cref="IsSignificant"/>, against <see cref="SignificantZ"/> of the values
+    /// compared). <paramref name="Value"/> is text for a text built-in or resource key, a number for <c>@EventType</c>,
+    /// and the JSON value for an attribute; <paramref name="Label"/> is an <c>@EventType</c>'s message template.
     /// </summary>
     public sealed record RateChangeRowDto(
         RateChangePropertyDto Property, object Value, string? Label, long Events, long BaselineEvents, double Share, double BaselineShare,
-        double Change, double? Ratio, double? ZScore);
+        double Change, double? Ratio, double? ZScore, bool Significant);
 
     /// <summary>
     /// A property: <paramref name="Name"/> as TQL, and one of <paramref name="BuiltIn"/> (without the <c>@</c>),

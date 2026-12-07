@@ -91,6 +91,7 @@ const result: RateChangeResult = {
       change: 0.6,
       ratio: null,
       zScore: 3.2,
+      significant: true,
     },
     {
       property: { name: 'Customer.Tier', builtIn: null, path: ['Customer', 'Tier'], resource: null },
@@ -103,6 +104,7 @@ const result: RateChangeResult = {
       change: 0.4,
       ratio: 3,
       zScore: 2.1,
+      significant: true,
     },
     {
       property: { name: 'Notes', builtIn: null, path: ['Notes'], resource: null },
@@ -115,6 +117,7 @@ const result: RateChangeResult = {
       change: -0.4,
       ratio: 0.5,
       zScore: -1.2,
+      significant: false,
     },
   ],
   truncated: true,

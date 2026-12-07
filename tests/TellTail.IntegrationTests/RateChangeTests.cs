@@ -83,20 +83,63 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     [Fact]
     public async Task Significant_changes_come_first_and_unchanged_values_are_left_out()
     {
-        // 20 events an hour. Color: red 7 then 13, blue the rest (a 30 point swing a z-score of 1.9 can't tell from
-        // chance). Code=503 on 5 spike events (25 points, z 2.39). Team: core on every event.
+        // 20 events an hour. Color: red 7 then 14, blue the rest (a 35 point swing whose z-score, 2.22, is under the
+        // 2.58 that the five values compared need). Code=503 on 6 spike events (30 points, z 2.66). Team: core on every
+        // event.
         await using var server = TellTailFactory.With(new Dictionary<string, string>());
         var client = server.CreateAuthenticatedClient();
         var events = Enumerable.Range(0, 20).Select(i => Event(11, i, $"\"Color\": \"{(i < 7 ? "red" : "blue")}\""))
-            .Concat(Enumerable.Range(0, 20).Select(i => Event(12, i, $"\"Color\": \"{(i < 13 ? "red" : "blue")}\"" + (i % 4 == 0 ? ", \"Code\": 503" : ""))));
+            .Concat(Enumerable.Range(0, 20).Select(i => Event(12, i, $"\"Color\": \"{(i < 14 ? "red" : "blue")}\"" + (i % 3 == 0 && i < 18 ? ", \"Code\": 503" : ""))));
         await IngestAsync(client, events);
 
         var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
 
         // The four built-ins (always), Code and Color; Team didn't change, so it isn't compared. No 0 point rows.
         Assert.Equal(6, result.GetProperty("properties").GetInt32());
-        Assert.Equal(["Code=503 5/0 +0.25 z2.39", "Color=red 13/7 +0.3 z1.9", "Color=blue 7/13 -0.3 z-1.9"], Changes(result));
+        Assert.Equal(["Code=503 6/0 +0.3 z2.66 significant", "Color=red 14/7 +0.35 z2.22", "Color=blue 6/13 -0.35 z-2.22"], Changes(result));
         Assert.False(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Changes_on_a_few_events_are_not_significant_whatever_their_z_score()
+    {
+        // 600 baseline events, 2 from each of 300 users, and 60 spike events, 2 from each of u0-u29: each of those 30
+        // users' share rose 3 points, z 2.85, on 2 events.
+        await using var server = TellTailFactory.With(new Dictionary<string, string>());
+        var client = server.CreateAuthenticatedClient();
+        var start = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
+        var events = Enumerable.Range(0, 600).Select(i => At(start.AddSeconds(i * 6), $"\"User\": \"u{i % 300}\""))
+            .Concat(Enumerable.Range(0, 60).Select(i => At(start.AddHours(1).AddMinutes(i), $"\"User\": \"u{i % 30}\"")));
+        await IngestAsync(client, events);
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.Equal(
+            [.. new[] { 0, 1, 10, 11, 12, 13, 14, 15, 16, 17 }.Select(user => $"User=u{user} 2/2 +0.03 z2.85")],
+            Changes(result));
+        Assert.True(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(1, 60, 0, 600, false)] // z 3.16
+    [InlineData(2, 60, 0, 600, false)] // z 4.48
+    [InlineData(4, 4, 0, 0, false)] // z null: no baseline events
+    [InlineData(5, 5, 0, 0, true)]
+    [InlineData(5, 60, 0, 600, true)] // z 7.1
+    [InlineData(0, 60, 5, 600, false)] // z -0.97
+    public void A_change_is_significant_on_five_events_with_a_large_enough_z_score(long events, long total, long baselineEvents, long baselineTotal, bool significant)
+    {
+        var z = RateChangeEndpoints.ZScore(events, total, baselineEvents, baselineTotal);
+
+        Assert.Equal(significant, RateChangeEndpoints.IsSignificant(events, baselineEvents, z, RateChangeEndpoints.SignificantZ(1)));
+    }
+
+    [Fact]
+    public void The_z_score_a_change_needs_grows_with_the_values_compared()
+    {
+        Assert.Equal(
+            [1.96, 1.96, 2.241, 2.807, 3.481, 4.056],
+            new[] { 0, 1, 2, 10, 100, 1000 }.Select(compared => Math.Round(RateChangeEndpoints.SignificantZ(compared), 3)));
     }
 
     [Fact]
@@ -112,7 +155,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         // Three of Shard's six changes, then Zone's (ranked after all of Shard's) rather than a fourth.
         var capped = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike + "&limit=6", Ct);
         Assert.Equal(
-            ["Region=us 20/0 +1 z6.32", "Region=eu 0/20 -1 z-6.32", "Shard=s0 0/20 -1 z-6.32", "Shard=s1 4/0 +0.2 z2.11", "Shard=s2 4/0 +0.2 z2.11", "Zone=z1 4/0 +0.2 z2.11"],
+            ["Region=us 20/0 +1 z6.32 significant", "Region=eu 0/20 -1 z-6.32 significant", "Shard=s0 0/20 -1 z-6.32 significant", "Shard=s1 4/0 +0.2 z2.11", "Shard=s2 4/0 +0.2 z2.11", "Zone=z1 4/0 +0.2 z2.11"],
             Changes(capped));
         Assert.True(capped.GetProperty("truncated").GetBoolean());
 
@@ -120,7 +163,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         var all = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
         Assert.Equal(
             [
-                "Region=us 20/0 +1 z6.32", "Region=eu 0/20 -1 z-6.32", "Shard=s0 0/20 -1 z-6.32", "Shard=s1 4/0 +0.2 z2.11", "Shard=s2 4/0 +0.2 z2.11",
+                "Region=us 20/0 +1 z6.32 significant", "Region=eu 0/20 -1 z-6.32 significant", "Shard=s0 0/20 -1 z-6.32 significant", "Shard=s1 4/0 +0.2 z2.11", "Shard=s2 4/0 +0.2 z2.11",
                 "Shard=s3 4/0 +0.2 z2.11", "Shard=s4 4/0 +0.2 z2.11", "Shard=s5 4/0 +0.2 z2.11", "Zone=z1 4/0 +0.2 z2.11",
             ],
             Changes(all));
@@ -185,6 +228,10 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     private static string Event(int hour, int minute, string attributes) =>
         $$"""{ "timestamp": "2026-12-03T{{hour}}:{{minute:00}}:00Z", "message": "m", "Team": "core", {{attributes}} }""";
 
+    // An event at a time with these attributes.
+    private static string At(DateTimeOffset at, string attributes) =>
+        $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "message": "m", {{attributes}} }""";
+
     private static async Task IngestAsync(HttpClient client, IEnumerable<string> events) =>
         (await client.PostAsync("/api/ingest/json", new StringContent($"[{string.Join(",", events)}]", Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
 
@@ -196,7 +243,8 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
             var change = c.GetProperty("change").GetDouble();
             return $"{c.GetProperty("property").GetProperty("name").GetString()}={value} {c.GetProperty("events").GetInt64()}/{c.GetProperty("baselineEvents").GetInt64()} "
                 + (change >= 0 ? "+" : "") + Math.Round(change, 3).ToString(CultureInfo.InvariantCulture)
-                + " z" + Math.Round(c.GetProperty("zScore").GetDouble(), 2).ToString(CultureInfo.InvariantCulture);
+                + " z" + Math.Round(c.GetProperty("zScore").GetDouble(), 2).ToString(CultureInfo.InvariantCulture)
+                + (c.GetProperty("significant").GetBoolean() ? " significant" : "");
         }),
     ];
 }

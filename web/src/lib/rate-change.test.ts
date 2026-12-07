@@ -7,7 +7,6 @@ import {
   formatChange,
   formatRatio,
   formatShare,
-  isSignificant,
   type RateChange,
   type RateChangeProperty,
 } from '@/lib/rate-change'
@@ -25,6 +24,7 @@ const change = (p: Partial<RateChange>): RateChange => ({
   change: 0.6,
   ratio: null,
   zScore: null,
+  significant: true,
   ...p,
 })
 
@@ -98,11 +98,5 @@ describe('formatting', () => {
     expect(displayValue(change({ value: 'web' }))).toBe('web')
     expect(displayValue(change({ value: true }))).toBe('true')
     expect(displayValue(change({ value: parseJson<{ v: RateChange['value'] }>('{"v":12345678901234567890}').v }))).toBe('12345678901234567890')
-  })
-})
-
-describe('isSignificant', () => {
-  it('holds from a z-score of 1.96 either way, and with no z-score (a window without events)', () => {
-    expect([1.96, -2.5, 1.95, -1, null].map((zScore) => isSignificant(change({ zScore })))).toEqual([true, true, false, false, true])
   })
 })
