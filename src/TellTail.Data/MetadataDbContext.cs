@@ -16,6 +16,7 @@ using TellTail.Data.Dashboards;
 using TellTail.Data.Forwarding;
 using TellTail.Data.HttpChecks;
 using TellTail.Data.IngestFilters;
+using TellTail.Data.Inputs;
 using TellTail.Data.Pins;
 using TellTail.Data.Pipelines;
 using TellTail.Data.Plugins;
@@ -74,6 +75,12 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<WorkspaceDefault> WorkspaceDefaults => Set<WorkspaceDefault>();
 
     public DbSet<UserAccessToken> UserAccessTokens => Set<UserAccessToken>();
+
+    /// <summary>The object storage inputs the leader has started reading (never backed up).</summary>
+    public DbSet<S3InputState> S3Inputs => Set<S3InputState>();
+
+    /// <summary>The objects those inputs have read, or are part-way through (never backed up).</summary>
+    public DbSet<S3InputObject> S3InputObjects => Set<S3InputObject>();
 
     /// <summary>SAML assertions and sign-in requests already used, until they expire (replay protection).</summary>
     public DbSet<UsedSamlMessage> UsedSamlMessages => Set<UsedSamlMessage>();
@@ -297,6 +304,22 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         accessToken.Property(t => t.TokenPrefix).HasMaxLength(16);
         accessToken.HasIndex(t => t.UserId);
         accessToken.HasOne<TellTailUser>().WithMany().HasForeignKey(t => t.UserId).OnDelete(DeleteBehavior.Cascade);
+
+        var s3Input = modelBuilder.Entity<S3InputState>();
+        s3Input.ToTable("S3Inputs");
+        s3Input.HasKey(i => i.Name);
+        s3Input.Property(i => i.Name).HasMaxLength(S3InputState.MaxNameLength);
+        s3Input.Property(i => i.Bucket).HasMaxLength(S3InputState.MaxBucketLength);
+        s3Input.Property(i => i.Prefix).HasMaxLength(S3InputState.MaxPrefixLength);
+        s3Input.Property(i => i.Endpoint).HasMaxLength(S3InputState.MaxEndpointLength);
+
+        // Starting an input over (another bucket, prefix or endpoint) deletes its objects.
+        var s3Object = modelBuilder.Entity<S3InputObject>();
+        s3Object.HasKey(o => new { o.Input, o.Key });
+        s3Object.Property(o => o.Input).HasMaxLength(S3InputState.MaxNameLength);
+        s3Object.Property(o => o.Key).HasMaxLength(S3InputObject.MaxKeyLength);
+        s3Object.Property(o => o.ETag).HasMaxLength(S3InputObject.MaxETagLength);
+        s3Object.HasOne<S3InputState>().WithMany().HasForeignKey(o => o.Input).OnDelete(DeleteBehavior.Cascade);
 
         var usedSaml = modelBuilder.Entity<UsedSamlMessage>();
         usedSaml.Property(m => m.Id).HasMaxLength(UsedSamlMessage.IdLength);

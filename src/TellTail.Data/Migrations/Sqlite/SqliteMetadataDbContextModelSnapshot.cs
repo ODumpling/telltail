@@ -813,6 +813,70 @@ namespace TellTail.Data.Migrations.Sqlite
                         });
                 });
 
+            modelBuilder.Entity("TellTail.Data.Inputs.S3InputObject", b =>
+                {
+                    b.Property<string>("Input")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Key")
+                        .HasMaxLength(1024)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("Completed")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ETag")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("Lines")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("Unreadable")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Input", "Key");
+
+                    b.ToTable("S3InputObjects");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Inputs.S3InputState", b =>
+                {
+                    b.Property<string>("Name")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Bucket")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Endpoint")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Prefix")
+                        .IsRequired()
+                        .HasMaxLength(1024)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("Since")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Name");
+
+                    b.ToTable("S3Inputs", (string)null);
+                });
+
             modelBuilder.Entity("TellTail.Data.Pins.PinnedEvent", b =>
                 {
                     b.Property<Guid>("EventId")
@@ -1388,6 +1452,15 @@ namespace TellTail.Data.Migrations.Sqlite
                         .WithMany()
                         .HasForeignKey("PluginInstanceId")
                         .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("TellTail.Data.Inputs.S3InputObject", b =>
+                {
+                    b.HasOne("TellTail.Data.Inputs.S3InputState", null)
+                        .WithMany()
+                        .HasForeignKey("Input")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("TellTail.Data.QueryHistory.QueryHistoryEntry", b =>
