@@ -27,6 +27,8 @@ Not included:
   is recorded there (`backup.restore`).
 - **The sign-in cookie keys** (in the data folder, or the metadata database in [scaled mode](/operations/scaling)). They
   belong to the deployment, so sessions survive a restore when their user does (see below).
+- **The [object storage inputs'](/ingest/object-storage) progress** (which objects each has read). Restoring an older copy
+  would read, and store again, every object finished since, so a restore leaves it as it is.
 - Configuration (`appsettings.json`, environment variables), installed [plugins](/features/plugins) and TLS certificates.
 
 ## Back up

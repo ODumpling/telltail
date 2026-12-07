@@ -91,6 +91,54 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:Gelf:MaxBufferedBytes` | `67108864` | Like `Ingest:Syslog:MaxBufferedBytes`, for the GELF listeners (a budget of their own). At least the most one message of each listener's `MaxMessageSize` can take once parsed (about 1.8 MB for 128 KiB, 13.7 MB for 1 MiB) |
 | `Ingest:Gelf:HttpMaxMessageSize` | `1048576` | `POST /ingest/gelf`: the largest message (decompressed) in bytes; a larger one gets `413` (1024 to 8388608) |
 
+### Kafka
+
+[Kafka](/ingest/kafka) consumers, none by default. Each is `Ingest:Kafka:Consumers:<n>` (`0`, `1`, ...); read at startup. Every node runs every consumer, and the consumer group spreads the partitions over them.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Ingest:Kafka:Consumers:<n>:Name` | — | Required: names the consumer in metrics, health and logs (at most 100 letters, digits, `.`, `_` or `-`; unique, ignoring case) |
+| `Ingest:Kafka:Consumers:<n>:BootstrapServers` | — | Required: brokers to connect to first, comma-separated `host:port` |
+| `Ingest:Kafka:Consumers:<n>:Topics` | — | Required: comma-separated topic names; one starting with `^` is a regular expression of names |
+| `Ingest:Kafka:Consumers:<n>:GroupId` | `telltail` | Consumer group. Nodes with the same group share the partitions; offsets are committed to it |
+| `Ingest:Kafka:Consumers:<n>:Format` | `Json` | What a message holds: `Json` (JSON lines, CLEF or generic), `Clef`, `Text` (one event), `OtlpProtobuf` or `OtlpJson` (an OTLP logs request) |
+| `Ingest:Kafka:Consumers:<n>:ApiKey` | — | Token of an API key with ingest permission to ingest as (its level, properties, pipeline, filters and redaction). Unset: only the global ones apply |
+| `Ingest:Kafka:Consumers:<n>:StartOffset` | `Latest` | Where a partition starts when the group has no committed offset: `Latest` (new messages) or `Earliest` (all the topic holds) |
+| `Ingest:Kafka:Consumers:<n>:MaxBatchMessages` | `1000` | Messages stored (then committed) together at most (1 to 100000) |
+| `Ingest:Kafka:Consumers:<n>:MaxBatchDelay` | `00:00:01` | Longest a batch waits for more messages after its first (at most 1 minute) |
+| `Ingest:Kafka:Consumers:<n>:MaxMessageBytes` | `4194304` | A larger message is counted as malformed and skipped (1 to 268435456) |
+| `Ingest:Kafka:Consumers:<n>:SecurityProtocol` | `Plaintext` | `Plaintext`, `Ssl`, `SaslPlaintext` or `SaslSsl` |
+| `Ingest:Kafka:Consumers:<n>:SaslMechanism` | `Plain` | With SASL: `Plain`, `ScramSha256` or `ScramSha512` |
+| `Ingest:Kafka:Consumers:<n>:SaslUsername` | — | With SASL (required) |
+| `Ingest:Kafka:Consumers:<n>:SaslPassword` | — | With SASL (required). Never logged |
+| `Ingest:Kafka:Consumers:<n>:CaPath` | — | With TLS: a PEM file of CA certificates to trust instead of the system's; relative to the content root |
+| `Ingest:Kafka:Consumers:<n>:Properties:<Property>` | — | Added to every event as text, overriding a property of the same name |
+| `Ingest:Kafka:Consumers:<n>:Settings:<Setting>` | — | Other client settings by their librdkafka names (`Settings:client.rack=a`). Settings the consumer manages (security, group, offsets) are refused at startup |
+
+### Object storage
+
+[Object storage](/ingest/object-storage) inputs, none by default. Each is `Ingest:S3:Buckets:<n>` (`0`, `1`, ...); read at startup. Only the leader reads.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Ingest:S3:Buckets:<n>:Name` | — | Required: names the input in metrics, health and logs, and keys its saved progress (at most 100 letters, digits, `.`, `_` or `-`; unique, ignoring case) |
+| `Ingest:S3:Buckets:<n>:Bucket` | — | Required: the bucket to read |
+| `Ingest:S3:Buckets:<n>:Prefix` | — | Read only keys starting with this (`app/`) |
+| `Ingest:S3:Buckets:<n>:ServiceUrl` | — | An S3-compatible service's URL (`https://minio.internal:9000`). Unset: AWS S3 |
+| `Ingest:S3:Buckets:<n>:Region` | — | Region. Unset: from the AWS environment for AWS, `us-east-1` with `ServiceUrl` |
+| `Ingest:S3:Buckets:<n>:ForcePathStyle` | `false` | Address the bucket in the path rather than the host name, as most self-hosted services need |
+| `Ingest:S3:Buckets:<n>:AccessKeyId` | — | Access key, with `SecretAccessKey`. Unset: AWS's usual credential sources (environment, profile, instance or pod role) |
+| `Ingest:S3:Buckets:<n>:SecretAccessKey` | — | Secret key. Never logged |
+| `Ingest:S3:Buckets:<n>:Format` | `Json` | What a line is: `Json` (CLEF or generic JSON), `Clef` or `Text` |
+| `Ingest:S3:Buckets:<n>:Compression` | `Auto` | `Auto` (gzip when the key ends `.gz` or the object says gzip), `None` or `Gzip` |
+| `Ingest:S3:Buckets:<n>:ApiKey` | — | Token of an API key with ingest permission to ingest as. Unset: only the global pipeline, filters and redaction apply |
+| `Ingest:S3:Buckets:<n>:StartFrom` | `Now` | When the input first starts: `Now` skips objects last modified before then, `Beginning` reads them all |
+| `Ingest:S3:Buckets:<n>:PollInterval` | `00:01:00` | How often the bucket is listed (1 second to 1 day) |
+| `Ingest:S3:Buckets:<n>:AfterRead` | `Keep` | What happens to a read object: `Keep`, `Delete` or `Move` (to `MoveToPrefix`) |
+| `Ingest:S3:Buckets:<n>:MoveToPrefix` | — | With `AfterRead=Move` (required): the prefix that replaces `Prefix` in a moved object's key; must be outside `Prefix` |
+| `Ingest:S3:Buckets:<n>:MaxLineBytes` | `1048576` | A longer line is cut (text) or skipped (JSON, CLEF) (1 to 16777216) |
+| `Ingest:S3:Buckets:<n>:Properties:<Property>` | — | Added to every event as text, overriding a property of the same name |
+
 ## Forwarding
 
 [Event forwarding](/operations/forwarding) to the outputs set up under **Settings › Forwarding**. Each node forwards the events it stored itself, from its own queues under `<Storage:DataPath>/forwarding`.

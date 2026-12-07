@@ -11,6 +11,13 @@ TellTail accepts structured log events and trace spans over these endpoints:
 | [Syslog](/ingest/syslog) (RFC 5424, RFC 3164) | UDP, TCP or TLS ports you configure (off by default; no API key) | Logs |
 | [GELF](/ingest/gelf) (GELF 1.1 JSON) | `POST /ingest/gelf`; UDP (compressed, chunked), TCP or TLS ports you configure (off by default; no API key) | Logs |
 
+TellTail can also pull logs from where they already are:
+
+| Source | Reads | Signals |
+| --- | --- | --- |
+| [Kafka](/ingest/kafka) (and compatible brokers) | Topics you configure, as a consumer group: JSON or CLEF lines, text, or OTLP log requests (off by default; optional API key) | Logs |
+| [Object storage](/ingest/object-storage) (S3 and compatible services) | New objects under a bucket prefix you configure: JSON or CLEF lines or text, plain or gzipped (off by default; optional API key) | Logs |
+
 Every format ends up as the same event model, so queries, alerts and dashboards don't care how an event arrived.
 
 For applications that only write log files, and for the systemd journal and the Windows event log, run the [log shipping agent](/ingest/agent) next to them: it reads them and sends them over OTLP or CLEF.
