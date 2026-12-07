@@ -1,8 +1,8 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AuthState } from '@/lib/api'
-import { safeRedirect } from '@/lib/auth'
+import { browser, safeRedirect, signedOut as signedOutFlag } from '@/lib/auth'
 import { renderApp } from '@/test/render-app'
 
 type Handler = (init: RequestInit | undefined) => Response
@@ -207,6 +207,85 @@ describe('Login', () => {
 
     const form = await screen.findByRole('form', { name: 'Sign in' })
     expect(within(form).getByRole('alert')).toHaveTextContent('Your account can’t sign in to TellTail. Ask an admin for access.')
+  })
+
+  it('offers Windows sign-in when configured, beside single sign-on, keeping the way back', async () => {
+    stubApi(() => ({ ...signedOut, windows: { displayName: 'Windows', autoSignIn: false } }))
+
+    const { unmount } = renderApp('/events?filter=Level')
+
+    const link = await screen.findByRole('link', { name: 'Sign in with Windows' })
+    expect(link).toHaveAttribute('href', `/api/auth/windows/login?redirect=${encodeURIComponent('/events?filter=Level')}`)
+    expect(screen.getByText('or use your TellTail password')).toBeInTheDocument()
+    expect(screen.getByLabelText('User name')).not.toHaveFocus()
+    unmount()
+
+    stubApi(() => ({ ...signedOut, oidc: { displayName: 'Acme SSO' }, windows: { displayName: 'Contoso', autoSignIn: false } }))
+    renderApp('/login')
+
+    const links = await screen.findAllByRole('link', { name: /^Sign in with/ })
+    expect(links.map((l) => l.textContent)).toEqual(['Sign in with Acme SSO', 'Sign in with Contoso'])
+  })
+
+  describe('automatic Windows sign-in', () => {
+    const auto: AuthState = { ...signedOut, windows: { displayName: 'Windows', autoSignIn: true } }
+
+    beforeEach(() => {
+      sessionStorage.clear()
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+      sessionStorage.clear()
+    })
+
+    it('starts once, coming back to where the user was', async () => {
+      const assign = vi.spyOn(browser, 'assign').mockImplementation(() => {})
+      stubApi(() => auto)
+
+      renderApp('/events?filter=Level')
+
+      await waitFor(() => expect(assign).toHaveBeenCalledWith(`/api/auth/windows/login?redirect=${encodeURIComponent('/events?filter=Level')}`))
+      expect(screen.getByRole('form', { name: 'Sign in' })).toBeInTheDocument()
+      expect(assign).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      ['windows', 'Your browser didn’t sign in with Windows.'],
+      ['ntlm', 'Windows sign-in needs Kerberos, but your browser used NTLM.'],
+      ['denied', 'Your account can’t sign in to TellTail.'],
+      ['busy', 'Too many sign-ins from your network. Try again in a minute.'],
+    ])('does not start again after a failed attempt (%s), which it explains', async (error, message) => {
+      const assign = vi.spyOn(browser, 'assign').mockImplementation(() => {})
+      stubApi(() => auto)
+
+      renderApp(`/login?error=${error}`)
+
+      const form = await screen.findByRole('form', { name: 'Sign in' })
+      expect(within(form).getByRole('alert')).toHaveTextContent(message)
+      expect(assign).not.toHaveBeenCalled()
+    })
+
+    it('does not sign the user straight back in after signing out, until they choose it', async () => {
+      const user = userEvent.setup()
+      const assign = vi.spyOn(browser, 'assign').mockImplementation(() => {})
+      let state: AuthState = { ...auto, user: admin }
+      stubApi(() => state, {
+        'POST /api/auth/logout': () => {
+          state = auto
+          return new Response(null, { status: 204 })
+        },
+      })
+
+      renderApp('/events')
+      await user.click(await screen.findByRole('button', { name: 'Sign out' }))
+
+      const link = await screen.findByRole('link', { name: 'Sign in with Windows' })
+      expect(assign).not.toHaveBeenCalled()
+      link.addEventListener('click', (e) => e.preventDefault())
+      await user.click(link)
+      expect(signedOutFlag.get()).toBe(false)
+    })
   })
 
   it('skips setup and login when sign-in is disabled', async () => {

@@ -85,6 +85,20 @@ describe('Settings > Users', () => {
     expect(within(rows[1]).getByRole('button', { name: 'Reset password for admin' })).toBeInTheDocument()
   })
 
+  it('marks Windows sign-in users, who keep the password reset', async () => {
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), user({ id: 'u2', userName: 'alice', role: 'Viewer', windows: true })]),
+    })
+
+    renderApp('/settings/users')
+
+    const rows = await screen.findAllByRole('row')
+    expect(within(rows[2]).getByText('Windows')).toHaveAttribute('title', 'Signs in with Windows integrated sign-in')
+    expect(within(rows[2]).queryByText('SSO')).not.toBeInTheDocument()
+    expect(within(rows[1]).queryByText('Windows')).not.toBeInTheDocument()
+    expect(within(rows[2]).getByRole('button', { name: 'Reset password for alice' })).toBeInTheDocument()
+  })
+
   it('adds a user with an initial password and role', async () => {
     const actor = userEvent.setup()
     let users = [user({})]

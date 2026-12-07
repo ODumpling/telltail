@@ -65,7 +65,8 @@ export type AuthUser = { userName: string; role: Role | null }
 
 /**
  * `enabled: false` means sign-in is turned off (local dev): no setup, no login. `oidc` is set when single sign-on is
- * configured, `ldap` when directory accounts sign in with the user name and password form.
+ * configured, `ldap` when directory accounts sign in with the user name and password form, `windows` when Windows
+ * integrated sign-in is (`autoSignIn`: the login page tries it on its own, once).
  */
 export type AuthState = {
   enabled: boolean
@@ -73,11 +74,17 @@ export type AuthState = {
   user: AuthUser | null
   oidc?: { displayName: string } | null
   ldap?: { displayName: string } | null
+  windows?: { displayName: string; autoSignIn: boolean } | null
 }
 
 /** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
 export function oidcLoginHref(redirect?: string): string {
   return `/api/auth/oidc/login?redirect=${encodeURIComponent(redirect ?? '/events')}`
+}
+
+/** Starts Windows integrated sign-in (a full-page navigation), like {@link oidcLoginHref}. */
+export function windowsLoginHref(redirect?: string): string {
+  return `/api/auth/windows/login?redirect=${encodeURIComponent(redirect ?? '/events')}`
 }
 
 export const authStateQuery = queryOptions({
@@ -1236,8 +1243,16 @@ export async function restoreBackup(archive: File, passphrase: string): Promise<
   return (await (await send('POST', '/api/admin/backup/restore', form)).json()) as RestoredBackup
 }
 
-/** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account. */
-export type User = { id: string; userName: string; role: Role | null; disabled: boolean; sso?: boolean; ldap?: boolean }
+/** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */
+export type User = {
+  id: string
+  userName: string
+  role: Role | null
+  disabled: boolean
+  sso?: boolean
+  ldap?: boolean
+  windows?: boolean
+}
 
 export const usersQuery = queryOptions({
   queryKey: ['users'],
