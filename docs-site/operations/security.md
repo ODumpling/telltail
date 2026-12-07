@@ -32,7 +32,7 @@ The UI hides what a role can't do, and the server enforces it. Admins can't chan
 
 ### CSRF header
 
-Requests that use the sign-in cookie and change something (anything but `GET`/`HEAD`), and every `POST` to `/api/auth/*` without an access token, must send the header `X-TellTail-Csrf` (any value). Browsers can't add it to cross-site requests without a CORS preflight, which the server never grants. Requests without it get `400`. Ingest is exempt, and so are requests with an access token and no cookie: a cross-site page can't add the `Authorization` header either. A request with both the cookie and a token still needs the header (and acts as the token's user).
+Requests that use the sign-in cookie and change something (anything but `GET`/`HEAD`), and every `POST` to `/api/auth/*` without an access token, must send the header `X-TellTail-Csrf` (any value). Browsers can't add it to cross-site requests without a CORS preflight, which the server never grants. Requests without it get `400`. Ingest is exempt, and so are requests with an access token and no cookie: a cross-site page can't add the `Authorization` header either. The SAML assertion consumer (`POST /api/auth/saml/acs`) is exempt too, since the identity provider's page posts to it cross-site; it signs no one in by itself (see [SAML](#single-sign-on-saml)). A request with both the cookie and a token still needs the header (and acts as the token's user).
 
 ```sh
 curl -c jar -b jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
@@ -161,12 +161,64 @@ Auth__Ldap__Roles__Editor__0=telltail-editors
 - LDAP is refused until setup has created the first Admin.
 - **Client library:** on Linux and macOS the server uses OpenLDAP's `libldap`: it is in the container image; for the Linux service install it (`libldap2` on Ubuntu 24.04 and Debian 13, `libldap-2.5-0` on Debian 12, `openldap` on RHEL). Startup fails with that hint when LDAP is configured and the library is missing. Windows has its own.
 
+## Single sign-on (SAML)
+
+Optional, alongside passwords, OIDC and LDAP: users sign in with a SAML 2.0 identity provider (Microsoft Entra ID, Okta, Keycloak, AD FS, ...) through a "Sign in with …" button on the login page. Sign-in starts at TellTail (SP-initiated); register TellTail with the identity provider as a SAML application with:
+
+| At the identity provider | Value |
+| --- | --- |
+| Entity ID (identifier, audience) | `https://<your-host>/api/auth/saml/metadata`, or `Auth:Saml:EntityId` |
+| Assertion consumer service (reply URL), HTTP-POST | `https://<your-host>/api/auth/saml/acs` |
+| Metadata to import | `https://<your-host>/api/auth/saml/metadata` |
+| NameID | A persistent, never reassigned identifier of the user (not an email address that can change hands) |
+| Attributes | The user's email (`email`) and groups or roles (`groups`), or set `EmailAttribute` and `RoleAttribute` to the names it sends |
+
+Then set:
+
+| Setting | Meaning |
+| --- | --- |
+| `Auth:Saml:IdpMetadataUrl` | The identity provider's metadata URL (HTTPS). Setting it turns SAML on; TellTail reads the entity ID, sign-on URL and signing certificates from it |
+| `Auth:Saml:IdpEntityId`, `Auth:Saml:IdpSsoUrl`, `Auth:Saml:IdpCertificate` (or `IdpCertificateFile`) | Instead of metadata: the identity provider's entity ID, sign-on URL (HTTP-Redirect) and signing certificate(s). Setting `IdpSsoUrl` turns SAML on |
+| `Auth:Saml:BaseUrl` | TellTail's public URL as browsers reach it, `https://<your-host>` (required) |
+| `Auth:Saml:DisplayName` | Sign-in button text: "Sign in with …" |
+| `Auth:Saml:AutoProvision` | `true` creates unknown users on their first sign-in; default `false` (only users already linked) |
+| `Auth:Saml:DefaultRole` | Role for new users, and for mapped users whose attribute matches nothing: `Viewer` (default), `Editor`, `Admin` or `none` (refused) |
+| `Auth:Saml:RoleAttribute` | Attribute holding groups or roles (default `groups`) |
+| `Auth:Saml:Roles:Admin:0` (`Editor`, `Viewer`; `:1`, ...) | Attribute values granting that role. When any are set, the identity provider owns the roles of users who sign in with it: each sign-in applies the highest match, else `DefaultRole` (the last enabled Admin is never demoted) |
+
+All settings, with their defaults, are in the [configuration reference](/reference/configuration#auth). Typical values:
+
+```sh
+# Microsoft Entra ID (Enterprise applications › New application › Create your own, SAML)
+Auth__Saml__IdpMetadataUrl=https://login.microsoftonline.com/<tenant-id>/federationmetadata/2007-06/federationmetadata.xml?appid=<app-id>
+Auth__Saml__BaseUrl=https://telltail.example.com
+Auth__Saml__EmailAttribute=http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress
+Auth__Saml__RoleAttribute=http://schemas.microsoft.com/ws/2008/06/identity/claims/groups
+Auth__Saml__Roles__Admin__0=<object id of the admins group>
+
+# Okta, Keycloak (a SAML client with "Sign documents" on and a "groups" mapper), AD FS
+Auth__Saml__IdpMetadataUrl=https://idp.example.com/.../metadata
+Auth__Saml__BaseUrl=https://telltail.example.com
+Auth__Saml__Roles__Editor__0=telltail-editors
+```
+
+AD FS's metadata is at `https://<adfs-host>/FederationMetadata/2007-06/FederationMetadata.xml`. If the identity provider refuses the NameID format TellTail asks for (persistent; it answers with an `InvalidNameIDPolicy` status), set `Auth:Saml:NameIdFormat` to one it sends, or to an empty value to ask for none.
+
+- **Signatures:** every response must carry a valid signature, on the assertion or on the response holding it, from one of the identity provider's certificates (the configured ones, else the metadata's). Certificates are trusted as given (pinned), not by chain or revocation. Signature wrapping is guarded against: only the assertion the signature covers is read. SHA-1 signatures and digests are refused unless `Auth:Saml:AllowSha1=true` (startup warns while it is). Encrypted assertions are decrypted with `Auth:Saml:CertificateFile` (a PFX file with TellTail's certificate and private key, published in its metadata), which also signs sign-in requests with `Auth:Saml:SignAuthnRequests=true`.
+- **Checks:** the response and the assertion must come from the identity provider's entity ID, be addressed to TellTail's assertion consumer URL (`Destination` and the bearer confirmation's `Recipient`) and entity ID (`Audience`), answer a sign-in request TellTail made (`InResponseTo`), and be within their validity period (allowing `Auth:Saml:ClockSkew`, default 2 minutes). Responses larger than 512 KiB or holding a DTD are refused. Metadata is fetched over HTTPS only (at most 1 MiB, 10 seconds), on the first sign-in and every `IdpMetadataRefreshInterval` (default an hour); while a fetch fails, the last good copy is kept and the fetch retried after a minute.
+- **Replays and login CSRF:** each assertion is accepted once, and each sign-in request answered once, on every node (recorded in the metadata database until they expire). Starting sign-in sets a state cookie (`SameSite=Lax`, 15 minutes) in the browser; the assertion consumer, which the identity provider's page posts to cross-site (so it is exempt from the [CSRF header](#csrf-header)), only validates the response and sends the browser on to `/api/auth/saml/complete`, which signs in only in the browser holding the state cookie of that request. So a response captured or obtained elsewhere can't sign someone else's browser in, and the sign-in cookie keeps `SameSite=Strict`.
+- **Linking:** each identity (the identity provider's entity ID + the NameID) is linked to one TellTail user. Transient NameIDs, which change at every sign-in, are refused. An identity unknown to TellTail creates a user with `AutoProvision=true` (named after `UserNameAttribute`, else the email, else the NameID; a `-2`, `-3`, ... suffix when taken), else is refused.
+- **Name clashes and `LinkLocalUsers`:** a new identity is never signed in as an existing local user, unless `Auth:Saml:LinkLocalUsers=true`: then a local user whose user name equals the identity's user name (`UserNameAttribute`'s only value, else the NameID) exactly, ignoring case (ASCII letters only), is linked to it on its first sign-in and their TellTail password is removed. Local Admins, and users already linked to single sign-on or LDAP, are never linked. Turn it on only while moving users whose names are the same person's at the identity provider.
+- **Disabling:** disable the user in TellTail to end their sessions and tokens at once; disabling them at the identity provider stops new sign-ins only. Deleting the user isn't enough with `AutoProvision=true`: their next sign-in creates them again.
+- **Not supported:** IdP-initiated sign-in (an unsolicited response, such as a tile in the identity provider's app portal, is refused: link the tile to `https://<your-host>/api/auth/saml/login` instead) and single logout (signing out of TellTail doesn't sign out of the identity provider, and the reverse).
+- SAML sign-in is refused until setup has created the first Admin, and the assertion consumer shares the login rate limit (`Auth:LoginAttemptsPerMinute`). Refused sign-ins are recorded in the audit log with the reason (never the assertion) and land on the login page with an error.
+
 ## Audit log
 
-Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC and LDAP provisioning, linking and role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
+Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC, LDAP and SAML provisioning, linking and role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
 
-- Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user; LDAP sign-ins say `LDAP` and why one was refused), `auth.logout`
-- Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity or directory account linked to a user)
+- Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user; LDAP and SAML sign-ins say `LDAP` or `SAML` and why one was refused), `auth.logout`
+- Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC or SAML identity or directory account linked to a user)
 - Access tokens: `access_token.create`, `access_token.revoke` (the token's name and expiry; never the token)
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.group_mute`, `alert.group_unmute`, `alert.group_delete`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`

@@ -9,6 +9,7 @@ import {
   authStateQuery,
   login,
   oidcLoginHref,
+  samlLoginHref,
   setup,
   type AuthUser,
   type Credentials,
@@ -46,16 +47,23 @@ export function LoginPage() {
     ? `Use your TellTail or ${auth.ldap.displayName} account.`
     : 'Sign in to TellTail.'
 
+  // Single sign-on buttons (OIDC, SAML) come first; with any, the password form doesn't take the focus.
+  const sso: { href: string; displayName: string }[] = []
+  if (auth?.oidc) sso.push({ href: oidcLoginHref(redirect), displayName: auth.oidc.displayName })
+  if (auth?.saml) sso.push({ href: samlLoginHref(redirect), displayName: auth.saml.displayName })
+
   return (
     <AuthCard title="Sign in" description={description}>
-      {auth?.oidc && (
+      {sso.length > 0 && (
         <>
-          <Button asChild variant="outline">
-            <a href={oidcLoginHref(redirect)}>Sign in with {auth.oidc.displayName}</a>
-          </Button>
+          {sso.map((provider) => (
+            <Button key={provider.href} asChild variant="outline">
+              <a href={provider.href}>Sign in with {provider.displayName}</a>
+            </Button>
+          ))}
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <span className="h-px flex-1 bg-border" />
-            {auth.ldap ? 'or use your user name and password' : 'or use your TellTail password'}
+            {auth?.ldap ? 'or use your user name and password' : 'or use your TellTail password'}
             <span className="h-px flex-1 bg-border" />
           </div>
         </>
@@ -63,7 +71,7 @@ export function LoginPage() {
       <CredentialsForm
         label="Sign in"
         submitLabel="Sign in"
-        autoFocus={!auth?.oidc}
+        autoFocus={sso.length === 0}
         pending={mutation.isPending}
         error={formError ?? (ssoError ? ssoErrors[ssoError] : null)}
         onSubmit={(credentials) => mutation.mutate(credentials)}
