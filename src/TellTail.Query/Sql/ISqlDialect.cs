@@ -119,6 +119,25 @@ public interface ISqlDialect
     /// </summary>
     string FirstValue(string value, string order, bool last);
 
+    /// <summary>
+    /// SQL window expression: <paramref name="expression"/> in the previous row of the window partitioned by
+    /// <paramref name="partition"/> and ordered by <paramref name="order"/> (column lists). What the first row of a
+    /// partition reads is unspecified (NULL or the type's default): callers tell the first row apart with <c>row_number()</c>.
+    /// </summary>
+    string Previous(string expression, string partition, string order);
+
+    /// <summary>
+    /// SQL expression: integer array <paramref name="left"/> minus <paramref name="right"/> element by element, as long
+    /// as <paramref name="left"/>; an element <paramref name="right"/> doesn't have counts 0. Each side is a column.
+    /// </summary>
+    string SubtractArrays(string left, string right);
+
+    /// <summary>
+    /// SQL aggregate: the element-by-element sum of the integer arrays <paramref name="expression"/> (a shorter one counts
+    /// 0 past its end), as long as the longest; NULL or empty when there are no rows.
+    /// </summary>
+    string SumArrays(string expression);
+
     /// <summary>SQL expression: JSON <paramref name="text"/> as a number when it is one, else NULL.</summary>
     string JsonTextNumber(string text);
 

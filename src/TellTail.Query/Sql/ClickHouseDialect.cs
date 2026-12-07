@@ -124,6 +124,16 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string FirstValue(string value, string order, bool last) =>
         $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)";
 
+    // lagInFrame reads within the frame, so the frame is the partition up to this row.
+    public string Previous(string expression, string partition, string order) =>
+        $"lagInFrame({expression}, 1) OVER (PARTITION BY {partition} ORDER BY {order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+
+    // Past the end an index reads the type's default, 0.
+    public string SubtractArrays(string left, string right) =>
+        $"arrayMap(tql_i -> {left}[tql_i] - {right}[tql_i], arrayEnumerate({left}))";
+
+    public string SumArrays(string expression) => $"sumForEach({expression})";
+
     public string JsonTextNumber(string text) => $"toFloat64OrNull({text})";
 
     // The leaf's type is read from the column itself: JSONExtractRaw writes a whole double as an integer (1.0 → 1),

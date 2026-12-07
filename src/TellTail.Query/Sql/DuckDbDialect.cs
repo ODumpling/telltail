@@ -66,6 +66,18 @@ public sealed class DuckDbDialect : ISqlDialect
     public string FirstValue(string value, string order, bool last) =>
         $"{(last ? "arg_max" : "arg_min")}({value}, {order}) FILTER (WHERE {value} IS NOT NULL)";
 
+    public string Previous(string expression, string partition, string order) =>
+        $"lag({expression}) OVER (PARTITION BY {partition} ORDER BY {order})";
+
+    // Lists are 1-based; past the end an index reads NULL.
+    public string SubtractArrays(string left, string right) =>
+        $"list_transform(range(1, len({left}) + 1), lambda tql_i: {left}[tql_i] - coalesce({right}[tql_i], 0))";
+
+    // No element-wise sum aggregate: the group's lists, added up pairwise (padding the shorter with 0).
+    public string SumArrays(string expression) =>
+        $"list_reduce(list({expression}), lambda tql_a, tql_b: "
+        + "list_transform(range(1, greatest(len(tql_a), len(tql_b)) + 1), lambda tql_i: coalesce(tql_a[tql_i], 0) + coalesce(tql_b[tql_i], 0)))";
+
     public string JsonTextNumber(string text) => $"TRY_CAST({text} AS DOUBLE)";
 
     public string JsonInteger(string column, string path, IReadOnlyList<string> keys) =>
