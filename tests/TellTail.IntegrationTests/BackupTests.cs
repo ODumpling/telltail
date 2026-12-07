@@ -14,6 +14,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
@@ -587,6 +588,41 @@ public sealed class BackupTests : IDisposable
     }
 
     [Fact]
+    public async Task A_restore_that_times_out_waiting_for_a_lock_is_refused_as_busy_and_audited()
+    {
+        // As PostgreSQL's command timeout ends the restore's LOCK TABLE behind a long reader (or its commit): here the
+        // restore's audit entry, written in its transaction, times out the same way.
+        var audit = new SwitchableAuditLog
+        {
+            Failure = _ => new NpgsqlException("Exception while reading from stream", new TimeoutException("Timeout during reading attempt")),
+        };
+        await using var server = BackupServer(_dataPath, services: services => services.AddSingleton<IAuditLog>(audit));
+        var admin = server.CreateAuthenticatedClient();
+        var archive = await CreateAsync(admin);
+        (await admin.PostAsJsonAsync("/api/signals", new { title = "Kept", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+
+        audit.FailOn = AuditOutcome.Success;
+        await AssertRefusedAsync(admin, archive, Passphrase, HttpStatusCode.Conflict, "busy");
+        Assert.Single(await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct) ?? []);
+        Assert.Contains(audit.Recorded, e => e is (AuditActions.BackupRestore, AuditOutcome.Failure, "Refused: busy (another restore, or a database lock)"));
+        Assert.DoesNotContain(audit.Recorded, e => e.Details?.Contains("unexpected error", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public void Lock_and_command_timeouts_are_busy()
+    {
+        Assert.True(MetadataBackup.IsBusy(new NpgsqlException("Exception while reading from stream", new TimeoutException())));
+        Assert.True(MetadataBackup.IsBusy(new InvalidOperationException("Wrapped.", Postgres(PostgresErrorCodes.LockNotAvailable))));
+        Assert.True(MetadataBackup.IsBusy(Postgres(PostgresErrorCodes.DeadlockDetected)));
+        Assert.True(MetadataBackup.IsBusy(new SqliteException("database is locked", 5)));
+        Assert.False(MetadataBackup.IsBusy(new NpgsqlException("Exception while reading from stream", new IOException())));
+        Assert.False(MetadataBackup.IsBusy(Postgres(PostgresErrorCodes.QueryCanceled)));
+        Assert.False(MetadataBackup.IsBusy(null));
+
+        static PostgresException Postgres(string sqlState) => new("Refused.", "ERROR", "ERROR", sqlState);
+    }
+
+    [Fact]
     public async Task Only_admins_back_up_and_restore_and_both_are_audited_without_the_passphrase()
     {
         await using var server = BackupServer(_dataPath);
@@ -836,6 +872,9 @@ public sealed class BackupTests : IDisposable
     {
         public AuditOutcome? FailOn { get; set; }
 
+        /// <summary>What it throws (default: an <see cref="InvalidOperationException"/>).</summary>
+        public Func<string, Exception> Failure { get; set; } = action => new InvalidOperationException($"Audit store unavailable ({action}).");
+
         public System.Collections.Concurrent.ConcurrentQueue<(string Action, AuditOutcome Outcome, string? Details)> Recorded { get; } = new();
 
         public Task RecordAsync(
@@ -848,7 +887,7 @@ public sealed class BackupTests : IDisposable
         {
             if (FailOn == outcome)
             {
-                throw new InvalidOperationException($"Audit store unavailable ({action}).");
+                throw Failure(action);
             }
 
             Recorded.Enqueue((action, outcome, details));

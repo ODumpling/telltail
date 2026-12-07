@@ -473,13 +473,18 @@ public static class MetadataBackup
         }
     }
 
-    /// <summary>A deadlock, or a lock that couldn't be taken in time (also as an inner exception): worth trying again.</summary>
+    /// <summary>
+    /// A deadlock, or a lock that couldn't be taken in time (also as an inner exception): worth trying again. In time:
+    /// within PostgreSQL's <c>lock_timeout</c>, SQLite's busy timeout, or the command timeout (a provider exception
+    /// around a <see cref="TimeoutException"/>, such as the restore's <c>LOCK TABLE</c> waiting behind a long reader).
+    /// </summary>
     public static bool IsBusy(Exception? ex)
     {
         for (; ex is not null; ex = ex.InnerException)
         {
             if (ex is PostgresException { SqlState: PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.LockNotAvailable }
-                or SqliteException { SqliteErrorCode: 5 or 6 })
+                or SqliteException { SqliteErrorCode: 5 or 6 }
+                or TimeoutException)
             {
                 return true;
             }
@@ -495,7 +500,8 @@ public static class MetadataBackup
         string Table(IEntityType type) => helper.DelimitIdentifier(type.GetTableName()!, type.GetSchema());
         if (db.Database.IsNpgsql())
         {
-            // Nothing else reads a half-restored store or writes in between.
+            // Nothing else reads a half-restored store or writes in between. Unlike the user gate's wait before it, this
+            // keeps the command timeout (refused as busy, see IsBusy): while it waits, it blocks every reader.
             var lockTables = $"LOCK TABLE {string.Join(", ", types.Select(Table))} IN ACCESS EXCLUSIVE MODE";
             await db.Database.ExecuteSqlRawAsync(lockTables, cancellationToken);
         }

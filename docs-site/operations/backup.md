@@ -97,7 +97,7 @@ A restore is refused, changing nothing, when:
 | It is from a newer TellTail (a newer metadata schema or file format) | `409` |
 | It is from a TellTail too old to restore (see [Versions](#versions)) | `409` |
 | The file is larger than 256 MiB, or its contents larger than 256 MiB uncompressed | `409` (a request well over the limit may get `413` from the server's request size limit instead) |
-| Another restore is running, or the database couldn't take its locks or commit | `409` (try again) |
+| Another restore is running, or the database couldn't take its locks or commit (on PostgreSQL, the restore waits for other user changes, then has the command timeout, about 30 seconds by default, to lock the tables) | `409` (try again) |
 
 ### Versions
 

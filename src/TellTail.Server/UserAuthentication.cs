@@ -231,11 +231,8 @@ public static class UserAuthentication
             try
             {
                 transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-                if (db.Database.IsNpgsql())
-                {
-                    await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({LockKey})", cancellationToken);
-                }
-
+                // Waits however long another node holds the gate (a restore, a slow change), not the command timeout.
+                await db.Database.WaitForTransactionLockAsync(LockKey, cancellationToken);
                 return new Held(this, transaction);
             }
             catch

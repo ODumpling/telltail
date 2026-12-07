@@ -30,6 +30,7 @@ Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Passwor
 - Live tail fans out through Redis pub/sub. Give each deployment its own Redis: nodes talk over a fixed channel.
 - The load balancer must keep a browser on one node (a sticky cookie) and allow WebSockets on `/hubs/`.
 - Connect to PostgreSQL directly, not through a transaction-pooling proxy.
+- User changes (setup, user management, a single sign-on sign-in that creates or updates a user, a metadata restore) take a PostgreSQL lock one at a time across all nodes, and wait for it as long as another node holds it, not the command timeout: only the request being cancelled, or a server-side `statement_timeout` or `lock_timeout`, ends the wait (a 500 answer; a restore that `lock_timeout` ends is refused as busy, `409`). So a connection that broke without the server noticing, or a node frozen while holding the lock, holds back every user change until PostgreSQL notices: add `Tcp Keepalive=true` to `Metadata:ConnectionString`, and set `idle_in_transaction_session_timeout` on the server.
 - `Cluster:NodeName` names the node in logs (default: the machine name).
 - ClickHouse 24.3 or later. The database is created if it doesn't exist, and its schema is created on startup.
 - [Syslog](/ingest/syslog) listeners run on every node (syslog is pushed): balance their UDP and TCP ports across the nodes like the HTTP port, without stickiness.
