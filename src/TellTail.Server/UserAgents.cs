@@ -189,7 +189,7 @@ public sealed partial class UserAgents : IUserAgentParser
                 LogFailed(ex.GetType().Name);
             }
 
-            Failed(userAgent, failure, Nothing);
+            Failed(userAgent, failure, Nothing, slow: false);
             return Nothing;
         }
 
@@ -198,7 +198,7 @@ public sealed partial class UserAgents : IUserAgentParser
             // A pattern may have given up on the part it left unknown: what it found is used, until the string is tried
             // again too, but not kept. Logged only when it happens to a string twice in a row: a single slow parse is
             // often a pause (a collection, the patterns' compilation), and the string is read again within seconds.
-            if (Failed(userAgent, failure, info) >= 2 && Interlocked.Exchange(ref _warnedSlow, 1) == 0)
+            if (Failed(userAgent, failure, info, slow: true) >= 2 && Interlocked.Exchange(ref _warnedSlow, 1) == 0)
             {
                 LogMayHaveTimedOut(_matchTimeout.TotalMilliseconds);
             }
@@ -215,12 +215,15 @@ public sealed partial class UserAgents : IUserAgentParser
         return info;
     }
 
-    // Records a failure (one more than failure's count), when to try again and what to give until then; returns the count.
-    private int Failed(string userAgent, Failure? failure, UserAgentInfo fallback)
+    // Records a failure (one more than failure's count), when to try again and what to give until then. Returns how many
+    // slow and partial parses in a row the string has had (0 after a throw): a throw counts toward the backoff, but not
+    // toward that warning.
+    private int Failed(string userAgent, Failure? failure, UserAgentInfo fallback, bool slow)
     {
         var failures = (failure?.Count ?? 0) + 1;
-        _failed.Set(userAgent, new Failure(_time.GetTimestamp(), RetryAfter(failures), failures, fallback));
-        return failures;
+        var slowInARow = slow ? (failure?.SlowInARow ?? 0) + 1 : 0;
+        _failed.Set(userAgent, new Failure(_time.GetTimestamp(), RetryAfter(failures), failures, slowInARow, fallback));
+        return slowInARow;
     }
 
     // Browser, system and device all recognized, so the parse is kept (a part may still come from a broader pattern than
@@ -327,11 +330,12 @@ public sealed partial class UserAgents : IUserAgentParser
     private partial void LogMayHaveTimedOut(double limitMs);
 
     /// <summary>
-    /// A string that failed to parse <see cref="Count"/> times in a row, last at <see cref="FailedAt"/> (a
-    /// <see cref="TimeProvider.GetTimestamp"/>), not parsed again until <see cref="Wait"/> has passed; meanwhile it parses
-    /// as <see cref="Fallback"/> (what its last parse recognized, or nothing after a throw).
+    /// A string that failed to parse <see cref="Count"/> times in a row (the last <see cref="SlowInARow"/> of them slow and
+    /// partial, rather than a throw), last at <see cref="FailedAt"/> (a <see cref="TimeProvider.GetTimestamp"/>), not
+    /// parsed again until <see cref="Wait"/> has passed; meanwhile it parses as <see cref="Fallback"/> (what its last
+    /// parse recognized, or nothing after a throw).
     /// </summary>
-    private readonly record struct Failure(long FailedAt, TimeSpan Wait, int Count, UserAgentInfo Fallback);
+    private readonly record struct Failure(long FailedAt, TimeSpan Wait, int Count, int SlowInARow, UserAgentInfo Fallback);
 }
 
 /// <summary>

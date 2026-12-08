@@ -705,6 +705,46 @@ public sealed class EnrichmentTests : IDisposable
         Assert.Single(logs.Messages);
     }
 
+    // A throw counts toward the wait before a retry, but not toward the "slow and partial twice in a row" warning.
+    [Fact]
+    public void A_throw_then_a_slow_partial_parse_is_not_warned_about_as_slow_twice()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
+        var parser = new UserAgents(
+            loggers.CreateLogger<UserAgents>(),
+            clock,
+            ua =>
+            {
+                if (++calls == 1)
+                {
+                    throw new InvalidOperationException("first");
+                }
+
+                clock.Offset += limit / 2;
+                return real.Parse(ua);
+            },
+            limit);
+
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Contains("InvalidOperationException", Assert.Single(logs.Messages).Text, StringComparison.Ordinal);
+
+        clock.Offset += UserAgents.RetryAfter(1);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
+        Assert.Single(logs.Messages); // slow and partial once, after a throw: not twice in a row
+
+        clock.Offset += UserAgents.RetryAfter(2);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(3, calls);
+        Assert.Equal(2, logs.Messages.Count);
+        Assert.Contains("may have run out of time", logs.Messages.Last().Text, StringComparison.Ordinal);
+    }
+
     // A desktop browser's device is Other, so a slow parse of one is never kept: its fields stay on later events while
     // it waits to be tried again, and a quick parse then keeps it.
     [Fact]
@@ -1432,8 +1472,9 @@ public sealed class EnrichmentTests : IDisposable
     }
 
     /// <summary>
-    /// A stopped clock whose time and timestamps (elapsed time) move only when <see cref="Offset"/> does, so a pause on a
-    /// busy machine can't carry a test past a deadline it checks.
+    /// A stopped clock whose timestamps (elapsed time) move only when <see cref="Offset"/> does, so a pause on a busy
+    /// machine can't carry a test past a deadline it checks. Its wall clock runs backward as they move forward (as if it
+    /// were set back): a wait measured on the wall clock would never end.
     /// </summary>
     private sealed class SteppedTime : TimeProvider
     {
@@ -1441,7 +1482,7 @@ public sealed class EnrichmentTests : IDisposable
 
         public TimeSpan Offset { get; set; }
 
-        public override DateTimeOffset GetUtcNow() => _start + Offset;
+        public override DateTimeOffset GetUtcNow() => _start - Offset;
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
