@@ -145,6 +145,26 @@ public sealed class UnknownPathTests : IAsyncDisposable
         }
     }
 
+    [Theory]
+    [InlineData("POST", "application/grpc", HttpStatusCode.NotFound)]
+    [InlineData("POST", "application/grpc+proto", HttpStatusCode.NotFound)]
+    [InlineData("POST", "Application/GRPC; charset=utf-8", HttpStatusCode.NotFound)]
+    [InlineData("POST", "application/grpcish", HttpStatusCode.MethodNotAllowed)]
+    [InlineData("POST", "application/grpc-web", HttpStatusCode.MethodNotAllowed)]
+    [InlineData("PUT", "application/grpc", HttpStatusCode.MethodNotAllowed)]
+    [InlineData("POST", "application/json", HttpStatusCode.MethodNotAllowed)]
+    public async Task A_grpc_call_to_a_web_app_path_is_404(string method, string contentType, HttpStatusCode expected)
+    {
+        // 404 reads as Unimplemented to a gRPC client (405 as Unknown); only a gRPC POST gets it.
+        foreach (var (who, client) in new[] { ("anonymous", _server.CreateClient()), ("signed in", _admin) })
+        {
+            var request = new HttpRequestMessage(new HttpMethod(method), "/events") { Content = new ByteArrayContent([]) };
+            request.Content.Headers.TryAddWithoutValidation("Content-Type", contentType);
+            var response = await client.SendAsync(request, Ct);
+            Assert.True(response.StatusCode == expected, $"{method} {contentType} ({who}): {(int)response.StatusCode}");
+        }
+    }
+
     [Fact]
     public async Task Endpoints_still_need_a_sign_in_or_a_key()
     {
@@ -152,8 +172,9 @@ public sealed class UnknownPathTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/dashboards", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsJsonAsync("/api/dashboards", new { title = "x" }, Ct)).StatusCode);
 
-        // gRPC's routes are the only ones at the root besides the web app's: they match gRPC endpoints with the ingest
-        // policy (keys required here), whatever the method or content type, not routing's 405 or no endpoint.
+        // gRPC's routes are the only ones at the root besides the web app's. They reach gRPC endpoints with the ingest policy
+        // (keys required here), not routing's 405 or no endpoint: Export for any method or content type, the catch-all for
+        // unknown services on a gRPC POST.
         var export = "/" + OtlpGrpc.ExportLogs.FullName.TrimStart('/');
         foreach (var (method, path, contentType) in new[]
         {
