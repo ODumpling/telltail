@@ -87,7 +87,7 @@ describe('changeClause', () => {
 describe('formatting', () => {
   it('shows shares, changes and ratios', () => {
     expect([0, 0.0004, 0.0123, 0.6, 1].map(formatShare)).toEqual(['0%', '<0.1%', '1.2%', '60%', '100%'])
-    expect([0.6, -0.6, 0.0125, -0.00001, 0].map(formatChange)).toEqual(['+60 pp', '−60 pp', '+1.3 pp', '0 pp', '0 pp'])
+    expect([0.6, -0.6, 0.0125, -0.00001, 0.0004, 0].map(formatChange)).toEqual(['+60 pp', '−60 pp', '+1.3 pp', '−<0.1 pp', '+<0.1 pp', '0 pp'])
     expect(formatRatio(change({}))).toBe('new')
     expect(formatRatio(change({ ratio: 0, events: 0 }))).toBe('gone')
     expect(formatRatio(change({ ratio: 3 }))).toBe('×3.0')

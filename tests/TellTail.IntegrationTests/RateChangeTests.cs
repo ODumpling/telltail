@@ -309,6 +309,193 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1));
     }
 
+    [Theory]
+    // 5 events, all in the spike, of windows of 10^8 events: each split is about 1/32 likely, 0 in the spike a little
+    // less than 5 (the spike is larger), so both ends count (before, 0.03125: one rounding step of ln(10^8!) is larger
+    // than the difference, and the other tail was left out). Then the windows swapped, 6 events, and the mode at 10^9:
+    // every split is as unlikely as the most likely one or less (before, 0.754).
+    [InlineData(5, 100_000_001, 0, 100_000_000, 0.0625)]
+    [InlineData(0, 100_000_000, 5, 100_000_001, 0.0625)]
+    [InlineData(0, 100_000_000, 6, 100_000_001, 0.03125)]
+    [InlineData(6, 100_000_001, 0, 100_000_000, 0.03125)]
+    [InlineData(4, 1_000_000_000, 5, 1_000_000_001, 1)]
+    [InlineData(5, 1_000_000_001, 4, 1_000_000_000, 1)]
+    [InlineData(1, 1_000_000_000_000, 7, 1_000_000_000_000, 0.0703125)]
+    public void Fishers_exact_test_of_a_few_events_in_huge_windows_is_exact(long events, long total, long baselineEvents, long baselineTotal, double p) =>
+        Assert.Equal(p, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), 6);
+
+    [Fact]
+    public void Fishers_exact_test_matches_a_sum_over_every_split_of_small_tables()
+    {
+        // Every table of windows up to 14 events, against exact sums of the splits as likely as the observed one or less
+        // (whole numbers: C(k, x) C(n - k, total - x) out of C(n, total)), the same 1e-7 allowed for rounding.
+        for (var total = 1; total <= 14; total++)
+        {
+            for (var baselineTotal = 1; baselineTotal <= 14; baselineTotal++)
+            {
+                for (var events = 0; events <= total; events++)
+                {
+                    for (var baselineEvents = 0; baselineEvents <= baselineTotal; baselineEvents++)
+                    {
+                        var (k, n) = (events + baselineEvents, total + baselineTotal);
+                        var splits = Enumerable.Range(Math.Max(0, k - baselineTotal), Math.Min(k, total) - Math.Max(0, k - baselineTotal) + 1)
+                            .Select(x => (X: x, Ways: Choose(k, x) * Choose(n - k, total - x))).ToList();
+                        var observed = Choose(k, events) * Choose(n - k, total - events);
+                        var tails = splits.Where(s => s.Ways * 10_000_000 <= observed * 10_000_001).Aggregate(System.Numerics.BigInteger.Zero, (sum, s) => sum + s.Ways);
+                        var exact = (double)tails / (double)Choose(n, total);
+                        Assert.Equal(exact, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), 1e-12);
+                    }
+                }
+            }
+        }
+
+        static System.Numerics.BigInteger Choose(int n, int k) =>
+            Enumerable.Range(1, k).Aggregate(System.Numerics.BigInteger.One, (c, i) => c * (n - k + i) / i);
+    }
+
+    [Fact]
+    public async Task A_query_cancelled_by_a_failed_one_doesnt_hide_the_failure()
+    {
+        // The @Level query is stopped when @Service's fails, and reports it as a store does a query it was told to stop
+        // (an error of its own, not a cancellation). It is awaited first, but the response is @Service's failure, a 400
+        // (before, the @Level query's error, a 500).
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
+        {
+            services.AddSingleton(sp => new CancelledAsErrorQuery(sp.GetRequiredService<DuckDbEventStore>()));
+            services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<CancelledAsErrorQuery>());
+        });
+        var client = server.CreateAuthenticatedClient();
+        await IngestAsync(client, Enumerable.Range(0, 40).Select(i => Event(11 + (i / 20), i % 20, "\"Color\": \"red\"")));
+
+        using var response = await client.GetAsync("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("Injected @Service failure", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("detail").GetString());
+    }
+
+    [Fact]
+    public async Task Values_fetched_per_property_stay_within_the_row_limit()
+    {
+        // Query:MaxRows 50: each per-value query asks for at most 50 rows, the one past the values fetched included
+        // (before, 51); 60 shards that each rose from nothing, more than it fetches, still truncate.
+        var limits = new List<int>();
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" }, services =>
+        {
+            services.AddSingleton(sp => new RecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), limits));
+            services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<RecordingQuery>());
+        });
+        var client = server.CreateAuthenticatedClient();
+        await IngestAsync(client, Enumerable.Range(0, 20).Select(i => Event(11, i, "\"Color\": \"red\""))
+            .Concat(Enumerable.Range(0, 180).Select(i => At(new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero).AddSeconds(i * 20), $"\"Color\": \"red\", \"Shard\": \"s{i % 60}\""))));
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.NotEmpty(limits);
+        Assert.All(limits, limit => Assert.True(limit <= 50, $"Limit {limit}"));
+        Assert.True(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Values_compared_are_counted_past_those_fetched_and_sampled()
+    {
+        // 702 message templates, 350 only before and 352 only after at 20 events each, beside target, from 300 to 408 of
+        // 20000 (z 4.1, p 0.000041), with samples that see only the common template: compared against all 702 (counted
+        // in both windows, whatever was fetched or sampled), over the 0.05 / (2 x 702) each has, it may be chance (before,
+        // against the 500 fetched, significant).
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
+            services.AddSingleton<IEventQuery>(sp => new CommonSampleQuery(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        foreach (var (hour, prefix, count) in new[] { (11, "before", 300), (12, "after", 408) })
+        {
+            var random = new Random(hour);
+            List<string> templates = [.. Enumerable.Repeat("target", count), .. Enumerable.Range(0, (prefix == "after" ? 352 : 350) * 20).Select(i => $"{prefix}{i / 20}")];
+            templates.AddRange(Enumerable.Repeat("ok", 20000 - templates.Count));
+            var start = new DateTimeOffset(2026, 12, 3, hour, 0, 0, TimeSpan.Zero);
+            await IngestAsync(client, templates.OrderBy(_ => random.Next()).Select((t, i) =>
+                At(start.AddTicks(TimeSpan.TicksPerHour * i / 20000), $"\"messageTemplate\": \"{t}\"")));
+        }
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        var target = result.GetProperty("changes").EnumerateArray()
+            .Single(c => c.TryGetProperty("label", out var label) && label.ValueKind == JsonValueKind.String && label.GetString() == "target");
+        Assert.Equal((408L, 300L, 4.1, false), (target.GetProperty("events").GetInt64(), target.GetProperty("baselineEvents").GetInt64(),
+            Math.Round(target.GetProperty("zScore").GetDouble(), 1), target.GetProperty("significant").GetBoolean()));
+    }
+
+    // Reads through the embedded store; searches return only events of the template "ok", so a sample sees one value.
+    private sealed class CommonSampleQuery(IEventQuery inner) : IEventQuery
+    {
+        public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            [.. (await inner.SearchAsync(search, cancellationToken)).Where(e => e.MessageTemplate == "ok")];
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            inner.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+            inner.AggregateAsync(aggregation, cancellationToken);
+    }
+
+    // Reads through the embedded store; the @Service per-value query fails once the @Level one has started, which waits
+    // until it is cancelled and then throws an error of its own, as a store reporting a query it stopped can.
+    private sealed class CancelledAsErrorQuery(IEventQuery inner) : IEventQuery
+    {
+        private readonly TaskCompletionSource _levelStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            inner.SearchAsync(search, cancellationToken);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            inner.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
+        {
+            switch (aggregation.Query.GroupBy.FirstOrDefault())
+            {
+                case PropertyGroup { Property: BuiltInProperty { Field: BuiltIn.Level } }:
+                    _levelStarted.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw new InvalidOperationException("Query was cancelled");
+                    }
+
+                    break;
+                case PropertyGroup { Property: BuiltInProperty { Field: BuiltIn.Service } }:
+                    await _levelStarted.Task.WaitAsync(cancellationToken);
+                    throw new QueryTooLargeException("Injected @Service failure");
+            }
+
+            return await inner.AggregateAsync(aggregation, cancellationToken);
+        }
+    }
+
+    // Reads through the embedded store, recording each per-value query's row limit.
+    private sealed class RecordingQuery(IEventQuery inner, List<int> limits) : IEventQuery
+    {
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            inner.SearchAsync(search, cancellationToken);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            inner.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
+        {
+            if (aggregation.Query.GroupBy.Any(g => g is PropertyGroup))
+            {
+                lock (limits)
+                {
+                    limits.Add(Math.Max(aggregation.Limit, aggregation.Query.Limit ?? 0));
+                }
+            }
+
+            return inner.AggregateAsync(aggregation, cancellationToken);
+        }
+    }
+
     // Reads through the embedded store; a per-value query fails once a reference count (count distinct) has started,
     // and a reference count waits until it is cancelled.
     private sealed class FailingQuery(IEventQuery inner, FailingQuery.Counts counts) : IEventQuery

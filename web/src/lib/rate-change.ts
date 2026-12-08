@@ -115,11 +115,12 @@ export function formatShare(share: number): string {
   return `${percent < 10 ? percent.toFixed(1) : Math.round(percent)}%`
 }
 
-/** A change in share in percentage points, signed: `+12.5 pp`, `−3 pp`. */
+/** A change in share in percentage points, signed: `+12.5 pp`, `−3 pp`, `+<0.1 pp` (a change too small to show, which a significant change judged outside an overlap can be). */
 export function formatChange(change: number): string {
   const points = Math.abs(change * 100)
   const text = points < 10 ? points.toFixed(1) : String(Math.round(points))
-  if (text === '0.0') return '0 pp'
+  if (change === 0) return '0 pp'
+  if (text === '0.0') return `${change > 0 ? '+' : '−'}<0.1 pp`
   return `${change > 0 ? '+' : '−'}${text} pp`
 }
 
@@ -148,7 +149,7 @@ export function overlapNote(spike: TimeWindow, baseline: TimeWindow): string | n
   const [from, to, baselineFrom, baselineTo] = [spike.from, spike.to, baseline.from, baseline.to].map((t) => Date.parse(t))
   if (!(baselineFrom < to && from < baselineTo)) return null
   if (baselineFrom <= from && to <= baselineTo)
-    return 'The baseline holds the spike: each change is judged against the baseline’s time outside the spike.'
-  if (from <= baselineFrom && baselineTo <= to) return 'The spike holds the baseline: each change is judged on the spike’s time outside it.'
+    return 'The baseline holds the spike: each change is judged on the baseline’s time outside the spike.'
+  if (from <= baselineFrom && baselineTo <= to) return 'The spike holds the baseline: each change is judged on the spike’s time outside the baseline.'
   return 'The windows overlap: each change is judged on each window’s time outside the other.'
 }

@@ -1316,6 +1316,174 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((4.12, true), (Math.Round(error.GetProperty("zScore").GetDouble(), 2), error.GetProperty("significant").GetBoolean()));
     }
 
+    // Sessions over 10:30-13:00 on 2 March 2029, with nothing changing: one starts every 10 s on average (at random), its
+    // lines lognormal in number (median 15, sigma 1) over at most 90 s, each with a Path and, one in 50, an error.
+    private Task<Dataset> RateChangeHeavyTailedDatasetAsync()
+    {
+        var day = new DateTimeOffset(2029, 3, 2, 0, 0, 0, TimeSpan.Zero);
+        var random = new Random(7939);
+        List<string> lines = [];
+        var (at, id) = (day.AddHours(10.5), 0);
+        while (at < day.AddHours(13))
+        {
+            at = at.AddSeconds(-10 * Math.Log(1 - random.NextDouble()));
+            var count = Math.Max(1, (int)Math.Round(Math.Exp(Math.Log(15) + (Math.Sqrt(-2 * Math.Log(1 - random.NextDouble())) * Math.Cos(2 * Math.PI * random.NextDouble())))));
+            var (session, length) = ($"s{id++}", Math.Min(count * 0.5, 90));
+            for (var i = 0; i < count; i++)
+            {
+                var line = at.AddSeconds(length * random.NextDouble());
+                if (line >= day.AddHours(13))
+                {
+                    break;
+                }
+
+                var path = new[] { "/a", "/a", "/a", "/b", "/b", "/c", "/d", "/e" }[random.Next(8)];
+                var level = random.NextDouble() < 0.02 ? "Error" : "Information";
+                lines.Add($$"""{ "timestamp": "{{line.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "level": "{{level}}", "messageTemplate": "req {Path}", "message": "req {{path}}", "Session": "{{session}}", "Path": "{{path}}" }""");
+            }
+        }
+
+        return Backend.DatasetAsync("rate-change-heavy-tailed", [.. lines.Chunk(15000).Select(chunk => (Batch)("[" + string.Join(",", chunk) + "]"))]);
+    }
+
+    [Theory]
+    [InlineData("from=2029-03-02T12:00:00Z&to=2029-03-02T12:10:00Z")]
+    [InlineData("from=2029-03-02T12:00:00Z&to=2029-03-02T12:10:00Z&baselineFrom=2029-03-02T10:30:00Z&baselineTo=2029-03-02T13:00:00Z")]
+    public async Task Rate_change_measures_heavy_tailed_sessions_by_the_long_ones_too(string windows)
+    {
+        // Nothing changed, so nothing is significant. An ordinary session is measured by the mean of the others, less
+        // only the ones far larger than the rest (9 times their mean): before, every one over 3 times the mean of those
+        // left was peeled off in turn, down to about twice the mean, and a long but ordinary session read as a
+        // significant rise against the whole range.
+        var data = await RateChangeHeavyTailedDatasetAsync();
+
+        var result = await RateChangeAsync(data, windows);
+
+        Assert.DoesNotContain(result.GetProperty("changes").EnumerateArray(), c => c.GetProperty("significant").GetBoolean());
+    }
+
+    // Analyses on days of 2029. 1 January: 1000 events over 10:00-11:00, 2000 over 11:00-12:00 and 9000 over 12:00-13:00,
+    // message template target on 10, 121 and 360 of them, and in 11:00-12:00, 500 other templates on 3 events each.
+    // 2 January (no service): 20000 events each hour; target on 300 then 408, and 350 templates only 11:00-12:00 has and 350
+    // only 12:00-13:00 has, on 20 each. 3 January: 10 events over 11:00-11:10 with Code c0-c9, and 10 over 11:10-11:20, 7
+    // with Code 503 and s0-s2. 4 January: 20 events over 12:00-12:05, 9 with Code 503 and the rest ok; 500 over 12:05-12:55,
+    // each with its own Code; 20 over 12:55-13:00 with Code ok. 5 January (11:00-13:00): three lanes of jobs of 100 lines
+    // over 3 minutes, one after another, a line every 3 s, and two runaways of 250 lines over 3 minutes cut 50/200 at
+    // 12:20 and 200/50 at 12:35.
+    private Task<Dataset> RateChangeFamilyDatasetAsync()
+    {
+        static string Event(DateTimeOffset at, string template, string extra = "", bool service = true) =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", {{(service ? "\"service\": \"api\", " : "")}}"messageTemplate": "{{template}}", "message": "{{template}}"{{extra}} }""";
+
+        static DateTimeOffset Day(int day, int hour) => new(2029, 1, day, hour, 0, 0, TimeSpan.Zero);
+        static IEnumerable<DateTimeOffset> Spread(DateTimeOffset start, TimeSpan over, int count) =>
+            Enumerable.Range(0, count).Select(i => start.AddTicks((over.Ticks * i / count) + (3 * TimeSpan.TicksPerSecond / 10)));
+        static List<string> Shuffled(IEnumerable<string> templates, int events, int seed)
+        {
+            var random = new Random(seed);
+            List<string> all = [.. templates];
+            all.AddRange(Enumerable.Repeat("ok", events - all.Count));
+            return [.. all.Select(t => (Key: random.Next(), Template: t)).OrderBy(t => t.Key).Select(t => t.Template)];
+        }
+
+        List<string> lines = [];
+        foreach (var (hour, events, target, others) in new[] { (10, 1000, 10, 0), (11, 2000, 121, 500), (12, 9000, 360, 0) })
+        {
+            var templates = Shuffled(Enumerable.Repeat("target", target).Concat(Enumerable.Range(0, 3 * others).Select(i => $"template{i / 3}")), events, hour);
+            lines.AddRange(Spread(Day(1, hour), TimeSpan.FromHours(1), events).Select((at, i) => Event(at, templates[i])));
+        }
+
+        foreach (var (hour, prefix, target) in new[] { (11, "before", 300), (12, "after", 408) })
+        {
+            var templates = Shuffled(Enumerable.Repeat("target", target).Concat(Enumerable.Range(0, 350 * 20).Select(i => $"{prefix}{i / 20}")), 20000, hour);
+            lines.AddRange(Spread(Day(2, hour), TimeSpan.FromHours(1), 20000).Select((at, i) => Event(at, templates[i], service: false)));
+        }
+
+        lines.AddRange(Spread(Day(3, 11), TimeSpan.FromMinutes(10), 10).Select((at, i) => Event(at, "req", $", \"Code\": \"c{i}\"")));
+        lines.AddRange(Spread(Day(3, 11).AddMinutes(10), TimeSpan.FromMinutes(10), 10).Select((at, i) => Event(at, "req", $", \"Code\": \"{(i < 7 ? "503" : $"s{i - 7}")}\"")));
+
+        lines.AddRange(Spread(Day(4, 12), TimeSpan.FromMinutes(5), 20).Select((at, i) => Event(at, "req", $", \"Code\": \"{(i < 9 ? "503" : "ok")}\"")));
+        lines.AddRange(Spread(Day(4, 12).AddMinutes(5), TimeSpan.FromMinutes(50), 500).Select((at, i) => Event(at, "req", $", \"Code\": \"x{i}\"")));
+        lines.AddRange(Spread(Day(4, 12).AddMinutes(55), TimeSpan.FromMinutes(5), 20).Select(at => Event(at, "req", ", \"Code\": \"ok\"")));
+
+        for (var lane = 0; lane < 3; lane++)
+        {
+            for (var start = Day(5, 11).AddMinutes(lane); start < Day(5, 13); start = start.AddMinutes(3))
+            {
+                lines.AddRange(Spread(start, TimeSpan.FromMinutes(3), 100).Where(at => at < Day(5, 13)).Select(at => Event(at, "step", $", \"Job\": \"j{lane}-{start:HHmm}\"")));
+            }
+        }
+
+        lines.AddRange(Spread(Day(5, 12).AddMinutes(20).AddSeconds(-36), TimeSpan.FromMinutes(3), 250).Select(at => Event(at, "step", """, "Job": "runaway1" """)));
+        lines.AddRange(Spread(Day(5, 12).AddMinutes(35).AddSeconds(-144), TimeSpan.FromMinutes(3), 250).Select(at => Event(at, "step", """, "Job": "runaway2" """)));
+        lines.AddRange(Spread(Day(5, 11), TimeSpan.FromHours(2), 2400).Select(at => Event(at, "tick")));
+
+        return Backend.DatasetAsync("rate-change-family", [.. lines.Chunk(15000).Select(chunk => (Batch)("[" + string.Join(",", chunk) + "]"))]);
+    }
+
+    [Fact]
+    public async Task Rate_change_against_a_baseline_overlapping_part_of_the_spike_fetches_values_by_their_judged_change()
+    {
+        // As judged, target rose from 1% (10:00-11:00) to 4% (12:00-13:00), z 4.77; as listed, the windows share
+        // 11:00-12:00, and it barely moved (0.006 points), less than 500 templates only the shared hour has, which each
+        // changed by 0.07 points. Fetched, listed and significant, with nothing truncated (before, crowded out of the
+        // 500 values fetched, unlisted, and the response not truncated).
+        var data = await RateChangeFamilyDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2029-01-01T11:00:00Z&to=2029-01-01T13:00:00Z&baselineFrom=2029-01-01T10:00:00Z&baselineTo=2029-01-01T12:00:00Z");
+
+        var target = result.GetProperty("changes")[Array.IndexOf(Changes(result), "@EventType=target 481/131 +0")];
+        Assert.Equal((4.77, true), (Math.Round(target.GetProperty("zScore").GetDouble(), 2), target.GetProperty("significant").GetBoolean()));
+        Assert.False(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Rate_change_counts_values_past_those_it_fetches_among_those_compared()
+    {
+        // 702 message templates: target from 300 to 408 of 20000 (z 4.09, p 0.000042), over the 0.05 / (2 x 702) each of
+        // them has: may be chance, 702 counted in both windows on every store (the samples' estimate finds about as many
+        // here; RateChangeTests has samples that miss them).
+        var data = await RateChangeFamilyDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2029-01-02T12:00:00Z&to=2029-01-02T13:00:00Z");
+
+        var target = result.GetProperty("changes")[Array.IndexOf(Changes(result), "@EventType=target 408/300 +0.005")];
+        Assert.Equal((4.09, false), (Math.Round(target.GetProperty("zScore").GetDouble(), 2), target.GetProperty("significant").GetBoolean()));
+    }
+
+    [Theory]
+    [InlineData("from=2029-01-03T11:10:00Z&to=2029-01-03T11:20:00Z", "Code=503 7/0 +0.7")]
+    [InlineData("from=2029-01-04T12:00:00Z&to=2029-01-04T12:55:00Z&baselineFrom=2029-01-04T12:05:00Z&baselineTo=2029-01-04T13:00:00Z", "Code=503 9/0 +0.017")]
+    public async Task Rate_change_counts_only_values_that_could_be_significant_among_those_compared(string windows, string value)
+    {
+        // 10 events in each window, Code 503 on 7 of the spike's (Fisher's p 0.0031) beside 13 codes on one event each,
+        // which can't be significant; and 9 of 20 outside the overlap of windows overlapping in part (p 0.0012), beside
+        // 500 codes only the overlap has, which have no change as judged. Each is one of 2 values or fewer that could
+        // be: significant (before, one of 14, and of 500).
+        var data = await RateChangeFamilyDatasetAsync();
+
+        var result = await RateChangeAsync(data, windows);
+
+        Assert.True(result.GetProperty("changes")[Array.IndexOf(Changes(result), value)].GetProperty("significant").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Rate_change_marks_two_runaways_cut_where_the_windows_meet_significant()
+    {
+        // Two jobs of 250 lines (2.5 times their peers), one cut 50/200 by the spike's start and one 200/50 by its end,
+        // against the whole range: each significant, as either alone is (before, each was the other's measure of an
+        // ordinary value cut where the windows meet, and both were may be chance).
+        var data = await RateChangeFamilyDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2029-01-05T12:20:00Z&to=2029-01-05T12:35:00Z&baselineFrom=2029-01-05T11:00:00Z&baselineTo=2029-01-05T13:00:00Z");
+
+        var changes = result.GetProperty("changes").EnumerateArray().ToList();
+        Assert.All(
+            new[] { "runaway1", "runaway2" },
+            job => Assert.Equal((200L, 250L, true), changes.Where(c => c.GetProperty("value").ValueKind == JsonValueKind.String && c.GetProperty("value").GetString() == job)
+                .Select(c => (c.GetProperty("events").GetInt64(), c.GetProperty("baselineEvents").GetInt64(), c.GetProperty("significant").GetBoolean())).Single()));
+    }
+
     private static string[] Changes(JsonElement result) =>
     [
         .. result.GetProperty("changes").EnumerateArray().Select(c =>
