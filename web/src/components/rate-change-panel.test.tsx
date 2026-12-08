@@ -21,8 +21,8 @@ vi.mock('uplot', () => ({
   default: Object.assign(
     class {
       select = { left: 0, width: 0 }
-      // An hour wide.
-      over = { clientWidth: 3600, clientHeight: 100 }
+      // An hour wide: a real element, since the histogram listens on it for bar clicks.
+      over = Object.defineProperties(document.createElement('div'), { clientWidth: { value: 3600 }, clientHeight: { value: 100 } })
       private readonly record: { options: Options; selects: { left: number; width: number }[] }
       constructor(options: Options) {
         this.record = { options, selects: [] }
