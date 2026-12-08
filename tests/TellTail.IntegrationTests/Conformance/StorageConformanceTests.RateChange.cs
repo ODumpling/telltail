@@ -549,11 +549,13 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.All(result.GetProperty("changes").EnumerateArray(), c => Assert.True(c.GetProperty("significant").GetBoolean()));
     }
 
-    // Five analyses on five days, each 3000 requests an hour over 11:00-13:00. 20-23 December: each request from its own
+    // Analyses on six days, each 3000 requests an hour over 11:00-13:00. 20-23 December: each request from its own
     // ClientIp, and bots in the spike hour only, on top: 6.6.6.0 then 6.6.6.1 taking turns over 12:10-12:30, 300 requests
     // each (20 December); 6.6.6.6 and 6.6.7.7 at once over 12:20-12:30, 150 each (21) or 60 each (22); 6.6.6.0 to
     // 6.6.6.3 in turn, 15 minutes and 300 requests each (23). 24 December: jobs of 150 lines over 3 minutes, one after
-    // another, and in the spike hour a runaway job's 400 lines over 12:20-12:38 on top.
+    // another, and in the spike hour a runaway job's 400 lines over 12:20-12:38 on top. 25 December: 30 log lines to a
+    // RequestId, and a health check's lines with RequestId health every 10 s through both hours. 26 December: sessions
+    // of 4 minutes, 7 at a time, and session stuck every 10 s through both hours.
     private Task<Dataset> RateChangeBotsDatasetAsync()
     {
         static string Event(DateTimeOffset at, string extra) =>
@@ -587,6 +589,19 @@ public abstract partial class StorageConformanceTests<TBackend>
         baseline.AddRange(Enumerable.Range(0, 3000).Select(i => Event(Steady(jobs, i), $", \"Job\": \"j{i / 150}\"")));
         spike.AddRange(Enumerable.Range(3000, 3000).Select(i => Event(Steady(jobs, i), $", \"Job\": \"j{i / 150}\"")));
         spike.AddRange(Spread(jobs.AddHours(1).AddMinutes(20), 18, 400).Select(at => Event(at, """, "Job": "runaway" """)));
+
+        var health = new DateTimeOffset(2026, 12, 25, 11, 0, 0, TimeSpan.Zero);
+        baseline.AddRange(Enumerable.Range(0, 3000).Select(i => Event(Steady(health, i), $", \"RequestId\": \"q{i / 30}\"")));
+        spike.AddRange(Enumerable.Range(3000, 3000).Select(i => Event(Steady(health, i), $", \"RequestId\": \"q{i / 30}\"")));
+        baseline.AddRange(Enumerable.Range(0, 360).Select(s => Event(health.AddSeconds((s * 10) + 0.5), """, "RequestId": "health" """)));
+        spike.AddRange(Enumerable.Range(360, 360).Select(s => Event(health.AddSeconds((s * 10) + 0.5), """, "RequestId": "health" """)));
+
+        var sessions = new DateTimeOffset(2026, 12, 26, 11, 0, 0, TimeSpan.Zero);
+        string Session(int i) => Event(Steady(sessions, i), $", \"Session\": \"s{(int)(((i * 1.2) + (i % 7 * 34)) / 240)}-{i % 7}\"");
+        baseline.AddRange(Enumerable.Range(0, 3000).Select(Session));
+        spike.AddRange(Enumerable.Range(3000, 3000).Select(Session));
+        baseline.AddRange(Enumerable.Range(0, 360).Select(s => Event(sessions.AddSeconds((s * 10) + 0.5), """, "Session": "stuck" """)));
+        spike.AddRange(Enumerable.Range(360, 360).Select(s => Event(sessions.AddSeconds((s * 10) + 0.5), """, "Session": "stuck" """)));
 
         return Backend.DatasetAsync("rate-change-bots", "[" + string.Join(",", baseline) + "]", "[" + string.Join(",", spike) + "]");
     }
@@ -627,6 +642,39 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(
             [true, .. Enumerable.Repeat(false, result.GetProperty("changes").GetArrayLength() - 1)],
             result.GetProperty("changes").EnumerateArray().Select(c => c.GetProperty("significant").GetBoolean()));
+    }
+
+    [Theory]
+    [InlineData("from=2026-12-25T12:00:00Z&to=2026-12-25T13:00:00Z", 3360)]
+    [InlineData("from=2026-12-25T12:00:00Z&to=2026-12-25T12:05:00Z", 280)]
+    public async Task Rate_change_leaves_out_request_ids_beside_one_logged_all_along(string spike, int events)
+    {
+        // A health check logs RequestId health every 10 s through both windows: it spans each window's sample but both
+        // have it, so it doesn't say RequestId's values spread, and the requests' ids are left out (before, each was
+        // compared and its request a significant change: q100 30/0 z 5.49).
+        var data = await RateChangeBotsDatasetAsync();
+
+        var result = await RateChangeAsync(data, spike);
+
+        Assert.Equal((events, events, 4), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        Assert.Empty(Changes(result));
+    }
+
+    [Fact]
+    public async Task Rate_change_marks_values_that_come_and_go_as_chance_beside_one_seen_all_along()
+    {
+        // Sessions of 4 minutes come and go in both hours, each changing by its 29 events, and session stuck is seen
+        // through both: one value seen across the windows doesn't make the others' turnover the change (before, every
+        // session was significant).
+        var data = await RateChangeBotsDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2026-12-26T12:00:00Z&to=2026-12-26T13:00:00Z");
+
+        Assert.Equal((3360, 3360, 5), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        var changes = Changes(result);
+        Assert.NotEmpty(changes);
+        Assert.All(changes, c => Assert.StartsWith("Session=s", c, StringComparison.Ordinal));
+        Assert.All(result.GetProperty("changes").EnumerateArray(), c => Assert.False(c.GetProperty("significant").GetBoolean()));
     }
 
     [Theory]

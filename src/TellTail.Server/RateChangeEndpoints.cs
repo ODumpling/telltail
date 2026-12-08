@@ -934,10 +934,12 @@ public static class RateChangeEndpoints
 
         /// <summary>
         /// Whether its values come and go in a window's sample, so a value only that window has can be one of many
-        /// (<see cref="Ordinary"/>): none of its values is seen across the windows (<see cref="Persists"/>), and that
-        /// window's sample has <see cref="OrdinaryValues"/> or more of them, confined (<see cref="ConfinedIn"/>).
+        /// (<see cref="Ordinary"/>): that window's sample has <see cref="OrdinaryValues"/> or more of them, confined
+        /// (<see cref="ConfinedIn"/>). A value seen across both windows among them (a stuck session, a health check's
+        /// id) doesn't stop the others coming and going; whether a version or pods ran through the other window is
+        /// <see cref="Steady"/>'s to say.
         /// </summary>
-        public bool Churns(int window) => ValuesIn(window) >= OrdinaryValues && ConfinedIn(window) && !Persists();
+        public bool Churns(int window) => ValuesIn(window) >= OrdinaryValues && ConfinedIn(window);
 
         /// <summary>
         /// The most events of a window's sample that one of its values that doesn't repeat there (<see cref="RepeatsIn"/>)
@@ -1023,25 +1025,20 @@ public static class RateChangeEndpoints
         }
 
         /// <summary>
-        /// Whether one of its values, on at least <see cref="RepeatEvents"/> events of a window's sample, spans
-        /// <see cref="ConfinedSpan"/> or more of the time the property spans there (<see cref="Span"/>, so not a run): a
-        /// job running away for a stretch of the window among jobs that each run a few minutes, sampled about as often
-        /// as they are. A request's lines are each in a short stretch, or a run.
+        /// Whether one of its values that only one window's sample has, on at least <see cref="RepeatEvents"/> events
+        /// there, spans <see cref="ConfinedSpan"/> or more of the time the property spans there (<see cref="Span"/>, so
+        /// not a run): a job running away for a stretch of the window among jobs that each run a few minutes, sampled
+        /// about as often as they are. A request's lines are each in a short stretch, or a run; a value both samples have
+        /// (a health check's id, a fallback id, a request retried all along) says nothing of the others, however it spans.
         /// </summary>
-        private bool Spreads() => Enumerable.Range(0, 2).Any(w => _values.Values.Any(v => v.Counts[w] >= RepeatEvents && Span(v, w) >= ConfinedSpan));
+        private bool Spreads() => Enumerable.Range(0, 2).Any(w => _values.Values.Any(v =>
+            v.Counts[w] >= RepeatEvents && v.Counts[1 - w] == 0 && Span(v, w) >= ConfinedSpan));
 
         /// <summary>
         /// Whether its values were seen across a window's sample: one is on 2 or more of its events, and they aren't
         /// each in a short stretch of it (<see cref="ConfinedIn"/>), as a version or pods running throughout.
         /// </summary>
         public bool Steady(int window) => _values.Values.Any(v => v.Counts[window] >= 2) && !ConfinedIn(window);
-
-        /// <summary>
-        /// Whether one of its values is in both windows' samples and seen across one of them (a version both have, a
-        /// user, a status code), not only in a short stretch of each (a request across the windows' boundary).
-        /// </summary>
-        private bool Persists() => _values.Values.Any(v =>
-            v.Counts[0] > 0 && v.Counts[1] > 0 && Enumerable.Range(0, 2).Any(w => v.Counts[w] >= 2 && Span(v, w) >= ConfinedSpan));
 
         /// <summary>
         /// Whether one of its values repeats: is on at least <see cref="RepeatEvents"/> events of a window's sample and
