@@ -122,8 +122,8 @@ public static class OtlpGrpc
         public Task ApplyAsync(HttpContext httpContext, CandidateSet candidates)
         {
             var request = httpContext.Request;
-            // No Origin needed: gRPC's catch-all and ASP.NET's method matching take OPTIONS with
-            // Access-Control-Request-Method as a preflight without one.
+            // No Origin needed: gRPC's catch-all takes OPTIONS with Access-Control-Request-Method
+            // as a preflight without one.
             if (!HttpMethods.IsOptions(request.Method) || !request.Headers.ContainsKey(HeaderNames.AccessControlRequestMethod))
             {
                 return Task.CompletedTask;

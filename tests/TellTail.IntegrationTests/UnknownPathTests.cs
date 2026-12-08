@@ -104,10 +104,12 @@ public sealed class UnknownPathTests : IAsyncDisposable
     private static async Task AssertNotFound(TellTailFactory server, HttpClient admin, string path, string token)
     {
         var anonymous = server.CreateClient();
+        var readKey = await CreateKey(admin, new { title = "reader " + Guid.NewGuid().ToString("N"), permissions = new[] { "read" } });
         foreach (var (who, client, key) in new (string, HttpClient, string?)[]
         {
             ("anonymous", anonymous, null),
             ("ingest key", anonymous, token),
+            ("read key", anonymous, readKey),
             ("unknown key", anonymous, "tt_not_a_key"),
             ("cookie", admin, null),
         })
