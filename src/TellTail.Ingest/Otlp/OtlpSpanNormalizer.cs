@@ -22,7 +22,11 @@ public sealed record OtlpSpanBatch(IReadOnlyList<Span> Spans, int Rejected, stri
 /// </remarks>
 public static class OtlpSpanNormalizer
 {
-    public static OtlpSpanBatch Normalize(ExportTraceServiceRequest request, DateTimeOffset ingestedAt)
+    /// <param name="request">The request.</param>
+    /// <param name="ingestedAt">When it was received.</param>
+    /// <param name="maxRows">Most spans the request may build (the ingest queue's capacity): past it the whole request is refused.</param>
+    /// <exception cref="TooManyRowsException">The request builds more than <paramref name="maxRows"/> spans (repeats not counted).</exception>
+    public static OtlpSpanBatch Normalize(ExportTraceServiceRequest request, DateTimeOffset ingestedAt, int maxRows = int.MaxValue)
     {
         var spans = new List<Span>();
         var seen = new HashSet<(string TraceId, string SpanId)>();
@@ -56,8 +60,10 @@ public static class OtlpSpanNormalizer
                         }
 
                         var normalized = Normalize(span, scopeSpans.Scope, resource, service, environment, ingestedAt);
-                        if (seen.Add((normalized.TraceId, normalized.SpanId)))
+                        if (!seen.Contains((normalized.TraceId, normalized.SpanId)))
                         {
+                            TooManyRowsException.ThrowIfFull(spans.Count, maxRows, "spans");
+                            seen.Add((normalized.TraceId, normalized.SpanId));
                             spans.Add(normalized); // a span sent twice in one request is stored once, as first sent
                         }
                     }

@@ -521,6 +521,30 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
         Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
     }
 
+    // More events than the ingest queue holds is refused by the endpoint while it builds them, so a page sees the 413.
+    [Theory]
+    [InlineData("/v1/logs", "application/json", """{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"a"}},{"body":{"stringValue":"b"}},{"body":{"stringValue":"c"}}]}]}]}""")]
+    [InlineData("/ingest/clef", "application/vnd.serilog.clef", "{\"@t\":\"2026-12-03T10:00:00Z\",\"@m\":\"a\"}\n{\"@t\":\"2026-12-03T10:00:00Z\",\"@m\":\"b\"}\n{\"@t\":\"2026-12-03T10:00:00Z\",\"@m\":\"c\"}\n")]
+    [InlineData("/api/ingest/json", "application/json", """[{"message":"a"},{"message":"b"},{"message":"c"}]""")]
+    public async Task A_public_key_request_of_more_events_than_the_queue_holds_is_413_with_cors(string path, string contentType, string body)
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["Ingest:RequireApiKey"] = "true", ["Ingest:QueueCapacity"] = "2" },
+            services => services.AddSingleton<IStartupFilter>(new ClientFromHeader()));
+        var created = await server.CreateAuthenticatedClient().PostAsJsonAsync(
+            "/api/apikeys", new { title = "web shop", @public = true, allowedOrigins = new[] { Page } }, Ct);
+        var token = (await created.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!.Token;
+        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(body, Encoding.UTF8, contentType) };
+        request.Headers.Authorization = new("Bearer", token);
+        request.Headers.Add("Origin", Page);
+
+        var response = await server.CreateClient().SendAsync(request, Ct);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Contains("send at most 2 per request", await response.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
+    }
+
     // The cap is a public key's: a secret key sends the same bodies.
     [Fact]
     public async Task A_secret_key_body_isnt_capped()

@@ -251,7 +251,7 @@ public static class ProfileEndpoints
                 return TooLarge();
             }
 
-            batch = PprofParser.Parse(body, options, DateTimeOffset.UtcNow, http.RequestServices.GetRequiredService<IngestQueue>().Capacity);
+            batch = PprofParser.Parse(body, options, DateTimeOffset.UtcNow, http.MaxIngestRows());
         }
         catch (ProfileTooLargeException ex)
         {

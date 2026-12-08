@@ -19,19 +19,24 @@ public static class ClefEndpoints
 
     /// <summary>
     /// Stores every valid line (minus those below the key's minimum level). 201, or 400 when lines were sent but none was
-    /// valid; 413 when the body is over the request body limit (a public key's cap, or the server's).
+    /// valid; 413 when the body is over the request body limit (a public key's cap, or the server's), or has more events
+    /// than the ingest queue holds (refused at the first one past it, without reading the rest).
     /// </summary>
     private static async Task<IResult> Ingest(HttpContext http, CancellationToken cancellationToken)
     {
         ClefBatch batch;
         try
         {
-            batch = await ClefReader.ReadAsync(http.Request.Body, DateTimeOffset.UtcNow, cancellationToken);
+            batch = await ClefReader.ReadAsync(http.Request.Body, DateTimeOffset.UtcNow, http.MaxIngestRows(), cancellationToken);
         }
         catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
         {
             // Answered here, not by the server, so a page's request keeps its CORS headers.
             return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Request body is too large.");
+        }
+        catch (TooManyRowsException ex)
+        {
+            return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: ex.Message);
         }
 
         var key = http.GetApiKey();

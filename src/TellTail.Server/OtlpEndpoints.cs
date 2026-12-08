@@ -18,8 +18,8 @@ namespace TellTail.Server;
 /// <remarks>
 /// Responses follow the OTLP/HTTP spec, encoded like the request: 200 + <c>Export*ServiceResponse</c> (with
 /// <c>partial_success</c> when records were rejected); errors carry a <c>google.rpc.Status</c> body — 400 malformed,
-/// 415 unsupported content type or encoding, 413 too large, 429/503 + <c>Retry-After</c> when the ingest queue is full
-/// or shutting down.
+/// 415 unsupported content type or encoding, 413 too large (the body, or more records than the ingest queue holds),
+/// 429/503 + <c>Retry-After</c> when the ingest queue is full or shutting down.
 /// </remarks>
 public static class OtlpEndpoints
 {
@@ -63,11 +63,22 @@ public static class OtlpEndpoints
     /// <summary>
     /// Normalizes a logs request, applies the request's API key and stores the events: the response (with
     /// <c>partial_success</c> when records were rejected), or why they weren't stored. Shared by OTLP/HTTP and OTLP/gRPC.
+    /// A request that builds more events than the ingest queue holds is refused (413) as soon as it does, before the rest
+    /// are built.
     /// </summary>
     internal static async Task<(ExportLogsServiceResponse? Response, StoreFailure? Failure)> ExportLogsAsync(
         HttpContext http, ExportLogsServiceRequest request, CancellationToken cancellationToken)
     {
-        var batch = OtlpLogNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        OtlpLogBatch batch;
+        try
+        {
+            batch = OtlpLogNormalizer.Normalize(request, DateTimeOffset.UtcNow, http.MaxIngestRows());
+        }
+        catch (TooManyRowsException ex)
+        {
+            return (null, IngestPipeline.TooManyRows(ex));
+        }
+
         var key = http.GetApiKey();
         var accepted = key is null ? batch.Events : ApiKeyIngest.Apply(batch.Events, key);
         if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
@@ -88,7 +99,16 @@ public static class OtlpEndpoints
     internal static async Task<(ExportTraceServiceResponse? Response, StoreFailure? Failure)> ExportTracesAsync(
         HttpContext http, ExportTraceServiceRequest request, CancellationToken cancellationToken)
     {
-        var batch = OtlpSpanNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        OtlpSpanBatch batch;
+        try
+        {
+            batch = OtlpSpanNormalizer.Normalize(request, DateTimeOffset.UtcNow, http.MaxIngestRows());
+        }
+        catch (TooManyRowsException ex)
+        {
+            return (null, IngestPipeline.TooManyRows(ex));
+        }
+
         var key = http.GetApiKey();
         var accepted = key is null ? batch.Spans : ApiKeyIngest.Apply(batch.Spans, key);
         if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
@@ -109,7 +129,16 @@ public static class OtlpEndpoints
     internal static async Task<(ExportMetricsServiceResponse? Response, StoreFailure? Failure)> ExportMetricsAsync(
         HttpContext http, ExportMetricsServiceRequest request, CancellationToken cancellationToken)
     {
-        var batch = OtlpMetricNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        OtlpMetricBatch batch;
+        try
+        {
+            batch = OtlpMetricNormalizer.Normalize(request, DateTimeOffset.UtcNow, http.MaxIngestRows());
+        }
+        catch (TooManyRowsException ex)
+        {
+            return (null, IngestPipeline.TooManyRows(ex));
+        }
+
         var key = http.GetApiKey();
         var accepted = key is null ? batch.Points : ApiKeyIngest.Apply(batch.Points, key);
         if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
@@ -142,7 +171,7 @@ public static class OtlpEndpoints
         ProfileBatch batch;
         try
         {
-            batch = OtlpProfileNormalizer.Normalize(request, DateTimeOffset.UtcNow, limit, http.RequestServices.GetRequiredService<IngestQueue>().Capacity);
+            batch = OtlpProfileNormalizer.Normalize(request, DateTimeOffset.UtcNow, limit, http.MaxIngestRows());
         }
         catch (ProfileTooLargeException ex) when (ex.WholeRequest)
         {

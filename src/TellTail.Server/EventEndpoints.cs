@@ -26,7 +26,7 @@ public static class EventEndpoints
     /// <summary>
     /// Accepts a JSON array of events; all or none are stored (minus those below the key's minimum level). 415 for a body
     /// that isn't JSON, 400 for an empty or malformed one, 413 over the request body limit (a public key's cap, or the
-    /// server's).
+    /// server's) or with more events than the ingest queue holds (before any is built).
     /// </summary>
     private static async Task<IResult> IngestJson(HttpContext http, CancellationToken cancellationToken)
     {
@@ -59,6 +59,13 @@ public static class EventEndpoints
         if (body.ValueKind != JsonValueKind.Array)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["body"] = ["Expected a JSON array of events."] });
+        }
+
+        // Every item is an event or the request is refused, so its length is the events it would build.
+        if (body.GetArrayLength() > http.MaxIngestRows())
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status413PayloadTooLarge, title: TooManyRowsException.Describe("events", http.MaxIngestRows()));
         }
 
         var ingestedAt = DateTimeOffset.UtcNow;

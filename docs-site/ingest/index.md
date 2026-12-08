@@ -97,7 +97,7 @@ A request gets its response only after its events are durably stored. Requests a
 | --- | --- |
 | `200` / `201` | Stored |
 | `400` | Invalid request. CLEF: lines were rejected and none was valid (otherwise valid lines are stored and the rest counted; an empty body is `201`). JSON: any invalid event (none stored). OTLP: undecodable body (records rejected while converting are counted in a `200`'s `partial_success`) |
-| `413` | The request is larger than the server accepts (by default 30 MB of body, or more events than `Ingest:QueueCapacity`) |
+| `413` | The request is larger than the server accepts: by default 30 MB of body, or more records (events, spans, metric data points, profile samples) than `Ingest:QueueCapacity`. None of it is stored. Records are counted as the server builds them, before a key's minimum level or [ingest filters](/ingest/filters) drop any, and the request is refused at the first one past the limit, without building (or, for CLEF, reading) the rest |
 | `429` + `Retry-After` | The ingest queue is full; retry after the given seconds |
 | `503` | The server is shutting down |
 

@@ -162,6 +162,15 @@ public static class IngestPipeline
         return await http.TryStoreAsync(queue => (queue.TryEnqueue(rows, out var committed), committed), "profile samples", cancellationToken);
     }
 
+    /// <summary>
+    /// Most rows one request may build: the ingest queue's capacity, as a larger request could never be queued. Ingest
+    /// parsers refuse a request at the first row past it (<see cref="Ingest.TooManyRowsException"/>), before the rest are built.
+    /// </summary>
+    public static int MaxIngestRows(this HttpContext http) => http.RequestServices.GetRequiredService<IngestQueue>().Capacity;
+
+    /// <summary>A request refused for building more than <see cref="MaxIngestRows"/> rows: 413, as when the queue refuses it.</summary>
+    public static StoreFailure TooManyRows(Ingest.TooManyRowsException exception) => new(StatusCodes.Status413PayloadTooLarge, exception.Message);
+
     private static ValueTask<Ingest.Redaction.Redactor> RedactorAsync(this HttpContext http, CancellationToken cancellationToken) =>
         http.RequestServices.GetRequiredService<IngestRedaction>().GetAsync(http.GetApiKey(), cancellationToken);
 
@@ -178,7 +187,7 @@ public static class IngestPipeline
                 SetRetryAfter(http);
                 return new(StatusCodes.Status429TooManyRequests, "Ingest queue is full; retry later.");
             case EnqueueResult.TooLarge:
-                return new(StatusCodes.Status413PayloadTooLarge, $"Too many {what} in one request; send at most {queue.Capacity} per request.");
+                return new(StatusCodes.Status413PayloadTooLarge, Ingest.TooManyRowsException.Describe(what, queue.Capacity));
             case EnqueueResult.Closed:
                 SetRetryAfter(http);
                 return new(StatusCodes.Status503ServiceUnavailable, "Server is shutting down.");

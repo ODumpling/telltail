@@ -129,4 +129,4 @@ The profiles protocol is still in development upstream (`v1development`): its me
 
 ## Limits
 
-The request body limit is the server's request body limit (30 MB by default); over gRPC it applies to the decompressed message. A request with more records than `Ingest:QueueCapacity` is refused.
+The request body limit is the server's request body limit (30 MB by default); over gRPC it applies to the decompressed message. A request with more records (log records, spans, data points or profile samples, not counting those rejected in `partial_success` or a span repeated in the request) than `Ingest:QueueCapacity` is refused as a whole, `413` (gRPC `RESOURCE_EXHAUSTED`), at the first record past it: a small, highly compressible request can't make the server build every record before refusing it.
