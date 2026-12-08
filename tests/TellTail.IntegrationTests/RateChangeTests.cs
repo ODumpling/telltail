@@ -624,6 +624,165 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         }
     }
 
+    [Theory]
+    // The baseline (11:00-12:00) or the spike (12:00-13:00) empty: no change has a z-score, so one on 5 events or more is
+    // significant however many values are compared, and the count of them isn't queried (before r19, once per crowded
+    // property); both with events, it is.
+    [InlineData(true, false, 0)]
+    [InlineData(false, true, 0)]
+    [InlineData(true, true, 1)]
+    public async Task Values_compared_are_counted_only_when_both_windows_have_events(bool spike, bool baseline, int queries)
+    {
+        // Query:MaxRows 50, so 50 of 61 services are fetched: 60 steady on 5 events each, and target
+        // on 40 in the spike (5 in the baseline; 40 when the spike is empty).
+        var having = new List<AggregateQuery>();
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" }, services =>
+            services.AddSingleton<IEventQuery>(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
+        var client = server.CreateAuthenticatedClient();
+        foreach (var (hour, rows) in new[] { (11, baseline ? (spike ? 5 : 40) : 0), (12, spike ? 40 : 0) }.Where(w => w.Item2 > 0))
+        {
+            List<string> shards = [.. Enumerable.Range(0, 300).Select(i => $"steady{i / 5}"), .. Enumerable.Repeat("target", rows)];
+            var start = new DateTimeOffset(2026, 12, 3, hour, 0, 0, TimeSpan.Zero);
+            await IngestAsync(client, shards.Select((s, i) => At(start.AddTicks(TimeSpan.TicksPerHour * i / shards.Count), $"\"service\": \"{s}\"")));
+        }
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.Equal(queries, having.Count);
+        var target = result.GetProperty("changes").EnumerateArray().Single(c => c.GetProperty("value") is { ValueKind: JsonValueKind.String } value && value.GetString() == "target");
+        Assert.True(target.GetProperty("significant").GetBoolean());
+        Assert.Equal(spike && baseline, target.GetProperty("zScore").ValueKind == JsonValueKind.Number);
+    }
+
+    [Theory]
+    // 300 one-off services in the spike, so none of the 50 fetched could be significant, and whether @Service is compared at
+    // all is unknown; but nothing depends on it with the baseline empty (11:00-12:00), nor when it holds the spike
+    // (11:00-13:00), so the baseline's time outside it is empty and nothing can be judged (before r19, a count of its
+    // values each time).
+    [InlineData("")]
+    [InlineData("&baselineFrom=2026-12-03T11:00:00Z&baselineTo=2026-12-03T13:00:00Z")]
+    public async Task Values_compared_arent_counted_when_nothing_depends_on_it(string baseline)
+    {
+        var having = new List<AggregateQuery>();
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" }, services =>
+            services.AddSingleton<IEventQuery>(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
+        var client = server.CreateAuthenticatedClient();
+        var start = new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
+        await IngestAsync(client, Enumerable.Range(0, 300).Select(i => At(start.AddSeconds(i * 12), $"\"service\": \"s{i}\"")));
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike + baseline, Ct);
+
+        Assert.Empty(having);
+        Assert.Equal(300, result.GetProperty("events").GetInt64());
+    }
+
+    [Fact]
+    public async Task Values_compared_arent_counted_for_a_change_that_cant_be_listed()
+    {
+        // 505 services, so 500 fetched: 504 steady on 20 events an hour, and target from 5 to 50, significant (z 6.06)
+        // but a change of 0.22 points, under the half point to be listed. Its count of values can't change the response
+        // (before r19, it was queried), which lists nothing but whether more changed.
+        var having = new List<AggregateQuery>();
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
+            services.AddSingleton<IEventQuery>(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
+        var client = server.CreateAuthenticatedClient();
+        foreach (var (hour, target) in new[] { (11, 5), (12, 50) })
+        {
+            var random = new Random(hour);
+            List<string> services = [.. Enumerable.Range(0, 504 * 20).Select(i => $"steady{i / 20}"), .. Enumerable.Repeat("target", target)];
+            var start = new DateTimeOffset(2026, 12, 3, hour, 0, 0, TimeSpan.Zero);
+            foreach (var chunk in services.OrderBy(_ => random.Next()).Select((s, i) => At(start.AddTicks(TimeSpan.TicksPerHour * i / services.Count), $"\"service\": \"{s}\"")).Chunk(4000))
+            {
+                await IngestAsync(client, chunk);
+            }
+        }
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.Empty(having);
+        Assert.Equal(6.06, Math.Round(RateChangeEndpoints.ZScore(50, 10_130, 5, 10_085)!.Value, 2));
+        Assert.DoesNotContain(Changes(result), c => c.StartsWith("@Service=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_change_and_its_opposite_tie_and_go_by_spike_events_under_a_row_limit_of_one()
+    {
+        // Query:MaxRows 1, so one value of Color is fetched. Red from 7 of 10 to 2 of 10 (+0.5) and blue from 3 to 8
+        // (-0.5) tie, so red is fetched, on more spike events (before r19, 3/10 - 8/10 squared to a little more than
+        // 7/10 - 2/10 did, so blue was).
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "1" });
+        var client = server.CreateAuthenticatedClient();
+        await IngestAsync(client, new[] { (11, 2), (12, 7) }.SelectMany(w => Enumerable.Range(0, 10)
+            .Select(i => Event(w.Item1, i * 6, $"\"Color\": \"{(i < w.Item2 ? "red" : "blue")}\""))));
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.Equal(["Color=red 7/2 +0.5"], Changes(result).Where(c => c.StartsWith("Color=", StringComparison.Ordinal)).Select(c => c[..c.IndexOf(" z", StringComparison.Ordinal)]));
+    }
+
+    [Theory]
+    // 2500 seconds from Unix second 1800000001 at 50 rows: 50 seconds is in 51 buckets, 51 in 50 (before r19, the next
+    // tried was 52, in 49).
+    [InlineData(1_800_000_001, 1_800_002_501, null, null, 50, 51)]
+    // 1800000003-1800000013 less 1800000005-1800000011 at 3 rows: 2 and 4 seconds are in 4 buckets, 3 in 3 (before r19, 3
+    // wasn't tried, so the window was counted whole).
+    [InlineData(1_800_000_003, 1_800_000_013, 1_800_000_005L, 1_800_000_011L, 3, 3)]
+    public void Histogram_buckets_are_the_narrowest_that_fit(long from, long to, long? holeFrom, long? holeTo, int maxRows, int seconds)
+    {
+        TimeWindow? hole = holeFrom is { } f && holeTo is { } t ? new(DateTimeOffset.FromUnixTimeSeconds(f), DateTimeOffset.FromUnixTimeSeconds(t)) : null;
+        Assert.Equal(TimeSpan.FromSeconds(seconds), RateChangeEndpoints.HistogramWidth(new(DateTimeOffset.FromUnixTimeSeconds(from), DateTimeOffset.FromUnixTimeSeconds(to)), hole, maxRows));
+    }
+
+    [Fact]
+    public void Histogram_buckets_are_the_narrowest_that_fit_any_window()
+    {
+        // Windows of a second to an hour at any tick, with and without a hole, before and after the epoch: no narrower
+        // whole seconds (from a 60th of the region's time) fit Query:MaxRows; none up to the region's time when none fits.
+        // And windows thousands of years long, and weeks (the slowest: tens of milliseconds under 4 rows), near the
+        // earliest and latest times, are quick at any limit.
+        var random = new Random(19);
+        for (var i = 0; i < 400; i++)
+        {
+            var from = new DateTimeOffset(i % 4 == 0 ? 1950 : 2026, 12, 3, 0, 0, 0, TimeSpan.Zero).AddTicks(random.NextInt64(TimeSpan.TicksPerDay));
+            var window = new TimeWindow(from, from.AddTicks(random.NextInt64(TimeSpan.TicksPerSecond, TimeSpan.TicksPerHour)));
+            var holeFrom = from.AddTicks(random.NextInt64((window.To - from).Ticks));
+            TimeWindow? hole = i % 2 == 0 ? null : new TimeWindow(holeFrom, holeFrom.AddTicks(random.NextInt64(window.To.UtcTicks - holeFrom.UtcTicks)));
+            List<TimeWindow> pieces = hole is not { } h ? [window] : [.. new[] { new TimeWindow(window.From, h.From), new TimeWindow(h.To, window.To) }.Where(p => p.From < p.To)];
+            var ticks = pieces.Sum(p => (p.To - p.From).Ticks);
+            foreach (var maxRows in new[] { 1, 2, 3, 4, 5, 7, 13, 50, 63 })
+            {
+                var width = RateChangeEndpoints.HistogramWidth(window, hole, maxRows);
+                var narrowest = Math.Max(1, (ticks + (60 * TimeSpan.TicksPerSecond) - 1) / (60 * TimeSpan.TicksPerSecond));
+                var widest = width is { } w ? (long)w.TotalSeconds - 1 : Math.Max(1, (ticks + TimeSpan.TicksPerSecond - 1) / TimeSpan.TicksPerSecond);
+                Assert.True(width is null || RateChangeEndpoints.AlignedBuckets(pieces, width.Value) <= maxRows);
+                for (var seconds = narrowest; seconds <= widest; seconds++)
+                {
+                    Assert.True(RateChangeEndpoints.AlignedBuckets(pieces, TimeSpan.FromSeconds(seconds)) > maxRows, $"{window} less {hole}: {seconds} s fits {maxRows}, {width} chosen");
+                }
+            }
+        }
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var (window, hole) in new (TimeWindow, TimeWindow?)[]
+        {
+            (new(DateTimeOffset.MinValue.AddDays(1), DateTimeOffset.MaxValue.AddDays(-1)), new(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero))),
+            (new(DateTimeOffset.MinValue.AddDays(1), DateTimeOffset.MinValue.AddYears(3000)), new(DateTimeOffset.MinValue.AddYears(1000).AddTicks(1234567), DateTimeOffset.MinValue.AddYears(2000))),
+            (new(DateTimeOffset.MaxValue.AddYears(-3000), DateTimeOffset.MaxValue.AddDays(-1)), new(DateTimeOffset.MaxValue.AddYears(-2000).AddTicks(7654321), DateTimeOffset.MaxValue.AddYears(-1000))),
+            (new(DateTimeOffset.MaxValue.AddYears(-3000), DateTimeOffset.MaxValue.AddDays(-1)), null),
+            (new(DateTimeOffset.MaxValue.AddDays(-30), DateTimeOffset.MaxValue.AddDays(-1)), new(DateTimeOffset.MaxValue.AddDays(-20).AddTicks(7654321), DateTimeOffset.MaxValue.AddDays(-10))),
+            (new(DateTimeOffset.MinValue.AddDays(1), DateTimeOffset.MinValue.AddDays(17)), new(DateTimeOffset.MinValue.AddDays(5).AddTicks(1234567), DateTimeOffset.MinValue.AddDays(9))),
+            (new(DateTimeOffset.MaxValue.AddDays(-400), DateTimeOffset.MaxValue.AddDays(-1)), new(DateTimeOffset.MaxValue.AddDays(-300).AddTicks(7654321), DateTimeOffset.MaxValue.AddDays(-100))),
+        })
+        {
+            foreach (var maxRows in new[] { 1, 2, 3, 4, 5, 13, 63 })
+            {
+                _ = RateChangeEndpoints.HistogramWidth(window, hole, maxRows);
+            }
+        }
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"{watch.Elapsed}");
+    }
+
     [Fact]
     public async Task Values_compared_are_counted_past_those_fetched_and_sampled()
     {
@@ -728,6 +887,29 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
             {
                 calls.Add((limit, rows));
             }
+        }
+    }
+
+    // Reads through the embedded store, recording each query with a having (a count of the values compared).
+    private sealed class HavingRecordingQuery(IEventQuery inner, List<AggregateQuery> queries) : IEventQuery
+    {
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            inner.SearchAsync(search, cancellationToken);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            inner.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
+        {
+            if (aggregation.Query.Having is not null)
+            {
+                lock (queries)
+                {
+                    queries.Add(aggregation.Query);
+                }
+            }
+
+            return inner.AggregateAsync(aggregation, cancellationToken);
         }
     }
 

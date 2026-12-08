@@ -406,8 +406,9 @@ public static class RateChangeEndpoints
             if (ranking is not null)
             {
                 // Fetched by the larger of the two changes; in the order of the listed change from here, as without an
-                // overlap (ties on it and on spike events as the query had them: by that larger change, then value).
-                counted = [.. counted.OrderByDescending(c => Math.Abs(c.Row.Change)).ThenByDescending(c => c.Row.Events)];
+                // overlap (ties on it and on spike events as the query had them: by that larger change, then value); rounded
+                // as the ranking is, so a change and its opposite tie.
+                counted = [.. counted.OrderByDescending(c => Math.Round(Math.Abs(c.Row.Change), 9)).ThenByDescending(c => c.Row.Events)];
             }
 
             return (Property: property, Rows: result.Rows, result.More, Counted: counted, Reference: references.GetValueOrDefault(property));
@@ -420,15 +421,21 @@ public static class RateChangeEndpoints
         // windows' events allow MinSignificantEvents each.
         var most = windowEvents / MinSignificantEvents;
         // The values fetched that could be significant: all of them for a property with no more values, and the fewest it
-        // can have otherwise. Such a property's count is needed only when one of its changes could be significant at that
-        // fewest (and the fewest properties compared that gives), or when none of those fetched could be, so that whether
-        // it is compared at all is known. Otherwise its count only raises its own cut, where none of its changes is
-        // significant anyway, and it is compared either way, so no other property's cut moves: the response is the same
-        // without the query, and a property of many values none of which changed much costs none more.
+        // can have otherwise. Such a property's count is needed only when one of its changes could be significant and
+        // listed at that fewest (and the fewest properties compared that gives: Listed and SignificantAmong, as the
+        // response judges it), or when none of those fetched could be, so that whether it is compared at all is known.
+        // Otherwise its count only raises its own cut, where none of its listed changes is significant anyway, and it is
+        // compared either way, so no other property's cut moves: the response is the same without the query, and a
+        // property of many values none of which changed much (or none of which can be significant: ordinary, or judged
+        // the other way) costs none more. Nor is any count needed unless both windows have events as judged: with one
+        // empty, no change has a z-score, so whether one is significant doesn't depend on how many values are compared
+        // (IsSignificant), and with none judgeable, none is.
         var fewest = properties.Select(p => Math.Min(p.Rows.Take(fetched).Count(r => Eligible(windows.JudgedOf(r))), most)).ToList();
         var fewestPresent = Math.Max(fewest.Count(c => c > 0), 1);
-        var crowded = properties.Where((p, i) => p.More && (fewest[i] == 0 || (judgeable && p.Counted.Any(r =>
-                IsSignificant(r.Judged.Events, judged.Events, r.Judged.BaselineEvents, judged.BaselineEvents, r.Row.ZScore, fewestPresent * fewest[i])))))
+        var churns = properties.Select((p, i) => new Churn(sampled.Values[i], p.Counted, p.Reference, shapes)).ToList();
+        var counts = judgeable && judged.Events > 0 && judged.BaselineEvents > 0;
+        var crowded = properties.Where((p, i) => counts && p.More
+                && (fewest[i] == 0 || p.Counted.Any(r => Listed(r) && SignificantAmong(r, churns[i], fewestPresent * fewest[i]))))
             .Select(p => p.Property).ToList();
         var family = await FamilyAsync(events, gate, filter, regions, crowded, limits.CapRows(EventAggregation.MaxLimit), now, cancellationToken);
         var compared = properties.Select((p, i) => crowded.Contains(p.Property) ? Math.Min(family.GetValueOrDefault(p.Property), most) : fewest[i]).ToList();
@@ -444,22 +451,11 @@ public static class RateChangeEndpoints
         var present = Math.Max(compared.Count(c => c > 0), 1);
         var perPropertyRows = properties.Select((p, i) =>
         {
-            var (rows, counted, reference) = (p.Rows, p.Counted, p.Reference);
+            var (rows, counted) = (p.Rows, p.Counted);
             var tests = present * Math.Max(compared[i], 1);
-            var ordinary = new Churn(sampled.Values[i], counted, reference, shapes);
-            // When the windows overlap, a significant change judged by half a point is reported too, however little the
-            // listed shares moved (errors from 2% to 4% for most of a range, against the whole range); one that may be
-            // chance only when its listed change is half a point (each of many crash-looping pods in a long spike,
-            // judged against a few minutes outside it, says nothing listed as may be chance).
             var reported = counted
-                .Where(r => Reportable(r.Row.Events, r.Row.BaselineEvents, total, totalBaseline) || JudgedReportable(r.Judged))
-                .Select(r => r.Row with
-                {
-                    Significant = judgeable
-                        && IsSignificant(r.Judged.Events, judged.Events, r.Judged.BaselineEvents, judged.BaselineEvents, r.Row.ZScore, tests)
-                        && (r.Row.ZScore is not { } z || Math.Sign(z) == Math.Sign(r.Row.Change))
-                        && !ordinary.Ordinary(r),
-                })
+                .Where(Listed)
+                .Select(r => r.Row with { Significant = SignificantAmong(r, churns[i], tests) })
                 .Where(r => r.Significant || Reportable(r.Events, r.BaselineEvents, total, totalBaseline))
                 .ToList();
             // Kept: the significant ones first, then in the order of the listed change (ties by spike events, then as
@@ -467,7 +463,9 @@ public static class RateChangeEndpoints
             // of the listed and judged change first).
             var kept = reported.Where(r => r.Significant).Concat(reported.Where(r => !r.Significant)).Take(perProperty).ToList();
             // A value past the fetched ones that changed enough either way it is listed by (the one after them; without
-            // room for it, any), or one a filter can't name (an object or array) that did: more changed than is shown.
+            // room for it, any): its listed change, or, overlapping, its change as judged, half a point or more, whether
+            // or not significant (a judged one is listed only when it is, which isn't checked: truncated says more changed,
+            // or may have); or one a filter can't name (an object or array) that did: more changed than is shown.
             var more = reported.Count > kept.Count
                 || (p.More && (!sentinel || Reportable(rows[fetched], total, totalBaseline) || JudgedReportable(windows.JudgedOf(rows[fetched]))))
                 || rows.Take(fetched).Any(r => r[0] is JsonElement { ValueKind: JsonValueKind.Object or JsonValueKind.Array } && Reportable(r, total, totalBaseline));
@@ -490,6 +488,22 @@ public static class RateChangeEndpoints
         // Whether a value's change as judged is half a point or more, so it can be listed when significant: only when
         // the windows overlap (otherwise it is the listed change) and can be judged.
         bool JudgedReportable(Judged value) => ranking is { } totals && Reportable(value.Events, value.BaselineEvents, totals.Events, totals.BaselineEvents);
+
+        // Whether a value can be listed: its listed change is half a point or more, or, when the windows overlap, its
+        // change as judged is, and then only when significant (SignificantAmong; errors from 2% to 4% for most of a
+        // range, against the whole range, however little the listed shares moved). One that may be chance is listed
+        // only by its listed change (each of many crash-looping pods in a long spike, judged against a few minutes
+        // outside it, says nothing listed as may be chance).
+        bool Listed(Counted value) =>
+            Reportable(value.Row.Events, value.Row.BaselineEvents, total, totalBaseline) || JudgedReportable(value.Judged);
+
+        // Whether a value's change is significant when its property's values compared make `tests` in all: by the
+        // judged counts, the same way as judged as listed, and not ordinary for its property (Churn).
+        bool SignificantAmong(Counted value, Churn churn, long tests) =>
+            judgeable
+            && IsSignificant(value.Judged.Events, judged.Events, value.Judged.BaselineEvents, judged.BaselineEvents, value.Row.ZScore, tests)
+            && (value.Row.ZScore is not { } z || Math.Sign(z) == Math.Sign(value.Row.Change))
+            && !churn.Ordinary(value);
     }
 
     /// <summary>
@@ -513,7 +527,8 @@ public static class RateChangeEndpoints
     /// most <paramref name="rows"/> (<c>Query:MaxRows</c>) read. Past those, at most its distinct values there, of which
     /// at most (its events there − distinct) / 4 could be (each has an event, and each that could 4 more): one query more
     /// for up to 8 such properties (<see cref="DistinctAsync"/>). Only after the per-value queries, and only for a
-    /// property that had more values than it fetched and whose count can change the response, so most analyses don't
+    /// property that had more values than it fetched and whose count can change the response (never when a window has
+    /// no events as judged), so most analyses don't
     /// run it; each reads both regions once more, as each property's query did.
     /// </summary>
     private static async Task<Dictionary<Property, long>> FamilyAsync(
@@ -683,7 +698,7 @@ public static class RateChangeEndpoints
                 && Enumerable.Range(0, 2).All(w => Shapes.Confined(parts[w], w) && !Tally.Steady(w, Shapes.Shorter(w)))
                 && Enumerable.Range(0, 2).Any(w => Tally.Churns(w, Shapes.Short(w)))
                 && total <= RepeatMultiple * Math.Max(OrdinaryEvents(0, value), OrdinaryEvents(1, value))
-                && total <= EdgeCutMultiple * LargestOther(value);
+                && total <= EdgeCutMultiple * LargestOther();
         }
 
         /// <summary>
@@ -765,11 +780,10 @@ public static class RateChangeEndpoints
         /// meet: two runaways cut by a spike's start and end would be each other's measure) that look ordinary: confined there, and not <see cref="Outsized"/>; 0 when none.
         /// The fetched values are the ones whose share changed most, so the largest of the values that came and went.
         /// </summary>
-        private long LargestOther(Counted value) =>
-            Kept.Where(k => !ReferenceEquals(k, value) && k.Parts is { } p
-                    && k.Window is not null
+        private long LargestOther() =>
+            Kept.Where(k => k.Window is not null && k.Parts is { } p
                     && Enumerable.Range(0, 2).All(w => k.In(w) == 0 || (Shapes.Confined(p[w], w) && !Outsized(w).Contains(k))))
-                .Select(k => k.In(0) + k.In(1))
+                .Select(k => k.Count)
                 .DefaultIfEmpty(0)
                 .Max();
     }
@@ -1119,27 +1133,77 @@ public static class RateChangeEndpoints
     internal static TimeSpan? HistogramWidth(TimeWindow window, TimeWindow? hole, int maxRows) => HistogramWidth(new Region(window, hole), maxRows);
 
     /// <summary>
-    /// The width of <paramref name="region"/>'s histogram buckets (<see cref="HistogramAsync"/>): the whole seconds (at
-    /// least one) that split its time into the most buckets, up to <see cref="HistogramBuckets"/>, whose rows
+    /// The width of <paramref name="region"/>'s histogram buckets (<see cref="HistogramAsync"/>): the narrowest whole
+    /// seconds (at least one), no narrower than splits its time into <see cref="HistogramBuckets"/>, whose rows
     /// <paramref name="maxRows"/> (<c>Query:MaxRows</c>) holds. A store's buckets are whole seconds from the Unix epoch,
     /// so a piece of the region that starts or ends inside one has a row more: they are counted exactly
-    /// (<see cref="AlignedBuckets"/>), so 60 buckets need at most 64 rows with a hole, 61 without. Null when not even one
-    /// bucket's rows fit (under 4).
+    /// (<see cref="AlignedBuckets"/>), so 60 buckets need at most 64 rows with a hole, 61 without. Under 64, a wider
+    /// width can need more rows than a narrower one (it lines up worse), so every width up to one bucket's (the region's
+    /// time) is tried in turn, a run of them at a time: the rows change only where a piece's first or last bucket does, so
+    /// each step skips to the next width at which one of them changes. That is a step per width, or per change of those
+    /// four buckets when they change less often, whichever is fewer: at most a few thousand from 4 rows up for a window
+    /// near now, and some hundred thousand (tens of milliseconds) at worst, under 4 rows for weeks near the earliest or
+    /// latest time. Null when not even one bucket's rows fit (under 4).
     /// </summary>
     private static TimeSpan? HistogramWidth(Region region, int maxRows)
     {
-        for (var buckets = Math.Min(HistogramBuckets, maxRows); buckets > 0; buckets--)
+        if (maxRows < 1)
         {
-            var perBucket = buckets * TimeSpan.TicksPerSecond;
-            var width = TimeSpan.FromSeconds(Math.Max(1, (region.Ticks + perBucket - 1) / perBucket));
-            if (AlignedBuckets(region.Pieces, width) <= maxRows)
+            return null;
+        }
+
+        var ticks = region.Ticks;
+        // The second (from the epoch) each piece starts in, and the one it ends in: in a width of s seconds, a second x is
+        // in bucket floor(x / s), as a store's buckets are (AlignedBuckets).
+        var bounds = region.Pieces.Where(p => p.From < p.To)
+            .SelectMany(p => new[] { Second(p.From.UtcTicks), Second(p.To.UtcTicks - 1) }).ToArray();
+        // A piece is in at least as many buckets as its length fills, and two pieces share one at most: narrower widths
+        // than this can't fit.
+        var fewest = Math.Min(HistogramBuckets, maxRows + Math.Max(bounds.Length / 2, 1) - 1L) * TimeSpan.TicksPerSecond;
+        var widest = Math.Max(1, CeilingDivide(ticks, TimeSpan.TicksPerSecond));
+        var seconds = Math.Max(1, CeilingDivide(ticks, fewest));
+        while (seconds <= widest)
+        {
+            // The rows at this width (AlignedBuckets: a bucket two pieces share once), and the next width they can change at.
+            var (rows, last, next) = (0L, long.MinValue, long.MaxValue);
+            for (var i = 0; i < bounds.Length; i += 2)
             {
-                return width;
+                var (first, end) = (FloorDivide(bounds[i], seconds), FloorDivide(bounds[i + 1], seconds));
+                rows += Math.Max(0, end - Math.Max(first, last + 1) + 1);
+                last = Math.Max(last, end);
+                next = Math.Min(next, Math.Min(Changes(bounds[i], first), Changes(bounds[i + 1], end)));
             }
+
+            if (rows <= maxRows)
+            {
+                return TimeSpan.FromSeconds(seconds);
+            }
+
+            seconds = next;
         }
 
         return null;
+
+        static long Second(long ticks) => FloorDivide(ticks - DateTimeOffset.UnixEpoch.UtcTicks, TimeSpan.TicksPerSecond);
+
+        // The narrowest width past the one tried at which second x, in bucket q there (floor(x / s)), is in another, if any:
+        // from q > 0, the first s with x / s < q; from q < -1, the first with x / s >= q + 1. Always past the one tried.
+        static long Changes(long x, long q) => q switch
+        {
+            0 or -1 => long.MaxValue,
+            > 0 => (x / q) + 1,
+            _ => CeilingDivide(-x, -(q + 1)),
+        };
     }
+
+    // a / b rounded down, and up, for b > 0.
+    private static long FloorDivide(long a, long b)
+    {
+        var (quotient, remainder) = Math.DivRem(a, b);
+        return remainder < 0 ? quotient - 1 : quotient;
+    }
+
+    private static long CeilingDivide(long a, long b) => (a / b) + (a % b > 0 ? 1 : 0);
 
     /// <summary>
     /// The buckets <paramref name="width"/> wide from the Unix epoch that <paramref name="pieces"/> (in order, apart)
@@ -1158,11 +1222,7 @@ public static class RateChangeEndpoints
         return buckets;
 
         // The bucket holding a tick, rounded down before the epoch too.
-        long Index(long ticks)
-        {
-            var (index, remainder) = Math.DivRem(ticks - DateTimeOffset.UnixEpoch.UtcTicks, width.Ticks);
-            return remainder < 0 ? index - 1 : index;
-        }
+        long Index(long ticks) => FloorDivide(ticks - DateTimeOffset.UnixEpoch.UtcTicks, width.Ticks);
     }
 
     // Events per tick of a region: the rate the other window's buckets are held to.
@@ -2104,14 +2164,17 @@ public static class RateChangeEndpoints
         /// change, which orders as its size does, or, with <paramref name="judged"/> (the regions' events, when the windows
         /// overlap), by the larger of that and the square of its change as judged (each region's events), so a value whose
         /// judged change is large is fetched however little its listed shares moved; ties by events in the spike window,
-        /// then by value, so every store keeps the same ones. No <c>limit</c> of its own: the rows read are the
+        /// then by value, so every store keeps the same ones. A change is worked out as (a·M − b·N) / N / M (a of N
+        /// events against b of M), not a / N − b / M: its numerator is exact while each window's events times the other's
+        /// total are under 2^53, so a change and its opposite (red up as far as blue went down) square to the same number
+        /// and tie, rather than being ordered by rounding. No <c>limit</c> of its own: the rows read are the
         /// aggregation's <see cref="EventAggregation.Limit"/>, one past which the store reads to tell whether there are more.
         /// </summary>
         public AggregateQuery PerValue(Property property, long events, long baselineEvents, Judged? judged, bool labelled)
         {
             var spikeCount = $"sum(if {_inSpike} then 1 else 0)";
             var baselineCount = $"sum(if {_inBaseline} then 1 else 0)";
-            var change = $"({spikeCount} / {Number(events)} - {baselineCount} / {Number(baselineEvents)})";
+            var change = Change(spikeCount, events, baselineCount, baselineEvents);
             var label = labelled ? ", first(@MessageTemplate)" : "";
             var query = TqlParser.ParseAggregate(
                 $"select {spikeCount}, {baselineCount}{_judged}{label} order by {change} * {change} desc");
@@ -2120,7 +2183,7 @@ public static class RateChangeEndpoints
             {
                 // Built from its parts: the whole would be longer than a query's text may be.
                 string InRegion(int w, string count) => regions[w].Hole is null ? count : $"sum(if {InAny(regions[w].Pieces)} then 1 else 0)";
-                var judgedChange = $"({InRegion(0, spikeCount)} / {Number(totals.Events)} - {InRegion(1, baselineCount)} / {Number(totals.BaselineEvents)})";
+                var judgedChange = Change(InRegion(0, spikeCount), totals.Events, InRegion(1, baselineCount), totals.BaselineEvents);
                 var listed = (Operand)order.Key;
                 var asJudged = (Operand)TqlParser.ParseAggregate($"select count(*) order by {judgedChange} * {judgedChange} desc").OrderBy[0].Key;
                 order = order with { Key = new Conditional(new ValueComparison(listed, ComparisonOperator.GreaterThanOrEqual, asJudged, default), listed, asJudged, default) };
@@ -2167,6 +2230,10 @@ public static class RateChangeEndpoints
 
         // A window may have no events: dividing by 1 keeps its counts (all 0) at 0.
         private static string Number(long count) => Math.Max(count, 1).ToString(CultureInfo.InvariantCulture);
+
+        // The change in share of a value on `count` of `events` against `baselineCount` of `baselineEvents` (PerValue).
+        private static string Change(string count, long events, string baselineCount, long baselineEvents) =>
+            $"(({count} * {Number(baselineEvents)} - {baselineCount} * {Number(events)}) / {Number(events)} / {Number(baselineEvents)})";
 
         /// <summary>A condition on <c>@Timestamp</c>: from <paramref name="from"/> (included) to <paramref name="to"/>.</summary>
         public static string In(DateTimeOffset from, DateTimeOffset to) => $"@Timestamp >= '{Text(from)}' and @Timestamp < '{Text(to)}'";
