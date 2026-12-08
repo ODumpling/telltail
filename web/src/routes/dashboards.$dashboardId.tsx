@@ -1,13 +1,22 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { DashboardPage } from '@/components/dashboard-page'
+import { parseFiltersParam, parseVarsParam, type FilterParam, type VarsParam } from '@/lib/dashboard-variables'
 import { parseSignalsParam } from '@/lib/signals'
 import { parseTimeRange, type RangePreset } from '@/lib/time-range'
 
 /**
  * The viewed time range, like Events (`?range=1h` or `?from=&to=`), plus `range=all` for all time. None: the
- * dashboard's saved default. `signals`: selected signal ids (`1,4`) that narrow every panel, as on Events.
+ * dashboard's saved default. `signals`: selected signal ids (`1,4`) that narrow every panel, as on Events. `vars`: the
+ * chosen variable values by name (`[]`: All; none: the default). `filters`: ad-hoc filters as `[property, operator, value]`.
  */
-export type DashboardSearch = { range?: RangePreset | 'all'; from?: string; to?: string; signals?: string }
+export type DashboardSearch = {
+  range?: RangePreset | 'all'
+  from?: string
+  to?: string
+  signals?: string
+  vars?: VarsParam
+  filters?: FilterParam[]
+}
 
 export const Route = createFileRoute('/dashboards/$dashboardId')({
   // Every key is set, even to undefined: the router passes unvalidated raw values through otherwise.
@@ -18,6 +27,8 @@ export const Route = createFileRoute('/dashboards/$dashboardId')({
       from,
       to,
       signals: parseSignalsParam(search.signals),
+      vars: parseVarsParam(search.vars),
+      filters: parseFiltersParam(search.filters),
     }
   },
   component: function DashboardRoute() {

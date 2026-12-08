@@ -456,7 +456,13 @@ export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'ag
  * An aggregate query's result: group keys then aggregates, one row (values in column order) per group.
  * `time` values are ISO instants, `json` values any JSON value; missing values are null.
  */
-export type AggregateResult = { columns: ResultColumn[]; rows: unknown[][]; truncated: boolean }
+export type AggregateResult = {
+  columns: ResultColumn[]
+  rows: unknown[][]
+  truncated: boolean
+  /** With dashboard variables or ad-hoc filters: the query as run, printed back as TQL (their values written in). */
+  query?: string
+}
 
 /**
  * Same rule as the server: `select` followed by a name other than `like`/`ci_contains`/`matches`/`in`/`not` (so `select = 1`
@@ -493,27 +499,55 @@ export const dropsGroups = (query: string) =>
     unquoted(query),
   )
 
-type InvalidQueryProblem = { errors?: { query?: string[] }; position?: number; length?: number }
+type InvalidQueryProblem = { errors?: Record<string, string[] | undefined>; position?: number; length?: number }
 
 /**
- * Runs a TQL `select` (or a `metric` query, which signals don't narrow) over the time range (a relative range is
- * resolved when it runs). Reset it to rerun.
+ * A dashboard's variable values for a query: name → values, null for All (`{{name}}` in the query; see
+ * `QueryVariables` on the server).
+ */
+export type VariableValues = Record<string, string[] | null>
+
+/** Operators of an ad-hoc filter, as TQL writes them (the server's `TqlParser.FilterOperators`). */
+export const filterOperators = ['=', '!=', '<', '<=', '>', '>=', 'like', 'ci_contains', 'matches'] as const
+
+export type FilterOperator = (typeof filterOperators)[number]
+
+/** A dashboard's ad-hoc filter: `property operator value`, ANDed with every event panel's `where` (the value bound, never parsed). */
+export type AdHocFilter = { property: string; operator: FilterOperator; value: string }
+
+/**
+ * Runs a TQL `select` (or a `metric` query, which signals and ad-hoc filters don't narrow) over the time range (a
+ * relative range is resolved when it runs), with a dashboard's `variables` and `filters` when given. Reset it to rerun.
  */
 export const aggregateQuery = ({
   query,
   range = {},
   signals: selected = noSignals,
+  variables,
+  filters: givenFilters = [],
 }: {
   query: string
   range?: TimeRange
   signals?: SelectedSignals
+  variables?: VariableValues
+  filters?: AdHocFilter[]
 }) => {
-  const signals = isMetricQuery(query) ? noSignals : selected
+  const metric = isMetricQuery(query)
+  const signals = metric ? noSignals : selected
+  const filters = metric ? [] : givenFilters
   return queryOptions({
-    queryKey: ['query', { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
+    queryKey: [
+      'query',
+      { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }), ...(variables && { variables }), ...(filters.length > 0 && { filters }) },
+    ],
     queryFn: async (): Promise<AggregateQueryResult> => {
       const bounds = resolveTimeRange(range)
-      return { ...(await runAggregate(query, bounds, signals.ids)), ...bounds, ordered: hasOrderBy(query), partial: dropsGroups(query) }
+      return {
+        ...(await runAggregate(query, bounds, signals.ids, { variables, filters })),
+        ...bounds,
+        ordered: hasOrderBy(query),
+        partial: dropsGroups(query),
+      }
     },
     staleTime: Infinity,
     gcTime: 0,
@@ -521,13 +555,52 @@ export const aggregateQuery = ({
   })
 }
 
-/** `POST /api/query` over concrete bounds; `signals` ids are ANDed with the query's `where` by the server. */
-async function runAggregate(query: string, bounds: { from?: string; to?: string }, signals: number[]): Promise<AggregateResult> {
+/** Most values a query variable offers (the server's `DashboardVariable.MaxOptions`). */
+export const maxVariableOptions = 100
+
+/**
+ * The values a dashboard's query variable offers: its query's first column (text as is, other values as JSON), in row
+ * order, without repeats or nulls, at most `maxVariableOptions`. `variables`: the values of the variables before it.
+ */
+export const variableOptionsQuery = ({ query, range = {}, variables }: { query: string; range?: TimeRange; variables?: VariableValues }) =>
+  queryOptions({
+    queryKey: ['variable-options', { query, ...range, ...(variables && { variables }) }],
+    queryFn: async (): Promise<string[]> => {
+      const result = await runAggregate(query, resolveTimeRange(range), [], { variables, limit: maxVariableOptions })
+      const values: string[] = []
+      for (const row of result.rows) {
+        const value = row[0]
+        if (value === null || value === undefined) continue
+        const text = typeof value === 'string' ? value : isRawJson(value) ? value.rawJSON : typeof value === 'number' || typeof value === 'boolean' ? String(value) : JSON.stringify(value)
+        if (!values.includes(text)) values.push(text)
+      }
+      return values.slice(0, maxVariableOptions)
+    },
+    staleTime: 60_000,
+  })
+
+/**
+ * `POST /api/query` over concrete bounds; `signals` ids are ANDed with the query's `where` by the server, as are
+ * `filters`; `variables` are what its `{{name}}` stand for.
+ */
+async function runAggregate(
+  query: string,
+  bounds: { from?: string; to?: string },
+  signals: number[],
+  { variables, filters = [], limit = aggregateRowLimit }: { variables?: VariableValues; filters?: AdHocFilter[]; limit?: number } = {},
+): Promise<AggregateResult> {
   const response = await fetch('/api/query', {
     method: 'POST',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
     // The most the server returns: charts need every bucket.
-    body: JSON.stringify({ query, ...bounds, limit: aggregateRowLimit, ...(signals.length > 0 && { signals }) }),
+    body: JSON.stringify({
+      query,
+      ...bounds,
+      limit,
+      ...(signals.length > 0 && { signals }),
+      ...(variables && { variables }),
+      ...(filters.length > 0 && { filters }),
+    }),
   })
   if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
   if (response.status === 403) throw new ForbiddenError('/api/query failed: 403')
@@ -537,6 +610,11 @@ async function runAggregate(query: string, bounds: { from?: string; to?: string 
     const problem = (await response.json().catch(() => null)) as InvalidQueryProblem | null
     const message = problem?.errors?.query?.[0]
     if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+    // An ad-hoc filter (filters[0]) or the variables: no place in the query to point at.
+    const filter = Object.entries(problem?.errors ?? {}).find(([key]) => key.startsWith('filters'))
+    const index = /^filters\[(\d+)\]$/.exec(filter?.[0] ?? '')
+    const other = filter?.[1]?.[0] ?? problem?.errors?.variables?.[0]
+    if (other) throw new InvalidFilterError(index && filters[Number(index[1])] ? `Filter ${filterText(filters[Number(index[1])])}: ${other}` : other, 0, 0)
   }
   if (!response.ok) throw new Error(`/api/query failed: ${response.status}`)
   const result = parseJson<AggregateResult>(await response.text())
@@ -2033,8 +2111,44 @@ export type DashboardPanel = {
   options?: PanelOptions | null
 }
 
-/** `timeRange` is the default relative range (`1h`; null = all time); `refreshInterval` is null when off. */
-export type DashboardInput = { title: string; timeRange: RangePreset | null; refreshInterval: string | null; panels: DashboardPanel[] }
+/** How a dashboard variable's value is chosen: typed in, from a fixed list, or from the values a query returns. */
+export type VariableKind = 'text' | 'list' | 'query'
+
+/**
+ * A dashboard variable, named in panel queries as `{{name}}`. `options`: a list's values; `query`: a query variable's
+ * TQL (its first column's values); `multi` and `includeAll` for lists and queries; `default`: the value(s) chosen
+ * when the URL has none (empty: All, or the first value without All).
+ */
+export type DashboardVariable = {
+  name: string
+  label: string | null
+  kind: VariableKind
+  options: string[]
+  query: string | null
+  multi: boolean
+  includeAll: boolean
+  default: string[]
+}
+
+/** Server limits (`DashboardVariable`, `QueryVariables`). */
+export const maxVariables = 20
+export const maxVariableValueLength = 200
+export const maxFilters = 20
+
+/** `app = 'api'`-like text of an ad-hoc filter, for labels and messages. */
+export const filterText = (filter: AdHocFilter) => `${filter.property} ${filter.operator} ${filter.value}`
+
+/**
+ * `timeRange` is the default relative range (`1h`; null = all time); `refreshInterval` is null when off. `variables`
+ * left out of an update keeps the saved ones.
+ */
+export type DashboardInput = {
+  title: string
+  timeRange: RangePreset | null
+  refreshInterval: string | null
+  variables?: DashboardVariable[]
+  panels: DashboardPanel[]
+}
 
 /** `version` goes up on every save; an update sends the one it started from, and a newer save refuses it (409). */
 export type Dashboard = DashboardInput & { id: number; createdAt: string; updatedAt: string; version: number }

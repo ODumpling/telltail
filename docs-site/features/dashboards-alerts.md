@@ -36,7 +36,7 @@ In edit mode, **Variables** adds, orders and removes them. Each has a **name** (
 
 - **Text**: typed in. An empty box is All.
 - **List**: picked from a fixed list of values (up to 100).
-- **Query**: picked from the values a query returns: its first column, up to the first 100 rows, over the dashboard's time range, such as `select count(*) group by @Service order by count(*) desc` (the values come in the query's row order). Its query can name the variables before it, so a `service` list can follow the chosen `env`: `select count(*) where @Environment = {{env}} group by @Service`. It runs like any panel, under the server's [query limits](/reference/configuration#query).
+- **Query**: picked from the values a query returns: its first column, up to the first 100 rows, over the dashboard's time range, such as `select count(*) group by @Service order by count(*) desc` (the values come in the query's row order). Its query can name the variables before it, so a `service` list can follow the chosen `env`: `select count(*) where @Environment = {{env}} group by @Service`. It runs like any panel, under the server's [query limits](/reference/configuration#query). When it fails or returns nothing there is nothing to pick: the default is used, else All, and the control says when it failed. **Refresh** reruns it with the panels.
 
 Lists and query variables can allow **several values** (matching any of them) and offer **All**. A **default** is chosen when a link has no value: text, or one of the values (several when several are allowed); without one, All where it is offered (and for text), else the first value.
 

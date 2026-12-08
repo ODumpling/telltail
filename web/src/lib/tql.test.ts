@@ -46,6 +46,8 @@ describe('tokenize', () => {
     ['length(Tags[?]) > 1', ['name:length', 'open:(', 'name:Tags[?]', 'close:)', 'operator:>', 'number:1']],
     ["$user = 'a' and $KB_2>1", ['builtin:$user', 'operator:=', "string:'a'", 'keyword:and', 'builtin:$KB_2', 'operator:>', 'number:1']],
     ['$ $1 $user.name', ['builtin:$', 'builtin:$', 'number:1', 'builtin:$user', 'error:.', 'name:name']],
+    ['@Service = {{service}} and env in {{ env_2 }}', ['builtin:@Service', 'operator:=', 'variable:{{service}}', 'keyword:and', 'name:env', 'name:in', 'variable:{{ env_2 }}']],
+    ['a = {{1x}} or {b}', ['name:a', 'operator:=', 'error:{{', 'number:1x', 'error:}', 'error:}', 'keyword:or', 'error:{', 'name:b', 'error:}']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
