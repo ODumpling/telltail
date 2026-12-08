@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Text;
@@ -339,65 +340,77 @@ internal sealed class OtlpWire
     }
 
     // Packed varints: one ends at each byte without its high bit, after at most 9 with it (`run`: those at the end of the
-    // bytes before). False at a varint longer than 10 bytes. Read 64 bytes at a time, as a mask of their high bits
-    // (bit i: byte i), without a branch per byte (values of one byte and two mixed at random mispredict one per value).
+    // bytes before). False at a varint longer than 10 bytes. Read 64 bytes at a time, then 16, as a mask of their high
+    // bits (bit i: byte i); fewer than 16 (most short fields) byte by byte. None branches on a byte's high bit (values of
+    // one byte and two mixed at random would mispredict one per value).
     private static bool Varints(ReadOnlySpan<byte> bytes, ref int run, ref long values)
     {
-        Span<byte> last = stackalloc byte[64];
-        while (!bytes.IsEmpty)
+        ref var first = ref MemoryMarshal.GetReference(bytes);
+        var offset = 0;
+        for (; bytes.Length - offset >= 64; offset += 64)
         {
-            var n = Math.Min(64, bytes.Length);
-            if (n < 64)
+            ulong mask = 0;
+            for (var i = 0; i < 4; i++)
             {
-                last.Clear();
-                bytes.CopyTo(last);
+                mask |= (ulong)Vector128.LoadUnsafe(ref first, (nuint)(offset + (16 * i))).ExtractMostSignificantBits() << (16 * i);
             }
 
-            var mask = HighBits(n == 64 ? bytes : last);
-            bytes = bytes[n..];
-            values += n - BitOperations.PopCount(mask);
-
-            // The run the bytes before ended with goes on into these.
-            var leading = BitOperations.TrailingZeroCount(~mask);
-            if (leading >= n)
-            {
-                run += n;
-                if (run >= 10)
-                {
-                    return false;
-                }
-
-                continue;
-            }
-
-            // Bit i of `within`: bytes i to i + 9 all have it.
-            var within = mask;
-            for (var i = 1; i < 10; i++)
-            {
-                within &= mask >> i;
-            }
-
-            if (run + leading >= 10 || within != 0)
+            if (!Block(mask, 64, ref run, ref values))
             {
                 return false;
             }
+        }
 
-            run = BitOperations.LeadingZeroCount(~(mask << (64 - n)));
+        for (; bytes.Length - offset >= 16; offset += 16)
+        {
+            if (!Block(Vector128.LoadUnsafe(ref first, (nuint)offset).ExtractMostSignificantBits(), 16, ref run, ref values))
+            {
+                return false;
+            }
+        }
+
+        foreach (var b in bytes[offset..])
+        {
+            var high = b >> 7;
+            values += high ^ 1;
+            run = (run + 1) & -high;
+            if (run >= 10)
+            {
+                return false;
+            }
         }
 
         return true;
     }
 
-    private static ulong HighBits(ReadOnlySpan<byte> bytes)
+    // `n` bytes (16 or 64) by the mask of their high bits.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Block(ulong mask, int n, ref int run, ref long values)
     {
-        ref var first = ref MemoryMarshal.GetReference(bytes);
-        ulong mask = 0;
-        for (var i = 0; i < 4; i++)
+        values += n - BitOperations.PopCount(mask);
+
+        // The run the bytes before ended with goes on into these.
+        var leading = BitOperations.TrailingZeroCount(~mask);
+        if (leading >= n)
         {
-            mask |= (ulong)Vector128.LoadUnsafe(ref first, (nuint)(16 * i)).ExtractMostSignificantBits() << (16 * i);
+            run += n;
+            return run < 10;
         }
 
-        return mask;
+        // Bit i of `within`: bytes i to i + 9 all have it.
+        var within = mask;
+        for (var i = 1; i < 10; i++)
+        {
+            within &= mask >> i;
+        }
+
+        if (run + leading >= 10 || within != 0)
+        {
+            return false;
+        }
+
+        run = BitOperations.LeadingZeroCount(~(mask << (64 - n)));
+        return true;
     }
 
     // Skips a field as parsing drops an unknown one, but fails on wire types 6 and 7, as parsing used to.

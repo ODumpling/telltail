@@ -382,6 +382,71 @@ public sealed class OtlpParseCostTests
         }
     }
 
+    // Packed varints are read 64 bytes at a time, then 16, then byte by byte: a run of 9 or 10 bytes with the high bit,
+    // at every place in fields of every length around those sizes (and split into segments there), is refused exactly
+    // when parsing refuses it, and the values that read are counted as parsing counts them.
+    [Fact]
+    public void Packed_varints_are_read_as_parsing_reads_them_across_the_sizes_they_are_read_in()
+    {
+        var wire = OtlpWire.For<ExportMetricsServiceRequest>();
+        var empty = Cost<ExportMetricsServiceRequest>(Metrics(Len(10, Len(1, Len(8, Len(2, []))))), OtlpEncoding.Protobuf);
+        for (var length = 1; length <= 150; length++)
+        {
+            for (var start = 0; start < length; start++)
+            {
+                foreach (var run in new[] { 9, 10 })
+                {
+                    var counts = new byte[length];
+                    for (var i = start; i < Math.Min(length, start + run); i++)
+                    {
+                        counts[i] = 0x80;
+                    }
+
+                    var body = Metrics(Len(10, Len(1, Len(8, Len(2, counts)))));
+                    var parsed = ParseMetrics(body);
+                    foreach (var size in new[] { body.Length, 1, 16, 17 })
+                    {
+                        var segments = Segments(body, size);
+                        Assert.True(parsed is not null == Reads(() => wire.Count(segments)), $"{length} bytes, {run} from {start}, in {size}: scanned");
+                        Assert.True(parsed is not null == Reads(() => wire.Cost(segments)), $"{length} bytes, {run} from {start}, in {size}: walked");
+                    }
+
+                    if (parsed is not null)
+                    {
+                        var values = new OtlpParseCost.FieldState();
+                        var array = values.Add(parsed.ResourceMetrics[0].ScopeMetrics[0].Metrics[0].ExponentialHistogram.DataPoints[0].Positive.BucketCounts.Count, 8, bulk: false);
+                        Assert.Equal(empty + array, wire.Cost(new ReadOnlySequence<byte>(body)));
+                    }
+                }
+            }
+        }
+
+        static ExportMetricsServiceRequest? ParseMetrics(byte[] body)
+        {
+            try
+            {
+                return ExportMetricsServiceRequest.Parser.ParseFrom(body);
+            }
+            catch (InvalidProtocolBufferException)
+            {
+                return null;
+            }
+        }
+
+        static bool Reads(Func<long> read)
+        {
+            try
+            {
+                read();
+                return true;
+            }
+            catch (InvalidEventException)
+            {
+                return false;
+            }
+        }
+    }
+
     // Packed values that read are read as parsing reads them: a varint of 10 bytes, whatever its last byte holds; also
     // across the segments of a gRPC message.
     [Fact]
@@ -526,6 +591,64 @@ public sealed class OtlpParseCostTests
         Assert.Equal(("a", "b"), (record.Body.StringValue, record.SeverityText));
         Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(Encoding.UTF8.GetBytes(JsonLogs("""{"x":{"y":"\ud800"}}""")), OtlpEncoding.Json));
         Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>((byte[])[.. "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"x\":[\""u8, 0xFF, .. "\"]}]}]}]}"u8], OtlpEncoding.Json));
+    }
+
+    // Numbers in an OTLP/JSON property its message doesn't have are checked as parsing checked them skipping it: one past
+    // a double's range is malformed, at any depth, and one that reads (however small or long) isn't.
+    [Theory]
+    [InlineData("""{"x":1e400}""", false)]
+    [InlineData("""{"x":-1E+309}""", false)]
+    [InlineData("""{"x":[1,{"y":[2e400]}]}""", false)]
+    [InlineData("""{"body":{"stringValue":"a","x":1e400}}""", false)]
+    [InlineData("""{"x":1e308,"y":[-1e-400,0.1]}""", true)]
+    [InlineData("""{"x":1.0000000000000000000000000000000000000000000000000000000000000000000000000001e308}""", true)]
+    public void Json_numbers_the_message_doesnt_have_are_checked_as_parsing_did(string record, bool reads)
+    {
+        var json = JsonLogs(record);
+        var parses = true;
+        try
+        {
+            new JsonParser(JsonParser.Settings.Default.WithIgnoreUnknownFields(true)).Parse<ExportLogsServiceRequest>(json);
+        }
+        catch (InvalidJsonException)
+        {
+            parses = false;
+        }
+
+        Assert.Equal(reads, parses);
+        var body = Encoding.UTF8.GetBytes(json);
+        if (reads)
+        {
+            OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, int.MaxValue, Expansion);
+        }
+        else
+        {
+            var exception = Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, int.MaxValue, Expansion));
+            Assert.Contains("out of range", exception.Message);
+        }
+    }
+
+    // The JSON parser reads a token's text into a string (and a buffer as large again), however little it holds: a number
+    // of 4 million digits costs that string, as bytes, a number or an enum's name sent as text do, and a string field's
+    // value. Parsing allocates that twice, and the rewritten text (about the body's size, in a stream that doubles).
+    [Theory]
+    [InlineData("""{"body":{"doubleValue":1.#}}""", '0')]
+    [InlineData("""{"timeUnixNano":1.#}""", '0')]
+    [InlineData("""{"body":{"arrayValue":{"values":[{"doubleValue":1.#}]}}}""", '0')]
+    [InlineData("""{"body":{"doubleValue":"1.#"}}""", '0')]
+    [InlineData("""{"severityNumber":"#"}""", 'x')]
+    [InlineData("""{"body":{"bytesValue":"#"}}""", 'A')]
+    [InlineData("""{"body":{"stringValue":"#"}}""", 'x')]
+    public void Long_json_tokens_cost_their_text(string record, char filler)
+    {
+        var json = Encoding.UTF8.GetBytes(JsonLogs(record.Replace("#", new string(filler, 4_000_000))));
+        OtlpPayload.Parse<ExportLogsServiceRequest>(json, OtlpEncoding.Json); // warm-up
+
+        var cost = Cost<ExportLogsServiceRequest>(json, OtlpEncoding.Json);
+        var (_, allocated) = Measure(() => OtlpPayload.Parse<ExportLogsServiceRequest>(json, OtlpEncoding.Json));
+
+        Assert.True(cost >= 2 * (json.Length - 100), $"cost {cost / 1024} KB for {json.Length / 1024} KB.");
+        Assert.True(allocated <= (2 * cost) + (3 * json.Length), $"cost {cost / 1024} KB, allocated {allocated / 1024} KB.");
     }
 
     // A request is costed only when it could pass its budget: when it is larger than the budget over MaxPerByte, or sends

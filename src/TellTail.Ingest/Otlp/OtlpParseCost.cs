@@ -54,6 +54,12 @@ public static class OtlpParseCost
     /// </summary>
     internal const int JsonToken = 48;
 
+    /// <summary>
+    /// The characters of an OTLP/JSON token's text <see cref="JsonToken"/> allows for: a number at its longest
+    /// (<c>-1.7976931348623157E+308</c>).
+    /// </summary>
+    internal const int JsonTokenText = 24;
+
     private const int ObjectHeader = 16;
     private const int ArrayHeader = 24;
 
@@ -120,6 +126,13 @@ public static class OtlpParseCost
 
     /// <summary>A string parsed from <paramref name="utf8Bytes"/> bytes of UTF-8 (at most one character a byte); none when empty.</summary>
     internal static long String(long utf8Bytes) => utf8Bytes <= 0 ? 0 : Align(22 + (2 * utf8Bytes));
+
+    /// <summary>
+    /// The text of an OTLP/JSON token of <paramref name="length"/> bytes past what <see cref="JsonToken"/> allows: the JSON
+    /// parser reads it into a string, a character a byte (and a buffer as large again, short-lived), so a long number takes
+    /// twice its length however little it holds. (A string field's value is that string: <see cref="String"/> counts it.)
+    /// </summary>
+    internal static long JsonText(long length) => 2 * Math.Max(0, length - JsonTokenText);
 
     /// <summary>
     /// A byte string of <paramref name="length"/> bytes read from protobuf: its object and array, even when empty. (From

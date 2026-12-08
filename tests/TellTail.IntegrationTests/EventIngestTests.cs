@@ -165,6 +165,24 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
         Assert.Equal(expected, response.StatusCode);
     }
 
+    // A charset that isn't a known encoding, empty included, is 415 naming it (it was a 500).
+    [Theory]
+    [InlineData("bogus")]
+    [InlineData("\"bogus\"")]
+    [InlineData("\"\"")]
+    [InlineData("")]
+    public async Task Json_ingest_refuses_an_unknown_charset(string charset)
+    {
+        var content = new ByteArrayContent("[{\"message\":\"x\"}]"u8.ToArray());
+        Assert.True(content.Headers.TryAddWithoutValidation("Content-Type", $"application/json; charset={charset}"));
+
+        var response = await _client.PostAsync("/api/ingest/json", content, Ct);
+
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Contains($"charset '{charset.Trim('"')}'", problem.GetProperty("title").GetString());
+    }
+
     private Task<HttpResponseMessage> PostJson(string json) =>
         _client.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
 

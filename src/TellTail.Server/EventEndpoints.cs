@@ -25,7 +25,7 @@ public static class EventEndpoints
 
     /// <summary>
     /// Accepts a JSON array of events; all or none are stored (minus those below the key's minimum level). 415 for a body
-    /// that isn't JSON, 400 for an empty or malformed one, 413 over the request body limit (a public key's cap, or the
+    /// that isn't JSON or whose charset isn't a known encoding, 400 for an empty or malformed one, 413 over the request body limit (a public key's cap, or the
     /// server's) or with more events than the ingest queue holds (counted on the body, before any is built).
     /// </summary>
     private static async Task<IResult> IngestJson(HttpContext http, CancellationToken cancellationToken)
@@ -37,6 +37,12 @@ public static class EventEndpoints
             return TypedResults.StatusCode(StatusCodes.Status415UnsupportedMediaType);
         }
 
+        if (!TryGetEncoding(http.Request, out var encoding, out var charset))
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status415UnsupportedMediaType, title: $"The request's charset '{charset}' is not a known encoding.");
+        }
+
         var maxRows = http.MaxIngestRows();
         JsonElement body;
         byte[]? buffer = null;
@@ -46,7 +52,7 @@ public static class EventEndpoints
             // what it reads, so a body of many tiny items over the limit is refused without building one.
             var options = JsonSerializerOptionsFor(http);
             int length;
-            (buffer, length) = await ReadBodyAsync(http.Request, cancellationToken);
+            (buffer, length) = await ReadBodyAsync(http.Request, encoding, cancellationToken);
             var json = buffer.AsMemory(0, length);
             json = json.Span.StartsWith(Utf8Bom) ? json[Utf8Bom.Length..] : json; // as the serializer reads a stream
             switch (JsonItems.Count(json.Span, JsonItems.ReaderOptions(options)))
@@ -111,29 +117,39 @@ public static class EventEndpoints
             ?? JsonSerializerOptions.Web;
 
     /// <summary>
-    /// The body, whole, in a buffer for the caller to return (<see cref="ReturnBody"/>), as UTF-8: another charset is transcoded, as
-    /// <c>ReadFromJsonAsync</c> reads it. The request body limit (a public key's cap, or the server's) bounds it.
+    /// The encoding of the request's <c>charset</c>, as <c>ReadFromJsonAsync</c> reads it (null: UTF-8, or none given);
+    /// false, with the charset, when it isn't a known encoding (an empty one included).
     /// </summary>
-    /// <exception cref="InvalidOperationException">The charset isn't a known encoding.</exception>
-    private static async Task<(byte[] Buffer, int Length)> ReadBodyAsync(HttpRequest request, CancellationToken cancellationToken)
+    private static bool TryGetEncoding(HttpRequest request, out System.Text.Encoding? encoding, out string? charset)
     {
         // A quoted charset (charset="utf-8") is the same charset.
-        var charset = Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(request.ContentType, out var mediaType)
+        var value = Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(request.ContentType, out var mediaType)
             ? Microsoft.Net.Http.Headers.HeaderUtilities.RemoveQuotes(mediaType.Charset)
             : default;
-        System.Text.Encoding? encoding = null;
-        if (charset.HasValue && !charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase))
+        (encoding, charset) = (null, value.Value);
+        if (!value.HasValue || value.Equals("utf-8", StringComparison.OrdinalIgnoreCase))
         {
-            try
-            {
-                encoding = System.Text.Encoding.GetEncoding(charset.Value!);
-            }
-            catch (ArgumentException ex)
-            {
-                throw new InvalidOperationException($"Unable to read the request as JSON because the request content type charset '{charset}' is not a known encoding.", ex);
-            }
+            return true;
         }
 
+        try
+        {
+            encoding = System.Text.Encoding.GetEncoding(value.Value!);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The body, whole, in a buffer for the caller to return (<see cref="ReturnBody"/>), as UTF-8: another
+    /// <paramref name="encoding"/> is transcoded, as <c>ReadFromJsonAsync</c> reads it. The request body limit (a public
+    /// key's cap, or the server's) bounds it.
+    /// </summary>
+    private static async Task<(byte[] Buffer, int Length)> ReadBodyAsync(HttpRequest request, System.Text.Encoding? encoding, CancellationToken cancellationToken)
+    {
         var body = encoding is null || encoding.CodePage == System.Text.Encoding.UTF8.CodePage
             ? request.Body
             : System.Text.Encoding.CreateTranscodingStream(request.Body, encoding, System.Text.Encoding.UTF8, leaveOpen: true);

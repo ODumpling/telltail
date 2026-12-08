@@ -309,7 +309,8 @@ public static class OtlpPayload
         }
     }
 
-    // Reads past a property and its value, checking their text as it would be written (WriteUtf8).
+    // Reads past a property and its value, checking them as parsing would skip them: text as it would be written
+    // (WriteUtf8), and numbers within a double's range.
     private static void Skip(ref Utf8JsonReader reader)
     {
         WriteUtf8(ref reader, null, propertyName: true);
@@ -320,6 +321,10 @@ public static class OtlpPayload
             if (reader.TokenType is JsonTokenType.String or JsonTokenType.PropertyName)
             {
                 WriteUtf8(ref reader, null, propertyName: false);
+            }
+            else if (reader.TokenType == JsonTokenType.Number && !(reader.TryGetDouble(out var number) && double.IsFinite(number)))
+            {
+                throw new FormatException("Numeric value out of range.");
             }
 
             // Past a value at the property's depth, or at the end of the object or array that began there.
@@ -469,7 +474,7 @@ public static class OtlpPayload
 
             if (_costed && !OverBudget)
             {
-                Add(OtlpParseCost.JsonToken);
+                Add(OtlpParseCost.JsonToken + OtlpParseCost.JsonText(reader.ValueSpan.Length));
             }
 
             return true;
@@ -525,17 +530,23 @@ public static class OtlpPayload
                     cost += message.Size;
                     break;
                 case JsonTokenType.String:
-                    // Escaped, its text is longer than it reads; bytes are hex or base64, at most 3 bytes for 4 characters,
-                    // and none when empty.
+                    // Escaped, its text is longer than it reads; bytes are hex (parsed as base64, 4 characters for 3 bytes)
+                    // or base64, at most 3 bytes for 4 characters, and none when empty. Text that isn't a string field's
+                    // value (bytes, a number or an enum's name) is read into a string besides.
                     var length = reader.ValueSpan.Length;
                     cost += field?.Kind switch
                     {
                         FieldType.String => OtlpParseCost.String(length),
-                        FieldType.Bytes => length == 0 ? 0 : OtlpParseCost.Bytes(((3L * length) + 3) / 4),
-                        _ => field is { Boxed: true } ? OtlpParseCost.Box : 0,
+                        FieldType.Bytes when length == 0 => 0,
+                        FieldType.Bytes => OtlpParseCost.Bytes(((3L * length) + 3) / 4)
+                            + OtlpParseCost.JsonText(field.HexId ? 4 * (((length / 2) + 2) / 3) : length),
+                        _ => (field is { Boxed: true } ? OtlpParseCost.Box : 0) + OtlpParseCost.JsonText(length),
                     };
                     break;
-                case JsonTokenType.Number or JsonTokenType.True or JsonTokenType.False:
+                case JsonTokenType.Number:
+                    cost += (field is { Boxed: true } ? OtlpParseCost.Box : 0) + OtlpParseCost.JsonText(reader.ValueSpan.Length);
+                    break;
+                case JsonTokenType.True or JsonTokenType.False:
                     cost += field is { Boxed: true } ? OtlpParseCost.Box : 0;
                     break;
             }
