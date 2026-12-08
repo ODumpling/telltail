@@ -20,7 +20,7 @@ internal static class ClickHouseQueryLog
     private static readonly Lock Summary = new();
     private static bool _headed;
 
-    /// <summary>The server's time (microseconds since the epoch), to pass to <see cref="ReportAsync"/> after the search.</summary>
+    /// <summary>The server's time (microseconds since the epoch), to pass to <see cref="ReportAsync"/>, <see cref="ReportServiceMapAsync"/> or <see cref="SpillsAsync"/> after the queries.</summary>
     public static async Task<long> NowAsync(Dataset data, CancellationToken cancellationToken)
     {
         using var client = Client(data);
