@@ -97,9 +97,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServicePerformanceSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServicePerformanceSpillBytes = 1;
-            clickHouse.TwoLevelAggregation = true;
+            clickHouse.ForceTwoLevelAggregation = true;
             try
             {
                 Assert.Equal(
@@ -109,14 +110,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             finally
             {
                 clickHouse.ServicePerformanceSpillBytes = spillBytes;
-                clickHouse.TwoLevelAggregation = false;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
             }
 
-            // The rerun spilled (it compares results only, so it would pass with nothing spilled): each of its queries
-            // wrote aggregation parts to disk.
-            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, Ct);
-            Assert.NotEmpty(spills);
-            Assert.All(spills, s => Assert.True(s.AggregationParts > 0, s.ToString()));
+            // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query wrote
+            // aggregation parts to disk.
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, expected: 1, Ct));
+            Assert.True(spill.AggregationParts > 0, spill.ToString());
         }
     }
 
@@ -200,9 +200,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServicePerformanceSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServicePerformanceSpillBytes = 1;
-            clickHouse.TwoLevelAggregation = true;
+            clickHouse.ForceTwoLevelAggregation = true;
             try
             {
                 Assert.Equal(JsonSerializer.Serialize(cut), JsonSerializer.Serialize(await operations("GET /legacy", "limit=2&")));
@@ -210,14 +211,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             finally
             {
                 clickHouse.ServicePerformanceSpillBytes = spillBytes;
-                clickHouse.TwoLevelAggregation = false;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
             }
 
-            // The rerun spilled (it compares results only, so it would pass with nothing spilled): each of its queries
-            // wrote aggregation parts to disk.
-            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, Ct);
-            Assert.NotEmpty(spills);
-            Assert.All(spills, s => Assert.True(s.AggregationParts > 0, s.ToString()));
+            // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query wrote
+            // aggregation parts to disk.
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, expected: 1, Ct));
+            Assert.True(spill.AggregationParts > 0, spill.ToString());
         }
     }
 

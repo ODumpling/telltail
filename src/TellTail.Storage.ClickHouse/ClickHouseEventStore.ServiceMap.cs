@@ -24,12 +24,12 @@ public sealed partial class ClickHouseEventStore
     /// Tests: makes the service map's and service performance's aggregations two-level whatever their size. ClickHouse
     /// spills only a two-level aggregation, which a few spans never become, so the spill settings alone don't spill them.
     /// </summary>
-    internal bool TwoLevelAggregation { get; set; }
+    internal bool ForceTwoLevelAggregation { get; set; }
 
-    // The settings that make an aggregation two-level from its first key when TwoLevelAggregation is set.
+    // The settings that make an aggregation two-level from its first key when ForceTwoLevelAggregation is set.
     private void AddTwoLevelAggregation(Dictionary<string, object> settings)
     {
-        if (TwoLevelAggregation)
+        if (ForceTwoLevelAggregation)
         {
             settings["group_by_two_level_threshold"] = 1;
             settings["group_by_two_level_threshold_bytes"] = 1;

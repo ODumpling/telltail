@@ -60,13 +60,15 @@ public abstract partial class StorageConformanceTests<TBackend>
         var checkout = map.Nodes[0].Stats!;
         Assert.Equal((60e6, 114e6), (checkout.P50Ns, checkout.P95Ns), new TupleTolerance(1));
 
-        // ClickHouse: the same map when the aggregations spill to disk (the window's sort is set to, but a few spans don't make it).
+        // ClickHouse: the same map when the aggregations spill to disk (the window's sort is asked to as well, but
+        // didn't write to disk on CI at 1 byte, so only its setting is checked).
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServiceMapSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServiceMapSpillBytes = 1;
-            clickHouse.TwoLevelAggregation = true;
+            clickHouse.ForceTwoLevelAggregation = true;
             try
             {
                 Assert.Equal(JsonSerializer.Serialize(map), JsonSerializer.Serialize(await ServiceMapAsync(data, MapRange)));
@@ -74,14 +76,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             finally
             {
                 clickHouse.ServiceMapSpillBytes = spillBytes;
-                clickHouse.TwoLevelAggregation = false;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
             }
 
-            // The rerun spilled (it compares results only, so it would pass with nothing spilled): its query set both
-            // settings and wrote aggregation parts to disk. The sort is too small to spill, whatever its setting.
-            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, Ct);
-            Assert.NotEmpty(spills);
-            Assert.All(spills, s => Assert.True(s.SortSetting && s.AggregationParts > 0, s.ToString()));
+            // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query set both
+            // settings and wrote aggregation parts to disk.
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, expected: 1, Ct));
+            Assert.True(spill.SortSetting && spill.AggregationParts > 0, spill.ToString());
 
             await ClickHouseQueryLog.ReportServiceMapAsync(data, since, "the conformance map, then spilling", Ct);
         }

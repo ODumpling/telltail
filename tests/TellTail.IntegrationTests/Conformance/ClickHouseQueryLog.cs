@@ -94,14 +94,15 @@ internal static class ClickHouseQueryLog
     /// The queries that finished on <paramref name="data"/> since <paramref name="since"/> with
     /// <c>max_bytes_before_external_group_by</c> at 1 (a spill rerun's), from system.query_log; asserted by the spill
     /// reruns, which compare results only and so would pass with the settings dropped or nothing spilled. Read again for
-    /// up to 10 seconds while there are none, since ClickHouse may answer a query before it queues its log row.
+    /// up to 10 seconds while there are fewer than <paramref name="expected"/>, since ClickHouse may answer a query
+    /// before it queues its log row.
     /// </summary>
-    public static async Task<IReadOnlyList<Spill>> SpillsAsync(Dataset data, long since, CancellationToken cancellationToken)
+    public static async Task<IReadOnlyList<Spill>> SpillsAsync(Dataset data, long since, int expected, CancellationToken cancellationToken)
     {
         using var client = Client(data);
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("since", since);
-        var deadline = DateTime.UtcNow.AddSeconds(10);
+        var waited = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
             await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
@@ -126,7 +127,7 @@ internal static class ClickHouseQueryLog
                 }
             }
 
-            if (spills.Count > 0 || DateTime.UtcNow >= deadline)
+            if (spills.Count >= expected || waited.Elapsed >= TimeSpan.FromSeconds(10))
             {
                 return spills;
             }
