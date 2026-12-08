@@ -13,6 +13,9 @@ public static partial class QueryLimits
     public const string TimeoutCode = "query_timeout";
     public const string RangeCode = "range_too_large";
 
+    /// <summary>503: a rate change analysis waited too long for its turn (<see cref="RateChangeGate"/>).</summary>
+    public const string BusyCode = "busy";
+
     internal static void AddQueryLimits(this IHostApplicationBuilder builder) =>
         builder.Services.AddOptions<QueryLimitOptions>().BindConfiguration(QueryLimitOptions.SectionName)
             .Validate(o => o.MaxRows > 0, "Query:MaxRows must be at least 1.")

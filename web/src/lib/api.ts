@@ -1,6 +1,7 @@
 import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query'
 import { bucketCount, bucketFor, extentBucket, histogramExtent, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
 import { isRawJson, parseJson, type RawJson } from '@/lib/json'
+import type { RateChangeResult, TimeWindow } from '@/lib/rate-change'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
@@ -31,7 +32,7 @@ export class QueryLimitError extends Error {
 async function queryLimitError(response: Response): Promise<QueryLimitError | null> {
   if (response.status !== 400 && response.status !== 503) return null
   const problem = (await response.clone().json().catch(() => null)) as { code?: string; detail?: string } | null
-  return problem?.code === 'query_timeout' || problem?.code === 'range_too_large'
+  return problem?.code === 'query_timeout' || problem?.code === 'range_too_large' || problem?.code === 'busy'
     ? new QueryLimitError(problem.detail ?? 'The server stopped the query.', problem.code)
     : null
 }
@@ -43,8 +44,8 @@ export const queryErrorMessage = (error: Error | null, fallback: string) => (err
 const csrfHeaders = { 'X-TellTail-Csrf': '1' }
 
 /** GET returning the response body as text; throws the typed errors below for failures. */
-async function getText(path: string): Promise<string> {
-  const response = await fetch(path, { headers: { Accept: 'application/json' } })
+async function getText(path: string, signal?: AbortSignal): Promise<string> {
+  const response = await fetch(path, { headers: { Accept: 'application/json' }, signal })
   if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
   if (response.status === 404) throw new NotFoundError(`${path} failed: 404`)
@@ -734,6 +735,35 @@ export const eventHistogramQuery = ({
     },
     staleTime: Infinity,
     gcTime: 0,
+  })
+
+/**
+ * The property values whose share of the events matching `filter` (and `signals`) changed most from the `baseline`
+ * window to the `spike` window (`GET /api/events/rate-change`), the largest change first.
+ */
+export const rateChangeQuery = ({
+  filter,
+  signals = noSignals,
+  spike,
+  baseline,
+}: {
+  filter: string
+  signals?: SelectedSignals
+  spike: TimeWindow
+  baseline: TimeWindow
+}) =>
+  queryOptions({
+    queryKey: ['rate-change', { filter, spike, baseline, ...(signals.ids.length > 0 && { signals: signals.key }) }],
+    // Cancelled (and the server stops) when the windows change or the panel closes.
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams({ from: spike.from, to: spike.to, baselineFrom: baseline.from, baselineTo: baseline.to })
+      if (filter.trim()) params.set('filter', filter)
+      if (signals.ids.length > 0) params.set('signals', signals.ids.join(','))
+      return parseJson<RateChangeResult>(await getText(`/api/events/rate-change?${params}`, signal))
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+    structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
 
 export const logLevels = ['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal'] as const

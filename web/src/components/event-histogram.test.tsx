@@ -7,27 +7,48 @@ import type { AggregateResult, LogEvent } from '@/lib/api'
 type Options = {
   series: { label?: string; value?: (u: unknown, v: number | null, si: number, idx: number | null) => string }[]
   hooks: { setSelect: ((u: unknown) => void)[] }
+  scales: { x: { range: [number, number] } }
 }
 
-// uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead.
-// Each with its overlay (the plot area that takes clicks), cursor and y scale (pixels from the top are 100 - v), to click.
-type Plot = { options: Options; data: number[][]; over: HTMLElement; cursor: { idx: number | null; top: number | null } }
+type Select = { left: number; top: number; width: number; height: number }
+
+// uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead, and the selection box it is
+// told to show over a plot area 600 pixels wide (the x scale's range across it). Each with its overlay (the plot area
+// that takes clicks, 600 by 120), cursor and y scale (pixels from the top are 100 - v), to click.
+type Cursor = { idx: number | null; top: number | null }
+type Plot = { options: Options; data: number[][]; over: HTMLElement; cursor: Cursor; select: () => Select }
 const plots = vi.hoisted(() => [] as Plot[])
 vi.mock('uplot', () => ({
   default: Object.assign(
     class {
-      options: Options
-      data: number[][]
       over: HTMLElement
-      cursor: Plot['cursor'] = { idx: null, top: null }
+      select: Select = { left: 0, top: 0, width: 0, height: 0 }
+      cursor: Cursor = { idx: null, top: null }
+      options: Options
       constructor(options: Options, data: number[][], element: HTMLElement) {
         this.options = options
-        this.data = data
-        this.over = element.appendChild(document.createElement('div'))
-        plots.push(this)
+        this.over = Object.defineProperties(element.appendChild(document.createElement('div')), {
+          clientWidth: { value: 600 },
+          clientHeight: { value: 120 },
+        })
+        const plot = { options, data, over: this.over, select: () => this.select } as Plot
+        Object.defineProperty(plot, 'cursor', {
+          get: () => this.cursor,
+          set: (cursor: Cursor) => {
+            this.cursor = cursor
+          },
+        })
+        plots.push(plot)
       }
       posToVal(top: number) {
         return 100 - top
+      }
+      valToPos(value: number) {
+        const [start, end] = this.options.scales.x.range
+        return ((value - start) / (end - start)) * this.over.clientWidth
+      }
+      setSelect(select: Select) {
+        this.select = select
       }
       setSize() {}
       destroy() {}
@@ -109,6 +130,20 @@ function stubApi(query: (body: QueryBody) => Response) {
         const body = JSON.parse(String(init?.body)) as QueryBody
         queries.push(body)
         return query(body)
+      }
+      if (url.startsWith('/api/events/rate-change')) {
+        const params = new URL(url, 'http://x').searchParams
+        return Response.json({
+          from: params.get('from'),
+          to: params.get('to'),
+          baselineFrom: params.get('from'),
+          baselineTo: params.get('to'),
+          events: 0,
+          baselineEvents: 0,
+          properties: 0,
+          changes: [],
+          truncated: false,
+        })
       }
       if (url.startsWith('/api/events')) {
         searches.push(new URL(url, 'http://x').searchParams)
@@ -243,6 +278,43 @@ describe('Event histogram', () => {
         to: '2026-12-03T09:30:30.000Z',
       }),
     )
+  })
+
+  it('while comparing, marks the dragged spike on the chart and clears it when comparing stops', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 1]])))
+    renderApp('/events?range=1h')
+    await waitFor(() => expect(plots).toHaveLength(1))
+    // Before comparing (and before the plot has a spike) nothing is marked.
+    expect(plots[0].select().width).toBe(0)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const [start, end] = plots[0].options.scales.x.range
+    plots[0].options.hooks.setSelect[0]({
+      select: { left: 150, width: 300 },
+      posToVal: (px: number) => start + ((end - start) * px) / 600,
+      setSelect: () => {},
+    })
+
+    // The spike, as the chart's scale puts it: a quarter to three quarters across.
+    await waitFor(() => expect(plots[0].select()).toEqual({ left: 150, top: 0, width: 300, height: 120 }))
+    await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    await waitFor(() => expect(plots[0].select().width).toBe(0))
+  })
+
+  it('while comparing, a click on a bar does nothing (the pointer picks spans)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 3]])))
+    const { router } = renderApp('/events?range=1h')
+    await waitFor(() => expect(plots).toHaveLength(1))
+    await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    expect(await screen.findByText(/Drag across a spike/)).toBeInTheDocument()
+
+    plots[0].cursor = { idx: 0, top: 99 }
+    fireEvent.click(plots[0].over)
+    expect(router.state.location.search).toEqual({ range: '1h' })
   })
 
   it('over all time, sizes the buckets to the days with data first (not stretched to now)', async () => {

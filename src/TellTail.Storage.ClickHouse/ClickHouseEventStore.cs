@@ -154,6 +154,18 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(aggregation.From, aggregation.To, parameters, "timestamp");
+        if (aggregation.Ranges is { } ranges)
+        {
+            // Each range as bounds of its own, so the primary key and partitions prune by them.
+            conditions.Add(ranges.Count == 0 ? "false" : "(" + string.Join(" OR ", ranges.Select((range, i) =>
+            {
+                parameters.AddParameter($"range_from_{i}", Microseconds(range.From));
+                parameters.AddParameter($"range_to_{i}", Microseconds(range.To));
+                return $"(timestamp >= {ClickHouseDialect.Bound($"{{range_from_{i}:DateTime64(9, 'UTC')}}", range.From)}"
+                    + $" AND timestamp < {ClickHouseDialect.Bound($"{{range_to_{i}:DateTime64(9, 'UTC')}}", range.To)})";
+            })) + ")");
+        }
+
         var statement = SqlTranslator.TranslateAggregate(aggregation.Query, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}", now: aggregation.Now);
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.RowsToRead);

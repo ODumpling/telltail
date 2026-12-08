@@ -90,6 +90,7 @@ public sealed partial class DuckDbEventStore
         );
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS format INTEGER;
         UPDATE profile_segments SET format = 1 WHERE format IS NULL;
+        ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS stack_bytes BIGINT;
         """;
 
     /// <summary>
@@ -117,6 +118,13 @@ public sealed partial class DuckDbEventStore
                 ? Columns
                 : string.Join(", ", ColumnList.Select(c => Added.FirstOrDefault(a => a.Name == c && a.Since > format) is { Name: not null } a ? $"NULL::{a.Type} AS {c}" : c));
 
+        /// <summary>
+        /// The aggregate its catalog's <c>stack_bytes</c> records (profile samples: their stacks' sizes summed), or <c>null</c>
+        /// when the catalog has no such column. A segment cataloged before the column existed has it NULL until a compaction
+        /// pass reads it from the file (<see cref="BackfillStackBytesAsync"/>).
+        /// </summary>
+        public string? StackBytes { get; init; }
+
         private IEnumerable<string> ColumnList => Columns.Split(", ");
     }
 
@@ -138,7 +146,10 @@ public sealed partial class DuckDbEventStore
         new("metric_points", MetricSegmentsFolder, "metric_segments", MetricColumns, "timestamp", "name, series_id, timestamp", "[]::VARCHAR[]");
 
     private static readonly Signal ProfileSignal =
-        new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp", "[]::VARCHAR[]");
+        new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp", "[]::VARCHAR[]")
+        {
+            StackBytes = "coalesce(sum(stack_size), 0)::BIGINT",
+        };
 
     private static readonly Signal[] Signals = [EventSignal, SpanSignal, MetricSignal, ProfileSignal];
 
@@ -247,7 +258,7 @@ public sealed partial class DuckDbEventStore
         DuckDBConnection connection, Signal signal, Guid? id, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT {SegmentColumns}, archive_key, expiry_checked_at, expiry_policy FROM {signal.Catalog}"
+        command.CommandText = $"SELECT {SegmentColumns}, archive_key, expiry_checked_at, expiry_policy, {(signal.StackBytes is null ? "NULL::BIGINT" : "stack_bytes")} FROM {signal.Catalog}"
             + (id is null ? "" : " WHERE id = $id")
             + " ORDER BY max_ts DESC, id DESC";
         if (id is not null)
@@ -276,6 +287,7 @@ public sealed partial class DuckDbEventStore
             {
                 ExpiryCheckedAt = reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
                 ExpiryPolicy = GetNullableString(reader, 14),
+                StackBytes = reader.IsDBNull(15) ? null : reader.GetInt64(15),
             });
         }
 
@@ -398,12 +410,19 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Segments that may hold matches for <paramref name="search"/> in its order: newest first by <c>max_ts</c>, oldest
-    /// first by <c>min_ts</c>.
+    /// first by <c>min_ts</c>. With <paramref name="ranges"/>, only those overlapping one of them too.
     /// </summary>
     private static async Task<List<SegmentFile>> ListSegmentsToSearchAsync(
-        DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken, string catalog = "segments")
+        DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken, string catalog = "segments",
+        IReadOnlyList<TimeWindow>? ranges = null)
     {
-        var where = new List<string>(3);
+        await using var command = connection.CreateCommand();
+        var where = new List<string>(4);
+        if (ranges is not null)
+        {
+            where.Add(RangesCondition(command, ranges, "max_ts", "min_ts"));
+        }
+
         if (search.From is not null)
         {
             where.Add("max_ts >= $from");
@@ -414,7 +433,6 @@ public sealed partial class DuckDbEventStore
             where.Add("min_ts < $to");
         }
 
-        await using var command = connection.CreateCommand();
         if (catalog == EventSignal.Catalog && IdSought(search.Filter) is { } id)
         {
             // Archived segments record their id range (DuckDbEventStore.Archive.cs): an event lookup skips the rest unread.
@@ -474,6 +492,29 @@ public sealed partial class DuckDbEventStore
             .Select(g =>
                 $"SELECT {signal.ReadColumns(g.Key)}{extra}{(filename ? ", filename" : "")} " +
                 $"FROM read_parquet([{string.Join(", ", g.Select(f => Literal(FullPath(f.Path))))}]{(filename ? ", filename = true" : "")})")) + ")";
+
+    /// <summary>
+    /// A condition that holds where <paramref name="end"/> reaches one of <paramref name="ranges"/>' starts and
+    /// <paramref name="start"/> is before its end (for rows, both the timestamp), with their bounds added to
+    /// <paramref name="command"/> (<c>$range_from_i</c>, <c>$range_to_i</c>); false with none.
+    /// </summary>
+    private static string RangesCondition(DuckDBCommand command, IReadOnlyList<TimeWindow> ranges, string end, string start)
+    {
+        if (ranges.Count == 0)
+        {
+            return "false";
+        }
+
+        var conditions = new string[ranges.Count];
+        for (var i = 0; i < ranges.Count; i++)
+        {
+            conditions[i] = $"({end} >= $range_from_{i} AND {start} < $range_to_{i})";
+            command.Parameters.Add(new DuckDBParameter($"range_from_{i}", ranges[i].From));
+            command.Parameters.Add(new DuckDBParameter($"range_to_{i}", ranges[i].To));
+        }
+
+        return "(" + string.Join(" OR ", conditions) + ")";
+    }
 
     private static void AddTimeParameters(DuckDBCommand command, DateTimeOffset? from, DateTimeOffset? to)
     {
