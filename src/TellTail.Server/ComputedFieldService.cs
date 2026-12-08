@@ -326,7 +326,7 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
             var variables = DashboardService.Variables(dashboard.Variables);
             foreach (var panel in dashboard.Panels.Where(p => Names(p.Query)))
             {
-                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => DashboardService.ParseQuery(panel.Query, computed, variables)));
+                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => DashboardService.ParseQuery(panel.Query, computed, variables, dashboard.Variables)));
             }
 
             for (var i = 0; i < dashboard.Variables.Count; i++)
@@ -335,8 +335,9 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
                 if (variable.Query is { } query && Names(query))
                 {
                     // Its query may use the variables before it.
-                    var earlier = DashboardService.Variables(dashboard.Variables.Take(i));
-                    uses.Add(($"dashboard “{dashboard.Title}” variable {variable.Name}", computed => DashboardService.ParseQuery(query, computed, earlier)));
+                    var before = dashboard.Variables.Take(i).ToList();
+                    var earlier = DashboardService.Variables(before);
+                    uses.Add(($"dashboard “{dashboard.Title}” variable {variable.Name}", computed => DashboardService.ParseQuery(query, computed, earlier, before)));
                 }
             }
         }

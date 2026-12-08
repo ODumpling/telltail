@@ -87,17 +87,18 @@ public sealed class VariableTests
     }
 
     // An if left with no condition is its then value; where TQL doesn't take that value on its own (sum(1)), or it is
-    // null, the if stays with a condition that is always true: it runs (true in SQL), but doesn't print as TQL.
+    // null, the if stays with a condition that is always true: it runs (true in SQL), and prints with the variable (so
+    // it doesn't parse without the variables).
     [Theory]
-    [InlineData("select sum(if @Service = {{v}} then 1 else 0)", "select sum(if (1 = 1) then 1 else 0)")]
-    [InlineData("select count(*), sum(if @Service = {{v}} then 1 else 0)", "select count(*), sum(if (1 = 1) then 1 else 0)")]
-    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b'", "select count(*) group by if (1 = 1) then 'a' else 'b'")]
-    [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) > 5", "select count(*) where ((if (1 = 1) then 1 else 0) > 5)")]
-    [InlineData("select count(if @Service = {{v}} then null else 'a')", "select count(if (1 = 1) then null else 'a')")]
-    [InlineData("select count(*) group by if @Service = {{v}} then null else 'a'", "select count(*) group by if (1 = 1) then null else 'a'")]
-    [InlineData("select count(*) where (if @Service = {{v}} then null else 'a') = 'a'", "select count(*) where ((if (1 = 1) then null else 'a') = 'a')")]
-    [InlineData("select sum(if @Service = {{v}} then null else 0)", "select sum(if (1 = 1) then null else 0)")]
-    [InlineData("select count(*) where (if @Service = {{v}} then Tag else Items[?]) = 1", "select count(*) where ((if (1 = 1) then Tag else Items[?]) = 1)")]
+    [InlineData("select sum(if @Service = {{v}} then 1 else 0)", "select sum(if (@Service = {{v}}) then 1 else 0)")]
+    [InlineData("select count(*), sum(if @Service = {{v}} then 1 else 0)", "select count(*), sum(if (@Service = {{v}}) then 1 else 0)")]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b'", "select count(*) group by if (@Service = {{v}}) then 'a' else 'b'")]
+    [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) > 5", "select count(*) where ((if (@Service = {{v}}) then 1 else 0) > 5)")]
+    [InlineData("select count(if @Service = {{v}} then null else 'a')", "select count(if (@Service = {{v}}) then null else 'a')")]
+    [InlineData("select count(*) group by if @Service = {{v}} then null else 'a'", "select count(*) group by if (@Service = {{v}}) then null else 'a'")]
+    [InlineData("select count(*) where (if @Service = {{v}} then null else 'a') = 'a'", "select count(*) where ((if (@Service = {{v}}) then null else 'a') = 'a')")]
+    [InlineData("select sum(if @Service = {{v}} then null else 0)", "select sum(if (@Service = {{v}}) then null else 0)")]
+    [InlineData("select count(*) where (if @Service = {{v}} then Tag else Items[?]) = 1", "select count(*) where ((if (@Service = {{v}}) then Tag else Items[?]) = 1)")]
     public void All_keeps_an_if_that_folding_would_leave_a_lone_value(string query, string printed)
     {
         var parsed = TqlParser.ParseAggregate(query, variables: Vars(("v", null)));
@@ -254,15 +255,22 @@ public sealed class VariableTests
         _ = TqlParser.ParseAggregate("select count(*) where $route in {{v}}", alias, Vars(("v", values)));
     }
 
-    // A long run of conditions prints flat, so it parses again (each and was a level of parentheses).
+    // A long run of conditions prints flat to parse again (each and would be a level of parentheses); ToString (result
+    // column names, which alert groups are keyed by) is as before.
     [Fact]
     public void A_long_run_of_conditions_prints_flat()
     {
         var query = "select count(*) where " + string.Join(" and ", Enumerable.Repeat("@Service = {{v}}", 100));
         Assert.True(query.Length < TqlParser.MaxLength);
-        var printed = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"]))).ToString();
-        Assert.Equal(printed, TqlParser.ParseAggregate(printed).ToString());
+        var parsed = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"])));
+        var printed = parsed.ToQueryText();
+        Assert.Equal(printed, TqlParser.ParseAggregate(printed).ToQueryText());
         Assert.StartsWith("select count(*) where ((@Service = 'api') and (@Service = 'api') and", printed, StringComparison.Ordinal);
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(parsed.ToString()));
+
+        Assert.Equal("(((a = 1) and (b = 2)) and (c = 3))", TqlParser.Parse("a = 1 and b = 2 and c = 3").ToString());
+        Assert.Equal("((a = 1) and (b = 2) and (c = 3))", TqlParser.Parse("a = 1 and b = 2 and c = 3").ToQueryText());
+        Assert.Equal("((a = 1) or ((b = 2) and (c = 3) and (d = 4)) or (e = 5))", TqlParser.Parse("a = 1 or b = 2 and c = 3 and d = 4 or e = 5").ToQueryText());
     }
 
     [Fact]
@@ -291,6 +299,86 @@ public sealed class VariableTests
         Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(
             "select count(*) where " + string.Join(" or ", Enumerable.Repeat("StatusCode in {{v}}", 6)),
             variables: Vars(("v", [.. Enumerable.Range(0, 100).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture))]))));
+    }
+
+    // A comparison on a variable set to All adds nothing to the query, so checking it (with probe values) counts nothing:
+    // the other variables can still add the whole amount.
+    [Fact]
+    public void All_takes_none_of_the_bound_amount()
+    {
+        // Exactly the characters a query can be given, then a comparison on All.
+        string[] values = [.. Enumerable.Range(0, 32).Select(i => new string((char)('a' + i % 26), 1000)), new string('z', 768)];
+        Assert.Equal(QueryVariables.MaxBoundLength, values.Sum(v => v.Length));
+        _ = TqlParser.ParseAggregate("select count(*) where @Service in {{a}}", variables: Vars(("a", values)));
+        _ = TqlParser.ParseAggregate("select count(*) where @Service in {{a}} and @Environment = {{b}}", variables: Vars(("a", values), ("b", null)));
+        _ = TqlParser.ParseAggregate("select count(*) where @Environment = {{b}} and @Service in {{a}}", variables: Vars(("a", values), ("b", null)));
+
+        // 33 characters under: the probes that don't suit @Id (each failing) count nothing either, nor does the one that does.
+        string[] under = [.. values[..^1], new string('z', 768 - 33)];
+        _ = TqlParser.ParseAggregate("select count(*) where @Service in {{a}} and @Id = {{b}}", variables: Vars(("a", under), ("b", null)));
+
+        // Exactly the values a query can be given (10 × 100 + 24), then a comparison on All.
+        string[] hundred = [.. Enumerable.Range(0, 100).Select(i => $"v{i}")];
+        string[] rest = [.. Enumerable.Range(0, 24).Select(i => $"w{i}")];
+        var query = "select count(*) where " + string.Join(" or ", Enumerable.Repeat("@Service in {{a}}", 10)) + " or @Service in {{c}}";
+        _ = TqlParser.ParseAggregate(query + " or @Environment = {{b}}", variables: Vars(("a", hundred), ("b", null), ("c", rest)));
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query + " or @Environment = {{b}}", variables: Vars(("a", hundred), ("b", ["x"]), ("c", rest))));
+    }
+
+    // In order by, an expression may be a group key, which a property can be part of: a comparison on a variable set to
+    // All is checked as of aggregates only once the key isn't one (as with a value).
+    [Theory]
+    [InlineData("select count(*) group by @Service, if @Level = {{v}} then 'hit' else 'miss' order by if @Level = {{v}} then 'hit' else 'miss'")]
+    [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'x' order by if @Service = {{v}} then @Service else 'x'")]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b' order by if @Service = {{v}} then 'a' else 'b' desc")]
+    [InlineData("select count(*) group by if not (@Service = {{v}} or @Level = {{v}}) then 'a' else 'b' order by if not (@Service = {{v}} or @Level = {{v}}) then 'a' else 'b'")]
+    public void All_orders_by_a_group_key_with_a_variable(string query)
+    {
+        foreach (var values in new string[]?[] { null, ["Error"], ["Error", "Warning"] })
+        {
+            var parsed = TqlParser.ParseAggregate(query, variables: Vars(("v", values)));
+            Assert.IsAssignableFrom<GroupKey>(parsed.OrderBy[0].Key);
+        }
+    }
+
+    [Theory]
+    [InlineData("select count(*) group by @Level order by count(*) + (if count(*) > 0 and @Service = {{v}} then 1 else 0)", "order by takes a group key or aggregates; @Service is neither")]
+    [InlineData("select count(*) group by @Level order by if @Service = {{v}} then count(*) else 0", "order by takes a group key or aggregates; @Service is neither")]
+    [InlineData("select count(*) group by @Service order by if @Service = {{v}} then count(*) else 0", "order by takes a group key on its own")]
+    public void All_in_order_by_is_checked_when_the_key_is_no_group_key(string query, string message)
+    {
+        foreach (var values in new string[]?[] { null, ["api"] })
+        {
+            var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", values))));
+            Assert.StartsWith(message, error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    // An if kept under All prints its condition as written (with the variable), in column names and messages: never as a
+    // constant (1 = 1, which TQL doesn't take), and two kept ifs on different variables are different columns.
+    [Fact]
+    public void A_kept_if_prints_its_condition_as_written()
+    {
+        var all = Vars(("service", null), ("env", null));
+        var query = TqlParser.ParseAggregate("select sum(if @Service = {{service}} then 1 else 0), sum(if @Environment = {{env}} then 1 else 0)", variables: all);
+        Assert.Equal(["sum(if (@Service = {{service}}) then 1 else 0)", "sum(if (@Environment = {{env}}) then 1 else 0)"], query.Columns.Select(c => c.Name));
+
+        query = TqlParser.ParseAggregate("select sum(if not (@Service in {{service}} and @Environment != {{env}}) then 1 else 0)", variables: all);
+        Assert.Equal("sum(if (not ((@Service in {{service}}) and (@Environment != {{env}}))) then 1 else 0)", query.Columns[0].Name);
+
+        // Still listed twice where it is.
+        var twice = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("select sum(if @Service = {{service}} then 1 else 0), sum(if @Service = {{service}} then 1 else 0)", variables: all));
+        Assert.Equal("sum(if (@Service = {{service}}) then 1 else 0) is listed twice.", twice.Message);
+    }
+
+    [Theory]
+    [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'x' order by @Service", "Order by if (@Service = {{v}}) then @Service else 'x'")]
+    [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) = 'abc'", "if (@Service = {{v}}) then 1 else 0 is a number and 'abc' is text")]
+    public void Errors_name_a_kept_if_as_written(string query, string message)
+    {
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", null))));
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("1 = 1", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -345,6 +433,34 @@ public sealed class VariableTests
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", ["a", "b"]))));
         Assert.StartsWith(message, error.Message, StringComparison.Ordinal);
         Assert.Equal(new TextSpan(start, length), error.Span);
+    }
+
+    // A pattern that isn't valid points at the variable (its value isn't written in the query), not into its name.
+    [Theory]
+    [InlineData("select count(*) where @Message matches {{v}}", "(")]
+    [InlineData("select count(*) where @Message matches {{ v }}", "a(b")]
+    public void A_bad_pattern_points_at_the_variable(string query, string value)
+    {
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", [value]))));
+        var at = query.IndexOf("{{", StringComparison.Ordinal);
+        Assert.Equal(new TextSpan(at, query.Length - at), error.Span);
+    }
+
+    // Several values build the same condition in group by and order by, so the order by key is the group key.
+    [Fact]
+    public void Several_values_order_by_the_group_key()
+    {
+        const string Key = "if @Service = {{v}} then 'a' else 'b'";
+        var query = TqlParser.ParseAggregate($"select count(*) group by {Key} order by {Key}", variables: Vars(("v", ["x", "y"])));
+        Assert.Equal("if (@Service in ['x', 'y']) then 'a' else 'b'", Assert.IsAssignableFrom<GroupKey>(query.OrderBy[0].Key).ToString());
+
+        // Printed back, it parses again (an in list may be part of a group key in order by), so it can be opened elsewhere.
+        var printed = query.ToQueryText();
+        Assert.Equal(printed, TqlParser.ParseAggregate(printed).ToQueryText());
+
+        // Not part of a group key, it is still a property of events.
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("select count(*) group by @Level order by if @Service in ['x'] then count(*) else 0"));
+        Assert.StartsWith("order by takes a group key or aggregates; @Service is neither", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]

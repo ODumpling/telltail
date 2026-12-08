@@ -83,18 +83,55 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
 
     /// <summary>
     /// Parses a panel's (or query variable's) query as it is saved: a metric query, or else an aggregate, naming
-    /// <paramref name="variables"/>.
+    /// <paramref name="variables"/>, each set to All (so checked with values standing for any, see
+    /// <see cref="QueryVariables"/>). A fixed list without All (of <paramref name="lists"/>) can only be given its
+    /// values: the query must parse with one of them (the others All).
     /// </summary>
     /// <exception cref="TqlException">It doesn't parse.</exception>
-    public static void ParseQuery(string query, ComputedFields computed, QueryVariables variables)
+    public static void ParseQuery(string query, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable>? lists = null)
     {
-        if (TqlParser.IsMetric(query))
+        Parse(variables);
+        var used = TqlParser.VariableReferences(query).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var list in lists ?? [])
         {
-            TqlParser.ParseMetric(query, variables);
+            if (list is not { Kind: VariableKind.List, IncludeAll: false, Options.Count: > 0 } || !used.Contains(list.Name) || !variables.Names.Contains(list.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            TqlException? first = null;
+            foreach (var option in list.Options)
+            {
+                try
+                {
+                    Parse(variables.With(list.Name, [option]));
+                    first = null;
+                    break;
+                }
+                catch (TqlException ex)
+                {
+                    first ??= ex;
+                }
+            }
+
+            if (first is not null)
+            {
+                throw new TqlException(
+                    $"{{{{{list.Name}}}}} lists no value this query takes. With '{list.Options[0]}', the first: {first.Message}",
+                    first.Span);
+            }
         }
-        else
+
+        void Parse(QueryVariables given)
         {
-            TqlParser.ParseAggregate(query, computed, variables);
+            if (TqlParser.IsMetric(query))
+            {
+                TqlParser.ParseMetric(query, given);
+            }
+            else
+            {
+                TqlParser.ParseAggregate(query, computed, given);
+            }
         }
     }
 
@@ -232,7 +269,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         var panels = new List<DashboardPanel>();
         for (var i = 0; i < inputs.Count && i < Dashboard.MaxPanels; i++)
         {
-            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed, named) is { } panel)
+            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed, named, variables) is { } panel)
             {
                 panels.Add(panel);
             }
@@ -267,7 +304,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             var count = errors.Count;
 
             // A query variable may name the ones before it.
-            var variable = Variable(inputs[i], key, errors, computed, ValidNames(inputs.Take(i)));
+            var variable = Variable(inputs[i], key, errors, computed, ValidNames(inputs.Take(i)), variables);
             if (inputs[i]?.Name?.Trim() is { } name && QueryVariables.IsValidName(name) && !names.Add(name))
             {
                 errors[$"{key}.name"] = [$"Another variable is called {name}; give each a different name (ignoring case)."];
@@ -282,7 +319,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     }
 
     private static DashboardVariable? Variable(
-        VariableInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables earlier)
+        VariableInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables earlier, IEnumerable<DashboardVariable> lists)
     {
         var count = errors.Count;
         input ??= new VariableInput(null, null);
@@ -357,7 +394,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             {
                 try
                 {
-                    ParseQuery(query, computed, earlier);
+                    ParseQuery(query, computed, earlier, lists);
                     variable.Query = query;
                 }
                 catch (TqlException ex)
@@ -412,7 +449,8 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         : value.Any(char.IsControl) ? "Use no control characters (such as line breaks)."
         : null;
 
-    private static DashboardPanel? Panel(PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables variables)
+    private static DashboardPanel? Panel(
+        PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable> lists)
     {
         var count = errors.Count;
         input ??= new PanelInput(null, null, null, null, null);
@@ -432,7 +470,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                ParseQuery(query, computed, variables);
+                ParseQuery(query, computed, variables, lists);
             }
             catch (TqlException ex)
             {

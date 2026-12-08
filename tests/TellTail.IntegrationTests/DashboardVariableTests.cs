@@ -264,7 +264,7 @@ public sealed class DashboardVariableTests : IAsyncDisposable
         const string Query = "select count(*), sum(if app = {{app}} then 1 else 0)";
         Assert.Equal(HttpStatusCode.Created, (await SaveAsync(client, Query)).StatusCode);
 
-        // All: the if is always its then value, so the sum counts every event; the query isn't echoed (it prints with 1 = 1).
+        // All: the if is always its then value, so the sum counts every event; the query isn't echoed (it prints with {{app}}).
         var all = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = null } });
         Assert.Equal(4, all.GetProperty("rows")[0][1].GetDouble());
         Assert.False(all.TryGetProperty("query", out var echoed) && echoed.ValueKind != JsonValueKind.Null);
@@ -324,6 +324,94 @@ public sealed class DashboardVariableTests : IAsyncDisposable
         // With All, the if is its then value (null): everything counts as null.
         var all = await RunAsync(client, new { query = "select count(if @Service = {{app}} then null else 'a')", variables = new Dictionary<string, string[]?> { ["app"] = null } });
         Assert.Equal(0, Count(all));
+    }
+
+    // What runs with some value saves: an order by key that is a group key holding a variable, and two kept ifs on
+    // different variables (each its own column, named as written).
+    [Theory]
+    [InlineData("select count(*) group by @Service, if @Level = {{app}} then 'hit' else 'miss' order by if @Level = {{app}} then 'hit' else 'miss'")]
+    [InlineData("select count(*) group by if @Service = {{app}} then @Service else 'x' order by if @Service = {{app}} then @Service else 'x'")]
+    [InlineData("select count(*) group by if @Service = {{app}} then 'a' else 'b' order by if @Service = {{app}} then 'a' else 'b'")]
+    [InlineData("select sum(if app = {{app}} then 1 else 0), sum(if status = {{app}} then 1 else 0)")]
+    public async Task What_runs_with_a_value_saves(string query)
+    {
+        var client = await SeedAsync();
+        Assert.Equal(HttpStatusCode.Created, (await SaveAsync(client, query)).StatusCode);
+        foreach (var values in new string[]?[] { null, ["api"], ["api", "web"] })
+        {
+            await RunAsync(client, new { query, variables = new Dictionary<string, string[]?> { ["app"] = values } });
+        }
+    }
+
+    [Fact]
+    public async Task Two_kept_ifs_are_two_columns()
+    {
+        var client = await SeedAsync();
+        var result = await RunAsync(client, new
+        {
+            query = "select sum(if app = {{app}} then 1 else 0), sum(if status = {{status}} then 1 else 0)",
+            variables = new Dictionary<string, string[]?> { ["app"] = null, ["status"] = null },
+        });
+        Assert.Equal(
+            ["sum(if (app = {{app}}) then 1 else 0)", "sum(if (status = {{status}}) then 1 else 0)"],
+            result.GetProperty("columns").EnumerateArray().Select(c => c.GetProperty("name").GetString()));
+        Assert.Equal([4.0, 4.0], result.GetProperty("rows")[0].EnumerateArray().Select(v => v.GetDouble()));
+    }
+
+    // A fixed list without All can only be given its values: a panel no listed value suits is refused (a text variable
+    // could be given anything, so it is checked with values standing for any).
+    [Theory]
+    [InlineData("select count(*) where @Timestamp = {{env}}", false, false)]
+    [InlineData("select count(*) where @Timestamp = {{env}} and @Id = {{env}}", false, false)]
+    [InlineData("select count(*) where @Timestamp = {{env}}", true, true)]
+    [InlineData("select count(*) where app = {{env}}", false, true)]
+    [InlineData("select count(*) where @Service = {{env}} or @Timestamp > now() - 1h", false, true)]
+    public async Task A_fixed_list_is_checked_with_its_values(string query, bool includeAll, bool saves)
+    {
+        var client = _server.CreateAuthenticatedClient();
+        var response = await client.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Envs",
+                variables = new object[] { new { name = "env", kind = "list", options = new[] { "prod", "staging" }, includeAll } },
+                panels = new[] { Panel("Chosen", query) },
+            },
+            Ct);
+        Assert.Equal(saves ? HttpStatusCode.Created : HttpStatusCode.BadRequest, response.StatusCode);
+        if (!saves)
+        {
+            var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+            Assert.StartsWith("{{env}} lists no value this query takes. With 'prod', the first: ", errors.GetProperty("panels[0].query")[0].GetString(), StringComparison.Ordinal);
+        }
+
+        // A text variable is checked with values standing for any: the same query saves (decision 13).
+        Assert.Equal(HttpStatusCode.Created, (await client.PostAsJsonAsync(
+            "/api/dashboards",
+            new { title = "Envs", variables = new object[] { new { name = "env", kind = "text" } }, panels = new[] { Panel("Chosen", query) } },
+            Ct)).StatusCode);
+    }
+
+    // A query variable's query is checked against the fixed lists before it the same way.
+    [Fact]
+    public async Task A_query_variable_is_checked_with_an_earlier_fixed_list()
+    {
+        var client = _server.CreateAuthenticatedClient();
+        var response = await client.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Envs",
+                variables = new object[]
+                {
+                    new { name = "env", kind = "list", options = new[] { "prod" } },
+                    new { name = "svc", kind = "query", query = "select count(*) where @Timestamp = {{env}} group by @Service" },
+                },
+                panels = new[] { Panel("Total", "select count(*)") },
+            },
+            Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("variables[1].query", out _));
     }
 
     [Fact]

@@ -1,4 +1,4 @@
-import { useQueries, useQueryClient } from '@tanstack/react-query'
+import { useQueries, useQueryClient, type Query } from '@tanstack/react-query'
 import {
   filterOperators,
   maxFilters,
@@ -191,7 +191,13 @@ export type VariableState = {
   options: string[] | undefined
   /** Why a query's values didn't load (or reload: `options` are then the last ones it had). */
   error: Error | null
+  /** Whether a query's values loaded before (even none): an error is then a failed refresh. */
+  loaded?: boolean
 }
+
+// Each option query's last error: one that never loaded forgets its error as each fetch starts (it is pending again).
+// Dropped with the query when the cache drops it.
+const lastErrors = new WeakMap<Query, Error>()
 
 /**
  * Each variable's value: from the URL's `vars`, else its default. A query variable's values load in order, each query
@@ -206,6 +212,7 @@ export function useDashboardVariables(variables: DashboardVariable[], vars: Vars
   for (const variable of variables) {
     let options = variable.kind === 'list' ? variable.options : undefined
     let error: Error | null = null
+    let loaded = false
     if (variable.kind === 'query' && variable.query) {
       const { values, waiting } = valuesFor(variable.query, variables, resolved)
       if (!waiting) {
@@ -217,19 +224,26 @@ export function useDashboardVariables(variables: DashboardVariable[], vars: Vars
         }
         configs.push(config)
         const state = queryClient.getQueryState(config.queryKey)
+        loaded = state?.data !== undefined
         // A failed query offers nothing to pick: the default, else All, so the panels still run, from its first failure
         // (retries go on behind, and their values show when one succeeds). A failed reload (auto-refresh, Refresh) keeps the
         // values it had, so the panels don't switch values over a passing error, but the control still says it failed.
-        const failure = state?.status === 'error' ? state.error : state && state.fetchFailureCount > 0 ? state.fetchFailureReason : null
-        if (failure) {
-          error = failure
+        // It stays failed until a load succeeds: a refetch (auto-refresh) of one that never loaded starts as pending,
+        // without its error, so the error is kept (lastErrors), and the value doesn't flicker to "not known yet" and back.
+        const query = queryClient.getQueryCache().find({ queryKey: config.queryKey, exact: true })
+        const failed =
+          !!state && (state.status === 'error' || state.fetchFailureCount > 0 || state.errorUpdatedAt > state.dataUpdatedAt)
+        const reason = state?.error ?? (state && state.fetchFailureCount > 0 ? state.fetchFailureReason : null)
+        if (query && reason) lastErrors.set(query, reason)
+        if (failed) {
+          error = reason ?? (query && lastErrors.get(query)) ?? new Error('Couldn’t load values.')
           options = state?.data ?? []
         } else options = state?.data
       }
     }
     const value = resolveVariable(variable, vars, options)
     resolved.push(value)
-    states.push({ variable, value, options, error })
+    states.push({ variable, value, options, error, loaded })
   }
   // Subscribes to the option queries (loading those not cached), so their results rerender this.
   useQueries({ queries: configs })

@@ -50,6 +50,47 @@ describe('useDashboardVariables', () => {
     expect(client.getQueryCache().getAll()[0].state.status).toBe('pending')
   })
 
+  it('stays failed while a query that never loaded is fetched again', async () => {
+    let calls = 0
+    let release: (() => void) | undefined
+    const { client, hook } = render(() => {
+      calls++
+      return new Response(null, { status: 500 })
+    })
+    await waitFor(() => expect(hook.result.current.states[0].error).not.toBeNull())
+    const seen: unknown[] = []
+    const values = () => seen.push(hook.result.current.resolved[0])
+
+    // The refetch (auto-refresh) waits: the query is pending again, without its error.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(
+        () =>
+          new Promise<Response>((resolve) => {
+            calls++
+            release = () => resolve(new Response(null, { status: 500 }))
+          }),
+      ),
+    )
+    let refetch: Promise<void> | undefined
+    act(() => {
+      refetch = client.refetchQueries({ queryKey: ['variable-options'] })
+    })
+    await waitFor(() => expect(calls).toBe(2))
+    expect(client.getQueryCache().getAll()[0].state.status).toBe('pending')
+    hook.rerender()
+    values()
+    expect(hook.result.current.states[0].error).not.toBeNull()
+
+    await act(async () => {
+      release!()
+      await refetch
+    })
+    values()
+    expect(seen).toEqual([null, null])
+    expect(hook.result.current.states[0].error).not.toBeNull()
+  })
+
   it('keeps the values it had when a reload fails, and says so', async () => {
     let fail = false
     const { client, hook } = render(() => (fail ? new Response(null, { status: 500 }) : rows(['api', 'web'])))

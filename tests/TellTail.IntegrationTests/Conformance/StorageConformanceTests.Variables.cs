@@ -47,9 +47,14 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("select count(*) where Status in {{v}}", "404x", "select count(*) where (Status in ['404x'])", "[[1]]")]
     [InlineData("select count(*) where Status != {{v}}", "500", null, "[[3]]")]
     [InlineData("select count(*) where Status >= {{v}}", "404", "select count(*) where (Status >= 404)", "[[2]]")]
+    // An order by key that is the group key holding a variable: with All folded, with one value and with several (the
+    // same in list in both clauses).
+    [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'other' order by if @Service = {{v}} then @Service else 'other'", null, "select count(*) group by @Service order by @Service", null)]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b' order by if @Service = {{v}} then 'a' else 'b'", "api", null, """[["a",2],["b",3]]""")]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b' order by if @Service = {{v}} then 'a' else 'b' desc", "api|web", null, """[["b",1],["a",4]]""")]
     public async Task Variables_run_as_their_printed_query(string query, string? value, string? printed, string? rows)
     {
-        var variables = new Dictionary<string, string[]?> { ["v"] = value is null ? null : [value] };
+        var variables = new Dictionary<string, string[]?> { ["v"] = value?.Split('|') };
         var bound = await VariableQueryAsync(new { query, variables });
         var text = bound.GetProperty("query").GetString()!;
         if (printed is not null)
@@ -70,12 +75,14 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     // v set to All where folding would leave a value TQL doesn't take on its own: the if stays, always its then value.
-    // It runs (not echoed: it prints with 1 = 1).
+    // It runs (not echoed: it prints with the variable).
     [Theory]
     [InlineData("select count(*), sum(if @Service = {{v}} then 1 else 0)", "[[5,5]]")]
     [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) > 0", "[[5]]")]
     [InlineData("select count(if @Service = {{v}} then null else 'a')", "[[0]]")]
     [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b'", """[["a",5]]""")]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b' order by if @Service = {{v}} then 'a' else 'b'", """[["a",5]]""")]
+    [InlineData("select sum(if @Service = {{v}} then 1 else 0), sum(if not (@Service = {{v}}) then 1 else 0)", "[[5,5]]")]
     public async Task All_keeps_an_if_that_would_leave_a_lone_value(string query, string rows)
     {
         var result = await VariableQueryAsync(new { query, variables = new Dictionary<string, string[]?> { ["v"] = null } });

@@ -1,10 +1,11 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import { setEditorText } from '@/test/editor'
 import type { AggregateResult, Dashboard, DashboardVariable, Role } from '@/lib/api'
-import { parseFiltersParam, parseVarsParam } from '@/lib/dashboard-variables'
+import { parseFiltersParam, parseVarsParam, type VariableState } from '@/lib/dashboard-variables'
+import { VariableControls } from '@/components/dashboard-variables'
 
 type Handler = (init: RequestInit | undefined) => Response | Promise<Response>
 
@@ -323,5 +324,29 @@ describe('Dashboard variables editing', () => {
     await actor.click(within(form).getByRole('button', { name: 'Save' }))
     const first = within(form).getByRole('group', { name: 'Variable 1 (env)' })
     expect(await within(first).findByText('default[0]: prod is not one of the options.')).toBeInTheDocument()
+  })
+})
+
+describe('Variable controls', () => {
+  const variable: DashboardVariable = {
+    name: 'service',
+    label: null,
+    kind: 'query',
+    options: [],
+    query: 'select count(*) group by @Service',
+    multi: false,
+    includeAll: true,
+    default: [],
+  }
+  const failed = (loaded: boolean): VariableState => ({ variable, value: null, options: [], error: new Error('500'), loaded })
+
+  it('says a refresh failed once values loaded, even none', () => {
+    render(<VariableControls states={[failed(true)]} onChange={() => {}} />)
+    expect(screen.getByText('Couldn’t refresh values.')).toBeInTheDocument()
+  })
+
+  it('says loading failed when values never loaded', () => {
+    render(<VariableControls states={[failed(false)]} onChange={() => {}} />)
+    expect(screen.getByText('Couldn’t load values.')).toBeInTheDocument()
   })
 })

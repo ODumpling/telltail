@@ -40,7 +40,7 @@ function VariableControl({ state, onChange }: { state: VariableState; onChange: 
   // A failed load (or reload, keeping the last values), or a query that gave nothing to pick.
   const note = error ? (
     <p id={`${id}-note`} className="text-xs text-destructive" title={error.message}>
-      {options && options.length > 0 ? 'Couldn’t refresh values.' : 'Couldn’t load values.'}
+      {state.loaded || (options && options.length > 0) ? 'Couldn’t refresh values.' : 'Couldn’t load values.'}
     </p>
   ) : variable.kind === 'query' && options?.length === 0 ? (
     <p id={`${id}-note`} className="text-xs text-muted-foreground">

@@ -229,6 +229,11 @@ public static partial class SqlTranslator
                 case ValueComparison comparison:
                     sql.Append(ValueComparison(comparison));
                     break;
+                case AllVariableCondition:
+                    // A comparison on a dashboard variable set to All, where the parser kept it (the condition of an
+                    // if): no filter (see QueryVariables).
+                    sql.Append("true");
+                    break;
                 case HasPredicate has:
                     sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
                     break;
@@ -328,13 +333,6 @@ public static partial class SqlTranslator
             if (c.Operator == ComparisonOperator.NotEqual)
             {
                 return $"(NOT {ValueComparison(c with { Operator = ComparisonOperator.Equal })})";
-            }
-
-            // Two numbers: only the parser writes these, as 1 = 1 for a comparison on a dashboard variable set to All
-            // where it stays (the condition of an if; see QueryVariables).
-            if (c is { Left: NumberLiteral left, Right: NumberLiteral right })
-            {
-                return left.Value == right.Value ? "true" : "false";
             }
 
             if (c.Left is NullLiteral || c.Right is NullLiteral)

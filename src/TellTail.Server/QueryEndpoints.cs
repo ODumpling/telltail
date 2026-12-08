@@ -76,7 +76,7 @@ public static class QueryEndpoints
         }
 
         // The query as run, for opening it elsewhere: only when something was bound into it.
-        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToString(), text => TqlParser.ParseAggregate(text, computed)) : null;
+        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToQueryText(), text => TqlParser.ParseAggregate(text, computed)) : null;
 
         if (limits.Value.CheckRange(request.From, request.To, time) is { } tooWide)
         {
@@ -188,7 +188,7 @@ public static class QueryEndpoints
 
             var limit = limits.CapRows(request.Limit ?? MetricAggregation.DefaultLimit);
             var result = await metrics.RunAsync(query, request.From, request.To, time.GetUtcNow(), limit, cancellationToken);
-            return TypedResults.Ok(variables is null ? result : result with { Query = Openable(query.ToString(), text => TqlParser.ParseMetric(text)) });
+            return TypedResults.Ok(variables is null ? result : result with { Query = Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)) });
         }
         catch (TqlException ex)
         {
