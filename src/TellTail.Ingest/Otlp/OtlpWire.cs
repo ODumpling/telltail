@@ -1,4 +1,7 @@
 using System.Buffers;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.Json;
 using Google.Protobuf;
@@ -21,8 +24,9 @@ namespace TellTail.Ingest.Otlp;
 /// <para>
 /// Everything else it refuses, parsing refuses too: a tag, length or varint that doesn't read; field number 0; a length
 /// past the end of what holds it; a group not closed by its own end-group tag, or an end-group tag without its start;
-/// messages and groups nested deeper than parsing takes. Strings, bytes and unknown fields' contents are skipped unread,
-/// for parsing to check; a packed field with a negative length is empty to parsing, so skipped here too.
+/// messages and groups nested deeper than parsing takes; packed values that don't fill their field (fixed-size ones) or
+/// end in it (varints, of at most 10 bytes each). Strings, bytes and unknown fields' contents are skipped unread, for
+/// parsing to check; a packed field with a negative length is empty to parsing, so skipped here too.
 /// </para>
 /// <para>
 /// Which limit a request is refused for: one with more records than the cap is refused for that, at the first record past
@@ -79,7 +83,7 @@ internal sealed class OtlpWire
 
         var walk = new State { StopAbove = stopAbove, Budget = budget, Cost = Root.Size };
         var costed = new SequenceReader<byte>(protobuf);
-        var walked = Walk(ref costed, protobuf.Length, Root, 0, ref walk);
+        var walked = Walk(ref costed, protobuf.Length, Root, 0, 0, ref walk);
         if (walk.Cost <= budget)
         {
             return (Checked(walked, walk, costed.Consumed), false);
@@ -98,7 +102,7 @@ internal sealed class OtlpWire
     {
         var walk = new State { StopAbove = long.MaxValue, Budget = long.MaxValue, Cost = Root.Size };
         var reader = new SequenceReader<byte>(protobuf);
-        Checked(Walk(ref reader, protobuf.Length, Root, 0, ref walk), walk, reader.Consumed);
+        Checked(Walk(ref reader, protobuf.Length, Root, 0, 0, ref walk), walk, reader.Consumed);
         return walk.Cost;
     }
 
@@ -129,8 +133,7 @@ internal sealed class OtlpWire
             var info = node.Field(field);
             if (wireType == WireFormat.WireType.LengthDelimited && info is { Packable: true })
             {
-                // Parsing reads packed values to the field's length, and takes a field with none, or a negative one, as empty.
-                if (!TryReadVarint(ref reader, end, out var packed) || !TryAdvance(ref reader, end, Math.Max(0, (int)(uint)packed)))
+                if (!TryReadPacked(ref reader, end, info, out _))
                 {
                     return false;
                 }
@@ -181,8 +184,9 @@ internal sealed class OtlpWire
     }
 
     // Counts records, checks the bytes and works out the cost. Returns false on malformed bytes, once past the record
-    // cap, and once past the budget.
-    private static bool Walk(ref SequenceReader<byte> reader, long end, Node node, int depth, ref State walk)
+    // cap, and once past the budget. `prior`: what the earlier occurrences of this message cost when it is merged into
+    // them (it is a message field that isn't repeated, sent again, or is in one), else 0.
+    private static bool Walk(ref SequenceReader<byte> reader, long end, Node node, int depth, long prior, ref State walk)
     {
         // Where each repeated field's list, and each message field that isn't repeated, stands in this message so far.
         Span<OtlpParseCost.FieldState> fields = node.States > 0 ? stackalloc OtlpParseCost.FieldState[node.States] : default;
@@ -196,30 +200,13 @@ internal sealed class OtlpWire
             var info = node.Field(field);
             if (wireType == WireFormat.WireType.LengthDelimited && info is { Packable: true })
             {
-                // Parsing reads packed values to the field's length, and takes a field with none, or a negative one, as empty.
-                // Fixed-size values that fill it are added at once; others one by one.
-                if (!TryReadVarint(ref reader, end, out var packed))
+                // Fixed-size values are added at once; varints one by one.
+                if (!TryReadPacked(ref reader, end, info, out var values)
+                    || (values > 0 && !walk.Add(fields[info.State].Add(values, info.ElementSize, bulk: info.FixedSize > 0))))
                 {
                     return false;
                 }
 
-                var length = Math.Max(0, (int)(uint)packed);
-                if (end - reader.Consumed < length)
-                {
-                    return false;
-                }
-
-                if (length > 0)
-                {
-                    var bulk = info.FixedSize > 0 && length % info.FixedSize == 0;
-                    var values = info.FixedSize > 0 ? (length + info.FixedSize - 1) / info.FixedSize : CountVarints(reader.UnreadSequence.Slice(0, length));
-                    if (!walk.Add(fields[info.State].Add(values, info.ElementSize, bulk)))
-                    {
-                        return false;
-                    }
-                }
-
-                reader.Advance(length);
                 continue;
             }
 
@@ -250,7 +237,7 @@ internal sealed class OtlpWire
                 if (info.Repeated)
                 {
                     if (!walk.Add(message.Size + state.Add(1, info.ElementSize, bulk: false))
-                        || !Walk(ref reader, reader.Consumed + length, message, depth + 1, ref walk))
+                        || !Walk(ref reader, reader.Consumed + length, message, depth + 1, 0, ref walk))
                     {
                         return false;
                     }
@@ -258,15 +245,21 @@ internal sealed class OtlpWire
                     continue;
                 }
 
-                // Sent again, it is merged into the earlier occurrences (in a oneof, copied first): they count again.
-                var merge = state.Count++ > 0 ? state.Capacity : 0;
-                var start = walk.Cost;
-                if (!walk.Add(merge + message.Size) || !Walk(ref reader, reader.Consumed + length, message, depth + 1, ref walk))
+                // Sent again, it is merged into the earlier occurrences (in a oneof, copied first): they count again. In a
+                // message merged into earlier ones, its first occurrence here is merged into its value there, which is
+                // part of them: they count again (prior), and the message is read as merged into that.
+                var merge = state.Count++ > 0 ? state.Capacity : prior;
+                var (start, merges) = (walk.Cost, walk.Merges);
+                walk.Merges += merge;
+                if (!walk.Add(merge + message.Size) || !Walk(ref reader, reader.Consumed + length, message, depth + 1, merge, ref walk))
                 {
                     return false;
                 }
 
-                state.Capacity += walk.Cost - start - merge;
+                // What its value holds now: what it was merged into, and what this occurrence added. A copy replaces what
+                // it copies, so merges (here and in it) count once each, not again in every later one: K occurrences
+                // count K squared, not 2 to the K.
+                state.Capacity = merge + (walk.Cost - start) - (walk.Merges - merges);
                 continue;
             }
 
@@ -304,19 +297,107 @@ internal sealed class OtlpWire
         return true;
     }
 
-    // Packed varints: one ends at each byte without its high bit.
-    private static int CountVarints(ReadOnlySequence<byte> packed)
+    // A packed field's values, read as parsing reads them, to the field's length: a field with none, or a negative one,
+    // is empty; fixed-size values must fill it, and each varint must end within it, in at most 10 bytes.
+    private static bool TryReadPacked(ref SequenceReader<byte> reader, long end, FieldInfo info, out long values)
     {
-        var count = 0;
-        foreach (var segment in packed)
+        values = 0;
+        if (!TryReadVarint(ref reader, end, out var packed))
         {
-            foreach (var b in segment.Span)
+            return false;
+        }
+
+        var length = Math.Max(0, (int)(uint)packed);
+        if (end - reader.Consumed < length)
+        {
+            return false;
+        }
+
+        if (info.FixedSize > 0)
+        {
+            values = length / info.FixedSize;
+            reader.Advance(length);
+            return length % info.FixedSize == 0;
+        }
+
+        var run = 0;
+        var read = true;
+        if (reader.UnreadSpan.Length >= length)
+        {
+            read = Varints(reader.UnreadSpan[..length], ref run, ref values);
+        }
+        else
+        {
+            foreach (var segment in reader.UnreadSequence.Slice(0, length))
             {
-                count += b >> 7 ^ 1;
+                read = read && Varints(segment.Span, ref run, ref values);
             }
         }
 
-        return count;
+        reader.Advance(length);
+        return read && run == 0;
+    }
+
+    // Packed varints: one ends at each byte without its high bit, after at most 9 with it (`run`: those at the end of the
+    // bytes before). False at a varint longer than 10 bytes. Read 64 bytes at a time, as a mask of their high bits
+    // (bit i: byte i), without a branch per byte (values of one byte and two mixed at random mispredict one per value).
+    private static bool Varints(ReadOnlySpan<byte> bytes, ref int run, ref long values)
+    {
+        Span<byte> last = stackalloc byte[64];
+        while (!bytes.IsEmpty)
+        {
+            var n = Math.Min(64, bytes.Length);
+            if (n < 64)
+            {
+                last.Clear();
+                bytes.CopyTo(last);
+            }
+
+            var mask = HighBits(n == 64 ? bytes : last);
+            bytes = bytes[n..];
+            values += n - BitOperations.PopCount(mask);
+
+            // The run the bytes before ended with goes on into these.
+            var leading = BitOperations.TrailingZeroCount(~mask);
+            if (leading >= n)
+            {
+                run += n;
+                if (run >= 10)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            // Bit i of `within`: bytes i to i + 9 all have it.
+            var within = mask;
+            for (var i = 1; i < 10; i++)
+            {
+                within &= mask >> i;
+            }
+
+            if (run + leading >= 10 || within != 0)
+            {
+                return false;
+            }
+
+            run = BitOperations.LeadingZeroCount(~(mask << (64 - n)));
+        }
+
+        return true;
+    }
+
+    private static ulong HighBits(ReadOnlySpan<byte> bytes)
+    {
+        ref var first = ref MemoryMarshal.GetReference(bytes);
+        ulong mask = 0;
+        for (var i = 0; i < 4; i++)
+        {
+            mask |= (ulong)Vector128.LoadUnsafe(ref first, (nuint)(16 * i)).ExtractMostSignificantBits() << (16 * i);
+        }
+
+        return mask;
     }
 
     // Skips a field as parsing drops an unknown one, but fails on wire types 6 and 7, as parsing used to.
@@ -423,6 +504,9 @@ internal sealed class OtlpWire
         public long StopAbove;
         public long Cost;
         public long Budget;
+
+        // What merges added to the cost (message fields that aren't repeated, sent again, and the fields merged in them).
+        public long Merges;
 
         // Scanning, without the cost: whether to look for a message field that isn't repeated sent twice, and whether one was.
         public bool FindMerges;

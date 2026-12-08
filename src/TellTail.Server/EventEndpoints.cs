@@ -117,7 +117,10 @@ public static class EventEndpoints
     /// <exception cref="InvalidOperationException">The charset isn't a known encoding.</exception>
     private static async Task<(byte[] Buffer, int Length)> ReadBodyAsync(HttpRequest request, CancellationToken cancellationToken)
     {
-        var charset = Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(request.ContentType, out var mediaType) ? mediaType.Charset : default;
+        // A quoted charset (charset="utf-8") is the same charset.
+        var charset = Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(request.ContentType, out var mediaType)
+            ? Microsoft.Net.Http.Headers.HeaderUtilities.RemoveQuotes(mediaType.Charset)
+            : default;
         System.Text.Encoding? encoding = null;
         if (charset.HasValue && !charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase))
         {

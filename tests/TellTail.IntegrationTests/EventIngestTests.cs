@@ -142,10 +142,12 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
 
     // Its items are counted on the bytes before the document is built (JsonItems), reading the body as the serializer
     // reads a stream: a UTF-8 byte order mark is skipped, another charset is transcoded, whitespace may surround the array,
-    // and anything after it, a trailing comma or a comment is malformed.
+    // and anything after it, a trailing comma or a comment is malformed. A charset may be quoted.
     [Theory]
     [InlineData("﻿[{\"message\":\"bom\"}]", "utf-8", HttpStatusCode.OK)]
     [InlineData("[{\"message\":\"utf-16\"}]", "utf-16", HttpStatusCode.OK)]
+    [InlineData("[{\"message\":\"quoted\"}]", "\"utf-8\"", HttpStatusCode.OK)]
+    [InlineData("[{\"message\":\"quoted utf-16\"}]", "\"utf-16\"", HttpStatusCode.OK)]
     [InlineData(" \r\n [{\"message\":\"spaced\"}] \n", "utf-8", HttpStatusCode.OK)]
     [InlineData("[{\"message\":\"x\"}] x", "utf-8", HttpStatusCode.BadRequest)]
     [InlineData("[{\"message\":\"x\"}] []", "utf-8", HttpStatusCode.BadRequest)]
@@ -154,8 +156,8 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
     [InlineData("5", "utf-8", HttpStatusCode.BadRequest)]
     public async Task Json_ingest_reads_the_body_as_the_serializer_did(string body, string charset, HttpStatusCode expected)
     {
-        var encoding = Encoding.GetEncoding(charset);
-        var content = new ByteArrayContent([.. charset == "utf-8" ? Encoding.UTF8.GetBytes(body) : encoding.GetBytes(body)]);
+        var encoding = Encoding.GetEncoding(charset.Trim('"'));
+        var content = new ByteArrayContent([.. charset.Trim('"') == "utf-8" ? Encoding.UTF8.GetBytes(body) : encoding.GetBytes(body)]);
         content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse($"application/json; charset={charset}");
 
         var response = await _client.PostAsync("/api/ingest/json", content, Ct);

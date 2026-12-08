@@ -15,7 +15,7 @@ public sealed partial class OtlpParseRefusals(IngestMetrics metrics, ILogger<Otl
 {
     private static readonly TimeSpan LogInterval = TimeSpan.FromMinutes(1);
 
-    private long _nextLog;
+    private long _nextLog = long.MinValue; // when the next warning may be logged: at once, whatever the clock's timestamps start at
 
     /// <summary>The signal a request type carries: <c>logs</c>, <c>traces</c>, <c>metrics</c> or <c>profiles</c>.</summary>
     public static string Signal<TRequest>() =>

@@ -21,13 +21,16 @@ namespace TellTail.Ingest.Otlp;
 /// A message field that isn't repeated, sent again in the same message, is merged into what the field holds: its lists
 /// grow on from where they were, and in a oneof the message is first copied into a new one, so sending it K times takes
 /// time and memory growing as K squared. Each occurrence after the first counts what the earlier ones did, again: more
-/// than merging takes, so such a request is refused long before it costs much.
+/// than merging takes, so such a request is refused long before it costs much. So does the first occurrence of each
+/// such field in an occurrence that is merged, at any depth: it is merged into (or, in a oneof, copies) the field's value
+/// in the earlier ones, which is part of what they cost.
 /// </para>
 /// <para>
 /// OTLP/JSON counts the message the same way, plus <see cref="JsonToken"/> for each property name and value it reads:
 /// the JSON parser builds a token, and often a string, for each, short-lived but up to 3 times the rest. A message field
 /// set twice in OTLP/JSON takes the last value (a oneof's is refused), and a repeated field's values sent under both
-/// its names go in one list.
+/// its names go in one list. A property its message doesn't have is left out of what is parsed (parsing would skip it),
+/// so it and its value count nothing.
 /// </para>
 /// </remarks>
 public static class OtlpParseCost

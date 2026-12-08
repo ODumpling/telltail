@@ -241,7 +241,8 @@ public static class OtlpPayload
         return Parser.Parse<T>(text);
     }
 
-    // Writes to `writer` until the walk passes its budget, then only reads on, for the records and malformed text.
+    // Writes to `writer` until the walk passes its budget, then only reads on, for the records and malformed text. A
+    // property its message doesn't have, which parsing would skip, is checked as other text is and left out.
     private static void Rewrite(ReadOnlySpan<byte> json, Utf8JsonWriter? writer, JsonWalk walk)
     {
         var reader = new Utf8JsonReader(json, new JsonReaderOptions { MaxDepth = MaxJsonDepth });
@@ -261,9 +262,11 @@ public static class OtlpPayload
 
             switch (reader.TokenType)
             {
-                case JsonTokenType.PropertyName:
-                    walk.Property(ref reader, top);
+                case JsonTokenType.PropertyName when walk.Property(ref reader, top):
                     WriteUtf8(ref reader, writer, propertyName: true);
+                    continue;
+                case JsonTokenType.PropertyName:
+                    Skip(ref reader);
                     continue;
                 case JsonTokenType.EndObject:
                     writer?.WriteEndObject();
@@ -303,6 +306,29 @@ public static class OtlpPayload
                     writer?.WriteNullValue();
                     break;
             }
+        }
+    }
+
+    // Reads past a property and its value, checking their text as it would be written (WriteUtf8).
+    private static void Skip(ref Utf8JsonReader reader)
+    {
+        WriteUtf8(ref reader, null, propertyName: true);
+        reader.Read(); // the value: text past the property, however it ends, throws
+        var depth = reader.CurrentDepth;
+        while (true)
+        {
+            if (reader.TokenType is JsonTokenType.String or JsonTokenType.PropertyName)
+            {
+                WriteUtf8(ref reader, null, propertyName: false);
+            }
+
+            // Past a value at the property's depth, or at the end of the object or array that began there.
+            if (reader.CurrentDepth == depth && reader.TokenType is not (JsonTokenType.StartObject or JsonTokenType.StartArray))
+            {
+                return;
+            }
+
+            reader.Read();
         }
     }
 
@@ -428,11 +454,25 @@ public static class OtlpPayload
         /// <summary>Whether the cost passed the budget: then it is worked out no further.</summary>
         public bool OverBudget { get; private set; }
 
-        /// <summary>A property name, in the object at <paramref name="top"/>.</summary>
-        public void Property(ref Utf8JsonReader reader, int top)
+        /// <summary>
+        /// A property name, in the object at <paramref name="top"/>; false when the object's message has no such field,
+        /// so parsing would skip it: then it and its value cost nothing, and are left out.
+        /// </summary>
+        public bool Property(ref Utf8JsonReader reader, int top)
         {
-            _property = _objects[top]?.Field(ref reader);
-            Add(OtlpParseCost.JsonToken);
+            var message = _objects[top];
+            _property = message?.Field(ref reader);
+            if (message is not null && _property is null)
+            {
+                return false;
+            }
+
+            if (_costed && !OverBudget)
+            {
+                Add(OtlpParseCost.JsonToken);
+            }
+
+            return true;
         }
 
         /// <summary>A value (a container's start included), in the container at <paramref name="top"/>; whether it is a hex id.</summary>
