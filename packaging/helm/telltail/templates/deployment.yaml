@@ -73,6 +73,46 @@ spec:
               value: "http://*:4317"
             - name: Storage__DataPath
               value: /data
+            {{- if and .Values.archive.enabled (not .Values.archive.bucket) }}
+            {{- fail "archive.enabled needs archive.bucket" }}
+            {{- end }}
+            {{- if and .Values.archive.enabled $scaled }}
+            {{- fail "archive is for single mode (the embedded store); with ClickHouse, use its own tiered storage" }}
+            {{- end }}
+            {{- if and .Values.archive.bucket (not $scaled) }}
+            - name: Storage__Archive__Enabled
+              value: {{ .Values.archive.enabled | quote }}
+            - name: Storage__Archive__After
+              value: {{ .Values.archive.after | quote }}
+            - name: Storage__Archive__Bucket
+              value: {{ .Values.archive.bucket | quote }}
+            {{- with .Values.archive.prefix }}
+            - name: Storage__Archive__Prefix
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.archive.serviceUrl }}
+            - name: Storage__Archive__ServiceUrl
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.archive.region }}
+            - name: Storage__Archive__Region
+              value: {{ . | quote }}
+            {{- end }}
+            - name: Storage__Archive__ForcePathStyle
+              value: {{ .Values.archive.forcePathStyle | quote }}
+            - name: Storage__Archive__CacheBytes
+              value: {{ .Values.archive.cacheBytes | int64 | quote }}
+            {{- if gt (.Values.archive.maxQueryBytes | int64) 0 }}
+            - name: Storage__Archive__MaxQueryBytes
+              value: {{ .Values.archive.maxQueryBytes | int64 | quote }}
+            {{- end }}
+            {{- with .Values.archive.existingSecret }}
+            - name: Storage__Archive__AccessKeyId
+              valueFrom: { secretKeyRef: { name: {{ . }}, key: access-key-id } }
+            - name: Storage__Archive__SecretAccessKey
+              valueFrom: { secretKeyRef: { name: {{ . }}, key: secret-access-key } }
+            {{- end }}
+            {{- end }}
             {{- if .Values.ingress.enabled }}
             # Client IPs (login rate limit, audit log) come from the ingress controller's X-Forwarded-For.
             - name: ASPNETCORE_FORWARDEDHEADERS_ENABLED

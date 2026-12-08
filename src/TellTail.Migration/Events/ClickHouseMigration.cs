@@ -325,6 +325,12 @@ public sealed class ClickHouseMigration : IDisposable
             ["profile_samples"] = await store.ListProfileSegmentsAsync(cancellationToken),
         };
 
+        // Only local segment files are copied: an archived segment's rows would be missing.
+        if (catalog.Values.SelectMany(c => c).Count(s => s.ArchiveKey is not null) is > 0 and var archived)
+        {
+            throw new EventMigrationException($"{archived} segments are archived in object storage; the migration copies local segment files only.");
+        }
+
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));
         await CopyAsync([.. pending], progress, cancellationToken);
 

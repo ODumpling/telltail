@@ -18,7 +18,8 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
     )
   }
 
-  if (run.paused) {
+  const rewritten = run.segmentsRewritten ?? 0
+  if (run.paused && run.segmentsDeleted === 0 && rewritten === 0) {
     return (
       <p className="text-sm text-muted-foreground">
         Last run {when}: skipped while a ClickHouse cutover was running. The next run catches up.
@@ -26,7 +27,6 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
     )
   }
 
-  const rewritten = run.segmentsRewritten ?? 0
   const spans = run.spansDeleted ?? 0
   const points = run.metricPointsDeleted ?? 0
   const samples = run.profileSamplesDeleted ?? 0
@@ -55,6 +55,7 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
           {rewritten > 0 && `rewrote ${segments(rewritten)}`} ({counts.join(', ')}).
         </span>
       )}
+      {run.paused && ' Stopped part-way: a ClickHouse migration paused retention. The next run picks up the rest.'}
     </p>
   )
 }

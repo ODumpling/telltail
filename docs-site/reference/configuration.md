@@ -29,6 +29,18 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:ShreddedProperties` | `16` | Each segment written also stores up to this many of its most frequent top-level properties as typed columns, so filters on them skip the JSON (embedded store); `0` turns it off |
 | `Storage:Bloom:Enabled` | `true` | Write a token filter next to each new segment so text searches on the message skip segments that can't contain the term (embedded store) |
 | `Storage:Bloom:FalsePositiveRate` | `0.01` | Chance a segment without the term is still scanned; lower means bigger filter files |
+| `Storage:Archive:Enabled` | `false` | Move sealed segments to an S3-compatible bucket ([tiered storage](/operations/tiered-storage); embedded store, leader node only). Off with a bucket set: nothing new is archived, archived segments stay readable |
+| `Storage:Archive:After` | `7.00:00:00` | A segment is archived once its newest row is older than this (at least `01:00:00`) |
+| `Storage:Archive:Interval` | `00:10:00` | Time between archive passes (one also runs at startup) |
+| `Storage:Archive:Bucket` | — | The bucket. Required while `Enabled`, and while any segment is archived |
+| `Storage:Archive:Prefix` | — | Object keys start with this (a `/` is added), then the segment's path in the data folder, e.g. `telltail/segments/events/2026/12/03/seg-....parquet` |
+| `Storage:Archive:ServiceUrl` | — | The service's `http` or `https` URL for S3-compatible services other than AWS; unset is AWS |
+| `Storage:Archive:Region` | — | The region; unset: `AWS_REGION` or the profile, or `us-east-1` with a `ServiceUrl` |
+| `Storage:Archive:ForcePathStyle` | `false` | Address the bucket in the path (`https://host/bucket/key`), as most self-hosted services need |
+| `Storage:Archive:AccessKeyId` | — | With `SecretAccessKey`; unset: the usual credential sources (environment, profile, instance or pod role) |
+| `Storage:Archive:SecretAccessKey` | — | Never logged; prefer an environment variable or a secret store over `appsettings.json` |
+| `Storage:Archive:CacheBytes` | `10737418240` | Archived segments downloaded for queries are kept in `<data>/archive-cache` up to this many bytes (10 GiB), least recently used dropped first; emptied at startup |
+| `Storage:Archive:MaxQueryBytes` | — | Most bytes of archived segments one query may read (downloaded, or already cached); a query needing more is refused (`400`, `range_too_large`) before downloading what would take it past. Unset: `CacheBytes`, but at least 10 GiB (`10737418240`), so a small or zero cache doesn't refuse every query. Per-filter retention isn't limited by it |
 | `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection (ClickHouse 24.3 or later), e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
 
 ## Metadata
