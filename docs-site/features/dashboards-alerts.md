@@ -11,7 +11,7 @@ A dashboard is a grid of panels, each running one [aggregate query](/query/refer
 - **Download** on a panel saves its result as CSV or JSON ([formats](/query/#export)).
 - **Variables** and **filters** above the panels make one dashboard serve every service or environment: see [variables](#variables) and [ad-hoc filters](#ad-hoc-filters).
 - **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so. Signals filter events, so metric panels ignore them.
-- Click a panel's title or result to open its query in Events over the same time range and with the same signals (with the variables' values and the ad-hoc filters written into the query; a panel that uses them links once its query has run, and not when that query, with the values written in, can't be opened: longer than a query can be, or with an `if` that an All variable left with a condition that is always true). A metric panel opens in the [metrics explorer](/features/metrics) instead. From the keyboard, Tab reaches each panel's title and then its result, and Enter on either opens it. The result is described to screen readers by a short summary (its largest values, or its value) and a reminder that Enter opens it; how much of that is read out depends on the screen reader.
+- Click a panel's title, or its result outside a group, to open its query in Events over the same time range and with the same signals (with the variables' values and the ad-hoc filters written into the query; a panel that uses them links once its query has run, and not when that query, with the values written in, can't be opened: longer than a query can be, or with an `if` that an All variable left with a condition that is always true). A metric panel opens in the [metrics explorer](/features/metrics) instead. Click a group (a point, bar, slice, cell, place or row) to see its events instead: see [drilldowns](#drilldowns). From the keyboard, Tab reaches each panel's title and then its result, and Enter on either opens it. The result is described to screen readers by a short summary (its largest values, or its value) and a reminder that Enter opens it; how much of that is read out depends on the screen reader.
 - If someone else saves a dashboard while you edit it, your save is refused rather than overwriting theirs: cancel to see their version, then edit again.
 
 Everyone can view dashboards; Editors and Admins create, edit and delete them.
@@ -22,6 +22,27 @@ select percentile(Elapsed, 95) where @Service = 'checkout' group by time(1m)
 select count(*) where @Level >= 'Error' group by @Service
 metric rate(http.server.request.duration) group by time(1m), @Service
 ```
+
+### Drilldowns
+
+Click a group in a panel to see the events it counts: Events opens filtered by the panel's `where` (with the variables' values and the ad-hoc filters written in, and the same signals) and the group's keys, over the group's time bucket (or, without one, the dashboard's time range):
+
+| Panel | Click | Opens |
+| --- | --- | --- |
+| Chart | A point | Its time bucket (cut to the time range at either end), and its line's group when the click is close to one line (else every line's events in that bucket) |
+| Table | A row, or the link at its start | The row's group (and bucket) |
+| Bar, pie | A bar, slice or legend entry | Its group; "Other" is many groups, so it opens nothing |
+| Heatmap | A cell | Its time bucket and row |
+| Map | A country or point | Its group (a country matched by several values, such as `us` and `US`, opens nothing) |
+| Single value, gauge | The value | The panel's `where`, over the time range |
+
+For `select count(*) where @Level = 'Error' group by time(5m), @Service`, a click on the `checkout` line at 10:05 opens `@Level = 'Error' and @Service = 'checkout'` from 10:05 to 10:10. Each key is compared with its value as TQL writes it: text quoted (`'O''Brien'`), numbers, `true`/`false`, and `= null` for the group without a value (missing or null), so the filter matches exactly the group's events. 200 and `'200'` are different groups, and different filters.
+
+Group keys that are expressions open the same way, the expression on the left (`(Elapsed - (Elapsed % 100)) = 300`, `(if (@Level = 'Error') then 'bad' else 'ok') = 'bad'`, `lower(@Service) = 'api'`). A key that can't be written as a comparison, or a value no TQL literal holds (an object or array), is left out, so the filter is wider than the group; the link's tooltip says which keys it doesn't narrow by. A panel whose `where` can't be written out (an `if` that an All variable left with a condition that is always true) has no drilldowns: a click opens its query, as on any other part of the panel.
+
+A metric panel's line opens the [metrics explorer](/features/metrics) with the query narrowed to that line's keys, over the dashboard's time range (a single bucket would be one point). On the Events page, an aggregate query's points and rows open their events the same way, and a click on a bar of the [histogram](/query/#time-range) narrows the range to its bucket (and, on one level's part of the bar, the filter to that level).
+
+Table rows, bars and legend entries are links: Tab reaches them and Enter opens them (Ctrl, ⌘ or Shift opens a new tab, as with any link). Chart points, slices, cells and places are for the mouse; from the keyboard, Enter on a single value or gauge opens its events, and on any other panel opens its query.
 
 ### Variables
 

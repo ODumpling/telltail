@@ -33,6 +33,8 @@ Each query you run is kept in your query history, so you don't have to type it a
 
 The range picker offers relative ranges (last 5 minutes to last 30 days) and an absolute from/to range. With no range selected, the search covers all time. In the URL: `?range=1h`, or `?from=...&to=...` as ISO timestamps.
 
+The histogram above the list counts the matching events over time, stacked by level. Drag across it to zoom to that span; click a bar to narrow the range to its bucket, and, on one level's part of the bar, the query to that level too (`and @Level = 'Error'`). An aggregate query's chart points and table rows open their own events the same way as on dashboards ([drilldowns](/features/dashboards-alerts#drilldowns)).
+
 ## Event details
 
 Click an event to open its details (`?event=<id>` in the URL): the message, level, timestamp, exception, trace link and a tree of every property and resource attribute. Each value has **include** and **exclude** actions that append `and Name = 'value'` (or `!=`) to the query, quoting names with backticks where needed and using `@Resource.<key>` for resource attributes. An event with a trace id links to its trace.
