@@ -210,7 +210,7 @@ public sealed class CompactionTests : IDisposable
     }
 
     [Fact]
-    public async Task A_missing_profile_file_in_a_bucket_is_left_alone_and_the_others_merge()
+    public async Task A_missing_profile_file_in_a_bucket_is_left_alone_until_it_is_back()
     {
         var sealedProfiles = new List<SegmentInfo>();
         using (var store = DuckDbEventStore.Open(_dataPath))
@@ -223,7 +223,8 @@ public sealed class CompactionTests : IDisposable
 
         DropStackBytesColumn();
         var missing = sealedProfiles[1];
-        File.Delete(Path.Combine(_dataPath, missing.Path));
+        var file = Path.Combine(_dataPath, missing.Path);
+        File.Move(file, file + ".away");
 
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
@@ -238,6 +239,13 @@ public sealed class CompactionTests : IDisposable
             // The next pass tries it again, and still leaves it alone.
             var again = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct);
             Assert.Equal((0, missing.Path), (again.SegmentsMerged, Assert.Single(again.Unreadable).Path));
+
+            // Once the file is back, the next pass reads its total and merges it.
+            File.Move(file + ".away", file);
+            var back = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct);
+            Assert.Equal((2, 1), (back.SegmentsMerged, back.SegmentsWritten));
+            Assert.Empty(back.Unreadable);
+            Assert.Equal(12L, Assert.Single(await store.ListProfileSegmentsAsync(Ct)).Rows);
         }
     }
 
