@@ -88,6 +88,7 @@ public static class OtlpPayload
     public static T ParseProtobuf<T>(ReadOnlySequence<byte> body, int maxRows = int.MaxValue)
         where T : IMessage<T>, new()
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxRows);
         if (OtlpWire.For<T>().Count(body, maxRows) > maxRows)
         {
             throw new TooManyRowsException(OtlpRecords.For<T>()!.What, maxRows);

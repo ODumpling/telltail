@@ -158,6 +158,71 @@ public sealed class OtlpRecordsTests
         Assert.Equal(request, OtlpPayload.Parse<ExportMetricsServiceRequest>(json, OtlpEncoding.Json, 8));
     }
 
+    // Every kind of metric data the protos define counts its data points, read from the schema rather than listed: a
+    // kind added by a proto update fails here until OtlpRecords.DataPoints names it.
+    [Fact]
+    public void Every_metric_kind_in_the_protos_counts_its_data_points()
+    {
+        var kinds = Metric.Descriptor.Oneofs.Single(o => o.Name == "data").Fields;
+        Assert.NotEmpty(kinds);
+        foreach (var kind in kinds)
+        {
+            var data = (IMessage)Activator.CreateInstance(kind.MessageType.ClrType)!;
+            var points = kind.MessageType.FindFieldByName("data_points");
+            Assert.True(points is { IsRepeated: true, FieldType: Google.Protobuf.Reflection.FieldType.Message }, $"{kind.Name} has no repeated data_points");
+            var list = (System.Collections.IList)points.Accessor.GetValue(data);
+            list.Add(Activator.CreateInstance(points.MessageType.ClrType));
+            list.Add(Activator.CreateInstance(points.MessageType.ClrType));
+            var metric = new Metric { Name = kind.Name };
+            kind.Accessor.SetValue(metric, data);
+            var request = new ExportMetricsServiceRequest
+            {
+                ResourceMetrics = { new ResourceMetrics { ScopeMetrics = { new ScopeMetrics { Metrics = { metric } } } } },
+            };
+
+            var protobuf = request.ToByteArray();
+            Assert.Equal(2, OtlpRecords.DataPoints.Count(new ReadOnlySequence<byte>(protobuf)));
+            Assert.Throws<TooManyRowsException>(() => OtlpPayload.Parse<ExportMetricsServiceRequest>(protobuf, OtlpEncoding.Protobuf, 1));
+            var json = Encoding.UTF8.GetBytes(JsonFormatter.Default.Format(request));
+            Assert.Throws<TooManyRowsException>(() => OtlpPayload.Parse<ExportMetricsServiceRequest>(json, OtlpEncoding.Json, 1));
+        }
+    }
+
+    // OtlpWire's assumptions about the protos: no maps or groups (it leaves map entries to parsing and has no group
+    // fields), and small field numbers (its tables are indexed by them). A proto update that breaks one fails here.
+    [Fact]
+    public void The_protos_have_no_maps_groups_or_large_field_numbers()
+    {
+        var seen = new HashSet<Google.Protobuf.Reflection.MessageDescriptor>();
+        var pending = new Stack<Google.Protobuf.Reflection.MessageDescriptor>(
+        [
+            ExportLogsServiceRequest.Descriptor,
+            ExportTraceServiceRequest.Descriptor,
+            ExportMetricsServiceRequest.Descriptor,
+            OpenTelemetry.Proto.Collector.Profiles.V1Development.ExportProfilesServiceRequest.Descriptor,
+        ]);
+        while (pending.TryPop(out var message))
+        {
+            if (!seen.Add(message))
+            {
+                continue;
+            }
+
+            foreach (var field in message.Fields.InFieldNumberOrder())
+            {
+                Assert.False(field.IsMap, $"{message.FullName}.{field.Name} is a map");
+                Assert.NotEqual(Google.Protobuf.Reflection.FieldType.Group, field.FieldType);
+                Assert.True(field.FieldNumber <= 1000, $"{message.FullName}.{field.Name} has field number {field.FieldNumber}");
+                if (field.FieldType == Google.Protobuf.Reflection.FieldType.Message)
+                {
+                    pending.Push(field.MessageType);
+                }
+            }
+        }
+
+        Assert.True(seen.Count > 40, $"only {seen.Count} message types reached");
+    }
+
     // A message whose length runs past what holds it doesn't parse: refused as malformed on the bytes, whatever the cap.
     [Fact]
     public void A_length_past_the_end_is_malformed()
@@ -297,6 +362,20 @@ public sealed class OtlpRecordsTests
         Assert.Throws<TooManyRowsException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, records - 1));
         var parsed = OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, records);
         Assert.Equal(records, parsed.ResourceLogs.Sum(r => r.ScopeLogs.Sum(s => s.LogRecords.Count)));
+    }
+
+    // A field name written with JSON escapes (resource, a backslash, u004cogs is resourceLogs) is the same field, and its records count.
+    [Fact]
+    public void Json_records_under_escaped_names_count()
+    {
+        // ~ stands for a backslash, so the escapes reach the JSON as written.
+        var json = """{"resource~u004cogs":[{"scope_~u006cogs":[{"log~u0052ecords":[{},{}]}]}]}""".Replace('~', (char)92);
+        Assert.Contains((char)92, json);
+        var body = Encoding.UTF8.GetBytes(json);
+
+        Assert.Throws<TooManyRowsException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, 1));
+        var parsed = OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, 2);
+        Assert.Equal(2, parsed.ResourceLogs.Single().ScopeLogs.Single().LogRecords.Count);
     }
 
     // Rewritten token by token, OTLP/JSON parses to the message it encodes: hex ids, escapes, non-ASCII text, numbers.

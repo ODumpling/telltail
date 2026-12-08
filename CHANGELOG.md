@@ -79,7 +79,8 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 ### Fixed
 
 - An ingest request with more records than `Ingest:QueueCapacity` is refused before its records are built, as profiles already were. This covers OTLP logs, traces and metrics over HTTP and gRPC, CLEF at `/ingest/clef` and `/api/events/raw`, and JSON at `/api/ingest/json`. The refusal is `413` (gRPC `RESOURCE_EXHAUSTED`), keeps the CORS headers for a public key, and stores none of the request.
-  - OTLP requests are counted on their encoded bytes, before they are parsed.
+  - OTLP logs, traces and metrics are counted on their encoded bytes, before they are parsed (profiles, as before, stop at the first sample past the limit while they are converted).
+  - A protobuf OTLP request is read through on its bytes before it is parsed, with or without a limit: one that doesn't read as the message (a field of wire type 6 or 7 included) is `400` (gRPC `INVALID_ARGUMENT`, whose detail now starts "Malformed OTLP protobuf payload:" as over HTTP), and unknown groups nested 100 deep, which parsed before, are refused too.
   - CLEF is refused at the first event past the limit and stops reading the body there.
   - A JSON array longer than the limit is refused before any event is built.
   - OTLP/JSON that repeats a key in one object is read instead of failing with `500`: a repeated field (such as `logRecords`) gets the values of every occurrence, and they all count toward the limit; another field takes the last value; a `oneof` set twice is `400`.
