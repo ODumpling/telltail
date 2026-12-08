@@ -6,15 +6,16 @@ import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 
 /**
  * `event` is the id of the event open in the details panel; `signals` the selected signal ids (`1,4`); `view` is
- * `patterns` for the log patterns of the matching events instead of the events.
+ * `patterns` for the log patterns of the matching events instead of the events. `signalsInFilter`: opened from an
+ * aggregate's group whose signals use now(), so they are written into the filter as they ran instead of selected.
  */
-export type EventsSearch = { filter?: string; signals?: string; event?: string; view?: 'patterns' } & TimeRange
+export type EventsSearch = { filter?: string; signals?: string; event?: string; view?: 'patterns'; signalsInFilter?: true } & TimeRange
 
 export const Route = createFileRoute('/events/')({
   // `?filter=true` / `?filter=123` arrive as primitives (see searchSerialization); String() restores the text.
   // Every key is set, even to undefined: the router passes unvalidated raw values through otherwise.
   validateSearch: (search: Record<string, unknown>): EventsSearch => {
-    const { filter, signals, event, view } = search
+    const { filter, signals, event, view, signalsInFilter } = search
     const { range, from, to } = parseTimeRange(search)
     return {
       filter:
@@ -24,6 +25,7 @@ export const Route = createFileRoute('/events/')({
       signals: parseSignalsParam(signals),
       event: typeof event === 'string' && event ? canonicalEventId(event) : undefined,
       view: view === 'patterns' ? 'patterns' : undefined,
+      signalsInFilter: signalsInFilter === true || signalsInFilter === 'true' ? true : undefined,
       range,
       from,
       to,

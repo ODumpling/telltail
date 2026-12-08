@@ -274,10 +274,13 @@ public static class OtlpGrpc
 
     /// <summary>
     /// <paramref name="method"/> as the server takes it: a request with more records than <paramref name="maxRows"/> (the
-    /// ingest queue's capacity) is refused with RESOURCE_EXHAUSTED on its bytes, before it is parsed (parsing builds every
-    /// record; <see cref="OtlpRecords"/>), and fields this version doesn't know are dropped rather than kept.
+    /// ingest queue's capacity), or that would take more than <paramref name="maxExpansion"/> times its size parsed
+    /// (<see cref="IngestOptions.OtlpMaxExpansion"/>), is refused with RESOURCE_EXHAUSTED on its bytes, before it is parsed
+    /// (parsing builds every record; <see cref="OtlpRecords"/>, <see cref="OtlpParseCost"/>), and fields this version
+    /// doesn't know are dropped rather than kept.
     /// </summary>
-    internal static Method<TRequest, TResponse> Capped<TRequest, TResponse>(Method<TRequest, TResponse> method, int maxRows, IngestMetrics metrics)
+    internal static Method<TRequest, TResponse> Capped<TRequest, TResponse>(
+        Method<TRequest, TResponse> method, int maxRows, int maxExpansion, IngestMetrics metrics, OtlpParseRefusals refusals)
         where TRequest : class, IMessage<TRequest>, new()
         where TResponse : class, IMessage<TResponse> =>
         new(method.Type, method.ServiceName, method.Name, Marshallers.Create<TRequest>(
@@ -286,7 +289,7 @@ public static class OtlpGrpc
             {
                 try
                 {
-                    return OtlpPayload.ParseProtobuf<TRequest>(context.PayloadAsReadOnlySequence(), maxRows);
+                    return OtlpPayload.ParseProtobuf<TRequest>(context.PayloadAsReadOnlySequence(), maxRows, maxExpansion);
                 }
                 catch (InvalidEventException ex)
                 {
@@ -295,6 +298,11 @@ public static class OtlpGrpc
                 catch (TooManyRowsException ex)
                 {
                     metrics.TooManyRecords();
+                    throw new RpcException(new Status(StatusCode.ResourceExhausted, ex.Message));
+                }
+                catch (TooLargeToParseException ex)
+                {
+                    refusals.Refused(OtlpParseRefusals.Signal<TRequest>(), ex);
                     throw new RpcException(new Status(StatusCode.ResourceExhausted, ex.Message));
                 }
             }), method.ResponseMarshaller);
@@ -416,14 +424,15 @@ public sealed class OtlpGrpcService
         },
         failure.Title));
 
-    internal sealed class Methods(IngestQueue queue, IngestMetrics metrics) : IServiceMethodProvider<OtlpGrpcService>
+    internal sealed class Methods(IngestQueue queue, IOptions<IngestOptions> options, IngestMetrics metrics, OtlpParseRefusals refusals) : IServiceMethodProvider<OtlpGrpcService>
     {
         public void OnServiceMethodDiscovery(ServiceMethodProviderContext<OtlpGrpcService> context)
         {
-            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportLogs, queue.Capacity, metrics), [], (_, request, call) => ExportLogsAsync(request, call));
-            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportTraces, queue.Capacity, metrics), [], (_, request, call) => ExportTracesAsync(request, call));
-            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportMetrics, queue.Capacity, metrics), [], (_, request, call) => ExportMetricsAsync(request, call));
-            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportProfiles, queue.Capacity, metrics), [], (_, request, call) => ExportProfilesAsync(request, call));
+            var expansion = options.Value.OtlpMaxExpansion;
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportLogs, queue.Capacity, expansion, metrics, refusals), [], (_, request, call) => ExportLogsAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportTraces, queue.Capacity, expansion, metrics, refusals), [], (_, request, call) => ExportTracesAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportMetrics, queue.Capacity, expansion, metrics, refusals), [], (_, request, call) => ExportMetricsAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportProfiles, queue.Capacity, expansion, metrics, refusals), [], (_, request, call) => ExportProfilesAsync(request, call));
         }
     }
 }

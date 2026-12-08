@@ -131,11 +131,33 @@ The profiles protocol is still in development upstream (`v1development`): its me
 
 The request body limit is the server's request body limit (`Kestrel:Limits:MaxRequestBodySize`, 30 MB by default, or over HTTP a [public key](/ingest/browser)'s cap when lower; public keys can't use gRPC). It applies to the body once decompressed too, over HTTP and gRPC, so lowering it also bounds what a gzipped request expands to. With the server's limit removed, OTLP/HTTP still stops decompressing at 30 MB, and gRPC has no limit.
 
-A request with more records (log records, spans or metric data points) than `Ingest:QueueCapacity` is refused as a whole, `413` (gRPC `RESOURCE_EXHAUSTED`). The records are counted on the request's encoded bytes before it is parsed, so a small, highly compressible request of many tiny records is refused without being parsed. (A protobuf request is read through on its bytes first whatever its size, and one that doesn't read as the message, a field of wire type 6 or 7 included, is refused with `400`, gRPC `INVALID_ARGUMENT`.) Records count as sent:
+A request with more records (log records, spans or metric data points) than `Ingest:QueueCapacity` is refused as a whole, `413` (gRPC `RESOURCE_EXHAUSTED`). The records are counted on the request's encoded bytes before it is parsed, so a small, highly compressible request of many tiny records is refused without being parsed. (A protobuf request is read through on its bytes first whatever its size, and one that doesn't read as the message, a field of wire type 6 or 7 or a packed value cut short included, is refused with `400`, gRPC `INVALID_ARGUMENT`.) Records count as sent:
 - records rejected in `partial_success` count;
 - a span repeated in the request counts each time;
 - data points of every metric type count, as do points flagged as having no recorded value, which aren't stored.
 
 Profiles are parsed first, then refused at the first sample past the limit as their rows are built.
 
-Fields the server doesn't know are dropped as they are read. A request within the record limit is parsed whole before its records are converted, so its memory grows with the body. Many tiny nested values, such as millions of empty attributes, can make a 30 MB body take about 1 GB while it is converted ([#291](https://github.com/ODumpling/telltail/issues/291)). That cost grows with the decompressed body, so lower the request body limit if it matters.
+### Memory while parsing
+
+Fields the server doesn't know are dropped as they are read. A request within the record limit is parsed whole before its records are converted, so the server bounds what that may take by the request's size. Before parsing it, it works out on the request's bytes what the parsed request will hold, by the message types it holds:
+- each message counts the object it is parsed into (40 to 300 bytes, by its type);
+- each non-empty string counts 22 bytes plus twice its length, and each byte string 56 bytes plus its length, even when empty;
+- each repeated field counts the array its values are kept in: room for 8, doubling as it fills; packed fixed-size values grow it at once to max(8, 2 × its room, what they need);
+- a message field that isn't repeated but is sent more than once in one message counts, each time after the first, what the earlier times did again. Parsing merges them, and in a `oneof` copies the earlier ones each time, which grows as the square of the times sent. Within a message merged so, the first time each such field is sent counts the earlier times of that message again too, at any depth;
+- OTLP/JSON counts its message the same way, plus 48 bytes for each property name and value, and twice the length of any past 24 characters that isn't a string field's value (a number, or bytes, a number or an enum name sent as a string: the parser reads each into a string). A property its message doesn't have is checked as parsing would skip it (its text is valid UTF-8, its numbers within a double's range) and left out, costing nothing.
+
+A request whose estimate is more than `Ingest:OtlpMaxExpansion` times its decompressed body (20 by default), or 64 MiB, whichever is more, is refused as a whole before it is parsed: `413` (gRPC `RESOURCE_EXHAUSTED`), with a message naming the setting. That is the guarantee: estimated parsed memory is at most the setting times the body, above the 64 MiB floor, so at most 600 MB for a request within the default 30 MB body limit. It applies to logs, traces, metrics and profiles, over HTTP and gRPC; queue inputs (Kafka, object storage) aren't limited. Each refusal is counted in `telltail.ingest.requests.too_large_to_parse` (tagged with its `signal`), and a warning naming the setting is logged at most once a minute. A body too small to reach its budget whatever it holds (up to 256 KiB with the defaults) is only read through, not costed, unless it sends a message field that isn't repeated twice in one message.
+
+What requests take, as a multiple of their size as protobuf:
+- an SDK's logs and spans, about 6; metrics, 5 to 12; records of many one-letter attributes with integer values, up to about 16. OTLP/JSON takes less.
+- Some shapes pass 20. With one-letter keys: arrays of bools (24), nested maps (24) and histograms of one bucket (28); realistic key lengths keep these well under. Large requests of attributes that are each an array of one value or a map of one field (22 to 24), and large profiles of many locations of one line each or many aggregated samples (22 to 30), are refused too, unless under about 2 MB (within the 64 MiB floor).
+- Many tiny nested values take far more. An empty attribute, span event, link, exemplar, array value or profile sample is 2 bytes of protobuf and 50 to 160 bytes parsed. So a 28 MB request of 14 million empty attributes, which took 940 MB to parse, is refused.
+
+If a client is refused, have it send smaller requests (a smaller batch in its SDK or Collector exporter), or raise `Ingest:OtlpMaxExpansion`; `0` turns the check off.
+
+A request past both limits is refused for too many records, unless bytes before the record past that limit don't read (`400`). Bytes that don't read anywhere are `400` too, past the budget or not; OTLP/JSON's are text the JSON reader refuses, while what only parsing checks (types, ids, a `oneof` set twice) is found within both limits.
+
+A refused protobuf request has allocated next to nothing; a refused OTLP/JSON one, up to about 4 times its body (its rewritten text, and the tokens read). Parsing an accepted request allocates more than it holds, for the collector to reclaim:
+- the arrays a repeated field outgrows, up to as much again;
+- for OTLP/JSON, the rewritten body (about its size), and short-lived tokens and text: up to about 74 bytes for each number in an array, about 3 times what is counted for it.

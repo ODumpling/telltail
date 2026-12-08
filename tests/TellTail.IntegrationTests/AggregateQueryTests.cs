@@ -7,7 +7,11 @@ using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
-/// <summary><c>POST /api/query</c>: invalid queries and access. Results are <see cref="StorageConformanceTests{TBackend}"/>.</summary>
+/// <summary>
+/// <c>POST /api/query</c>: invalid queries and access. Results are <see cref="StorageConformanceTests{TBackend}"/>. Nothing
+/// here ingests: the read key's count of the shared store is 0 whatever order the tests run in (tests that ingest are in
+/// <see cref="QueryOpenEndTests"/>, with a store of their own).
+/// </summary>
 public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<TellTailFactory>
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -50,6 +54,7 @@ public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("[[0]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
+
 }
 
 /// <summary>Aggregates only read the segments that overlap the time range.</summary>

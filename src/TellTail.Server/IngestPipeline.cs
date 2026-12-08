@@ -20,11 +20,12 @@ public static class IngestPipeline
             .BindConfiguration(IngestOptions.SectionName)
             .Validate(
                 o => o.QueueCapacity > 0 && o.BatchSize > 0 && o.BatchDelay >= TimeSpan.Zero
-                    && o.BatchDelay <= TimeSpan.FromMinutes(1) && o.RetryAfter >= TimeSpan.Zero,
-                "Ingest: QueueCapacity and BatchSize must be positive, BatchDelay within 0..1 minute, RetryAfter not negative.")
+                    && o.BatchDelay <= TimeSpan.FromMinutes(1) && o.RetryAfter >= TimeSpan.Zero && o.OtlpMaxExpansion >= 0,
+                "Ingest: QueueCapacity and BatchSize must be positive, BatchDelay within 0..1 minute, RetryAfter and OtlpMaxExpansion not negative.")
             .ValidateOnStart();
         builder.Services.AddMetrics();
         builder.Services.AddSingleton<IngestMetrics>();
+        builder.Services.AddSingleton<OtlpParseRefusals>();
         builder.Services.AddSingleton<IngestQueue>();
         builder.Services.AddSingleton<IngestRedaction>();
         builder.Services.AddSingleton<IngestFilters>();
@@ -168,6 +169,12 @@ public static class IngestPipeline
     /// OTLP requests are counted on their bytes, before they are parsed (<see cref="Ingest.Otlp.OtlpRecords"/>).
     /// </summary>
     public static int MaxIngestRows(this HttpContext http) => http.RequestServices.GetRequiredService<IngestQueue>().Capacity;
+
+    /// <summary>
+    /// Most an OTLP request may take parsed, as a multiple of its size (<see cref="IngestOptions.OtlpMaxExpansion"/>; 0 for no
+    /// limit): a request past it is refused on its bytes, before it is parsed (<see cref="Ingest.Otlp.OtlpParseCost"/>).
+    /// </summary>
+    public static int OtlpMaxExpansion(this HttpContext http) => http.RequestServices.GetRequiredService<IOptions<IngestOptions>>().Value.OtlpMaxExpansion;
 
     /// <summary>
     /// A request refused for more than <see cref="MaxIngestRows"/> rows: 413, as when the queue refuses it, counted in

@@ -33,8 +33,9 @@ describe('toTimeSeries', () => {
       times: [t0, t0 + 5 * minute, t0 + 10 * minute],
       hidden: 0,
       series: [
-        { label: 'count(*)', values: [0, 3, 0] },
-        { label: 'avg(Elapsed)', values: [null, 12.5, null] },
+        // The count's empty buckets are filled in as 0 (and marked, having no row).
+        { label: 'count(*)', aggregate: 1, values: [0, 3, 0], filled: [true, false, true] },
+        { label: 'avg(Elapsed)', aggregate: 2, values: [null, 12.5, null] },
       ],
     })
   })
@@ -52,7 +53,7 @@ describe('toTimeSeries', () => {
       to: iso(t0 + 15 * minute),
     }
 
-    expect(toTimeSeries(result)!.series).toEqual([{ label: 'count(*)', values: [null, 30, null] }])
+    expect(toTimeSeries(result)!.series).toEqual([{ label: 'count(*)', aggregate: 1, values: [null, 30, null] }])
   })
 
   it('names series by group and aggregate, and keeps only the largest', () => {
@@ -180,8 +181,9 @@ describe('toTimeSeries edge cases', () => {
     const series = toTimeSeries({ columns: [...columns], rows: [[iso(t0), 200, 1], [iso(t0), '200', 2]], truncated: false })!
 
     expect(series.series).toEqual([
-      { label: '200', values: [1] },
-      { label: '200', values: [2] },
+      // Each with its own typed key, to open its events by.
+      { label: '200', aggregate: 2, values: [1], group: [undefined, 200, undefined] },
+      { label: '200', aggregate: 2, values: [2], group: [undefined, '200', undefined] },
     ])
   })
 

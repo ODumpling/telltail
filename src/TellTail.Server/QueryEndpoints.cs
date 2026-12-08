@@ -16,7 +16,8 @@ public static class QueryEndpoints
 
     /// <summary>
     /// Runs a TQL aggregate query (<c>select count(*) where ... group by time(5m), @Service</c>) over an optional
-    /// <c>from</c> (inclusive) / <c>to</c> (exclusive) range. Returns <c>columns</c> (name + type), <c>rows</c> (arrays
+    /// <c>from</c> (inclusive) / <c>to</c> (exclusive) range; without <c>to</c> it ends at the instant the query ran (at
+    /// <c>from</c> when that is later: an empty range), unless <c>openEnd</c>. Returns <c>columns</c> (name + type), <c>rows</c> (arrays
     /// in column order) and <c>truncated</c> when more than <c>limit</c> rows matched. An invalid query is a 400 whose
     /// <c>errors.query</c> says what is wrong and whose <c>position</c>/<c>length</c> say where. <c>Query:*</c> limits
     /// apply (<see cref="QueryLimits"/>). <c>signals</c> (ids) narrows by those saved filters (OR within a group, AND
@@ -30,6 +31,10 @@ public static class QueryEndpoints
     /// as a variable's (<see cref="TqlParser.ParseFilterCondition"/>). With either, the result's <c>query</c> is the query
     /// as run, printed back as TQL (without the signals), to open it elsewhere: left out when that is longer than a query
     /// can be (<see cref="TqlParser.MaxLength"/>), so it couldn't be opened, or (as a safety net) doesn't parse again.
+    /// The result's <c>drilldown</c> says how a row opens what it counts (<see cref="Drilldown"/>: the <c>where</c> as
+    /// run, the TQL each group key is compared with, the time bucket's width), for dashboards' drilldowns; left out when
+    /// the <c>where</c> can't be written out as a filter. Its <c>now()</c> is written in as the instant the query ran
+    /// (also given as its <c>now</c>), and so are the signals when they use <c>now()</c> (<c>signalsInWhere</c>).
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
@@ -78,7 +83,13 @@ public static class QueryEndpoints
         // The query as run, for opening it elsewhere: only when something was bound into it.
         var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToQueryText(), text => TqlParser.ParseAggregate(text, computed)) : null;
 
-        if (limits.Value.CheckRange(request.From, request.To, time) is { } tooWide)
+        // One now() for the query and its drilldown's where (written in as this instant), which also ends a range without
+        // an end (unless openEnd): events stamped later aren't counted, so a row opened over the result's range lists what
+        // it counted. The range is checked as it runs, so the drilldown's range, opened again, passes the same check; a
+        // range left open (openEnd) is checked as the event list checks it, against the clock (not now rounded up).
+        var now = Drilldown.Instant(time.GetUtcNow());
+        var to = End(request, now);
+        if (limits.Value.CheckRange(request.From, to, time) is { } tooWide)
         {
             return tooWide;
         }
@@ -89,24 +100,36 @@ public static class QueryEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] });
         }
 
-        var (where, signalError) = await signals.CombineAsync(signalIds, query.Where, computed, cancellationToken);
+        // The signals' own filter, for the drilldown (written into its where when it uses now()), then ANDed before the
+        // query's where as SignalService.CombineAsync does.
+        var (signalFilter, signalError) = await signals.CombineAsync(signalIds, null, computed, cancellationToken);
         if (signalError is not null)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
         }
+
+        var where = signalFilter is null ? query.Where
+            : query.Where is null ? signalFilter
+            : new AndPredicate(signalFilter, query.Where, query.Where.Span);
 
         var result = await events.AggregateAsync(
             new EventAggregation
             {
                 Query = query with { Where = where },
                 From = request.From,
-                To = request.To,
-                Now = time.GetUtcNow(),
+                To = to,
+                Now = now,
                 Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);
-        return TypedResults.Ok(result with { Query = resolved });
+        var drilldown = Drilldown.Of(query, computed, now, signalFilter);
+        return TypedResults.Ok(result with { Query = resolved, Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to } });
     }
+
+    // The end of the range a query runs over: the one given; else, with openEnd, none (events stamped after now count
+    // too, as the event list shows them); else now, or the start when that is later (an empty range, never a reversed one).
+    private static DateTimeOffset? End(QueryRequest request, DateTimeOffset now) =>
+        request.To ?? (request.OpenEnd == true ? null : request.From is { } from && from > now ? from : now);
 
     // The query as run, printed back, if it can be opened elsewhere (Events, the metrics explorer): no longer than a query
     // can be, and parsing again (as it always should); else null, and the dashboard offers no link.
@@ -181,14 +204,22 @@ public static class QueryEndpoints
                     new Dictionary<string, string[]> { ["filters"] = ["Ad-hoc filters narrow events; a metric query can't use them."] });
             }
 
-            if (limits.CheckRange(request.From, request.To, time) is { } tooWide)
+            // As an event query's: one now(), which also ends a range without an end, checked as it runs (open: as listed).
+            var now = Drilldown.Instant(time.GetUtcNow());
+            var to = End(request, now);
+            if (limits.CheckRange(request.From, to, time) is { } tooWide)
             {
                 return tooWide;
             }
 
             var limit = limits.CapRows(request.Limit ?? MetricAggregation.DefaultLimit);
-            var result = await metrics.RunAsync(query, request.From, request.To, time.GetUtcNow(), limit, cancellationToken);
-            return TypedResults.Ok(variables is null ? result : result with { Query = Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)) });
+            var result = await metrics.RunAsync(query, request.From, to, now, limit, cancellationToken);
+            var drilldown = Drilldown.Of(query, now);
+            return TypedResults.Ok(result with
+            {
+                Query = variables is null ? null : Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)),
+                Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to },
+            });
         }
         catch (TqlException ex)
         {
@@ -206,6 +237,12 @@ public static class QueryEndpoints
     /// <param name="Signals">Saved signal ids whose filters narrow the query (OR within a group, AND across groups).</param>
     /// <param name="Variables">A dashboard's variables: name → values (null or empty: All), for the query's <c>{{name}}</c>.</param>
     /// <param name="Filters">A dashboard's ad-hoc filters, ANDed with the query's <c>where</c> (event queries only).</param>
+    /// <param name="OpenEnd">
+    /// Without <c>to</c>, leave the range open, as the event list does (events and points stamped after now count too;
+    /// the Events histogram, so its bars add up to the list), instead of ending it at the instant the query ran. The
+    /// drilldown's <c>to</c> is then left out, and <c>Query:MaxRange</c> is checked up to the clock, as the list checks
+    /// it. Ignored when <c>to</c> is given.
+    /// </param>
     public sealed record QueryRequest(
         string? Query,
         DateTimeOffset? From,
@@ -213,7 +250,8 @@ public static class QueryEndpoints
         int? Limit,
         IReadOnlyList<int>? Signals = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>?>? Variables = null,
-        IReadOnlyList<QueryFilter?>? Filters = null);
+        IReadOnlyList<QueryFilter?>? Filters = null,
+        bool? OpenEnd = null);
 
     /// <summary>An ad-hoc filter: <c>property operator value</c>.</summary>
     /// <param name="Property">One property as TQL writes it (<c>@Service</c>, <c>Http.Route</c>, <c>`http.method`</c>).</param>

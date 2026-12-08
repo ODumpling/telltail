@@ -40,6 +40,16 @@ describe('baselineWindow', () => {
     expect(baselineWindow('range', spike, shown)).toEqual(shown)
   })
 
+  // GPT Sol r6: within one millisecond, Date.parse gave the spike no length, and Compare sent an empty baseline.
+  it('moves windows exactly, to 100 ns, when they are finer than a millisecond', () => {
+    const tiny = { from: '2026-12-03T10:10:00.0001Z', to: '2026-12-03T10:10:00.0009Z' }
+    expect(baselineWindow('previous', tiny, shown)).toEqual({ from: '2026-12-03T10:09:59.9993Z', to: '2026-12-03T10:10:00.0001Z' })
+    expect(baselineWindow('day', tiny, shown)).toEqual({ from: '2026-12-02T10:10:00.0001Z', to: '2026-12-02T10:10:00.0009Z' })
+    // Across a millisecond: 1.5 ms back, borrowing from the millisecond.
+    const across = { from: '2026-12-03T10:10:00.0012Z', to: '2026-12-03T10:10:00.0027Z' }
+    expect(baselineWindow('previous', across, shown)).toEqual({ from: '2026-12-03T10:09:59.9997Z', to: '2026-12-03T10:10:00.0012Z' })
+  })
+
   it('keeps the local time of day across a daylight saving change', () => {
     vi.stubEnv('TZ', 'America/New_York')
     try {
@@ -117,5 +127,13 @@ describe('overlapNote', () => {
     expect(overlapNote(spike, { from: at('10:00'), to: at('10:10') })).toBeNull()
     expect(overlapNote(spike, { from: at('10:20'), to: at('10:30') })).toBeNull()
     expect(overlapNote(spike, { from: at('09:00'), to: at('09:10') })).toBeNull()
+  })
+
+  it('compares windows within a millisecond of each other exactly', () => {
+    const tiny = { from: '2026-12-03T10:10:00.0001Z', to: '2026-12-03T10:10:00.0009Z' }
+    // The period just before only meets it.
+    expect(overlapNote(tiny, { from: '2026-12-03T10:09:59.9993Z', to: '2026-12-03T10:10:00.0001Z' })).toBeNull()
+    expect(overlapNote(tiny, { from: '2026-12-03T10:10:00.0005Z', to: '2026-12-03T10:10:00.0007Z' })).toMatch(/^The spike holds the baseline/)
+    expect(overlapNote(tiny, { from: '2026-12-03T10:10:00.0005Z', to: '2026-12-03T10:10:00.0015Z' })).toMatch(/^The windows overlap/)
   })
 })

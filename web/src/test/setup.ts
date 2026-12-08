@@ -1,12 +1,17 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterEach, vi } from 'vitest'
+import { detachRenderedRouters } from './rendered-routers'
 
 // jsdom lacks scrollTo; the router calls it on navigation.
 window.scrollTo = () => {}
 
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  detachRenderedRouters()
+  // react-query hands its observers' updates to React on a 0 ms timer, which unmount doesn't cancel;
+  // let those run now, while jsdom still has a `window`, rather than after the file's teardown (#302).
+  if (!vi.isFakeTimers()) await new Promise((resolve) => setTimeout(resolve, 0))
   vi.unstubAllGlobals()
 })
 

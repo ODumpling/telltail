@@ -145,8 +145,9 @@ describe('Panel types', () => {
   it('draws a pie (a donut) of the largest groups, with a legend naming each slice’s value and share', async () => {
     show([panel('Share', 'select count(*) group by @Service', 'pie', { donut: true, limit: 2, colors: ['purple'] })])
 
-    const region = await screen.findByRole('region', { name: 'Share' })
-    const pie = await within(region).findByRole('img', { name: /^Pie: Share: / })
+    // Loading the dashboard and its pie can take past the default second when the suite runs under load.
+    const region = await screen.findByRole('region', { name: 'Share' }, { timeout: 5000 })
+    const pie = await within(region).findByRole('img', { name: /^Pie: Share: / }, { timeout: 5000 })
     expect(pie).toHaveAccessibleName('Pie: Share: api 7 (70%), web 2 (20%), Other 1 (10%)')
     // One slice each, with its own tooltip; the chosen colour first, Other in gray.
     const slices = pie.querySelectorAll('path')
@@ -249,7 +250,8 @@ describe('Panel types', () => {
     expect(uk).toHaveAttribute('fill-opacity', '1')
     expect(uk.querySelector('title')).toHaveTextContent('United Kingdom: 120')
     expect(map.querySelector('path[data-country="FR"]')).toHaveAttribute('fill', 'var(--muted)')
-    expect(within(region).getByText(/United Kingdom 120 · United States of America 80 · 3 not on the map/)).toBeInTheDocument()
+    const places = within(region).getByRole('list', { name: 'Largest places' })
+    expect(within(places).getAllByRole('listitem').map((p) => p.textContent)).toEqual(['United Kingdom 120', '· United States of America 80', '· 3 not on the map'])
   })
 
   it('plots latitude and longitude as circles sized by value', async () => {

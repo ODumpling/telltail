@@ -5,11 +5,12 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
+import { drillFor } from '@/components/drilldown'
 import { AskButton, AskPanel, ExplainQueryError } from '@/components/assistant'
 import { PatternsView } from '@/components/patterns-view'
 import { EventDetails } from '@/components/event-details'
 import { ExportMenu } from '@/components/export-menu'
-import { EventHistogram, type CompareSelection } from '@/components/event-histogram'
+import { EventHistogram, type CompareSelection, type HistogramPick } from '@/components/event-histogram'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
 import { RateChangePanel } from '@/components/rate-change-panel'
@@ -31,9 +32,10 @@ import {
   type LogEvent,
 } from '@/lib/api'
 import { saveFile, type ExportOption } from '@/lib/export'
+import { maxQueryLength } from '@/lib/drilldown'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { firstLine, formatTimestamp } from '@/lib/format'
-import { appendFilter, hasClause } from '@/lib/property-filter'
+import { appendFilter, hasClause, propertyFilter } from '@/lib/property-filter'
 import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
 import type { BaselineOption } from '@/lib/rate-change'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
@@ -46,7 +48,7 @@ const eventExportOptions: ExportOption<EventExportFormat>[] = [
 ]
 
 export function EventsPage() {
-  const { filter = '', signals: signalsParam, event: openId, view, range: preset, from, to } = useSearch({ from: '/events/' })
+  const { filter = '', signals: signalsParam, event: openId, view, range: preset, from, to, signalsInFilter } = useSearch({ from: '/events/' })
   const range = useMemo<TimeRange>(
     () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
@@ -139,7 +141,7 @@ export function EventsPage() {
   const recordQuery = useRecordQuery()
   const applyFilter = (next: string) => {
     if (next.trim() === filter.trim()) reload()
-    else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
+    else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined, signalsInFilter: undefined }) })
   }
 
   const applyRange = (next: TimeRange) => {
@@ -151,6 +153,7 @@ export function EventsPage() {
         signals: prev.signals,
         event: prev.event,
         view: prev.view,
+        signalsInFilter: prev.signalsInFilter,
         range: next.range,
         from: next.from,
         to: next.to,
@@ -158,8 +161,36 @@ export function EventsPage() {
     })
   }
 
+  // A histogram bar: its bucket, and the level clicked, if one was (a filter that already narrows to it keeps it once),
+  // with the filter the bar counted (the list's, or as it ran when it reads now(); then with the signals written in when
+  // one of them does). Past the longest query the server takes, as a chart point's drilldown does: the bucket without
+  // the level, or, when the filter alone is too long, nothing.
+  const pickBar = ({ from: start, to: end, level, filter: counted, signalsInWhere }: HistogramPick) => {
+    const clause = level === undefined ? null : propertyFilter({ builtIn: 'Level' }, level, 'include')
+    const withLevel = !clause || hasClause(counted, clause) ? counted.trim() : appendFilter(counted, clause)
+    const narrowed = withLevel.length <= maxQueryLength ? withLevel : counted.trim()
+    if (narrowed.length > maxQueryLength) return
+    void navigate({
+      search: (prev) => ({
+        filter: narrowed || undefined,
+        signals: signalsInWhere ? undefined : prev.signals,
+        event: undefined,
+        view: prev.view,
+        signalsInFilter: signalsInWhere ? true : prev.signalsInFilter,
+        range: undefined,
+        from: start,
+        to: end,
+      }),
+    })
+  }
+  // An aggregate result's groups open their events here, over the bounds it ran over, with the same signals.
+  const drill = useMemo(() => (results.data ? drillFor(results.data, signalsParam) : undefined), [results.data, signalsParam])
+
+  // Signals picked now are the ones selected: the note on signals written into the filter no longer applies.
   const toggleSignal = (id: number) =>
-    void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)) }) })
+    void navigate({
+      search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)), signalsInFilter: undefined }),
+    })
 
   // Drop ids with no signal (deleted, maybe by someone else) from the URL once the list says so.
   const knownIds = trustedList ? formatSignalIds(signals.ids) : signalsParam
@@ -309,6 +340,11 @@ export function EventsPage() {
           )}
         </div>
       </div>
+      {signalsInFilter && filter && (
+        <p className="-mt-2 text-xs text-muted-foreground">
+          The signals this group was counted with use now(), so they are written into the filter as they ran, not selected.
+        </p>
+      )}
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
       <FilterForm
         key={filter}
@@ -328,6 +364,7 @@ export function EventsPage() {
           from={data.pages[0].from}
           to={data.pages[0].to}
           onZoom={applyRange}
+          onPick={pickBar}
           comparing={comparing}
           spike={comparison?.spike ?? null}
           onComparingChange={(on) => {
@@ -370,7 +407,7 @@ export function EventsPage() {
                 {queryErrorMessage(results.error, 'Couldn’t run the query. Check that the server is running, then refresh.')}
               </p>
             ) : (
-              <AggregateResults result={results.data} />
+              <AggregateResults result={results.data} drill={drill} />
             )
           ) : patterns ? (
             patternResults.isPending ? (

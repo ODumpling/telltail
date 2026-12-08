@@ -1,4 +1,5 @@
 import type { AggregateResult } from '@/lib/api'
+import { compareInstants, earlierInstant, laterInstant } from '@/lib/time-range'
 
 const second = 1_000
 const minute = 60 * second
@@ -48,7 +49,8 @@ export type Histogram = {
   /** Bucket starts, ms. */
   times: number[]
   width: number
-  levels: { level: string; counts: number[] }[]
+  /** `level`: its name as shown ('(none)' for events without one); `value`: the stored level (null: none). */
+  levels: { level: string; value: string | null; counts: number[] }[]
   total: number
 }
 
@@ -66,34 +68,58 @@ export function histogramExtent(result: AggregateResult, width: number, start: n
 }
 
 export function toHistogram(result: AggregateResult, width: number, start: number, end: number): Histogram {
-  const counts = new Map<string, Map<number, number>>()
+  // By stored level, null for none: a level named "(none)" is another bar.
+  const counts = new Map<string | null, Map<number, number>>()
   let total = 0
   for (const [time, level, count] of result.rows) {
     const t = Date.parse(String(time))
     const n = Number(count)
-    const name = level == null ? '(none)' : String(level)
-    const byTime = counts.get(name) ?? new Map<number, number>()
+    const value = level == null ? null : String(level)
+    const byTime = counts.get(value) ?? new Map<number, number>()
     byTime.set(t, (byTime.get(t) ?? 0) + n)
-    counts.set(name, byTime)
+    counts.set(value, byTime)
     total += n
   }
   const [low, high] = histogramExtent(result, width, start, end)
   const times: number[] = []
   for (let t = low; t < high; t += width) times.push(t)
   const known = levelOrder.filter((l) => counts.has(l))
-  const other = [...counts.keys()].filter((l) => !levelOrder.includes(l))
+  const other = [...counts.keys()].filter((l) => l === null || !levelOrder.includes(l))
   return {
     times,
     width,
     total,
-    levels: [...known, ...other].map((level) => ({ level, counts: times.map((t) => counts.get(level)!.get(t) ?? 0) })),
+    levels: [...known, ...other].map((value) => ({ level: value ?? '(none)', value, counts: times.map((t) => counts.get(value)!.get(t) ?? 0) })),
   }
 }
 
-/** Cumulative counts, bottom level first: the top of each level's bar. */
-export function stack(levels: Histogram['levels']) {
+/**
+ * How much of its bucket's width a bar is asked to cover, from the bucket's start. The chart may draw it wider: uPlot
+ * drops a gap narrower than one device pixel, so narrow bars touch. Where a bar is, is read from how it was drawn
+ * ({@link barAt}), not worked out from this.
+ */
+export const barWidth = 0.9
+
+/** Where a bar was drawn across the plot, in canvas pixels: from `left`, `width` wide. */
+export type BarSpan = { left: number; width: number }
+
+/**
+ * The bar drawn under `px` (canvas pixels across the plot), by its index in `bars` (as the chart last drew them, one
+ * per bucket). Null in a gap between bars, outside them, and before any are drawn.
+ */
+export function barAt(bars: readonly (BarSpan | undefined)[], px: number): number | null {
+  if (!Number.isFinite(px)) return null
+  const index = bars.findIndex((bar) => bar != null && px >= bar.left && px < bar.left + bar.width)
+  return index < 0 ? null : index
+}
+
+/**
+ * Cumulative counts, bottom level first: the top of each level's bar. A level not `shown` (hidden from the legend)
+ * counts as none, so the levels above it are drawn down where it was.
+ */
+export function stack(levels: Histogram['levels'], shown?: readonly boolean[]) {
   const sums: number[][] = []
-  levels.forEach(({ counts }, i) => sums.push(counts.map((n, j) => n + (i > 0 ? sums[i - 1][j] : 0))))
+  levels.forEach(({ counts }, i) => sums.push(counts.map((n, j) => (shown?.[i] === false ? 0 : n) + (i > 0 ? sums[i - 1][j] : 0))))
   return sums
 }
 
@@ -104,7 +130,9 @@ export function stack(levels: Histogram['levels']) {
 export function zoomRange(fromMs: number, toMs: number, bounds: { from?: string; to?: string } = {}) {
   const start = Math.floor(Math.min(fromMs, toMs) / second) * second
   const end = Math.max(Math.ceil(Math.max(fromMs, toMs) / second) * second, start + second)
-  const from = Math.max(start, bounds.from ? Date.parse(bounds.from) : -Infinity)
-  const to = Math.min(end, bounds.to ? Date.parse(bounds.to) : Infinity)
-  return to > from ? { from: new Date(from).toISOString(), to: new Date(to).toISOString() } : null
+  // The list's own bound where it cuts the span, as given (it may be finer than a millisecond), and compared exactly:
+  // bounds within one millisecond of each other can still hold events.
+  const from = laterInstant(start, bounds.from)
+  const to = earlierInstant(end, bounds.to)
+  return compareInstants(to, from) > 0 ? { from, to } : null
 }

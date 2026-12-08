@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { queryErrorMessage, rateChangeQuery, type SelectedSignals } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
-import { fromLocalInput, toLocalInput } from '@/lib/time-range'
+import { compareInstants, fromLocalInput, toLocalInput } from '@/lib/time-range'
 import {
   baselineOptions,
   baselineWindow,
@@ -52,8 +52,9 @@ export function RateChangePanel({
   onClose: () => void
 }) {
   const id = useId()
-  // Comparing the whole range with itself says nothing: the period before instead.
-  const sameAsShown = spike.from === shown.from && spike.to === shown.to
+  // Comparing the whole range with itself says nothing: the period before instead. Compared as instants: the same one
+  // can be written more than one way (`.0005Z`, `.00050Z`, an offset).
+  const sameAsShown = compareInstants(spike.from, shown.from) === 0 && compareInstants(spike.to, shown.to) === 0
   const option = sameAsShown && baseline === 'range' ? 'previous' : baseline
   const compared = baselineWindow(option, spike, shown)
   const overlap = overlapNote(spike, compared)
@@ -166,7 +167,7 @@ function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange:
           from: from === shownFrom ? spike.from : fromLocalInput(from),
           to: to === shownTo ? spike.to : fromLocalInput(to),
         }
-        if (!next.from || !next.to || !(Date.parse(next.from) < Date.parse(next.to))) {
+        if (!next.from || !next.to || !(compareInstants(next.from, next.to) < 0)) {
           setError('Give a spike start before its end.')
           return
         }
