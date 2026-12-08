@@ -14,6 +14,8 @@ using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Profiles.V1Development;
 using OpenTelemetry.Proto.Collector.Trace.V1;
+using TellTail.Ingest;
+using TellTail.Ingest.Otlp;
 
 namespace TellTail.Server;
 
@@ -270,6 +272,33 @@ public static class OtlpGrpc
                 }
             });
 
+    /// <summary>
+    /// <paramref name="method"/> as the server takes it: a request with more records than <paramref name="maxRows"/> (the
+    /// ingest queue's capacity) is refused with RESOURCE_EXHAUSTED on its bytes, before it is parsed (parsing builds every
+    /// record; <see cref="OtlpRecords"/>), and fields this version doesn't know are dropped rather than kept.
+    /// </summary>
+    internal static Method<TRequest, TResponse> Capped<TRequest, TResponse>(Method<TRequest, TResponse> method, int maxRows, IngestMetrics metrics)
+        where TRequest : class, IMessage<TRequest>, new()
+        where TResponse : class, IMessage<TResponse> =>
+        new(method.Type, method.ServiceName, method.Name, Marshallers.Create<TRequest>(
+            method.RequestMarshaller.ContextualSerializer,
+            context =>
+            {
+                try
+                {
+                    return OtlpPayload.ParseProtobuf<TRequest>(context.PayloadAsReadOnlySequence(), maxRows);
+                }
+                catch (InvalidEventException ex)
+                {
+                    throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+                }
+                catch (TooManyRowsException ex)
+                {
+                    metrics.TooManyRecords();
+                    throw new RpcException(new Status(StatusCode.ResourceExhausted, ex.Message));
+                }
+            }), method.ResponseMarshaller);
+
     private static RpcException TooLarge() => new(new Status(StatusCode.ResourceExhausted, "Received message exceeds the maximum configured message size."));
 
     private sealed class BoundedGzipProvider(int limit) : ICompressionProvider
@@ -387,14 +416,14 @@ public sealed class OtlpGrpcService
         },
         failure.Title));
 
-    internal sealed class Methods : IServiceMethodProvider<OtlpGrpcService>
+    internal sealed class Methods(IngestQueue queue, IngestMetrics metrics) : IServiceMethodProvider<OtlpGrpcService>
     {
         public void OnServiceMethodDiscovery(ServiceMethodProviderContext<OtlpGrpcService> context)
         {
-            context.AddUnaryMethod(OtlpGrpc.ExportLogs, [], (_, request, call) => ExportLogsAsync(request, call));
-            context.AddUnaryMethod(OtlpGrpc.ExportTraces, [], (_, request, call) => ExportTracesAsync(request, call));
-            context.AddUnaryMethod(OtlpGrpc.ExportMetrics, [], (_, request, call) => ExportMetricsAsync(request, call));
-            context.AddUnaryMethod(OtlpGrpc.ExportProfiles, [], (_, request, call) => ExportProfilesAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportLogs, queue.Capacity, metrics), [], (_, request, call) => ExportLogsAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportTraces, queue.Capacity, metrics), [], (_, request, call) => ExportTracesAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportMetrics, queue.Capacity, metrics), [], (_, request, call) => ExportMetricsAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.Capped(OtlpGrpc.ExportProfiles, queue.Capacity, metrics), [], (_, request, call) => ExportProfilesAsync(request, call));
         }
     }
 }

@@ -29,7 +29,11 @@ public static class OtlpMetricNormalizer
 
     private const uint NoRecordedValue = (uint)DataPointFlags.NoRecordedValueMask;
 
-    public static OtlpMetricBatch Normalize(ExportMetricsServiceRequest request, DateTimeOffset ingestedAt)
+    /// <param name="request">The request.</param>
+    /// <param name="ingestedAt">When it was received.</param>
+    /// <param name="maxRows">Most data points the request may build (the ingest queue's capacity): past it the whole request is refused.</param>
+    /// <exception cref="TooManyRowsException">The request builds more than <paramref name="maxRows"/> data points.</exception>
+    public static OtlpMetricBatch Normalize(ExportMetricsServiceRequest request, DateTimeOffset ingestedAt, int maxRows = int.MaxValue)
     {
         var points = new List<MetricPoint>();
         var rejected = 0;
@@ -81,6 +85,7 @@ public static class OtlpMetricNormalizer
                         {
                             if (point(template) is { } normalized)
                             {
+                                TooManyRowsException.ThrowIfFull(points.Count, maxRows, "data points");
                                 points.Add(normalized);
                             }
                         }

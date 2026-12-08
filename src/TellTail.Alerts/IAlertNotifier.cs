@@ -41,6 +41,18 @@ public sealed record AlertNotification(
     public ComputedFields? Computed { get; init; }
 
     /// <summary>
+    /// An anomaly rule's expected value and band for the series at <see cref="At"/>; null for a threshold rule, a test, or a
+    /// series still learning.
+    /// </summary>
+    public Anomaly.AnomalyBand? Band { get; init; }
+
+    /// <summary>
+    /// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it
+    /// by, or whose baseline learned the level it fired on as normal), as its history entry says. Null otherwise.
+    /// </summary>
+    public string? Reason { get; init; }
+
+    /// <summary>
     /// An error-group rule's firing: the groups it found new or regressed (at most <see cref="ErrorGroupAlerts.MaxListed"/>;
     /// <see cref="Value"/> counts them all). Null for every other notification.
     /// </summary>

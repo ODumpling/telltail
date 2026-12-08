@@ -108,10 +108,13 @@
     "condition": "avg(Elapsed) >= 250 in 5m",
     "signals": [],
     "service": null,
-    "environment": null
+    "environment": null,
+    "anomaly": null
   },
   "group": null,
   "value": null,
+  "reason": null,
+  "expected": null,
   "operator": ">=",
   "threshold": 250,
   "window": "5m",

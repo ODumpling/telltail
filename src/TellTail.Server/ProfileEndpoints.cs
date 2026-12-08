@@ -251,11 +251,13 @@ public static class ProfileEndpoints
                 return TooLarge();
             }
 
-            batch = PprofParser.Parse(body, options, DateTimeOffset.UtcNow, http.RequestServices.GetRequiredService<IngestQueue>().Capacity);
+            batch = PprofParser.Parse(body, options, DateTimeOffset.UtcNow, http.MaxIngestRows());
         }
         catch (ProfileTooLargeException ex)
         {
-            return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: ex.Message);
+            // Past the rows (the whole request) it is counted as too many records; past the expansion budget it isn't.
+            var title = ex.WholeRequest ? http.TooManyRows(ex.Message).Title : ex.Message;
+            return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: title);
         }
         catch (UnsupportedEncodingException ex)
         {

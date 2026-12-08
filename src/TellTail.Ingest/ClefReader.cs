@@ -16,7 +16,15 @@ public static class ClefReader
     /// <summary>At most this many line errors are reported; <see cref="ClefBatch.Rejected"/> counts them all.</summary>
     public const int MaxReportedErrors = 100;
 
-    public static async Task<ClefBatch> ReadAsync(Stream body, DateTimeOffset ingestedAt, CancellationToken cancellationToken = default)
+    public static Task<ClefBatch> ReadAsync(Stream body, DateTimeOffset ingestedAt, CancellationToken cancellationToken = default) =>
+        ReadAsync(body, ingestedAt, int.MaxValue, cancellationToken);
+
+    /// <summary>
+    /// Reads <paramref name="body"/> line by line: at most <paramref name="maxRows"/> events (the ingest queue's capacity),
+    /// past which the whole payload is refused without reading the rest.
+    /// </summary>
+    /// <exception cref="TooManyRowsException">The payload has more than <paramref name="maxRows"/> valid events.</exception>
+    public static async Task<ClefBatch> ReadAsync(Stream body, DateTimeOffset ingestedAt, int maxRows, CancellationToken cancellationToken = default)
     {
         var events = new List<LogEvent>();
         var errors = new List<ClefLineError>();
@@ -37,7 +45,9 @@ public static class ClefReader
             try
             {
                 using var json = JsonDocument.Parse(line);
-                events.Add(EventNormalizer.NormalizeClef(json.RootElement, ingestedAt));
+                var normalized = EventNormalizer.NormalizeClef(json.RootElement, ingestedAt);
+                TooManyRowsException.ThrowIfFull(events.Count, maxRows, "events");
+                events.Add(normalized);
                 continue;
             }
             catch (JsonException ex)
