@@ -8,12 +8,15 @@ import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { ChannelsSection, selectClass } from '@/components/alert-channels'
+import { AnomalyChartView } from '@/components/anomaly-chart'
 import { SignalChecklist } from '@/components/signal-picker'
 import {
   alertGroupsQuery,
+  alertAnomalyQuery,
   alertHistoryQuery,
   alertOperators,
   alertsQuery,
+  anomalyDirections,
   authStateQuery,
   channelKindLabel as kindLabel,
   channelsQuery,
@@ -21,6 +24,7 @@ import {
   deleteAlert,
   deleteAlertGroup,
   errorsFrom,
+  previewAlert,
   setAlertGroupMuted,
   setAlertMuted,
   signalsQuery,
@@ -32,10 +36,14 @@ import {
   type AlertRuleKind,
   type AlertRule,
   type AlertRuleInput,
+  type AnomalyBaselineStatus,
+  type AnomalyChart,
+  type AnomalyDirection,
   type Channel,
   type Signal,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
+import { formatSpan } from '@/lib/format'
 import { describeSignals } from '@/lib/signals'
 
 const durationPattern = /^\d{1,6}\s*[smhd]$/i
@@ -44,11 +52,52 @@ const formatTime = (iso: string | null) => (iso ? new Date(iso).toLocaleString()
 
 const formatValue = (value: number | null) => (value === null ? '—' : value.toLocaleString(undefined, { maximumFractionDigits: 3 }))
 
-/** Short, human-readable condition: `> 3 in 1m`, or `New or regressed error groups in api, prod`. */
+const directionText: Record<AnomalyDirection, string> = { both: 'above or below', above: 'above', below: 'below' }
+
+/**
+ * Short, human-readable condition: `> 3 in 1m`, `deviates > 3× spread (above or below) in 1h`, or `New or regressed
+ * error groups in api, prod`.
+ */
 const conditionText = (rule: AlertRule) =>
   rule.kind === 'errorGroups'
     ? `New or regressed error groups${errorGroupScope(rule)}`
-    : `${rule.operator} ${rule.threshold.toLocaleString()} in ${rule.window}`
+    : rule.anomaly
+      ? `deviates > ${rule.anomaly.sensitivity.toLocaleString()}× spread (${directionText[rule.anomaly.direction]}${
+          rule.anomaly.minDeviation > 0 ? `, by ≥ ${rule.anomaly.minDeviation.toLocaleString()}` : ''
+        }) in ${rule.window}`
+      : `${rule.operator} ${rule.threshold.toLocaleString()} in ${rule.window}`
+
+const baselineLabels: Record<Exclude<AnomalyBaselineStatus, 'ready'>, string> = {
+  pending: 'Baseline pending',
+  learning: 'Learning',
+  none: 'No history',
+  error: 'Baseline error',
+}
+
+/** An anomaly rule's baseline in words, for its details. */
+function baselineText(rule: AlertRule): string | undefined {
+  const baseline = rule.anomaly?.baseline
+  if (!baseline) return undefined
+  // Where a series' oldest history was left out: how much it was learned from.
+  const span = formatSpan(baseline.learnedFrom, baseline.refreshedAt)
+  const shortened = baseline.shortened && span ? ` (history longer than one refresh reads: learned from the last ${span})` : ''
+  switch (baseline.status) {
+    case 'ready':
+      return `Learned ${formatTime(baseline.refreshedAt)}${shortened}: ${
+        baseline.series === 1 ? 'ready' : `${baseline.ready} of ${baseline.series} groups ready`
+      }`
+    case 'learning':
+      return baseline.shortened && span
+        ? `Learning: only the last ${span} of history fit in what one refresh reads (Alerts:Anomaly:MaxRows), short of what it needs to fire`
+        : `Learning: too little history to fire yet${baseline.readyAt ? `; ready from ${formatTime(baseline.readyAt)} if the series keeps reporting` : ''}`
+    case 'pending':
+      return 'Not learned yet (or not since the query changed): the server learns it within a minute or so'
+    case 'none':
+      return 'The query has no history to learn from yet'
+    case 'error':
+      return `Couldn’t learn it: ${baseline.error ?? 'unknown error'}`
+  }
+}
 
 /** ` in service api, environment prod`, or nothing for an error-group rule without filters. */
 const errorGroupScope = (rule: Pick<AlertRule, 'service' | 'environment'>) => {
@@ -158,6 +207,7 @@ function StatusBadges({ rule }: { rule: AlertRule }) {
         </Badge>
       )}
       {rule.state.groups?.capped && <Badge variant="outline">Too many groups</Badge>}
+      {rule.anomaly && rule.anomaly.baseline.status !== 'ready' && <Badge variant="outline">{baselineLabels[rule.anomaly.baseline.status]}</Badge>}
       {rule.state.lastError && <Badge variant="outline">Query error</Badge>}
       {rule.state.notificationError && <Badge variant="outline">Notifications failing</Badge>}
       {rule.muted && <Badge variant="outline">Muted</Badge>}
@@ -348,6 +398,22 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
             <dd>
               {conditionText(rule)}, checked every {rule.interval}
             </dd>
+            {rule.anomaly && (
+              <>
+                <dt className="text-muted-foreground">Baseline</dt>
+                <dd className={rule.anomaly.baseline.status === 'error' ? 'text-destructive' : undefined}>
+                  {baselineText(rule)}. Needs {rule.anomaly.minHistory} of history to fire.
+                </dd>
+                {!grouped && state.lastExpected != null && (
+                  <>
+                    <dt className="text-muted-foreground">Expected</dt>
+                    <dd className="tabular-nums">
+                      {formatValue(state.lastExpected)} at the last check (value {formatValue(state.lastValue)})
+                    </dd>
+                  </>
+                )}
+              </>
+            )}
             <dt className="text-muted-foreground">Suppression</dt>
             <dd>{rule.suppressFor === '0s' ? 'Notify once per firing' : `At most one firing notification per ${rule.suppressFor}`}</dd>
           </>
@@ -375,6 +441,8 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
           </>
         )}
       </dl>
+
+      {rule.anomaly && <AnomalySection rule={rule} />}
 
       {grouped && <GroupsSection rule={rule} canEdit={canEdit} />}
 
@@ -438,6 +506,23 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
   )
 }
 
+/** An anomaly rule's value against its learned baseline, per group for a grouped rule. */
+function AnomalySection({ rule }: { rule: AlertRule }) {
+  const [group, setGroup] = useState<string | null>(null)
+  const [days, setDays] = useState(3)
+  const { data, isPending, isError } = useQuery(alertAnomalyQuery(rule.id, group, days))
+
+  return isPending ? (
+    <p className="text-sm text-muted-foreground">Loading the baseline…</p>
+  ) : isError ? (
+    <p role="alert" className="text-sm text-destructive">
+      Couldn’t load the baseline chart.
+    </p>
+  ) : (
+    <AnomalyChartView chart={data} title="Value and baseline" days={days} onDays={setDays} onGroup={setGroup} />
+  )
+}
+
 /** A grouped rule's groups, each with its own state; Editors mute, unmute and remove them one by one. */
 function GroupsSection({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
   const { data, isPending, isError } = useQuery(alertGroupsQuery(rule.id))
@@ -447,7 +532,9 @@ function GroupsSection({ rule, canEdit }: { rule: AlertRule; canEdit: boolean })
       <h3 className="text-sm font-semibold">Groups</h3>
       {rule.state.groups?.capped && (
         <p role="status" className="text-sm text-muted-foreground">
-          The query returned more groups than are evaluated per rule: only the ones furthest past the threshold are
+          {rule.anomaly
+            ? 'The query returned more groups than are evaluated per rule: only those with the highest values (lowest for drops) are'
+            : 'The query returned more groups than are evaluated per rule: only the ones furthest past the threshold are'}{' '}
           tracked and notified. Narrow the query or group by fewer values.
         </p>
       )}
@@ -466,6 +553,7 @@ function GroupsSection({ rule, canEdit }: { rule: AlertRule; canEdit: boolean })
               <TableHead>Group</TableHead>
               <TableHead>Status</TableHead>
               <TableHead className="text-right">Last value</TableHead>
+              {rule.anomaly && <TableHead className="text-right">Expected</TableHead>}
               <TableHead>Firing since</TableHead>
               <TableHead>Last seen</TableHead>
               {canEdit && (
@@ -513,6 +601,7 @@ function GroupRow({ rule, group, canEdit }: { rule: AlertRule; group: AlertGroup
         </div>
       </TableCell>
       <TableCell className="text-right tabular-nums">{formatValue(group.lastValue)}</TableCell>
+      {rule.anomaly && <TableCell className="text-right tabular-nums">{formatValue(group.lastExpected ?? null)}</TableCell>}
       <TableCell className="whitespace-nowrap">{formatTime(group.firingSince)}</TableCell>
       <TableCell className="whitespace-nowrap text-muted-foreground">{formatTime(group.lastSeenAt)}</TableCell>
       {canEdit && (
@@ -555,6 +644,122 @@ function GroupRow({ rule, group, canEdit }: { rule: AlertRule; group: AlertGroup
   )
 }
 
+/**
+ * An anomaly condition's settings (N, direction, least history and deviation, window) and its preview: the baseline
+ * learned from the history now, charted with what would have fired.
+ */
+function AnomalyFields({
+  id,
+  form,
+  set,
+  errors,
+  fieldError,
+  preview,
+  previewing,
+  onPreview,
+  onPreviewChange,
+}: {
+  id: string
+  form: FormState
+  set: <K extends keyof FormState>(key: K, value: FormState[K]) => void
+  errors: Record<string, string>
+  fieldError: (field: string) => ReactNode
+  preview: { chart: AnomalyChart; days: number } | null
+  previewing: boolean
+  onPreview: () => void
+  onPreviewChange: (days: number, group: string | null) => void
+}) {
+  const described = (field: string) => (errors[field] ? `${id}-${field}-error` : undefined)
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted-foreground">Fire when the value over the last</span>
+        <Input
+          aria-label="Window"
+          value={form.window}
+          onChange={(e) => set('window', e.target.value)}
+          className="w-20 font-mono"
+          autoComplete="off"
+          aria-invalid={!!errors.window}
+          aria-describedby={described('window')}
+        />
+        <span className="text-sm text-muted-foreground">is more than</span>
+        <Input
+          aria-label="Sensitivity"
+          inputMode="decimal"
+          value={form.sensitivity}
+          onChange={(e) => set('sensitivity', e.target.value)}
+          className="w-16 tabular-nums"
+          aria-invalid={!!errors.sensitivity}
+          aria-describedby={described('sensitivity')}
+        />
+        <span className="text-sm text-muted-foreground">spreads</span>
+        <select
+          aria-label="Direction"
+          value={form.direction}
+          onChange={(e) => set('direction', e.target.value as AnomalyDirection)}
+          className={`${selectClass} w-36`}
+        >
+          {anomalyDirections.map((d) => (
+            <option key={d} value={d}>
+              {directionText[d]}
+            </option>
+          ))}
+        </select>
+        <span className="text-sm text-muted-foreground">what is usual</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted-foreground">once it has</span>
+        <Input
+          aria-label="Least history"
+          value={form.minHistory}
+          onChange={(e) => set('minHistory', e.target.value)}
+          className="w-20 font-mono"
+          autoComplete="off"
+          aria-invalid={!!errors.minHistory}
+          aria-describedby={described('minHistory')}
+        />
+        <span className="text-sm text-muted-foreground">of history, and by at least</span>
+        <Input
+          aria-label="Least deviation"
+          inputMode="decimal"
+          value={form.minDeviation}
+          onChange={(e) => set('minDeviation', e.target.value)}
+          className="w-20 tabular-nums"
+          aria-invalid={!!errors.minDeviation}
+          aria-describedby={described('minDeviation')}
+        />
+      </div>
+      <p className="text-sm text-muted-foreground">
+        What is usual is learned per hour of the week (UTC) from the query’s history: the median, and the typical
+        deviation from it as the spread. Higher N fires less; the least deviation keeps small changes quiet. The window is
+        1m to 1h.
+      </p>
+      {fieldError('anomaly')}
+      {fieldError('sensitivity')}
+      {fieldError('direction')}
+      {fieldError('minHistory')}
+      {fieldError('minDeviation')}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="outline" size="sm" onClick={onPreview} disabled={previewing}>
+          {previewing ? 'Learning…' : preview ? 'Preview again' : 'Preview'}
+        </Button>
+        <span className="text-sm text-muted-foreground">Learns the baseline from the history now and shows what would have fired.</span>
+      </div>
+      {fieldError('preview')}
+      {preview && (
+        <AnomalyChartView
+          chart={preview.chart}
+          title="Preview"
+          days={preview.days}
+          onDays={(days) => onPreviewChange(days, preview.chart.group)}
+          onGroup={(group) => onPreviewChange(preview.days, group)}
+        />
+      )}
+    </div>
+  )
+}
+
 type FormState = {
   title: string
   kind: AlertRuleKind
@@ -569,9 +774,19 @@ type FormState = {
   muted: boolean
   channelIds: number[]
   signalIds: number[]
+  condition: 'threshold' | 'anomaly'
+  sensitivity: string
+  direction: AnomalyDirection
+  minHistory: string
+  minDeviation: string
 }
 
 const toForm = (rule: AlertRule | null): FormState => ({
+  condition: rule?.anomaly ? 'anomaly' : 'threshold',
+  sensitivity: String(rule?.anomaly?.sensitivity ?? 3),
+  direction: rule?.anomaly?.direction ?? 'both',
+  minHistory: rule?.anomaly?.minHistory ?? '14d',
+  minDeviation: String(rule?.anomaly?.minDeviation ?? 0),
   title: rule?.title ?? '',
   kind: rule?.kind ?? 'query',
   service: rule?.service ?? '',
@@ -592,12 +807,35 @@ function validate(form: FormState): Record<string, string> {
   if (!form.title.trim()) errors.title = 'Enter a title.'
   // An error-group rule has no condition, window or suppression: only its interval is checked.
   const errorGroups = form.kind === 'errorGroups'
-  if (!errorGroups && (form.threshold.trim() === '' || !Number.isFinite(Number(form.threshold)))) errors.threshold = 'Enter a number.'
+  if (!errorGroups && form.condition === 'threshold' && (form.threshold.trim() === '' || !Number.isFinite(Number(form.threshold)))) {
+    errors.threshold = 'Enter a number.'
+  }
   for (const field of errorGroups ? (['interval'] as const) : (['window', 'interval', 'suppressFor'] as const)) {
     if (!durationPattern.test(form[field].trim())) errors[field] = 'Enter a duration such as 30s, 5m, 1h or 1d.'
   }
+  if (!errorGroups && form.condition === 'anomaly') Object.assign(errors, validateAnomaly(form))
   return errors
 }
+
+/** The anomaly settings' errors (the server checks the window's 1m to 1h and the most history). */
+function validateAnomaly(form: FormState): Record<string, string> {
+  const errors: Record<string, string> = {}
+  const sensitivity = Number(form.sensitivity)
+  if (form.sensitivity.trim() === '' || !Number.isFinite(sensitivity) || sensitivity < 0.5 || sensitivity > 50) {
+    errors.sensitivity = 'Enter a number from 0.5 to 50.'
+  }
+  if (!durationPattern.test(form.minHistory.trim())) errors.minHistory = 'Enter a duration such as 14d.'
+  const minDeviation = Number(form.minDeviation)
+  if (form.minDeviation.trim() !== '' && (!Number.isFinite(minDeviation) || minDeviation < 0)) errors.minDeviation = 'Enter 0 or more.'
+  return errors
+}
+
+const anomalyInput = (form: FormState) => ({
+  sensitivity: Number(form.sensitivity),
+  direction: form.direction,
+  minHistory: form.minHistory.trim(),
+  minDeviation: form.minDeviation.trim() === '' ? 0 : Number(form.minDeviation),
+})
 
 function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: AlertRule | null) => void }) {
   const queryClient = useQueryClient()
@@ -653,7 +891,35 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       kind: form.kind,
       service: form.kind === 'errorGroups' ? form.service.trim() || null : null,
       environment: form.kind === 'errorGroups' ? form.environment.trim() || null : null,
+      ...(form.kind !== 'errorGroups' && form.condition === 'anomaly' && { anomaly: anomalyInput(form) }),
     })
+  }
+
+  // The preview: learned from the history as the form stands when asked; days and group read it again.
+  const [preview, setPreview] = useState<{ chart: AnomalyChart; days: number } | null>(null)
+  const runPreview = useMutation({
+    mutationFn: ({ days, group }: { days: number; group: string | null }) =>
+      previewAlert({
+        query: form.query.trim(),
+        window: form.window.trim(),
+        anomaly: anomalyInput(form),
+        signalIds: form.signalIds,
+        group,
+        days,
+      }).then((chart) => ({ chart, days })),
+    onMutate: () => setErrors((e) => Object.fromEntries(Object.entries(e).filter(([key]) => key !== 'preview'))),
+    onSuccess: setPreview,
+    onError: (error) => {
+      setPreview(null)
+      const { form: message, ...fields } = errorsFrom(error, 'Couldn’t preview. Try again.')
+      setErrors((e) => ({ ...e, ...fields, ...(message && { preview: message }) }))
+    },
+  })
+  const previewNow = () => {
+    const next = validateAnomaly(form)
+    if (!durationPattern.test(form.window.trim())) next.window = 'Enter a duration such as 30s, 5m, 1h or 1d.'
+    setErrors(next)
+    if (Object.keys(next).length === 0) runPreview.mutate({ days: preview?.days ?? 3, group: null })
   }
 
   const errorId = (field: string) => `${id}-${field}-error`
@@ -784,6 +1050,41 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
 
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-2 text-sm font-medium">Condition</legend>
+          <div role="radiogroup" aria-label="Condition kind" className="flex flex-wrap gap-4 text-sm">
+            <label className="flex items-center gap-2">
+              <input
+                type="radio"
+                name={`${id}-condition`}
+                checked={form.condition === 'threshold'}
+                onChange={() => set('condition', 'threshold')}
+                className="size-4"
+              />
+              Passes a threshold
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="radio"
+                name={`${id}-condition`}
+                checked={form.condition === 'anomaly'}
+                onChange={() => set('condition', 'anomaly')}
+                className="size-4"
+              />
+              Deviates from baseline
+            </label>
+          </div>
+          {form.condition === 'anomaly' ? (
+            <AnomalyFields
+              id={id}
+              form={form}
+              set={set}
+              errors={errors}
+              fieldError={fieldError}
+              preview={preview}
+              previewing={runPreview.isPending}
+              onPreview={previewNow}
+              onPreviewChange={(days, group) => runPreview.mutate({ days, group })}
+            />
+          ) : (
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm text-muted-foreground">Fire when the value is</span>
             <select
@@ -818,6 +1119,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
               aria-describedby={errors.window ? errorId('window') : undefined}
             />
           </div>
+          )}
           {fieldError('operator')}
           {fieldError('threshold')}
           {fieldError('window')}

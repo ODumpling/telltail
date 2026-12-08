@@ -182,7 +182,24 @@
         "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Channels to notify, by name." },
         "kind": { "oneOf": [{ "enum": ["query", "errorGroups"] }, { "type": "null" }], "description": "query (the default) or errorGroups: fires for new or regressed error groups; its query, operator, threshold, window, suppressFor and signals are not used." },
         "service": { "type": ["string", "null"], "maxLength": 200, "description": "An errorGroups rule: only groups with occurrences from this service." },
-        "environment": { "type": ["string", "null"], "maxLength": 200, "description": "An errorGroups rule: only groups with occurrences from this environment." }
+        "environment": { "type": ["string", "null"], "maxLength": 200, "description": "An errorGroups rule: only groups with occurrences from this environment." },
+        "anomaly": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["sensitivity", "direction", "minHistory"],
+              "additionalProperties": false,
+              "properties": {
+                "sensitivity": { "type": "number", "minimum": 0.5, "maximum": 50, "description": "N: fire when the value is more than N spreads from its baseline." },
+                "direction": { "enum": ["both", "above", "below"] },
+                "minHistory": { "$ref": "#/$defs/duration", "description": "History the baseline needs before the rule fires." },
+                "minDeviation": { "type": "number", "minimum": 0, "description": "Least deviation from the expected value that fires." }
+              }
+            },
+            { "type": "null" }
+          ],
+          "description": "An anomaly condition instead of the threshold (operator and threshold are then unused); the window must be 1m to 1h."
+        }
       }
     }
   }

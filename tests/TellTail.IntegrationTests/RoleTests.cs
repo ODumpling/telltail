@@ -62,6 +62,7 @@ public sealed class RoleTests : IAsyncDisposable
         { "PUT", "/api/alerts/999/groups/0123456789abcdef0123456789abcdef/muted", 401, 403, 404, 404 },
         { "DELETE", "/api/alerts/999/groups/0123456789abcdef0123456789abcdef", 401, 403, 404, 404 },
         { "POST", "/api/alerts/999/test", 401, 403, 404, 404 },
+        { "POST", "/api/alerts/preview", 401, 403, 200, 200 },
         { "DELETE", "/api/alerts/999", 401, 403, 404, 404 },
         { "GET", "/api/audit", 401, 403, 403, 200 },
         { "GET", "/api/dashboards", 401, 200, 200, 200 },
@@ -104,6 +105,7 @@ public sealed class RoleTests : IAsyncDisposable
                     "/api/alerts/999/muted" or "/api/alerts/999/groups/0123456789abcdef0123456789abcdef/muted" => new { muted = true },
                     "/api/dashboards" or "/api/dashboards/999" => new { title = "t", panels = new[] { new { title = "p", query = "select count(*)", visualization = "chart", width = 6, height = 2 } } },
                     "/api/alerts/999/test" => new { },
+                    "/api/alerts/preview" => new { query = "", window = "10m" },
                     _ => new { role = "Viewer" },
                 });
             }

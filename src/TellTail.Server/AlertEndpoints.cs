@@ -2,7 +2,10 @@ using System.Globalization;
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using TellTail.Alerts;
+using TellTail.Alerts.Anomaly;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
@@ -12,9 +15,10 @@ using TellTail.Query;
 namespace TellTail.Server;
 
 /// <summary>
-/// Alert rules: <c>/api/alerts</c>. Viewers read rules, state and history; Editors create, edit, mute, delete and
-/// test-send. Rules notify shared channels (<see cref="AlertChannelEndpoints"/>); delivery errors are only shown to
-/// Editors (they can echo a channel's URL, which often carries credentials).
+/// Alert rules: <c>/api/alerts</c>. Viewers read rules, state and history; Editors create, edit, mute, delete,
+/// test-send and preview anomaly conditions (only they can save the rule a preview is for). Rules notify shared channels
+/// (<see cref="AlertChannelEndpoints"/>); delivery errors are only shown to Editors (they can echo a channel's URL, which
+/// often carries credentials).
 /// </summary>
 public static class AlertEndpoints
 {
@@ -25,6 +29,7 @@ public static class AlertEndpoints
         alerts.MapGet("/{id:int}", Get).WithName("GetAlert");
         alerts.MapGet("/{id:int}/history", History).WithName("GetAlertHistory");
         alerts.MapGet("/{id:int}/groups", Groups).WithName("ListAlertGroups");
+        alerts.MapGet("/{id:int}/anomaly", Anomaly).WithName("GetAlertAnomaly").WithQueryLimits();
 
         var manage = alerts.MapGroup("").RequireAuthorization(UserAuthentication.EditorPolicy);
         manage.MapPost("", Create).WithName("CreateAlert");
@@ -34,6 +39,7 @@ public static class AlertEndpoints
         manage.MapDelete("/{id:int}/groups/{groupId}", DeleteGroup).WithName("DeleteAlertGroup");
         manage.MapDelete("/{id:int}", Delete).WithName("DeleteAlert");
         manage.MapPost("/{id:int}/test", Test).WithName("TestAlert");
+        manage.MapPost("/preview", Preview).WithName("PreviewAlert").WithQueryLimits();
         alerts.MapAlertChannelEndpoints();
         return api;
     }
@@ -44,13 +50,14 @@ public static class AlertEndpoints
         var editor = await IsEditor(authorization, user);
         var counts = await rules.GroupCountsAsync(cancellationToken: cancellationToken);
         var computed = await db.LoadComputedFieldsAsync(cancellationToken);
-        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts, computed)));
+        var baselines = await rules.BaselinesAsync(cancellationToken: cancellationToken);
+        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback)));
     }
 
     private static async Task<IResult> Get(
         int id, AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db, CancellationToken cancellationToken) =>
         await rules.GetAsync(id, cancellationToken) is { } rule
-            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)))
+            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(id, cancellationToken), rules.AnomalyLookback))
             : TypedResults.NotFound();
 
     /// <summary>Newest first: <c>limit</c> entries (default 50, at most 200); <c>group</c>: only those about that group.</summary>
@@ -75,6 +82,119 @@ public static class AlertEndpoints
         }
 
         return TypedResults.Ok((await rules.GroupsAsync(id, cancellationToken)).Select(ToDto));
+    }
+
+    /// <summary>
+    /// An anomaly rule's chart: one series (<c>group</c>: a group's id; default the first) over the last <c>days</c> (1 to 7,
+    /// default 3) with its stored baseline's band and the buckets that deviate. 400 for a threshold rule.
+    /// </summary>
+    private static async Task<IResult> Anomaly(
+        int id, string? group, int? days, AlertRuleService rules, AnomalyBaselines baselines, MetadataDbContext db, TimeProvider time,
+        CancellationToken cancellationToken)
+    {
+        if (await rules.GetAsync(id, cancellationToken) is not { } rule)
+        {
+            return TypedResults.NotFound();
+        }
+
+        if (rule.Condition != AlertConditionKind.Anomaly)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["condition"] = ["Only anomaly rules have a baseline."] });
+        }
+
+        AnomalyQuery query;
+        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
+        try
+        {
+            query = AnomalyQuery.Resolve(rule.Query, rule.Signals, computed);
+        }
+        catch (Exception ex) when (ex is TqlException or InvalidOperationException)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["query"] = [ex.Message] });
+        }
+
+        return TypedResults.Ok(await baselines.ChartAsync(
+            db, rule, query, computed, string.IsNullOrEmpty(group) ? null : group, days ?? AnomalyCharts.DefaultDays, time.GetUtcNow(), cancellationToken));
+    }
+
+    /// <summary>
+    /// Previews an anomaly condition before it is saved: the query's (and signals') baselines learned now from its history
+    /// (the lookback, at most <c>Query:MaxRange</c>), and one series over the last <c>days</c> with its band and the
+    /// buckets that would have fired. Read-only: nothing is saved.
+    /// </summary>
+    private static async Task<IResult> Preview(
+        AnomalyPreviewRequest request, AnomalyBaselines baselines, MetadataDbContext db, IOptions<AlertOptions> options, TimeProvider time,
+        CancellationToken cancellationToken)
+    {
+        var errors = new Dictionary<string, string[]>();
+        var anomaly = request.Anomaly ?? new AlertAnomalyInput();
+        if (!AlertDuration.TryParse(request.Window, out var window) || window < AlertRuleService.MinAnomalyWindow || window > AlertRuleService.MaxAnomalyWindow)
+        {
+            errors["window"] = ["Enter a duration from 1m to 1h."];
+        }
+
+        var sensitivity = anomaly.Sensitivity ?? AlertRuleService.DefaultSensitivity;
+        if (!double.IsFinite(sensitivity) || sensitivity < AlertRuleService.MinSensitivity || sensitivity > AlertRuleService.MaxSensitivity)
+        {
+            errors["sensitivity"] = ["Enter a number from 0.5 to 50."];
+        }
+
+        var direction = AlertCondition.ParseDirection(anomaly.Direction);
+        if (direction is null)
+        {
+            errors["direction"] = ["Choose above, below or both."];
+        }
+
+        var lookback = baselines.Lookback();
+        if (!AnomalyBaselines.Usable(lookback))
+        {
+            errors["anomaly"] = [AnomalyBaselines.UnusableError(lookback)];
+        }
+
+        var minHistory = AlertRuleService.DefaultMinHistory(lookback);
+        if (anomaly.MinHistory is not null && (!AlertDuration.TryParse(anomaly.MinHistory, out minHistory) || minHistory < AlertRuleService.MinAnomalyHistory))
+        {
+            errors["minHistory"] = ["Enter a duration of at least 1d."];
+        }
+
+        var minDeviation = anomaly.MinDeviation ?? 0;
+        if (!double.IsFinite(minDeviation) || minDeviation < 0)
+        {
+            errors["minDeviation"] = ["Enter 0 or more."];
+        }
+
+        var signalIds = (request.SignalIds ?? []).Distinct().ToArray();
+        var signals = signalIds.Length is 0 or > Data.Signals.Signal.MaxSelected
+            ? []
+            : await db.Signals.AsNoTracking().Where(s => signalIds.Contains(s.Id)).ToListAsync(cancellationToken);
+        if (signals.Count != signalIds.Length)
+        {
+            errors["signalIds"] = ["Choose existing signals (at most 50)."];
+        }
+
+        AnomalyQuery? query = null;
+        try
+        {
+            query = AnomalyQuery.Resolve(request.Query?.Trim() ?? "", signals, await db.LoadComputedFieldsAsync(cancellationToken));
+        }
+        catch (TqlException ex)
+        {
+            errors["query"] = [ex.Message];
+        }
+        catch (InvalidOperationException ex)
+        {
+            errors["signalIds"] = [ex.Message];
+        }
+
+        if (errors.Count > 0)
+        {
+            return TypedResults.ValidationProblem(errors, title: "Invalid preview");
+        }
+
+        var settings = new AnomalySettings(sensitivity, direction!.Value, minHistory, minDeviation);
+        return TypedResults.Ok(await baselines.PreviewAsync(
+            query!, window, settings, string.IsNullOrEmpty(request.Group) ? null : request.Group, request.Days ?? AnomalyCharts.DefaultDays,
+            time.GetUtcNow(), options.Value.GroupCap, cancellationToken));
     }
 
     private static async Task<IResult> MuteGroup(
@@ -126,10 +246,11 @@ public static class AlertEndpoints
         }
 
         var signals = rule!.Signals.Count > 0 ? $"; signals: {string.Join(", ", rule.Signals.Select(s => s.Title).Order())}" : "";
-        var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}";
+        var anomaly = rule.Condition == AlertConditionKind.Anomaly ? $"; anomaly: {AlertCondition.Describe(rule, "value")}" : "";
+        var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}{anomaly}";
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), created, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)));
+        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
     }
 
     private static async Task<IResult> Update(
@@ -150,7 +271,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
     }
 
     private static async Task<IResult> Mute(
@@ -165,7 +286,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
     }
 
     private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
@@ -196,7 +317,10 @@ public static class AlertEndpoints
             ("service", before.ErrorGroupService != after.ErrorGroupService),
             ("environment", before.ErrorGroupEnvironment != after.ErrorGroupEnvironment),
             ("query", before.Query != after.Query),
-            ("condition", before.Operator != after.Operator || !before.Threshold.Equals(after.Threshold)),
+            ("condition", before.Condition != after.Condition || before.Operator != after.Operator || !before.Threshold.Equals(after.Threshold)),
+            ("anomaly", after.Condition == AlertConditionKind.Anomaly && before.Condition == AlertConditionKind.Anomaly
+                && (!before.AnomalySensitivity.Equals(after.AnomalySensitivity) || before.AnomalyDirection != after.AnomalyDirection
+                    || before.AnomalyMinHistory != after.AnomalyMinHistory || !before.AnomalyMinDeviation.Equals(after.AnomalyMinDeviation))),
             ("window", before.Window != after.Window),
             ("interval", before.Interval != after.Interval),
             ("suppression", before.SuppressFor != after.SuppressFor),
@@ -275,7 +399,13 @@ public static class AlertEndpoints
     private static async Task<bool> IsEditor(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
 
-    private static AlertRuleDto ToDto(AlertRule rule, bool editor, IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts, ComputedFields computed)
+    private static AlertRuleDto ToDto(
+        AlertRule rule,
+        bool editor,
+        IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts,
+        ComputedFields computed,
+        IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)>> baselines,
+        TimeSpan lookback)
     {
         var groups = AlertQuery.IsGrouped(rule.Query, computed)
             ? new AlertGroupsDto(groupCounts.GetValueOrDefault(rule.Id).Count, groupCounts.GetValueOrDefault(rule.Id).Firing, rule.GroupsCapped)
@@ -302,12 +432,44 @@ public static class AlertEndpoints
             rule.FiringSince,
             rule.LastNotifiedAt,
             editor || error is null ? error : ViewerDeliveryError(rule),
-            groups),
+            groups,
+            rule.Condition == AlertConditionKind.Anomaly && groups is null ? rule.LastExpected : null),
         rule.CreatedAt,
         rule.UpdatedAt,
         rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
         rule.ErrorGroupService,
-        rule.ErrorGroupEnvironment);
+        rule.ErrorGroupEnvironment,
+        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null);
+    }
+
+    /// <summary>An anomaly rule's settings and how far its baselines have got.</summary>
+    private static AlertAnomalyDto AnomalyDto(
+        AlertRule rule, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)> stored, ComputedFields computed, TimeSpan lookback)
+    {
+        var basis = AnomalyBaselines.Basis(rule, computed);
+        var minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
+        var usable = stored.Where(b => b.Basis == basis).ToList();
+
+        // The last refresh's error, if it was for the rule as it is now (not before an edit).
+        var error = rule.BaselineBasis == basis ? rule.BaselineError : null;
+        var ready = usable.Count(b => AnomalyModel.Ready(b.ComputedAt, b.HistoryFrom, minHistory));
+        var status = usable.Count == 0
+            ? error is not null ? "error" : rule.BaselineRefreshedAt is null || rule.BaselineBasis != basis ? "pending" : "none"
+            : ready > 0 ? "ready" : "learning";
+        return new AlertAnomalyDto(
+            rule.AnomalySensitivity,
+            AlertCondition.Name(rule.AnomalyDirection),
+            AlertDuration.Format(rule.AnomalyMinHistory),
+            rule.AnomalyMinDeviation,
+            new AnomalyBaselineDto(
+                status,
+                rule.BaselineRefreshedAt,
+                error,
+                usable.Count,
+                ready,
+                ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + minHistory : null,
+                usable.Count > 0 ? usable.Max(b => b.LearnedFrom) : null,
+                usable.Any(b => b.Shortened)));
     }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
@@ -332,7 +494,8 @@ public static class AlertEndpoints
         group.LastSeenAt,
         group.FiringSince,
         group.LastNotifiedAt,
-        group.Muted);
+        group.Muted,
+        group.LastExpected);
 
     private static AlertHistoryDto ToDto(AlertHistoryEntry entry, bool editor) => new(
         entry.Id,
@@ -347,11 +510,18 @@ public static class AlertEndpoints
 
     public sealed record MuteRequest(bool Muted);
 
+    /// <param name="Window">The rule's window: 1m to 1h.</param>
+    /// <param name="Group">The group to show (an id from the response's <c>groups</c>); default the one with the most history.</param>
+    /// <param name="Days">How many days to show: 1 to 7 (default 3).</param>
+    public sealed record AnomalyPreviewRequest(
+        string? Query, string? Window, AlertAnomalyInput? Anomaly, int[]? SignalIds = null, string? Group = null, int? Days = null);
+
     /// <param name="ChannelIds">The channels notified (see <c>GET /api/alerts/channels</c>).</param>
     /// <param name="SignalIds">The signals narrowing the query (OR within a group, AND across groups).</param>
     /// <param name="Kind"><c>query</c>, or <c>errorGroups</c> (new or regressed error groups; no query, condition, window or signals).</param>
     /// <param name="Service">An error-group rule's service; null for any (and for a query rule).</param>
     /// <param name="Environment">An error-group rule's environment; null for any (and for a query rule).</param>
+    /// <param name="Anomaly">An anomaly rule's settings and baseline state; null for a threshold rule.</param>
     public sealed record AlertRuleDto(
         int Id,
         string Title,
@@ -369,11 +539,37 @@ public static class AlertEndpoints
         DateTimeOffset UpdatedAt,
         string Kind = "query",
         string? Service = null,
-        string? Environment = null);
+        string? Environment = null,
+        AlertAnomalyDto? Anomaly = null);
+
+    /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
+    /// <param name="MinHistory">How much history its baseline needs before it fires (<c>14d</c>).</param>
+    public sealed record AlertAnomalyDto(double Sensitivity, string Direction, string MinHistory, double MinDeviation, AnomalyBaselineDto Baseline);
+
+    /// <param name="Status">
+    /// <c>pending</c> (not learned yet, or not since the query, window or signals changed), <c>learning</c> (too little
+    /// history: no series can fire yet), <c>ready</c> (at least one series can fire), <c>none</c> (no history to learn from) or
+    /// <c>error</c> (the last refresh failed and there are no baselines).
+    /// </param>
+    /// <param name="RefreshedAt">When the baseline job last learned (or tried to learn) the rule's baselines.</param>
+    /// <param name="Error">Why the last refresh failed; null if it succeeded.</param>
+    /// <param name="Series">Baselines learned: one, or one per group (at most <c>Alerts:MaxGroupsPerRule</c>).</param>
+    /// <param name="Ready">Of those, how many have enough history to fire.</param>
+    /// <param name="ReadyAt">While learning: when the first will have enough history.</param>
+    /// <param name="LearnedFrom">
+    /// The latest start of what the baselines were learned from (the least history any was learned from); null if none.
+    /// </param>
+    /// <param name="Shortened">
+    /// A series had more history than <c>Alerts:Anomaly:MaxRows</c> rows: its oldest was left out (it is ready only if at
+    /// least two weeks, or the least history, were read).
+    /// </param>
+    public sealed record AnomalyBaselineDto(
+        string Status, DateTimeOffset? RefreshedAt, string? Error, int Series, int Ready, DateTimeOffset? ReadyAt, DateTimeOffset? LearnedFrom, bool Shortened);
 
     /// <param name="Status"><c>ok</c> or <c>firing</c> (a grouped rule: firing while any group is).</param>
     /// <param name="LastValue">A grouped rule: the value of the group furthest past the threshold.</param>
     /// <param name="Groups">A grouped rule's groups in brief; null for an ungrouped rule.</param>
+    /// <param name="LastExpected">An ungrouped anomaly rule: what its baseline expected at the last evaluation (null while learning).</param>
     public sealed record AlertStateDto(
         string Status,
         DateTimeOffset? LastEvaluatedAt,
@@ -382,7 +578,8 @@ public static class AlertEndpoints
         DateTimeOffset? FiringSince,
         DateTimeOffset? LastNotifiedAt,
         string? NotificationError,
-        AlertGroupsDto? Groups = null);
+        AlertGroupsDto? Groups = null,
+        double? LastExpected = null);
 
     /// <param name="Count">Groups tracked (at most twice <c>Alerts:MaxGroupsPerRule</c>).</param>
     /// <param name="Capped">
@@ -404,7 +601,8 @@ public static class AlertEndpoints
         DateTimeOffset LastSeenAt,
         DateTimeOffset? FiringSince,
         DateTimeOffset? LastNotifiedAt,
-        bool Muted);
+        bool Muted,
+        double? LastExpected = null);
 
     /// <param name="Kind"><c>fired</c>, <c>reminder</c>, <c>resolved</c>, <c>error</c>, <c>test</c>, <c>capped</c> or <c>removed</c>.</param>
     /// <param name="Delivery"><c>none</c>, <c>sent</c>, <c>failed</c>, <c>muted</c> or <c>suppressed</c>.</param>
