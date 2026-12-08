@@ -27,13 +27,13 @@ public sealed partial class DuckDbEventStore
     /// </remarks>
     public async Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         var (windowFrom, windowTo) = query.LookupWindow;
-        var segments = await ListSegmentsToSearchAsync(
-            connection, new EventSearch { From = windowFrom, To = windowTo }, cancellationToken, SpanSignal.Catalog);
+        var segments = await FetchAsync(await ListSegmentsToSearchAsync(
+            connection, new EventSearch { From = windowFrom, To = windowTo }, cancellationToken, SpanSignal.Catalog), cancellationToken);
         const string Columns = "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, attributes, service, ingested_at";
         var source = segments.Count == 0
             ? $"SELECT {Columns} FROM spans"

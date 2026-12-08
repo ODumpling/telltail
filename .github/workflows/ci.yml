@@ -55,11 +55,11 @@ jobs:
         shard: [clickhouse, migrated, embedded-a, embedded-b, other]
     env:
       # clickhouse and migrated each start their own ClickHouse containers. Each conformance class runs its tests one after
-      # another (one xUnit collection), so the five embedded ones are split over two shards to keep the longest chain short.
+      # another (one xUnit collection), so the six embedded ones are split over two shards to keep the longest chain short.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
-        embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests
+        embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
     steps:
       - uses: actions/checkout@v7
@@ -424,8 +424,10 @@ jobs:
           helm lint --strict "$CHART" -f "$CHART/ci/scaled-values.yaml"
           helm lint --strict "$CHART" -f "$CHART/ci/syslog-values.yaml"
           helm lint --strict "$CHART" -f "$CHART/ci/gelf-values.yaml"
+          helm lint --strict "$CHART" -f "$CHART/ci/archive-values.yaml"
           helm template t "$CHART" --set ingress.enabled=true --set otlpGrpcIngress.enabled=true --set templates.configMap=telltail-templates --set templates.createOnly=true | "$RUNNER_TEMP/kubeconform" -strict -summary
           helm template t "$CHART" -f "$CHART/ci/gelf-values.yaml" | "$RUNNER_TEMP/kubeconform" -strict -summary
+          helm template t "$CHART" -f "$CHART/ci/archive-values.yaml" | "$RUNNER_TEMP/kubeconform" -strict -summary
           helm template t "$CHART" --set-json 'extraVolumes=[{"name":"keytab","secret":{"secretName":"telltail-keytab"}}]' --set-json 'extraVolumeMounts=[{"name":"keytab","mountPath":"/etc/telltail/kerberos","readOnly":true}]' | "$RUNNER_TEMP/kubeconform" -strict -summary
           helm template t "$CHART" -f "$CHART/ci/syslog-values.yaml" | "$RUNNER_TEMP/kubeconform" -strict -summary
           helm template t "$CHART" -f "$CHART/ci/scaled-values.yaml" --set ingress.enabled=true --set otlpGrpcIngress.enabled=true --set autoscaling.enabled=true | "$RUNNER_TEMP/kubeconform" -strict -summary

@@ -138,7 +138,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     /// <remarks>Hot samples plus the profile segments overlapping the range, in one snapshot.</remarks>
     public async Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var source = await ProfileSourceAsync(connection, "timestamp, service, profile_type, unit, value, profile_id", query.From, query.To, cancellationToken);
@@ -176,7 +176,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     /// </remarks>
     public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var source = await ProfileSourceAsync(connection, ProfileColumns, filter.ReadFrom, filter.To, cancellationToken);
@@ -232,7 +232,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 
     public async Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var source = await ProfileSourceAsync(connection, ProfileColumns, filter.From, filter.To, cancellationToken);
@@ -275,7 +275,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     private async Task<string> ProfileSourceAsync(
         DuckDBConnection connection, string columns, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
     {
-        var segments = await ListSegmentsToSearchAsync(connection, new EventSearch { From = from, To = to }, cancellationToken, ProfileSignal.Catalog);
+        var segments = await FetchAsync(await ListSegmentsToSearchAsync(connection, new EventSearch { From = from, To = to }, cancellationToken, ProfileSignal.Catalog), cancellationToken);
         return segments.Count == 0
             ? $"SELECT {columns} FROM profile_samples"
             : $"SELECT {columns} FROM profile_samples UNION ALL SELECT {columns} FROM read_parquet([{string.Join(", ", segments.Select(s => Literal(FullPath(s.Path))))}])";

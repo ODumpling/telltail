@@ -13,11 +13,11 @@ public sealed partial class DuckDbEventStore
     public async Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        var segments = await ListSegmentsToSearchAsync(connection, new EventSearch { From = query.From, To = query.To }, cancellationToken);
+        var segments = await FetchAsync(await ListSegmentsToSearchAsync(connection, new EventSearch { From = query.From, To = query.To }, cancellationToken), cancellationToken);
         var now = query.Now ?? DateTimeOffset.UtcNow;
         SqlStatement Translate(string source, IReadOnlyList<string> conditions, AttributeColumns? columns) => query.By == UsageGroup.Filter
             ? SqlTranslator.TranslateUsageFilters(

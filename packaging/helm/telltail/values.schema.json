@@ -499,6 +499,44 @@
         }
       }
     },
+    "archive": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "after": {
+          "type": "string"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "serviceUrl": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "forcePathStyle": {
+          "type": "boolean"
+        },
+        "cacheBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxQueryBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "existingSecret": {
+          "type": "string"
+        }
+      }
+    },
     "resources": {
       "type": "object"
     },

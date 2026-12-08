@@ -62,7 +62,10 @@ public sealed record RetentionResult(
     /// <summary>Profiles started before this were eligible; <c>null</c> when they are kept forever.</summary>
     public DateTimeOffset? ProfilesCutoff { get; init; }
 
-    /// <summary>The pass was skipped; see <see cref="PausedResult"/>.</summary>
+    /// <summary>
+    /// The pass was skipped (<see cref="PausedResult"/>), or stopped part-way: a pause came while per-filter rules worked
+    /// through archived segments. What it removed before then is counted; the next pass picks up the rest.
+    /// </summary>
     public bool Paused { get; init; }
 
     /// <summary>Events among <see cref="RowsDeleted"/>.</summary>
