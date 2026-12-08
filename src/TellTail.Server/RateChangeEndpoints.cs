@@ -368,7 +368,10 @@ public static class RateChangeEndpoints
     /// sending all along, or a burst of requests from one client (or two at once, or several in turn) among clients that
     /// each send one; hotfix versions or crash-looping pods after a version or pods that ran through the other window; a
     /// new version beside one both windows have; a host that replaced another (seen across its window). Built-ins are
-    /// compared whatever the samples show, so their values are never ordinary (they have no parts).
+    /// compared whatever the samples show, so their values are never ordinary (they have no parts). So a bad hotfix
+    /// logging up to <see cref="RepeatMultiple"/> times as much as its peers, among hotfixes coming and going in both
+    /// windows, is ordinary (its errors show in <c>@Level</c>); a smaller multiple makes the jobs a runaway replaced, and
+    /// sessions of heavy-tailed sizes, significant.
     /// </summary>
     private static bool Ordinary(Tally tally, Counted value, IReadOnlyList<Counted> kept) =>
         value.Window is { } window
@@ -1025,14 +1028,17 @@ public static class RateChangeEndpoints
         }
 
         /// <summary>
-        /// Whether one of its values that only one window's sample has, on at least <see cref="RepeatEvents"/> events
-        /// there, spans <see cref="ConfinedSpan"/> or more of the time the property spans there (<see cref="Span"/>, so
-        /// not a run): a job running away for a stretch of the window among jobs that each run a few minutes, sampled
-        /// about as often as they are. A request's lines are each in a short stretch, or a run; a value both samples have
-        /// (a health check's id, a fallback id, a request retried all along) says nothing of the others, however it spans.
+        /// Whether one of its values, on at least <see cref="RepeatEvents"/> events of a window's sample, spans
+        /// <see cref="ConfinedSpan"/> or more of the time the property spans there (<see cref="Span"/>, so not a run),
+        /// and doesn't also spread across the other window's sample (on 2 or more events there, spanning as much of it): a
+        /// job running away for a stretch of the window among jobs that each run a few minutes, sampled about as often as
+        /// they are, whether or not the other window has some of its run (a baseline that holds the spike, a spike
+        /// dragged after it started, the same id run briefly before). A request's lines are each in a short stretch, or a
+        /// run; a value spread across both samples (a health check's id, a fallback id, a request retried all along) says
+        /// nothing of the others.
         /// </summary>
         private bool Spreads() => Enumerable.Range(0, 2).Any(w => _values.Values.Any(v =>
-            v.Counts[w] >= RepeatEvents && v.Counts[1 - w] == 0 && Span(v, w) >= ConfinedSpan));
+            v.Counts[w] >= RepeatEvents && Span(v, w) >= ConfinedSpan && !(v.Counts[1 - w] >= 2 && Span(v, 1 - w) >= ConfinedSpan)));
 
         /// <summary>
         /// Whether its values were seen across a window's sample: one is on 2 or more of its events, and they aren't
