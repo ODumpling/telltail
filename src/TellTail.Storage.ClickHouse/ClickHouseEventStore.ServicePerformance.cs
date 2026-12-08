@@ -192,6 +192,7 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             settings["force_grouping_standard_compatibility"] = 1;
         }
 
+        AddTwoLevelAggregation(settings);
         return settings;
     }
 

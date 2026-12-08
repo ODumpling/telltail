@@ -12,14 +12,15 @@ namespace TellTail.IntegrationTests;
 /// <summary>
 /// Reports, never asserts, how long ClickHouse took over the filter searches of a test (#223: analysis time of filters
 /// at the length limit) or over its service maps. Each line goes to the test's output and, in GitHub Actions, to the
-/// job summary, since <c>dotnet test</c> shows no output of tests that pass.
+/// job summary, since <c>dotnet test</c> shows no output of tests that pass. Also reads, for the spill reruns to assert,
+/// which of a test's queries spilled (<see cref="SpillsAsync"/>).
 /// </summary>
 internal static class ClickHouseQueryLog
 {
     private static readonly Lock Summary = new();
     private static bool _headed;
 
-    /// <summary>The server's time (microseconds since the epoch), to pass to <see cref="ReportAsync"/> after the search.</summary>
+    /// <summary>The server's time (microseconds since the epoch), to pass to <see cref="ReportAsync"/>, <see cref="ReportServiceMapAsync"/> or <see cref="SpillsAsync"/> after the queries.</summary>
     public static async Task<long> NowAsync(Dataset data, CancellationToken cancellationToken)
     {
         using var client = Client(data);
@@ -84,6 +85,55 @@ internal static class ClickHouseQueryLog
         }
 
         AppendArtifact($"service map: {label}\t\t{line}");
+    }
+
+    /// <summary>A query that ran with the spill settings: whether it set the sort's too, and the parts it wrote to disk.</summary>
+    public readonly record struct Spill(bool SortSetting, long AggregationParts, long SortParts);
+
+    /// <summary>
+    /// The queries that finished on <paramref name="data"/> since <paramref name="since"/> with
+    /// <c>max_bytes_before_external_group_by</c> at 1 (a spill rerun's), from system.query_log; asserted by the spill
+    /// reruns, which compare results only and so would pass with the settings dropped or nothing spilled. Read again for
+    /// up to 10 seconds while there are fewer than <paramref name="expected"/>, since ClickHouse may answer a query
+    /// before it queues its log row.
+    /// </summary>
+    public static async Task<IReadOnlyList<Spill>> SpillsAsync(Dataset data, long since, int expected, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("since", since);
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
+            var spills = new List<Spill>();
+            using (var reader = await client.ExecuteReaderAsync(
+                """
+                SELECT Settings['max_bytes_before_external_sort'] = '1', ProfileEvents['ExternalAggregationWritePart'],
+                       ProfileEvents['ExternalSortWritePart']
+                FROM system.query_log
+                WHERE type = 'QueryFinish' AND current_database = currentDatabase()
+                  AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
+                  AND Settings['max_bytes_before_external_group_by'] = '1'
+                """,
+                parameters, null, cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    spills.Add(new(
+                        Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture) == 1,
+                        Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture),
+                        Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture)));
+                }
+            }
+
+            if (spills.Count >= expected || waited.Elapsed >= TimeSpan.FromSeconds(10))
+            {
+                return spills;
+            }
+
+            await Task.Delay(200, cancellationToken);
+        }
     }
 
     // The ProfileEvents reported: CPU and waits, compiling, index analysis, what was read and spilled. ClickHouse 25.8
