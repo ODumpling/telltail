@@ -223,7 +223,7 @@ public sealed partial class DuckDbEventStore
                     await update.ExecuteNonQueryAsync(cancellationToken);
                 }
 
-                await transaction.CommitAsync(cancellationToken);
+                await transaction.CommitAsync(CancellationToken.None);
             }
             finally
             {

@@ -585,7 +585,7 @@ public sealed class CompactionTests : IDisposable
     /// Seals <paramref name="count"/> profile samples a second apart from <paramref name="start"/>, stacks of one size
     /// (or each <paramref name="stack"/>).
     /// </summary>
-    private static async Task<SegmentInfo> SealProfiles(DuckDbEventStore store, DateTimeOffset start, int count, string[]? stack = null)
+    internal static async Task<SegmentInfo> SealProfiles(DuckDbEventStore store, DateTimeOffset start, int count, string[]? stack = null)
     {
         await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Sample(start.AddSeconds(i), i, stack))], Ct);
         return (await store.SealProfilesAsync(Ct))!;
@@ -679,5 +679,26 @@ public sealed class SegmentCompactorTests
 
         Assert.Equal(20, (await store.ListSegmentsAsync(Ct)).Single().Rows);
         Assert.Equal(20, (await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Count);
+    }
+
+    // The server passes Storage:Compaction:MaxProfileStackBytes through: at 0 a pass merges no profile segments.
+    [Fact]
+    public async Task The_configured_stack_byte_limit_reaches_the_server_pass()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string>
+        {
+            ["Storage:Compaction:MaxProfileStackBytes"] = "0",
+        });
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var yesterday = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
+        for (var i = 0; i < 3; i++)
+        {
+            await CompactionTests.SealProfiles(store, yesterday.AddHours(i), 3);
+        }
+
+        var result = await server.Services.GetRequiredService<TellTail.Server.SegmentCompactor>().RunAsync(Ct);
+
+        Assert.Equal(0, result.SegmentsMerged);
+        Assert.Equal(3, (await store.ListProfileSegmentsAsync(Ct)).Count);
     }
 }
