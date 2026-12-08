@@ -257,9 +257,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
         const long budget = 4 * 1024 * 1024;
 
-        var before = GC.GetTotalAllocatedBytes(precise: true);
-        var stacks = await data.Profiles.ReadStacksAsync(filter, FlameGraph.MaxStacks, budget, Ct);
-        var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+        // Counted on the read's own thread: tests running alongside allocate on others (#299).
+        var (stacks, allocated) = await ThreadAllocations.MeasureAsync(() => data.Profiles.ReadStacksAsync(filter, FlameGraph.MaxStacks, budget, Ct));
 
         Assert.Equal((int)(budget / size), stacks.Stacks.Count);
         Assert.Equal(Enumerable.Range(0, stacks.Stacks.Count).Select(i => 1000L - i), stacks.Stacks.Select(s => s.Value));
@@ -267,8 +266,11 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.True(FlameGraph.Build(stacks, cancellationToken: Ct).Truncated);
         // Each name read is one string, however many stacks hold it.
         Assert.Equal(stacks.Stacks.Count + 1023, stacks.Stacks.SelectMany(s => s.Stack).Distinct(ReferenceEqualityComparer.Instance).Count());
-        // The stacks read are 7 × 512 Ki characters; the 41 others were never read.
-        Assert.True(allocated < 48L * 1024 * 1024, $"Allocated {allocated / 1024 / 1024} MB.");
+        // The stacks read are 7 × 512 Ki characters (1 MiB each); the 41 others were never read. Each frame read is a new
+        // string, made on the read's thread by the drivers' synchronous Read (their ReadAsync calls it) or GetFieldValue:
+        // the lower bound fails if a driver moves that off it and the count stops seeing the frames.
+        const long stackBytes = 1024L * 512 * sizeof(char);
+        Assert.InRange(allocated, stacks.Stacks.Count * stackBytes, 48 * stackBytes - 1);
     }
 
     // Past the call tree's node limit a stack stops at its last node (FlameGraphTests has the probe): every backend
