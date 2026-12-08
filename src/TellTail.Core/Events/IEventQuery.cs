@@ -81,6 +81,13 @@ public sealed record AggregateResult(IReadOnlyList<ResultColumn> Columns, IReadO
     public string? Query { get; init; }
 
     /// <summary>
+    /// How each row opens what it counts (<see cref="Drilldown"/>), for <c>POST /api/query</c>; null (and
+    /// left out of the JSON) when its rows can't be opened.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Drilldown? Drilldown { get; init; }
+
+    /// <summary>
     /// A Json column's value from the store's text: a number that isn't an integer is written as .NET writes its double
     /// (<c>1.5E+300</c>), so every backend returns the same text; anything else as the store wrote it.
     /// </summary>

@@ -30,6 +30,9 @@ public static class QueryEndpoints
     /// as a variable's (<see cref="TqlParser.ParseFilterCondition"/>). With either, the result's <c>query</c> is the query
     /// as run, printed back as TQL (without the signals), to open it elsewhere: left out when that is longer than a query
     /// can be (<see cref="TqlParser.MaxLength"/>), so it couldn't be opened, or (as a safety net) doesn't parse again.
+    /// The result's <c>drilldown</c> says how a row opens what it counts (<see cref="Drilldown"/>: the <c>where</c> as
+    /// run, the TQL each group key is compared with, the time bucket's width), for dashboards' drilldowns; left out when
+    /// the <c>where</c> can't be written out as a filter.
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
@@ -105,7 +108,7 @@ public static class QueryEndpoints
                 Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);
-        return TypedResults.Ok(result with { Query = resolved });
+        return TypedResults.Ok(result with { Query = resolved, Drilldown = Drilldown.Of(query, computed) });
     }
 
     // The query as run, printed back, if it can be opened elsewhere (Events, the metrics explorer): no longer than a query
@@ -188,7 +191,11 @@ public static class QueryEndpoints
 
             var limit = limits.CapRows(request.Limit ?? MetricAggregation.DefaultLimit);
             var result = await metrics.RunAsync(query, request.From, request.To, time.GetUtcNow(), limit, cancellationToken);
-            return TypedResults.Ok(variables is null ? result : result with { Query = Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)) });
+            return TypedResults.Ok(result with
+            {
+                Query = variables is null ? null : Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)),
+                Drilldown = Drilldown.Of(query),
+            });
         }
         catch (TqlException ex)
         {

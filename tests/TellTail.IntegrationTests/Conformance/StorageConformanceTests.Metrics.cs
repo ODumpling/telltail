@@ -87,6 +87,25 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(message, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("query")[0].GetString());
     }
 
+    // A metric panel's line opens the metrics explorer narrowed to it: the query as the web writes it from the
+    // drilldown gives just that line's row.
+    [Fact]
+    public async Task A_metric_rows_drilldown_gives_just_that_row()
+    {
+        var data = await MetricsAsync();
+        var bounds = new { from = M0.AddHours(-1), to = M0.AddHours(1) };
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "metric max(cpu) where host != 'z' group by host", bounds.from, bounds.to }, Ct);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        var drilldown = result.GetProperty("drilldown");
+        Assert.Equal("""{"where":"host != 'z'","keys":["host",null],"bucket":null,"metric":"metric max(cpu)","groupBy":"host"}""", drilldown.GetRawText());
+
+        var row = result.GetProperty("rows")[0];
+        var narrowed = $"metric max(cpu) where host != 'z' and host = '{row[0].GetString()}' group by host";
+        var drilled = await (await data.Client.PostAsJsonAsync("/api/query", new { query = narrowed, bounds.from, bounds.to }, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal($"[{row.GetRawText()}]", drilled.GetProperty("rows").GetRawText());
+    }
+
     [Fact]
     public async Task Rows_past_the_limit_are_truncated()
     {

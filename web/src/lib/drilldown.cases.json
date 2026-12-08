@@ -1,0 +1,123 @@
+{
+  "description": "Drilldown golden cases, shared by the web tests (drillDown writes each row's filter, bounds and dropped keys from the result's columns and drilldown) and the integration tests (each query, over from/to, gives these columns, drilldown and rows, and each row's filter, over its bounds or else from/to, counts exactly the row's count(*) events; with dropped keys, at least them).",
+  "events": [
+    { "timestamp": "2026-12-03T10:01:00Z", "level": "Error", "service": "api", "message": "a", "Status": 500, "Route": "/a", "Elapsed": 120, "Name": "O'Brien" },
+    { "timestamp": "2026-12-03T10:02:00Z", "level": "Error", "service": "api", "message": "b", "Status": "500", "Route": "/a", "Elapsed": 340, "Retry": true },
+    { "timestamp": "2026-12-03T10:07:00Z", "level": "Information", "service": "web", "message": "c", "Status": 200, "Route": null, "Elapsed": 99.5, "Retry": false },
+    { "timestamp": "2026-12-03T10:08:00Z", "level": "Warning", "message": "d", "Status": 404, "Elapsed": 1e21 },
+    { "timestamp": "2026-12-03T10:12:00Z", "level": "Error", "service": "web", "message": "e", "Status": 500, "Name": "O'Brien", "Retry": true, "Big": 12345678901234567890 },
+    { "timestamp": "2026-12-03T10:13:00Z", "level": "Information", "service": "web", "message": "f", "Tags": ["a"], "Name": "x", "Big": 1 }
+  ],
+  "from": "2026-12-03T10:00:00.000Z",
+  "to": "2026-12-03T10:14:00.000Z",
+  "cases": [
+    {
+      "query": "select count(*) group by @Service",
+      "columns": [{ "name": "@Service", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["@Service", null], "bucket": null },
+      "rows": [
+        { "values": ["web", 3], "filter": "@Service = 'web'" },
+        { "values": ["api", 2], "filter": "@Service = 'api'" },
+        { "values": [null, 1], "filter": "@Service = null" }
+      ]
+    },
+    {
+      "query": "select count(*) where @Level = 'Error' group by Status",
+      "columns": [{ "name": "Status", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": "@Level = 'Error'", "keys": ["Status", null], "bucket": null },
+      "rows": [
+        { "values": [500, 2], "filter": "@Level = 'Error' and Status = 500" },
+        { "values": ["500", 1], "filter": "@Level = 'Error' and Status = '500'" }
+      ]
+    },
+    {
+      "query": "select count(*) group by time(5m), @Level",
+      "columns": [{ "name": "time(5m)", "type": "time", "kind": "group" }, { "name": "@Level", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": [null, "@Level", null], "bucket": 300000 },
+      "rows": [
+        { "values": ["2026-12-03T10:00:00+00:00", "Error", 2], "filter": "@Level = 'Error'", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:05:00.000Z" },
+        { "values": ["2026-12-03T10:05:00+00:00", "Information", 1], "filter": "@Level = 'Information'", "from": "2026-12-03T10:05:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
+        { "values": ["2026-12-03T10:05:00+00:00", "Warning", 1], "filter": "@Level = 'Warning'", "from": "2026-12-03T10:05:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
+        { "values": ["2026-12-03T10:10:00+00:00", "Error", 1], "filter": "@Level = 'Error'", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z" },
+        { "values": ["2026-12-03T10:10:00+00:00", "Information", 1], "filter": "@Level = 'Information'", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z" }
+      ]
+    },
+    {
+      "query": "select count(*) group by Retry",
+      "columns": [{ "name": "Retry", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["Retry", null], "bucket": null },
+      "rows": [
+        { "values": [null, 3], "filter": "Retry = null" },
+        { "values": [true, 2], "filter": "Retry = true" },
+        { "values": [false, 1], "filter": "Retry = false" }
+      ]
+    },
+    {
+      "query": "select count(*) where Status = 500 or Status = 200 group by Name",
+      "columns": [{ "name": "Name", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": "((Status = 500) or (Status = 200))", "keys": ["Name", null], "bucket": null },
+      "rows": [
+        { "values": ["O'Brien", 2], "filter": "((Status = 500) or (Status = 200)) and Name = 'O''Brien'" },
+        { "values": [null, 1], "filter": "((Status = 500) or (Status = 200)) and Name = null" }
+      ]
+    },
+    {
+      "query": "select count(*) group by Elapsed - Elapsed % 100",
+      "columns": [{ "name": "Elapsed - (Elapsed % 100)", "type": "number", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["(Elapsed - (Elapsed % 100))", null], "bucket": null },
+      "rows": [
+        { "values": [null, 2], "filter": "(Elapsed - (Elapsed % 100)) = null" },
+        { "values": [0, 1], "filter": "(Elapsed - (Elapsed % 100)) = 0" },
+        { "values": [100, 1], "filter": "(Elapsed - (Elapsed % 100)) = 100" },
+        { "values": [300, 1], "filter": "(Elapsed - (Elapsed % 100)) = 300" },
+        { "values": [1e21, 1], "filter": "(Elapsed - (Elapsed % 100)) = 1e+21" }
+      ]
+    },
+    {
+      "query": "select count(*) group by if @Level = 'Error' then 'bad' else 'ok'",
+      "columns": [{ "name": "if (@Level = 'Error') then 'bad' else 'ok'", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["(if (@Level = 'Error') then 'bad' else 'ok')", null], "bucket": null },
+      "rows": [
+        { "values": ["bad", 3], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'bad'" },
+        { "values": ["ok", 3], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'ok'" }
+      ]
+    },
+    {
+      "query": "select count(*) group by Tags, @Service",
+      "columns": [{ "name": "Tags", "type": "json", "kind": "group" }, { "name": "@Service", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["Tags", "@Service", null], "bucket": null },
+      "rows": [
+        { "values": [null, "api", 2], "filter": "Tags = null and @Service = 'api'" },
+        { "values": [null, "web", 2], "filter": "Tags = null and @Service = 'web'" },
+        { "values": [["a"], "web", 1], "filter": "@Service = 'web'", "dropped": ["Tags"] },
+        { "values": [null, null, 1], "filter": "Tags = null and @Service = null" }
+      ]
+    },
+    {
+      "query": "select count(*) group by Big",
+      "columns": [{ "name": "Big", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["Big", null], "bucket": null },
+      "rows": [
+        { "values": [null, 4], "filter": "Big = null" },
+        { "values": [1, 1], "filter": "Big = 1" },
+        { "values": [12345678901234567890, 1], "filter": "Big = 12345678901234567890" }
+      ]
+    },
+    {
+      "query": "select count(*), avg(Elapsed) group by Route, time(10m)",
+      "columns": [{ "name": "Route", "type": "json", "kind": "group" }, { "name": "time(10m)", "type": "time", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }, { "name": "avg(Elapsed)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["Route", null, null, null], "bucket": 600000 },
+      "rows": [
+        { "values": ["/a", "2026-12-03T10:00:00+00:00", 2, 230], "filter": "Route = '/a'", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
+        { "values": [null, "2026-12-03T10:00:00+00:00", 2, 5e20], "filter": "Route = null", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
+        { "values": [null, "2026-12-03T10:10:00+00:00", 2, null], "filter": "Route = null", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z" }
+      ]
+    },
+    {
+      "query": "select count(*) where has(Status)",
+      "columns": [{ "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": "has(Status)", "keys": [null], "bucket": null },
+      "rows": [{ "values": [5], "filter": "has(Status)" }]
+    }
+  ]
+}
