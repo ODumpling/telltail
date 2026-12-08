@@ -4,6 +4,7 @@ using TellTail.Alerts.Chat;
 using TellTail.Alerts.Email;
 using TellTail.Alerts.Issues;
 using TellTail.Alerts.Paging;
+using TellTail.Alerts.Anomaly;
 using TellTail.Alerts.Webhooks;
 using TellTail.Core.Cluster;
 using TellTail.Data;
@@ -13,7 +14,7 @@ namespace TellTail.Alerts;
 public static class AlertServices
 {
     /// <summary>
-    /// Registers alert evaluation, the scheduler (gated by <see cref="ILeaderElection"/>), rule and channel
+    /// Registers alert evaluation, the scheduler and the anomaly baseline job (gated by <see cref="ILeaderElection"/>), rule and channel
     /// management and the notifiers (webhook, Slack, Teams, email, PagerDuty, Opsgenie, GitHub, Jira). Needs <c>IEventQuery</c> and the metadata store.
     /// </summary>
     public static IServiceCollection AddAlerts(this IServiceCollection services)
@@ -39,6 +40,9 @@ public static class AlertServices
         services.AddScoped<NotificationChannelService>();
         services.AddSingleton<AlertRunner>();
         services.AddHostedService<AlertScheduler>();
+        services.AddScoped<AnomalyBaselines>();
+        services.AddSingleton<AnomalyBaselineJob>();
+        services.AddHostedService(sp => sp.GetRequiredService<AnomalyBaselineJob>());
         services.AddHostedService<AlertSettingsCheck>();
         return services;
     }

@@ -310,6 +310,11 @@ See [Dashboards and alerts](/features/dashboards-alerts).
 | `Alerts:TickInterval` | `00:00:05` | How often the scheduler looks for rules that are due |
 | `Alerts:MaxConcurrency` | `4` | Most rules evaluated at once |
 | `Alerts:MaxGroupsPerRule` | `100` | Most groups a [grouped rule](/features/dashboards-alerts#grouped-rules) evaluates (taken as 1 to 1000); with more, only the ones furthest past the threshold are. A rule keeps at most twice this many groups between evaluations |
+| `Alerts:Anomaly:Lookback` | `28.00:00:00` | How much history an [anomaly rule](/features/dashboards-alerts#anomaly-rules)'s baseline learns from (taken as 2 to 56 days; at most `Query:MaxRange`, and anomaly rules are refused when that is under 2 days) |
+| `Alerts:Anomaly:RefreshInterval` | `01:00:00` | How often the leader learns each anomaly rule's baselines again (at least a minute); a rule whose query, window or signals change is learned again within a minute |
+| `Alerts:Anomaly:MaxRows` | `50000` | Most history rows one refresh (or preview) of a rule reads per series, for up to `Alerts:MaxGroupsPerRule` series (at least 1000; the default covers 28 days of a 1m window); past that a series' oldest history is left out. A grouped rule's refresh may hold this many rows (8 bytes each) for each group it learns, up to `Alerts:Anomaly:MaxReadRows` |
+| `Alerts:Anomaly:MaxReadRows` | `5000000` | Most history rows one refresh reads in all, whatever its groups (at least `Alerts:Anomaly:MaxRows`; the default covers 100 groups of a 1m window over 28 days); a preview reads a fifth of it. A read also keeps at most twice `Alerts:MaxGroupsPerRule` groups |
+| `Alerts:Anomaly:RefreshTimeout` | `00:10:00` | Most time one rule's refresh takes (at least a second); past it the rule keeps the baselines it had and the error is shown on it. A refresh of 30 seconds or more is logged |
 | `Alerts:PublicUrl` | — | The address users reach TellTail at (`https://logs.example.com`); notifications then link to the matching events |
 | `Alerts:Webhook:Timeout` | `00:00:10` | Per attempt, for webhook, Slack, Teams, PagerDuty, Opsgenie, GitHub and Jira channels (they all follow the `Alerts:Webhook:*` settings) |
 | `Alerts:Webhook:MaxAttempts` | `3` | Attempts per notification (network errors, timeouts, `5xx` and `429` are retried) |

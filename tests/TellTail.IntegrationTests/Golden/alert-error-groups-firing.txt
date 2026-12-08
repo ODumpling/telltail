@@ -126,10 +126,13 @@
     "condition": "new or regressed error groups in service checkout",
     "signals": [],
     "service": "checkout",
-    "environment": null
+    "environment": null,
+    "anomaly": null
   },
   "group": null,
   "value": 3,
+  "reason": null,
+  "expected": null,
   "operator": ">=",
   "threshold": 250,
   "window": "1m",

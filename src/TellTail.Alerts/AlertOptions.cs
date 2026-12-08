@@ -43,6 +43,9 @@ public sealed class AlertOptions
     /// <summary>Outgoing HTTP for webhook, Slack and Teams channels.</summary>
     public WebhookOptions Webhook { get; set; } = new();
 
+    /// <summary>How anomaly rules learn their baselines (<c>Alerts:Anomaly:*</c>).</summary>
+    public AnomalyOptions Anomaly { get; set; } = new();
+
     /// <summary>SMTP for email channels.</summary>
     public EmailOptions Email { get; set; } = new();
 }
@@ -63,6 +66,61 @@ public sealed class WebhookOptions : OutboundNetworkOptions
 
     /// <summary>Wait before the 2nd attempt; doubles for each later one.</summary>
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(2);
+}
+
+/// <summary>
+/// The baseline job (<c>Alerts:Anomaly:*</c>): on the leader, it learns each anomaly rule's baselines from the last
+/// <see cref="Lookback"/> of its query's history (no wider than <c>Query:MaxRange</c>), again every
+/// <see cref="RefreshInterval"/> and soon after the rule's query, window or signals change.
+/// </summary>
+public sealed class AnomalyOptions
+{
+    /// <summary>Most history a baseline learns from (at least 2 days, at most 8 weeks).</summary>
+    public TimeSpan Lookback { get; set; } = TimeSpan.FromDays(28);
+
+    /// <summary>How often a rule's baselines are learned again (at least a minute).</summary>
+    public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// Most rows (one per window-wide bucket) one refresh or preview reads per series: a grouped rule's read may hold
+    /// this many for each group it learns (up to <see cref="AlertOptions.MaxGroupsPerRule"/>). Past it, the oldest history
+    /// is left out (at least 1000). The default covers 28 days of a 1m window.
+    /// </summary>
+    public int MaxRows { get; set; } = 50_000;
+
+    /// <summary>
+    /// Most rows one refresh reads in all, whatever its groups (at least <see cref="MaxRows"/>); a preview reads a fifth
+    /// of it. The default covers 100 groups of a 1m window over 28 days. A read also keeps at most twice
+    /// <see cref="AlertOptions.MaxGroupsPerRule"/> series.
+    /// </summary>
+    public int MaxReadRows { get; set; } = 5_000_000;
+
+    /// <summary>
+    /// Most time one rule's refresh takes (at least a second): past it, the rule keeps the baselines it had and the error
+    /// is recorded.
+    /// </summary>
+    public TimeSpan RefreshTimeout { get; set; } = TimeSpan.FromMinutes(10);
+
+    public static readonly TimeSpan MinLookback = TimeSpan.FromDays(2);
+    public static readonly TimeSpan MaxLookback = TimeSpan.FromDays(56);
+
+    /// <summary><see cref="Lookback"/> within its bounds.</summary>
+    public TimeSpan LookbackLimit => Lookback < MinLookback ? MinLookback : Lookback > MaxLookback ? MaxLookback : Lookback;
+
+    /// <summary><see cref="RefreshInterval"/>, at least a minute.</summary>
+    public TimeSpan Refresh => RefreshInterval < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : RefreshInterval;
+
+    /// <summary><see cref="MaxRows"/>, at least 1000.</summary>
+    public int RowLimit => Math.Max(1000, MaxRows);
+
+    /// <summary><see cref="MaxReadRows"/>, at least <see cref="RowLimit"/>.</summary>
+    public long ReadRowLimit => Math.Max(RowLimit, MaxReadRows);
+
+    /// <summary>Most rows a preview reads: a fifth of <see cref="ReadRowLimit"/>, at least <see cref="RowLimit"/>.</summary>
+    public long PreviewRowLimit => Math.Max(RowLimit, ReadRowLimit / 5);
+
+    /// <summary><see cref="RefreshTimeout"/>, at least a second.</summary>
+    public TimeSpan RefreshLimit => RefreshTimeout < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : RefreshTimeout;
 }
 
 /// <summary>SMTP server for email channels (<c>Alerts:Email:*</c>); email channels need <see cref="Host"/> and <see cref="From"/>.</summary>
