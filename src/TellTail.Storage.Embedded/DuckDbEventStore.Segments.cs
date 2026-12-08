@@ -20,6 +20,10 @@ public sealed partial class DuckDbEventStore
     public const string SpanSegmentsFolder = "segments/spans";
     public const string MetricSegmentsFolder = "segments/metrics";
     public const string ProfileSegmentsFolder = "segments/profiles";
+
+    /// <summary>A profile segment's frame names file (<see cref="SegmentInfo.Frames"/>): <c>seg-&lt;id&gt;.frames</c> beside it.</summary>
+    public const string FramesExtension = ".frames";
+
     private const string TempSuffix = ".tmp";
 
     // No function defaults (`DEFAULT MAP {}`) in ALTER ... ADD COLUMN: DuckDB can't replay one from the WAL
@@ -91,6 +95,7 @@ public sealed partial class DuckDbEventStore
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS format INTEGER;
         UPDATE profile_segments SET format = 1 WHERE format IS NULL;
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS stack_bytes BIGINT;
+        ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS frames VARCHAR;
         """;
 
     /// <summary>
@@ -114,9 +119,25 @@ public sealed partial class DuckDbEventStore
         /// predates as NULL.
         /// </summary>
         public string ReadColumns(int format) =>
-            Added.All(a => a.Since <= format)
+            Added.All(a => a.Since <= format) && Changed.All(c => c.Since <= format)
                 ? Columns
-                : string.Join(", ", ColumnList.Select(c => Added.FirstOrDefault(a => a.Name == c && a.Since > format) is { Name: not null } a ? $"NULL::{a.Type} AS {c}" : c));
+                : string.Join(", ", ColumnList.Select(c =>
+                    Added.FirstOrDefault(a => a.Name == c && a.Since > format) is { Name: not null } a ? $"NULL::{a.Type} AS {c}"
+                    : Changed.FirstOrDefault(x => x.Name == c && x.Since > format) is { Name: not null } x ? $"{x.FromOlder} AS {c}"
+                    : c));
+
+        /// <summary>
+        /// Columns whose stored form changed: each one's name, how a read converts an older file's value to the current
+        /// form, and the format its files first hold that form in. Writing a file of an older format, the caller gives the
+        /// column in the older form.
+        /// </summary>
+        public IReadOnlyList<(string Name, string FromOlder, int Since)> Changed { get; init; } = [];
+
+        /// <summary>
+        /// Profile samples: the hot table of frame names (<c>frame_id</c>, <c>name</c>) the hot rows' stacks refer to,
+        /// which each segment's <see cref="SegmentInfo.Frames"/> file takes its names from; <c>null</c> for other signals.
+        /// </summary>
+        public string? FramesTable { get; init; }
 
         /// <summary>
         /// The aggregate its catalog's <c>stack_bytes</c> records (profile samples: their stacks' sizes summed), or <c>null</c>
@@ -128,8 +149,9 @@ public sealed partial class DuckDbEventStore
         private IEnumerable<string> ColumnList => Columns.Split(", ");
     }
 
-    // Format 1 added the error group (events and spans), format 2 the event's log pattern. Metric and profile segments
-    // have the same columns in every format.
+    // Format 1 added the error group (events and spans), format 2 the event's log pattern, format 3 profile stacks as
+    // frame ids (an older file's names are hashed to them as it is read). Metric segments have the same columns in every
+    // format.
     private static readonly Signal EventSignal =
         new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)")
         {
@@ -149,6 +171,8 @@ public sealed partial class DuckDbEventStore
         new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp", "[]::VARCHAR[]")
         {
             StackBytes = "coalesce(sum(stack_size), 0)::BIGINT",
+            Changed = [("stack", $"list_transform(stack, lambda n: {FrameIdSql("n")})", SegmentInfo.FrameIdsFormat)],
+            FramesTable = "profile_frames",
         };
 
     private static readonly Signal[] Signals = [EventSignal, SpanSignal, MetricSignal, ProfileSignal];
@@ -258,7 +282,8 @@ public sealed partial class DuckDbEventStore
         DuckDBConnection connection, Signal signal, Guid? id, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT {SegmentColumns}, archive_key, expiry_checked_at, expiry_policy, {(signal.StackBytes is null ? "NULL::BIGINT" : "stack_bytes")} FROM {signal.Catalog}"
+        command.CommandText = $"SELECT {SegmentColumns}, archive_key, expiry_checked_at, expiry_policy, {(signal.StackBytes is null ? "NULL::BIGINT" : "stack_bytes")}, "
+            + $"{(signal.FramesTable is null ? "NULL::VARCHAR" : "frames")} FROM {signal.Catalog}"
             + (id is null ? "" : " WHERE id = $id")
             + " ORDER BY max_ts DESC, id DESC";
         if (id is not null)
@@ -288,6 +313,7 @@ public sealed partial class DuckDbEventStore
                 ExpiryCheckedAt = reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
                 ExpiryPolicy = GetNullableString(reader, 14),
                 StackBytes = reader.IsDBNull(15) ? null : reader.GetInt64(15),
+                Frames = GetNullableString(reader, 16),
             });
         }
 
@@ -319,18 +345,20 @@ public sealed partial class DuckDbEventStore
 
         var sealedAt = DateTimeOffset.UtcNow;
         var id = Guid.CreateVersion7(sealedAt);
-        string? relativePath = null;
-        string? bloom = null;
+        WrittenSegment? written = null;
         var commitStarted = false;
         try
         {
-            (relativePath, var bytes, var shredded, bloom, var format) = await WriteSegmentFileAsync(
-                connection, signal, signal.Table, where: null, [], id, sealedAt, cancellationToken);
+            // The hot frame names in this snapshot are those of its hot rows (an append commits both): they go with them.
+            written = await WriteSegmentFileAsync(
+                connection, signal, signal.Table, where: null, [], id, sealedAt, cancellationToken,
+                frames: signal.FramesTable is { } framesTable ? $"SELECT frame_id, name FROM {framesTable}" : null);
 
             await using (var register = connection.CreateCommand())
             {
-                register.CommandText = RegisterSegmentSql(signal, signal.Table) + $"; DELETE FROM {signal.Table};";
-                AddRegisterParameters(register, id, relativePath, bytes, sealedAt, shredded, bloom, format);
+                register.CommandText = RegisterSegmentSql(signal, signal.Table) + $"; DELETE FROM {signal.Table};"
+                    + (signal.FramesTable is { } hotFrames ? $" DELETE FROM {hotFrames};" : "");
+                AddRegisterParameters(register, signal, id, written, sealedAt);
                 await register.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -338,12 +366,11 @@ public sealed partial class DuckDbEventStore
             commitStarted = true;
             await transaction.CommitAsync(CancellationToken.None);
         }
-        catch when (!commitStarted && relativePath is not null)
+        catch when (!commitStarted && written is not null)
         {
-            TryDelete(FullPath(relativePath));
-            if (bloom is not null)
+            foreach (var file in written.Files)
             {
-                TryDelete(FullPath(bloom));
+                TryDelete(FullPath(file));
             }
 
             throw;
@@ -355,7 +382,7 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>
-    /// Deletes segment files left by a seal that never committed: temp files and Parquet files (and bloom sidecars) with
+    /// Deletes segment files left by a seal that never committed: temp files and Parquet files (and bloom sidecars and frames files) with
     /// no catalog row (their rows are still in hot) or whose
     /// catalog row retention deleted. Runs on open, before any seal can start.
     /// </summary>
@@ -379,7 +406,8 @@ public sealed partial class DuckDbEventStore
         using (var command = connection.CreateCommand())
         {
             // An archived segment's local file is left over from its archiving: no longer cataloged as such.
-            command.CommandText = $"SELECT path, bloom, archive_key IS NOT NULL FROM {signal.Catalog}";
+            // Its sidecar and frames file stay local.
+            command.CommandText = $"SELECT path, bloom, archive_key IS NOT NULL, {(signal.FramesTable is null ? "NULL::VARCHAR" : "frames")} FROM {signal.Catalog}";
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
@@ -392,6 +420,11 @@ public sealed partial class DuckDbEventStore
                 {
                     cataloged.Add(reader.GetString(1));
                 }
+
+                if (!reader.IsDBNull(3))
+                {
+                    cataloged.Add(reader.GetString(3));
+                }
             }
         }
 
@@ -399,7 +432,8 @@ public sealed partial class DuckDbEventStore
         {
             var relative = Path.GetRelativePath(dataPath, file).Replace('\\', '/');
             if (file.EndsWith(TempSuffix, StringComparison.Ordinal)
-                || ((file.EndsWith(".parquet", StringComparison.Ordinal) || file.EndsWith(BloomExtension, StringComparison.Ordinal))
+                || ((file.EndsWith(".parquet", StringComparison.Ordinal) || file.EndsWith(BloomExtension, StringComparison.Ordinal)
+                        || file.EndsWith(FramesExtension, StringComparison.Ordinal))
                     && !cataloged.Contains(relative)))
             {
                 // A file something else still holds open stays until a later open.
@@ -447,7 +481,7 @@ public sealed partial class DuckDbEventStore
             command.Parameters.Add(new DuckDBParameter("after_ts", after.Timestamp));
         }
 
-        command.CommandText = $"SELECT path, min_ts, max_ts, shredded, format FROM {catalog}"
+        command.CommandText = $"SELECT path, min_ts, max_ts, shredded, format, {(catalog == ProfileSignal.Catalog ? "frames" : "NULL::VARCHAR")} FROM {catalog}"
             + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
             + (oldestFirst ? " ORDER BY min_ts, id" : " ORDER BY max_ts DESC, id DESC");
         AddTimeParameters(command, search.From, search.To);
@@ -461,7 +495,8 @@ public sealed partial class DuckDbEventStore
                 reader.GetFieldValue<DateTimeOffset>(1),
                 reader.GetFieldValue<DateTimeOffset>(2),
                 ReadShredded(reader.IsDBNull(3) ? null : reader.GetFieldValue<Dictionary<string, string>>(3)),
-                reader.IsDBNull(4) ? 0 : reader.GetInt32(4)));
+                reader.IsDBNull(4) ? 0 : reader.GetInt32(4),
+                GetNullableString(reader, 5)));
         }
 
         return segments;
@@ -475,9 +510,12 @@ public sealed partial class DuckDbEventStore
         _ => null,
     };
 
-    /// <summary>A segment file a query reads, the attributes it shreds and its format (<see cref="SegmentInfo.Format"/>).</summary>
+    /// <summary>
+    /// A segment file a query reads, the attributes it shreds, its format (<see cref="SegmentInfo.Format"/>) and, for a
+    /// profile segment, its frame names file (<see cref="SegmentInfo.Frames"/>: relative, and always local).
+    /// </summary>
     private sealed record SegmentFile(
-        string Path, DateTimeOffset MinTimestamp, DateTimeOffset MaxTimestamp, IReadOnlyList<ShreddedProperty> Shredded, int Format);
+        string Path, DateTimeOffset MinTimestamp, DateTimeOffset MaxTimestamp, IReadOnlyList<ShreddedProperty> Shredded, int Format, string? Frames = null);
 
     /// <summary>
     /// The rows of segment files of <paramref name="signal"/> as one relation (parenthesized) with the signal's columns:

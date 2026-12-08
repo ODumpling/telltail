@@ -441,8 +441,18 @@ public sealed class ClickHouseMigration : IDisposable
         await CheckColumnsAsync(signal, path, file, cancellationToken);
         var select = string.Join(", ", signal.ColumnList.Select(c => signal.Conversions.TryGetValue(c, out var e) ? $"{e} AS {c}" : c));
         var insert = $"INSERT INTO {staging} ({signal.Columns}) SELECT {select} FROM input({Literal(signal.ParquetStructure)}) FORMAT Parquet";
-        await using (var stream = File.OpenRead(file))
+
+        // Profile segments store stacks as frame ids with the names in a frames file beside them; ClickHouse stores the
+        // names (as LowCardinality, its own dictionary), so the file sent has them put back. Older files hold names already.
+        var named = signal.Table == "profile_samples" ? Path.Combine(Path.GetDirectoryName(EventMigrationState.PathIn(_dataPath))!, staging + ".parquet") : null;
+        try
         {
+            if (named is not null && !await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(_parquet, file, named, cancellationToken))
+            {
+                named = null;
+            }
+
+            await using var stream = File.OpenRead(named ?? file);
             using var response = await _client.PostStreamAsync(insert, stream, isCompressed: false, cancellationToken, new QueryOptions
             {
                 QueryId = queryId + "load",
@@ -450,6 +460,13 @@ public sealed class ClickHouseMigration : IDisposable
                 // signal's MayBeMissing columns can be (CheckColumnsAsync), so nothing else is silently left NULL.
                 CustomSettings = new Dictionary<string, object> { ["input_format_parquet_allow_missing_columns"] = 1 },
             });
+        }
+        finally
+        {
+            if (named is not null)
+            {
+                File.Delete(named);
+            }
         }
 
         var fileDays = await CountParquetDaysAsync(signal, [file], cancellationToken);

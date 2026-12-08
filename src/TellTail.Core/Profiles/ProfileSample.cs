@@ -111,6 +111,13 @@ public sealed record ProfileSample
         sha.GetHashAndReset(hash);
     }
 
+    /// <summary>
+    /// The id of a frame name where a store keeps stacks as lists of ids and names apart (the embedded store): the first
+    /// 8 bytes of the SHA-256 of its UTF-8, big-endian, so SQL computes the same one from the name's hex digest (DuckDB:
+    /// <c>('0x' || left(sha256(name), 16))::UBIGINT</c>). The same in every segment and table: merging needs no remapping.
+    /// </summary>
+    public static ulong FrameId(string name) => BinaryPrimitives.ReverseEndianness((ulong)HashText(name));
+
     /// <summary>A 128-bit hash of a label set (each key and value by <paramref name="hashText"/>), the same in any order.</summary>
     public static UInt128 HashLabels(IEnumerable<KeyValuePair<string, string>> labels, Func<string, UInt128> hashText)
     {

@@ -266,9 +266,10 @@ public sealed partial class DuckDbEventStore
         var id = Guid.CreateVersion7(writtenAt);
         var paths = await ReadPathsAsync([.. inputs.Select(s => s.Path)], cancellationToken);
         var source = SegmentRows(signal, inputs.Select((s, i) => (paths[i], s.Format))) + " AS s";
-        var (relativePath, bytes, shredded, bloom, format) = await WriteSegmentFileAsync(
-            connection, signal, source, expiry is null ? null : $"NOT ({expiry.Sql})", expiry?.Parameters ?? [], id, writtenAt, cancellationToken);
-        var output = $"read_parquet({Literal(FullPath(relativePath))})";
+        var written = await WriteSegmentFileAsync(
+            connection, signal, source, expiry is null ? null : $"NOT ({expiry.Sql})", expiry?.Parameters ?? [], id, writtenAt, cancellationToken,
+            signal.FramesTable is null ? null : SegmentFrames(inputs.Select((s, i) => (paths[i], s.Format, s.Frames))));
+        var output = $"read_parquet({Literal(FullPath(written.RelativePath))})";
 
         var commitStarted = false;
         long rows = 0;
@@ -311,7 +312,7 @@ public sealed partial class DuckDbEventStore
                 {
                     await using var register = connection.CreateCommand();
                     register.CommandText = RegisterSegmentSql(signal, output);
-                    AddRegisterParameters(register, id, relativePath, bytes, writtenAt, shredded, bloom, format);
+                    AddRegisterParameters(register, signal, id, written, writtenAt);
                     await register.ExecuteNonQueryAsync(cancellationToken);
                 }
 
@@ -333,10 +334,9 @@ public sealed partial class DuckDbEventStore
             // Never cataloged (skipped, failed, or no row kept): no query can have listed it.
             if (!commitStarted || rows == 0)
             {
-                TryDelete(FullPath(relativePath));
-                if (bloom is not null)
+                foreach (var file in written.Files)
                 {
-                    TryDelete(FullPath(bloom));
+                    TryDelete(FullPath(file));
                 }
             }
         }
@@ -346,12 +346,17 @@ public sealed partial class DuckDbEventStore
     /// Writes the rows of <paramref name="source"/> (a table or <c>read_parquet</c>) matching <paramref name="where"/> as a
     /// segment file: <c>&lt;folder&gt;/yyyy/MM/dd/seg-&lt;id&gt;.parquet</c>, zstd, sorted by the signal's sort key, flushed to
     /// disk before it gets its final name, with the attributes it shreds (DuckDbEventStore.Shredding.cs), then its token
-    /// bloom sidecar (DuckDbEventStore.Blooms.cs). Uncataloged: the caller registers both (or deletes them), with the
+    /// bloom sidecar (DuckDbEventStore.Blooms.cs), or for profile samples its frame names file (<see cref="WriteFramesAsync"/>),
+    /// whose names come from <paramref name="frames"/>. Uncataloged: the caller registers them (or deletes them), with the
     /// format written (<see cref="WriteFormat"/>). The only writer of segment files, for seals and rewrites alike.
     /// </summary>
-    private async Task<(string RelativePath, long Bytes, IReadOnlyList<ShreddedProperty> Shredded, string? Bloom, int Format)> WriteSegmentFileAsync(
+    /// <param name="frames">
+    /// Profile samples: a relation of <c>frame_id</c> and <c>name</c> holding at least the names of the frames the rows'
+    /// stacks refer to (rows may repeat).
+    /// </param>
+    private async Task<WrittenSegment> WriteSegmentFileAsync(
         DuckDBConnection connection, Signal signal, string source, string? where, IReadOnlyList<SqlParameter> parameters,
-        Guid id, DateTimeOffset writtenAt, CancellationToken cancellationToken)
+        Guid id, DateTimeOffset writtenAt, CancellationToken cancellationToken, string? frames = null)
     {
         var relativePath = string.Create(
             CultureInfo.InvariantCulture, $"{signal.Folder}/{writtenAt:yyyy}/{writtenAt:MM}/{writtenAt:dd}/seg-{id}.parquet");
@@ -359,6 +364,17 @@ public sealed partial class DuckDbEventStore
         var tempPath = path + TempSuffix;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var format = WriteFormat;
+        var framesPath = signal.FramesTable is not null && format >= SegmentInfo.FrameIdsFormat ? Path.ChangeExtension(relativePath, FramesExtension) : null;
+        if (signal.FramesTable is not null)
+        {
+            ArgumentNullException.ThrowIfNull(frames);
+            if (framesPath is null)
+            {
+                // An older format (tests): its stacks hold the names themselves.
+                source = $"(SELECT * REPLACE ({StackNamesSql("src.stack", frames)} AS stack) FROM (SELECT * FROM {source}) AS src) AS s";
+            }
+        }
+
         try
         {
             var shredded = await ChooseShreddedAsync(connection, signal, source, where, parameters, cancellationToken);
@@ -392,50 +408,182 @@ public sealed partial class DuckDbEventStore
 
             File.Move(tempPath, path);
             var bytes = new FileInfo(path).Length;
-            return (relativePath, bytes, shredded, await WriteBloomAsync(connection, signal, relativePath, cancellationToken), format);
+            if (framesPath is not null)
+            {
+                await WriteFramesAsync(connection, relativePath, framesPath, frames!, cancellationToken);
+            }
+
+            return new WrittenSegment(relativePath, bytes, shredded, await WriteBloomAsync(connection, signal, relativePath, cancellationToken), format, framesPath);
         }
         catch
         {
             TryDelete(tempPath);
             TryDelete(path);
+            if (framesPath is not null)
+            {
+                TryDelete(FullPath(framesPath) + TempSuffix);
+                TryDelete(FullPath(framesPath));
+            }
+
             throw;
         }
     }
 
     /// <summary>
+    /// Writes the frame names file of the profile segment file at <paramref name="relativePath"/> (in place): one row of
+    /// <c>frame_id</c> and <c>name</c> for each frame its stacks refer to, sorted by id, from <paramref name="frames"/>;
+    /// zstd Parquet, flushed before it gets its final name. A read of the segment looks up only the names of the stacks
+    /// it picks here, so it never holds a whole chunk of rows' frame names (#280).
+    /// </summary>
+    private async Task WriteFramesAsync(
+        DuckDBConnection connection, string relativePath, string framesPath, string frames, CancellationToken cancellationToken)
+    {
+        var path = FullPath(framesPath);
+        var tempPath = path + TempSuffix;
+        await using (var copy = connection.CreateCommand())
+        {
+            copy.CommandText =
+                $"""
+                COPY (
+                    SELECT frame_id, any_value(name) AS name FROM ({frames})
+                    WHERE frame_id IN (SELECT unnest(stack) FROM read_parquet({Literal(FullPath(relativePath))}))
+                    GROUP BY frame_id ORDER BY frame_id
+                ) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)
+                """;
+            await copy.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        using (var file = new FileStream(tempPath, FileMode.Open, FileAccess.ReadWrite))
+        {
+            file.Flush(flushToDisk: true);
+        }
+
+        File.Move(tempPath, path);
+    }
+
+    /// <summary>
+    /// The frame names of profile segment files (full paths, each with its format and its <see cref="SegmentInfo.Frames"/>
+    /// file, relative) as one relation of <c>frame_id</c> and <c>name</c>: their frames files, and the names in the stacks
+    /// of files of an older format, hashed to their ids. Rows may repeat.
+    /// </summary>
+    private string SegmentFrames(IEnumerable<(string Path, int Format, string? Frames)> files)
+    {
+        var all = files.ToList();
+        var older = all.Where(f => f.Format < SegmentInfo.FrameIdsFormat).Select(f => Literal(f.Path)).ToList();
+        var framesFiles = all.Where(f => f.Format >= SegmentInfo.FrameIdsFormat)
+            .Select(f => Literal(FullPath(f.Frames ?? throw new InvalidOperationException($"The profile segment {f.Path} has no frames file."))))
+            .ToList();
+        var parts = new List<string> { "SELECT NULL::UBIGINT AS frame_id, NULL::VARCHAR AS name WHERE false" };
+        if (framesFiles.Count > 0)
+        {
+            parts.Add($"SELECT frame_id, name FROM read_parquet([{string.Join(", ", framesFiles)}])");
+        }
+
+        if (older.Count > 0)
+        {
+            parts.Add($"SELECT {FrameIdSql("name")} AS frame_id, name FROM (SELECT DISTINCT unnest(stack) AS name FROM read_parquet([{string.Join(", ", older)}]))");
+        }
+
+        return string.Join(" UNION ALL ", parts);
+    }
+
+    /// <summary>
+    /// SQL for <see cref="Core.Profiles.ProfileSample.FrameId"/> of the name <paramref name="name"/>: the first 16 hex
+    /// digits of its SHA-256 as a number.
+    /// </summary>
+    internal static string FrameIdSql(string name) => $"('0x' || left(sha256({name}), 16))::UBIGINT";
+
+    /// <summary>
+    /// SQL for the stack <paramref name="stack"/> (frame ids) as its frame names, in order, looked up in
+    /// <paramref name="frames"/> (a relation of <c>frame_id</c> and <c>name</c>; rows may repeat).
+    /// </summary>
+    private static string StackNamesSql(string stack, string frames) =>
+        $"""
+        coalesce((
+            SELECT list(f.name ORDER BY u.pos)
+            FROM (SELECT unnest({stack}) AS id, generate_subscripts({stack}, 1) AS pos) AS u
+            JOIN (SELECT frame_id, any_value(name) AS name FROM ({frames}) GROUP BY frame_id) AS f ON f.frame_id = u.id
+        ), [])
+        """;
+
+    /// <summary>
+    /// For the event migration: writes the profile segment file <paramref name="segment"/> to <paramref name="output"/>
+    /// (Parquet) with its stacks as lists of frame names, as ClickHouse stores them, from its frames file beside it. Files
+    /// of a format before <see cref="SegmentInfo.FrameIdsFormat"/> already hold names: <c>false</c>, nothing written.
+    /// </summary>
+    public static async Task<bool> WriteProfileSegmentWithNamesAsync(
+        DuckDBConnection connection, string segment, string output, CancellationToken cancellationToken = default)
+    {
+        await using (var describe = connection.CreateCommand())
+        {
+            describe.CommandText = $"SELECT column_type FROM (DESCRIBE SELECT stack FROM read_parquet({Literal(segment)}))";
+            if (await describe.ExecuteScalarAsync(cancellationToken) is not "UBIGINT[]")
+            {
+                return false;
+            }
+        }
+
+        var frames = $"SELECT frame_id, name FROM read_parquet({Literal(Path.ChangeExtension(segment, FramesExtension))})";
+        await using var copy = connection.CreateCommand();
+        copy.CommandText =
+            $"COPY (SELECT * REPLACE ({StackNamesSql("src.stack", frames)} AS stack) FROM read_parquet({Literal(segment)}) AS src) " +
+            $"TO {Literal(output)} (FORMAT parquet, COMPRESSION zstd)";
+        await copy.ExecuteNonQueryAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
     /// Catalogs the segment file whose rows <paramref name="source"/> reads (parameters: <see cref="AddRegisterParameters"/>),
-    /// with its <see cref="Signal.StackBytes"/> when the signal has one.
+    /// with its <see cref="Signal.StackBytes"/> and frames file when the signal has them.
     /// </summary>
     private static string RegisterSegmentSql(Signal signal, string source) =>
         $"""
-        INSERT INTO {signal.Catalog} ({SegmentColumns}{(signal.StackBytes is null ? "" : ", stack_bytes")})
+        INSERT INTO {signal.Catalog} ({SegmentColumns}{(signal.StackBytes is null ? "" : ", stack_bytes")}{(signal.FramesTable is null ? "" : ", frames")})
         SELECT $id, $path, min({signal.Time}), max({signal.Time}), count(*), $bytes,
                coalesce(list(DISTINCT service ORDER BY service) FILTER (WHERE service IS NOT NULL), []),
                {signal.Levels},
                $sealed_at,
                map($shredded_names, $shredded_types),
                $bloom,
-               $format{(signal.StackBytes is null ? "" : ",\n       " + signal.StackBytes)}
+               $format{(signal.StackBytes is null ? "" : ",\n       " + signal.StackBytes)}{(signal.FramesTable is null ? "" : ",\n       $frames")}
         FROM {source}
         """;
 
-    private static void AddRegisterParameters(
-        DuckDBCommand command, Guid id, string relativePath, long bytes, DateTimeOffset sealedAt, IReadOnlyList<ShreddedProperty> shredded,
-        string? bloom, int format)
+    private static void AddRegisterParameters(DuckDBCommand command, Signal signal, Guid id, WrittenSegment written, DateTimeOffset sealedAt)
     {
-        command.Parameters.Add(new DuckDBParameter("format", format));
-        command.Parameters.Add(new DuckDBParameter("shredded_names", shredded.Select(p => p.Name).ToList()));
-        command.Parameters.Add(new DuckDBParameter("shredded_types", shredded.Select(p => p.Type.ToString()).ToList()));
-        command.Parameters.Add(new DuckDBParameter("bloom", (object?)bloom ?? DBNull.Value));
+        command.Parameters.Add(new DuckDBParameter("format", written.Format));
+        command.Parameters.Add(new DuckDBParameter("shredded_names", written.Shredded.Select(p => p.Name).ToList()));
+        command.Parameters.Add(new DuckDBParameter("shredded_types", written.Shredded.Select(p => p.Type.ToString()).ToList()));
+        command.Parameters.Add(new DuckDBParameter("bloom", (object?)written.Bloom ?? DBNull.Value));
         command.Parameters.Add(new DuckDBParameter("id", id));
-        command.Parameters.Add(new DuckDBParameter("path", relativePath));
-        command.Parameters.Add(new DuckDBParameter("bytes", bytes));
+        command.Parameters.Add(new DuckDBParameter("path", written.RelativePath));
+        command.Parameters.Add(new DuckDBParameter("bytes", written.Bytes));
         command.Parameters.Add(new DuckDBParameter("sealed_at", sealedAt));
+        if (signal.FramesTable is not null)
+        {
+            command.Parameters.Add(new DuckDBParameter("frames", (object?)written.Frames ?? DBNull.Value));
+        }
     }
 
-    /// <summary>A cataloged segment's local files: the Parquet file (unless archived) and its sidecar, if any.</summary>
+    /// <summary>
+    /// A cataloged segment's local files: the Parquet file (unless archived), its sidecar and its frames file, if any.
+    /// </summary>
     private static IEnumerable<string> SegmentFiles(SegmentInfo segment) =>
-        (segment.ArchiveKey is null ? [segment.Path] : Array.Empty<string>()).Concat(segment.Bloom is null ? [] : [segment.Bloom]);
+        (segment.ArchiveKey is null ? [segment.Path] : Array.Empty<string>())
+            .Concat(segment.Bloom is null ? [] : [segment.Bloom])
+            .Concat(segment.Frames is null ? [] : [segment.Frames]);
+
+    /// <summary>
+    /// A segment file <see cref="WriteSegmentFileAsync"/> wrote, uncataloged: its path, size, shredded attributes, bloom
+    /// sidecar, format and frames file (all paths relative).
+    /// </summary>
+    private sealed record WrittenSegment(
+        string RelativePath, long Bytes, IReadOnlyList<ShreddedProperty> Shredded, string? Bloom, int Format, string? Frames)
+    {
+        /// <summary>Every file written.</summary>
+        public IEnumerable<string> Files =>
+            new[] { RelativePath, Bloom, Frames }.OfType<string>();
+    }
 
     /// <summary>One committed rewrite: the segments replaced and the one replacing them (<c>null</c> if no row was kept).</summary>
     private sealed record Rewrite(IReadOnlyList<SegmentInfo> Inputs, SegmentInfo? Output)

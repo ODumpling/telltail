@@ -160,6 +160,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema;
             command.ExecuteNonQuery();
 
+            UpgradeHotProfileStacks(keepAlive);
             RemoveUncommittedSegmentFiles(keepAlive, dataPath);
 
             command.CommandText = "SELECT count(*) FROM events";

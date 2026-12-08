@@ -350,10 +350,10 @@ public sealed class ArchiveStoreTests : IDisposable
 
         // Columns a format predates read NULL from its archived file too.
         string Line(LogEvent e) => $"{e.Service}|{e.Message}|{e.ErrorGroup}|{e.Pattern}";
-        var expected = new[] { "v2|chatty||", "v2|kept|g|p", "v1|chatty||", "v1|kept|g|", "v0|chatty||", "v0|kept||" };
+        var expected = new[] { "v3|chatty||", "v3|kept|g|p", "v2|chatty||", "v2|kept|g|p", "v1|chatty||", "v1|kept|g|", "v0|chatty||", "v0|kept||" };
         Assert.Equal(expected, (await SearchAll(store)).Select(Line));
         Assert.Equal(
-            ["v2"],
+            ["v3", "v2"],
             (await store.SearchAsync(new EventSearch { Filter = TqlParser.Parse("@Pattern = 'p'"), Limit = 100 }, Ct)).Select(e => e.Service));
 
         // Per-filter retention rewrites each archived file into a local one of the current format.
