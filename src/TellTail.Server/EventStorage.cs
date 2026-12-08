@@ -30,16 +30,25 @@ public static class EventStorage
         var provider = builder.Configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.Provider)}"];
         var migration = provider is null ? ReadMigration(ResolveDataPath(builder)) : null;
         provider ??= migration?.Phase == EventMigrationPhase.CutOver ? StorageOptions.ClickHouseProvider : StorageOptions.EmbeddedProvider;
+
+        // Checked against the store actually used: after a cutover with Storage:Provider unset, that is ClickHouse.
+        builder.Services.AddSingleton<IValidateOptions<StorageOptions>>(new ArchiveOptionsValidator(provider));
+        builder.Services.AddOptions<StorageOptions>().ValidateOnStart();
         if (provider.Equals(StorageOptions.ClickHouseProvider, StringComparison.OrdinalIgnoreCase))
         {
             builder.AddClickHouseStorage(migration?.ConnectionString);
         }
         else if (provider.Equals(StorageOptions.EmbeddedProvider, StringComparison.OrdinalIgnoreCase))
         {
-            builder.Services.AddSingleton(sp => OpenEmbedded(
-                ResolveDataPath(sp),
-                sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties,
-                sp.GetRequiredService<IOptions<StorageOptions>>().Value.Bloom));
+            builder.Services.AddSingleton(sp =>
+            {
+                var store = OpenEmbedded(
+                    ResolveDataPath(sp),
+                    sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties,
+                    sp.GetRequiredService<IOptions<StorageOptions>>().Value.Bloom);
+                SegmentArchiving.UseConfiguredArchive(store, sp);
+                return store;
+            });
             builder.Services.AddSingleton(sp => new DualWriteStore(
                 sp.GetRequiredService<DuckDbEventStore>(), ResolveDataPath(sp), TimeProvider.System, sp.GetRequiredService<ILogger<DualWriteStore>>()));
             builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<DualWriteStore>());
@@ -55,6 +64,7 @@ public static class EventStorage
             builder.Services.AddHostedService<SegmentSealer>();
             builder.Services.AddSingleton<SegmentCompactor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentCompactor>());
+            builder.AddSegmentArchiving();
             builder.Services.AddSingleton(sp => new StorageMigration(
                 sp.GetRequiredService<DuckDbEventStore>(), sp.GetRequiredService<DualWriteStore>(), ResolveDataPath(sp), TimeProvider.System,
                 sp.GetRequiredService<ILogger<StorageMigration>>()));

@@ -176,12 +176,12 @@ public sealed partial class DuckDbEventStore : IServicePerformanceQuery
         ServicePerformanceQuery query, DateTimeOffset from, Func<string, string> select,
         Action<DuckDBCommand, ServicePerformanceQuery> bind, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        var segments = await ListSegmentsToSearchAsync(
-            connection, new EventSearch { From = from, To = query.To }, cancellationToken, SpanSignal.Catalog);
+        var segments = await FetchAsync(await ListSegmentsToSearchAsync(
+            connection, new EventSearch { From = from, To = query.To }, cancellationToken, SpanSignal.Catalog), cancellationToken);
         const string Columns = "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, service, ingested_at";
         var source = segments.Count == 0
             ? $"SELECT {Columns} FROM spans"

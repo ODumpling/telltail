@@ -67,6 +67,8 @@ public static class RetentionEndpoints
             AuditActions.RetentionRun,
             RetentionTarget,
             run.Error is not null ? "The run failed; see the server log."
+                : run.Paused && (run.SegmentsDeleted > 0 || run.SegmentsRewritten > 0)
+                    ? $"Stopped part-way (a ClickHouse migration paused retention): deleted {run.SegmentsDeleted} segments, rewrote {run.SegmentsRewritten}, deleted {run.AuditEntriesDeleted} audit entries"
                 : run.Paused ? $"Skipped: a ClickHouse cutover was running; deleted {run.AuditEntriesDeleted} audit entries"
                 : $"Deleted {run.SegmentsDeleted} segments, rewrote {run.SegmentsRewritten}, deleted {run.AuditEntriesDeleted} audit entries",
             run.Error is null ? AuditOutcome.Success : AuditOutcome.Failure,

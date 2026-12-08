@@ -29,6 +29,8 @@ To start fresh on PostgreSQL instead, just set those two settings on a new insta
 
 Copies events and spans from the data folder into an empty ClickHouse database, then switches the server to it. Progress is recorded in `migration/clickhouse.json` in the data folder, so every step can be interrupted and rerun, and nothing is copied twice.
 
+Only local segment files are copied: while any segment is in [object storage](/operations/tiered-storage), the migration refuses to start and to cut over.
+
 ### From the UI
 
 Admins: **Settings › Storage › Move to ClickHouse**.

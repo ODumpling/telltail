@@ -9,12 +9,16 @@ namespace TellTail.Storage.Embedded;
 /// that entered in an earlier epoch, and so may have listed them, has exited. Later queries can't list
 /// them. A delete that fails (on Windows a file open elsewhere can't be deleted) is retried on the next
 /// exit or retire; files still left at shutdown are uncataloged, so the next open deletes them.
+/// Archived segments (in object storage, DuckDbEventStore.Archive.cs) retire the same way, by their path: once no
+/// query can be reading one, <c>archivedDue</c> is called with it (the object itself is deleted by the archive job,
+/// which finds it in the <c>archive_deletes</c> table).
 /// </remarks>
-internal sealed class SegmentFileReaper(string dataPath)
+internal sealed class SegmentFileReaper(string dataPath, Action<string>? archivedDue = null)
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<long, int> _active = [];
     private readonly List<(long Epoch, string Path)> _retired = [];
+    private readonly List<(long Epoch, string Path)> _retiredArchived = [];
     private long _epoch;
 
     /// <summary>Files retired but not deleted yet.</summary>
@@ -40,12 +44,19 @@ internal sealed class SegmentFileReaper(string dataPath)
     }
 
     /// <summary>Schedules files (relative to the data folder) whose catalog rows are committed as deleted.</summary>
-    public void Retire(IEnumerable<string> relativePaths)
+    public void Retire(IEnumerable<string> relativePaths) => Retire(relativePaths, []);
+
+    /// <summary>
+    /// Schedules local files (relative to the data folder) and archived segments (by their cataloged path) whose catalog
+    /// rows are committed as deleted, or (local files) as archived.
+    /// </summary>
+    public void Retire(IEnumerable<string> relativePaths, IEnumerable<string> archivedPaths)
     {
         lock (_gate)
         {
             _epoch++;
             _retired.AddRange(relativePaths.Select(p => (_epoch, Path.GetFullPath(p, dataPath))));
+            _retiredArchived.AddRange(archivedPaths.Select(p => (_epoch, p)));
         }
 
         DeleteUnreferenced();
@@ -55,16 +66,24 @@ internal sealed class SegmentFileReaper(string dataPath)
     public void DeleteUnreferenced()
     {
         List<(long Epoch, string Path)> due;
+        List<(long Epoch, string Path)> dueArchived;
         lock (_gate)
         {
             var oldestReader = _active.Count == 0 ? long.MaxValue : _active.Keys.Min();
             due = _retired.Where(r => r.Epoch <= oldestReader).ToList();
-            if (due.Count == 0)
+            dueArchived = _retiredArchived.Where(r => r.Epoch <= oldestReader).ToList();
+            if (due.Count == 0 && dueArchived.Count == 0)
             {
                 return;
             }
 
             _retired.RemoveAll(r => r.Epoch <= oldestReader);
+            _retiredArchived.RemoveAll(r => r.Epoch <= oldestReader);
+        }
+
+        foreach (var (_, path) in dueArchived)
+        {
+            archivedDue?.Invoke(path);
         }
 
         var failed = due.Where(r => !TryDelete(r.Path)).ToList();
@@ -95,6 +114,10 @@ internal sealed class SegmentFileReaper(string dataPath)
         try
         {
             File.Delete(path);
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
             return true;
         }
         catch (IOException)
