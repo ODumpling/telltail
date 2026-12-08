@@ -448,6 +448,30 @@ public sealed class DashboardVariableTests : IAsyncDisposable
         Assert.StartsWith($"{{{{env}}}} starts with its first value (it has no default, and no All), '{new string('x', 40)}…', and this query fails", message, StringComparison.Ordinal);
     }
 
+    // Variables whose starting values fail only together (each multi-select's 100 values suit, but 11 of them pass the
+    // values variables can add to a query): the message names the first five, then how many more (Opus r5: about 1.5 KB
+    // with 20 such lists before).
+    [Fact]
+    public async Task Starting_values_that_fail_together_name_at_most_five()
+    {
+        var options = Enumerable.Range(0, DashboardVariable.MaxOptions).Select(i => $"svc{i}").ToArray();
+        var names = Enumerable.Range(0, 11).Select(i => $"l{i}").ToList();
+        var response = await _server.CreateAuthenticatedClient().PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Services",
+                variables = names.Select(n => (object)new { name = n, kind = "list", options, multi = true, @default = options }).ToArray(),
+                panels = new[] { Panel("Chosen", "select count(*) where " + string.Join(" and ", names.Select(n => $"@Service = {{{{{n}}}}}"))) },
+            },
+            Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var message = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("panels[0].query")[0].GetString()!;
+        Assert.StartsWith("This query fails with the values the dashboard starts with ({{l0}} = 'svc0', 'svc1', 'svc2' and 97 more, ", message, StringComparison.Ordinal);
+        Assert.Contains("{{l4}} = 'svc0', 'svc1', 'svc2' and 97 more and 6 more): The variables' values make this query too large", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("{{l5}}", message, StringComparison.Ordinal);
+    }
+
     // Checking many fixed lists (each with many values, the one that suits listed last) against a long panel takes a
     // parse or two per panel, not one per value: Opus's r4 case, about 4 s a panel before. The comparisons on All come
     // first, so a value that doesn't suit fails only after they are all checked.

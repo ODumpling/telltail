@@ -561,6 +561,10 @@ public static partial class SqlTranslator
                         pending.Push(either.Right);
                         pending.Push(either.Left);
                         break;
+                    case AllVariablePart part:
+                        // Written as the side that runs (see Write), which joins this run when it is the same operator.
+                        pending.Push(part.Rest);
+                        break;
                     default:
                         operands.Add(next);
                         break;

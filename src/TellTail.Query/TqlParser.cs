@@ -257,9 +257,32 @@ public static partial class TqlParser
     [GeneratedRegex(@"^\s*\d{4}-\d{2}-\d{2}")]
     private static partial Regex IsoDate();
 
-    // A variable as printed in a comparison left out under All (AllVariableCondition).
-    [GeneratedRegex(@"\{\{[A-Za-z0-9_]+\}\}")]
-    private static partial Regex VariableReference();
+    // The text (a node as printed) with each variable it names as {{}}: read by the lexer, so {{name}} in quoted text
+    // (a string, a quoted name) stays as written.
+    private static string WithoutVariableNames(string text)
+    {
+        var unnamed = new System.Text.StringBuilder(text.Length);
+        var lexer = new TqlLexer(text);
+        var copied = 0;
+        try
+        {
+            for (var token = lexer.Next(); token.Kind != TokenKind.End; token = lexer.Next())
+            {
+                if (token.Kind == TokenKind.Variable)
+                {
+                    unnamed.Append(text, copied, token.Span.Start - copied).Append("{{}}");
+                    copied = token.Span.End;
+                }
+            }
+        }
+        catch (TqlException)
+        {
+            // Not readable (a printed node always is): compared as written.
+            return text;
+        }
+
+        return unnamed.Append(text, copied, text.Length - copied).ToString();
+    }
 
     // computed: the fields $name can name (null: none can be used here); definition: parsing a computed field's own
     // definition, which can't name one; variables: the dashboard variables {{name}} can name (null: none can be used here).
@@ -746,7 +769,8 @@ public static partial class TqlParser
                     // Under All, a group key but for the variables it names: refused (with values it is a group key only
                     // when they hold the same ones), saying so rather than naming a property in it.
                     if (found is null && _orderShapes.Count > 0
-                        && groupBy.FirstOrDefault(g => VariableReference().Replace(g.ToString()!, "{{}}") == VariableReference().Replace(text, "{{}}")) is { } similar)
+                        && WithoutVariableNames(text) is var unnamed
+                        && groupBy.FirstOrDefault(g => WithoutVariableNames(g.ToString()!) == unnamed) is { } similar)
                     {
                         throw new TqlException(
                             $"order by {text} names other variables than the group key {similar}; order by the group key as written in group by, with the same variables.",

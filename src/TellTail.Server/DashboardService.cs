@@ -137,8 +137,11 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
                 }
             }
 
+            // At most MaxNamed variables, then how many more (each a multi-select list could name many values).
+            var named = string.Join(", ", starts.Take(MaxNamed).Select(s => $"{{{{{s.Variable.Name}}}}} = {Quote(s.Values)}"))
+                + (starts.Count > MaxNamed ? $" and {starts.Count - MaxNamed} more" : "");
             throw new TqlException(
-                $"This query fails with the values the dashboard starts with ({string.Join(", ", starts.Select(s => $"{{{{{s.Variable.Name}}}}} = {Quote(s.Values)}"))}): {together.Message}",
+                $"This query fails with the values the dashboard starts with ({named}): {together.Message}",
                 together.Span);
         }
 
@@ -177,16 +180,14 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
                 values[variable.Name] = list;
             }
 
-            try
-            {
-                return QueryVariables.Of(values);
-            }
-            catch (ArgumentException ex)
-            {
-                throw new TqlException(ex.Message, default);
-            }
+            return QueryVariables.Problem(values) is { } problem
+                ? throw new TqlException(problem, default)
+                : QueryVariables.Of(values);
         }
     }
+
+    // The variables a message that they fail together names, at most.
+    private const int MaxNamed = 5;
 
     /// <summary>Values for a message: quoted, each cut to 40 characters, at most three then how many more.</summary>
     private static string Quote(IReadOnlyList<string> values)

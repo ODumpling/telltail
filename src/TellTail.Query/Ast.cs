@@ -46,6 +46,11 @@ public sealed record AndPredicate(Predicate Left, Predicate Right, TextSpan Span
                     pending.Push(o.Right);
                     pending.Push(o.Left);
                     break;
+                case AllVariablePart part:
+                    // Printed as the side that runs, which joins this run when it is one of the same operator (else
+                    // it keeps its parentheses).
+                    pending.Push(part.Rest);
+                    break;
                 default:
                     terms.Add(next);
                     break;

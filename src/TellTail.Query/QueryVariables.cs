@@ -110,14 +110,6 @@ public sealed class QueryVariables
         return new(values);
     }
 
-    /// <summary>These variables, with <paramref name="name"/>'s values (null or empty: All) in place of its own.</summary>
-    /// <exception cref="ArgumentException">The name or a value isn't valid (see <see cref="Problem"/>).</exception>
-    public QueryVariables With(string name, IReadOnlyList<string>? values)
-    {
-        var copy = new Dictionary<string, IReadOnlyList<string>?>(_values, StringComparer.OrdinalIgnoreCase) { [name] = values };
-        return Of(copy);
-    }
-
     /// <summary>
     /// What is wrong with these variables' names and values, or null: at most <see cref="MaxVariables"/>, each name valid
     /// (<see cref="IsValidName"/>) and different (ignoring case), at most <see cref="MaxValues"/> values of at most

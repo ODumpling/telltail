@@ -117,6 +117,24 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(bound.GetProperty("rows").GetRawText(), (await VariableQueryAsync(new { query = text })).GetProperty("rows").GetRawText());
     }
 
+    // A long run of and in an if's condition, every other comparison on All: it runs and is echoed flat, as the rest of
+    // it (Gemini r5: the echo nested 67 deep, so it wasn't offered, and the SQL nested once per comparison).
+    [Fact]
+    public async Task A_long_run_partly_on_all_runs_flat()
+    {
+        var terms = string.Concat(Enumerable.Range(1000, 65).Select(i => $" and @Service = {{{{v}}}} and Status != {i}"));
+        var bound = await VariableQueryAsync(new
+        {
+            query = $"select count(*) where (if @Level = 'Error'{terms} then 1 else 0) = 1",
+            variables = new Dictionary<string, string[]?> { ["v"] = null },
+        });
+        Assert.Equal("[[2]]", bound.GetProperty("rows").GetRawText());
+
+        var text = bound.GetProperty("query").GetString()!;
+        Assert.StartsWith("select count(*) where ((if ((@Level = 'Error') and (Status != 1000) and (Status != 1001) and ", text, StringComparison.Ordinal);
+        Assert.Equal("[[2]]", (await VariableQueryAsync(new { query = text })).GetProperty("rows").GetRawText());
+    }
+
     [Theory]
     [InlineData("Status", "=", "500", "[[2]]")]
     [InlineData("Status", "!=", "500", "[[3]]")]

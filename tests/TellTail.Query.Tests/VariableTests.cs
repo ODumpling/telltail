@@ -572,6 +572,89 @@ public sealed class VariableTests
         _ = TqlParser.ParseAggregate(shorter, variables: Vars(("v", ["1"])));
     }
 
+    // An if's condition partly on All runs and prints as the rest of it, which joins the run of and (or of or) around it:
+    // a long run alternating with comparisons on All stays flat (Gemini r5: depth 67 printed, so it didn't parse again,
+    // and 215 parentheses in ClickHouse SQL), and the rest keeps its parentheses where its operator differs.
+    [Theory]
+    [InlineData("and")]
+    [InlineData("or")]
+    public void A_run_partly_on_all_stays_flat(string op)
+    {
+        var terms = new List<string>();
+        for (var i = 0; "select count(*) where (if  then 1 else 0) = 1".Length + string.Join($" {op} ", terms).Length < TqlParser.MaxLength - 40; i++)
+        {
+            terms.Add($"a = {i}");
+            terms.Add("a = {{v}}");
+        }
+
+        var query = $"select count(*) where (if {string.Join($" {op} ", terms)} then 1 else 0) = 1";
+        var parsed = TqlParser.ParseAggregate(query, variables: Vars(("v", null)));
+        var condition = Assert.IsType<Conditional>(Assert.IsType<ValueComparison>(parsed.Where).Left).Condition;
+
+        // Printed to parse again, it is the run without the comparisons on All, flat.
+        var withoutAll = $"select count(*) where (if {string.Join($" {op} ", terms.Where(t => t != "a = {{v}}"))} then 1 else 0) = 1";
+        var expected = TqlParser.ParseAggregate(withoutAll);
+        Assert.Equal(expected.ToQueryText(), parsed.ToQueryText());
+        Assert.Equal(4, Depth(parsed.ToQueryText()));
+        _ = TqlParser.ParseAggregate(parsed.ToQueryText());
+
+        var expectedCondition = Assert.IsType<Conditional>(Assert.IsType<ValueComparison>(expected.Where).Left).Condition;
+        foreach (var dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            var sql = SqlTranslator.Translate(condition, dialect).Sql;
+            Assert.Equal(SqlTranslator.Translate(expectedCondition, dialect).Sql, sql);
+
+            // One level past a comparison's own (the run), not one per term.
+            var one = Depth(SqlTranslator.Translate(TqlParser.Parse("a = 0"), dialect).Sql);
+            Assert.True(Depth(sql) <= one + 1, $"{dialect}: depth {Depth(sql)}, a comparison {one}");
+        }
+
+        static int Depth(string text)
+        {
+            var (depth, max) = (0, 0);
+            foreach (var c in text)
+            {
+                depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+                max = Math.Max(max, depth);
+            }
+
+            return max;
+        }
+    }
+
+    // The rest joins the run only when it is one of the same operator; else it keeps its parentheses.
+    [Theory]
+    [InlineData("(a = 1 or a = 2) and a = {{v}} and a = 3", "(a = 1 or a = 2) and a = 3")]
+    [InlineData("a = 3 and (a = 1 or a = 2 or a = {{v}})", "a = 3 and (a = 1 or a = 2)")]
+    [InlineData("a = 1 or a = {{v}} and a = 2", "a = 1 or a = 2")]
+    [InlineData("(a = 1 or a = {{v}}) and a = 2", "a = 1 and a = 2")]
+    [InlineData("(a = 1 and a = {{v}}) or (a = 2 and a = 3)", "a = 1 or (a = 2 and a = 3)")]
+    [InlineData("a = 0 and (a = {{v}} or (a = 1 and a = 2))", "a = 0 and a = 1 and a = 2")]
+    public void A_rest_keeps_its_precedence(string condition, string runs)
+    {
+        var parsed = TqlParser.ParseAggregate($"select sum(if {condition} then 1 else 0)", variables: Vars(("v", null)));
+        var expected = TqlParser.ParseAggregate($"select sum(if {runs} then 1 else 0)");
+        Assert.Equal(expected.ToQueryText(), parsed.ToQueryText());
+        foreach (var dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            Assert.Equal(
+                SqlTranslator.Translate(((Conditional)expected.Aggregates[0].Argument!).Condition, dialect).Sql,
+                SqlTranslator.Translate(((Conditional)parsed.Aggregates[0].Argument!).Condition, dialect).Sql);
+        }
+    }
+
+    // Variables named in quoted text aren't variables: an order by key that differs from a group key there gets the usual
+    // message (all three seats, r5).
+    [Fact]
+    public void Quoted_variable_names_in_an_order_by_key_are_text()
+    {
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(
+            "select count(*) group by if @Service = {{v}} then '{{a}}' else 'b' order by if @Service = {{v}} then '{{b}}' else 'b'",
+            variables: Vars(("v", null))));
+        Assert.DoesNotContain("names other variables", error.Message, StringComparison.Ordinal);
+        Assert.StartsWith("order by takes a group key", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void An_order_by_key_naming_other_variables_than_the_group_key_says_so()
     {
