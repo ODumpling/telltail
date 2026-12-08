@@ -257,8 +257,20 @@ public abstract partial class StorageConformanceTests<TBackend>
         var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
         const long budget = 4 * 1024 * 1024;
 
-        // Counted on the read's own thread: tests running alongside allocate on others (#299).
-        var (stacks, allocated) = await ThreadAllocations.MeasureAsync(() => data.Profiles.ReadStacksAsync(filter, FlameGraph.MaxStacks, budget, Ct));
+        // Counted on the read's own thread: tests running alongside allocate on others (#299). The timeout turns a
+        // deadlock of the one-thread context (a read blocking on its own async work) into a failure, not a hung job.
+        var (stacks, allocated) = await ThreadAllocations.MeasureAsync(() => data.Profiles.ReadStacksAsync(filter, FlameGraph.MaxStacks, budget, Ct))
+            .WaitAsync(TimeSpan.FromMinutes(2), Ct);
+        // Reported, so CI shows each backend's number (ClickHouse's can't be measured without Docker).
+        var measured = $"{GetType().Name}: {allocated:N0} bytes allocated reading {stacks.Stacks.Count} of 48 stacks";
+        if (Backend is ClickHouseBackend or MigratedBackend)
+        {
+            ClickHouseQueryLog.Note("Flame graph of deep stacks (#299)", measured);
+        }
+        else
+        {
+            TestContext.Current.TestOutputHelper?.WriteLine(measured);
+        }
 
         Assert.Equal((int)(budget / size), stacks.Stacks.Count);
         Assert.Equal(Enumerable.Range(0, stacks.Stacks.Count).Select(i => 1000L - i), stacks.Stacks.Select(s => s.Value));
@@ -267,10 +279,14 @@ public abstract partial class StorageConformanceTests<TBackend>
         // Each name read is one string, however many stacks hold it.
         Assert.Equal(stacks.Stacks.Count + 1023, stacks.Stacks.SelectMany(s => s.Stack).Distinct(ReferenceEqualityComparer.Instance).Count());
         // The stacks read are 7 × 512 Ki characters (1 MiB each); the 41 others were never read. Each frame read is a new
-        // string, made on the read's thread by the drivers' synchronous Read (their ReadAsync calls it) or GetFieldValue:
-        // the lower bound fails if a driver moves that off it and the count stops seeing the frames.
+        // string, made on the read's thread by the drivers' synchronous Read (their ReadAsync calls it) or GetFieldValue.
+        // The lower bound catches the count losing most of the read, as when a driver moves that work off the thread; it
+        // can't see extra frames read off the thread while the 7 stacks' frames are still read on it.
+        // The upper bound, 32 MiB, is two-thirds of all 48 stacks' frames: embedded measures 7.5 MiB, and ClickHouse's
+        // reader (BinaryReader.ReadString building each name in StringBuilder chunks) is estimated at 18.2 MiB, which
+        // leaves it 75% headroom, while a read of about 32 stacks' frames or more fails (all 48: 52.5 MB on embedded).
         const long stackBytes = 1024L * 512 * sizeof(char);
-        Assert.InRange(allocated, stacks.Stacks.Count * stackBytes, 48 * stackBytes - 1);
+        Assert.InRange(allocated, stacks.Stacks.Count * stackBytes, 32 * stackBytes - 1);
     }
 
     // Past the call tree's node limit a stack stops at its last node (FlameGraphTests has the probe): every backend

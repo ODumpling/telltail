@@ -11,7 +11,7 @@ namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// Reports, never asserts, how long ClickHouse took over the filter searches of a test (#223: analysis time of filters
-/// at the length limit) or over its service maps. Each line goes to the test's output and, in GitHub Actions, to the
+/// at the length limit) or over its service maps, and other numbers a test measured there (<see cref="Note"/>). Each line goes to the test's output and, in GitHub Actions, to the
 /// job summary, since <c>dotnet test</c> shows no output of tests that pass. Also reads, for the spill reruns to assert,
 /// which of a test's queries spilled (<see cref="SpillsAsync"/>).
 /// </summary>
@@ -85,6 +85,24 @@ internal static class ClickHouseQueryLog
         }
 
         AppendArtifact($"service map: {label}\t\t{line}");
+    }
+
+    /// <summary>
+    /// Writes a number a test measured on ClickHouse (reported, not asserted) under <paramref name="title"/>: to the
+    /// test's output, the job summary and the artifact, as <see cref="ReportAsync"/> does.
+    /// </summary>
+    public static void Note(string title, string line)
+    {
+        TestContext.Current.TestOutputHelper?.WriteLine($"{title}: {line}");
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+        {
+            lock (Summary)
+            {
+                File.AppendAllText(summary, $"{Environment.NewLine}{title}: {line}{Environment.NewLine}");
+            }
+        }
+
+        AppendArtifact($"{title}\t\t{line}");
     }
 
     /// <summary>A query that ran with the spill settings: whether it set the sort's too, and the parts it wrote to disk.</summary>
