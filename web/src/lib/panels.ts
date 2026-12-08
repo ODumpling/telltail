@@ -1,5 +1,6 @@
 import type { AggregateQueryResult, PanelOptions, PanelThreshold, PanelVisualization } from '@/lib/api'
-import { bucketTimes, formatValue } from '@/lib/time-series'
+import { bucketTimes, formatValue, groupValues } from '@/lib/time-series'
+import { isRawJson } from '@/lib/json'
 
 /** Each visualization's name in the UI. */
 export const visualizationLabels: Record<PanelVisualization, string> = {
@@ -83,7 +84,8 @@ export function singleNumber(result: AggregateQueryResult): { value: number | nu
   return { value: typeof value === 'number' && Number.isFinite(value) ? value : null, name: result.columns[index].name }
 }
 
-export type Category = { label: string; value: number; other?: boolean }
+/** A bar or slice; `group`: its group keys' values in column order (see `groupValues`), none for "Other" or without keys. */
+export type Category = { label: string; value: number; other?: boolean; group?: unknown[] }
 
 /** Categories of a result: the largest `limit` groups (or the first, when ordered), with the rest as "Other" if adding up means something. */
 export type Categories = { items: Category[]; aggregate: string; hidden: number }
@@ -107,11 +109,12 @@ export function toCategories(result: AggregateQueryResult, limit: number): Categ
     .map((row, order) => ({
       label: groups.length === 0 ? result.columns[aggregate].name : groups.map((i) => formatValue(row[i])).join(' · '),
       value: row[aggregate],
+      group: groupValues(result, groups, row),
       order,
     }))
-    .filter((c): c is { label: string; value: number; order: number } => typeof c.value === 'number' && Number.isFinite(c.value))
+    .filter((c): c is { label: string; value: number; group: unknown[] | undefined; order: number } => typeof c.value === 'number' && Number.isFinite(c.value))
   if (!result.ordered) all.sort((a, b) => b.value - a.value || a.order - b.order)
-  const shown: Category[] = all.slice(0, limit).map(({ label, value }) => ({ label, value }))
+  const shown: Category[] = all.slice(0, limit).map(({ label, value, group }) => ({ label, value, ...(group && { group }) }))
   const rest = all.slice(limit)
   const name = result.columns[aggregate].name
   const additive = isAdditive(name)
@@ -126,7 +129,8 @@ export function toCategories(result: AggregateQueryResult, limit: number): Categ
  */
 export const isAdditive = (aggregate: string) => /^(count\((?!distinct\s)|sum\()/i.test(aggregate)
 
-export type HeatmapBucket = { key: string; label: string; number: number | null }
+/** A heatmap row: its key as JSON (`key`), as text, as a number (null for text), and the value itself. */
+export type HeatmapBucket = { key: string; label: string; number: number | null; value: unknown }
 
 /** Time × bucket counts: `cells[bucket][time]`, null where no group matched. */
 export type Heatmap = { times: number[]; buckets: HeatmapBucket[]; cells: (number | null)[][]; max: number; aggregate: string; bucket: string }
@@ -154,7 +158,9 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
   for (const row of result.rows) {
     const raw = row[keyIndex] ?? null
     const key = JSON.stringify(raw)
-    if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number: typeof raw === 'number' ? raw : null })
+    // An integer kept as its digits (RawJson) sorts as the number it is.
+    const number = typeof raw === 'number' ? raw : isRawJson(raw) ? Number(raw.rawJSON) : null
+    if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number, value: raw })
     const value = row[aggregate]
     if (typeof value !== 'number' || !Number.isFinite(value)) continue
     const time = Date.parse(String(row[timeIndex]))
@@ -165,7 +171,7 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
 
   const times = bucketTimes(result, timeIndex, result.rows.map((row) => Date.parse(String(row[timeIndex]))))
   const sorted = [...buckets.values()].sort((a, b) => {
-    if (a.number !== null && b.number !== null) return a.number - b.number
+    if (a.number !== null && b.number !== null) return a.number - b.number || exactOrder(a.value, b.value)
     if (a.number !== null || b.number !== null) return a.number !== null ? -1 : 1
     if (a.key === 'null' || b.key === 'null') return a.key === 'null' ? 1 : -1
     return a.label.localeCompare(b.label)
@@ -175,6 +181,20 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
   const cells = sorted.map((b) => times.map((t) => values.get(b.key)?.get(t) ?? empty))
   const max = Math.max(0, ...cells.flat().map((v) => v ?? 0))
   return { times, buckets: sorted, cells, max, aggregate: result.columns[aggregate].name, bucket: result.columns[keyIndex].name }
+}
+
+// An integer exactly, kept as its digits or a double that is one; null otherwise.
+const exactInteger = (value: unknown) =>
+  isRawJson(value) ? BigInt(value.rawJSON) : typeof value === 'number' && Number.isInteger(value) ? BigInt(value) : null
+
+/**
+ * Two heatmap keys whose doubles are equal (2^64 - 1 kept as its digits, and 2^64), ordered by their exact values
+ * where both are integers (Opus r5), so their rows don't swap with the order the result gave them in; else a tie.
+ */
+function exactOrder(a: unknown, b: unknown) {
+  const x = exactInteger(a)
+  const y = exactInteger(b)
+  return x === null || y === null || x === y ? 0 : x < y ? -1 : 1
 }
 
 export type MapPoint = { lat: number; lon: number; value: number }
@@ -236,6 +256,58 @@ export function toMapData(result: AggregateQueryResult): MapData | null {
 }
 
 export const countryKey = (value: string) => value.trim().toUpperCase()
+
+/**
+ * The rows of a map's result behind a place: a country's (whose key, by `countryKey`, is one of `keys`) or a point's
+ * (at `lat`, `lon`), as `toMapData` reads them: not the rows it leaves off the map (a value that isn't a finite
+ * number, or for a point, not above 0). For many places, {@link mapRowIndex}.
+ */
+export function mapRows(result: AggregateQueryResult, place: MapPlaceKey): unknown[][] {
+  return mapRowIndex(result)(place)
+}
+
+type MapPlaceKey = { keys: string[] } | { lat: number; lon: number }
+
+/**
+ * {@link mapRows} for every place of a result: the rows are read once, into maps by country key and by point, so a
+ * map of 10,000 points doesn't read 10,000 rows for each (Opus r5: 7 s on the main thread). Each place's rows are in
+ * the result's order.
+ */
+export function mapRowIndex(result: AggregateQueryResult): (place: MapPlaceKey) => unknown[][] {
+  const groups = result.columns.flatMap((c, i) => (c.kind === 'group' ? [i] : []))
+  const aggregate = numberAggregate(result)
+  const counted = (row: unknown[], positive: boolean) => {
+    const value = row[aggregate]
+    return typeof value === 'number' && Number.isFinite(value) && (!positive || value > 0)
+  }
+  const lat = groups.find((i) => isLatitude(result.columns[i].name))
+  const lon = groups.find((i) => isLongitude(result.columns[i].name))
+  // Row indexes, so a place of several keys lists its rows in the result's order.
+  const byCountry = new Map<string, number[]>()
+  const byPoint = new Map<string, number[]>()
+  const add = (index: Map<string, number[]>, key: string, i: number) => {
+    const rows = index.get(key)
+    if (rows) rows.push(i)
+    else index.set(key, [i])
+  }
+  // A point's key: equal for coordinates that are === (0 and -0 alike), as the filter compared them; none for NaN.
+  const pointKey = (a: number, b: number) => (Number.isNaN(a) || Number.isNaN(b) ? null : `${a},${b}`)
+  result.rows.forEach((row, i) => {
+    const country = row[groups[0]]
+    if (typeof country === 'string' && counted(row, false)) add(byCountry, countryKey(country), i)
+    if (lat === undefined || lon === undefined || !counted(row, true)) return
+    const key = pointKey(coordinate(row[lat]), coordinate(row[lon]))
+    if (key !== null) add(byPoint, key, i)
+  })
+  return (place) => {
+    if (!('keys' in place)) {
+      const key = pointKey(place.lat, place.lon)
+      return (key === null ? [] : (byPoint.get(key) ?? [])).map((i) => result.rows[i])
+    }
+    const indexes = [...new Set(place.keys)].flatMap((key) => byCountry.get(key) ?? [])
+    return indexes.sort((a, b) => a - b).map((i) => result.rows[i])
+  }
+}
 
 /** Which settings each visualization reads. `colors`: several (one per series), or `color`: only the first. */
 export const panelSettings: Record<PanelVisualization, readonly string[]> = {

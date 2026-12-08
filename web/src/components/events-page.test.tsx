@@ -188,6 +188,35 @@ describe('Events filter', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=500&filter=Elapsed+%3E+500', expect.anything())
   })
 
+  it('says when a drilldown wrote its signals into the filter, until the filter changes', async () => {
+    stubApi({ '/api/version': version, '/api/events': () => Response.json({ events: [] }) })
+    const note = 'The signals this group was counted with use now(), so they are written into the filter as they ran, not selected.'
+
+    renderApp(`/events?filter=${encodeURIComponent("@Timestamp >= '2026-12-03T09:36:00Z' and Status = 500")}&signalsInFilter=true`)
+
+    const user = userEvent.setup()
+    expect(await screen.findByText(note)).toBeInTheDocument()
+    setEditorText('Status = 500')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(screen.queryByText(note)).not.toBeInTheDocument())
+  })
+
+  it('drops the note on signals written into the filter once a signal is picked', async () => {
+    const t0 = '2026-12-03T10:00:00Z'
+    stubApi({
+      '/api/version': version,
+      '/api/events': () => Response.json({ events: [] }),
+      '/api/signals': () => Response.json([{ id: 4, title: 'Errors', filter: "@Level = 'Error'", group: null, createdAt: t0, updatedAt: t0 }]),
+    })
+    const note = 'The signals this group was counted with use now(), so they are written into the filter as they ran, not selected.'
+
+    renderApp(`/events?filter=${encodeURIComponent('Status = 500')}&signalsInFilter=true`)
+
+    expect(await screen.findByText(note)).toBeInTheDocument()
+    await userEvent.setup().click(await screen.findByRole('checkbox', { name: 'Errors' }))
+    await waitFor(() => expect(screen.queryByText(note)).not.toBeInTheDocument())
+  })
+
   it.each(['true', '123', 'null', '1e3', '%22x%22'])('keeps a typed ?filter=%s as filter text', async (filter) => {
     const fetchMock = stubApi({ '/api/version': version, '/api/events': () => Response.json({ events: [] }) })
 

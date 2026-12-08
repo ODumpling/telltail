@@ -2,9 +2,11 @@ import { useEffect, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
+import { dragged } from '@/components/drilldown'
 import { Button } from '@/components/ui/button'
 import { eventHistogramQuery, queryErrorMessage, type SelectedSignals } from '@/lib/api'
-import { levelOrder, stack, zoomRange, type Histogram } from '@/lib/histogram'
+import { barFilter } from '@/lib/drilldown'
+import { barAt, barWidth, levelOrder, stack, zoomRange, type BarSpan, type Histogram } from '@/lib/histogram'
 import type { TimeWindow } from '@/lib/rate-change'
 
 /** A span picked to compare (`spike`) and the whole span the histogram shows (`shown`). */
@@ -12,8 +14,11 @@ export type CompareSelection = { spike: TimeWindow; shown: TimeWindow }
 
 /**
  * Event counts over time, stacked by level, for the list's filter and the exact bounds its first page used (so the
- * bars add up to the events the list pages through). Dragging across it zooms to that span; while `comparing`, it
- * picks the span to compare with a baseline instead (`onCompare`), and `spike` stays marked on the chart.
+ * bars add up to the events the list pages through). Dragging across it zooms to that span; a click on a bar narrows to
+ * its bucket (`onPick`), and to the level of the part of the stack clicked (null for events without one), with the
+ * filter as the bars counted it (see `barFilter`; no click when that can't be told). While
+ * `comparing`, a drag picks the span to compare with a baseline instead (`onCompare`), a click does nothing, and
+ * `spike` stays marked on the chart.
  */
 export function EventHistogram({
   filter,
@@ -21,6 +26,7 @@ export function EventHistogram({
   from,
   to,
   onZoom,
+  onPick,
   comparing = false,
   spike = null,
   onComparingChange,
@@ -31,6 +37,7 @@ export function EventHistogram({
   from?: string
   to?: string
   onZoom: (range: { from: string; to: string }) => void
+  onPick?: (pick: HistogramPick) => void
   comparing?: boolean
   spike?: TimeWindow | null
   onComparingChange?: (comparing: boolean) => void
@@ -52,12 +59,19 @@ export function EventHistogram({
   // The bars reach past the bounds at either end (whole buckets): what they show is clamped to them.
   const shown = zoomRange(data.times[0], data.times[data.times.length - 1] + data.width, { from, to })
   const compare = onCompare && onComparingChange && shown ? { shown, onCompare, onComparingChange } : null
+  // A bar opens with the filter as the bars counted it: a filter that reads now() again would hold other events.
+  const ran = barFilter(filter, data.drilldown, Boolean(signals?.ids.length))
+  const pick = onPick && ran ? (bar: BarPick) => onPick({ ...bar, ...ran }) : undefined
   return (
     <section aria-label="Event histogram" className="flex shrink-0 flex-col gap-1">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground tabular-nums">
           {data.total.toLocaleString()} {data.total === 1 ? 'event' : 'events'}, {data.bucket} per bar.{' '}
-          {compare && comparing ? 'Drag across a spike to see which property values changed.' : 'Drag across the chart to zoom in.'}
+          {compare && comparing
+            ? 'Drag across a spike to see which property values changed.'
+            : pick
+              ? 'Click a bar to see its events (a level’s part: that level’s), or drag across the chart to zoom in.'
+              : 'Drag across the chart to zoom in.'}
         </p>
         {compare && (
           <div className="flex gap-2">
@@ -82,6 +96,7 @@ export function EventHistogram({
         data={data}
         bounds={{ from, to }}
         onZoom={onZoom}
+        onPick={pick}
         compare={compare && comparing ? { spike, onSelect: (range) => compare.onCompare({ spike: range, shown: compare.shown }) } : null}
       />
     </section>
@@ -90,25 +105,36 @@ export function EventHistogram({
 
 const height = 150
 
+/** A clicked bar: its bucket's bounds (within the list's), and the level clicked (null: none), if a level's part was. */
+type BarPick = { from: string; to: string; level?: string | null }
+
+/**
+ * A clicked bar ({@link BarPick}), with the filter it counted (see `barFilter`): open it with that instead of the list's,
+ * and without the selected signals when `signalsInWhere` (they are written into it).
+ */
+export type HistogramPick = BarPick & { filter: string; signalsInWhere: boolean }
+
 function HistogramChart({
   data,
   bounds,
   onZoom,
+  onPick,
   compare,
 }: {
   data: Histogram
   bounds: { from?: string; to?: string }
   onZoom: (range: { from: string; to: string }) => void
+  onPick?: (pick: BarPick) => void
   /** While set, a drag picks a span (`onSelect`) instead of zooming, and `spike` is marked. */
   compare: { spike: TimeWindow | null; onSelect: (range: TimeWindow) => void } | null
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const plotRef = useRef<uPlot | undefined>(undefined)
-  const current = useRef({ onZoom, bounds, compare })
+  const current = useRef({ onZoom, onPick, bounds, compare })
   useEffect(() => {
-    current.current = { onZoom, bounds, compare }
+    current.current = { onZoom, onPick, bounds, compare }
     if (plotRef.current) mark(plotRef.current, compare?.spike ?? null)
-  }, [onZoom, bounds, compare])
+  }, [onZoom, onPick, bounds, compare])
 
   useEffect(() => {
     const element = ref.current
@@ -119,9 +145,16 @@ function HistogramChart({
     const color = (level: string) =>
       style.getPropertyValue(levelOrder.includes(level) ? `--level-${level.toLowerCase()}` : '--level-other').trim() || ink
     const axis: uPlot.Axis = { stroke: ink, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1 } }
-    // uPlot draws series in order: the tallest stack (top level) first, each lower level over it.
-    const sums = stack(data.levels)
+    // uPlot draws series in order: the tallest stack (top level) first, each lower level over it. A level hidden from
+    // the legend is taken out of the stack (the levels above it come down), so a click where it was picks what is drawn.
+    const shown = data.levels.map(() => true)
+    let sums = stack(data.levels, shown)
     const order = data.levels.map((_, i) => data.levels.length - 1 - i)
+    const series = (): uPlot.AlignedData => [data.times.map((t) => t / 1000), ...order.map((i) => sums[i])]
+    // Where each bar was last drawn (canvas pixels), as uPlot drew it: it drops a gap under a device pixel, so narrow
+    // bars touch. A click and the hover legend read these, so they agree with what is under the pointer.
+    const drawn: BarSpan[] = []
+    const barUnder = (u: uPlot, x: number) => barAt(drawn, u.valToPos(x, 'x', true))
     const start = data.times[0] / 1000
     const end = (data.times[data.times.length - 1] + data.width) / 1000
 
@@ -130,14 +163,25 @@ function HistogramChart({
     let disposed = false
     void import('uplot').then(({ default: UPlot }) => {
       if (disposed) return
-      const bars = UPlot.paths.bars?.({ size: [0.9, Infinity], align: 1 })
+      // Every level's bar i is drawn across the same span: the last one drawn records it.
+      const bars = UPlot.paths.bars?.({
+        size: [barWidth, Infinity],
+        align: 1,
+        each: (_u, _series, i, left, _top, width) => (drawn[i] = { left, width }),
+      })
       const options: uPlot.Options = {
         width: element.clientWidth,
         height,
         scales: { x: { time: true, range: [start, end] }, y: { range: (_u, _min, max) => [0, Math.max(max, 1)] } },
         axes: [axis, { ...axis, size: 50, incrs: [1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1e6, 2e6, 5e6, 1e7, 2e7, 5e7, 1e8] }],
         legend: { show: true },
-        cursor: { drag: { x: true, y: false, setScale: false, dist: 5 }, points: { show: false } },
+        cursor: {
+          drag: { x: true, y: false, setScale: false, dist: 5 },
+          points: { show: false },
+          // The legend shows the bar under the pointer (none over a gap), the one a click opens, not the bucket whose
+          // start is nearest: past the middle of a bar, that is the next one.
+          dataIdx: (u, _series, _nearest, x) => barUnder(u, x),
+        },
         series: [
           {},
           ...order.map((i) => {
@@ -155,6 +199,16 @@ function HistogramChart({
           }),
         ],
         hooks: {
+          // Each redraw records the bars afresh: none while every level is hidden.
+          drawClear: [() => (drawn.length = 0)],
+          setSeries: [
+            (u, _index, change) => {
+              if (change.show == null) return
+              order.forEach((level, i) => (shown[level] = u.series[i + 1].show !== false))
+              sums = stack(data.levels, shown)
+              u.setData(series())
+            },
+          ],
           setSelect: [
             (u) => {
               if (u.select.width <= 0) return
@@ -173,8 +227,29 @@ function HistogramChart({
           ],
         },
       }
-      plot = new UPlot(options, [data.times.map((t) => t / 1000), ...order.map((i) => sums[i])], element)
-      plotRef.current = plot
+      const chart = new UPlot(options, series(), element)
+      plot = chart
+      plotRef.current = chart
+      // A click (not the end of a drag, which zooms or picks a spike) on a bar: its bucket, and the shown level under
+      // the pointer. Worked out from where the click is, as the bars were drawn (a gap between bars is no bar's), not
+      // from the cursor's nearest bucket start. While comparing, the pointer picks spans: a click does nothing.
+      const over = chart.over as HTMLElement | undefined
+      let down: { x: number; y: number } | null = null
+      over?.addEventListener('mousedown', (event) => (down = { x: event.clientX, y: event.clientY }))
+      over?.addEventListener('click', (event) => {
+        const { onPick: pick, compare, bounds } = current.current
+        if (!pick || compare || !over || dragged(down, event)) return
+        const box = over.getBoundingClientRect()
+        const index = barUnder(chart, chart.posToVal(event.clientX - box.left, 'x'))
+        if (index == null || !sums.at(-1)?.[index]) return
+        const range = zoomRange(data.times[index], data.times[index] + data.width, bounds)
+        if (!range) return
+        const value = chart.posToVal(event.clientY - box.top, 'y')
+        const at = data.levels.findIndex(
+          ({ counts }, i) => shown[i] && counts[index] > 0 && value >= (i > 0 ? sums[i - 1][index] : 0) && value <= sums[i][index],
+        )
+        pick(at < 0 ? range : { ...range, level: data.levels[at].value })
+      })
       mark(plot, current.current.compare?.spike ?? null)
       if (typeof ResizeObserver === 'undefined') return
       resize = new ResizeObserver(() => {

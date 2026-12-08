@@ -1,5 +1,6 @@
 import type { RawJson } from '@/lib/json'
 import { propertyFilter, type FilterBuiltIn, type FilterTarget } from '@/lib/property-filter'
+import { compareInstants, instantSpan, shiftInstant } from '@/lib/time-range'
 
 /** A time window: `from` inclusive, `to` exclusive (ISO timestamps). */
 export type TimeWindow = { from: string; to: string }
@@ -59,10 +60,12 @@ export const baselineOptions: { value: BaselineOption; label: string }[] = [
   { value: 'range', label: 'The whole range shown' },
 ]
 
-const shift = ({ from, to }: TimeWindow, ms: number): TimeWindow => ({
-  from: new Date(Date.parse(from) - ms).toISOString(),
-  to: new Date(Date.parse(to) - ms).toISOString(),
-})
+const noSpan = { ms: 0, ticks: 0 }
+
+// The window just before `window`, as long as it: it ends where `window` starts. Windows move exactly, to the server's
+// 100 ns: a spike can start or end finer than a millisecond (a bound kept as given), and one within a millisecond
+// would otherwise get a baseline of no length.
+const previous = ({ from, to }: TimeWindow): TimeWindow => ({ from: shiftInstant(from, instantSpan(from, to), -1), to: shiftInstant(from, noSpan) })
 
 // The window from the same local time `days` calendar days earlier (across a daylight saving change that is 23 or 25
 // hours a day), as long as `window`. Only the start moves by calendar days: a local time the change skipped (02:50 on
@@ -70,7 +73,9 @@ const shift = ({ from, to }: TimeWindow, ms: number): TimeWindow => ({
 const shiftDays = ({ from, to }: TimeWindow, days: number): TimeWindow => {
   const start = new Date(from)
   start.setDate(start.getDate() - days)
-  return { from: start.toISOString(), to: new Date(start.getTime() + (Date.parse(to) - Date.parse(from))).toISOString() }
+  // The start's millisecond moved, and its ticks past it as they were.
+  const begin = shiftInstant(from, { ms: start.getTime() - Date.parse(from), ticks: 0 })
+  return { from: begin, to: shiftInstant(begin, instantSpan(from, to)) }
 }
 
 /**
@@ -81,7 +86,7 @@ const shiftDays = ({ from, to }: TimeWindow, days: number): TimeWindow => {
 export function baselineWindow(option: BaselineOption, spike: TimeWindow, range: TimeWindow): TimeWindow {
   switch (option) {
     case 'previous':
-      return shift(spike, Date.parse(spike.to) - Date.parse(spike.from))
+      return previous(spike)
     case 'day':
       return shiftDays(spike, 1)
     case 'week':
@@ -146,10 +151,13 @@ export function displayValue(change: RateChange): string {
  * in part each on its time outside the other. Null when they don't overlap.
  */
 export function overlapNote(spike: TimeWindow, baseline: TimeWindow): string | null {
-  const [from, to, baselineFrom, baselineTo] = [spike.from, spike.to, baseline.from, baseline.to].map((t) => Date.parse(t))
-  if (!(baselineFrom < to && from < baselineTo)) return null
-  if (baselineFrom <= from && to <= baselineTo)
+  // Compared exactly: windows within a millisecond of each other can still overlap, or not.
+  const before = (a: string, b: string) => compareInstants(a, b) < 0
+  const atOrBefore = (a: string, b: string) => compareInstants(a, b) <= 0
+  if (!(before(baseline.from, spike.to) && before(spike.from, baseline.to))) return null
+  if (atOrBefore(baseline.from, spike.from) && atOrBefore(spike.to, baseline.to))
     return 'The baseline holds the spike: each change is judged on the baseline’s time outside the spike.'
-  if (from <= baselineFrom && baselineTo <= to) return 'The spike holds the baseline: each change is judged on the spike’s time outside the baseline.'
+  if (atOrBefore(spike.from, baseline.from) && atOrBefore(baseline.to, spike.to))
+    return 'The spike holds the baseline: each change is judged on the spike’s time outside the baseline.'
   return 'The windows overlap: each change is judged on each window’s time outside the other.'
 }

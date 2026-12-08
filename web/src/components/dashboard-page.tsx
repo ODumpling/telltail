@@ -15,7 +15,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
+import { drillFor, pickPoint, useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
 import { FilterBar, VariableControls, VariablesEditor } from '@/components/dashboard-variables'
+import type { MapPlace } from '@/components/geo-map'
 import { ExportMenu } from '@/components/export-menu'
 import { PanelOptionsEditor } from '@/components/panel-options-editor'
 import { BarChart, Gauge, HeatmapChart, PieChart, SingleValue, Summary } from '@/components/panel-visualizations'
@@ -79,10 +81,12 @@ import {
   toCategories,
   toHeatmap,
   compactOptions,
+  mapRowIndex,
   toMapData,
   visualizationLabels,
   type Categories,
   type Heatmap,
+  type HeatmapBucket,
   type MapData,
 } from '@/lib/panels'
 import { formatValue, toTimeSeries, type TimeSeries } from '@/lib/time-series'
@@ -315,28 +319,47 @@ function PanelView({
       : `Can’t open in ${target} with these values written into the query`
   const navigate = useNavigate()
   const router = useRouter()
+  const openDrill = useOpenDrill()
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.
   const down = useRef<{ x: number; y: number } | null>(null)
   // The result's summary and the Enter hint describe the focusable result.
   const summaryId = useId()
   const hintId = useId()
+  // Drilldowns: a click on a group (a point, bar, slice, cell, place or row) opens its events over the bounds the
+  // result ran over (the title link keeps the live range) unless it is a time bucket's, with the signals (a metric's
+  // series opens in Metrics). Only for the result shown. A count(P) note names only the column the marks draw.
+  const drill = useMemo(
+    () => (data && !error ? drillFor(data, metric ? undefined : signalsParam, shownColumn(panel, data)) : undefined),
+    [data, error, metric, signalsParam, panel],
+  )
+  // Whether its groups have links to tab to: a table's rows, a bar or pie's entries (a chart's points and a heatmap's
+  // cells are only clicked; a map's summary says whether its largest places are links), for the Enter hint to mention.
+  const groupLinks = useMemo(() => Boolean(drill && data && !['chart', 'heatmap', 'map'].includes(shape(panel, data)?.kind ?? 'table')), [drill, data, panel])
+  // A single value or gauge shows its first row: a click (or Enter) on it opens that row's events rather than the query.
+  const whole = drill && data && (panel.visualization === 'value' || panel.visualization === 'gauge') ? drill(data.rows[0] ?? []) : null
+
+  function open(event: KeyboardEvent | MouseEvent) {
+    if (whole) openDrill(whole, event)
+    else if (!events) return
+    else if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
+    else void navigate(events)
+  }
 
   // Enter on the focused result opens it too (the title link is the other keyboard route).
   function openFromKeyboard(event: KeyboardEvent) {
-    if (!events || event.key !== 'Enter' || event.target !== event.currentTarget) return
+    if (!(whole || events) || event.key !== 'Enter' || event.target !== event.currentTarget) return
     event.preventDefault()
-    if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
-    else void navigate(events)
+    open(event)
   }
 
   function openEvents(event: MouseEvent) {
     const start = down.current
-    if (!events) return
+    // A group's own drilldown handled it.
+    if (!(whole || events) || event.defaultPrevented) return
     if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return
     // Not when selecting text to copy, or clicking something interactive of its own (the chart legend toggles a series).
     if (window.getSelection()?.type === 'Range' || (event.target as Element).closest('a, button, input, select, textarea, .u-legend')) return
-    if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
-    else void navigate(events)
+    open(event)
   }
 
   return (
@@ -371,13 +394,18 @@ function PanelView({
         tabIndex={0}
         aria-label={`${panel.title} (${visualizationLabels[panel.visualization].toLowerCase()})`}
         aria-describedby={`${summaryId} ${hintId}`}
-        className={`-m-1 flex min-h-0 flex-1 ${events ? 'cursor-pointer ' : ''}flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50`}
+        className={`-m-1 flex min-h-0 flex-1 ${whole || events ? 'cursor-pointer ' : ''}flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50`}
+        title={whole?.title}
         onMouseDown={(e) => (down.current = { x: e.clientX, y: e.clientY })}
         onClick={openEvents}
         onKeyDown={openFromKeyboard}
       >
         <span id={hintId} className="sr-only">
-          {events ? `Press Enter to open in ${target}.` : `${unopenable}.`}
+          {whole
+            ? `Press Enter to view its ${metric ? 'series in Metrics' : 'events'}.`
+            : events
+              ? `Press Enter to open in ${target}.${groupLinks ? ` Its groups link to their ${metric ? 'series in Metrics' : 'events'}.` : ''}`
+              : `${unopenable}.`}
         </span>
         {isPending ? (
           <p id={summaryId} className="text-sm text-muted-foreground">
@@ -388,7 +416,7 @@ function PanelView({
             {error instanceof InvalidFilterError ? error.message : queryErrorMessage(error, 'Couldn’t run the query. Try Refresh.')}
           </p>
         ) : (
-          <PanelResult panel={panel} result={data} chartHeight={height} summaryId={summaryId} />
+          <PanelResult panel={panel} result={data} chartHeight={height} summaryId={summaryId} drill={drill} />
         )}
       </div>
     </section>
@@ -430,6 +458,19 @@ function shape(panel: DashboardPanel, result: AggregateQueryResult): Shaped {
   }
 }
 
+/**
+ * The aggregate column every mark of a panel draws: a single value's (the first aggregate; a gauge's first number
+ * one, if any), or a pie, bar, heatmap or map's number aggregate. Undefined for a chart (each line draws its own, see
+ * `pickPoint`) and a table (each row shows every column).
+ */
+function shownColumn(panel: DashboardPanel, result: AggregateQueryResult): number | undefined {
+  const first = result.columns.findIndex((c) => c.kind === 'aggregate')
+  if (panel.visualization === 'value') return first < 0 ? undefined : first
+  if (panel.visualization === 'gauge') return numberAggregate(result) >= 0 ? numberAggregate(result) : first < 0 ? undefined : first
+  const kind = shape(panel, result)?.kind
+  return kind === 'categories' || kind === 'heatmap' || kind === 'map' ? numberAggregate(result) : undefined
+}
+
 /** Why a panel shows a table instead of its visualization. */
 function fallbackNote(visualization: PanelVisualization, result: AggregateQueryResult): string {
   if (result.truncated) return `Too many rows to show as a ${visualizationLabels[visualization].toLowerCase()}; showing a table.`
@@ -458,6 +499,31 @@ function fallbackNote(visualization: PanelVisualization, result: AggregateQueryR
 
 const GeoMap = lazy(() => import('@/components/geo-map'))
 
+/**
+ * Drilldowns of what a visualization draws: a chart's point (bucket and line), a heatmap's cell (time and row), a map's
+ * place (one group's only: a country matched by several is many groups).
+ */
+function groupDrills(result: AggregateQueryResult, shaped: Shaped, drill: Drill) {
+  const timeIndex = result.columns.findIndex((c) => c.type === 'time')
+  const keyIndex = result.columns.findIndex((c, i) => c.kind === 'group' && i !== timeIndex)
+  // A map's rows, read once into lookups on its first place (a map works out every place's link).
+  let rowsAt: ReturnType<typeof mapRowIndex> | undefined
+  return {
+    point: shaped?.kind === 'chart' ? pickPoint(result, shaped.series, drill) : undefined,
+    cell: (time: number, bucket: HeatmapBucket): DrillLink | null => {
+      const values: unknown[] = []
+      values[timeIndex] = time
+      values[keyIndex] = bucket.value
+      return drill(values, bucket.label)
+    },
+    place: (place: MapPlace): DrillLink | 'several' | null => {
+      rowsAt ??= mapRowIndex(result)
+      const rows = rowsAt(place)
+      return rows.length > 1 ? 'several' : rows.length === 1 ? drill(rows[0]) : null
+    },
+  }
+}
+
 /** A chart's lines, named, for screen readers (the drawing itself has no text). */
 function chartSummary(series: TimeSeries): string {
   const names = series.series.slice(0, 5).map((s) => s.label)
@@ -465,19 +531,26 @@ function chartSummary(series: TimeSeries): string {
   return `${series.series.length === 1 ? '1 line' : `${series.series.length} lines`}: ${names.join(', ')}${more > 0 ? ` and ${more} more` : ''}.`
 }
 
-/** What a panel draws; `summaryId` goes on what summarises it (a visualization's label, or a short text), to describe the panel by. */
+/**
+ * What a panel draws; `summaryId` goes on what summarises it (a visualization's label, or a short text), to describe the
+ * panel by. With `drill`, its groups open their events.
+ */
 function PanelResult({
   panel,
   result,
   chartHeight,
   summaryId,
+  drill,
 }: {
   panel: DashboardPanel
   result: AggregateQueryResult
   chartHeight: number
   summaryId: string
+  drill?: Drill
 }) {
   const shaped = useMemo(() => shape(panel, result), [panel, result])
+  const open = useOpenDrill()
+  const drills = useMemo(() => drill && groupDrills(result, shaped, drill), [result, shaped, drill])
   // Every series' colour when some are chosen, so the others skip the chosen ones.
   const colors = useMemo(
     () =>
@@ -514,16 +587,28 @@ function PanelResult({
     return (
       <>
         <Summary id={summaryId} text={`${label}: ${chartSummary(shaped.series)}`} />
-        <TimeSeriesChart data={shaped.series} height={chartHeight} label={label} colors={colors} />
+        <TimeSeriesChart
+          data={shaped.series}
+          height={chartHeight}
+          label={label}
+          colors={colors}
+          pickTitle={result.drilldown?.metric != null ? 'Click a point to view its series in Metrics' : undefined}
+          onPick={drills?.point && ((index, line, event) => {
+            const link = drills.point?.(index, line)
+            if (link) open(link, event)
+            return Boolean(link)
+          })}
+          describe={drills?.point && ((index, line) => drills.point?.(index, line)?.title)}
+        />
       </>
     )
   if (shaped?.kind === 'categories')
     return panel.visualization === 'pie' ? (
-      <PieChart data={shaped.data} options={panel.options} label={label} id={summaryId} />
+      <PieChart data={shaped.data} options={panel.options} label={label} id={summaryId} drill={drill} />
     ) : (
-      <BarChart data={shaped.data} options={panel.options} label={label} id={summaryId} />
+      <BarChart data={shaped.data} options={panel.options} label={label} id={summaryId} drill={drill} />
     )
-  if (shaped?.kind === 'heatmap') return <HeatmapChart data={shaped.data} options={panel.options} label={label} id={summaryId} />
+  if (shaped?.kind === 'heatmap') return <HeatmapChart data={shaped.data} options={panel.options} label={label} id={summaryId} drill={drills?.cell} />
   if (shaped?.kind === 'map')
     return (
       <Suspense
@@ -533,7 +618,14 @@ function PanelResult({
           </p>
         }
       >
-        <GeoMap data={shaped.data} options={panel.options} label={label} id={summaryId} />
+        <GeoMap
+          data={shaped.data}
+          options={panel.options}
+          label={label}
+          id={summaryId}
+          drill={drills?.place}
+          metric={result.drilldown?.metric != null}
+        />
       </Suspense>
     )
   const note = panel.visualization === 'table' ? '' : fallbackNote(panel.visualization, result)
@@ -547,7 +639,7 @@ function PanelResult({
       ) : (
         <Summary id={summaryId} text={result.rows.length === 1 ? 'Table, 1 row.' : `Table, ${result.rows.length.toLocaleString()} rows.`} />
       )}
-      <ResultTable result={result} label={panel.title} />
+      <ResultTable result={result} label={panel.title} drill={drill} />
     </>
   )
 }

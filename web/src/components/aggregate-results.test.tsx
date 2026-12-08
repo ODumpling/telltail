@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import { isAggregateQuery, type AggregateResult } from '@/lib/api'
+import { nearestLine } from '@/components/drilldown'
 
 // uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead.
 const plots = vi.hoisted(() => [] as { options: { series: { label?: string }[] }; data: unknown[][] }[])
@@ -168,5 +169,53 @@ describe('Aggregate queries', () => {
     ['select', false],
   ])('isAggregateQuery(%j) is %s', (text, expected) => {
     expect(isAggregateQuery(text)).toBe(expected)
+  })
+
+  it('opens a row’s group as an event filter, exact integers kept, over the bounds the result ran over', async () => {
+    const actor = userEvent.setup()
+    const result = `{"columns":[{"name":"UserId","type":"json","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}],
+      "rows":[[9007199254740993,3],[null,1]],"truncated":false,
+      "drilldown":{"where":"@Level = 'Error'","keys":["UserId",null],"bucket":null}}`
+    stubApi(() => new Response(result, { headers: { 'Content-Type': 'application/json' } }))
+
+    const { router } = renderApp(`/events?range=24h&filter=${encodeURIComponent("select count(*) where @Level = 'Error' group by UserId")}`)
+
+    const table = await screen.findByRole('table', { name: 'Query result' })
+    expect(within(table).getByRole('link', { name: '(none): View events' })).toBeInTheDocument()
+    await actor.click(within(table).getByRole('link', { name: '9007199254740993: View events' }))
+    await vi.waitFor(() => expect(router.state.location.search).toMatchObject({ filter: "@Level = 'Error' and UserId = 9007199254740993" }))
+    // The last 24 hours as they were when the result ran, not read again.
+    const { range, from, to } = router.state.location.search as { range?: string; from: string; to: string }
+    expect(range).toBeUndefined()
+    expect(Date.parse(to) - Date.parse(from)).toBe(24 * 60 * 60_000)
+  })
+
+  // Bucket i drawn at 100i px across, a value v at 100 - v px up; the pointer at `left`, `top`; series 0 is time.
+  const plot = (top: number, lines: (number | null)[][], shown = lines.map(() => true), left = 0) => ({
+    cursor: { left, top } as never,
+    series: [{}, ...shown.map((show) => ({ show }))] as never,
+    data: [[0, 1], ...lines] as never,
+    valToPos: (value: number, scale: string) => (scale === 'x' ? value * 100 : 100 - value),
+  })
+
+  it('picks the shown line whose point is within 24px of the pointer, even the only one, and none past it', () => {
+    expect(nearestLine(plot(95, [[4, 4]]), 0)).toBe(0)
+    expect(nearestLine(plot(50, [[4, 4]]), 0)).toBeNull()
+    expect(nearestLine(plot(95, [[4, 4]], [false]), 0)).toBeNull()
+    expect(nearestLine(plot(95, [[4, null]]), 1)).toBeNull()
+    expect(nearestLine(plot(90, [[4, 4], [10, 10]]), 0)).toBe(1)
+  })
+
+  it('measures across as well as up: a pointer level with a point but 80px beside it picks none', () => {
+    expect(nearestLine(plot(96, [[4, 4]], [true], 80), 0)).toBeNull()
+    expect(nearestLine(plot(96, [[4, 4]], [true], 20), 0)).toBe(0)
+    // 15px across and 15px up: 21px away.
+    expect(nearestLine(plot(81, [[4, 4]], [true], 115), 1)).toBe(0)
+    expect(nearestLine(plot(76, [[4, 4]], [true], 120), 1)).toBeNull()
+  })
+
+  it('picks only lines with a row there, not a count filled in as 0', () => {
+    expect(nearestLine(plot(100, [[0, 4], [3, 3]]), 0, (line) => line !== 0)).toBe(1)
+    expect(nearestLine(plot(100, [[0, 4]]), 0, () => false)).toBeNull()
   })
 })
