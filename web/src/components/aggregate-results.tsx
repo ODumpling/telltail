@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AggregateQueryResult, ResultColumn } from '@/lib/api'
 import { aggregateExportOptions, saveAggregate } from '@/lib/export'
+import { resolveColor } from '@/lib/panels'
 import { formatValue, isolatedPoints, maxSeries, toTimeSeries, type TimeSeries } from '@/lib/time-series'
 
 type View = 'chart' | 'table'
@@ -48,18 +49,20 @@ export function AggregateResults({ result }: { result: AggregateQueryResult }) {
 }
 
 /**
- * uPlot line chart; colors come from the `--series-n` CSS variables, the hover legend shows each value. Points show
- * when sparse (uPlot's default) and always for isolated values, so a series with a single value is visible.
- * `height` is the plot area's, without the legend.
+ * uPlot line chart; colors come from the `--series-n` CSS variables (or `colors`, CSS colours by series, which may
+ * name them), the hover legend shows each value. Points show when sparse (uPlot's default) and always for isolated
+ * values, so a series with a single value is visible. `height` is the plot area's, without the legend.
  */
 export function TimeSeriesChart({
   data,
   height = 320,
   label = 'Time-series chart of the query result',
+  colors,
 }: {
   data: TimeSeries
   height?: number
   label?: string
+  colors?: string[]
 }) {
   const ref = useRef<HTMLDivElement>(null)
 
@@ -80,7 +83,7 @@ export function TimeSeriesChart({
         {},
         ...data.series.map((s, i) => ({
           label: s.label,
-          stroke: style.getPropertyValue(`--series-${i + 1}`).trim() || ink,
+          stroke: resolveColor(colors?.[i] ?? `var(--series-${i + 1})`, style, ink),
           width: 2,
           // uPlot hides markers on dense charts; still mark values a line can't show.
           points: { filter: (u: uPlot, si: number, show: boolean) => (show ? null : isolatedPoints(u.data[si])) },
@@ -105,7 +108,7 @@ export function TimeSeriesChart({
       resize?.disconnect()
       plot?.destroy()
     }
-  }, [data, height])
+  }, [data, height, colors])
 
   return <div ref={ref} role="img" aria-label={label} className="w-full text-xs text-muted-foreground" />
 }

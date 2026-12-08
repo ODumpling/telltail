@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
@@ -99,10 +100,13 @@ public static class DashboardEndpoints
             ("title", before.Title != after.Title),
             ("time range", before.TimeRange != after.TimeRange),
             ("auto-refresh", before.RefreshInterval != after.RefreshInterval),
-            ("panels", !before.Panels.Select(PanelDto.From).SequenceEqual(after.Panels.Select(PanelDto.From))),
+            // By value: options hold lists, which records compare by reference.
+            ("panels", Json(before.Panels) != Json(after.Panels)),
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
         return $"{(changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}")}; {Summary(after)}";
     }
+
+    private static string Json(List<DashboardPanel> panels) => JsonSerializer.Serialize(panels.Select(PanelDto.From), JsonSerializerOptions.Web);
 
     private static string Summary(Dashboard dashboard) =>
         dashboard.Panels.Count == 1 ? "1 panel" : $"{dashboard.Panels.Count.ToString(CultureInfo.InvariantCulture)} panels";
@@ -130,10 +134,40 @@ public static class DashboardEndpoints
         DateTimeOffset UpdatedAt,
         int Version);
 
-    /// <param name="Visualization"><c>chart</c>, <c>table</c> or <c>value</c>.</param>
-    public sealed record PanelDto(string Title, string Query, string Visualization, int Width, int Height)
+    /// <param name="Visualization">One of <see cref="DashboardService.Visualizations"/>.</param>
+    /// <param name="Options">How the result is drawn; null: the defaults.</param>
+    public sealed record PanelDto(string Title, string Query, string Visualization, int Width, int Height, PanelOptionsDto? Options = null)
     {
         public static PanelDto From(DashboardPanel panel) =>
-            new(panel.Title, panel.Query, panel.Visualization.ToString().ToLowerInvariant(), panel.Width, panel.Height);
+            new(panel.Title, panel.Query, DashboardService.Name(panel.Visualization), panel.Width, panel.Height, PanelOptionsDto.From(panel.Options));
     }
+
+    /// <summary>A panel's drawing options (see <see cref="PanelOptions"/>); settings that aren't set are null.</summary>
+    /// <param name="Orientation"><c>horizontal</c> or <c>vertical</c>.</param>
+    /// <param name="Colors">Palette names or <c>#rrggbb</c>; null when none is chosen.</param>
+    /// <param name="Thresholds">Ascending; null when there are none.</param>
+    public sealed record PanelOptionsDto(
+        bool? Donut,
+        string? Orientation,
+        int? Limit,
+        double? Min,
+        double? Max,
+        string? Unit,
+        IReadOnlyList<string>? Colors,
+        IReadOnlyList<ThresholdDto>? Thresholds)
+    {
+        public static PanelOptionsDto? From(PanelOptions? options) => options is null
+            ? null
+            : new(
+                options.Donut,
+                options.Orientation is { } orientation ? DashboardService.Name(orientation) : null,
+                options.Limit,
+                options.Min,
+                options.Max,
+                options.Unit,
+                options.Colors.Count == 0 ? null : [.. options.Colors],
+                options.Thresholds.Count == 0 ? null : [.. options.Thresholds.Select(t => new ThresholdDto(t.Value, t.Color))]);
+    }
+
+    public sealed record ThresholdDto(double Value, string Color);
 }
