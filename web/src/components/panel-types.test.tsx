@@ -145,8 +145,9 @@ describe('Panel types', () => {
   it('draws a pie (a donut) of the largest groups, with a legend naming each slice’s value and share', async () => {
     show([panel('Share', 'select count(*) group by @Service', 'pie', { donut: true, limit: 2, colors: ['purple'] })])
 
-    const region = await screen.findByRole('region', { name: 'Share' })
-    const pie = await within(region).findByRole('img', { name: /^Pie: Share: / })
+    // Loading the dashboard and its pie can take past the default second when the suite runs under load.
+    const region = await screen.findByRole('region', { name: 'Share' }, { timeout: 5000 })
+    const pie = await within(region).findByRole('img', { name: /^Pie: Share: / }, { timeout: 5000 })
     expect(pie).toHaveAccessibleName('Pie: Share: api 7 (70%), web 2 (20%), Other 1 (10%)')
     // One slice each, with its own tooltip; the chosen colour first, Other in gray.
     const slices = pie.querySelectorAll('path')

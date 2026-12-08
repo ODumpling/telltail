@@ -1,4 +1,4 @@
-import type { AggregateQueryResult } from '@/lib/api'
+import { unquoted, type AggregateQueryResult, type Drilldown } from '@/lib/api'
 import { isRawJson } from '@/lib/json'
 import { literal } from '@/lib/property-filter'
 import { compareInstants, earlierInstant, laterInstant } from '@/lib/time-range'
@@ -14,7 +14,7 @@ export const maxQueryLength = 4096
  * `approximate`: the keys whose value is an integer too large to tell from its neighbours (see {@link isApproximate}),
  * so the filter may take in adjacent values' groups too. `readsNow` (left out when none): the group keys left out because
  * they use a computed field defined with now(), which would be read again when opened, so it is wider than the group too.
- * `uncounted` (left out when none): an event query's `count(P)` columns. The drilldown lists the group's events, its
+ * `uncounted` (left out when none): an event query's `count(P)` columns (the shown one's, see {@link drillDown}). The drilldown lists the group's events, its
  * members, so those without a value for P too, which the count leaves out (as `count(distinct P)` and the other
  * aggregates of a property skip them; decision 51).
  */
@@ -57,10 +57,16 @@ export function isApproximate(value: unknown): boolean {
  * column out (a chart click with no series picked, a time bucket not clicked), `null` is the group of no value
  * (`key = null`, or the server's `nulls` filter for it: a number expression's also holds its overflows). A time value
  * (ISO or ms) narrows an event query to its bucket, which ends by the end the result ran over ({@link ranAt}: the
- * instant the query ran when its range has no end). Null when the result has no drilldown (a `where` that can't be written out) or the filter would
+ * instant the query ran when its range has no end). `shown`: the aggregate column the clicked mark draws (a chart's
+ * line, a single value, a bar), so that only its `count(P)` is `uncounted`; undefined for a whole row (a table's), whose
+ * every `count(P)` is. Null when the result has no drilldown (a `where` that can't be written out) or the filter would
  * be longer than a query can be.
  */
-export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilldown' | 'from' | 'to'>, values: readonly unknown[]): DrillDown | null {
+export function drillDown(
+  result: Pick<AggregateQueryResult, 'columns' | 'drilldown' | 'from' | 'to'>,
+  values: readonly unknown[],
+  shown?: number,
+): DrillDown | null {
   const spec = result.drilldown
   if (!spec) return null
   const metric = spec.metric != null
@@ -89,7 +95,11 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
     }
   })
   // A count of a property's values (not count(*) or count(distinct ...)): its events without one are listed, not counted.
-  const uncounted = metric ? [] : result.columns.filter((c) => c.kind === 'aggregate' && /^count\((?!\*\)|distinct )/i.test(c.name)).map((c) => c.name)
+  const uncounted = metric
+    ? []
+    : result.columns
+        .filter((c, i) => (shown === undefined || i === shown) && c.kind === 'aggregate' && /^count\((?!\*\)|distinct )/i.test(c.name))
+        .map((c) => c.name)
   const filter = conditions.join(' and ')
   const query = metric ? `${spec.metric}${filter ? ` where ${filter}` : ''}${spec.groupBy ? ` group by ${spec.groupBy}` : ''}` : filter || undefined
   if (query && query.length > maxQueryLength) return null
@@ -134,9 +144,26 @@ export function drillNote(drill: DrillDown): string | undefined {
       ? [`not narrowed by ${drill.readsNow.join(', ')}: ${drill.readsNow.length === 1 ? 'it uses' : 'they use'} now(), which would be read again, not as the query ran`]
       : []),
     ...(drill.approximate.length > 0 ? [`${drill.approximate.join(', ')} may include adjacent values: integers this large can’t be told apart`] : []),
-    ...(drill.uncounted?.length ? [`lists the group’s events without a value too, which ${drill.uncounted.join(' and ')} doesn’t count`] : []),
+    ...(drill.uncounted?.length
+      ? [`lists the group’s events without a value too, which ${drill.uncounted.join(', ')} ${drill.uncounted.length === 1 ? 'doesn’t' : 'don’t'} count`]
+      : []),
   ]
   return notes.length === 0 ? undefined : notes.join('; ')
+}
+
+/** Whether a filter calls now() (outside strings and quoted names): it means other events each time it is read. */
+export const callsNow = (filter: string) => /(?<![\p{L}\p{N}_.@$])now\s*\(/iu.test(unquoted(filter))
+
+/**
+ * The filter a bar of the Events histogram opens with, from the histogram result's `drilldown` (`spec`): the list's
+ * own as typed (and its signals) unless it or a selected signal calls now(), which would be read again when opened and
+ * so no longer hold what the bar counted; then the server's `where` as the bars ran (now() written as the instant
+ * they ran), with the signals written in when one of them calls it (`signalsInWhere`: opened without them), as a
+ * group's drilldown does (decision 28).
+ */
+export function barFilter(filter: string, spec: Pick<Drilldown, 'where' | 'signalsInWhere'>): { filter: string; signalsInWhere: boolean } {
+  const signalsInWhere = Boolean(spec.signalsInWhere)
+  return { filter: signalsInWhere || callsNow(filter) ? (spec.where ?? '') : filter.trim(), signalsInWhere }
 }
 
 /** What a drilldown's tooltip says: where it goes, and {@link drillNote}. */

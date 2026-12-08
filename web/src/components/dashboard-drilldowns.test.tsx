@@ -84,6 +84,15 @@ const results: Record<string, AggregateResult> = {
     truncated: false,
     drilldown: { where: null, keys: ['Route', null], bucket: null },
   },
+  'select count(*), count(Elapsed)': {
+    columns: [
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+      { name: 'count(Elapsed)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [[12, 5]],
+    truncated: false,
+    drilldown: { where: null, keys: [null, null], bucket: null },
+  },
   "select count(*) where @Level = 'Error'": {
     columns: [{ name: 'count(*)', type: 'number', kind: 'aggregate' }],
     rows: [[12]],
@@ -370,6 +379,13 @@ describe('Dashboard drilldowns', () => {
     await actor.keyboard('{Enter}')
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toEqual({ filter: "@Level = 'Error'", signals: 4, ...bounds })
+  })
+
+  // Opus r6: a value showing count(*) said its events were wider than count(Elapsed), which it doesn't show.
+  it('notes a count(P) on a single value only when it is the one shown', async () => {
+    show(panel('Counts', 'select count(*), count(Elapsed)', 'value'))
+    await screen.findByText('12')
+    expect(screen.getByRole('group', { name: /^Counts \(/ })).toHaveAttribute('title', 'View events')
   })
 
   it('opens a heatmap cell’s bucket and key', async () => {

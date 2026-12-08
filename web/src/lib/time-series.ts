@@ -11,9 +11,9 @@ export function bucketWidth(name: string): number | undefined {
 /**
  * A line: its label and value per bucket; `group`, when the result has group keys besides time, is its keys' values in
  * column order (undefined in the other columns), to open its events; `filled`, when some are, true for the buckets
- * without a row whose count is drawn as 0 (no events of the line there).
+ * without a row whose count is drawn as 0 (no events of the line there); `aggregate`, the index of the column it plots.
  */
-export type Series = { label: string; values: (number | null)[]; group?: unknown[]; filled?: boolean[] }
+export type Series = { label: string; values: (number | null)[]; group?: unknown[]; filled?: boolean[]; aggregate?: number }
 
 /** Chart data: bucket starts (ms) and one value per bucket per series; `hidden` series didn't fit. */
 export type TimeSeries = { times: number[]; series: Series[]; hidden: number }
@@ -72,6 +72,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
       const filled = empty === null ? [] : times.map((t) => !points.has(t))
       return {
         label,
+        aggregate,
         values: times.map((t) => (points.has(t) ? points.get(t)! : empty)),
         ...(group && { group }),
         ...(filled.includes(true) && { filled }),

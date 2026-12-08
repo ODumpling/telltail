@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { queryErrorMessage, rateChangeQuery, type SelectedSignals } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
-import { fromLocalInput, toLocalInput } from '@/lib/time-range'
+import { compareInstants, fromLocalInput, toLocalInput } from '@/lib/time-range'
 import {
   baselineOptions,
   baselineWindow,
@@ -166,7 +166,7 @@ function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange:
           from: from === shownFrom ? spike.from : fromLocalInput(from),
           to: to === shownTo ? spike.to : fromLocalInput(to),
         }
-        if (!next.from || !next.to || !(Date.parse(next.from) < Date.parse(next.to))) {
+        if (!next.from || !next.to || !(compareInstants(next.from, next.to) < 0)) {
           setError('Give a spike start before its end.')
           return
         }

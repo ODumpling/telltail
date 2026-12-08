@@ -327,8 +327,11 @@ function PanelView({
   const hintId = useId()
   // Drilldowns: a click on a group (a point, bar, slice, cell, place or row) opens its events over the bounds the
   // result ran over (the title link keeps the live range) unless it is a time bucket's, with the signals (a metric's
-  // series opens in Metrics). Only for the result shown.
-  const drill = useMemo(() => (data && !error ? drillFor(data, metric ? undefined : signalsParam) : undefined), [data, error, metric, signalsParam])
+  // series opens in Metrics). Only for the result shown. A count(P) note names only the column the marks draw.
+  const drill = useMemo(
+    () => (data && !error ? drillFor(data, metric ? undefined : signalsParam, shownColumn(panel, data)) : undefined),
+    [data, error, metric, signalsParam, panel],
+  )
   // Whether its groups have links to tab to: a table's rows, a bar or pie's entries (a chart's points and a heatmap's
   // cells are only clicked; a map's summary says whether its largest places are links), for the Enter hint to mention.
   const groupLinks = useMemo(() => Boolean(drill && data && !['chart', 'heatmap', 'map'].includes(shape(panel, data)?.kind ?? 'table')), [drill, data, panel])
@@ -453,6 +456,19 @@ function shape(panel: DashboardPanel, result: AggregateQueryResult): Shaped {
     default:
       return null
   }
+}
+
+/**
+ * The aggregate column every mark of a panel draws: a single value's (the first aggregate; a gauge's first number
+ * one, if any), or a pie, bar, heatmap or map's number aggregate. Undefined for a chart (each line draws its own, see
+ * `pickPoint`) and a table (each row shows every column).
+ */
+function shownColumn(panel: DashboardPanel, result: AggregateQueryResult): number | undefined {
+  const first = result.columns.findIndex((c) => c.kind === 'aggregate')
+  if (panel.visualization === 'value') return first < 0 ? undefined : first
+  if (panel.visualization === 'gauge') return numberAggregate(result) >= 0 ? numberAggregate(result) : first < 0 ? undefined : first
+  const kind = shape(panel, result)?.kind
+  return kind === 'categories' || kind === 'heatmap' || kind === 'map' ? numberAggregate(result) : undefined
 }
 
 /** Why a panel shows a table instead of its visualization. */

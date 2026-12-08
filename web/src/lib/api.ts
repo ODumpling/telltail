@@ -514,7 +514,7 @@ export const aggregateRowLimit = 10_000
 export type AggregateQueryResult = AggregateResult & { from?: string; to?: string; ordered?: boolean; partial?: boolean }
 
 /** The query without its strings and quoted names (a quote inside one is doubled, as the server's lexer reads them). */
-const unquoted = (query: string) => query.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, ' ')
+export const unquoted = (query: string) => query.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, ' ')
 
 /** Whether an aggregate query has `order by` (outside strings and quoted names). */
 export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
@@ -707,7 +707,8 @@ export const eventHistogramQuery = ({
 }) =>
   queryOptions({
     queryKey: ['histogram', { filter, from, to, ...(signals.ids.length > 0 && { signals: signals.key }) }],
-    queryFn: async (): Promise<Histogram & { bucket: string; truncated: boolean }> => {
+    // `drilldown`: how the bars ran (their filter as written out, see `barFilter`); left out when they can't be opened.
+    queryFn: async (): Promise<Histogram & { bucket: string; truncated: boolean; drilldown?: Drilldown }> => {
       let start = from ? Date.parse(from) : undefined
       let end = to ? Date.parse(to) : Date.now()
       if (start === undefined) {
@@ -731,7 +732,7 @@ export const eventHistogramQuery = ({
         result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids, { openEnd: true })
       }
       const histogram = toHistogram(result, bucket.ms, start, end)
-      return { ...histogram, bucket: bucket.tql, truncated: result.truncated }
+      return { ...histogram, bucket: bucket.tql, truncated: result.truncated, ...(result.drilldown && { drilldown: result.drilldown }) }
     },
     staleTime: Infinity,
     gcTime: 0,

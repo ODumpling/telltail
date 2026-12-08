@@ -17,23 +17,24 @@ export type DrillLink = (
 
 /**
  * A group's drilldown link: `values` in column order like a row (`undefined` leaves a column out, see `drillDown`);
- * `what` names the group in the tooltip. Null when it can't be opened.
+ * `what` names the group in the tooltip; `shown`, the aggregate column the clicked mark draws (see `drillDown`; by
+ * default the one {@link drillFor} was given). Null when it can't be opened.
  */
-export type Drill = (values: readonly unknown[], what?: string) => DrillLink | null
+export type Drill = (values: readonly unknown[], what?: string, shown?: number) => DrillLink | null
 
 /**
  * The drilldown of a result's groups: Events (with the `signals`, unless the server wrote them into the where as they
  * ran: they use now()) or the metrics explorer, over the clicked bucket or else the bounds the result ran over
  * (`from`/`to`, not a preset such as the last hour, which would be read again when the link opens and no longer be
  * what the result counted; without an end, the instant it ran). Undefined when the result has none (its rows don't
- * open anything).
+ * open anything). `shown`: the aggregate column every mark draws (a single value, a pie's slices), if one does.
  */
-export function drillFor(result: AggregateQueryResult, signals?: string): Drill | undefined {
+export function drillFor(result: AggregateQueryResult, signals?: string, shown?: number): Drill | undefined {
   if (!result.drilldown) return undefined
   const opened = result.drilldown.signalsInWhere ? undefined : signals
   const range = ranAt(result)
-  return (values, what) => {
-    const drill = drillDown(result, values)
+  return (values, what, column = shown) => {
+    const drill = drillDown(result, values, column)
     if (!drill) return null
     const bounds: TimeRange = drill.from ? { from: drill.from, to: drill.to } : range
     const title = drillTitle(drill, what)
@@ -74,18 +75,19 @@ export const dragged = (down: { x: number; y: number } | null, event: Pick<globa
  */
 export function pickPoint(result: AggregateQueryResult, series: TimeSeries, drill: Drill) {
   const timeIndex = result.columns.findIndex((c) => c.type === 'time')
-  const bucket = (index: number) => {
+  // A picked line's count(P) is the one its point counted; the whole bucket (no line picked) is every column's.
+  const bucket = (index: number, shown?: number) => {
     const values: unknown[] = []
     values[timeIndex] = series.times[index]
-    return drill(values)
+    return drill(values, undefined, shown)
   }
   return (index: number, line: number | null) => {
     const picked = line !== null ? series.series[line] : undefined
     const group = picked?.filled?.[index] ? undefined : picked?.group
-    if (!group) return bucket(index)
+    if (!group) return bucket(index, picked?.aggregate)
     const values = [...group]
     values[timeIndex] = series.times[index]
-    return drill(values, series.series[line!]?.label) ?? bucket(index)
+    return drill(values, picked?.label, picked?.aggregate) ?? bucket(index, picked?.aggregate)
   }
 }
 

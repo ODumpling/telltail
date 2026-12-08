@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { bucketCount, bucketFor, histogramQuery, maxBuckets, stack, toHistogram, zoomRange } from '@/lib/histogram'
-import { compareInstants, exactInstant, resolveTimeRange } from '@/lib/time-range'
+import { barAt, bucketCount, bucketFor, histogramQuery, maxBuckets, stack, toHistogram, zoomRange } from '@/lib/histogram'
+import { compareInstants, exactInstant, instantSpan, resolveTimeRange, shiftInstant } from '@/lib/time-range'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -126,6 +126,31 @@ describe('histogram', () => {
     expect(compareInstants('2026-12-03T14:00:00.0005+02:00', '2026-12-03T12:00:00.0005Z')).toBe(0)
     expect(compareInstants('2026-12-03T12:00:00.001Z', '2026-12-03T12:00:00.0009999Z')).toBeGreaterThan(0)
     expect(compareInstants('nope', '2026-12-03T12:00:00Z')).toBeNaN()
+    // Before 1970 too: Date.parse floors the fraction to its millisecond, and the ticks past it count up from there.
+    expect(compareInstants('1969-12-31T23:59:59.9995Z', '1969-12-31T23:59:59.9994Z')).toBeGreaterThan(0)
+  })
+
+  it('measures and moves instants exactly, to 100 ns', () => {
+    const span = instantSpan('2026-12-03T12:00:00.0001Z', '2026-12-03T12:00:00.0009Z')
+    expect(span).toEqual({ ms: 0, ticks: 8 * 1000 })
+    expect(shiftInstant('2026-12-03T12:00:00.0001Z', span, -1)).toBe('2026-12-03T11:59:59.9993Z')
+    expect(shiftInstant('2026-12-03T14:00:00.0005+02:00', { ms: 0, ticks: 5000 })).toBe('2026-12-03T12:00:00.001Z')
+    expect(shiftInstant('2026-12-03T12:00:00Z', { ms: 1, ticks: 1 })).toBe('2026-12-03T12:00:00.0010001Z')
+    expect(shiftInstant('1970-01-01T00:00:00.0002Z', { ms: 0, ticks: 7000 }, -1)).toBe('1969-12-31T23:59:59.9995Z')
+  })
+
+  it('finds the bar under a time as the chart draws them: none in the gap after one, or outside', () => {
+    const times = [0, 1000, 2000]
+    expect(barAt(times, 1000, 0)).toBe(0)
+    // Past the middle of the first bar, where the second's start is nearer: still the first.
+    expect(barAt(times, 1000, 750)).toBe(0)
+    expect(barAt(times, 1000, 899)).toBe(0)
+    expect(barAt(times, 1000, 900)).toBeNull()
+    expect(barAt(times, 1000, 1000)).toBe(1)
+    expect(barAt(times, 1000, 2950)).toBeNull()
+    expect(barAt(times, 1000, -1)).toBeNull()
+    expect(barAt(times, 1000, 3000)).toBeNull()
+    expect(barAt([], 1000, 0)).toBeNull()
   })
 
   it('keeps an instant finer than a millisecond as given, and writes others in UTC', () => {

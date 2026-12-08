@@ -93,6 +93,20 @@ export function toHistogram(result: AggregateResult, width: number, start: numbe
   }
 }
 
+/** How much of its bucket's width a bar covers, from the bucket's start: the rest, to the next bar, is a gap. */
+export const barWidth = 0.9
+
+/**
+ * The bar under `ms` (an index into `times`), as the chart draws them: bucket i spans [times[i], times[i] + width),
+ * and its bar covers the first {@link barWidth} of it. Null in the gap after a bar and outside the buckets.
+ */
+export function barAt(times: readonly number[], width: number, ms: number): number | null {
+  if (times.length === 0 || !(width > 0) || !Number.isFinite(ms)) return null
+  const index = Math.floor((ms - times[0]) / width)
+  if (index < 0 || index >= times.length) return null
+  return ms - times[index] < width * barWidth ? index : null
+}
+
 /** Cumulative counts, bottom level first: the top of each level's bar. */
 export function stack(levels: Histogram['levels']) {
   const sums: number[][] = []

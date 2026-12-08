@@ -67,11 +67,31 @@ const subMs = (iso: string) => Number(/T\d{2}:\d{2}:\d{2}\.\d{3}(\d{1,4})/.exec(
 /**
  * Compares two ISO instants exactly, to the server's 100 ns: negative when `a` is earlier, 0 when they are the same
  * instant, positive when later (NaN if either isn't one). `Date.parse` alone cuts both to their millisecond, so two
- * bounds within one would compare equal.
+ * bounds within one would compare equal. Relies on `Date.parse` flooring a fraction to its millisecond (the ticks past
+ * it are then added), which differs from cutting it toward zero only before 1970.
  */
 export const compareInstants = (a: string, b: string) => {
   const ms = Date.parse(a) - Date.parse(b)
   return ms !== 0 ? ms : subMs(a) - subMs(b)
+}
+
+/** A span or an instant, exact to 100 ns: whole milliseconds (floored), and the 100 ns ticks past them (0 to 9999). */
+export type Ticks = { ms: number; ticks: number }
+
+const carry = (ms: number, ticks: number): Ticks =>
+  ticks < 0 ? { ms: ms - 1, ticks: ticks + 10_000 } : ticks >= 10_000 ? { ms: ms + 1, ticks: ticks - 10_000 } : { ms, ticks }
+
+/** The span from `from` to `to` (ISO instants), exactly, as {@link compareInstants} reads them (negative when `to` is earlier). */
+export const instantSpan = (from: string, to: string): Ticks => carry(Date.parse(to) - Date.parse(from), subMs(to) - subMs(from))
+
+/**
+ * The ISO instant `span` after `iso` (before it with `sign` -1), exactly: in UTC, with 4 to 7 fraction digits when it
+ * is finer than a millisecond (as {@link exactInstant} keeps it), else as `toISOString` writes it.
+ */
+export function shiftInstant(iso: string, span: Ticks, sign: 1 | -1 = 1): string {
+  const { ms, ticks } = carry(Date.parse(iso) + sign * span.ms, subMs(iso) + sign * span.ticks)
+  const text = new Date(ms).toISOString()
+  return ticks === 0 ? text : text.replace(/Z$/, `${String(ticks).padStart(4, '0').replace(/0+$/, '')}Z`)
 }
 
 const pad = (n: number, width = 2) => String(n).padStart(width, '0')

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type cases from './drilldown.cases.json'
 import fixtureText from './drilldown.cases.json?raw'
 import type { AggregateQueryResult, ResultColumn } from '@/lib/api'
-import { drillDown, drillNote, drillTitle, isApproximate, maxQueryLength, ranAt } from '@/lib/drilldown'
+import { barFilter, callsNow, drillDown, drillNote, drillTitle, isApproximate, maxQueryLength, ranAt } from '@/lib/drilldown'
 import { parseJson } from '@/lib/json'
 import type { TimeSeries } from '@/lib/time-series'
 import { pickPoint, type Drill } from '@/components/drilldown'
@@ -125,6 +125,25 @@ describe('drillDown', () => {
     expect(drillTitle(drill, 'web')).toBe('web: View events (lists the group’s events without a value too, which count(Elapsed) doesn’t count)')
     // Only counts of events: count(*) alone, other aggregates and metric series have no note.
     expect(drillNote(drillDown({ ...counts, columns: counts.columns.filter((c) => c.name !== 'count(Elapsed)') }, ['web'])!)).toBeUndefined()
+  })
+
+  // Opus r6: a count(*) line's points said "which count(Elapsed) doesn't count". A mark that draws one column (a line,
+  // a single value) names only that column's count(P); a row (a table's) every one, with the verb agreeing.
+  it('names only the count(P) of the column a mark draws; a whole row names each', () => {
+    const counts: AggregateQueryResult = {
+      columns: [
+        { name: '@Service', type: 'string', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+        { name: 'count(Elapsed)', type: 'number', kind: 'aggregate' },
+        { name: 'count(Bytes)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [],
+      truncated: false,
+      drilldown: { where: null, keys: ['@Service', null, null, null], bucket: null },
+    }
+    expect(drillNote(drillDown(counts, ['web'], 1)!)).toBeUndefined()
+    expect(drillDown(counts, ['web'], 2)!.uncounted).toEqual(['count(Elapsed)'])
+    expect(drillNote(drillDown(counts, ['web'])!)).toBe('lists the group’s events without a value too, which count(Elapsed), count(Bytes) don’t count')
   })
 
   it('says a key left out for reading now() again is why, not that no filter stands for it', () => {
@@ -254,5 +273,52 @@ describe('pickPoint', () => {
     expect(pick(0, 0)?.search).toEqual({ filter: "@Service = 'api'", from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
     expect(pick(0, null)?.search).toEqual({ filter: undefined, from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
     expect(pick(0, 1)?.search).toEqual({ filter: undefined, from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
+  })
+
+  it('notes only the picked line’s count(P), also when it opens the whole bucket', () => {
+    const two: AggregateQueryResult = {
+      columns: [
+        { name: 'time(1m)', type: 'time', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+        { name: 'count(Elapsed)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [],
+      truncated: false,
+      drilldown: { where: null, keys: [null, null, null], bucket: 60_000 },
+    }
+    // No group keys: each line is an aggregate's, and a point opens its bucket.
+    const lines: TimeSeries = {
+      times: [Date.parse('2026-12-03T10:00:00Z')],
+      series: [
+        { label: 'count(*)', values: [3], aggregate: 1 },
+        { label: 'count(Elapsed)', values: [1], aggregate: 2 },
+      ],
+      hidden: 0,
+    }
+    const noted: Drill = (values, what, shown) => {
+      const d = drillDown(two, values, shown)
+      return d && { to: '/events', search: {}, title: drillTitle(d, what) }
+    }
+    const pick = pickPoint(two, lines, noted)
+    expect(pick(0, 0)?.title).toBe('View events')
+    expect(pick(0, 1)?.title).toBe('View events (lists the group’s events without a value too, which count(Elapsed) doesn’t count)')
+    // No line picked: the bucket's events, which every count(P) of it skips some of.
+    expect(pick(0, null)?.title).toMatch(/which count\(Elapsed\) doesn’t count/)
+  })
+})
+
+describe('barFilter', () => {
+  it('keeps the list’s filter unless it or a signal reads now(): then the filter as the bars ran', () => {
+    const ran = "@Timestamp > '2026-12-03T10:29:00.0000000Z'"
+    expect(barFilter(' a or b ', { where: '(a or b)' })).toEqual({ filter: 'a or b', signalsInWhere: false })
+    expect(barFilter('@Timestamp > now() - 1m', { where: ran })).toEqual({ filter: ran, signalsInWhere: false })
+    expect(barFilter('a', { where: `x and a`, signalsInWhere: true })).toEqual({ filter: 'x and a', signalsInWhere: true })
+    expect(barFilter('', { where: null })).toEqual({ filter: '', signalsInWhere: false })
+  })
+
+  it('tells a call of now() from the word in text, a name or another function', () => {
+    expect(callsNow('@Timestamp > NOW ( ) - 1h')).toBe(true)
+    expect(callsNow("Message = 'now()'")).toBe(false)
+    expect(callsNow('`now(`(1) = 2 or snow(x) or a.now(1) or now = 1')).toBe(false)
   })
 })

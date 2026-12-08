@@ -160,17 +160,19 @@ export function EventsPage() {
     })
   }
 
-  // A histogram bar: its bucket, and the level clicked, if one was (a filter that already narrows to it keeps it once).
-  const pickBar = ({ from: start, to: end, level }: HistogramPick) => {
+  // A histogram bar: its bucket, and the level clicked, if one was (a filter that already narrows to it keeps it once),
+  // with the filter the bar counted (the list's, or as it ran when it reads now(); then with the signals written in when
+  // one of them does).
+  const pickBar = ({ from: start, to: end, level, filter: counted, signalsInWhere }: HistogramPick) => {
     const clause = level === undefined ? null : propertyFilter({ builtIn: 'Level' }, level, 'include')
-    const narrowed = !clause || hasClause(filter, clause) ? filter.trim() : appendFilter(filter, clause)
+    const narrowed = !clause || hasClause(counted, clause) ? counted.trim() : appendFilter(counted, clause)
     void navigate({
       search: (prev) => ({
         filter: narrowed || undefined,
-        signals: prev.signals,
+        signals: signalsInWhere ? undefined : prev.signals,
         event: undefined,
         view: prev.view,
-        signalsInFilter: prev.signalsInFilter,
+        signalsInFilter: signalsInWhere ? true : prev.signalsInFilter,
         range: undefined,
         from: start,
         to: end,
