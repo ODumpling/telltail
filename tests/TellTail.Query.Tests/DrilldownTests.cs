@@ -296,6 +296,21 @@ public sealed class DrilldownTests
         Assert.Equal(TqlParser.ParseMetric(query).GroupBy.Count, TqlParser.ParseMetric(written).GroupBy.Count);
     }
 
+    // A metric's number expression key overflows into its group of no value too (Gemini r4: it opened "= null" alone),
+    // and the filter for it is a metric query's where.
+    [Fact]
+    public void Metric_nulls_of_number_expressions_take_infinity_too()
+    {
+        var drilldown = Drilldown.Of(TqlParser.ParseMetric("metric max(cpu) group by time(1m), N * 10, host"))!;
+
+        const string max = "1.7976931348623157E+308";
+        Assert.Equal([null, $"((N * 10) = null or (N * 10) > {max} or (N * 10) < -{max})", null, null], drilldown.Nulls);
+        Assert.Equal([null, "(N * 10)", "host", null], drilldown.Keys);
+        Assert.Null(drilldown.ReadsNow);
+        TqlParser.ParseMetric($"{drilldown.Metric} where {drilldown.Nulls![1]} group by {drilldown.GroupBy}");
+        Assert.Null(Drilldown.Of(TqlParser.ParseMetric("metric max(cpu) group by host"))!.Nulls);
+    }
+
     // The and run as written: its last condition is the one appended.
     private static Predicate Unwrap(AndPredicate and) => and.Left;
 }

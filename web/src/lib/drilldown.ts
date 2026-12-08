@@ -1,6 +1,7 @@
 import type { AggregateQueryResult } from '@/lib/api'
 import { isRawJson } from '@/lib/json'
 import { literal } from '@/lib/property-filter'
+import { earlierInstant, laterInstant } from '@/lib/time-range'
 
 /** Longest query the server takes (`TqlParser.MaxLength`): a longer drilldown couldn't be opened. */
 export const maxQueryLength = 4096
@@ -91,24 +92,25 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
 
 /**
  * The range a result ran over, as the server ran it (`drilldown.from`/`to`): a range without an end (all time, or
- * only a start) ran up to the instant it ran, so a group opened later doesn't take in events newer than it counted,
- * nor events stamped after that instant, which it didn't count either.
+ * only a start) ran up to the instant it ran (its `to`), so a group opened later doesn't take in events newer than it
+ * counted, nor events stamped after that instant, which it didn't count either. Without a `to` there (a range left
+ * open, `openEnd`, which counted those too), the request's: none, for a range left open.
  */
 export function ranAt(result: Pick<AggregateQueryResult, 'drilldown' | 'from' | 'to'>): { from?: string; to?: string } {
   const spec = result.drilldown
-  return { from: spec?.from ?? result.from, to: spec?.to ?? result.to ?? spec?.now ?? undefined }
+  return { from: spec?.from ?? result.from, to: spec?.to ?? result.to }
 }
 
 /**
  * A bucket from its start for `width` ms, within the bounds the result ran over (the first and last buckets can stick
- * out); never ending before it starts.
+ * out: there, the bound as given, which may be finer than a millisecond); never ending before it starts.
  */
 function bucketBounds(start: unknown, width: number | null | undefined, { from, to }: { from?: string; to?: string }) {
   const begin = typeof start === 'number' ? start : Date.parse(String(start))
   if (!width || !Number.isFinite(begin)) return undefined
-  const low = from ? Math.max(begin, Date.parse(from)) : begin
-  const high = Math.max(low, to ? Math.min(begin + width, Date.parse(to)) : begin + width)
-  return { from: new Date(low).toISOString(), to: new Date(high).toISOString() }
+  const low = laterInstant(begin, from)
+  const high = earlierInstant(begin + width, to)
+  return { from: low, to: Date.parse(high) < Date.parse(low) ? low : high }
 }
 
 /**

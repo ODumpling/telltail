@@ -69,7 +69,8 @@ public sealed record Drilldown
 
     /// <summary>
     /// The instant the query ran at (its <c>now()</c>, <see cref="Instant"/>): the end of a range that has none (all
-    /// time, or only a start), so a row opened later doesn't take in events newer than it counted. Null when not given.
+    /// time, or only a start; see <see cref="To"/>), so a row opened later doesn't take in events newer than it counted.
+    /// Null when not given.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonConverter(typeof(UtcInstantConverter))]
@@ -83,7 +84,8 @@ public sealed record Drilldown
     /// <summary>
     /// The end of the range the result ran over (exclusive): the one given, else <see cref="Now"/> (a query without an
     /// end runs up to the instant it ran, so events stamped later aren't counted, and its rows open over what they
-    /// counted). Null when not given.
+    /// counted), or its start when that is later (an empty range, never a reversed one). Null when the range was left
+    /// open (the request's <c>openEnd</c>): it took in events stamped after now too.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     [JsonConverter(typeof(UtcInstantConverter))]
@@ -132,29 +134,13 @@ public sealed record Drilldown
             return null;
         }
 
-        var keys = new List<string?>();
-        var nulls = new List<string?>();
-        var readsNow = new List<bool>();
-        foreach (var group in query.GroupBy)
-        {
-            var key = Key(group, TqlTarget.Events, computed, now);
-            readsNow.Add(KeyOperand(group) is { } operand && ComputedUsesNow(operand));
-            var overflows = key is not null && Overflows(group);
-            var nullFilter = overflows ? $"({key} = null or {key} > {MaxDouble} or {key} < -{MaxDouble})" : null;
-
-            // (It always parses where key = null does; if it didn't, the key would be left out rather than miss events.)
-            keys.Add(nullFilter is null || Parses(() => TqlParser.Parse(nullFilter, TqlTarget.Events, computed)) ? key : null);
-            nulls.Add(keys[^1] is null ? null : nullFilter);
-        }
-
-        nulls.AddRange(query.Aggregates.Select(_ => (string?)null));
-        readsNow.AddRange(query.Aggregates.Select(_ => false));
+        var (keys, nulls, readsNow) = GroupKeys(query.GroupBy, query.Aggregates.Count, TqlTarget.Events, computed, now);
         return new Drilldown
         {
             Where = where,
-            Keys = [.. keys, .. query.Aggregates.Select(_ => (string?)null)],
-            Nulls = nulls.Exists(n => n is not null) ? nulls : null,
-            ReadsNow = readsNow.Contains(true) ? readsNow : null,
+            Keys = keys,
+            Nulls = nulls,
+            ReadsNow = readsNow,
             Bucket = Milliseconds(query.TimeBucket),
             Now = now,
             SignalsInWhere = signalsInWhere,
@@ -176,15 +162,40 @@ public sealed record Drilldown
             return null;
         }
 
+        // One value column after the keys; no computed fields (they are events').
+        var (keys, nulls, _) = GroupKeys(query.GroupBy, 1, TqlTarget.Metrics, null, now);
         return new Drilldown
         {
             Where = where,
-            Keys = [.. query.GroupBy.Select(g => Key(g, TqlTarget.Metrics, null, now)), null],
+            Keys = keys,
+            Nulls = nulls,
             Bucket = Milliseconds(query.GroupBy.OfType<TimeBucket>().FirstOrDefault()),
             Metric = metric,
             GroupBy = groupBy,
             Now = now,
         };
+    }
+
+    // Keys, Nulls and ReadsNow for the group columns, then `values` value columns (none: null for Nulls and ReadsNow).
+    private static (string?[] Keys, string?[]? Nulls, bool[]? ReadsNow) GroupKeys(
+        IReadOnlyList<GroupKey> groups, int values, TqlTarget target, ComputedFields? computed, DateTimeOffset? now)
+    {
+        var keys = new string?[groups.Count + values];
+        var nulls = new string?[keys.Length];
+        var readsNow = new bool[keys.Length];
+        for (var i = 0; i < groups.Count; i++)
+        {
+            var group = groups[i];
+            var key = Key(group, target, computed, now);
+            readsNow[i] = KeyOperand(group) is { } operand && ComputedUsesNow(operand);
+            var nullFilter = key is not null && Overflows(group) ? $"({key} = null or {key} > {MaxDouble} or {key} < -{MaxDouble})" : null;
+
+            // (It always parses where key = null does; if it didn't, the key would be left out rather than miss events.)
+            keys[i] = nullFilter is null || Parses(() => TqlParser.Parse(nullFilter, target, computed)) ? key : null;
+            nulls[i] = keys[i] is null ? null : nullFilter;
+        }
+
+        return (keys, nulls.Any(n => n is not null) ? nulls : null, readsNow.Contains(true) ? readsNow : null);
     }
 
     private static long? Milliseconds(TimeBucket? bucket) => bucket is null ? null : (long)bucket.Width.TotalMilliseconds;
@@ -328,7 +339,9 @@ public sealed record Drilldown
         _ => false,
     };
 
-    // Arithmetic can overflow (attributes, columns, literals and functions are finite).
+    // Arithmetic can overflow (attributes, columns, literals and functions are finite). Narrower than SqlTranslator's
+    // MayBeInfinite on purpose: that one guards reads of any number, while a stored number is always finite (ingest
+    // clamps 1e400 and the like), so only arithmetic on finite numbers can reach infinity here.
     private static bool MayOverflow(Operand operand) => operand switch
     {
         Arithmetic => true,

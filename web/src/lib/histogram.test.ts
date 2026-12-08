@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bucketCount, bucketFor, histogramQuery, maxBuckets, stack, toHistogram, zoomRange } from '@/lib/histogram'
+import { exactInstant, resolveTimeRange } from '@/lib/time-range'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -103,5 +104,20 @@ describe('histogram', () => {
     const bounds = { from: '2026-12-03T10:00:30.250Z', to: '2026-12-03T11:00:30.250Z' }
     expect(zoomRange(Date.parse('2026-12-03T10:00:00Z'), Date.parse('2026-12-03T11:01:00Z'), bounds)).toEqual(bounds)
     expect(zoomRange(Date.parse('2026-12-03T09:00:00Z'), Date.parse('2026-12-03T10:00:00Z'), bounds)).toBeNull()
+    // Bounds finer than a millisecond are kept as given where they cut the span.
+    const fine = { from: '2026-12-03T10:00:30.2505Z', to: '2026-12-03T11:00:30.2505Z' }
+    expect(zoomRange(Date.parse('2026-12-03T10:00:00Z'), Date.parse('2026-12-03T11:01:00Z'), fine)).toEqual(fine)
+  })
+
+  it('keeps an instant finer than a millisecond as given, and writes others in UTC', () => {
+    expect(resolveTimeRange({ from: '2026-12-03T10:00:00.0005Z', to: '2026-12-03T11:00:00.000500+01:00' })).toEqual({
+      from: '2026-12-03T10:00:00.0005Z',
+      to: '2026-12-03T11:00:00.000500+01:00',
+    })
+    expect(resolveTimeRange({ from: '2026-12-03T10:00:00.0000Z', to: '2026-12-03T11:00:00+01:00' })).toEqual({
+      from: '2026-12-03T10:00:00.000Z',
+      to: '2026-12-03T10:00:00.000Z',
+    })
+    expect(exactInstant('2026-12-03T10:00:00.000000001Z')).toBe('2026-12-03T10:00:00.000Z')
   })
 })

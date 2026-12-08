@@ -167,8 +167,11 @@ export function EventsPage() {
   // An aggregate result's groups open their events here, over the bounds it ran over, with the same signals.
   const drill = useMemo(() => (results.data ? drillFor(results.data, signalsParam) : undefined), [results.data, signalsParam])
 
+  // Signals picked now are the ones selected: the note on signals written into the filter no longer applies.
   const toggleSignal = (id: number) =>
-    void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)) }) })
+    void navigate({
+      search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)), signalsInFilter: undefined }),
+    })
 
   // Drop ids with no signal (deleted, maybe by someone else) from the URL once the list says so.
   const knownIds = trustedList ? formatSignalIds(signals.ids) : signalsParam

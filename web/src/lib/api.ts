@@ -483,7 +483,10 @@ export type Drilldown = {
   groupBy?: string
   /** The instant the query ran (ISO, UTC, whole milliseconds): the end of a range without one (all time, or only a start). */
   now?: string
-  /** The range the result ran over (ISO): `from` as given (left out for none), `to` as given or else `now`. */
+  /**
+   * The range the result ran over (ISO): `from` as given (left out for none), `to` as given or else `now` (or `from`,
+   * when that is later); `to` left out when the request asked for an open end (`openEnd`).
+   */
   from?: string
   to?: string
   /** The selected signals are written into `where` (they use now()): the row opens without them. */
@@ -611,7 +614,8 @@ export const variableOptionsQuery = ({ query, range = {}, variables }: { query: 
   queryOptions({
     queryKey: ['variable-options', { query, ...range, ...(variables && { variables: variableKey(variables) }) }],
     queryFn: async (): Promise<string[]> => {
-      const result = await runAggregate(query, resolveTimeRange(range), [], { variables, limit: maxVariableOptions })
+      // Open-ended, as before ending a query at now: a value seen only on events stamped after now is still offered.
+      const result = await runAggregate(query, resolveTimeRange(range), [], { variables, limit: maxVariableOptions, openEnd: true })
       const values: string[] = []
       for (const row of result.rows) {
         const value = row[0]
@@ -628,13 +632,19 @@ export const variableOptionsQuery = ({ query, range = {}, variables }: { query: 
 
 /**
  * `POST /api/query` over concrete bounds; `signals` ids are ANDed with the query's `where` by the server, as are
- * `filters`; `variables` are what its `{{name}}` stand for.
+ * `filters`; `variables` are what its `{{name}}` stand for. Without `to`, the server ends the range at the instant
+ * the query ran, unless `openEnd`: then events stamped after now count too, as the event list shows them.
  */
 async function runAggregate(
   query: string,
   bounds: { from?: string; to?: string },
   signals: number[],
-  { variables, filters = [], limit = aggregateRowLimit }: { variables?: VariableValues; filters?: AdHocFilter[]; limit?: number } = {},
+  {
+    variables,
+    filters = [],
+    limit = aggregateRowLimit,
+    openEnd = false,
+  }: { variables?: VariableValues; filters?: AdHocFilter[]; limit?: number; openEnd?: boolean } = {},
 ): Promise<AggregateResult> {
   const response = await fetch('/api/query', {
     method: 'POST',
@@ -647,6 +657,7 @@ async function runAggregate(
       ...(signals.length > 0 && { signals }),
       ...(variables && { variables }),
       ...(filters.length > 0 && { filters }),
+      ...(openEnd && { openEnd }),
     }),
   })
   if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
@@ -678,8 +689,9 @@ async function runAggregate(
 
 /**
  * Event counts per level over time for the list's filter and the bounds its first page was searched with, so the
- * bars add up to exactly the events the list pages through (selected `signals` included). With no `from` (all time) a coarse pass finds where
- * the data starts first. Reset `['histogram']` to rerun.
+ * bars add up to exactly the events the list pages through (selected `signals` included). Without `to` the range is
+ * left open (`openEnd`), as the list's is, so events stamped after now are counted too. With no `from` (all time) a
+ * coarse pass finds where the data starts first. Reset `['histogram']` to rerun.
  */
 export const eventHistogramQuery = ({
   filter,
@@ -698,7 +710,7 @@ export const eventHistogramQuery = ({
       let start = from ? Date.parse(from) : undefined
       let end = to ? Date.parse(to) : Date.now()
       if (start === undefined) {
-        const days = await runAggregate(histogramQuery(filter, extentBucket.tql, false), { to }, signals.ids)
+        const days = await runAggregate(histogramQuery(filter, extentBucket.tql, false), { to }, signals.ids, { openEnd: true })
         const times = days.rows.map((row) => Date.parse(String(row[0])))
         if (times.length === 0) return { times: [], width: 0, levels: [], total: 0, bucket: extentBucket.tql, truncated: false }
         // Sized to the days with data (the query keeps the list's bounds), not stretched to now; rows come oldest
@@ -707,7 +719,7 @@ export const eventHistogramQuery = ({
         if (!days.truncated) end = Math.min(Math.max(...times) + extentBucket.ms, end)
       }
       let bucket = bucketFor(start, end)
-      let result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
+      let result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids, { openEnd: true })
       // Data outside the expected range (e.g. events dated after now) would draw more than the maximum bars: once more,
       // sized to all of it, before drawing any. Over ~120 years even the widest bar can't fit; the same query again
       // wouldn't help.
@@ -715,7 +727,7 @@ export const eventHistogramQuery = ({
       const wider = bucketCount(bucket.ms, low, high) > maxBuckets ? bucketFor(low, high) : bucket
       if (wider.tql !== bucket.tql) {
         bucket = wider
-        result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
+        result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids, { openEnd: true })
       }
       const histogram = toHistogram(result, bucket.ms, start, end)
       return { ...histogram, bucket: bucket.tql, truncated: result.truncated }

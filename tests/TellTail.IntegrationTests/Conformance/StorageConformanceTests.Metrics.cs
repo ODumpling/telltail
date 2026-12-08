@@ -109,6 +109,36 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal($"[{row.GetRawText()}]", drilled.GetProperty("rows").GetRawText());
     }
 
+    // A number expression key that overflows joins its group of no value, as on events (Gemini r4: the drilldown opened
+    // "= null" alone, which leaves the overflow out): the group's drilldown, as the web writes it, gives that row.
+    [Fact]
+    public async Task A_metric_number_expressions_null_group_opens_its_overflows_too()
+    {
+        MetricPoint Point(double? n, double value) => new()
+        {
+            Name = "drill.overflow",
+            Unit = "1",
+            Type = MetricType.Gauge,
+            Timestamp = M0,
+            Value = value,
+            Attributes = n is { } v ? Attributes(("N", v)) : Attributes(("host", "x")),
+            IngestedAt = M0,
+        };
+        var data = await Backend.DatasetAsync("metric-overflow", new[] { Point(1e308, 100), Point(null, 1), Point(2, 7) });
+        var bounds = new { from = M0.AddHours(-1), to = M0.AddHours(1) };
+
+        var result = await (await data.Client.PostAsJsonAsync("/api/query", new { query = "metric max(drill.overflow) group by N * 10", bounds.from, bounds.to }, Ct))
+            .Content.ReadFromJsonAsync<JsonElement>(Ct);
+        var row = Assert.Single(result.GetProperty("rows").EnumerateArray(), r => r[0].ValueKind == JsonValueKind.Null);
+        Assert.Equal(100, row[1].GetDouble());
+        var drilldown = result.GetProperty("drilldown");
+        var nulls = drilldown.GetProperty("nulls")[0].GetString();
+
+        var narrowed = $"{drilldown.GetProperty("metric").GetString()} where {nulls} group by {drilldown.GetProperty("groupBy").GetString()}";
+        var drilled = await (await data.Client.PostAsJsonAsync("/api/query", new { query = narrowed, bounds.from, bounds.to }, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal($"[{row.GetRawText()}]", drilled.GetProperty("rows").GetRawText());
+    }
+
     [Fact]
     public async Task Rows_past_the_limit_are_truncated()
     {

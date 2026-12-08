@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { AggregateQueryResult } from '@/lib/api'
+import { parseJson } from '@/lib/json'
 import {
   checkNumbers,
   compactOptions,
   cssColor,
   gaugeScale,
   isAdditive,
+  mapRows,
   maxHeatmapCells,
   niceCeiling,
   seriesColor,
@@ -127,6 +129,12 @@ describe('toHeatmap', () => {
     expect((toHeatmap(levels) as Heatmap).buckets.map((b) => b.label)).toEqual(['Error', 'Warning', '(none)'])
   })
 
+  it('sorts integers kept as their digits by their value', () => {
+    const t = '2026-12-03T10:00:00+00:00'
+    const big = { ...latency, rows: parseJson<unknown[][]>(`[["${t}", 12345678901234567890, 1], ["${t}", 9007199254740993, 1], ["${t}", 5, 1]]`) }
+    expect((toHeatmap(big) as Heatmap).buckets.map((b) => b.label)).toEqual(['5', '9007199254740993', '12345678901234567890'])
+  })
+
   it('needs time and exactly one other key', () => {
     expect(toHeatmap(byService())).toBeNull()
     expect(toHeatmap({ ...latency, truncated: true })).toBeNull()
@@ -189,6 +197,34 @@ describe('toMapData', () => {
       aggregate: 'count(*)',
       max: 4,
     })
+  })
+
+  it('gives a place the rows the map counts, not those it leaves off (no value, or a point not above 0)', () => {
+    const byCountry: AggregateQueryResult = {
+      columns: [
+        { name: 'country', type: 'json', kind: 'group' },
+        { name: 'avg(x)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [
+        ['US', 120],
+        ['us', null],
+      ],
+      truncated: false,
+    }
+    expect(mapRows(byCountry, { keys: ['US'] })).toEqual([['US', 120]])
+    const byPoint: AggregateQueryResult = {
+      columns: [
+        { name: 'lat', type: 'json', kind: 'group' },
+        { name: 'lon', type: 'json', kind: 'group' },
+        { name: 'sum(x)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [
+        [1, 2, 5],
+        ['1', '2', 0],
+      ],
+      truncated: false,
+    }
+    expect(mapRows(byPoint, { lat: 1, lon: 2 })).toEqual([[1, 2, 5]])
   })
 
   it('needs a location key', () => {

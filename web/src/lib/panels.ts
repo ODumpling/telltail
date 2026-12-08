@@ -1,5 +1,6 @@
 import type { AggregateQueryResult, PanelOptions, PanelThreshold, PanelVisualization } from '@/lib/api'
 import { bucketTimes, formatValue, groupValues } from '@/lib/time-series'
+import { isRawJson } from '@/lib/json'
 
 /** Each visualization's name in the UI. */
 export const visualizationLabels: Record<PanelVisualization, string> = {
@@ -157,7 +158,9 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
   for (const row of result.rows) {
     const raw = row[keyIndex] ?? null
     const key = JSON.stringify(raw)
-    if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number: typeof raw === 'number' ? raw : null, value: raw })
+    // An integer kept as its digits (RawJson) sorts as the number it is.
+    const number = typeof raw === 'number' ? raw : isRawJson(raw) ? Number(raw.rawJSON) : null
+    if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number, value: raw })
     const value = row[aggregate]
     if (typeof value !== 'number' || !Number.isFinite(value)) continue
     const time = Date.parse(String(row[timeIndex]))
@@ -242,18 +245,24 @@ export const countryKey = (value: string) => value.trim().toUpperCase()
 
 /**
  * The rows of a map's result behind a place: a country's (whose key, by `countryKey`, is one of `keys`) or a point's
- * (at `lat`, `lon`), as `toMapData` reads them.
+ * (at `lat`, `lon`), as `toMapData` reads them: not the rows it leaves off the map (a value that isn't a finite
+ * number, or for a point, not above 0).
  */
 export function mapRows(result: AggregateQueryResult, place: { keys: string[] } | { lat: number; lon: number }): unknown[][] {
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' ? [i] : []))
+  const aggregate = numberAggregate(result)
+  const counted = (row: unknown[], positive: boolean) => {
+    const value = row[aggregate]
+    return typeof value === 'number' && Number.isFinite(value) && (!positive || value > 0)
+  }
   if ('keys' in place) {
     const keys = new Set(place.keys)
-    return result.rows.filter((row) => typeof row[groups[0]] === 'string' && keys.has(countryKey(row[groups[0]] as string)))
+    return result.rows.filter((row) => typeof row[groups[0]] === 'string' && keys.has(countryKey(row[groups[0]] as string)) && counted(row, false))
   }
   const lat = groups.find((i) => isLatitude(result.columns[i].name))
   const lon = groups.find((i) => isLongitude(result.columns[i].name))
   if (lat === undefined || lon === undefined) return []
-  return result.rows.filter((row) => coordinate(row[lat]) === place.lat && coordinate(row[lon]) === place.lon)
+  return result.rows.filter((row) => coordinate(row[lat]) === place.lat && coordinate(row[lon]) === place.lon && counted(row, true))
 }
 
 /** Which settings each visualization reads. `colors`: several (one per series), or `color`: only the first. */

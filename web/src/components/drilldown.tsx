@@ -120,4 +120,11 @@ export function nearestLine(
 }
 
 /** A click on a mark that can't be opened (many groups): handled, so it doesn't open the panel's query either. */
-export const consume = (event: Pick<MouseEvent, 'preventDefault'>) => event.preventDefault()
+/** What a mark of many groups ("Other", a map place of several) adds to its tooltip where the rest open their events (or series). */
+export const otherNote = 'many groups, so it doesn’t link to them'
+
+/** A drawn mark's tooltip: what it shows, then what a click opens (and how that is wider than the group), or why it doesn't. */
+export const markTitle = (text: string, link: DrillLink | null, several: boolean) =>
+  link ? `${text} · ${link.title}` : several ? `${text} · ${otherNote}` : text
+
+export const consume =(event: Pick<MouseEvent, 'preventDefault'>) => event.preventDefault()

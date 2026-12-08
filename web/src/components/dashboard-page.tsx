@@ -401,7 +401,7 @@ function PanelView({
           {whole
             ? `Press Enter to view its ${metric ? 'series in Metrics' : 'events'}.`
             : events
-              ? `Press Enter to open in ${target}.${groupLinks ? ' Its groups link to their events.' : ''}`
+              ? `Press Enter to open in ${target}.${groupLinks ? ` Its groups link to their ${metric ? 'series in Metrics' : 'events'}.` : ''}`
               : `${unopenable}.`}
         </span>
         {isPending ? (
@@ -573,6 +573,7 @@ function PanelResult({
           height={chartHeight}
           label={label}
           colors={colors}
+          pickTitle={result.drilldown?.metric != null ? 'Click a point to view its series in Metrics' : undefined}
           onPick={drills?.point && ((index, line, event) => {
             const link = drills.point?.(index, line)
             if (link) open(link, event)

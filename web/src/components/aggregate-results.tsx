@@ -85,11 +85,14 @@ export function TimeSeriesChart({
   colors,
   onPick,
   describe,
+  pickTitle = 'Click a point to view its events',
 }: {
   data: TimeSeries
   height?: number
   label?: string
   colors?: string[]
+  /** The chart's tooltip when its points open something. */
+  pickTitle?: string
   onPick?: (index: number, line: number | null, event: globalThis.MouseEvent) => boolean
   describe?: (index: number, line: number | null) => string | undefined
 }) {
@@ -180,7 +183,7 @@ export function TimeSeriesChart({
       ref={ref}
       role="img"
       aria-label={label}
-      title={pickable ? 'Click a point to view its events' : undefined}
+      title={pickable ? pickTitle : undefined}
       className="w-full text-xs text-muted-foreground"
     />
   )
@@ -215,7 +218,7 @@ export function ResultTable({ result, label = 'Query result', drill }: { result:
           <TableRow>
             {links && (
               <TableHead className="w-8">
-                <span className="sr-only">Events</span>
+                <span className="sr-only">{result.drilldown?.metric != null ? 'Metrics' : 'Events'}</span>
               </TableHead>
             )}
             {result.columns.map((c) => (

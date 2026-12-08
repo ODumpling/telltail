@@ -36,10 +36,30 @@ export function resolveTimeRange(range: TimeRange, now = Date.now()): { from?: s
   const preset = rangePresets.find((p) => p.key === range.range)
   if (preset) return { from: new Date(now - preset.ms).toISOString(), to: new Date(now).toISOString() }
   return {
-    ...(range.from && { from: new Date(range.from).toISOString() }),
-    ...(range.to && { to: new Date(range.to).toISOString() }),
+    ...(range.from && { from: exactInstant(range.from) }),
+    ...(range.to && { to: exactInstant(range.to) }),
   }
 }
+
+// ISO 8601 with a fraction finer than a millisecond (up to the server's 100 ns), that isn't zeros past it.
+const finerThanMs = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}0*[1-9]\d*(?:Z|[+-]\d{2}:\d{2})$/
+const maxDigits = /\.\d{4,7}(?:Z|[+-])/
+
+/**
+ * An instant as ISO in UTC, or as given when it is finer than a millisecond (a range the server returned, from an API
+ * caller's bounds), which a `Date` would cut to its millisecond: a bound replayed keeps the events it held.
+ */
+export const exactInstant = (iso: string) => (finerThanMs.test(iso) && maxDigits.test(iso) ? iso : new Date(iso).toISOString())
+
+/**
+ * The later of `ms` and the bound `iso`, as ISO: the bound (as {@link exactInstant} keeps it) when it is the later,
+ * so a bound finer than a millisecond isn't cut to it. `Date.parse` cuts it down, so a bound parsed at `ms` or
+ * later is at least `ms`.
+ */
+export const laterInstant = (ms: number, iso?: string) => (iso !== undefined && Date.parse(iso) >= ms ? exactInstant(iso) : new Date(ms).toISOString())
+
+/** The earlier of `ms` and the bound `iso`, as ISO, as {@link laterInstant}: a bound parsed before `ms` is before it. */
+export const earlierInstant = (ms: number, iso?: string) => (iso !== undefined && Date.parse(iso) < ms ? exactInstant(iso) : new Date(ms).toISOString())
 
 const pad = (n: number, width = 2) => String(n).padStart(width, '0')
 

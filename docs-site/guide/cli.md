@@ -118,7 +118,9 @@ telltail query "select percentile(Elapsed, 95) group by time(1h), @Service" --ra
 
 Runs a TQL [aggregate query](/query/reference#aggregate-queries) and prints a table, `--output csv` or `json` (the API's
 response: columns, rows and whether it was truncated). `--range` / `--from` / `--to`, `--signals` and `--limit` work as
-in search. An invalid query prints the error and where it is.
+in search, except that a range without `--to` (`--range 1d`, or only `--from`) ends at the instant the query ran, so
+events stamped later (from a clock running ahead) aren't counted; search lists them. Give `--to` (a time in the future)
+to count them too. An invalid query prints the error and where it is.
 
 ## Ingest
 

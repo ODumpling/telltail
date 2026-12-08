@@ -146,6 +146,8 @@ const results: Record<string, AggregateResult> = {
       keys: ['Status', null],
       bucket: null,
       now: '2026-12-03T10:06:00.000Z',
+      // The range ran up to that instant (it had no end).
+      to: '2026-12-03T10:06:00.000Z',
       signalsInWhere: true,
     },
   },
@@ -379,6 +381,8 @@ describe('Dashboard drilldowns', () => {
   it('opens a metric line in the metrics explorer, narrowed to it over the panel’s range', async () => {
     const { router } = show(panel('Requests', 'metric rate(requests) group by time(5m), host', 'chart'))
     await waitFor(() => expect(charts).toHaveLength(1))
+    // Its points open series, not events.
+    expect(screen.getByRole('img', { name: 'Chart: Requests' })).toHaveAttribute('title', 'Click a point to view its series in Metrics')
 
     // 1px from its only line's point (4, drawn at 96px).
     charts[0].cursor = { idx: 0, left: 0, top: 95 }

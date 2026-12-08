@@ -1,4 +1,5 @@
 import type { AggregateResult } from '@/lib/api'
+import { earlierInstant, laterInstant } from '@/lib/time-range'
 
 const second = 1_000
 const minute = 60 * second
@@ -108,5 +109,6 @@ export function zoomRange(fromMs: number, toMs: number, bounds: { from?: string;
   const end = Math.max(Math.ceil(Math.max(fromMs, toMs) / second) * second, start + second)
   const from = Math.max(start, bounds.from ? Date.parse(bounds.from) : -Infinity)
   const to = Math.min(end, bounds.to ? Date.parse(bounds.to) : Infinity)
-  return to > from ? { from: new Date(from).toISOString(), to: new Date(to).toISOString() } : null
+  // The list's own bound where it cuts the span, as given (it may be finer than a millisecond).
+  return to > from ? { from: laterInstant(start, bounds.from), to: earlierInstant(end, bounds.to) } : null
 }

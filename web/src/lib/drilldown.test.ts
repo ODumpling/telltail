@@ -56,14 +56,29 @@ describe('drillDown', () => {
     })
   })
 
-  it('ends a range without one at the instant the query ran', () => {
+  it('ends a range without one where the server ended it, and leaves one it left open (openEnd) open', () => {
     const now = '2026-12-03T10:00:30.000Z'
-    const open = { ...byService, drilldown: { ...byService.drilldown!, now }, from: '2026-12-03T09:00:00.000Z' }
-    expect(ranAt(open)).toEqual({ from: '2026-12-03T09:00:00.000Z', to: now })
-    expect(ranAt({ ...open, from: undefined })).toEqual({ from: undefined, to: now })
-    // A range with an end keeps it; a bucket past the instant ends there.
-    expect(ranAt({ ...open, to: '2026-12-03T09:30:00.000Z' }).to).toBe('2026-12-03T09:30:00.000Z')
-    expect(drillDown(open, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T10:00:00.000Z', to: now })
+    const from = '2026-12-03T09:00:00.000Z'
+    const ended = { ...byService, drilldown: { ...byService.drilldown!, now, from, to: now }, from }
+    expect(ranAt(ended)).toEqual({ from, to: now })
+    // A bucket past the instant ends there.
+    expect(drillDown(ended, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T10:00:00.000Z', to: now })
+    // Left open: no end, and the bucket isn't cut at now (it counted events stamped later too).
+    const open = { ...ended, drilldown: { ...ended.drilldown, to: undefined } }
+    expect(ranAt(open)).toEqual({ from, to: undefined })
+    expect(drillDown(open, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
+    // Without a drilldown's range, the request's.
+    expect(ranAt({ ...byService, drilldown: undefined, from, to: now })).toEqual({ from, to: now })
+  })
+
+  it('keeps a bound finer than a millisecond where it cuts a bucket', () => {
+    const from = '2026-12-03T10:00:00.0005Z'
+    const to = '2026-12-03T10:00:30.0005Z'
+    const fine = { ...byService, drilldown: { ...byService.drilldown!, from, to } }
+    expect(drillDown(fine, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from, to })
+    // Inside the range, the bucket's own bounds.
+    const wide = { ...fine, drilldown: { ...fine.drilldown, from: '2026-12-03T09:59:59.9995Z', to: '2026-12-03T10:01:00.0005Z' } }
+    expect(drillDown(wide, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
   })
 
   it('says a key left out for reading now() again is why, not that no filter stands for it', () => {

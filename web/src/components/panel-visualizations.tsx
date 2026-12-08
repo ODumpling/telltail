@@ -1,6 +1,6 @@
 import { useMemo, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
-import { consume, useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
+import { consume, markTitle, otherNote, useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
 import type { PanelOptions } from '@/lib/api'
 import {
   cssColor,
@@ -17,13 +17,6 @@ import {
 
 /** A category's drilldown: none for "Other" (many groups). */
 const categoryLink = (drill: Drill | undefined, c: Category) => (drill && !c.other ? drill(c.group ?? []) : null)
-
-/** A drawn mark's tooltip: what it shows, then what a click opens (and how that is wider than the group), or why it doesn't. */
-const markTitle = (text: string, link: DrillLink | null, several: boolean) =>
-  link ? `${text} · ${link.title}` : several ? `${text} · ${otherNote}` : text
-
-/** What an "Other" mark's tooltip adds when the rest open their events. */
-const otherNote = 'many groups, so it doesn’t link to events'
 
 /**
  * Wraps `children` in a link to `link` (a focusable, keyboard reachable drilldown), or a plain element with `title`;

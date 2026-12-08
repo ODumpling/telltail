@@ -213,10 +213,12 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // By the hour: no bucket after now, and each row's bucket (as the web clamps it) lists its events.
             var hourly = await DrilldownQueryAsync(data, new { query = "select count(*) group by time(1h), G", from = start });
+            // (Its own cutoff: it ran a moment after the query above.)
+            var hourlyEnd = hourly.GetProperty("drilldown").GetProperty("to").GetString();
             var listed = new List<string>();
             foreach (var row in hourly.GetProperty("rows").EnumerateArray())
             {
-                var (low, high) = Clamped(row[0].GetDateTimeOffset(), TimeSpan.FromHours(1), Instant(start), Instant(end));
+                var (low, high) = Clamped(row[0].GetDateTimeOffset(), TimeSpan.FromHours(1), Instant(start), Instant(hourlyEnd));
                 Assert.True(low < high, $"{low:O} to {high:O}");
                 var events = await DrilldownEventsAsync(data, "G = 'a'", low.ToString("O", System.Globalization.CultureInfo.InvariantCulture), high.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
                 Assert.Equal(row[2].GetInt32(), events.Count);
@@ -230,7 +232,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var until = At(TimeSpan.FromHours(2));
         var later = await DrilldownQueryAsync(data, new { query = "select count(*) group by time(1h), G", from = dayBefore, to = until });
         WithoutRun(later.GetProperty("drilldown"), Instant(dayBefore), Instant(until));
-        var future = later.GetProperty("rows").EnumerateArray().Single(r => r[0].GetDateTimeOffset() > anchor.AddMinutes(1));
+        var future = later.GetProperty("rows").EnumerateArray().Single(r => r[0].GetDateTimeOffset() > anchor);
         Assert.Equal(1, future[2].GetInt32());
         var (from, to) = Clamped(future[0].GetDateTimeOffset(), TimeSpan.FromHours(1), Instant(dayBefore), Instant(until));
         Assert.Equal(["f"], await DrilldownEventsAsync(data, "G = 'a'", from.ToString("O", System.Globalization.CultureInfo.InvariantCulture), to.ToString("O", System.Globalization.CultureInfo.InvariantCulture)));
