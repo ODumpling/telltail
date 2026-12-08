@@ -7,4 +7,5 @@ archive:
   serviceUrl: https://minio.storage.svc:9000
   forcePathStyle: true
   cacheBytes: 21474836480
+  maxQueryBytes: 32212254720
   existingSecret: telltail-archive

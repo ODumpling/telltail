@@ -528,6 +528,10 @@
           "type": "integer",
           "minimum": 0
         },
+        "maxQueryBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
         "existingSecret": {
           "type": "string"
         }

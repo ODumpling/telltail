@@ -151,8 +151,8 @@ public sealed partial class DuckDbEventStore
             return null;
         }
 
-        // Archived inputs (per-filter retention) are downloaded to be read; the output is local.
-        using var query = EnterQuery();
+        // Archived inputs (per-filter retention, which bounds what it downloads) are downloaded to be read; the output is local.
+        using var query = EnterMaintenance();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         var writtenAt = DateTimeOffset.UtcNow;
         var id = Guid.CreateVersion7(writtenAt);

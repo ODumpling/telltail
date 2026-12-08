@@ -45,6 +45,30 @@ public sealed class QueryTimeoutException(TimeSpan timeout, Exception? inner = n
     public TimeSpan Timeout { get; } = timeout;
 }
 
+/// <summary>
+/// A query would read more than the store lets one query read (the message says what, and what to change); refused
+/// before it read that much. The query endpoints answer it as a 400 like a time range that is too wide.
+/// </summary>
+public class QueryTooLargeException(string message) : Exception(message)
+{
+    /// <summary>"512 bytes", "3.2 MiB", "10 GiB": for messages.</summary>
+    public static string DescribeBytes(long bytes)
+    {
+        string[] units = ["bytes", "KiB", "MiB", "GiB", "TiB"];
+        double value = bytes;
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return unit == 0
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{bytes} bytes")
+            : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{value:0.#} {units[unit]}");
+    }
+}
+
 /// <summary>Runs queries under a timeout.</summary>
 public static class QueryTimeout
 {

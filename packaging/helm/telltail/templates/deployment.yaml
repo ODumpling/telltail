@@ -102,6 +102,10 @@ spec:
               value: {{ .Values.archive.forcePathStyle | quote }}
             - name: Storage__Archive__CacheBytes
               value: {{ .Values.archive.cacheBytes | int64 | quote }}
+            {{- if gt (.Values.archive.maxQueryBytes | int64) 0 }}
+            - name: Storage__Archive__MaxQueryBytes
+              value: {{ .Values.archive.maxQueryBytes | int64 | quote }}
+            {{- end }}
             {{- with .Values.archive.existingSecret }}
             - name: Storage__Archive__AccessKeyId
               valueFrom: { secretKeyRef: { name: {{ . }}, key: access-key-id } }

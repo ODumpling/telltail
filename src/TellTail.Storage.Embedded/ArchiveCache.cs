@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace TellTail.Storage.Embedded;
 
 /// <summary>
@@ -8,7 +10,8 @@ namespace TellTail.Storage.Embedded;
 /// <remarks>
 /// Each download goes to its own file name (never reused), so deleting an evicted file can't race a new download of the
 /// same segment. Concurrent requests for one segment share a download; it is cancelled only when every request waiting
-/// on it is. A download is checked against the size the catalog recorded before it can be read. The folder is emptied
+/// on it is. A download is checked against the size and MD5 the catalog recorded before it can be read (segments
+/// archived before the MD5 was recorded: the size only). The folder is emptied
 /// when the cache is created (at startup): what was there isn't tracked.
 /// </remarks>
 internal sealed class ArchiveCache
@@ -57,6 +60,9 @@ internal sealed class ArchiveCache
 
     public ISegmentArchive Archive => _archive;
 
+    /// <summary>The most bytes the cache keeps (it goes over only while running queries read more).</summary>
+    public long Capacity => _capacity;
+
     /// <summary>Bytes of downloaded segments in the cache now.</summary>
     public long Bytes
     {
@@ -81,9 +87,10 @@ internal sealed class ArchiveCache
 
     /// <summary>
     /// The archived segment <paramref name="key"/> (cataloged as <paramref name="relativePath"/>, <paramref name="bytes"/>
-    /// long) as a local file, downloaded if it isn't cached; it stays until the pin is disposed.
+    /// long, its MD5 <paramref name="md5"/> in hex, if recorded) as a local file, downloaded if it isn't cached; it stays
+    /// until the pin is disposed.
     /// </summary>
-    public async Task<Pin> AcquireAsync(string key, string relativePath, long bytes, CancellationToken cancellationToken)
+    public async Task<Pin> AcquireAsync(string key, string relativePath, long bytes, string? md5, CancellationToken cancellationToken)
     {
         Entry entry;
         lock (_gate)
@@ -92,7 +99,7 @@ internal sealed class ArchiveCache
             {
                 Interlocked.Increment(ref _misses);
                 var name = $"{Path.GetFileNameWithoutExtension(relativePath)}-{++_sequence}{Path.GetExtension(relativePath)}";
-                entry = new Entry(key, Path.Combine(_folder, Path.GetDirectoryName(relativePath) ?? "", name), bytes);
+                entry = new Entry(key, Path.Combine(_folder, Path.GetDirectoryName(relativePath) ?? "", name), bytes, md5);
                 _entries[key] = entry;
                 var started = entry;
                 entry.Download = Task.Run(() => DownloadAsync(started), CancellationToken.None);
@@ -191,6 +198,21 @@ internal sealed class ArchiveCache
             if (length != entry.Bytes)
             {
                 throw new SegmentArchiveException($"The archived segment {entry.Key} has {length} bytes; the catalog says {entry.Bytes}.");
+            }
+
+            if (entry.Md5 is { } expected)
+            {
+                string actual;
+                await using (var read = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous))
+                {
+                    actual = Convert.ToHexStringLower(await MD5.HashDataAsync(read, entry.Cancel.Token));
+                }
+
+                if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new SegmentArchiveException(
+                        $"The archived segment {entry.Key} is damaged: its MD5 is {actual}, but it was uploaded as {expected}. Restore the object from a bucket version or replica.");
+                }
             }
 
             File.Move(temp, entry.Path);
@@ -331,9 +353,11 @@ internal sealed class ArchiveCache
         }
     }
 
-    internal sealed class Entry(string key, string path, long bytes)
+    internal sealed class Entry(string key, string path, long bytes, string? md5)
     {
         public string Key { get; } = key;
+
+        public string? Md5 { get; } = md5;
 
         public string Path { get; } = path;
 

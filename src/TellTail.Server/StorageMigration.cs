@@ -248,9 +248,13 @@ public sealed partial class StorageMigration(
             return Conflict("A migration was already started. Resume it, or delete migration/clickhouse.json in the data folder to start over.");
         }
 
-        if (store.ArchivedTotals.Segments is > 0 and var archived)
+        MigrationRefusal? ArchivedRefusal() => store.ArchivedTotals.Segments is > 0 and var archived
+            ? Conflict($"{archived} segments are archived in object storage; the migration copies local segment files only. Migrating archived data isn't supported yet.")
+            : null;
+
+        if (ArchivedRefusal() is { } refused)
         {
-            return Conflict($"{archived} segments are archived in object storage; the migration copies local segment files only. Migrating archived data isn't supported yet.");
+            return refused;
         }
 
         var (ok, message) = await ProbeAsync(target.ConnectionString, requireEmpty: true, cancellationToken);
@@ -259,7 +263,22 @@ public sealed partial class StorageMigration(
             return new MigrationRefusal(StatusCodes.Status400BadRequest, message);
         }
 
-        var migration = await OpenAsync(target.ConnectionString, cancellationToken);
+        (ClickHouseMigration? Migration, MigrationRefusal? Refusal) migration;
+
+        // Checked again, paused from the check until the state file is written: an archive pass stops (it checks for a
+        // pause before archiving each segment and again right before its swap commits) and one archiving a segment now
+        // finishes first, so none is archived in between (say during the probe). Once the state file exists, archive
+        // passes refuse (rewrites aren't allowed) for the rest of the migration.
+        using (await store.PauseRetentionAsync(cancellationToken))
+        {
+            if (ArchivedRefusal() is { } archivedMeanwhile)
+            {
+                return archivedMeanwhile;
+            }
+
+            migration = await OpenAsync(target.ConnectionString, cancellationToken);
+        }
+
         if (migration.Refusal is not null)
         {
             return migration.Refusal;

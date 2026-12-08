@@ -201,7 +201,9 @@ public sealed class ArchiveStoreTests : IDisposable
 
         // Room for one segment and a half.
         var capacity = segments.Max(s => s.Bytes) * 3 / 2;
-        using var store = Open(capacity);
+
+        // A query may read more than the cache holds (MaxQueryBytes above CacheBytes).
+        using var store = Open(capacity, maxQueryBytes: long.MaxValue);
         var cache = Path.Combine(_dataPath, "archive-cache");
 
         await Day(store, segments[0]);
@@ -461,10 +463,201 @@ public sealed class ArchiveStoreTests : IDisposable
         Assert.Equal(1, (await store.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
     }
 
-    private DuckDbEventStore Open(long cacheBytes = ArchiveOptions.DefaultCacheBytes)
+    [Fact]
+    public async Task A_rules_change_checks_archived_segments_a_cache_full_at_a_time()
+    {
+        IReadOnlyList<string> expected;
+        using (var archiving = Open())
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                await Seal(archiving, Now.AddDays(-40 + i), "alpha", $"day {i}");
+            }
+
+            Assert.Equal(8, (await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+            expected = await Snapshot(archiving);
+        }
+
+        // A cache of one byte: each archived segment is checked on its own, and released before the next is downloaded.
+        using var store = Open(cacheBytes: 1, maxQueryBytes: long.MaxValue);
+        var cache = Path.Combine(_dataPath, "archive-cache");
+        var mostOnDisk = 0;
+        _archive.BeforeDownload = (_, _) =>
+        {
+            mostOnDisk = Math.Max(mostOnDisk, CachedFiles(cache));
+            return Task.CompletedTask;
+        };
+        var downloads = _archive.Downloads;
+
+        // A new rule (matching nothing here): every archived event segment is a candidate.
+        var result = await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
+
+        Assert.Equal((0, 0L), (result.SegmentsRewritten, result.RowsDeleted));
+        Assert.Equal(downloads + 8, _archive.Downloads);
+        Assert.True(mostOnDisk <= 1, $"{mostOnDisk} archived segments were on disk at once; at most one batch (here one segment) may be.");
+        Assert.True(CachedFiles(cache) <= 1);
+
+        // Each batch was recorded as checked: the same rules don't download them again.
+        await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
+        Assert.Equal(downloads + 8, _archive.Downloads);
+        Assert.Equal(expected, await Snapshot(store));
+    }
+
+    [Fact]
+    public async Task A_pause_stops_a_rules_change_sweep_between_batches()
+    {
+        for (var i = 0; i < 6; i++)
+        {
+            using var archiving = Open();
+            await Seal(archiving, Now.AddDays(-40 + i), "alpha", $"day {i}");
+            await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct);
+        }
+
+        using var store = Open(cacheBytes: 1, maxQueryBytes: long.MaxValue);
+        Task<IDisposable>? pausing = null;
+        _archive.BeforeDownload = (_, _) =>
+        {
+            // During the second batch: the pause waits for it, not for the whole sweep.
+            if (_archive.Downloads == 2)
+            {
+                pausing = store.PauseRetentionAsync(Ct);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
+
+        Assert.Equal(2, _archive.Downloads);
+        Assert.NotNull(pausing);
+        using (await pausing.WaitAsync(TimeSpan.FromSeconds(10), Ct))
+        {
+            Assert.Equal(RetentionResult.PausedResult, await store.ApplyRetentionAsync(DebugFor(10), Now, Ct));
+        }
+
+        // Resumed: the four left are checked; the two already checked aren't downloaded again.
+        _archive.BeforeDownload = null;
+        await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
+        Assert.Equal(6, _archive.Downloads);
+    }
+
+    [Fact]
+    public async Task A_migration_starting_during_an_upload_leaves_the_segment_local()
+    {
+        using var store = Open();
+        var segment = await Seal(store, Now.AddDays(-30), "alpha", "first");
+        var expected = await Snapshot(store);
+        var migrating = false;
+        store.RewritesAllowed = () => !migrating;
+        store.ArchiveStep = step => migrating |= step == "uploaded";
+
+        var result = await store.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct);
+
+        Assert.True(result.Paused);
+        Assert.Equal(0, result.SegmentsArchived);
+        Assert.Null((await store.ListSegmentsAsync(Ct)).Single().ArchiveKey);
+        Assert.Equal((0, 0L), store.ArchivedTotals);
+        Assert.True(File.Exists(Local(segment.Path)));
+        Assert.Equal([Prefix + segment.Path], await store.ListPendingArchiveDeletesAsync(Ct));
+        Assert.Equal(expected, await Snapshot(store));
+
+        // Once allowed again, the next pass deletes the uploaded object and archives the segment afresh.
+        store.ArchiveStep = null;
+        migrating = false;
+        var next = await store.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct);
+        Assert.Equal((1, 1), (next.ObjectsDeleted, next.SegmentsArchived));
+        Assert.Equal(expected, await Snapshot(store));
+    }
+
+    [Fact]
+    public async Task A_damaged_object_fails_the_query_clearly_and_is_never_read()
+    {
+        using var store = Open();
+        var segment = await Seal(store, Now.AddDays(-30), "alpha", "first");
+        await store.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct);
+        var key = Prefix + segment.Path;
+
+        // Same size, one byte changed (a size check alone passes it).
+        var damaged = _archive.Objects[key].ToArray();
+        damaged[damaged.Length / 2] ^= 0xFF;
+        _archive.Objects[key] = damaged;
+
+        var error = await Assert.ThrowsAsync<SegmentArchiveException>(() => SearchAll(store));
+
+        Assert.Contains(key, error.Message, StringComparison.Ordinal);
+        Assert.Contains("damaged", error.Message, StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(_dataPath, "archive-cache"), "*", SearchOption.AllDirectories));
+        Assert.Equal(1, store.ArchiveCache!.Failures);
+        Assert.Equal(0, store.ArchiveCache.Bytes);
+    }
+
+    [Fact]
+    public async Task A_query_needing_more_archived_data_than_allowed_fails_before_downloading_it()
+    {
+        SegmentInfo[] segments;
+        using (var archiving = Open())
+        {
+            segments = [await Seal(archiving, Now.AddDays(-30), "a", "x"), await Seal(archiving, Now.AddDays(-20), "b", "y")];
+            await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct);
+        }
+
+        // Room for either segment, not both.
+        using var store = Open(maxQueryBytes: segments.Max(s => s.Bytes) + 1);
+        await Day(store, segments[0]);
+        await Day(store, segments[1]);
+        var downloads = _archive.Downloads;
+
+        var error = await Assert.ThrowsAsync<ArchivedDataLimitException>(() => store.AggregateAsync(
+            new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), Limit = 10 }, Ct));
+
+        Assert.IsAssignableFrom<QueryTooLargeException>(error);
+        Assert.Equal(segments.Sum(s => s.Bytes), error.Bytes);
+        Assert.Contains("Storage:Archive:MaxQueryBytes", error.Message, StringComparison.Ordinal);
+        Assert.Contains("shorter time range", error.Message, StringComparison.Ordinal);
+        Assert.Equal(downloads, _archive.Downloads);
+
+        // Retention isn't limited by it (it bounds its own downloads by the cache): it reads both, and removes service a.
+        var policy = new RetentionPolicy(TimeSpan.FromDays(90), null) { EventRules = [new RetentionRule(TqlParser.Parse("@Service = 'a'"), TimeSpan.FromDays(10))] };
+        Assert.Equal(1, (await store.ApplyRetentionAsync(policy, Now, Ct)).SegmentsDeleted);
+        Assert.Equal([segments[1].Id], (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
+    }
+
+    [Fact]
+    public async Task A_pass_that_fails_part_way_still_counts_what_it_did()
+    {
+        using var store = Open();
+        await Seal(store, Now.AddDays(-30), "alpha", "first");
+        await Seal(store, Now.AddDays(-20), "alpha", "second");
+        var uploads = 0;
+        store.ArchiveStep = step => Assert.False(step == "uploading" && ++uploads == 2, "crash");
+        var counted = ArchiveResult.None;
+
+        await Assert.ThrowsAnyAsync<Exception>(() => store.ArchiveAsync(
+            Before, RetentionPolicy.KeepForever, Now, r => counted = counted with
+            {
+                SegmentsArchived = counted.SegmentsArchived + r.SegmentsArchived,
+                BytesArchived = counted.BytesArchived + r.BytesArchived,
+                ObjectsDeleted = counted.ObjectsDeleted + r.ObjectsDeleted,
+            },
+            Ct));
+
+        var archived = (await store.ListSegmentsAsync(Ct)).Single(s => s.ArchiveKey is not null);
+        Assert.Equal((1, archived.Bytes, 0), (counted.SegmentsArchived, counted.BytesArchived, counted.ObjectsDeleted));
+    }
+
+    private static RetentionPolicy DebugFor(int days) => new(TimeSpan.FromDays(90), null)
+    {
+        EventRules = [new RetentionRule(TqlParser.Parse("@Level = 'Debug'"), TimeSpan.FromDays(days))],
+    };
+
+    /// <summary>Downloaded segments in the cache folder (not downloads in progress).</summary>
+    private static int CachedFiles(string cache) =>
+        Directory.Exists(cache) ? Directory.EnumerateFiles(cache, "*.parquet", SearchOption.AllDirectories).Count() : 0;
+
+    private DuckDbEventStore Open(long cacheBytes = ArchiveOptions.DefaultCacheBytes, long? maxQueryBytes = null)
     {
         var store = DuckDbEventStore.Open(_dataPath);
-        store.UseArchive(_archive, Prefix, cacheBytes);
+        store.UseArchive(_archive, Prefix, cacheBytes, maxQueryBytes);
         return store;
     }
 
@@ -531,6 +724,9 @@ public sealed class ArchiveServerTests
     [InlineData("Interval", "00:00:00", "Storage:Archive:Interval must be positive.")]
     [InlineData("CacheBytes", "-1", "Storage:Archive:CacheBytes can't be negative.")]
     [InlineData("ServiceUrl", "ftp://storage.internal", "Storage:Archive:ServiceUrl must be an http or https URL.")]
+    [InlineData("ServiceUrl", "https://key:secret@storage.internal:9000", "Storage:Archive:ServiceUrl must not hold a user name or password")]
+    [InlineData("ServiceUrl", "https://@storage.internal", "Storage:Archive:ServiceUrl must not hold a user name or password")]
+    [InlineData("MaxQueryBytes", "0", "Storage:Archive:MaxQueryBytes must be positive")]
     [InlineData("AccessKeyId", "key", "Storage:Archive:AccessKeyId and SecretAccessKey go together.")]
     public void Invalid_settings_stop_the_server(string key, string value, string message)
     {
@@ -555,6 +751,50 @@ public sealed class ArchiveServerTests
         var result = new TellTail.Server.ArchiveOptionsValidator().Validate(null, options);
 
         Assert.Contains("ClickHouse's own tiered storage", result.FailureMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void After_a_cutover_switched_to_ClickHouse_archiving_is_refused_too()
+    {
+        // Storage:Provider unset (Embedded by default), but a cutover made the server run on ClickHouse.
+        var options = new StorageOptions { Archive = { Enabled = true, Bucket = "b" } };
+
+        var result = new TellTail.Server.ArchiveOptionsValidator(StorageOptions.ClickHouseProvider).Validate(null, options);
+
+        Assert.True(result.Failed);
+        Assert.Contains("switched by a migration's cutover", result.FailureMessage, StringComparison.Ordinal);
+        Assert.False(new TellTail.Server.ArchiveOptionsValidator(StorageOptions.EmbeddedProvider).Validate(null, options).Failed);
+    }
+
+    [Fact]
+    public async Task A_page_needing_more_archived_data_than_allowed_says_so()
+    {
+        var archive = new FakeSegmentArchive();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["Storage:Archive:Enabled"] = "true",
+                ["Storage:Archive:Bucket"] = "bucket",
+                ["Storage:Archive:After"] = "2.00:00:00",
+                ["Storage:Archive:MaxQueryBytes"] = "1",
+            },
+            s => s.AddSingleton<ISegmentArchive>(archive));
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var old = DateTimeOffset.UtcNow.AddDays(-10);
+        await store.AppendAsync(
+            [new LogEvent { Id = Guid.CreateVersion7(), Timestamp = old, IngestedAt = old, Level = LogLevels.Warning, MessageTemplate = "Disk low", Message = "Disk low", TemplateHash = 7, Service = "db" }],
+            Ct);
+        await store.SealAsync(Ct);
+        await server.Services.GetRequiredService<TellTail.Server.SegmentArchiver>().RunAsync(Ct);
+
+        var response = await client.GetAsync("/api/events", Ct);
+
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Ct)).RootElement;
+        Assert.Equal("range_too_large", problem.GetProperty("code").GetString());
+        Assert.Contains("Storage:Archive:MaxQueryBytes", problem.GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.Equal(0, archive.Downloads);
     }
 
     [Fact]

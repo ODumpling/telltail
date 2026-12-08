@@ -123,6 +123,9 @@ internal sealed class TokenBloom
     /// <summary><c>false</c> when <paramref name="key"/> (added by its <see cref="KeyHash"/>) is not in the filter.</summary>
     public bool MayContainKey(string key) => MayContainHash(KeyHash(key));
 
+    /// <summary><see cref="MayContainKey"/> for a key already hashed (<see cref="KeyHash"/>), to test many keys against many filters.</summary>
+    public bool MayContainKeyHash(ulong keyHash) => MayContainHash(keyHash);
+
     /// <summary>
     /// <c>false</c> only when no event the filter matches can be in the segment, judged by its <c>@Message ci_contains</c>
     /// terms; <paramref name="lowered"/> maps each term to its DuckDB lower-case.

@@ -24,10 +24,11 @@ public sealed class FakeSegmentArchive : ISegmentArchive
     /// <summary>When set, uploads store this many bytes fewer than the file has (a damaged upload).</summary>
     public int Truncate { get; set; }
 
-    public Task UploadAsync(string key, string localPath, CancellationToken cancellationToken)
+    public Task UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var bytes = File.ReadAllBytes(localPath);
+        Assert.Equal(System.Security.Cryptography.MD5.HashData(bytes), md5);
         Objects[key] = bytes[..Math.Max(0, bytes.Length - Truncate)];
         Interlocked.Increment(ref _uploads);
         return Task.CompletedTask;

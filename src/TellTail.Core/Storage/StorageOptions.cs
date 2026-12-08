@@ -84,6 +84,13 @@ public sealed class ArchiveOptions
     /// least recently used dropped first (segments a running query reads stay, even past it). Emptied at startup.
     /// </summary>
     public long CacheBytes { get; set; } = DefaultCacheBytes;
+
+    /// <summary>
+    /// Most bytes of archived segments one query may read (downloaded, or found in the cache); a query that needs more
+    /// fails at once (a 400 saying so) rather than downloading it all. Unset: <see cref="CacheBytes"/>. Per-filter
+    /// retention isn't limited by it: it works through archived segments in batches that fit in the cache.
+    /// </summary>
+    public long? MaxQueryBytes { get; set; }
 }
 
 /// <summary>Seal triggers: whichever fires first seals the whole hot table.</summary>

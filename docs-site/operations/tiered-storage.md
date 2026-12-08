@@ -2,7 +2,7 @@
 
 Keeping months of logs on the server's own disk gets expensive. With tiered storage, the embedded store moves sealed Parquet segments older than a few days to a bucket of an S3-compatible object store (AWS S3, MinIO, Ceph, Cloudflare R2, Backblaze B2 and the like) and reads them from there when a query needs them. Recent data stays on local disk, where it is fastest; old data costs what object storage costs.
 
-This is for the **embedded store** (single node, `Storage:Provider=Embedded`). On ClickHouse, use ClickHouse's own tiered storage instead: a storage policy with an S3 disk and a `TTL ... TO VOLUME` move. The server refuses to start with `Storage:Archive:Enabled=true` on ClickHouse.
+This is for the **embedded store** (single node, `Storage:Provider=Embedded`). On ClickHouse, use ClickHouse's own tiered storage instead: a storage policy with an S3 disk and a `TTL ... TO VOLUME` move. The server refuses to start with `Storage:Archive:Enabled=true` on ClickHouse, whether `Storage:Provider` says ClickHouse or a [migration's cutover](/operations/migration) switched the server to it with `Storage:Provider` unset.
 
 ## Turning it on
 
@@ -30,7 +30,7 @@ Storage__Archive__AccessKeyId=...
 Storage__Archive__SecretAccessKey=...
 ```
 
-Without `AccessKeyId` and `SecretAccessKey`, the usual sources are used: environment variables (`AWS_ACCESS_KEY_ID`, ...), the shared profile, or the instance or pod role (IAM roles for service accounts, EC2 instance profiles). The credentials need `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the prefix (plus `s3:GetObject` for the size check, which is a `HEAD` request). Give TellTail a bucket, or a prefix, of its own: it never lists the bucket, but it deletes the objects it wrote.
+Credentials don't go in `ServiceUrl` (`https://key:secret@host`): the server refuses to start with a user name or password there, since the URL can end up in logs. Without `AccessKeyId` and `SecretAccessKey`, the usual sources are used: environment variables (`AWS_ACCESS_KEY_ID`, ...), the shared profile, or the instance or pod role (IAM roles for service accounts, EC2 instance profiles). The credentials need `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the prefix (plus `s3:GetObject` for the size check, which is a `HEAD` request). Give TellTail a bucket, or a prefix, of its own: it never lists the bucket, but it deletes the objects it wrote.
 
 All settings are in the [configuration reference](/reference/configuration#storage). On Kubernetes, the Helm chart's `archive` values set them (single mode only), with the credentials from a Secret (`archive.existingSecret`, keys `access-key-id` and `secret-access-key`).
 
@@ -42,7 +42,7 @@ A segment is archived once its **newest** row is older than `Storage:Archive:Aft
 
 1. it records that an upload is under way (so an interrupted pass is cleaned up),
 2. uploads the segment (the upload carries its MD5 checksum, so the service refuses a body damaged on the way) and checks the object's size against the catalog's,
-3. switches the segment's catalog entry to the object, in one transaction,
+3. switches the segment's catalog entry to the object, in one transaction, recording its MD5 (unless a migration to ClickHouse started or retention was paused during the upload: then the segment stays local and the next pass deletes the upload),
 4. deletes the local file once no query that started before the switch still reads it.
 
 Whatever happens in between (a crash, a restart, the network failing), each segment is either local or archived, never neither or both: a pass stopped before step 3 leaves the segment local, and the next pass deletes the partial upload first; one stopped after it leaves a local file that the next startup deletes. Nothing is lost or read twice.
@@ -58,13 +58,17 @@ Searches, aggregates, error groups, traces, metrics and profiles read archived s
 - **Only what a query needs is downloaded.** Segments outside its time range aren't; nor are segments the text filter rules out (`'timeout'`, `@Message ci_contains ...`), event lookups by id (opening an event) other than the one holding it, or trace lookups other than those holding the trace. A search newest-first stops downloading once its page is full, as it stops reading local segments.
 - **The cache** holds at most `Storage:Archive:CacheBytes` (10 GiB by default); once over, the least recently used segments are deleted. Segments a running query reads stay until it ends, so one query over more archived data than the cache holds still runs, and the cache is back within its size afterwards. Concurrent queries needing the same segment share one download. The cache is emptied at startup.
 - **Limits and cancellation apply.** Downloads count toward the query's time (`Query:Timeout`), and a cancelled or timed-out query stops its downloads (one another query also waits for carries on).
-- **The first query over an archived range is slower** (each segment is downloaded once), and a query over a long archived range downloads all of it. Narrow the time range or add a text filter on old data. Size the cache to the archived range people query most.
+- **The first query over an archived range is slower** (each segment is downloaded once). Narrow the time range or add a text filter on old data. Size the cache to the archived range people query most.
+- **One query reads at most `Storage:Archive:MaxQueryBytes`** of archived segments (by default `CacheBytes`), whether it downloads them or finds them in the cache. A query that would need more is refused before it downloads anything: a `400` (`range_too_large`) the pages show as "The query needs 14.2 GiB of segments archived in object storage, more than one query may read (10 GiB, Storage:Archive:MaxQueryBytes). Pick a shorter time range." Searches newest-first stop at a full page, so they rarely reach it; the pages that read their whole time range do, when it reaches far into archived data: **Errors** (error groups), the **service map**, **service performance** (services, operations, latency), **What fills the store** under **Settings › Storage**, **metrics** charts, **profiles**, aggregate queries (`select ... group by`) and dashboards built on them. Pick a shorter range there, or raise the limit (the disk it can take is below).
+- **Disk:** the cache holds up to `CacheBytes`, and each running query can pin up to `MaxQueryBytes` past it until it ends, so leave room for `CacheBytes` plus `MaxQueryBytes` for each query over archived data you expect at once.
 
-A download that fails, or whose size doesn't match the catalog's, fails the query (a later query tries again).
+A download that fails, whose size doesn't match the catalog's, or whose MD5 doesn't match the one recorded when it was uploaded, fails the query (a later query tries again) and is never read: a damaged object fails with an error naming its key (restore it from a bucket version or replica). Segments archived before MD5s were recorded are checked by size only.
 
 ## Retention
 
 [Retention](/operations/retention) applies to archived segments as to local ones. A segment past its retention is removed from the catalog first; its object is deleted by the next archive pass, once no query still reads it. Per-filter rules rewrite an archived segment holding events they expired: it is downloaded, written again without those events as a new local segment (archived again later), and its old object deleted. Each archived segment remembers when the rules last found nothing to remove in it, so a pass downloads only segments where rows have aged past a rule since; adding or changing a rule makes the next pass check every archived event segment once. An event segment holding events a rule has already expired is archived only after retention has rewritten it.
+
+That check downloads archived segments in batches that fit in `Storage:Archive:CacheBytes` (a segment bigger than that alone), each released before the next is downloaded and recorded as checked as it goes, so a stopped pass picks up where it left off. So a rules change needs about `CacheBytes` of free disk for downloads (more only for a segment bigger than it), plus room for the local segments rewritten without the expired events, whatever the archive holds. Between batches the pass lets other jobs run: archiving, compaction, and the pause a [cutover](/operations/migration) asks for, which stops the pass after its current batch. `MaxQueryBytes` doesn't apply to retention.
 
 Deletes need the bucket: keep `Storage:Archive:Bucket` (and the credentials) set while any segment is archived, even with `Enabled=false`. With it set but `Enabled=false`, nothing new is archived, archived segments stay readable, and retention still deletes their objects. Without it, the server logs a warning at startup, and queries over archived segments fail.
 
@@ -88,4 +92,4 @@ Deletes need the bucket: keep `Storage:Archive:Bucket` (and the credentials) set
 - **Don't change the bucket** while segments are archived: the catalog keeps each object's key, but not the bucket. Changing `Prefix` only affects segments archived from then on.
 - A segment is uploaded in one request, so at most 5 GiB (compaction keeps segments far smaller).
 - The [ClickHouse migration](/operations/migration) copies local segment files only, so it refuses to start (and to cut over) while any segment is archived.
-- [Backups](/operations/backup) cover the metadata database, not segments; the archived objects are only as durable as the bucket (turn on its versioning or replication if they must survive deletion there).
+- [Backups](/operations/backup) cover the metadata database, not segments; the archived objects are only as durable as the bucket. Turn on its versioning (or replication): it also lets you restore objects that retention deleted after a data folder backup you restore was taken, whose catalog still points at them.

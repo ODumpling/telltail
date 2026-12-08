@@ -414,7 +414,14 @@ public sealed class ArchivedEmbeddedBackend : EmbeddedBackend
 
     protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
         base.CreateServer(
-            new Dictionary<string, string>(settings) { ["Storage:Archive:Bucket"] = "conformance", ["Storage:Archive:CacheBytes"] = "1" },
+            new Dictionary<string, string>(settings)
+            {
+                ["Storage:Archive:Bucket"] = "conformance",
+                ["Storage:Archive:CacheBytes"] = "1",
+
+                // Queries read past the tiny cache (MaxQueryBytes defaults to CacheBytes).
+                ["Storage:Archive:MaxQueryBytes"] = long.MaxValue.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            },
             s =>
             {
                 s.AddSingleton<ISegmentArchive>(new FakeSegmentArchive());

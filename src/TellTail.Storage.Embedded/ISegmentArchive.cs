@@ -8,9 +8,10 @@ public interface ISegmentArchive
 {
     /// <summary>
     /// Stores the file at <paramref name="localPath"/> as <paramref name="key"/>, replacing any object there. The upload is
-    /// checked in transit (the service refuses a body that doesn't match its checksum).
+    /// checked in transit: the service refuses a body that doesn't match <paramref name="md5"/>, the file's MD5 (which
+    /// the store also keeps, and checks each download against).
     /// </summary>
-    Task UploadAsync(string key, string localPath, CancellationToken cancellationToken);
+    Task UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken);
 
     /// <summary>The object's size in bytes, or <c>null</c> when there is none.</summary>
     Task<long?> GetSizeAsync(string key, CancellationToken cancellationToken);

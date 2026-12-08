@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using DuckDB.NET.Data;
+using TellTail.Core.Events;
 using TellTail.Core.Storage;
 
 namespace TellTail.Storage.Embedded;
@@ -20,15 +21,18 @@ namespace TellTail.Storage.Embedded;
 //
 // Archiving one segment, under the maintenance lock (no retention or compaction pass runs meanwhile):
 //   1. an intent row in `archive_deletes` for its key (committed);
-//   2. upload, then check the object's size against the catalog's;
-//   3. the swap: under the seal lock, one transaction sets `archive_key` and deletes the intent row;
+//   2. upload (with the file's MD5, which the service checks), then check the object's size against the catalog's;
+//   3. the swap: under the seal lock, checking again that no migration has started and retention isn't paused, one
+//      transaction sets `archive_key` (and `archive_md5`, which every download is checked against) and deletes the
+//      intent row;
 //   4. the local file is retired (SegmentFileReaper): deleted once no query that may have listed it as local runs.
 // Crash before 3 commits: the segment is still local and cataloged so, and the intent row makes the next pass delete
 // whatever was uploaded. Crash after: the local file is no longer cataloged as such, so the next Open deletes it. A
 // segment is in neither state twice, so no row is lost or read twice.
 //
 // Reads: a query enters (EnterQuery) before it reads the catalog; segments it lists as archived are downloaded into the
-// cache and pinned until it exits. `_archived` (path → key) is how a read knows a segment is archived: a path is added
+// cache and pinned until it exits, at most MaxQueryBytes of them per query (ArchivedDataLimitException past it, before
+// anything more is downloaded; maintenance passes bound their own downloads instead). `_archived` (path → key) is how a read knows a segment is archived: a path is added
 // before its swap commits (a query listing it as local but finding it archived reads the object, uploaded and checked
 // already) and removed only once no query that may have listed it is still running (the reaper), so a query always finds
 // either its local file or its object.
@@ -42,17 +46,21 @@ public sealed partial class DuckDbEventStore
     private const string ArchiveSchema =
         """
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS archive_key VARCHAR;
+        ALTER TABLE segments ADD COLUMN IF NOT EXISTS archive_md5 VARCHAR;
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS expiry_checked_at TIMESTAMPTZ;
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS expiry_policy VARCHAR;
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS min_id UUID;
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS max_id UUID;
         ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS archive_key VARCHAR;
+        ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS archive_md5 VARCHAR;
         ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS expiry_checked_at TIMESTAMPTZ;
         ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS expiry_policy VARCHAR;
         ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS archive_key VARCHAR;
+        ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS archive_md5 VARCHAR;
         ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS expiry_checked_at TIMESTAMPTZ;
         ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS expiry_policy VARCHAR;
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS archive_key VARCHAR;
+        ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS archive_md5 VARCHAR;
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS expiry_checked_at TIMESTAMPTZ;
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS expiry_policy VARCHAR;
         CREATE TABLE IF NOT EXISTS archive_deletes (
@@ -69,6 +77,7 @@ public sealed partial class DuckDbEventStore
     private readonly AsyncLocal<QueryLease?> _query = new();
     private ArchiveCache? _archiveCache;
     private string _archivePrefix = "";
+    private long? _maxQueryBytes;
 
     /// <summary>Segments (all signals) in object storage now, and their bytes.</summary>
     public (int Segments, long Bytes) ArchivedTotals
@@ -91,9 +100,11 @@ public sealed partial class DuckDbEventStore
     /// <summary>
     /// Reads archived segments from <paramref name="archive"/> (keys starting with <paramref name="prefix"/>), keeping
     /// downloads in <c>&lt;data&gt;/archive-cache</c> (emptied now) up to <paramref name="cacheBytes"/>; needed for
-    /// <see cref="ArchiveAsync"/>. Call once, right after <see cref="Open"/>.
+    /// <see cref="ArchiveAsync"/>. One query reads at most <paramref name="maxQueryBytes"/> of archived segments
+    /// (<c>null</c>: <paramref name="cacheBytes"/>), else it fails with <see cref="ArchivedDataLimitException"/>. Call
+    /// once, right after <see cref="Open"/>.
     /// </summary>
-    public void UseArchive(ISegmentArchive archive, string? prefix, long cacheBytes)
+    public void UseArchive(ISegmentArchive archive, string? prefix, long cacheBytes, long? maxQueryBytes = null)
     {
         ArgumentNullException.ThrowIfNull(archive);
         if (_archiveCache is not null)
@@ -102,6 +113,7 @@ public sealed partial class DuckDbEventStore
         }
 
         _archivePrefix = NormalizePrefix(prefix);
+        _maxQueryBytes = maxQueryBytes ?? Math.Max(0, cacheBytes);
         _archiveCache = new ArchiveCache(Path.Combine(_dataPath, Embedded.ArchiveCache.FolderName), cacheBytes, archive);
     }
 
@@ -120,10 +132,19 @@ public sealed partial class DuckDbEventStore
     /// Stops early (<see cref="ArchiveResult.Paused"/>) while rewrites aren't allowed or retention is paused (a migration
     /// copies segments).
     /// </summary>
-    public async Task<ArchiveResult> ArchiveAsync(DateTimeOffset before, RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
+    public Task<ArchiveResult> ArchiveAsync(DateTimeOffset before, RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default) =>
+        ArchiveAsync(before, policy, now, counted: null, cancellationToken);
+
+    /// <summary>
+    /// <see cref="ArchiveAsync(DateTimeOffset, RetentionPolicy, DateTimeOffset, CancellationToken)"/>, calling
+    /// <paramref name="counted"/> with each segment archived and each object deleted as it happens (so a pass that fails
+    /// part-way still counts what it did).
+    /// </summary>
+    public async Task<ArchiveResult> ArchiveAsync(
+        DateTimeOffset before, RetentionPolicy policy, DateTimeOffset now, Action<ArchiveResult>? counted, CancellationToken cancellationToken = default)
     {
         var cache = _archiveCache ?? throw new InvalidOperationException("The store has no archive (UseArchive).");
-        var result = ArchiveResult.None with { ObjectsDeleted = await DeleteArchivedObjectsAsync(cancellationToken) };
+        var result = ArchiveResult.None with { ObjectsDeleted = await DeleteArchivedObjectsAsync(counted, cancellationToken) };
         foreach (var signal in Signals)
         {
             List<SegmentInfo> candidates;
@@ -143,6 +164,7 @@ public sealed partial class DuckDbEventStore
                         return result with { Paused = true };
                     case true:
                         result = result with { SegmentsArchived = result.SegmentsArchived + 1, BytesArchived = result.BytesArchived + segment.Bytes };
+                        counted?.Invoke(ArchiveResult.None with { SegmentsArchived = 1, BytesArchived = segment.Bytes });
                         break;
                     default:
                         result = result with { SegmentsSkipped = result.SegmentsSkipped + 1 };
@@ -159,7 +181,7 @@ public sealed partial class DuckDbEventStore
     /// longer in <see cref="_archived"/>), and their rows.
     /// </summary>
     /// <returns>The number of objects deleted.</returns>
-    private async Task<int> DeleteArchivedObjectsAsync(CancellationToken cancellationToken)
+    private async Task<int> DeleteArchivedObjectsAsync(Action<ArchiveResult>? counted, CancellationToken cancellationToken)
     {
         var archive = _archiveCache!.Archive;
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -184,6 +206,7 @@ public sealed partial class DuckDbEventStore
             delete.Parameters.Add(new DuckDBParameter("key", key));
             await delete.ExecuteNonQueryAsync(cancellationToken);
             deleted++;
+            counted?.Invoke(ArchiveResult.None with { ObjectsDeleted = 1 });
         }
 
         return deleted;
@@ -254,36 +277,41 @@ public sealed partial class DuckDbEventStore
                 throw new SegmentArchiveException($"The segment {current.Path} has {length} bytes; the catalog says {current.Bytes}.");
             }
 
-            // Events per-filter retention has expired: the next retention pass rewrites the segment (archived later), so a
-            // segment is only archived once no rule has anything to remove from it as of now.
+            // Event segments: one scan reads the id range (kept local, so lookups by event id skip the segment without
+            // downloading it) and whether it holds events per-filter retention has expired. Those stay local: the next
+            // retention pass rewrites the segment (archived later), so a segment is only archived once no rule has
+            // anything to remove from it as of now.
             string? expiryPolicy = null;
-            if (signal == EventSignal && policy.EventRules.Count > 0)
+            Guid? minId = null, maxId = null;
+            if (signal == EventSignal)
             {
-                var expiry = Expiry.For(signal, policy, now)!;
-                if (await HoldsExpiredAsync(connection, signal, file, current.Format, expiry, cancellationToken))
+                var expiry = policy.EventRules.Count > 0 ? Expiry.For(signal, policy, now) : null;
+                (minId, maxId, var holdsExpired) = await ScanEventSegmentAsync(connection, file, current.Format, expiry, cancellationToken);
+                if (holdsExpired)
                 {
                     return false;
                 }
 
-                expiryPolicy = ExpiryFingerprint(policy);
-            }
-
-            // Kept local so lookups by event id or trace id skip the segment without downloading it.
-            Guid? minId = null, maxId = null;
-            if (signal == EventSignal)
-            {
-                (minId, maxId) = await IdRangeAsync(connection, file, cancellationToken);
+                expiryPolicy = expiry is null ? null : ExpiryFingerprint(policy);
             }
             else if (signal == SpanSignal && current.Bloom is null)
             {
+                // Kept local so trace lookups skip the segment without downloading it.
                 sidecar = await WriteTraceBloomAsync(connection, current.Path, cancellationToken);
             }
 
             var key = _archivePrefix + current.Path;
             await RecordArchiveDeletesAsync(connection, [key], now, cancellationToken);
 
+            // Sent with the upload (the service checks the body against it) and kept in the catalog (each download is).
+            byte[] md5;
+            await using (var read = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous))
+            {
+                md5 = await MD5.HashDataAsync(read, cancellationToken);
+            }
+
             ArchiveStep?.Invoke("uploading");
-            await archive.UploadAsync(key, file, cancellationToken);
+            await archive.UploadAsync(key, file, md5, cancellationToken);
             var size = await archive.GetSizeAsync(key, cancellationToken);
             if (size != current.Bytes)
             {
@@ -294,19 +322,28 @@ public sealed partial class DuckDbEventStore
             ArchiveStep?.Invoke("uploaded");
 
             // Before the swap commits: a query that listed it as local and finds it here reads the object (in place, checked).
-            _archived[current.Path] = new ArchivedSegment(key, current.Bytes);
+            var md5Hex = Convert.ToHexStringLower(md5);
+            _archived[current.Path] = new ArchivedSegment(key, current.Bytes, md5Hex);
             added = current.Path;
             await _sealLock.WaitAsync(cancellationToken);
             try
             {
+                // Checked again: a migration may have started (or a cutover paused retention) during the upload. Its
+                // snapshot must hold local segments only. The intent row stays, so the next pass deletes the object.
+                if (!RewritesAllowed() || Volatile.Read(ref _retentionPauses) > 0)
+                {
+                    return null;
+                }
+
                 await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
                 await using (var swap = connection.CreateCommand())
                 {
                     swap.CommandText =
-                        $"UPDATE {signal.Catalog} SET archive_key = $key, bloom = coalesce(bloom, $bloom), expiry_checked_at = $checked_at, expiry_policy = $policy"
+                        $"UPDATE {signal.Catalog} SET archive_key = $key, archive_md5 = $md5, bloom = coalesce(bloom, $bloom), expiry_checked_at = $checked_at, expiry_policy = $policy"
                         + (signal == EventSignal ? ", min_id = $min_id, max_id = $max_id" : "")
                         + " WHERE id = $id AND archive_key IS NULL RETURNING id";
                     swap.Parameters.Add(new DuckDBParameter("key", key));
+                    swap.Parameters.Add(new DuckDBParameter("md5", md5Hex));
                     swap.Parameters.Add(new DuckDBParameter("bloom", (object?)sidecar ?? DBNull.Value));
                     swap.Parameters.Add(new DuckDBParameter("checked_at", expiryPolicy is null ? DBNull.Value : now));
                     swap.Parameters.Add(new DuckDBParameter("policy", (object?)expiryPolicy ?? DBNull.Value));
@@ -332,7 +369,11 @@ public sealed partial class DuckDbEventStore
                     await done.ExecuteNonQueryAsync(cancellationToken);
                 }
 
-                // Past this point the outcome is DuckDB's: the path stays in _archived either way (harmless if it rolled back).
+                // Set before CommitAsync, not after: once it is called the outcome is DuckDB's. Had it committed (even if
+                // CommitAsync then threw), the finally below removing the path from _archived would leave queries unable
+                // to find the segment, whose local file is no longer cataloged. Left in _archived after a rollback is
+                // harmless: the segment is still local, and a query finding it there reads the object, uploaded and
+                // checked already.
                 committed = true;
                 await transaction.CommitAsync(CancellationToken.None);
             }
@@ -364,27 +405,24 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    /// <summary>Whether the segment file holds a row <paramref name="expiry"/> matches.</summary>
-    private async Task<bool> HoldsExpiredAsync(
-        DuckDBConnection connection, Signal signal, string file, int format, Expiry expiry, CancellationToken cancellationToken)
+    /// <summary>
+    /// One scan of an event segment file: its id range, and whether it holds a row <paramref name="expiry"/> matches
+    /// (<c>false</c> without one).
+    /// </summary>
+    private async Task<(Guid? Min, Guid? Max, bool HoldsExpired)> ScanEventSegmentAsync(
+        DuckDBConnection connection, string file, int format, Expiry? expiry, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT EXISTS (SELECT 1 FROM {SegmentRows(signal, [(file, format)])} AS s WHERE {expiry.Sql})";
-        foreach (var parameter in expiry.Parameters)
+        command.CommandText =
+            $"SELECT min(id), max(id), coalesce(bool_or({expiry?.Sql ?? "false"}), false) FROM {SegmentRows(EventSignal, [(file, format)])} AS s";
+        foreach (var parameter in expiry?.Parameters ?? [])
         {
             command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
         }
 
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
-    }
-
-    private static async Task<(Guid? Min, Guid? Max)> IdRangeAsync(DuckDBConnection connection, string file, CancellationToken cancellationToken)
-    {
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT min(id), max(id) FROM read_parquet({Literal(file)})";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        return (reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1));
+        return (reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.GetBoolean(2));
     }
 
     /// <summary>Writes the trace id filter of the span segment at <paramref name="relativePath"/> (its sidecar), returning its path.</summary>
@@ -477,11 +515,11 @@ public sealed partial class DuckDbEventStore
         using var command = _keepAlive.CreateCommand();
         foreach (var signal in Signals)
         {
-            command.CommandText = $"SELECT path, archive_key, bytes FROM {signal.Catalog} WHERE archive_key IS NOT NULL";
+            command.CommandText = $"SELECT path, archive_key, bytes, archive_md5 FROM {signal.Catalog} WHERE archive_key IS NOT NULL";
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
-                _archived[reader.GetString(0)] = new ArchivedSegment(reader.GetString(1), reader.GetInt64(2));
+                _archived[reader.GetString(0)] = new ArchivedSegment(reader.GetString(1), reader.GetInt64(2), GetNullableString(reader, 3));
             }
         }
     }
@@ -497,9 +535,16 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Registers a query (see <see cref="SegmentFileReaper"/>): segment files it lists stay until it is disposed, and so
-    /// do archived segments it downloads (<see cref="ReadPathsAsync"/>). Dispose it in the method that entered it.
+    /// do archived segments it downloads (<see cref="ReadPathsAsync"/>), at most <c>MaxQueryBytes</c> of them. Dispose
+    /// it in the method that entered it.
     /// </summary>
-    private QueryLease EnterQuery() => new(this);
+    private QueryLease EnterQuery() => new(this, _maxQueryBytes);
+
+    /// <summary>
+    /// <see cref="EnterQuery"/> for a maintenance pass (retention), which bounds its own downloads (batches that fit in
+    /// the cache) rather than failing past the per-query limit.
+    /// </summary>
+    private QueryLease EnterMaintenance() => new(this, limit: null);
 
     /// <summary><paramref name="segments"/> with each path made the full path of a file to read (archived ones downloaded).</summary>
     private async Task<List<SegmentFile>> FetchAsync(IReadOnlyList<SegmentFile> segments, CancellationToken cancellationToken)
@@ -528,20 +573,23 @@ public sealed partial class DuckDbEventStore
         var lease = _query.Value ?? throw new InvalidOperationException("Archived segments are read inside a query (EnterQuery).");
         var cache = _archiveCache ?? throw new SegmentArchiveException(
             $"The segment {archived[0].Path} is archived in object storage, but no archive is configured (Storage:Archive:Bucket).");
+
+        // Before anything is downloaded: a query that would read too much fails at once, not after downloading most of it.
+        lease.Charge(archived.Select(a => a.Archived!));
         await Parallel.ForEachAsync(
             archived,
             new ParallelOptions { MaxDegreeOfParallelism = FetchParallelism, CancellationToken = cancellationToken },
             async (segment, token) =>
             {
-                var pin = await cache.AcquireAsync(segment.Archived!.Key, segment.Path, segment.Archived.Bytes, token);
+                var pin = await cache.AcquireAsync(segment.Archived!.Key, segment.Path, segment.Archived.Bytes, segment.Archived.Md5, token);
                 lease.Add(pin);
                 paths[segment.Index] = pin.Path;
             });
         return paths;
     }
 
-    /// <summary>An archived segment: its object key and size.</summary>
-    private sealed record ArchivedSegment(string Key, long Bytes);
+    /// <summary>An archived segment: its object key, size and MD5 (hex; <c>null</c> if archived before it was recorded).</summary>
+    private sealed record ArchivedSegment(string Key, long Bytes, string? Md5);
 
     /// <summary>A query's hold on segment files (<see cref="SegmentFileReaper"/>) and on archived segments it downloaded.</summary>
     private sealed class QueryLease : IDisposable
@@ -550,14 +598,36 @@ public sealed partial class DuckDbEventStore
         private readonly SegmentFileReaper.Reader _reader;
         private readonly QueryLease? _previous;
         private readonly List<ArchiveCache.Pin> _pins = [];
+        private readonly long? _limit;
+        private readonly HashSet<string> _charged = new(StringComparer.Ordinal);
+        private long _bytes;
         private bool _disposed;
 
-        public QueryLease(DuckDbEventStore store)
+        public QueryLease(DuckDbEventStore store, long? limit)
         {
             _store = store;
+            _limit = limit;
             _reader = store._reaper.Enter();
             _previous = store._query.Value;
             store._query.Value = this;
+        }
+
+        /// <summary>Counts <paramref name="segments"/> (each once per query) toward the archived bytes it reads.</summary>
+        /// <exception cref="ArchivedDataLimitException">That would be past the query's limit (nothing is counted).</exception>
+        public void Charge(IEnumerable<ArchivedSegment> segments)
+        {
+            lock (_pins)
+            {
+                var added = segments.Where(s => !_charged.Contains(s.Key)).DistinctBy(s => s.Key).ToList();
+                var total = _bytes + added.Sum(s => s.Bytes);
+                if (_limit is { } limit && total > limit)
+                {
+                    throw new ArchivedDataLimitException(total, limit);
+                }
+
+                _bytes = total;
+                _charged.UnionWith(added.Select(s => s.Key));
+            }
         }
 
         public void Add(ArchiveCache.Pin pin)
@@ -606,6 +676,19 @@ public sealed partial class DuckDbEventStore
 public sealed record ArchiveResult(int SegmentsArchived, long BytesArchived, int SegmentsSkipped, int ObjectsDeleted, bool Paused = false)
 {
     public static readonly ArchiveResult None = new(0, 0, 0, 0);
+}
+
+/// <summary>
+/// A query would read more archived data (<see cref="Bytes"/>) than one query may (<see cref="Limit"/>,
+/// <c>Storage:Archive:MaxQueryBytes</c>); what is past the limit isn't downloaded.
+/// </summary>
+public sealed class ArchivedDataLimitException(long bytes, long limit) : QueryTooLargeException(
+    $"The query needs {DescribeBytes(bytes)} of segments archived in object storage, more than one query may read "
+    + $"({DescribeBytes(limit)}, Storage:Archive:MaxQueryBytes). Pick a shorter time range.")
+{
+    public long Bytes { get; } = bytes;
+
+    public long Limit { get; } = limit;
 }
 
 /// <summary>The archive cache: bytes held now, and since startup lookups found (hits) or downloaded (misses), evictions, bytes downloaded and failed downloads.</summary>

@@ -264,6 +264,9 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         var where = conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions);
         var inRange = segments.Select(s => s.Path).ToHashSet(StringComparer.Ordinal);
         segments = await FetchAsync(segments, cancellationToken);
+
+        // The candidate trace ids, when read up front (below); else the query finds them itself.
+        List<string>? traceIds = null;
         if (allSegments.Count != inRange.Count)
         {
             // Segments outside the range only hold spans of the traces matching in it: archived ones whose trace id
@@ -272,7 +275,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             var sidecars = await ArchivedSidecarsAsync(connection, SpanSignal, cancellationToken);
             if (outside.Any(s => sidecars.ContainsKey(s.Path)))
             {
-                var traceIds = new List<string>();
+                traceIds = [];
                 await using (var candidates = connection.CreateCommand())
                 {
                     candidates.CommandText = $"SELECT DISTINCT trace_id FROM ({Source(SpanColumns, segments)}) {where}";
@@ -289,8 +292,10 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
                     }
                 }
 
+                // Hashed once, not once per sidecar; each sidecar stops at the first id it may hold.
+                var hashes = traceIds.Select(TokenBloom.KeyHash).ToArray();
                 outside = [.. outside.Where(s =>
-                    !sidecars.TryGetValue(s.Path, out var sidecar) || LoadBloom(sidecar) is not { } bloom || traceIds.Any(bloom.MayContainKey))];
+                    !sidecars.TryGetValue(s.Path, out var sidecar) || LoadBloom(sidecar) is not { } bloom || hashes.Any(bloom.MayContainKeyHash))];
             }
 
             allSegments = [.. segments, .. await FetchAsync(outside, cancellationToken)];
@@ -308,8 +313,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         command.CommandText =
             $"""
             WITH candidates AS (
-                SELECT DISTINCT trace_id FROM ({Source(SpanColumns, segments)})
-                {where}
+                {(traceIds is null ? $"SELECT DISTINCT trace_id FROM ({Source(SpanColumns, segments)}) {where}" : "SELECT unnest($candidates) AS trace_id")}
             )
             SELECT trace_id, start, duration_ns, root.name, root.service, spans, errors, has_root FROM (
                 SELECT trace_id,
@@ -334,6 +338,11 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             LIMIT $limit
             """;
         command.Parameters.Add(new DuckDBParameter("limit", search.Limit));
+        if (traceIds is not null)
+        {
+            command.Parameters.Add(new DuckDBParameter("candidates", traceIds));
+        }
+
         AddTimeParameters(command, search.From, search.To);
         foreach (var parameter in tql?.Parameters ?? [])
         {

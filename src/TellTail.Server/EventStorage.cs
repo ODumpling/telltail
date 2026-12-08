@@ -26,12 +26,14 @@ public static class EventStorage
     public static IHostApplicationBuilder AddEventStorage(this IHostApplicationBuilder builder)
     {
         builder.AddStorageOptions();
-        builder.Services.AddSingleton<IValidateOptions<StorageOptions>, ArchiveOptionsValidator>();
-        builder.Services.AddOptions<StorageOptions>().ValidateOnStart();
         builder.AddQueryLimits();
         var provider = builder.Configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.Provider)}"];
         var migration = provider is null ? ReadMigration(ResolveDataPath(builder)) : null;
         provider ??= migration?.Phase == EventMigrationPhase.CutOver ? StorageOptions.ClickHouseProvider : StorageOptions.EmbeddedProvider;
+
+        // Checked against the store actually used: after a cutover with Storage:Provider unset, that is ClickHouse.
+        builder.Services.AddSingleton<IValidateOptions<StorageOptions>>(new ArchiveOptionsValidator(provider));
+        builder.Services.AddOptions<StorageOptions>().ValidateOnStart();
         if (provider.Equals(StorageOptions.ClickHouseProvider, StringComparison.OrdinalIgnoreCase))
         {
             builder.AddClickHouseStorage(migration?.ConnectionString);

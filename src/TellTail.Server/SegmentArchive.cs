@@ -1,6 +1,5 @@
 using System.Diagnostics.Metrics;
 using System.Net;
-using System.Security.Cryptography;
 using Amazon;
 using Amazon.Runtime;
 using Amazon.S3;
@@ -38,21 +37,28 @@ public static class SegmentArchiving
         var options = services.GetRequiredService<IOptions<StorageOptions>>().Value.Archive;
         if (!string.IsNullOrWhiteSpace(options.Bucket))
         {
-            store.UseArchive(services.GetRequiredService<ISegmentArchive>(), options.Prefix, options.CacheBytes);
+            store.UseArchive(services.GetRequiredService<ISegmentArchive>(), options.Prefix, options.CacheBytes, options.MaxQueryBytes);
         }
     }
 }
 
-/// <summary>Checks <c>Storage:Archive</c> at startup.</summary>
-internal sealed class ArchiveOptionsValidator : IValidateOptions<StorageOptions>
+/// <summary>
+/// Checks <c>Storage:Archive</c> at startup, against the store the server actually runs on: <paramref name="resolvedProvider"/>
+/// (<c>Storage:Provider</c>, or ClickHouse after a migration's cutover with it unset), else <see cref="StorageOptions.Provider"/>.
+/// </summary>
+internal sealed class ArchiveOptionsValidator(string? resolvedProvider = null) : IValidateOptions<StorageOptions>
 {
     public ValidateOptionsResult Validate(string? name, StorageOptions options)
     {
         var archive = options.Archive;
         var errors = new List<string>();
-        if (archive.Enabled && !options.Provider.Equals(StorageOptions.EmbeddedProvider, StringComparison.OrdinalIgnoreCase))
+        var provider = resolvedProvider ?? options.Provider;
+        if (archive.Enabled && !provider.Equals(StorageOptions.EmbeddedProvider, StringComparison.OrdinalIgnoreCase))
         {
-            errors.Add("Storage:Archive is for the embedded store; with ClickHouse, use ClickHouse's own tiered storage (storage policies with an S3 disk).");
+            errors.Add(
+                "Storage:Archive is for the embedded store, and this server runs on ClickHouse"
+                + (options.Provider.Equals(provider, StringComparison.OrdinalIgnoreCase) ? "" : " (switched by a migration's cutover)")
+                + "; use ClickHouse's own tiered storage (storage policies with an S3 disk), and turn off Storage:Archive:Enabled.");
         }
 
         if (archive.Enabled && string.IsNullOrWhiteSpace(archive.Bucket))
@@ -75,10 +81,23 @@ internal sealed class ArchiveOptionsValidator : IValidateOptions<StorageOptions>
             errors.Add("Storage:Archive:CacheBytes can't be negative.");
         }
 
-        if (!string.IsNullOrWhiteSpace(archive.ServiceUrl)
-            && !(Uri.TryCreate(archive.ServiceUrl.Trim(), UriKind.Absolute, out var url) && (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps)))
+        if (archive.MaxQueryBytes is <= 0)
         {
-            errors.Add("Storage:Archive:ServiceUrl must be an http or https URL.");
+            errors.Add("Storage:Archive:MaxQueryBytes must be positive (unset: CacheBytes).");
+        }
+
+        if (!string.IsNullOrWhiteSpace(archive.ServiceUrl))
+        {
+            if (!(Uri.TryCreate(archive.ServiceUrl.Trim(), UriKind.Absolute, out var url) && (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps)))
+            {
+                errors.Add("Storage:Archive:ServiceUrl must be an http or https URL.");
+            }
+            else if (url.UserInfo.Length > 0 || Authority(archive.ServiceUrl.Trim()).Contains('@'))
+            {
+                // It would be logged with the URL (SDK errors name it): credentials go in AccessKeyId and SecretAccessKey.
+                // An empty user name (https://@host) leaves UserInfo empty: the authority as written is checked too.
+                errors.Add("Storage:Archive:ServiceUrl must not hold a user name or password; set AccessKeyId and SecretAccessKey.");
+            }
         }
 
         if (string.IsNullOrEmpty(archive.AccessKeyId) != string.IsNullOrEmpty(archive.SecretAccessKey))
@@ -87,6 +106,15 @@ internal sealed class ArchiveOptionsValidator : IValidateOptions<StorageOptions>
         }
 
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
+    }
+
+    /// <summary>The authority of an absolute URL as written: from after <c>://</c> to the first <c>/</c>, <c>\</c>, <c>?</c> or <c>#</c>.</summary>
+    private static ReadOnlySpan<char> Authority(string url)
+    {
+        var start = url.IndexOf("://", StringComparison.Ordinal);
+        var rest = start < 0 ? url.AsSpan() : url.AsSpan(start + 3);
+        var end = rest.IndexOfAny(['/', '\\', '?', '#']);
+        return end < 0 ? rest : rest[..end];
     }
 }
 
@@ -125,14 +153,8 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         _bucket = (options.Bucket ?? "").Trim();
     }
 
-    public async Task UploadAsync(string key, string localPath, CancellationToken cancellationToken)
+    public async Task UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
     {
-        byte[] md5;
-        await using (var file = File.OpenRead(localPath))
-        {
-            md5 = await MD5.HashDataAsync(file, cancellationToken);
-        }
-
         await _client.PutObjectAsync(
             new PutObjectRequest
             {
@@ -253,8 +275,8 @@ public sealed partial class SegmentArchiver(
         var now = time.GetUtcNow();
         // Disabled: deletes only (nothing is older than the earliest time).
         var before = archive.Enabled ? now - archive.After : DateTimeOffset.MinValue;
-        var result = await store.ArchiveAsync(before, RetentionRunner.ToPolicy(settings), now, cancellationToken);
-        metrics.Archived(result);
+        // Counted as it goes: a pass that fails part-way still counts the segments it archived and objects it deleted.
+        var result = await store.ArchiveAsync(before, RetentionRunner.ToPolicy(settings), now, metrics.Archived, cancellationToken);
         if (result.SegmentsArchived > 0 || result.ObjectsDeleted > 0)
         {
             LogArchived(result.SegmentsArchived, result.BytesArchived, result.ObjectsDeleted);
