@@ -43,10 +43,34 @@ public sealed record TemplateBundle(
 /// <param name="Group">Signals in one group are ORed when selected together; null: none.</param>
 public sealed record SignalTemplate(string Title, string Filter, string? Group = null);
 
-/// <summary>A dashboard and its panels, in order.</summary>
+/// <summary>A dashboard, its variables and its panels, in order.</summary>
 /// <param name="TimeRange"><c>5m</c>, <c>15m</c>, <c>1h</c>, <c>4h</c>, <c>24h</c>, <c>7d</c> or <c>30d</c>; null: all time.</param>
 /// <param name="RefreshInterval"><c>10s</c> … <c>1h</c>; null: only on demand.</param>
-public sealed record DashboardTemplate(string Title, string? TimeRange = null, string? RefreshInterval = null, IReadOnlyList<PanelTemplate>? Panels = null);
+/// <param name="Variables">Variables panel queries name as <c>{{name}}</c>; null: none (an import then removes the existing dashboard's).</param>
+public sealed record DashboardTemplate(
+    string Title,
+    string? TimeRange = null,
+    string? RefreshInterval = null,
+    IReadOnlyList<VariableTemplate>? Variables = null,
+    IReadOnlyList<PanelTemplate>? Panels = null);
+
+/// <summary>A dashboard variable.</summary>
+/// <param name="Kind"><c>text</c>, <c>list</c> or <c>query</c>.</param>
+/// <param name="Label">What its control is labelled; null: the name.</param>
+/// <param name="Options">A list's values, in order.</param>
+/// <param name="Query">A query variable's TQL: the values are its first column's.</param>
+/// <param name="Multi">List and query: more than one value can be picked.</param>
+/// <param name="IncludeAll">List and query: offer All (the comparisons on the variable left out).</param>
+/// <param name="Default">The value(s) chosen when a link has none; null: All, or the first value without All.</param>
+public sealed record VariableTemplate(
+    string Name,
+    string Kind,
+    string? Label = null,
+    IReadOnlyList<string>? Options = null,
+    string? Query = null,
+    bool? Multi = null,
+    bool? IncludeAll = null,
+    IReadOnlyList<string>? Default = null);
 
 /// <param name="Visualization"><c>chart</c>, <c>table</c>, <c>value</c>, <c>pie</c>, <c>bar</c>, <c>heatmap</c>, <c>gauge</c> or <c>map</c>.</param>
 /// <param name="Options">How the result is drawn; null: the defaults.</param>

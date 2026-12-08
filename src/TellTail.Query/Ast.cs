@@ -11,7 +11,11 @@ public readonly record struct TextSpan(int Start, int Length)
     public static TextSpan Between(TextSpan first, TextSpan last) => new(first.Start, last.End - first.Start);
 }
 
-/// <summary>A node of the typed TQL syntax tree. <see cref="object.ToString"/> prints it back as fully parenthesized TQL.</summary>
+/// <summary>
+/// A node of the typed TQL syntax tree. <see cref="object.ToString"/> prints it back as fully parenthesized TQL (result
+/// column names are this text, and alert groups are keyed by them, so it doesn't change);
+/// <see cref="OperandExtensions.ToQueryText"/> prints it to parse again (a run of and, or of or, in one pair).
+/// </summary>
 public abstract record TqlNode(TextSpan Span);
 
 /// <summary>A node that is true or false for an event; the root of every filter.</summary>
@@ -19,12 +23,78 @@ public abstract record Predicate(TextSpan Span) : TqlNode(Span);
 
 public sealed record AndPredicate(Predicate Left, Predicate Right, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"({Left} and {Right})";
+    // Set while printing with OperandExtensions.ToQueryText: runs of and (or of or) print flat.
+    [ThreadStatic]
+    internal static bool PrintingFlat;
+
+    public override string ToString() => PrintingFlat ? Run(this, and: true) : $"({Left} and {Right})";
+
+    // The run of and (or of or) from this one, its conditions in order in one pair of parentheses.
+    internal static string Run(Predicate predicate, bool and)
+    {
+        var terms = new List<Predicate>();
+        var pending = new Stack<Predicate>([predicate]);
+        while (pending.TryPop(out var next))
+        {
+            switch (next)
+            {
+                case AndPredicate a when and:
+                    pending.Push(a.Right);
+                    pending.Push(a.Left);
+                    break;
+                case OrPredicate o when !and:
+                    pending.Push(o.Right);
+                    pending.Push(o.Left);
+                    break;
+                case AllVariablePart part:
+                    // Printed as the side that runs, which joins this run when it is one of the same operator (else
+                    // it keeps its parentheses).
+                    pending.Push(part.Rest);
+                    break;
+                default:
+                    terms.Add(next);
+                    break;
+            }
+        }
+
+        return "(" + string.Join(and ? " and " : " or ", terms) + ")";
+    }
 }
 
 public sealed record OrPredicate(Predicate Left, Predicate Right, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"({Left} or {Right})";
+    public override string ToString() => AndPredicate.PrintingFlat ? AndPredicate.Run(this, and: false) : $"({Left} or {Right})";
+}
+
+/// <summary>
+/// A comparison on a dashboard variable set to All (see <see cref="QueryVariables"/>): no filter. The parser leaves it out
+/// of the query where it can, and keeps one only where it can't (the condition of an <c>if</c> that stays), where it is
+/// always true (<c>true</c> in SQL). It prints as written, with the variable (<c>(@Service = {{service}})</c>), so
+/// result columns and messages name it as the query does, and a query printed with one doesn't parse again without the
+/// variables (so it isn't offered to open elsewhere).
+/// </summary>
+/// <param name="Text">The comparison as printed, with the variable (and the and, or or not of such comparisons).</param>
+/// <param name="Shape">The comparison as it is with a value, to check it (in <c>having</c>, of aggregates only).</param>
+public sealed record AllVariableCondition(string Text, Predicate Shape, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => Text;
+}
+
+/// <summary>
+/// In the condition of an <c>if</c>: an and or or of conditions, one side only comparisons on a dashboard variable set to
+/// All (an <see cref="AllVariableCondition"/>). It is the other side, <see cref="Rest"/> (All is no filter, and
+/// <c>x or All</c> is <c>x</c>, see <see cref="QueryVariables"/>), but prints as written, with the variable
+/// (<c>((@Service = {{service}}) and (@Level = 'Error'))</c>), so <c>if</c>s that differ only in the variables they test
+/// are different result columns, and an <c>order by</c> key written as a group key matches it. Printed to parse again
+/// (<see cref="OperandExtensions.ToQueryText"/>) it is <see cref="Rest"/>, as it runs.
+/// </summary>
+/// <param name="Left">The left side, as written.</param>
+/// <param name="And">Joined with and (else or).</param>
+/// <param name="Right">The right side, as written.</param>
+/// <param name="Rest">The side that isn't left out: <paramref name="Left"/> or <paramref name="Right"/>.</param>
+public sealed record AllVariablePart(Predicate Left, bool And, Predicate Right, Predicate Rest, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => AndPredicate.PrintingFlat ? Rest.ToString()! : $"({Left} {(And ? "and" : "or")} {Right})";
 }
 
 public sealed record NotPredicate(Predicate Operand, TextSpan Span) : Predicate(Span)
@@ -628,6 +698,29 @@ public static class OperandExtensions
     {
         var text = operand.ToString()!;
         return operand is Arithmetic or Negation or Conditional || (operand is NowLiteral now && now.Offset != TimeSpan.Zero) ? text[1..^1] : text;
+    }
+
+    /// <summary>
+    /// The node (a query, a condition) printed to be parsed again: as <see cref="object.ToString"/>, but each run of and
+    /// (or of or) in one pair of parentheses, <c>(a and b and c)</c>, so a long run (or many ad-hoc filters) doesn't nest
+    /// past <see cref="TqlParser.MaxDepth"/>, and an <see cref="AllVariablePart"/> as the side that runs. Not for result
+    /// column names, which are <see cref="object.ToString"/>'s. An <see cref="AllVariableCondition"/> (the condition of
+    /// an <c>if</c> kept under All) still prints as written, with the variable, never flat: such a query doesn't parse
+    /// again without the variables.
+    /// </summary>
+    public static string ToQueryText(this TqlNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        var outer = AndPredicate.PrintingFlat;
+        AndPredicate.PrintingFlat = true;
+        try
+        {
+            return node.ToString()!;
+        }
+        finally
+        {
+            AndPredicate.PrintingFlat = outer;
+        }
     }
 }
 

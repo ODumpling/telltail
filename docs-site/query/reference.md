@@ -119,6 +119,28 @@ select count(*), avg($kb) group by $user
 - **Not everywhere:** span filters, ingest filters, event forwarding and retention rules can't use them (a definition change would quietly change what is dropped, sent or deleted), and a definition can't use another computed field.
 - An unknown name is an error, and so is a field whose stored definition no longer parses.
 
+### Dashboard variables
+
+`{{name}}` stands for the value(s) of a [dashboard variable](/features/dashboards-alerts#variables), chosen above the dashboard's panels. It goes after a comparison operator, `in` or `not in`, or a text operator:
+
+```tql
+select count(*) where @Service = {{service}} group by time(5m)
+select count(*) where @Service in {{service}} and @Environment = {{env}} group by @Level
+select count(*) where StatusCode >= {{min_status}} and @Message ci_contains {{search}}
+```
+
+- **Values, never query text.** Each value becomes a literal of the parsed query, sent to the store as a bound parameter like any value written in quotes: a value such as `x' or 1=1` is only ever compared as that text. Values are text; one that reads as a TQL number (`500`, `-1.5`) also compares as that number where the other side can hold one (an attribute, `@EventType`, arithmetic), and `true`/`false` also as a boolean where it can hold one: `StatusCode = {{status}}` with `500` is `StatusCode in [500, '500']`. An ordering (`<`, `>=`, ...) uses the number when the value reads as one.
+- **Several values:** `=` and `in` match any of them, `!=` and `not in` none of them, `like`, `ci_contains` and `matches` any of them. An ordering takes one value.
+- **All** (or no value) is no filter: every comparison on the variable is left out of the query, as if it weren't written, whatever its operator, so one dashboard can show every service or one. `@Service in {{service}} and @Level = 'Error'` is `@Level = 'Error'`, and so is `@Service in {{service}} or @Level = 'Error'`. Under `not` it stays left out: `not (@Service = {{service}})` and `@Service != {{service}}` are both no filter, and `not (@Service = {{service}} or @Level = 'Error')` is `not (@Level = 'Error')`, the same as `@Service != {{service}} and not @Level = 'Error'`. A `where` or `having` left with nothing has none.
+- **All inside `if`:** an `if ... then ... else` whose condition is left with nothing is always its `then` value: `sum(if @Service = {{service}} then Elapsed else 0)` is `sum(Elapsed + 0)` (`+ 0` keeps a text `Elapsed` out, as the `if` did), and `sum(if @Service = {{service}} then 1 else 0)` counts every event. Where the `then` value can't be written on its own (`sum(1)`, `group by 'a'`, `null`), the `if` stays, with a condition that is always true, named as written (the result column of `sum(if @Service = {{service}} then 1 else 0)` is `sum(if (@Service = {{service}}) then 1 else 0)`); such a query runs, but can't be opened in Events with the values written in (the panel offers no link). A condition only partly on the variable is the rest of it, but is named as written too: the columns of `sum(if @Service = {{service}} and @Level = 'Error' then 1 else 0)` and `sum(if @Environment = {{env}} and @Level = 'Error' then 1 else 0)` are two, as they are with values, and both count errors.
+- **Checked as with a value.** A comparison on an All variable is left out only if some value makes it one TQL takes: `@Timestamp like {{v}}`, `'abc' = {{v}}` or `having @Service = {{v}}` fail with any value, so they fail with All too, and saving a dashboard (which checks panel queries with every variable All) refuses them. In `order by`, a comparison may be part of a group key (`group by if @Level = {{v}} then 'hit' else 'miss' order by if @Level = {{v}} then 'hit' else 'miss'`); otherwise it is of aggregates only, as in `having`.
+- **Saving checks the starting values.** Saving also checks each panel query with the values the dashboard starts with, all together (the other variables All): each variable's default (all its values, for one that takes several), and, for a fixed list with neither a default nor All, its first option. So with `prod` as the default, or listed first in a list without All, `@Timestamp = {{v}}` is refused, whatever else is listed. A variable that starts on All (a text or query variable without a default, or a list with All and no default) is checked only with All, each comparison on its own: `@Timestamp = {{v}} and @Id = {{v}}` saves, though no one value suits both. What saving can't check fails when the panel runs, as a `400` the panel shows in place of its chart: another of a list's options, text typed in, the values a query variable loads (one with neither a default nor All starts on its first loaded value, which isn't checked), and values chosen that take the query past the size limit below.
+- **The query as run** is the query with the values written in, and it is what a panel opens in Events: it always parses again on its own, giving the same result. One that can't be (longer than a query can be, 4096 characters, or an `if` kept as above) can't be opened, so the panel offers no link. Result columns are named from it, so a column such as `sum(if (@Service = 'api') then Elapsed else 0)` changes name with the value (a chart's legend too).
+- **Size:** variables add at most 1024 values and 32768 characters to one query, counting each value every time the query uses its variable (a value that also compares as a number or boolean twice), and, for `like`, `ci_contains`, `matches` and comparisons that can't be one `in` list, the other side again for each value. A query past that is refused (`400`), before it runs.
+- **Numbers** are read as TQL reads them: `00012` is the number 12 (and matches 12), and a number too small for a double, such as `1e-400`, is 0 (each also compares as the text given where the other side can hold text).
+- **Names** are ASCII letters, digits and `_`, not starting with a digit, at most 64 characters, matched ignoring case (a query that names a variable `{{Env}}` prints it by its own name, `{{env}}`); spaces (not tabs or line breaks) inside the braces are allowed (`{{ service }}`). A variable stands on its own: not on the left of a comparison, in arithmetic, a function, a list (`in [...]`), `select` or `group by`.
+- **Dashboards only.** Panel queries and query variables can use them; searches, live tail, signals and alert rules can't (`{{name}}` there is an error), so a saved filter never depends on a value chosen in someone's browser. A dashboard's [ad-hoc filters](/features/dashboards-alerts#ad-hoc-filters) are bound the same way.
+
 ## Values
 
 | Literal | Examples |
@@ -486,6 +508,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | `time()` bucket width | 1s to 366d |
 | `now()` offset | 36525 days either way |
 | Values in one `in [...]` list | 256 |
+| Values of one dashboard variable (a query is given) | 100 |
 | Computed field definition | 1000 characters |
 | Computed fields | 100 |
 | Computed field definitions one query's references add (each reference counts its definition's length) | 4096 characters |

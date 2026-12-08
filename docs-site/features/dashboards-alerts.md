@@ -9,8 +9,9 @@ A dashboard is a grid of panels, each running one [aggregate query](/query/refer
 - **Auto-refresh**: off, `10s`, `30s`, `1m`, `5m`, `15m`, `30m` or `1h`.
 - Up to 50 panels per dashboard; panel queries up to 4000 characters.
 - **Download** on a panel saves its result as CSV or JSON ([formats](/query/#export)).
+- **Variables** and **filters** above the panels make one dashboard serve every service or environment: see [variables](#variables) and [ad-hoc filters](#ad-hoc-filters).
 - **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so. Signals filter events, so metric panels ignore them.
-- Click a panel's title or result to open its query in Events over the same time range and with the same signals. A metric panel opens in the [metrics explorer](/features/metrics) instead. From the keyboard, Tab reaches each panel's title and then its result, and Enter on either opens it. The result is described to screen readers by a short summary (its largest values, or its value) and a reminder that Enter opens it; how much of that is read out depends on the screen reader.
+- Click a panel's title or result to open its query in Events over the same time range and with the same signals (with the variables' values and the ad-hoc filters written into the query; a panel that uses them links once its query has run, and not when that query, with the values written in, can't be opened: longer than a query can be, or with an `if` that an All variable left with a condition that is always true). A metric panel opens in the [metrics explorer](/features/metrics) instead. From the keyboard, Tab reaches each panel's title and then its result, and Enter on either opens it. The result is described to screen readers by a short summary (its largest values, or its value) and a reminder that Enter opens it; how much of that is read out depends on the screen reader.
 - If someone else saves a dashboard while you edit it, your save is refused rather than overwriting theirs: cancel to see their version, then edit again.
 
 Everyone can view dashboards; Editors and Admins create, edit and delete them.
@@ -21,6 +22,35 @@ select percentile(Elapsed, 95) where @Service = 'checkout' group by time(1m)
 select count(*) where @Level >= 'Error' group by @Service
 metric rate(http.server.request.duration) group by time(1m), @Service
 ```
+
+### Variables
+
+A dashboard's **variables** are values chosen above its panels that the panel queries name as `{{name}}`, so one dashboard shows any service or environment instead of one dashboard per service:
+
+```tql
+select count(*) where @Service in {{service}} and @Environment = {{env}} group by time(5m)
+select percentile(Elapsed, 95) where @Service in {{service}} and @Message ci_contains {{search}} group by time(1m)
+```
+
+In edit mode, **Variables** adds, orders and removes them. Each has a **name** (letters, digits and `_`, not starting with a digit; different from the others, ignoring case), an optional **label** for its control, and a kind:
+
+- **Text**: typed in, up to 1000 characters. An empty box is All.
+- **List**: picked from a fixed list of values (up to 100).
+- **Query**: picked from the values a query returns: its first column, up to the first 100 rows, over the dashboard's time range, such as `select count(*) group by @Service order by count(*) desc` (the values come in the query's row order). Its query can name the variables before it, so a `service` list can follow the chosen `env`: `select count(*) where @Environment = {{env}} group by @Service`. It runs like any panel, under the server's [query limits](/reference/configuration#query). When it fails or returns nothing there is nothing to pick: the default is used, else All, and the control says when it failed. **Refresh**, and the dashboard's auto-refresh, rerun it with the panels (a rerun that fails keeps the values it had).
+
+Lists and query variables can allow **several values** (matching any of them) and offer **All**. A **default** is chosen when a link has no value: text, or one of the values (several when several are allowed); without one, All where it is offered (and for text), else the first value.
+
+How a value is used is in the [query language reference](/query/reference#dashboard-variables). In short:
+
+- **Values are bound, never spliced into the query.** Each one is a literal of the parsed query, sent to the store as a parameter: a value like `x' or 1=1` is only ever compared as that text. A value that reads as a number also compares as one (`StatusCode = {{status}}` with `500` matches `500` and `'500'`).
+- **All** is no filter: every comparison on the variable is left out of the query, as if it weren't written, under `not` too: `@Service in {{service}} and @Level = 'Error'` with All is `@Level = 'Error'`, and `@Service != {{service}}` and `not (@Service = {{service}})` are no filter. An `if` whose condition is left with nothing is always its `then` value: `sum(if @Service = {{service}} then 1 else 0)` counts every event. A comparison that no value could make valid (`@Timestamp like {{v}}`) is refused when the dashboard is saved, as it would be with any value, and so is a panel that fails with the values the dashboard starts with: the defaults, and a list's first option where it has neither a default nor All (`@Timestamp = {{env}}` with `prod` listed first). Other values (another option, typed text, a query variable's values) aren't known until they are chosen: a panel they don't suit shows the error in place of its chart ([what saving checks](/query/reference#dashboard-variables)).
+- `{{name}}` goes after `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `like`, `ci_contains` or `matches`. Panel queries can only name the dashboard's own variables (saving one that names another is refused); searches, live tail, signals and alert rules can't use variables at all.
+
+The chosen values are in the URL (`vars`), not saved with the dashboard, so a link shows the same view; values a link doesn't give take the defaults, and a value that is no longer a list's option is dropped. Up to 20 variables per dashboard. Dashboards saved before variables existed have none and work as before.
+
+### Ad-hoc filters
+
+**Add filter** above the panels narrows every event panel by `property operator value`, without editing a query: the property as TQL writes it (`@Service`, `Http.Route`, `` `http.method` ``, `$route`), an operator (`=`, `!=`, `<`, `<=`, `>`, `>=`, `like`, `ci_contains`, `matches`) and a value, bound like a variable's (never parsed as TQL; a value that reads as a number also compares as one). Each filter is ANDed with every panel's `where`. Filters are in the URL (`filters`), not saved; up to 20. They filter events, so metric panels ignore them, as they do signals; a dashboard with only metric panels has no filter bar.
 
 ### Panel types
 
@@ -69,7 +99,7 @@ In edit mode, each panel's **Options** show the settings its type reads. They ar
 
 Every shape has a tooltip with its value, and each panel's result has a text summary for screen readers; pies, maps and gauges also show their largest values or the value as text.
 
-Dashboards saved before panel types and options existed keep working unchanged: their panels have no options and use the defaults. Panel options are part of a dashboard's [templates](/features/templates) and of `GET`/`PUT /api/dashboards/{id}` ([API](/reference/api#dashboards)).
+Dashboards saved before panel types and options existed keep working unchanged: their panels have no options and use the defaults. Panel options and variables are part of a dashboard's [templates](/features/templates) and of `GET`/`PUT /api/dashboards/{id}` ([API](/reference/api#dashboards)).
 
 ## Alerts
 

@@ -1889,7 +1889,48 @@ namespace TellTail.Data.Migrations.Postgres
                             b1.Navigation("Options");
                         });
 
+                    b.OwnsMany("TellTail.Data.Dashboards.DashboardVariable", "Variables", b1 =>
+                        {
+                            b1.Property<int>("DashboardId");
+
+                            b1.Property<int>("__synthesizedOrdinal")
+                                .ValueGeneratedOnAdd();
+
+                            b1.PrimitiveCollection<string>("Default")
+                                .IsRequired();
+
+                            b1.Property<bool>("IncludeAll");
+
+                            b1.Property<string>("Kind")
+                                .IsRequired();
+
+                            b1.Property<string>("Label");
+
+                            b1.Property<bool>("Multi");
+
+                            b1.Property<string>("Name")
+                                .IsRequired();
+
+                            b1.PrimitiveCollection<string>("Options")
+                                .IsRequired();
+
+                            b1.Property<string>("Query");
+
+                            b1.HasKey("DashboardId", "__synthesizedOrdinal");
+
+                            b1.ToTable("Dashboards");
+
+                            b1
+                                .ToJson("Variables")
+                                .HasColumnType("jsonb");
+
+                            b1.WithOwner()
+                                .HasForeignKey("DashboardId");
+                        });
+
                     b.Navigation("Panels");
+
+                    b.Navigation("Variables");
                 });
 
             modelBuilder.Entity("TellTail.Data.Forwarding.ForwardingOutput", b =>

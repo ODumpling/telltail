@@ -229,6 +229,15 @@ public static partial class SqlTranslator
                 case ValueComparison comparison:
                     sql.Append(ValueComparison(comparison));
                     break;
+                case AllVariableCondition:
+                    // A comparison on a dashboard variable set to All, where the parser kept it (the condition of an
+                    // if): no filter (see QueryVariables).
+                    sql.Append("true");
+                    break;
+                case AllVariablePart part:
+                    // An if's condition joined with such a comparison: the rest of it.
+                    Write(part.Rest, sql);
+                    break;
                 case HasPredicate has:
                     sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
                     break;
@@ -551,6 +560,10 @@ public static partial class SqlTranslator
                     case OrPredicate either when op == "OR":
                         pending.Push(either.Right);
                         pending.Push(either.Left);
+                        break;
+                    case AllVariablePart part:
+                        // Written as the side that runs (see Write), which joins this run when it is the same operator.
+                        pending.Push(part.Rest);
                         break;
                     default:
                         operands.Add(next);

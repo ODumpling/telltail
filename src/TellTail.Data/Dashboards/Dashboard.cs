@@ -21,6 +21,13 @@ public sealed class Dashboard
 
     public List<DashboardPanel> Panels { get; set; } = [];
 
+    /// <summary>
+    /// Variables panel queries reference as <c>{{name}}</c>, shown as controls above the panels in this order. Their
+    /// values are chosen in the viewer (and kept in its URL), never saved; see <c>TellTail.Query.QueryVariables</c>.
+    /// Dashboards saved before variables existed have none.
+    /// </summary>
+    public List<DashboardVariable> Variables { get; set; } = [];
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
@@ -30,6 +37,60 @@ public sealed class Dashboard
     /// can't silently overwrite each other.
     /// </summary>
     public int Version { get; set; }
+}
+
+/// <summary>
+/// A dashboard variable: a name panel queries use as <c>{{name}}</c>, and how its value is chosen: typed in
+/// (<see cref="VariableKind.Text"/>), picked from <see cref="Options"/> (<see cref="VariableKind.List"/>), or picked from
+/// the values <see cref="Query"/> returns (<see cref="VariableKind.Query"/>).
+/// </summary>
+public sealed class DashboardVariable
+{
+    public const int MaxVariables = 20;
+    public const int MaxLabelLength = 100;
+
+    /// <summary>Most options a list holds, and most values a query's options are cut to.</summary>
+    public const int MaxOptions = 100;
+
+    /// <summary>Longest option or default value (a query may be given longer ones, up to <c>QueryVariables.MaxValueLength</c>, typed into a text box).</summary>
+    public const int MaxValueLength = 200;
+
+    /// <summary>ASCII letters, digits and <c>_</c>, not starting with a digit; different from the others' ignoring case.</summary>
+    public required string Name { get; set; }
+
+    /// <summary>What the control is labelled; null: the name.</summary>
+    public string? Label { get; set; }
+
+    public VariableKind Kind { get; set; }
+
+    /// <summary><see cref="VariableKind.List"/>: the values to pick from, in order (1 to <see cref="MaxOptions"/>, all different).</summary>
+    public List<string> Options { get; set; } = [];
+
+    /// <summary>
+    /// <see cref="VariableKind.Query"/>: a TQL aggregate or metric query whose first column's values (up to
+    /// <see cref="MaxOptions"/>, in the query's row order) are the values to pick from, such as
+    /// <c>select count(*) group by @Service</c>. It may use the variables before this one.
+    /// </summary>
+    public string? Query { get; set; }
+
+    /// <summary>List and query: more than one value can be picked (matching any of them).</summary>
+    public bool Multi { get; set; }
+
+    /// <summary>List and query: an "All" choice, which leaves out the comparisons on the variable.</summary>
+    public bool IncludeAll { get; set; }
+
+    /// <summary>
+    /// The value(s) chosen when the URL has none: text, or options (a list's must be among them; at most one unless
+    /// <see cref="Multi"/>). None: All where <see cref="IncludeAll"/> (and for an empty text box), else the first option.
+    /// </summary>
+    public List<string> Default { get; set; } = [];
+}
+
+public enum VariableKind
+{
+    Text,
+    List,
+    Query,
 }
 
 /// <summary>One query-backed panel; its place is its index in <see cref="Dashboard.Panels"/>.</summary>

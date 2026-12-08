@@ -55,6 +55,15 @@ describe('QueryEditor', () => {
     expect(text('.tql-function')).toEqual(['has'])
   })
 
+  it('highlights dashboard variables, and in after one as a keyword', async () => {
+    renderEditor({ value: 'select count(*) where @Service = {{service}} and {{ env }} in [1] group by @Service' })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-variable')).toEqual(['{{service}}', '{{ env }}']))
+    expect(text('.tql-keyword')).toEqual(['select', 'where', 'and', 'in', 'group', 'by'])
+  })
+
   it('highlights arithmetic and if, then, else only where they are keywords', async () => {
     renderEditor({ value: "if Bytes / 1024 > 5 then 'big' else 'small' = Size or if = 1 or (if Then.x = 2 then a else b + 1) > 2 or (if -a > 1 then 1 else 0) = 1" })
 

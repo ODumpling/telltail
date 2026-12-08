@@ -15,6 +15,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
+import { FilterBar, VariableControls, VariablesEditor } from '@/components/dashboard-variables'
 import { ExportMenu } from '@/components/export-menu'
 import { PanelOptionsEditor } from '@/components/panel-options-editor'
 import { BarChart, Gauge, HeatmapChart, PieChart, SingleValue, Summary } from '@/components/panel-visualizations'
@@ -48,9 +49,23 @@ import {
   panelVisualizations,
   type PanelVisualization,
   type SelectedSignals,
+  type AdHocFilter,
+  type VariableValues,
   workspacesQuery,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
+import {
+  fromDraftVariable,
+  newDraftVariable,
+  toDraftVariable,
+  toFilterParam,
+  toFilters,
+  useDashboardVariables,
+  validateVariables,
+  valuesFor,
+  withVariable,
+  type DraftVariable,
+} from '@/lib/dashboard-variables'
 import { aggregateExportOptions, saveAggregate } from '@/lib/export'
 import { formatSignalIds, maxSelectedSignals, selectSignals, signalIds } from '@/lib/signals'
 import { rangePresets, type RangePreset, type TimeRange } from '@/lib/time-range'
@@ -158,14 +173,24 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
   const droppedSignals = linkedIds.length - selectedIds.length
   const signals = useMemo(() => selectSignals(selectedIds, signalList, { keepUnknown: true }), [selectedIds, signalList])
   const signalsReady = selectedIds.length === 0 || !signalsPending
+  const variables = dashboard.variables ?? []
+  const { states: variableStates, resolved } = useDashboardVariables(variables, search.vars, range, refreshMs)
+  const filters = useMemo(() => toFilters(search.filters), [search.filters])
+  // Ad-hoc filters narrow event panels; metric panels ignore them, so a dashboard of only those offers none.
+  const filtersApply = dashboard.panels.some((p) => !isMetricQuery(p.query))
 
   const applyRange = (next: TimeRange) =>
     void navigate({
       search: (prev) => ({ ...prev, range: next.range ?? (next.from || next.to ? undefined : 'all'), from: next.from, to: next.to }),
     })
   const applySignals = (ids: number[]) => void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(ids) }) })
-  // Reruns every panel on screen; a relative range moves to now.
-  const refresh = () => void queryClient.refetchQueries({ queryKey: ['query'], type: 'active' })
+  const applyVariable = (name: string, values: string[]) => void navigate({ search: (prev) => ({ ...prev, vars: withVariable(prev.vars, name, values) }) })
+  const applyFilters = (next: AdHocFilter[]) => void navigate({ search: (prev) => ({ ...prev, filters: toFilterParam(next) }) })
+  // Reruns every panel on screen, and the variables' values; a relative range moves to now.
+  const refresh = () => {
+    void queryClient.refetchQueries({ queryKey: ['variable-options'], type: 'active' })
+    void queryClient.refetchQueries({ queryKey: ['query'], type: 'active' })
+  }
 
   return (
     <div className="flex flex-col gap-4 p-6">
@@ -195,6 +220,13 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
         </div>
       </div>
 
+      {(variableStates.length > 0 || filtersApply) && (
+        <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
+          <VariableControls states={variableStates} onChange={applyVariable} />
+          {filtersApply && <FilterBar filters={filters} onChange={applyFilters} />}
+        </div>
+      )}
+
       {droppedSignals > 0 && (
         <p role="status" className="text-sm text-muted-foreground">
           This link selects {selectedIds.length + droppedSignals} signals; only the first {maxSelectedSignals} narrow the panels.
@@ -205,17 +237,23 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
         <p className="text-sm text-muted-foreground">No panels yet.{canEdit ? ' Choose Edit to add one.' : ''}</p>
       ) : (
         <div className="grid auto-rows-[11rem] grid-cols-12 gap-4">
-          {dashboard.panels.map((panel, i) => (
-            <PanelView
-              key={i}
-              panel={panel}
-              range={range}
-              signals={signals}
-              signalsParam={formatSignalIds(selectedIds)}
-              ready={signalsReady}
-              refreshMs={refreshMs}
-            />
-          ))}
+          {dashboard.panels.map((panel, i) => {
+            // Only the variables it names, so choosing another value reruns just the panels that use it.
+            const { values, waiting } = valuesFor(panel.query, variables, resolved)
+            return (
+              <PanelView
+                key={i}
+                panel={panel}
+                range={range}
+                signals={signals}
+                signalsParam={formatSignalIds(selectedIds)}
+                variables={values}
+                filters={filters}
+                ready={signalsReady && !waiting}
+                refreshMs={refreshMs}
+              />
+            )
+          })}
         </div>
       )}
     </div>
@@ -223,15 +261,18 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
 }
 
 /**
- * Runs its own query, narrowed by the selected `signals`: a failing panel shows its error and the others still load.
- * The title, and a click on the chart, table or value, open the query in Events with the same signals
- * (`signalsParam`); the title is the keyboard and screen reader route.
+ * Runs its own query, narrowed by the selected `signals` and ad-hoc `filters`, with the values of the `variables` it
+ * names: a failing panel shows its error and the others still load. The title, and a click on the chart, table or
+ * value, open the query in Events with the same signals (`signalsParam`), the variables' values and the filters
+ * written in (the query as run); the title is the keyboard and screen reader route.
  */
 function PanelView({
   panel,
   range,
   signals,
   signalsParam,
+  variables,
+  filters,
   ready,
   refreshMs,
 }: {
@@ -239,23 +280,39 @@ function PanelView({
   range: TimeRange
   signals: SelectedSignals
   signalsParam: string | undefined
+  variables?: VariableValues
+  filters: AdHocFilter[]
   ready: boolean
   refreshMs?: number
 }) {
   const { data, error, isPending } = useQuery({
-    ...aggregateQuery({ query: panel.query, range, signals }),
+    ...aggregateQuery({ query: panel.query, range, signals, variables, filters }),
     enabled: ready,
     refetchInterval: refreshMs ?? false,
   })
   const height = panel.height * rowHeight + (panel.height - 1) * rowGap - chartChrome
   // A metric panel opens in the metrics explorer (signals don't apply to it), any other in Events.
   const metric = isMetricQuery(panel.query)
-  const events = metric
-    ? ({ to: '/metrics', search: { query: panel.query, range: range.range, from: range.from, to: range.to } } as const)
-    : ({
-        to: '/events',
-        search: { filter: panel.query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
-      } as const)
+  // As run: with variables or filters, the server prints the query back with their values written in. Until then (and
+  // when it couldn't: a failed query, or one that can't be written out as TQL, such as one too long with its values
+  // written in) there is nothing to open, as Events and the metrics explorer refuse {{name}}.
+  const bound = variables !== undefined || (!metric && filters.length > 0)
+  const query = bound ? data?.query : panel.query
+  const events =
+    query === undefined
+      ? undefined
+      : metric
+        ? ({ to: '/metrics', search: { query, range: range.range, from: range.from, to: range.to } } as const)
+        : ({
+            to: '/events',
+            search: { filter: query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
+          } as const)
+  const target = metric ? 'Metrics' : 'Events'
+  const unopenable = isPending
+    ? `Opens in ${target} once the query has run`
+    : error
+      ? `Can’t open in ${target}: the query failed`
+      : `Can’t open in ${target} with these values written into the query`
   const navigate = useNavigate()
   const router = useRouter()
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.
@@ -266,7 +323,7 @@ function PanelView({
 
   // Enter on the focused result opens it too (the title link is the other keyboard route).
   function openFromKeyboard(event: KeyboardEvent) {
-    if (event.key !== 'Enter' || event.target !== event.currentTarget) return
+    if (!events || event.key !== 'Enter' || event.target !== event.currentTarget) return
     event.preventDefault()
     if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
     else void navigate(events)
@@ -274,6 +331,7 @@ function PanelView({
 
   function openEvents(event: MouseEvent) {
     const start = down.current
+    if (!events) return
     if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return
     // Not when selecting text to copy, or clicking something interactive of its own (the chart legend toggles a series).
     if (window.getSelection()?.type === 'Range' || (event.target as Element).closest('a, button, input, select, textarea, .u-legend')) return
@@ -285,14 +343,16 @@ function PanelView({
     <section aria-label={panel.title} style={panelStyle(panel)} className={`${panelClass} overflow-hidden`}>
       <div className="flex items-center justify-between gap-2">
         <h2 className="min-w-0 truncate text-sm font-medium">
-          <Link
-            {...events}
-            className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline"
-            title={`Open in ${metric ? 'Metrics' : 'Events'}: ${panel.query}`}
-          >
-            <span className="truncate">{panel.title}</span>
-            <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
-          </Link>
+          {events ? (
+            <Link {...events} className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline" title={`Open in ${target}: ${query}`}>
+              <span className="truncate">{panel.title}</span>
+              <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
+            </Link>
+          ) : (
+            <span className="block truncate" title={unopenable}>
+              {panel.title}
+            </span>
+          )}
         </h2>
         {/* Only while the panel shows the result it would save (a failed refresh keeps the old data). */}
         {data && !error && data.rows.length > 0 && (
@@ -311,17 +371,17 @@ function PanelView({
         tabIndex={0}
         aria-label={`${panel.title} (${visualizationLabels[panel.visualization].toLowerCase()})`}
         aria-describedby={`${summaryId} ${hintId}`}
-        className="-m-1 flex min-h-0 flex-1 cursor-pointer flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        className={`-m-1 flex min-h-0 flex-1 ${events ? 'cursor-pointer ' : ''}flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50`}
         onMouseDown={(e) => (down.current = { x: e.clientX, y: e.clientY })}
         onClick={openEvents}
         onKeyDown={openFromKeyboard}
       >
         <span id={hintId} className="sr-only">
-          Press Enter to open in {metric ? 'Metrics' : 'Events'}.
+          {events ? `Press Enter to open in ${target}.` : `${unopenable}.`}
         </span>
         {isPending ? (
           <p id={summaryId} className="text-sm text-muted-foreground">
-            Running query…
+            {ready ? 'Running query…' : 'Waiting for variables…'}
           </p>
         ) : error ? (
           <p id={summaryId} role="alert" className="text-sm text-destructive">
@@ -494,7 +554,7 @@ function PanelResult({
 
 type DraftPanel = DashboardPanel & { key: number }
 
-type Draft = Omit<DashboardInput, 'panels'> & { panels: DraftPanel[] }
+type Draft = Omit<DashboardInput, 'panels' | 'variables'> & { panels: DraftPanel[]; variables: DraftVariable[] }
 
 const newPanel = (key: number): DraftPanel => ({
   key,
@@ -505,12 +565,12 @@ const newPanel = (key: number): DraftPanel => ({
   height: 2,
 })
 
-/** The panel at `index` moved `by` places. */
-function move(draft: Draft, index: number, by: number): Draft {
-  const panels = [...draft.panels]
-  const [panel] = panels.splice(index, 1)
-  panels.splice(index + by, 0, panel)
-  return { ...draft, panels }
+/** The item at `index` moved `by` places. */
+function moved<T>(items: T[], index: number, by: number): T[] {
+  const next = [...items]
+  const [item] = next.splice(index, 1)
+  next.splice(index + by, 0, item)
+  return next
 }
 
 /** The query shape each visualization needs, under its settings. */
@@ -528,7 +588,7 @@ const visualizationHints: Record<PanelVisualization, string> = {
 const widthLabel = (columns: number) => (columns === panelColumns ? 'Full width' : `${columns} of ${panelColumns} columns`)
 
 function validate(draft: Draft): Record<string, string> {
-  const errors: Record<string, string> = {}
+  const errors: Record<string, string> = validateVariables(draft.variables)
   if (!draft.title.trim()) errors.title = 'Enter a title.'
   draft.panels.forEach((panel, i) => {
     if (!panel.title.trim()) errors[`panels[${i}].title`] = 'Enter a title.'
@@ -560,9 +620,10 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
     title: dashboard.title,
     timeRange: dashboard.timeRange,
     refreshInterval: dashboard.refreshInterval,
+    variables: (dashboard.variables ?? []).map(toDraftVariable),
     panels: dashboard.panels.map((panel, key) => ({ ...panel, key })),
   }))
-  const [nextKey, setNextKey] = useState(dashboard.panels.length)
+  const [nextKey, setNextKey] = useState(Math.max(dashboard.panels.length, dashboard.variables?.length ?? 0))
   // The version this edit started from, kept when the dashboard is refetched meanwhile.
   const [version] = useState(dashboard.version)
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -597,6 +658,8 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
 
   const setPanel = (key: number, changes: Partial<DashboardPanel>) =>
     setDraft((d) => ({ ...d, panels: d.panels.map((p) => (p.key === key ? { ...p, ...changes } : p)) }))
+  const setVariable = (key: number, changes: Partial<DraftVariable>) =>
+    setDraft((d) => ({ ...d, variables: d.variables.map((v) => (v.key === key ? { ...v, ...changes } : v)) }))
   // Errors are keyed by position: drop them when panels move or go.
   const restructure = (change: (d: Draft) => Draft) => {
     setDraft(change)
@@ -612,6 +675,7 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
       title: draft.title.trim(),
       timeRange: draft.timeRange,
       refreshInterval: draft.refreshInterval,
+      variables: draft.variables.map(fromDraftVariable),
       panels: draft.panels.map(({ key: _key, options, ...panel }) => {
         // Only the settings that are set (half-typed numbers the visualization doesn't show dropped); none at all is
         // sent as no options.
@@ -698,6 +762,7 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
       {fieldError('title')}
       {fieldError('timeRange')}
       {fieldError('refreshInterval')}
+      {fieldError('variables')}
       {fieldError('panels')}
       {errors.form && (
         <p role="alert" className="text-sm text-destructive">
@@ -710,6 +775,18 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
         </p>
       )}
 
+      <VariablesEditor
+        variables={draft.variables}
+        errors={errors}
+        onChange={setVariable}
+        onAdd={() => {
+          restructure((d) => ({ ...d, variables: [...d.variables, newDraftVariable(nextKey, d.variables.map((v) => v.name))] }))
+          setNextKey((k) => k + 1)
+        }}
+        onMove={(index, by) => restructure((d) => ({ ...d, variables: moved(d.variables, index, by) }))}
+        onRemove={(key) => restructure((d) => ({ ...d, variables: d.variables.filter((v) => v.key !== key) }))}
+      />
+
       <div className="grid auto-rows-[minmax(11rem,auto)] grid-cols-12 gap-4">
         {draft.panels.map((panel, i) => (
           <PanelEditor
@@ -719,7 +796,7 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
             count={draft.panels.length}
             errors={errors}
             onChange={(changes) => setPanel(panel.key, changes)}
-            onMove={(by) => restructure((d) => move(d, i, by))}
+            onMove={(by) => restructure((d) => ({ ...d, panels: moved(d.panels, i, by) }))}
             onRemove={() => restructure((d) => ({ ...d, panels: d.panels.filter((p) => p.key !== panel.key) }))}
           />
         ))}

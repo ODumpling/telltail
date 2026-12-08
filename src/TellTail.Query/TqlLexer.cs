@@ -9,6 +9,7 @@ internal enum TokenKind
     Identifier,
     BuiltIn,
     Computed,
+    Variable,
     String,
     Number,
     And,
@@ -38,7 +39,7 @@ internal enum TokenKind
 
 /// <param name="Text">
 /// An identifier's source text (quotes included); a built-in's name (without <c>@</c>); a computed field's (without
-/// <c>$</c>); the unescaped value of a string; a duration's unit.
+/// <c>$</c>); a variable's (without the braces); the unescaped value of a string; a duration's unit.
 /// </param>
 /// <param name="Number">A number's value; a duration's count of <see cref="Text"/> units.</param>
 /// <param name="Path">An identifier's key path, unquoted; the keys after a built-in's name (<c>@Resource.a.b</c>), else empty.</param>
@@ -57,7 +58,7 @@ internal readonly record struct Token(
 /// key (<c>`http.method`</c>, <c>Customer.`a-b`</c>; write <c>``</c> for a backtick inside one). A quoted name is never
 /// a keyword. An attribute path can step into arrays, right after a name: <c>[0]</c> (an element), <c>[?]</c> (any
 /// element) or <c>[*]</c> (every element), as in <c>Items[0].Sku</c>. <c>$name</c> names a computed field (it has no
-/// keys or elements).
+/// keys or elements). <c>{{name}}</c> names a dashboard variable (see <see cref="QueryVariables"/>).
 /// </summary>
 internal sealed class TqlLexer(string text)
 {
@@ -159,6 +160,8 @@ internal sealed class TqlLexer(string text)
                 return ReadIdentifier();
             case '$':
                 return ReadComputed();
+            case '{':
+                return ReadVariable();
         }
 
         if (char.IsAsciiDigit(c) || (c == '.' && char.IsAsciiDigit(Peek(1))))
@@ -192,6 +195,52 @@ internal sealed class TqlLexer(string text)
         }
 
         return new Token(TokenKind.Computed, new TextSpan(start, _position - start), text[(start + 1).._position]);
+    }
+
+    // {{name}}: a dashboard variable, its name as QueryVariables.IsValidName reads one; spaces may pad it inside the braces.
+    private Token ReadVariable()
+    {
+        const string Hint = "Write a variable as {{name}}, such as {{service}}: letters, digits and _, not starting with a digit.";
+        var start = _position;
+        if (Peek(1) != '{')
+        {
+            throw new TqlException($"Unexpected character '{{'. {Hint}", new TextSpan(start, 1));
+        }
+
+        _position += 2;
+        SkipSpaces();
+        var nameStart = _position;
+        while (Peek(0) is var c && (c == '_' || char.IsAsciiLetterOrDigit(c)))
+        {
+            _position++;
+        }
+
+        var name = text[nameStart.._position];
+        SkipSpaces();
+        if (!QueryVariables.IsValidName(name) || Peek(0) != '}' || Peek(1) != '}')
+        {
+            // Up to the closing braces, if there are any, else the opening ones.
+            var close = text.IndexOf("}}", start, StringComparison.Ordinal);
+            var span = close < 0 ? new TextSpan(start, 2) : new TextSpan(start, close + 2 - start);
+
+            // Only spaces pad the name: a tab or line break right inside the braces says so.
+            throw new TqlException(
+                Peek(0) is var next && char.IsWhiteSpace(next) && next != ' '
+                    ? "Only spaces can pad a variable's name inside the braces, not tabs or line breaks: write {{name}} or {{ name }}."
+                    : Hint,
+                span);
+        }
+
+        _position += 2;
+        return new Token(TokenKind.Variable, new TextSpan(start, _position - start), name);
+
+        void SkipSpaces()
+        {
+            while (Peek(0) == ' ')
+            {
+                _position++;
+            }
+        }
     }
 
     private char Peek(int offset) => _position + offset < text.Length ? text[_position + offset] : '\0';

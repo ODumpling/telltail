@@ -23,27 +23,60 @@ public static class QueryEndpoints
     /// across groups; <see cref="SignalFilter.Combine"/>), ANDed with the query's <c>where</c>;
     /// unknown ids are ignored.
     /// A metric query (<c>metric rate(http.server.requests) group by time(1m)</c>; <see cref="MetricQuery"/>) returns the
-    /// same shape; it takes no <c>signals</c>.
+    /// same shape; it takes no <c>signals</c> or <c>filters</c>.
+    /// <c>variables</c> (a dashboard's: name → values, null or empty for All) are what the query's <c>{{name}}</c> stand
+    /// for, bound as literals (<see cref="QueryVariables"/>); without them a <c>{{name}}</c> is an error. <c>filters</c>
+    /// (a dashboard's ad-hoc filters: property, operator, value) are ANDed with the query's <c>where</c>, the value bound
+    /// as a variable's (<see cref="TqlParser.ParseFilterCondition"/>). With either, the result's <c>query</c> is the query
+    /// as run, printed back as TQL (without the signals), to open it elsewhere: left out when that is longer than a query
+    /// can be (<see cref="TqlParser.MaxLength"/>), so it couldn't be opened, or (as a safety net) doesn't parse again.
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
         TimeProvider time, CancellationToken cancellationToken)
     {
+        QueryVariables? variables = null;
+        if (request.Variables is { } given)
+        {
+            if (QueryVariables.Problem(given) is { } problem)
+            {
+                return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["variables"] = [problem] });
+            }
+
+            variables = QueryVariables.Of(given);
+        }
+
         if (TqlParser.IsMetric(request.Query ?? ""))
         {
-            return await RunMetricAsync(request, metrics, limits.Value, time, cancellationToken);
+            return await RunMetricAsync(request, variables, metrics, limits.Value, time, cancellationToken);
         }
 
         AggregateQuery query;
         var computed = await signals.ComputedFieldsAsync(cancellationToken);
         try
         {
-            query = TqlParser.ParseAggregate(request.Query ?? "", computed);
+            query = TqlParser.ParseAggregate(request.Query ?? "", computed, variables);
         }
         catch (TqlException ex)
         {
             return Invalid(ex);
         }
+
+        if (Filters(request.Filters, computed) is { } filters)
+        {
+            if (filters.Errors is { } filterErrors)
+            {
+                return TypedResults.ValidationProblem(filterErrors, title: "Invalid filter");
+            }
+
+            foreach (var filter in filters.Conditions)
+            {
+                query = query with { Where = query.Where is null ? filter : new AndPredicate(query.Where, filter, query.Where.Span) };
+            }
+        }
+
+        // The query as run, for opening it elsewhere: only when something was bound into it.
+        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToQueryText(), text => TqlParser.ParseAggregate(text, computed)) : null;
 
         if (limits.Value.CheckRange(request.From, request.To, time) is { } tooWide)
         {
@@ -72,20 +105,80 @@ public static class QueryEndpoints
                 Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);
-        return TypedResults.Ok(result);
+        return TypedResults.Ok(result with { Query = resolved });
+    }
+
+    // The query as run, printed back, if it can be opened elsewhere (Events, the metrics explorer): no longer than a query
+    // can be, and parsing again (as it always should); else null, and the dashboard offers no link.
+    private static string? Openable(string text, Action<string> parse)
+    {
+        if (text.Length > TqlParser.MaxLength)
+        {
+            return null;
+        }
+
+        try
+        {
+            parse(text);
+            return text;
+        }
+        catch (TqlException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Most ad-hoc filters one query takes.</summary>
+    public const int MaxFilters = 20;
+
+    // The ad-hoc filters as conditions, or their errors (keyed filters[i]); null when there are none.
+    private static (List<Predicate> Conditions, Dictionary<string, string[]>? Errors)? Filters(IReadOnlyList<QueryFilter?>? filters, ComputedFields computed)
+    {
+        if (filters is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        if (filters.Count > MaxFilters)
+        {
+            return ([], new() { ["filters"] = [$"Give at most {MaxFilters} filters."] });
+        }
+
+        var conditions = new List<Predicate>();
+        var errors = new Dictionary<string, string[]>();
+        for (var i = 0; i < filters.Count; i++)
+        {
+            var filter = filters[i];
+            try
+            {
+                conditions.Add(TqlParser.ParseFilterCondition(filter?.Property ?? "", filter?.Operator ?? "", filter?.Value ?? "", computed: computed));
+            }
+            catch (TqlException ex)
+            {
+                errors[$"filters[{i.ToString(System.Globalization.CultureInfo.InvariantCulture)}]"] = [ex.Message];
+            }
+        }
+
+        return (conditions, errors.Count > 0 ? errors : null);
     }
 
     // A metric query: no signals (they filter events). Its function is checked against the metric's type once that is known.
     private static async Task<IResult> RunMetricAsync(
-        QueryRequest request, IMetricQuery metrics, QueryLimitOptions limits, TimeProvider time, CancellationToken cancellationToken)
+        QueryRequest request, QueryVariables? variables, IMetricQuery metrics, QueryLimitOptions limits, TimeProvider time, CancellationToken cancellationToken)
     {
         try
         {
-            var query = TqlParser.ParseMetric(request.Query!);
+            var query = TqlParser.ParseMetric(request.Query!, variables);
             if (request.Signals is { Count: > 0 })
             {
                 return TypedResults.ValidationProblem(
                     new Dictionary<string, string[]> { ["signals"] = ["Signals filter events; a metric query can't use them."] });
+            }
+
+            if (request.Filters is { Count: > 0 })
+            {
+                return TypedResults.ValidationProblem(
+                    new Dictionary<string, string[]> { ["filters"] = ["Ad-hoc filters narrow events; a metric query can't use them."] });
             }
 
             if (limits.CheckRange(request.From, request.To, time) is { } tooWide)
@@ -94,7 +187,8 @@ public static class QueryEndpoints
             }
 
             var limit = limits.CapRows(request.Limit ?? MetricAggregation.DefaultLimit);
-            return TypedResults.Ok(await metrics.RunAsync(query, request.From, request.To, time.GetUtcNow(), limit, cancellationToken));
+            var result = await metrics.RunAsync(query, request.From, request.To, time.GetUtcNow(), limit, cancellationToken);
+            return TypedResults.Ok(variables is null ? result : result with { Query = Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)) });
         }
         catch (TqlException ex)
         {
@@ -110,5 +204,20 @@ public static class QueryEndpoints
 
     /// <param name="Limit">Most rows: by default the query's <c>limit</c>, else <see cref="EventAggregation.DefaultLimit"/>; at most <see cref="EventAggregation.MaxLimit"/> and <c>Query:MaxRows</c>.</param>
     /// <param name="Signals">Saved signal ids whose filters narrow the query (OR within a group, AND across groups).</param>
-    public sealed record QueryRequest(string? Query, DateTimeOffset? From, DateTimeOffset? To, int? Limit, IReadOnlyList<int>? Signals = null);
+    /// <param name="Variables">A dashboard's variables: name → values (null or empty: All), for the query's <c>{{name}}</c>.</param>
+    /// <param name="Filters">A dashboard's ad-hoc filters, ANDed with the query's <c>where</c> (event queries only).</param>
+    public sealed record QueryRequest(
+        string? Query,
+        DateTimeOffset? From,
+        DateTimeOffset? To,
+        int? Limit,
+        IReadOnlyList<int>? Signals = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>?>? Variables = null,
+        IReadOnlyList<QueryFilter?>? Filters = null);
+
+    /// <summary>An ad-hoc filter: <c>property operator value</c>.</summary>
+    /// <param name="Property">One property as TQL writes it (<c>@Service</c>, <c>Http.Route</c>, <c>`http.method`</c>).</param>
+    /// <param name="Operator">One of <see cref="TqlParser.FilterOperators"/>.</param>
+    /// <param name="Value">Text, never parsed as TQL; one that reads as a number also compares as one.</param>
+    public sealed record QueryFilter(string? Property, string? Operator, string? Value);
 }

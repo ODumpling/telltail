@@ -34,8 +34,11 @@ each kind:
       "title": "Checkout",
       "timeRange": "24h",
       "refreshInterval": "1m",
+      "variables": [
+        { "name": "env", "kind": "list", "options": ["prod", "staging"], "default": ["prod"] }
+      ],
       "panels": [
-        { "title": "Errors by route", "query": "select count(*) where @Level = 'Error' group by `http.route`", "visualization": "table", "width": 6, "height": 2 }
+        { "title": "Errors by route", "query": "select count(*) where @Level = 'Error' and Environment = {{env}} group by `http.route`", "visualization": "table", "width": 6, "height": 2 }
       ]
     }
   ],
@@ -75,7 +78,7 @@ The fields are those of the API (see the [API reference](/reference/api)), witho
 | Kind | Fields |
 | --- | --- |
 | Signal | `title`, `filter`, `group` |
-| Dashboard | `title`, `timeRange`, `refreshInterval`, `panels` (`title`, `query`, `visualization`, `width`, `height`, and `options` when any is set, in order; see [panel types](/features/dashboards-alerts#panel-types) and [colours and thresholds](/features/dashboards-alerts#colours-and-thresholds)) |
+| Dashboard | `title`, `timeRange`, `refreshInterval`, `variables` when it has any (`name`, `kind`, and what is set of `label`, `options`, `query`, `multi`, `includeAll` and `default`, in order; see [variables](/features/dashboards-alerts#variables)), `panels` (`title`, `query`, `visualization`, `width`, `height`, and `options` when any is set, in order; see [panel types](/features/dashboards-alerts#panel-types) and [colours and thresholds](/features/dashboards-alerts#colours-and-thresholds)). An import sets the dashboard's variables to the template's: one without `variables` removes them |
 | Channel | `name`, `kind`, `url`, `recipients`, `plugin` (the plugin instance's name), `severity`, `project`, `issueType`, `labels`, `username`, `titleTemplate`, `bodyTemplate`, `secrets` |
 | AlertRule | `title`, `query`, `operator`, `threshold`, `window`, `interval`, `suppressFor`, `muted`, `signals` and `channels` (by name), and `anomaly` (`sensitivity`, `direction`, `minHistory`, `minDeviation`) for an [anomaly rule](/features/dashboards-alerts#anomaly-rules); for a [new-or-regressed error group rule](/features/dashboards-alerts#new-or-regressed-error-groups), `kind: "errorGroups"` and its `service` and `environment` (its `query` is empty) |
 

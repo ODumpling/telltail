@@ -311,9 +311,15 @@ internal static class MetadataSamples
         {
             title,
             timeRange = "1h",
+            // Variables (their own JSON column, with lists inside) are copied with the dashboard.
+            variables = new object[]
+            {
+                new { name = "service", kind = "list", label = "Service", options = new[] { "api", "web" }, multi = true, includeAll = true, @default = new[] { "api" } },
+                new { name = "host", kind = "query", query = "select count(*) where @Service in {{service}} group by host" },
+            },
             panels = new object[]
             {
-                new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 },
+                new { title = "Errors", query = "select count(*) where @Service in {{service}} group by time(5m)", visualization = "chart", width = 12, height = 2 },
                 // Nested options (a list of thresholds) are copied with the dashboard.
                 new
                 {

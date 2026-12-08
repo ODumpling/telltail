@@ -401,6 +401,7 @@ describe('Dashboard editing', () => {
       title: 'Health',
       timeRange: null,
       refreshInterval: '1m',
+      variables: [],
       panels: [
         { title: 'Slowest', query: 'select max(Elapsed)', visualization: 'value', width: 12, height: 1 },
         { title: 'By service', query: 'select count(*) group by @Service', visualization: 'table', width: 4, height: 2 },

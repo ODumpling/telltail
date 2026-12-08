@@ -10,6 +10,7 @@ using TellTail.Core.Templates;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
+using TellTail.Data.Dashboards;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -95,6 +96,11 @@ public sealed class TemplateTests : IAsyncDisposable
 
         var dashboard = bundle["dashboards"]!.AsArray().Single()!;
         Assert.Equal(["Errors", "Slowest"], Names(dashboard["panels"], "title"));
+        // Variables before the panels, with only what is set.
+        Assert.Equal(["title", "timeRange", "refreshInterval", "variables", "panels"], dashboard.AsObject().Select(p => p.Key));
+        Assert.Equal(
+            """[{"name":"service","kind":"list","options":["api","web"],"multi":true,"includeAll":true},{"name":"text","kind":"text","label":"Search","default":["timeout"]}]""",
+            dashboard["variables"]!.ToJsonString());
         // Options only where set, and only what is set.
         Assert.False(dashboard["panels"]![0]!.AsObject().ContainsKey("options"));
         Assert.Equal(
@@ -932,7 +938,7 @@ public sealed class TemplateTests : IAsyncDisposable
     {
         var bundle = new TemplateBundle(
             [new SignalTemplate("Errors", "@Level = 'Error'"), new SignalTemplate("errors?", "x = 1", "G")],
-            [new DashboardTemplate("Ops board", "1h", null, [new PanelTemplate("Count", "select count(*)", "value", 3, 1)])],
+            [new DashboardTemplate("Ops board", "1h", null, null, [new PanelTemplate("Count", "select count(*)", "value", 3, 1)])],
             [new ChannelTemplate("Ops: hook", "webhook", "http://example.test/hook")],
             [new AlertRuleTemplate("Spike", "count", ">", 1.5, "5m", "1m", "0s", Signals: ["errors?", "Errors"])]);
 
@@ -971,13 +977,54 @@ public sealed class TemplateTests : IAsyncDisposable
 
     /// <summary>The published schema describes the template types: the same properties, the same required ones.</summary>
     [Fact]
+    public async Task An_import_sets_a_dashboards_variables_to_the_templates()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        await SeedAsync(client);
+
+        // Without variables: the existing dashboard's are removed, so its panels can't name them.
+        var refused = await ImportAsync(
+            client,
+            """{"kind":"Dashboard","version":1,"spec":{"title":"ops","panels":[{"title":"E","query":"select count(*) where @Service in {{service}}","visualization":"value","width":3,"height":1}]}}""",
+            HttpStatusCode.UnprocessableEntity);
+        Assert.StartsWith("Unknown variable {{service}}", Item(refused, "dashboard", "ops").Errors["panels[0].query"][0], StringComparison.Ordinal);
+
+        var result = await ImportAsync(
+            client,
+            """
+            {"kind":"Dashboard","version":1,"spec":{"title":"ops","variables":[{"name":"env","kind":"query","query":"select count(*) group by env","default":["prod"]}],
+             "panels":[{"title":"E","query":"select count(*) where env = {{env}}","visualization":"value","width":3,"height":1}]}}
+            """);
+        Assert.Equal("update", Item(result, "dashboard", "ops").Action);
+        Assert.Contains(Item(result, "dashboard", "ops").Changes, c => c is { Field: "variables[0].name", Before: "service", After: "env" });
+        var dashboards = await client.GetFromJsonAsync<List<DashboardEndpoints.DashboardDto>>("/api/dashboards", Ct);
+        var variable = Assert.Single(dashboards!.Single().Variables);
+        Assert.Equal(("env", "query", "select count(*) group by env", "prod"), (variable.Name, variable.Kind, variable.Query, variable.Default.Single()));
+
+        // An invalid variable is reported like any field.
+        var invalid = await ImportAsync(
+            client,
+            """{"kind":"Dashboard","version":1,"spec":{"title":"ops","variables":[{"name":"a b","kind":"text"}]}}""",
+            HttpStatusCode.UnprocessableEntity);
+        Assert.True(Item(invalid, "dashboard", "ops").Errors.ContainsKey("variables[0].name"));
+
+        // Past the most a dashboard holds (the first a fixed list a panel uses): the count is the error, not a 500.
+        var many = string.Join(',', Enumerable.Range(0, DashboardVariable.MaxVariables + 1).Select(i => i == 0 ? """{"name":"v0","kind":"list","options":["a"]}""" : $$"""{"name":"v{{i}}","kind":"text"}"""));
+        var tooMany = await ImportAsync(
+            client,
+            $$$"""{"kind":"Dashboard","version":1,"spec":{"title":"ops","variables":[{{{many}}}],"panels":[{"title":"E","query":"select count(*) where env = {{v0}}","visualization":"value","width":3,"height":1}]}}""",
+            HttpStatusCode.UnprocessableEntity);
+        Assert.True(Item(tooMany, "dashboard", "ops").Errors.ContainsKey("variables"));
+    }
+
+    [Fact]
     public void Published_schema_matches_the_template_types()
     {
         var schema = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "docs-site", "public", "schemas", "templates-v1.json")))!;
         var definitions = schema["$defs"]!;
         foreach (var (name, type) in new (string, Type)[]
         {
-            ("signal", typeof(SignalTemplate)), ("dashboard", typeof(DashboardTemplate)), ("panel", typeof(PanelTemplate)),
+            ("signal", typeof(SignalTemplate)), ("dashboard", typeof(DashboardTemplate)), ("variable", typeof(VariableTemplate)), ("panel", typeof(PanelTemplate)),
             ("panelOptions", typeof(PanelOptionsTemplate)), ("threshold", typeof(ThresholdTemplate)),
             ("channel", typeof(ChannelTemplate)), ("alertRule", typeof(AlertRuleTemplate)),
         })
@@ -1014,9 +1061,14 @@ public sealed class TemplateTests : IAsyncDisposable
                 title = "Ops",
                 timeRange = "1h",
                 refreshInterval = "1m",
+                variables = new object[]
+                {
+                    new { name = "service", kind = "list", options = new[] { "api", "web" }, multi = true, includeAll = true },
+                    new { name = "text", kind = "text", label = "Search", @default = new[] { "timeout" } },
+                },
                 panels = new object[]
                 {
-                    new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 6, height = 2 },
+                    new { title = "Errors", query = "select count(*) where @Service in {{service}} and @Message ci_contains {{text}} group by time(5m)", visualization = "chart", width = 6, height = 2 },
                     new
                     {
                         title = "Slowest", query = "select max(Duration)", visualization = "gauge", width = 6, height = 1,
@@ -1060,6 +1112,13 @@ public sealed class TemplateTests : IAsyncDisposable
     {
         var response = await client.PostAsync($"/api/templates/import{query}", Content(body), Ct);
         Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
+        return (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+    }
+
+    private static async Task<TemplateImportResult> ImportAsync(HttpClient client, string body, HttpStatusCode expected)
+    {
+        var response = await client.PostAsync("/api/templates/import", Content(body), Ct);
+        Assert.True(response.StatusCode == expected, await response.Content.ReadAsStringAsync(Ct));
         return (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
     }
 

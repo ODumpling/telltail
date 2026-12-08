@@ -93,7 +93,23 @@
         "title": { "$ref": "#/$defs/name" },
         "timeRange": { "enum": ["5m", "15m", "1h", "4h", "24h", "7d", "30d", null], "description": "Default relative time range; none: all time." },
         "refreshInterval": { "enum": ["10s", "30s", "1m", "5m", "15m", "30m", "1h", null], "description": "Auto-refresh; none: only on demand." },
+        "variables": { "type": ["array", "null"], "maxItems": 20, "items": { "$ref": "#/$defs/variable" }, "description": "Variables panel queries name as {{name}}; none: no variables." },
         "panels": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/panel" } }
+      }
+    },
+    "variable": {
+      "type": "object",
+      "required": ["name", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$", "description": "Queries name it as {{name}}; different from the dashboard's other variables, ignoring case." },
+        "kind": { "enum": ["text", "list", "query"], "description": "text: typed in; list: picked from options; query: picked from the values a query returns." },
+        "label": { "type": ["string", "null"], "maxLength": 100, "description": "What its control is labelled; none: the name." },
+        "options": { "type": ["array", "null"], "minItems": 1, "maxItems": 100, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "list: the values to pick from, each once." },
+        "query": { "type": ["string", "null"], "maxLength": 4000, "description": "query: a TQL aggregate or metric query whose first column holds the values (the first 100); it may name the variables before it." },
+        "multi": { "type": ["boolean", "null"], "description": "list and query: more than one value can be picked." },
+        "includeAll": { "type": ["boolean", "null"], "description": "list and query: offer All, which leaves out the comparisons on the variable." },
+        "default": { "type": ["array", "null"], "maxItems": 100, "items": { "type": "string", "maxLength": 200 }, "description": "The value(s) chosen when a link has none (one unless multi; a list's among its options); none: All, or the first value without All." }
       }
     },
     "panel": {

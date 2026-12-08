@@ -74,6 +74,13 @@ public sealed record EventAggregation
 public sealed record AggregateResult(IReadOnlyList<ResultColumn> Columns, IReadOnlyList<object?[]> Rows, bool Truncated)
 {
     /// <summary>
+    /// The query as run, printed back as TQL, when dashboard variables or ad-hoc filters were bound into it (their values
+    /// as quoted literals), so it can be opened elsewhere; else null (and left out of the JSON).
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Query { get; init; }
+
+    /// <summary>
     /// A Json column's value from the store's text: a number that isn't an integer is written as .NET writes its double
     /// (<c>1.5E+300</c>), so every backend returns the same text; anything else as the store wrote it.
     /// </summary>

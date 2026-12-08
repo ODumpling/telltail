@@ -14,6 +14,7 @@ export type TokenType =
   | 'number'
   | 'name' // property path or contextual word (like, select, has, ...)
   | 'builtin' // @Level, @Resource.key, $computed
+  | 'variable' // {{name}}: a dashboard variable
   | 'keyword' // and, or, not
   | 'atom' // true, false, null
   | 'operator' // comparisons and + - / % (* is 'star')
@@ -92,6 +93,12 @@ function readToken(text: string, pos: number): { type: TokenType; end: number } 
   if (c === '@') return { type: 'builtin', end: isSegmentStart(text[pos + 1]) ? pathEnd(text, pos + 1) : pos + 1 }
   // A computed field: $ and a plain ASCII name, as the server's lexer reads it (no keys or elements).
   if (c === '$') return { type: 'builtin', end: pos + 1 + (/^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(pos + 1))?.[0].length ?? 0) }
+  // A dashboard variable: {{name}}, spaces (not tabs or line breaks) allowed inside the braces, a name of at most 64
+  // characters, as the server's lexer reads it.
+  if (two === '{{') {
+    const match = /^\{\{ *[A-Za-z_][A-Za-z0-9_]{0,63} *\}\}/.exec(text.slice(pos))
+    return match ? { type: 'variable', end: pos + match[0].length } : { type: 'error', end: pos + 2 }
+  }
   if (/\d/.test(c) || (c === '.' && /\d/.test(text[pos + 1] ?? ''))) {
     const match = /^(?:\d*\.?\d+|\d+\.)(?:[eE][+-]?\d+)?[\p{L}\p{N}_.]*/u.exec(text.slice(pos))!
     return { type: 'number', end: pos + match[0].length }
@@ -168,7 +175,7 @@ const conditionFunctions = new Set(['starts_with', 'ends_with'])
 const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'extract', 'typeof'])
 const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'first', 'last', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
-  type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
+  type === 'name' || type === 'builtin' || type === 'variable' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
 
 /**
  * Whether `if` at `pos` (just after it) starts a conditional rather than naming an attribute, as the server's parser
@@ -183,7 +190,7 @@ function startsCondition(text: string, pos: number): boolean {
   if (type === 'keyword') return word === 'not' && !/^\s*in(?![\p{L}\p{N}_.])/iu.test(text.slice(end))
   if (type === 'name') return !textOperators.has(word) && !['in', 'then', 'else'].includes(word)
   if (type === 'operator') return text[i] === '-'
-  return type === 'open' ? text[i] === '(' : type === 'builtin' || type === 'string' || type === 'number' || type === 'atom'
+  return type === 'open' ? text[i] === '(' : type === 'builtin' || type === 'variable' || type === 'string' || type === 'number' || type === 'atom'
 }
 
 /** The `if`, `then` and `else` keywords among `tokens` of `text`: if opens a conditional, then and else follow an operand. */
@@ -265,7 +272,7 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
       else if (functions.has(word) && next === '(') style = 'function'
       else style = 'property'
     } else {
-      style = { builtin: 'builtin', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
+      style = { builtin: 'builtin', variable: 'variable', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
     }
     state.infixNot = type === 'keyword' && word === 'not' && isOperand(state.prev) && !state.prevWord
     state.prev = type
@@ -280,6 +287,7 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
     'tql-number': tags.number,
     'tql-property': tags.propertyName,
     'tql-builtin': tags.special(tags.propertyName),
+    'tql-variable': tags.special(tags.variableName),
     'tql-function': tags.function(tags.variableName),
     'tql-operator': tags.operator,
     'tql-paren': tags.paren,
@@ -295,6 +303,7 @@ export const tqlHighlightStyle = HighlightStyle.define([
   { tag: tags.number, class: 'tql-number text-sky-700 dark:text-sky-400' },
   { tag: tags.propertyName, class: 'tql-property text-foreground' },
   { tag: tags.special(tags.propertyName), class: 'tql-builtin text-amber-700 dark:text-amber-400' },
+  { tag: tags.special(tags.variableName), class: 'tql-variable text-teal-700 dark:text-teal-400' },
   { tag: tags.function(tags.variableName), class: 'tql-function text-violet-700 dark:text-violet-400' },
   { tag: tags.operator, class: 'tql-operator text-muted-foreground' },
   { tag: tags.invalid, class: 'tql-invalid text-destructive' },

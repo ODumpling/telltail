@@ -434,6 +434,18 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.Equal(@"@Service = a\u0001b\nc\u007F", Assert.Single(await History(id)).Group);
     }
 
+    // A group's id hashes its key columns' names, which are the group keys as printed: printing them differently would
+    // give every group of a saved rule a new id (resolving and re-firing them, restarting baselines). This is the id the
+    // printing before dashboard variables gave a chained condition.
+    [Fact]
+    public void A_group_id_is_the_same_as_before_for_a_chained_condition()
+    {
+        var query = TqlParser.ParseAggregate("select count(*) group by if a = 1 and b = 2 and c = 3 or d = 4 then 'x' else 'y'");
+        var column = query.Columns[0];
+        Assert.Equal("if ((((a = 1) and (b = 2)) and (c = 3)) or (d = 4)) then 'x' else 'y'", column.Name);
+        Assert.Equal("746bf6c33acbac2d33bf2329e0beeb71", AlertGroupKey.From(query.Columns, ["x", 3.0]).Id);
+    }
+
     [Fact]
     public void A_group_key_is_the_same_in_any_column_order_and_shortened_safely()
     {
