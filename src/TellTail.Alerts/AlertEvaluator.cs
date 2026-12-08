@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TellTail.Alerts.Anomaly;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -115,8 +116,12 @@ public sealed partial class AlertEvaluator(
     /// <param name="now">The end of the window.</param>
     /// <param name="computed">The computed fields the query and signals may use, as they are now.</param>
     /// <param name="cancellationToken">Stops the evaluation.</param>
+    /// <param name="baselines">
+    /// An anomaly rule's baselines (<see cref="AlertBaseline"/>; those learned for another basis are ignored): a series
+    /// without a ready one is learning, and never fires.
+    /// </param>
     public async Task<IReadOnlyList<AlertHistoryEntry>> EvaluateAsync(
-        AlertRule rule, DateTimeOffset now, ComputedFields computed, CancellationToken cancellationToken)
+        AlertRule rule, DateTimeOffset now, ComputedFields computed, CancellationToken cancellationToken, IReadOnlyCollection<AlertBaseline>? baselines = null)
     {
         var entries = new List<AlertHistoryEntry>();
         rule.LastEvaluatedAt = now;
@@ -125,6 +130,7 @@ public sealed partial class AlertEvaluator(
             return await EvaluateErrorGroupsAsync(rule, now, entries, cancellationToken);
         }
 
+        var order = AlertCondition.OrderOperator(rule);
         IReadOnlyList<GroupKey> groupBy;
         double? noData;
         double? value = null;
@@ -139,7 +145,7 @@ public sealed partial class AlertEvaluator(
                 {
                     groups = await QueryTimeout.RunAsync(
                         limits.Value.AlertTimeout,
-                        ct => MetricGroupsAsync(metrics, metric, rule.Operator, options.Value.GroupCap, now - rule.Window, now, now, ct),
+                        ct => MetricGroupsAsync(metrics, metric, order, options.Value.GroupCap, now - rule.Window, now, now, ct),
                         cancellationToken);
                 }
                 else
@@ -160,7 +166,7 @@ public sealed partial class AlertEvaluator(
                 {
                     groups = await QueryTimeout.RunAsync(
                         limits.Value.AlertTimeout,
-                        ct => GroupsAsync(events, query, rule.Operator, options.Value.GroupCap, now - rule.Window, now, now, ct),
+                        ct => GroupsAsync(events, query, order, options.Value.GroupCap, now - rule.Window, now, now, ct),
                         cancellationToken);
                 }
                 else
@@ -187,7 +193,13 @@ public sealed partial class AlertEvaluator(
         }
 
         rule.LastError = null;
-        var evaluation = new Evaluation { Computed = computed };
+        var evaluation = new Evaluation
+        {
+            Computed = computed,
+            Anomaly = rule.Condition == AlertConditionKind.Anomaly
+                ? new AnomalyJudge(rule, baselines, computed, AnomalyBaselines.Lookback(options.Value, limits.Value), now, noData == 0)
+                : null,
+        };
         var delivered = groups is null
             ? await EvaluateRuleAsync(rule, value, now, evaluation, entries, cancellationToken)
             : await EvaluateGroupsAsync(rule, groupBy, noData, groups, now, evaluation, entries, cancellationToken);
@@ -350,7 +362,7 @@ public sealed partial class AlertEvaluator(
         return new AlertGroupResult(groups, result.Truncated);
     }
 
-    private static double? Combine(AggregateFunction function, AlertOperator op, double? a, double? b)
+    internal static double? Combine(AggregateFunction function, AlertOperator op, double? a, double? b)
     {
         if (a is not { } x)
         {
@@ -479,8 +491,12 @@ public sealed partial class AlertEvaluator(
         }
 
         rule.LastValue = value;
-        var met = value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
-        return await StepAsync(rule, Series.Of(rule, evaluation), value, met, now, entries, cancellationToken) | delivered;
+        rule.LastExpected = evaluation.Anomaly?.Band("")?.Expected;
+        var met = Met(evaluation, rule, rule, "", value, now, out var reason);
+        var at = entries.Count;
+        delivered |= await StepAsync(rule, Series.Of(rule, evaluation), value, met, now, entries, cancellationToken);
+        Explain(entries, at, null, reason);
+        return delivered;
     }
 
     /// <summary>A grouped rule: each group on its own, then the rule's state as their summary.</summary>
@@ -520,8 +536,9 @@ public sealed partial class AlertEvaluator(
 
         // Groups missing from the results first, so the ones dropped make room for new ones. No events, unless the result
         // was capped: then they may be past the cap instead, and are known to be below the threshold only if the last
-        // group returned is (and so is no events).
-        var missingKnown = !result.Capped || (result.Groups.Count > 0 && !Met(rule, result.Groups[^1].Value) && !Met(rule, noEvents));
+        // group returned is (and so is no events). An anomaly rule's groups each have their own baseline, so the last one
+        // returned says nothing about the others: they are unknown.
+        var missingKnown = !result.Capped || (evaluation.Anomaly is null && result.Groups.Count > 0 && !Met(evaluation, rule, "", result.Groups[^1].Value) && !Met(evaluation, rule, "", noEvents));
         var missingValue = result.Capped ? null : noEvents;
         foreach (var group in rule.Groups.Where(g => !returned.Contains(g.Id)).OrderBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal).ToList())
         {
@@ -538,10 +555,14 @@ public sealed partial class AlertEvaluator(
                 if (sameKeys)
                 {
                     group.LastValue = missingValue;
+                    group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
                 }
 
-                var (sent, cutShort) = await StepGroupAsync(
-                    rule, group, sameKeys ? missingValue : null, sameKeys && Met(rule, missingValue), now, evaluation, entries, cancellationToken);
+                string? reason = null;
+                var met = sameKeys && Met(evaluation, rule, group, group.Id, missingValue, now, out reason);
+                var at = entries.Count;
+                var (sent, cutShort) = await StepGroupAsync(rule, group, sameKeys ? missingValue : null, met, now, evaluation, entries, cancellationToken);
+                Explain(entries, at, group.Id, reason);
                 delivered |= sent;
                 if (cutShort)
                 {
@@ -561,7 +582,7 @@ public sealed partial class AlertEvaluator(
             var expired = now - MissingSince(rule, group) >= expiry;
             if (!sameKeys
                 || (group.Status == AlertStatus.Ok && !WithinSuppression(rule, group, now)
-                    && (expired || (!group.Muted && !Met(rule, noEvents) && !Unresolved(rule, group)))))
+                    && (expired || (!group.Muted && !Met(evaluation, rule, group.Id, noEvents) && !Unresolved(rule, group)))))
             {
                 if (sameKeys && expired && Owed(rule, group).ToList<IChannelDelivery>() is { Count: > 0 } owed)
                 {
@@ -637,7 +658,11 @@ public sealed partial class AlertEvaluator(
 
             group.LastSeenAt = now;
             group.LastValue = value;
-            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(rule, value), now, evaluation, entries, cancellationToken);
+            group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
+            var met = Met(evaluation, rule, group, group.Id, value, now, out var reason);
+            var at = entries.Count;
+            var (sent, cutShort) = await StepGroupAsync(rule, group, value, met, now, evaluation, entries, cancellationToken);
+            Explain(entries, at, group.Id, reason);
             delivered |= sent;
             if (cutShort)
             {
@@ -656,7 +681,9 @@ public sealed partial class AlertEvaluator(
             entries.Add(Entry(
                 rule, null, now, AlertHistoryKind.Capped, null, AlertDelivery.None,
                 result.Capped
-                    ? $"More than {cap} groups: only the {cap} furthest past the threshold are evaluated (Alerts:MaxGroupsPerRule)."
+                    ? evaluation.Anomaly is not null
+                        ? $"More than {cap} groups: only the {cap} with the {(AlertCondition.OrderOperator(rule) == AlertOperator.LessThan ? "lowest" : "highest")} values are evaluated (Alerts:MaxGroupsPerRule)."
+                        : $"More than {cap} groups: only the {cap} furthest past the threshold are evaluated (Alerts:MaxGroupsPerRule)."
                     : $"{limit} groups are tracked, the most a rule keeps (twice Alerts:MaxGroupsPerRule): new groups are evaluated once others resolve or go."));
         }
 
@@ -693,7 +720,83 @@ public sealed partial class AlertEvaluator(
         }
     }
 
-    private static bool Met(AlertRule rule, double? value) => value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
+    // Whether a series' value meets the rule's condition: its threshold, or (an anomaly rule) a deviation from the series'
+    // baseline; while that has no band (learning again after the rule changed, or no longer learned), the series stays
+    // as it is (firing: whether it is now).
+    private static bool Met(Evaluation evaluation, AlertRule rule, string seriesId, double? value, bool firing = false) => evaluation.Anomaly is { } anomaly
+        ? anomaly.Met(seriesId, value, firing)
+        : value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
+
+    // Met for a series being stepped, keeping its BandlessSince: an anomaly series with no band stays as it is, but a
+    // firing one only until it has had none for GroupExpiry, or at once when the last refresh failed and it has no
+    // baseline of the rule's current basis at all (one that may never come): then it resolves, and `reason` says why.
+    private static bool Met(
+        Evaluation evaluation, AlertRule rule, IAlertSeriesState state, string seriesId, double? value, DateTimeOffset now, out string? reason)
+    {
+        reason = null;
+        if (evaluation.Anomaly is not { } anomaly)
+        {
+            state.BandlessSince = null;
+            return Met(evaluation, rule, seriesId, value);
+        }
+
+        if (anomaly.Band(seriesId) is not null)
+        {
+            state.BandlessSince = null;
+            var met = anomaly.Met(seriesId, value, firing: false);
+            if (!met && state.Status == AlertStatus.Firing && anomaly.LearnedShift(seriesId, state.FiringSince) is { } shifted)
+            {
+                // Not a recovery: the level it fired on is now the series' normal.
+                reason = evaluation.Reasons[seriesId] =
+                    $"The baseline learned the new level as normal: it changed at {AlertMessage.Time(shifted)} and has held since (going back to the old level now fires).";
+            }
+            else if (!met && state.Status == AlertStatus.Firing && anomaly.Stop(seriesId, state.FiringSince, value) is (var stopped, var learned))
+            {
+                // Not a recovery either: the count stopped, and has stayed stopped for most of the lookback (learned), or
+                // this hour's range takes in 0 (it usually has few, or varies widely).
+                reason = evaluation.Reasons[seriesId] = learned
+                    ? $"The baseline learned the outage as normal: the count has been at or near 0 since {AlertMessage.Time(stopped)}, most of the lookback (it may have stopped for good)."
+                    : $"Not a recovery: the count has been at or near 0 since {AlertMessage.Time(stopped)}, and this hour's usual range takes in 0; it fires again in the hours whose range doesn't while it stays stopped.";
+            }
+
+            return met;
+        }
+
+        state.BandlessSince ??= now;
+        if (state.Status != AlertStatus.Firing)
+        {
+            return false;
+        }
+
+        if (anomaly.RefreshFailed && !anomaly.Learned(seriesId))
+        {
+            reason = evaluation.Reasons[seriesId] = "No baseline to judge it by: learning it failed (see the rule's baseline).";
+            return false;
+        }
+
+        var expiry = GroupExpiry(rule.Interval);
+        if (now - state.BandlessSince >= expiry)
+        {
+            reason = evaluation.Reasons[seriesId] = $"No baseline to judge it by for {AlertDuration.Format(expiry)}: the rule changed and is being learned again, or the series is no longer learned.";
+            return false;
+        }
+
+        return true;
+    }
+
+    // Puts why a series resolved (reason, if any) on the resolve entries added for it since `at`.
+    private static void Explain(List<AlertHistoryEntry> entries, int at, string? groupId, string? reason)
+    {
+        if (reason is null)
+        {
+            return;
+        }
+
+        foreach (var entry in entries.Skip(at).Where(e => e.Kind == AlertHistoryKind.Resolved && e.GroupId == groupId))
+        {
+            entry.Detail = Truncate(entry.Detail is null ? reason : $"{reason} {entry.Detail}");
+        }
+    }
 
     // Whether an OK group still has a resolve due to a channel of the rule (it failed, or was skipped, when the group resolved).
     private static bool Unresolved(AlertRule rule, AlertGroupState group) => Owed(rule, group).Any();
@@ -727,6 +830,7 @@ public sealed partial class AlertEvaluator(
             {
                 channel.FiringSince = null;
                 channel.ResolveDueSince = null;
+                channel.ResolveReason = null;
             }
         }
 
@@ -792,6 +896,7 @@ public sealed partial class AlertEvaluator(
                 {
                     // Firing, no resolve is due (one that shows the earlier firing gets it, due afresh, when this clears).
                     channel.ResolveDueSince = null;
+                    channel.ResolveReason = null;
                     if (!showing)
                     {
                         channel.FiringSince = null;
@@ -851,6 +956,7 @@ public sealed partial class AlertEvaluator(
                 {
                     channel.FiringSince = null;
                     channel.ResolveDueSince = null;
+                    channel.ResolveReason = null;
                 }
             }
 
@@ -966,6 +1072,9 @@ public sealed partial class AlertEvaluator(
             SingleAttempt = once.Count > 0 ? once : null,
             ChannelFiringSince = shown,
             Computed = evaluation.Computed,
+            Band = evaluation.Anomaly?.Band(series.Group?.Id ?? ""),
+            Reason = !resolve ? null
+                : evaluation.Reasons.GetValueOrDefault(series.Group?.Id ?? "") ?? (resent ? deliveries.OfType<AlertGroupChannel>().Select(c => c.ResolveReason).FirstOrDefault(r => r is not null) : null),
         };
 
         // A group's resolve stays due on a channel that failed (or was skipped): see Unresolved.
@@ -1001,6 +1110,7 @@ public sealed partial class AlertEvaluator(
                         // Now shows the group's current firing.
                         current.FiringSince = null;
                         current.ResolveDueSince = null;
+                        current.ResolveReason = null;
                     }
                 }
                 else if (resolve)
@@ -1080,6 +1190,7 @@ public sealed partial class AlertEvaluator(
                     : shown is not null && shown.TryGetValue(channel.ChannelId, out var since) ? since
                     : notification.FiringSince;
                 channel.ResolveDueSince = due ? channel.ResolveDueSince ?? now : null;
+                channel.ResolveReason = due ? notification.Reason : null;
             }
         }
     }
@@ -1145,5 +1256,75 @@ public sealed partial class AlertEvaluator(
 
         /// <summary>The computed fields the rule's query and signals may use.</summary>
         public ComputedFields? Computed { get; init; }
+
+        /// <summary>
+        /// Why series (by id) resolved without a recovery (no baseline to judge them by, a level shift or a stopped count learned as
+        /// normal), for their resolve notifications.
+        /// </summary>
+        public Dictionary<string, string> Reasons { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>An anomaly rule's baselines, as they judge this evaluation; null for a threshold rule.</summary>
+        public AnomalyJudge? Anomaly { get; init; }
+    }
+
+    /// <summary>
+    /// Judges an anomaly rule's series at one time by their baselines: a series without a baseline of the rule's current
+    /// basis, or with too little history (<see cref="AlertRule.AnomalyMinHistory"/>), or whose hour has nothing expected
+    /// yet, is learning: no band, and the series stays as it is (it doesn't resolve or fire for it).
+    /// </summary>
+    private sealed class AnomalyJudge(
+        AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, ComputedFields computed, TimeSpan lookback, DateTimeOffset now, bool counts)
+    {
+        /// <summary>How far from a firing's start a level shift its baseline learned may be, to be what it fired on.</summary>
+        public static readonly TimeSpan ShiftFiring = AnomalyModel.StopFiring;
+
+        private readonly string _basis = AnomalyBaselines.Basis(rule, computed);
+        private readonly Dictionary<string, AlertBaseline> _baselines = Usable(rule, baselines, computed);
+        private readonly TimeSpan _minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
+
+        /// <summary>What the series' baseline expects now; null while it is learning.</summary>
+        public AnomalyBand? Band(string seriesId) =>
+            _baselines.TryGetValue(seriesId, out var baseline) && AnomalyModel.Ready(baseline, _minHistory)
+                ? AnomalyModel.Band(baseline.Slots, now, rule.Window, rule.AnomalySensitivity, counts)
+                : null;
+
+        /// <summary>
+        /// Whether the last refresh failed for the rule as it is now: not one from before an edit (or a computed field's
+        /// redefinition), which hasn't been learned since.
+        /// </summary>
+        public bool RefreshFailed => rule.BaselineError is not null && rule.BaselineBasis == _basis;
+
+        /// <summary>Whether the series has a baseline of the rule's current basis (ready or not).</summary>
+        public bool Learned(string seriesId) => _baselines.ContainsKey(seriesId);
+
+        /// <summary>
+        /// Where the series' baseline found the level shift it learned as normal (<see cref="BaselineSlots.ShiftedAt"/>),
+        /// when that is what a firing since <paramref name="firingSince"/> fired on: learned after the firing started, and
+        /// the shift within <see cref="ShiftFiring"/> of its start. Null otherwise.
+        /// </summary>
+        public DateTimeOffset? LearnedShift(string seriesId, DateTimeOffset? firingSince) =>
+            firingSince is { } since && _baselines.TryGetValue(seriesId, out var baseline) && baseline.Slots.ShiftedAt is { } at
+                && baseline.ComputedAt > since && (at - since).Duration() <= ShiftFiring
+                ? at
+                : null;
+
+        /// <summary>
+        /// Where the series' count stopped, when that is why a firing since <paramref name="firingSince"/> now resolves
+        /// (<see cref="AnomalyModel.Stop"/>). Null otherwise.
+        /// </summary>
+        public (DateTimeOffset At, bool Learned)? Stop(string seriesId, DateTimeOffset? firingSince, double? value) =>
+            firingSince is { } since && _baselines.TryGetValue(seriesId, out var baseline) && Band(seriesId) is { } band
+                ? AnomalyModel.Stop(baseline.Slots, band, since, value)
+                : null;
+
+        /// <summary>Whether the series deviates; with no band, <paramref name="firing"/> (it stays as it is).</summary>
+        public bool Met(string seriesId, double? value, bool firing) =>
+            Band(seriesId) is { } band ? AnomalyModel.Deviates(band, value, rule.AnomalyDirection, rule.AnomalyMinDeviation) : firing;
+
+        private static Dictionary<string, AlertBaseline> Usable(AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, ComputedFields computed)
+        {
+            var basis = AnomalyBaselines.Basis(rule, computed);
+            return (baselines ?? []).Where(b => b.Basis == basis).ToDictionary(b => b.SeriesId, StringComparer.Ordinal);
+        }
     }
 }

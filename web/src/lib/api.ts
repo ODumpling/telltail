@@ -1884,6 +1884,51 @@ export type AlertRuleInput = {
   service?: string | null
   /** An `errorGroups` rule: only groups with occurrences from this environment. */
   environment?: string | null
+  /**
+   * Makes it an anomaly rule: it fires when the value deviates from its learned baseline instead of passing the
+   * threshold (`operator` and `threshold` are then unused; the window is 1m to 1h). Null or left out: a threshold rule.
+   */
+  anomaly?: AlertAnomalyInput | null
+}
+
+export type AnomalyDirection = 'both' | 'above' | 'below'
+
+export const anomalyDirections: readonly AnomalyDirection[] = ['both', 'above', 'below']
+
+/** An anomaly condition: fire when the value is more than `sensitivity` spreads from what its baseline expects. */
+export type AlertAnomalyInput = {
+  /** N, 0.5 to 50 (default 3). */
+  sensitivity?: number
+  /** Default `both`. */
+  direction?: AnomalyDirection
+  /** History a series needs before it can fire: a duration, at least `1d` (default `14d`). */
+  minHistory?: string
+  /** Least deviation from the expected value that fires (default 0). */
+  minDeviation?: number
+}
+
+/**
+ * What the leader has learned for an anomaly rule: `pending` (not yet, or not since the query, window or signals
+ * changed), `learning` (too little history: nothing fires yet), `ready`, `none` (no history) or `error`.
+ */
+export type AnomalyBaselineStatus = 'pending' | 'learning' | 'ready' | 'none' | 'error'
+
+export type AlertAnomaly = Required<AlertAnomalyInput> & {
+  baseline: {
+    status: AnomalyBaselineStatus
+    refreshedAt: string | null
+    error: string | null
+    /** Baselines learned: one, or one per group. */
+    series: number
+    /** Of those, how many have enough history to fire. */
+    ready: number
+    /** While learning: when the first will have enough history. */
+    readyAt: string | null
+    /** The latest start of what the baselines were learned from (the least history any was learned from). */
+    learnedFrom: string | null
+    /** A series had more history than one refresh reads: its oldest was left out. */
+    shortened: boolean
+  }
 }
 
 export type AlertRuleKind = 'query' | 'errorGroups'
@@ -1900,6 +1945,8 @@ export type AlertState = {
   notificationError: string | null
   /** A grouped rule's groups in brief (`capped`: more than `Alerts:MaxGroupsPerRule`); null for an ungrouped rule. */
   groups?: { count: number; firing: number; capped: boolean } | null
+  /** An ungrouped anomaly rule: what its baseline expected at the last evaluation (null while learning). */
+  lastExpected?: number | null
 }
 
 /** One group of a grouped rule, with its own state. */
@@ -1916,10 +1963,14 @@ export type AlertGroup = {
   firingSince: string | null
   lastNotifiedAt: string | null
   muted: boolean
+  /** An anomaly rule: what the group's baseline expected at the last evaluation (null while learning). */
+  lastExpected?: number | null
 }
 
-export type AlertRule = AlertRuleInput & {
+export type AlertRule = Omit<AlertRuleInput, 'anomaly'> & {
   id: number
+  /** An anomaly rule's settings and baseline; null for a threshold rule. */
+  anomaly?: AlertAnomaly | null
   state: AlertState
   createdAt: string
   updatedAt: string
@@ -1959,6 +2010,65 @@ export const alertGroupsQuery = (id: number) =>
     queryFn: () => getJson<AlertGroup[]>(`/api/alerts/${id}/groups`),
     refetchInterval: 10_000,
   })
+
+/**
+ * An anomaly rule's chart or a preview: one series per window-wide bucket (`times`: bucket starts, Unix ms) with what
+ * was expected and the band around it (null where nothing is expected), and the buckets that deviate.
+ */
+export type AnomalyChart = {
+  window: string
+  sensitivity: number
+  direction: AnomalyDirection
+  minDeviation: number
+  status: 'ready' | 'learning' | 'pending' | 'none' | 'error'
+  message: string | null
+  historyFrom: string | null
+  readyAt: string | null
+  learnedAt: string | null
+  /** Where the series' baseline was learned from: later than `historyFrom` where its oldest history was left out. */
+  learnedFrom: string | null
+  /** The series to choose from: a grouped query's groups (an ungrouped one has one, with an empty id). */
+  groups: { id: string; name: string | null }[]
+  group: string | null
+  points: {
+    times: number[]
+    values: (number | null)[]
+    expected: (number | null)[]
+    lower: (number | null)[]
+    upper: (number | null)[]
+    anomalies: boolean[]
+  } | null
+  /** The series' history was longer than the server reads: the oldest was left out (see `learnedFrom`). */
+  shortened: boolean
+  /** More groups than are learned: only those with the most history were. */
+  capped: boolean
+}
+
+/** An anomaly rule's chart from its stored baselines: one group (default the first) over the last `days` (1 to 7). */
+export const alertAnomalyQuery = (id: number, group: string | null, days: number) =>
+  queryOptions({
+    queryKey: ['alerts', id, 'anomaly', { group, days }],
+    queryFn: () => {
+      const params = new URLSearchParams({ days: String(days) })
+      if (group) params.set('group', group)
+      return getJson<AnomalyChart>(`/api/alerts/${id}/anomaly?${params}`)
+    },
+    refetchInterval: 60_000,
+  })
+
+export type AnomalyPreviewRequest = {
+  query: string
+  window: string
+  anomaly: AlertAnomalyInput
+  signalIds: number[]
+  group?: string | null
+  days?: number
+}
+
+/** Learns the baseline of a condition not saved yet from its history now, and charts it (nothing is saved). */
+export async function previewAlert(request: AnomalyPreviewRequest): Promise<AnomalyChart> {
+  return (await (await send('POST', '/api/alerts/preview', request)).json()) as AnomalyChart
+}
 
 /** Mutes or unmutes one group of a grouped rule (the rule's own mute silences every group). */
 export async function setAlertGroupMuted(id: number, groupId: string, muted: boolean): Promise<AlertGroup> {

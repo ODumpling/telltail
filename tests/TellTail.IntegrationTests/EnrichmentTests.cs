@@ -19,6 +19,7 @@ using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.LookupTables;
 using TellTail.Data.Users;
+using TellTail.Ingest.Pipelines;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -603,29 +604,313 @@ public sealed class EnrichmentTests : IDisposable
         Assert.False(warnings.ContainsKey("processors[3].field"));
     }
 
-    // A pattern's time limit can be hit on an ordinary string when the server is busy: a failure isn't kept for good.
+    // A pattern's time limit can be hit on an ordinary string when the server is busy: a failure isn't kept, but tried
+    // again within seconds; one that keeps failing (a hostile string) less and less often, at most a minute apart.
     [Fact]
-    public void A_user_agent_that_failed_to_parse_is_tried_again_a_minute_later()
+    public void A_user_agent_that_failed_to_parse_is_tried_again_soon_then_less_often()
     {
-        var clock = new OffsetTime();
+        var clock = new SteppedTime();
         var real = UAParser.Parser.GetDefault();
         var calls = 0;
         var failing = true;
-        var parser = new UserAgents(NullLogger<UserAgents>.Instance, clock, ua =>
-        {
-            calls++;
-            return failing ? throw new RegexMatchTimeoutException() : real.Parse(ua);
-        });
+        var parser = new UserAgents(
+            NullLogger<UserAgents>.Instance,
+            clock,
+            ua =>
+            {
+                calls++;
+                return failing ? throw new RegexMatchTimeoutException() : real.Parse(ua);
+            },
+            TimeSpan.FromMinutes(10));
 
         Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
         Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
         Assert.Equal(1, calls); // not tried again at once
 
+        Assert.Equal(
+            [5, 10, 20, 40, 60, 60],
+            Enumerable.Range(1, 6).Select(n => UserAgents.RetryAfter(n).TotalSeconds));
+        Assert.Equal(UserAgents.FirstRetryAfter, UserAgents.RetryAfter(1));
+        Assert.Equal(UserAgents.MaxRetryAfter, UserAgents.RetryAfter(int.MaxValue));
+        for (var failures = 1; failures <= 6; failures++)
+        {
+            clock.Offset += UserAgents.RetryAfter(failures) - TimeSpan.FromSeconds(1);
+            Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+            Assert.Equal(failures, calls); // not yet
+
+            clock.Offset += TimeSpan.FromSeconds(1);
+            Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+            Assert.Equal(failures + 1, calls); // tried again, and failed again
+        }
+
         failing = false;
-        clock.Offset = UserAgents.FailureRetryInterval;
+        clock.Offset += UserAgents.MaxRetryAfter;
         Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
         Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
-        Assert.Equal(2, calls); // one that parsed is kept
+        Assert.Equal(8, calls); // one that parsed is kept
+    }
+
+    // ua-parser gives up on a pattern past its time limit without saying so: that part comes back unknown (as Other). A
+    // parse that took at least half the limit and left a part unknown may have run out of time: what it recognized is
+    // used (also until the string is tried again), but isn't kept, and the string is tried again soon.
+    [Fact]
+    public void A_slow_user_agent_parse_that_left_a_part_unrecognized_is_used_but_not_kept()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var slow = true;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
+        var parser = new UserAgents(
+            loggers.CreateLogger<UserAgents>(),
+            clock,
+            ua =>
+            {
+                calls++;
+                if (slow)
+                {
+                    clock.Offset += limit / 2;
+                }
+
+                return real.Parse(ua);
+            },
+            limit);
+
+        // curl names no system or device.
+        var first = parser.Parse("curl/8.5.0")!;
+        Assert.Equal("curl", first.Browser);
+        Assert.Null(first.Os);
+        Assert.Empty(logs.Messages); // once can be a pause
+
+        // Not kept, but what it recognized is given until it is tried again.
+        clock.Offset += UserAgents.FirstRetryAfter - TimeSpan.FromSeconds(1);
+        Assert.Same(first, parser.Parse("curl/8.5.0"));
+        Assert.Equal(1, calls);
+
+        // Slow and partial again: now it's worth a warning (once).
+        clock.Offset += TimeSpan.FromSeconds(1);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
+        Assert.Contains("may have run out of time", Assert.Single(logs.Messages).Text, StringComparison.Ordinal);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
+
+        slow = false;
+        clock.Offset += UserAgents.RetryAfter(2);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(3, calls); // one that came out quickly is kept
+        Assert.Single(logs.Messages);
+    }
+
+    // A throw counts toward the wait before a retry, but not toward the "slow and partial twice in a row" warning.
+    [Fact]
+    public void A_throw_then_a_slow_partial_parse_is_not_warned_about_as_slow_twice()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
+        var parser = new UserAgents(
+            loggers.CreateLogger<UserAgents>(),
+            clock,
+            ua =>
+            {
+                if (++calls == 1)
+                {
+                    throw new InvalidOperationException("first");
+                }
+
+                clock.Offset += limit / 2;
+                return real.Parse(ua);
+            },
+            limit);
+
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Contains("InvalidOperationException", Assert.Single(logs.Messages).Text, StringComparison.Ordinal);
+
+        clock.Offset += UserAgents.RetryAfter(1);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
+        Assert.Single(logs.Messages); // slow and partial once, after a throw: not twice in a row
+
+        clock.Offset += UserAgents.RetryAfter(2);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(3, calls);
+        Assert.Equal(2, logs.Messages.Count);
+        Assert.Contains("may have run out of time", logs.Messages.Last().Text, StringComparison.Ordinal);
+    }
+
+    // A desktop browser's device is Other, so a slow parse of one is never kept: its fields stay on later events while
+    // it waits to be tried again, and a quick parse then keeps it.
+    [Fact]
+    public void A_slow_desktop_browser_keeps_its_fields_until_it_is_tried_again()
+    {
+        const string Desktop = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var slow = true;
+        var parser = new UserAgents(
+            NullLogger<UserAgents>.Instance,
+            clock,
+            ua =>
+            {
+                calls++;
+                if (slow)
+                {
+                    clock.Offset += limit;
+                }
+
+                return real.Parse(ua);
+            },
+            limit);
+
+        var first = parser.Parse(Desktop)!;
+        Assert.Equal(("Chrome", "Windows", "desktop"), (first.Browser, first.Os, first.DeviceType));
+        for (var i = 0; i < 3; i++)
+        {
+            clock.Offset += TimeSpan.FromSeconds(1);
+            Assert.Same(first, parser.Parse(Desktop));
+        }
+
+        Assert.Equal(1, calls);
+
+        slow = false;
+        clock.Offset += UserAgents.FirstRetryAfter;
+        var kept = parser.Parse(Desktop)!;
+        Assert.Equal(("Chrome", "Windows", "desktop"), (kept.Browser, kept.Os, kept.DeviceType));
+        Assert.Same(kept, parser.Parse(Desktop));
+        Assert.Equal(2, calls);
+    }
+
+    // Telling the device type runs a pattern with a time limit of its own: if that throws, it is a failure like the
+    // parse's own (nothing, tried again later), never an exception for the processor.
+    [Fact]
+    public void A_user_agent_whose_classification_throws_parses_as_nothing_and_is_tried_again()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var describes = 0;
+        var failing = true;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
+        var parser = new UserAgents(
+            loggers.CreateLogger<UserAgents>(),
+            clock,
+            ua => real.Parse(ua),
+            TimeSpan.FromMinutes(10),
+            (client, ua) =>
+            {
+                describes++;
+                return failing
+                    ? throw new RegexMatchTimeoutException(ua, "pattern", TimeSpan.FromMilliseconds(100))
+                    : new UserAgentInfo(browser: client.Browser.Family);
+            });
+
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Contains("RegexMatchTimeoutException", Assert.Single(logs.Messages).Text, StringComparison.Ordinal);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(1, describes); // waits to be tried again
+
+        clock.Offset += UserAgents.FirstRetryAfter - TimeSpan.FromSeconds(1);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(1, describes);
+
+        clock.Offset += TimeSpan.FromSeconds(1);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(2, describes); // tried again, failed again: twice as long now
+
+        failing = false;
+        clock.Offset += UserAgents.RetryAfter(2) - TimeSpan.FromSeconds(1);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(2, describes);
+
+        clock.Offset += TimeSpan.FromSeconds(1);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(3, describes);
+        Assert.Single(logs.Messages);
+    }
+
+    // A slow parse that recognized the browser, system and device is kept, because every part was recognized (a pause,
+    // the patterns' background compilation): it isn't warned about.
+    [Fact]
+    public void A_slow_user_agent_parse_that_recognized_everything_is_kept()
+    {
+        const string IPhone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
+        var parser = new UserAgents(
+            loggers.CreateLogger<UserAgents>(),
+            clock,
+            ua =>
+            {
+                calls++;
+                clock.Offset += limit;
+                return real.Parse(ua);
+            },
+            limit);
+
+        Assert.Equal("Mobile Safari", parser.Parse(IPhone)!.Browser);
+        Assert.Equal("iOS", parser.Parse(IPhone)!.Os);
+        Assert.Equal("iPhone", parser.Parse(IPhone)!.DeviceModel);
+        Assert.Equal(1, calls);
+        Assert.Empty(logs.Messages);
+    }
+
+    // At a string's first sighting, and when it is tried again, the callers asking for it at once share one parse.
+    [Fact]
+    public async Task A_user_agent_is_parsed_once_however_many_ask_for_it_at_once()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var calls = 0;
+        var failing = false;
+        using var started = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        var parser = new UserAgents(
+            NullLogger<UserAgents>.Instance,
+            clock,
+            ua =>
+            {
+                Interlocked.Increment(ref calls);
+                started.Release();
+                release.Wait(TimeSpan.FromSeconds(30));
+                return failing ? throw new RegexMatchTimeoutException() : real.Parse(ua);
+            },
+            TimeSpan.FromMinutes(10));
+
+        async Task<UserAgentInfo?[]> AllAtOnceAsync()
+        {
+            release.Reset();
+            var parses = Enumerable.Range(0, 8).Select(_ => Task.Run(() => parser.Parse("curl/8.5.0"))).ToList();
+            Assert.True(await started.WaitAsync(TimeSpan.FromSeconds(30), Ct));
+            // Give the others time to ask while the first parse is running.
+            await Task.Delay(200, Ct);
+            release.Set();
+            return await Task.WhenAll(parses);
+        }
+
+        failing = true;
+        Assert.All(await AllAtOnceAsync(), info => Assert.True(info!.IsEmpty));
+        Assert.Equal(1, calls);
+
+        failing = false;
+        clock.Offset += UserAgents.FirstRetryAfter;
+        Assert.All(await AllAtOnceAsync(), info => Assert.Equal("curl", info!.Browser));
+        Assert.Equal(2, calls);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
     }
 
     [Fact]
@@ -1102,7 +1387,7 @@ public sealed class EnrichmentTests : IDisposable
     public void A_fire_tv_model_is_found_past_an_earlier_aft()
     {
         var nothing = UAParser.Parser.GetDefault().Parse("curl/8.5.0");
-        var parser = new UserAgents(NullLogger<UserAgents>.Instance, TimeProvider.System, _ => nothing);
+        var parser = new UserAgents(NullLogger<UserAgents>.Instance, TimeProvider.System, _ => nothing, TimeSpan.FromMinutes(10));
         Assert.Equal("tv", parser.Parse("Minecraft/1.0 (Linux; Android 9; AFTKA Build/PS7633.3445N)")!.DeviceType);
         Assert.Equal("tv", parser.Parse("App/2.0 (Linux; Android 9; aftermath; AFTMM)")!.DeviceType);
         Assert.Null(parser.Parse("Minecraft/1.0 (Windows NT 10.0; Win64)")!.DeviceType);
@@ -1184,5 +1469,23 @@ public sealed class EnrichmentTests : IDisposable
         public TimeSpan Offset { get; set; }
 
         public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
+    }
+
+    /// <summary>
+    /// A stopped clock whose timestamps (elapsed time) move only when <see cref="Offset"/> does, so a pause on a busy
+    /// machine can't carry a test past a deadline it checks. Its wall clock runs backward as they move forward (as if it
+    /// were set back): a wait measured on the wall clock would never end.
+    /// </summary>
+    private sealed class SteppedTime : TimeProvider
+    {
+        private readonly DateTimeOffset _start = System.GetUtcNow();
+
+        public TimeSpan Offset { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => _start - Offset;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Offset.Ticks;
     }
 }

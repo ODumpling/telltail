@@ -1,0 +1,198 @@
+== slack ==
+{
+  "text": "[RESOLVED] Checkout &lt;errors&gt; &amp; timeouts: no baseline to judge it by for 1d (avg(Elapsed) = 90 (avg(Elapsed) deviates from baseline by &gt; 3× spread (above, by at least 10) in 1h))",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "✅ Resolved: Checkout <errors> & timeouts"
+      }
+    },
+    {
+      "type": "section",
+      "fields": [
+        {
+          "type": "mrkdwn",
+          "text": "*Value*\navg(Elapsed) = 90"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Resolved because*\nNo baseline to judge it by for 1d: the rule changed and is being learned again, or the series is no longer learned."
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Condition*\navg(Elapsed) deviates from baseline by &gt; 3× spread (above, by at least 10) in 1h"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Time*\n2026-12-04 12:00:00 UTC"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Firing since*\n2026-12-03 12:00:00 UTC"
+        }
+      ]
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Query*\n```select avg(Elapsed) where @Service = 'checkout' and Elapsed &gt; 100```"
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Open events"
+          },
+          "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-04T11%3A00%3A00Z&to=2026-12-04T12%3A00%3A00Z"
+        }
+      ]
+    }
+  ]
+}
+== teams ==
+{
+  "type": "message",
+  "summary": "[RESOLVED] Checkout <errors> & timeouts: no baseline to judge it by for 1d (avg(Elapsed) = 90 (avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h))",
+  "attachments": [
+    {
+      "contentType": "application/vnd.microsoft.card.adaptive",
+      "content": {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "msteams": {
+          "width": "Full"
+        },
+        "body": [
+          {
+            "type": "TextBlock",
+            "text": "Resolved: Checkout \\<errors> & timeouts",
+            "size": "Large",
+            "weight": "Bolder",
+            "color": "Good",
+            "wrap": true
+          },
+          {
+            "type": "FactSet",
+            "facts": [
+              {
+                "title": "Value",
+                "value": "avg(Elapsed) = 90"
+              },
+              {
+                "title": "Resolved because",
+                "value": "No baseline to judge it by for 1d: the rule changed and is being learned again, or the series is no longer learned."
+              },
+              {
+                "title": "Condition",
+                "value": "avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h"
+              },
+              {
+                "title": "Time",
+                "value": "2026-12-04 12:00:00 UTC"
+              },
+              {
+                "title": "Firing since",
+                "value": "2026-12-03 12:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "type": "TextBlock",
+            "text": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
+            "fontType": "Monospace",
+            "isSubtle": true,
+            "wrap": true
+          }
+        ],
+        "actions": [
+          {
+            "type": "Action.OpenUrl",
+            "title": "Open events",
+            "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-04T11%3A00%3A00Z&to=2026-12-04T12%3A00%3A00Z"
+          }
+        ]
+      }
+    }
+  ]
+}
+== webhook ==
+{
+  "status": "resolved",
+  "reminder": false,
+  "text": "[RESOLVED] Checkout <errors> & timeouts: no baseline to judge it by for 1d (avg(Elapsed) = 90 (avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h))",
+  "rule": {
+    "id": 7,
+    "title": "Checkout <errors> & timeouts",
+    "kind": "query",
+    "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
+    "condition": "avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h",
+    "signals": [],
+    "service": null,
+    "environment": null,
+    "anomaly": {
+      "sensitivity": 3,
+      "direction": "above",
+      "minHistory": "7d",
+      "minDeviation": 10
+    }
+  },
+  "group": null,
+  "value": 90,
+  "reason": "No baseline to judge it by for 1d: the rule changed and is being learned again, or the series is no longer learned.",
+  "expected": null,
+  "operator": ">=",
+  "threshold": 250,
+  "window": "1h",
+  "firingSince": "2026-12-03T12:00:00+00:00",
+  "at": "2026-12-04T12:00:00+00:00",
+  "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-04T11%3A00%3A00Z&to=2026-12-04T12%3A00%3A00Z",
+  "errorGroups": null,
+  "errorGroupsFound": null
+}
+== email subject ==
+[RESOLVED] Checkout <errors> & timeouts: no baseline to judge it by for 1d (avg(Elapsed) = 90 (avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h))
+== email text ==
+Checkout <errors> & timeouts has resolved.
+
+Value: avg(Elapsed) = 90
+Resolved because: No baseline to judge it by for 1d: the rule changed and is being learned again, or the series is no longer learned.
+Condition: avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h
+Time: 2026-12-04 12:00:00 UTC
+Firing since: 2026-12-03 12:00:00 UTC
+Query: select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100
+
+Open events: https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-04T11%3A00%3A00Z&to=2026-12-04T12%3A00%3A00Z
+
+-- 
+Sent by TellTail
+== email html ==
+<!DOCTYPE html>
+<html><body style="font-family: system-ui, sans-serif; font-size: 14px; color: #111;">
+<h2 style="margin: 0 0 12px; color: #15803d;">Resolved: Checkout &lt;errors&gt; &amp; timeouts</h2>
+<table style="border-collapse: collapse;">
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Value</th><td>avg(Elapsed) = 90</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Resolved because</th><td>No baseline to judge it by for 1d: the rule changed and is being learned again, or the series is no longer learned.</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Condition</th><td>avg(Elapsed) deviates from baseline by &gt; 3&#215; spread (above, by at least 10) in 1h</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Time</th><td>2026-12-04 12:00:00 UTC</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Firing since</th><td>2026-12-03 12:00:00 UTC</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Query</th><td style="font-family: ui-monospace, monospace;">select avg(Elapsed) where @Service = &#39;checkout&#39; and Elapsed &gt; 100</td></tr>
+</table>
+<p><a href="https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&amp;from=2026-12-04T11%3A00%3A00Z&amp;to=2026-12-04T12%3A00%3A00Z">Open events</a></p>
+<p style="color: #777; font-size: 12px;">Sent by TellTail</p>
+</body></html>
+== default body template ==
+Resolved: Checkout <errors> & timeouts
+Value: 90
+Condition: avg(Elapsed) deviates from baseline by > 3× spread (above, by at least 10) in 1h
+Resolved because: No baseline to judge it by for 1d: the rule changed and is being learned again, or the series is no longer learned.
+Firing since: 2026-12-03 12:00:00 UTC
+Query: select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100
+Events: https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-04T11%3A00%3A00Z&to=2026-12-04T12%3A00%3A00Z

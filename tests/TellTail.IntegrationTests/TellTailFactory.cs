@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using TellTail.Ingest.Pipelines;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -91,6 +92,19 @@ public class TellTailFactory : WebApplicationFactory<Program>
         {
             builder.UseSetting(key, value);
         }
+
+        // The user agent patterns' 50 ms limit, and an extract pattern's 100 ms, can run out on a busy test machine, and
+        // the fields are then left out.
+        builder.ConfigureTestServices(s =>
+        {
+            s.AddSingleton(sp => new UserAgents(
+                sp.GetRequiredService<ILogger<UserAgents>>(), sp.GetRequiredService<TimeProvider>(), parse: null, matchTimeout: TimeSpan.FromSeconds(30)));
+            s.AddSingleton(sp => new PipelineServices(
+                sp.GetRequiredService<GeoIpDatabases>(),
+                sp.GetRequiredService<UserAgents>(),
+                sp.GetRequiredService<LookupTableCache>(),
+                matchTimeout: TimeSpan.FromSeconds(30)));
+        });
 
         if (TestServices is not null)
         {

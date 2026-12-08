@@ -26,7 +26,7 @@ public sealed class PipelineCounters(int processors)
     /// <summary><see cref="Stopwatch"/> ticks spent in each processor, its condition included.</summary>
     public long[] Ticks { get; } = new long[processors];
 
-    /// <summary>Runs whose pattern took longer than <see cref="PipelineCompiler.MatchTimeout"/> (counted as failures too).</summary>
+    /// <summary>Runs whose pattern took longer than its time limit (<see cref="PipelineServices.MatchTimeout"/>; counted as failures too).</summary>
     public long[] Timeouts { get; } = new long[processors];
 
     /// <summary>Events whose time budget ran out in this pipeline (later processors didn't run on them).</summary>

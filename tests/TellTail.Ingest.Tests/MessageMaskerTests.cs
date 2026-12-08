@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using TellTail.Core.Events;
@@ -283,73 +282,68 @@ public sealed class MessageMaskerTests
         Assert.Equal("<n>…", MessageMasker.Mask(new string('7', MessageMasker.MaxInputLength + 10)));
     }
 
-    public static TheoryData<string, string> Hostile => new()
+    public static TheoryData<string> Hostile => new(HostileInputs.Keys);
+
+    // Hostile inputs of about the given length: each repeats what makes a matcher try hardest at every position.
+    private static readonly Dictionary<string, Func<int, string>> HostileInputs = new()
     {
-        { "digits", new string('1', 100_000) },
-        { "dots", string.Concat(Enumerable.Repeat("1.", 50_000)) },
-        { "colons", string.Concat(Enumerable.Repeat("a:", 50_000)) },
-        { "double colons", string.Concat(Enumerable.Repeat("::1", 30_000)) },
-        { "quotes", string.Concat(Enumerable.Repeat(" \"", 50_000)) },
-        { "curly quotes", string.Concat(Enumerable.Repeat(" “", 50_000)) },
-        { "curly singles", string.Concat(Enumerable.Repeat(" ‘a", 30_000)) },
-        { "escaped quotes", " \"" + string.Concat(Enumerable.Repeat("\\\"", 50_000)) },
-        { "quotes followed by letters", string.Concat(Enumerable.Repeat("='a", 30_000)) },
-        { "at signs", string.Concat(Enumerable.Repeat("a.", 30_000)) + "@" },
-        { "local parts", string.Concat(Enumerable.Repeat("a@", 50_000)) },
-        { "schemes", string.Concat(Enumerable.Repeat("a://", 30_000)) },
-        { "jwt starts", string.Concat(Enumerable.Repeat(" eyJ", 30_000)) },
-        { "jwt parts", "eyJ" + string.Concat(Enumerable.Repeat("a.", 50_000)) },
-        { "paths", string.Concat(Enumerable.Repeat("/a", 50_000)) },
-        { "path starts", string.Concat(Enumerable.Repeat(" /a", 30_000)) },
-        { "windows paths", string.Concat(Enumerable.Repeat("C:\\", 30_000)) },
-        { "pairs", string.Concat(Enumerable.Repeat("a=", 50_000)) },
-        { "pair values", "k=" + string.Concat(Enumerable.Repeat("1:", 50_000)) },
-        { "pair urls", string.Concat(Enumerable.Repeat("k=a://", 683)) + ":" },
-        { "pair windows paths", string.Concat(Enumerable.Repeat("k=C:\a", 683)) + "." },
-        { "pair url punctuation", string.Concat(Enumerable.Repeat("k=a://", 300)) + new string('.', 2000) + "x" },
-        { "pair brackets", "k=" + string.Concat(Enumerable.Repeat("({[<", 25_000)) },
-        { "pair closing brackets", string.Concat(Enumerable.Repeat("k=(a)}", 20_000)) },
-        { "name words", string.Concat(Enumerable.Repeat("user_name=Ab Cd Ef Gh ", 5_000)) },
-        { "keys", string.Concat(Enumerable.Repeat("{\"a\":", 20_000)) },
-        { "keyed values", string.Concat(Enumerable.Repeat("\"a\": \"", 20_000)) },
-        { "name digits", string.Concat(Enumerable.Repeat("ab1", 30_000)) },
-        { "month dates", string.Concat(Enumerable.Repeat("Mon Dec  7 ", 10_000)) },
-        { "day month dates", string.Concat(Enumerable.Repeat("07/Dec/2026:", 10_000)) },
-        { "pods", string.Concat(Enumerable.Repeat("a-bcdfgh2-", 10_000)) },
-        { "hex", string.Concat(Enumerable.Repeat("a1", 50_000)) },
-        { "guid prefixes", string.Concat(Enumerable.Repeat("aaaaaaaa-aaaa-", 10_000)) },
-        { "dates", string.Concat(Enumerable.Repeat("2026-12-", 10_000)) },
-        { "whitespace", new string(' ', 100_000) + "x" },
-        { "lone surrogates", new string('\uD800', 100_000) },
+        ["digits"] = n => new string('1', n),
+        ["dots"] = n => Fill("1.", n),
+        ["dotted words"] = n => Fill("a.", n),
+        ["colons"] = n => Fill("a:", n),
+        ["double colons"] = n => Fill("::1", n),
+        ["quotes"] = n => Fill(" \"", n),
+        ["curly quotes"] = n => Fill(" “", n),
+        ["curly singles"] = n => Fill(" ‘a", n),
+        ["escaped quotes"] = n => " \"" + Fill("\\\"", n - 2),
+        ["quotes followed by letters"] = n => Fill("='a", n),
+        ["at signs"] = n => Fill("a.", n - 1) + "@",
+        ["local parts"] = n => Fill("a@", n),
+        ["schemes"] = n => Fill("a://", n),
+        ["jwt starts"] = n => Fill(" eyJ", n),
+        ["jwt parts"] = n => "eyJ" + Fill("a.", n - 3),
+        ["paths"] = n => Fill("/a", n),
+        ["path starts"] = n => Fill(" /a", n),
+        ["windows paths"] = n => Fill("C:\\", n),
+        ["pairs"] = n => Fill("a=", n),
+        ["pair values"] = n => "k=" + Fill("1:", n - 2),
+        ["pair urls"] = n => Fill("k=a://", n - 1) + ":",
+        ["pair windows paths"] = n => Fill(@"k=C:\a", n - 1) + ".",
+        ["pair url punctuation"] = n => Fill("k=a://", n * 9 / 20) + new string('.', n / 2) + "x",
+        ["pair brackets"] = n => "k=" + Fill("({[<", n - 2),
+        ["pair closing brackets"] = n => Fill("k=(a)}", n),
+        ["name words"] = n => Fill("user_name=Ab Cd Ef Gh ", n),
+        ["keys"] = n => Fill("{\"a\":", n),
+        ["keyed values"] = n => Fill("\"a\": \"", n),
+        ["name digits"] = n => Fill("ab1", n),
+        ["month dates"] = n => Fill("Mon Dec  7 ", n),
+        ["day month dates"] = n => Fill("07/Dec/2026:", n),
+        ["pods"] = n => Fill("a-bcdfgh2-", n),
+        ["hex"] = n => Fill("a1", n),
+        ["guid prefixes"] = n => Fill("aaaaaaaa-aaaa-", n),
+        ["dates"] = n => Fill("2026-12-", n),
+        ["whitespace"] = n => new string(' ', n - 1) + "x",
+        ["lone surrogates"] = n => new string('\uD800', n),
     };
 
     [Theory]
     [MemberData(nameof(Hostile))]
-    public void Hostile_input_takes_linear_time(string name, string message)
+    public void Hostile_input_takes_linear_time(string name)
     {
-        // Every input is cut to MaxInputLength. A plain message as long is the yardstick. A hostile one costs a constant
-        // factor more per character (more matchers try at each position: up to about ten times, as a=a=a=... does), while
-        // a superlinear matcher reads the rest of the text again at each position: hundreds of times (k=a://k=a://... took
-        // 2.7 ms when it did). Timed warm, alternating the two, the best of several rounds (Compare), so a busy machine or
-        // the JIT slows both; the floor keeps a fast machine's noise from failing it.
-        var plain = string.Concat(Enumerable.Repeat("User 42 signed in from 10.0.0.7 at 2026-12-07T10:00:00Z ", 80))[..MessageMasker.MaxInputLength];
-        var (took, yardstick) = Compare(message, plain);
-        Assert.True(took <= 25 * Math.Max(yardstick, 0.02), $"{name}: {took:0.0000} ms a mask, a plain message {yardstick:0.0000} ms");
-    }
+        // A hostile input costs a constant factor more per character than a plain one (more matchers try at each
+        // position), while a superlinear matcher reads the rest of the text again at each position (k=a://k=a://... took
+        // 2.7 ms when it did). So 16 times the input takes at most about 16 times as long, or 256 if superlinear (Growth:
+        // by the ratio, so a slow or busy machine is much less likely to fail it). Also from 64 characters: masking stops at MaxLength
+        // characters of output, which most of these reach within the first 500 or so.
+        var input = HostileInputs[name];
+        Growth.AssertLinear(name, Mask, input, 64, 1024);
+        Growth.AssertLinear(name, Mask, input, MessageMasker.MaxInputLength / 16, MessageMasker.MaxInputLength);
 
-    [Fact]
-    public void Every_position_is_read_a_bounded_number_of_times()
-    {
-        // Four times the input (below the cap) takes at most about four times as long, for the worst inputs above (a
-        // superlinear matcher: sixteen).
-        foreach (var unit in new[] { " “", " ‘a", "a.", "='a", "1.", "/a", " eyJ", "a=", "a:", "k=a://" })
-        {
-            var small = string.Concat(Enumerable.Repeat(unit, MessageMasker.MaxInputLength / unit.Length / 4));
-            var large = string.Concat(Enumerable.Repeat(unit, MessageMasker.MaxInputLength / unit.Length));
-            var (took, yardstick) = Compare(large, small);
-            var ratio = took / Math.Max(yardstick, 0.002);
-            Assert.True(ratio < 12, $"'{unit}': 4x the input took {ratio:0.0}x as long");
-        }
+        // Past MaxInputLength the rest is cut: 25 times as much text takes about as long (if read: 25 times as long).
+        var full = input(MessageMasker.MaxInputLength);
+        Growth.AssertAtMost(name + " (cut)", Mask, full, full + input(24 * MessageMasker.MaxInputLength), 8);
+
+        static void Mask(string message) => MessageMasker.Mask(message);
     }
 
     [Fact]
@@ -500,34 +494,7 @@ public sealed class MessageMaskerTests
         Assert.Equal(EventPatterns.Of("Hi {Name}", "Hi Grace").Key, assigned[1].Pattern);
     }
 
-    // Milliseconds a mask of message and of yardstick takes: warmed up first (so both run the JIT's optimised code), then
-    // the best of rounds that time the two in turn, so a pause or a busy machine in one round doesn't count against one.
-    private static (double Message, double Yardstick) Compare(string message, string yardstick)
-    {
-        for (var i = 0; i < 100; i++)
-        {
-            MessageMasker.Mask(message);
-            MessageMasker.Mask(yardstick);
-        }
-
-        double best = double.MaxValue, bestYardstick = double.MaxValue;
-        for (var round = 0; round < 10; round++)
-        {
-            bestYardstick = Math.Min(bestYardstick, Time(yardstick));
-            best = Math.Min(best, Time(message));
-        }
-
-        return (best, bestYardstick);
-
-        static double Time(string text)
-        {
-            var watch = Stopwatch.StartNew();
-            for (var i = 0; i < 20; i++)
-            {
-                MessageMasker.Mask(text);
-            }
-
-            return watch.Elapsed.TotalMilliseconds / 20;
-        }
-    }
+    // unit repeated, cut to length characters.
+    private static string Fill(string unit, int length) =>
+        string.Concat(Enumerable.Repeat(unit, (length / unit.Length) + 1))[..length];
 }
