@@ -157,7 +157,8 @@ public sealed class CompactionTests : IDisposable
     public async Task Profile_segments_are_not_merged_at_a_stack_byte_limit_of_zero_or_less(long limit)
     {
         var segments = new[] { 0, 1, 2 }.Select(i => new SegmentInfo(
-            Guid.CreateVersion7(), $"s{i}", Day(-1).AddHours(i), Day(-1).AddHours(i), 1, 1, [], [], Day(-1), []) { StackBytes = 0 });
+            Guid.CreateVersion7(), $"s{i}", Day(-1).AddHours(i), Day(-1).AddHours(i), 1, 1, [], [], Day(-1), [])
+        { StackBytes = 0 });
         Assert.Empty(DuckDbEventStore.PlanCompaction(segments, Now, MaxRows, limit));
 
         using var store = DuckDbEventStore.Open(_dataPath);
