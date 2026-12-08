@@ -226,6 +226,29 @@ describe('Settings > Storage', () => {
     expect(await screen.findByText(/skipped while a ClickHouse cutover was running/)).toBeInTheDocument()
   })
 
+  it('counts what a pass stopped part-way by a migration removed, and says it stopped', async () => {
+    const run = {
+      startedAt: '2026-12-03T11:00:00Z',
+      finishedAt: '2026-12-03T11:00:01Z',
+      eventsCutoff: '2026-11-03T11:00:00Z',
+      segmentsDeleted: 0,
+      segmentsRewritten: 2,
+      rowsDeleted: 40,
+      bytesDeleted: 1024 * 1024,
+      auditEntriesDeleted: 0,
+      error: null,
+      paused: true,
+    }
+    stubStorage({ ...usage, lastRetentionRun: run })
+
+    renderApp('/settings/storage')
+
+    const summary = await screen.findByText(/^Last run/)
+    expect(summary).toHaveTextContent('rewrote 2 segments (40 events, 1.0 MB).')
+    expect(summary).toHaveTextContent('Stopped part-way: a ClickHouse migration paused retention.')
+    expect(summary).not.toHaveTextContent('skipped')
+  })
+
   it('says when nothing is sealed yet and refreshes on demand', async () => {
     const user = userEvent.setup()
     const empty: StorageUsage = {

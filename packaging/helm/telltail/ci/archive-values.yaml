@@ -1,0 +1,11 @@
+# Single mode with tiered storage to an S3-compatible bucket (credentials from a Secret).
+archive:
+  enabled: true
+  after: "3.00:00:00"
+  bucket: telltail-archive
+  prefix: prod/
+  serviceUrl: https://minio.storage.svc:9000
+  forcePathStyle: true
+  cacheBytes: 21474836480
+  maxQueryBytes: 32212254720
+  existingSecret: telltail-archive

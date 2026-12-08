@@ -15,7 +15,7 @@ public sealed partial class DuckDbEventStore
     /// </summary>
     public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
     {
-        using var lease = _reaper.Enter();
+        using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
@@ -25,6 +25,8 @@ public sealed partial class DuckDbEventStore
         {
             segments = [.. segments.Where(s => mayMatch(s.Path))];
         }
+
+        segments = await FetchAsync(segments, cancellationToken);
 
         // One now() for every source the query reads.
         var now = aggregation.Now ?? DateTimeOffset.UtcNow;

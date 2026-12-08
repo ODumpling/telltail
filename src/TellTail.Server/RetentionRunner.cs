@@ -13,7 +13,11 @@ namespace TellTail.Server;
 
 /// <summary>One retention pass: when it ran and what it removed (segments, audit log entries), or why it failed.</summary>
 /// <param name="RowsDeleted">Events, spans, metric data points and profile samples; <paramref name="SpansDeleted"/> of them were spans and <paramref name="MetricPointsDeleted"/> metric data points and <paramref name="ProfileSamplesDeleted"/> profile samples.</param>
-/// <param name="Paused">The store skipped the pass (a ClickHouse cutover was running); the audit log was still pruned.</param>
+/// <param name="Paused">
+/// The store skipped the pass (a ClickHouse cutover was running; the audit log was still pruned), or stopped it part-way
+/// (per-filter rules working through archived segments when a migration paused retention): the counts are what it
+/// removed before then, and the next pass picks up the rest.
+/// </param>
 public sealed record RetentionRun(
     DateTimeOffset StartedAt,
     DateTimeOffset FinishedAt,
@@ -70,11 +74,21 @@ public sealed partial class RetentionRunner(
                 run = new RetentionRun(
                     startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, auditDeleted,
                     null, result.SegmentsRewritten, result.SpansDeleted, result.Paused, result.MetricPointsDeleted, result.ProfileSamplesDeleted);
+                var removed = result.SegmentsDeleted > 0 || result.SegmentsRewritten > 0;
                 if (result.Paused)
                 {
-                    LogPaused();
+                    // Skipped, or (per-filter rules working through archived segments) stopped part-way.
+                    if (removed)
+                    {
+                        LogStoppedPartWay();
+                    }
+                    else
+                    {
+                        LogPaused();
+                    }
                 }
-                else if (result.SegmentsDeleted > 0 || result.SegmentsRewritten > 0)
+
+                if (removed)
                 {
                     LogDeleted(
                         result.SegmentsDeleted, result.SegmentsRewritten, result.EventsDeleted, result.SpansDeleted, result.MetricPointsDeleted, result.ProfileSamplesDeleted,
@@ -158,6 +172,9 @@ public sealed partial class RetentionRunner(
 
     [LoggerMessage(LogLevel.Information, "Retention skipped this pass: a ClickHouse cutover is running")]
     private partial void LogPaused();
+
+    [LoggerMessage(LogLevel.Information, "Retention stopped part-way through archived segments: a ClickHouse migration paused it; the next pass picks up the rest")]
+    private partial void LogStoppedPartWay();
 
     [LoggerMessage(LogLevel.Error, "Retention pass failed")]
     private partial void LogFailed(Exception exception);
