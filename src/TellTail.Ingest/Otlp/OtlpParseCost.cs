@@ -1,4 +1,3 @@
-using System.Numerics;
 using Google.Protobuf;
 using Google.Protobuf.Reflection;
 
@@ -13,14 +12,22 @@ namespace TellTail.Ingest.Otlp;
 /// <para>
 /// Each message counts the object parsing builds for it (its fields, and the list each of its repeated fields has, by its
 /// descriptor); each string, byte string and number or bool in a oneof the object it is stored in; and each repeated
-/// field the array its list holds its values in (room for 8, doubling as it fills). That is what the parsed request
-/// holds, as Google.Protobuf builds messages, to within a few percent; fields it drops (unknown ones) count nothing.
-/// Parsing allocates at most twice it: besides, only the arrays the lists outgrow. A nested message costs 2 bytes on the
-/// wire and 40 to 200 once parsed, so many tiny nested values make a small request large.
+/// field the array its list holds its values in, grown as parsing grows it (<see cref="FieldState"/>). That is what the
+/// parsed request holds, as Google.Protobuf builds messages, to within a few percent; fields it drops (unknown ones)
+/// count nothing. Parsing allocates at most twice it: besides, only the arrays the lists outgrow. A nested message costs
+/// 2 bytes on the wire and 40 to 200 once parsed, so many tiny nested values make a small request large.
+/// </para>
+/// <para>
+/// A message field that isn't repeated, sent again in the same message, is merged into what the field holds: its lists
+/// grow on from where they were, and in a oneof the message is first copied into a new one, so sending it K times takes
+/// time and memory growing as K squared. Each occurrence after the first counts what the earlier ones did, again: more
+/// than merging takes, so such a request is refused long before it costs much.
 /// </para>
 /// <para>
 /// OTLP/JSON counts the message the same way, plus <see cref="JsonToken"/> for each property name and value it reads:
-/// the JSON parser builds a token, and often a string, for each, short-lived but up to 3 times the rest.
+/// the JSON parser builds a token, and often a string, for each, short-lived but up to 3 times the rest. A message field
+/// set twice in OTLP/JSON takes the last value (a oneof's is refused), and a repeated field's values sent under both
+/// its names go in one list.
 /// </para>
 /// </remarks>
 public static class OtlpParseCost
@@ -28,11 +35,21 @@ public static class OtlpParseCost
     /// <summary>The least a request may take parsed, however small: 64 MiB.</summary>
     public const long MinBudget = 64L * 1024 * 1024;
 
+    /// <summary>
+    /// Most a byte of a request may cost: no field of an OTLP message costs more for the fewest bytes it can be sent in
+    /// (checked against the messages' descriptors by the tests). So a request of at most its budget over this many bytes
+    /// can't pass it, and isn't costed, unless it sends a non-repeated message field twice in one message (above).
+    /// </summary>
+    internal const int MaxPerByte = 256;
+
     /// <summary>A boxed number or bool.</summary>
     internal const int Box = 24;
 
-    /// <summary>Each OTLP/JSON property name or value: about a quarter of what the JSON parser allocates for one.</summary>
-    internal const int JsonToken = 32;
+    /// <summary>
+    /// Each OTLP/JSON property name or value: about two thirds of what the JSON parser allocates for one (a token, its
+    /// text, and a number's value: about 74 bytes for a number in an array).
+    /// </summary>
+    internal const int JsonToken = 48;
 
     private const int ObjectHeader = 16;
     private const int ArrayHeader = 24;
@@ -101,27 +118,14 @@ public static class OtlpParseCost
     /// <summary>A string parsed from <paramref name="utf8Bytes"/> bytes of UTF-8 (at most one character a byte); none when empty.</summary>
     internal static long String(long utf8Bytes) => utf8Bytes <= 0 ? 0 : Align(22 + (2 * utf8Bytes));
 
-    /// <summary>A byte string of <paramref name="length"/> bytes; none when empty.</summary>
-    internal static long Bytes(long length) => length <= 0 ? 0 : ByteStringSize + Align(ArrayHeader + length);
-
     /// <summary>
-    /// How much more a repeated field's list holds as <paramref name="added"/> more values are added to the
-    /// <paramref name="count"/> it has: its array, of 8 values and doubling as it fills. (Packed fixed-size values may be
-    /// added at once, into an array just large enough, so this is at most twice that.) The arrays it grows through are
-    /// left to the collector, so parsing allocates at most as much again.
+    /// A byte string of <paramref name="length"/> bytes read from protobuf: its object and array, even when empty. (From
+    /// OTLP/JSON an empty one is the shared empty byte string, which costs nothing.)
     /// </summary>
-    internal static long Grow(ref int count, long added, int elementSize)
-    {
-        var from = Capacity(count);
-        var to = Capacity(count + added);
-        count = (int)Math.Min(int.MaxValue, count + added);
-        return to == from ? 0 : Array(to, elementSize) - (from == 0 ? 0 : Array(from, elementSize));
-    }
+    internal static long Bytes(long length) => ByteStringSize + Align(ArrayHeader + Math.Max(0, length));
 
-    private static long Array(long capacity, int elementSize) => Align(ArrayHeader + (capacity * elementSize));
-
-    /// <summary>The array of a list with <paramref name="count"/> values: 8, doubling.</summary>
-    private static long Capacity(long count) => count == 0 ? 0 : Math.Max(8, (long)BitOperations.RoundUpToPowerOf2((ulong)count));
+    /// <summary>The array of a repeated field's list, holding up to <paramref name="capacity"/> values.</summary>
+    internal static long Array(long capacity, int elementSize) => Align(ArrayHeader + (capacity * elementSize));
 
     internal static int ElementSize(FieldType type) => type switch
     {
@@ -147,4 +151,50 @@ public static class OtlpParseCost
     };
 
     private static long Align(long size) => (size + 7) & ~7L;
+
+    /// <summary>
+    /// A field of one message as it is read: a repeated field's list (the values it holds, and the array they are in), or
+    /// a message field that isn't repeated (the times it was sent, and what those occurrences cost).
+    /// </summary>
+    internal struct FieldState
+    {
+        /// <summary>The list's values; the times the message field was sent.</summary>
+        public long Count;
+
+        /// <summary>The values the list's array holds; what the message field's occurrences cost, merges aside.</summary>
+        public long Capacity;
+
+        /// <summary>
+        /// How much more the list holds once <paramref name="added"/> more values are added, as Google.Protobuf grows it:
+        /// one at a time, into an array of 8 that doubles when full; packed fixed-size values (<paramref name="bulk"/>)
+        /// at once, into an array at least twice the one before, or as large as they need. The arrays it grows through
+        /// are left to the collector, so parsing allocates at most as much again.
+        /// </summary>
+        public long Add(long added, int elementSize, bool bulk)
+        {
+            var need = Count + added;
+            Count = need;
+            if (need <= Capacity)
+            {
+                return 0;
+            }
+
+            var from = Capacity;
+            var to = from == 0 ? 8 : from;
+            if (bulk)
+            {
+                to = Math.Max(2 * from, Math.Max(to, need));
+            }
+            else
+            {
+                while (to < need)
+                {
+                    to *= 2;
+                }
+            }
+
+            Capacity = to;
+            return Array(to, elementSize) - (from == 0 ? 0 : Array(from, elementSize));
+        }
+    }
 }

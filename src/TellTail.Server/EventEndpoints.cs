@@ -78,7 +78,7 @@ public static class EventEndpoints
         {
             if (buffer is not null)
             {
-                System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                ReturnBody(buffer);
             }
         }
 
@@ -111,7 +111,7 @@ public static class EventEndpoints
             ?? JsonSerializerOptions.Web;
 
     /// <summary>
-    /// The body, whole, in a pooled buffer for the caller to return, as UTF-8: another charset is transcoded, as
+    /// The body, whole, in a buffer for the caller to return (<see cref="ReturnBody"/>), as UTF-8: another charset is transcoded, as
     /// <c>ReadFromJsonAsync</c> reads it. The request body limit (a public key's cap, or the server's) bounds it.
     /// </summary>
     /// <exception cref="InvalidOperationException">The charset isn't a known encoding.</exception>
@@ -135,8 +135,7 @@ public static class EventEndpoints
             ? request.Body
             : System.Text.Encoding.CreateTranscodingStream(request.Body, encoding, System.Text.Encoding.UTF8, leaveOpen: true);
         // Sized by Content-Length up to 1 MiB, then doubling: the limit applies as the body is read, not to what it claims.
-        var pool = System.Buffers.ArrayPool<byte>.Shared;
-        var buffer = pool.Rent((int)Math.Clamp((request.ContentLength ?? 0) + 1, 16 * 1024, 1024 * 1024));
+        var buffer = RentBody((int)Math.Clamp((request.ContentLength ?? 0) + 1, 16 * 1024, MaxPooledBody));
         var length = 0;
         try
         {
@@ -146,9 +145,14 @@ public static class EventEndpoints
                 length += read;
                 if (length == buffer.Length)
                 {
-                    var larger = pool.Rent(buffer.Length * 2);
+                    if (buffer.Length == Array.MaxLength)
+                    {
+                        throw new BadHttpRequestException("Request body too large.", StatusCodes.Status413PayloadTooLarge);
+                    }
+
+                    var larger = RentBody((int)Math.Min(Array.MaxLength, 2L * buffer.Length));
                     buffer.AsSpan(0, length).CopyTo(larger);
-                    pool.Return(buffer);
+                    ReturnBody(buffer);
                     buffer = larger;
                 }
             }
@@ -157,7 +161,7 @@ public static class EventEndpoints
         }
         catch
         {
-            pool.Return(buffer);
+            ReturnBody(buffer);
             throw;
         }
         finally
@@ -166,6 +170,20 @@ public static class EventEndpoints
             {
                 await body.DisposeAsync();
             }
+        }
+    }
+
+    // Body buffers up to this size are pooled; larger ones are allocated, and left to the collector, rather than kept.
+    private const int MaxPooledBody = 1024 * 1024;
+
+    private static byte[] RentBody(int size) =>
+        size <= MaxPooledBody ? System.Buffers.ArrayPool<byte>.Shared.Rent(size) : GC.AllocateUninitializedArray<byte>(size);
+
+    private static void ReturnBody(byte[] buffer)
+    {
+        if (buffer.Length <= MaxPooledBody)
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

@@ -237,6 +237,27 @@ public sealed class OtlpRecordsTests
         var spansJson = OtlpPayload.Encode(spans, OtlpEncoding.Json);
         Assert.Contains("\"parentSpanId\":\"eee19b7ec3c1b174\"", Encoding.UTF8.GetString(spansJson));
         Assert.Equal(spans, OtlpPayload.Parse<ExportTraceServiceRequest>(spansJson, OtlpEncoding.Json));
+
+        // Profile ids too, as the Collector sends them.
+        var profiles = new OpenTelemetry.Proto.Collector.Profiles.V1Development.ExportProfilesServiceRequest
+        {
+            ResourceProfiles =
+            {
+                new OpenTelemetry.Proto.Profiles.V1Development.ResourceProfiles
+                {
+                    ScopeProfiles =
+                    {
+                        new OpenTelemetry.Proto.Profiles.V1Development.ScopeProfiles
+                        {
+                            Profiles = { new OpenTelemetry.Proto.Profiles.V1Development.Profile { ProfileId = traceId } },
+                        },
+                    },
+                },
+            },
+        };
+        var profilesJson = OtlpPayload.Encode(profiles, OtlpEncoding.Json);
+        Assert.Contains("\"profileId\":\"5b8efff798038103d269b633813fc60c\"", Encoding.UTF8.GetString(profilesJson));
+        Assert.Equal(profiles, OtlpPayload.Parse<OpenTelemetry.Proto.Collector.Profiles.V1Development.ExportProfilesServiceRequest>(profilesJson, OtlpEncoding.Json));
     }
 
     // OtlpWire's assumptions about the protos: no maps or groups (it leaves map entries to parsing and has no group

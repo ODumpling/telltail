@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using Google.Protobuf;
+using Google.Protobuf.Reflection;
 using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Profiles.V1Development;
@@ -46,7 +47,26 @@ public sealed class OtlpParseCostTests
         Shape.Of<ExportProfilesServiceRequest>("profile locations", n => Len(2, Repeat(Len(2, []), n)),
             n => $$$"""{"dictionary":{"locationTable":[{{{Items("{}", n)}}}]}}"""),
         Shape.Of<ExportMetricsServiceRequest>("exponential bucket counts", n => Metrics(Len(10, Len(1, Len(8, Len(2, new byte[n]))))), null, denseProtobuf: true),
-        Shape.Of<ExportProfilesServiceRequest>("stack location indices", n => Len(2, Len(7, Len(1, new byte[n]))), null, denseProtobuf: true),
+        Shape.Of<ExportProfilesServiceRequest>("stack location indices", n => Len(2, Len(7, Len(1, new byte[n]))),
+            n => $$$"""{"dictionary":{"stackTable":[{"locationIndices":[{{{Items("0", n)}}}]}]}}""", denseProtobuf: true),
+        Shape.Of<ExportLogsServiceRequest>("empty byte strings", n => Logs(Len(5, Len(5, Repeat(Len(1, [0x3A, 0x00]), n)))), null),
+
+        // Packed fixed-size values are added at once, into an array just large enough; one more doubles it.
+        Shape.Of<ExportMetricsServiceRequest>("packed then unpacked bounds", n => Metrics(Len(9, Len(1, [.. Len(7, new byte[8 * n]), 0x39, .. new byte[8]]))), null, denseProtobuf: true),
+        Shape.Of<ExportMetricsServiceRequest>("bounds packed one at a time", n => Metrics(Len(9, Len(1, Repeat(Len(7, new byte[8]), n)))), null, denseProtobuf: true),
+
+        // A message field that isn't repeated, sent twice: merged (exponential buckets), or copied then merged (a oneof's).
+        Shape.Of<ExportMetricsServiceRequest>("exponential buckets sent twice", n => Metrics(Len(10, Len(1, [.. Len(8, Len(2, new byte[n / 2])), .. Len(8, Len(2, new byte[n / 2]))]))), null, denseProtobuf: true),
+        Shape.Of<ExportMetricsServiceRequest>("metric data sent twice", n => Metrics([.. Len(7, Repeat(Len(1, []), n / 2)), .. Len(7, Repeat(Len(1, []), n / 2))]), null),
+    ];
+
+    // A message field that isn't repeated, sent `k` times in one message: K squared to parse.
+    private static readonly Shape[] Merges =
+    [
+        Shape.Of<ExportLogsServiceRequest>("AnyValue kvlist sent again and again", k => Logs(Repeat(Len(5, Len(6, Len(1, Len(1, "abcdefgh"u8.ToArray())))), k)), null),
+        Shape.Of<ExportLogsServiceRequest>("AnyValue array sent again and again", k => Logs(Repeat(Len(5, Len(5, Len(1, Len(1, "abcdefgh"u8.ToArray())))), k)), null),
+        Shape.Of<ExportMetricsServiceRequest>("Metric sum sent again and again", k => Metrics(Repeat(Len(7, Len(1, [0x31, .. new byte[8]])), k)), null),
+        Shape.Of<ExportMetricsServiceRequest>("exponential buckets sent again and again", k => Metrics(Len(10, Len(1, Repeat(Len(8, Len(2, [0x01])), k)))), null),
     ];
 
     public static TheoryData<string> ShapeNames => [.. Shapes.Select(s => s.Name)];
@@ -56,6 +76,8 @@ public sealed class OtlpParseCostTests
     public static TheoryData<string> JsonShapeNames => [.. Shapes.Where(s => s.Json is not null).Select(s => s.Name)];
 
     public static TheoryData<string> RealShapeNames => [.. RealShapes.Select(s => s.Name)];
+
+    public static TheoryData<string> MergeNames => [.. Merges.Select(s => s.Name)];
 
     // Real telemetry: what SDKs and the Collector send.
     private static IEnumerable<(string Name, Func<int, IMessage> Request)> RealShapes =>
@@ -127,7 +149,8 @@ public sealed class OtlpParseCostTests
         var (_, grpc) = Measure(() => Assert.Throws<TooLargeToParseException>(() => shape.ParseGrpc(Segments(body, 4096), Expansion)));
 
         Assert.Equal(OtlpParseCost.Budget(body.Length, Expansion), exception.Budget);
-        Assert.StartsWith("The request would take more than 152 MiB once parsed", exception.Message);
+        Assert.StartsWith($"The request would take more than {exception.Budget / Megabyte} MiB once parsed", exception.Message);
+        Assert.Contains("Ingest:OtlpMaxExpansion", exception.Message);
         Assert.True(allocated < Megabyte && grpc < Megabyte, $"{name}: refusing allocated {allocated / 1024} KB, over gRPC {grpc / 1024} KB.");
     }
 
@@ -175,14 +198,14 @@ public sealed class OtlpParseCostTests
         Assert.True(allocated <= 4 * OtlpParseCost.MinBudget, $"{count} values allocated {allocated / Megabyte} MB.");
     }
 
-    // Real telemetry takes 4 to 17 times its size as protobuf and less as OTLP/JSON: well within the default of 20.
+    // Real telemetry takes 4 to 17 times its size as protobuf, and up to about 11 as OTLP/JSON: within the default of 20.
     [Theory]
     [MemberData(nameof(RealShapeNames))]
     public void Real_telemetry_is_well_within_the_budget(string name)
     {
         var request = RealShapes.Single(s => s.Name == name).Request(4_000_000);
         var protobuf = request.ToByteArray();
-        var json = Encoding.UTF8.GetBytes(HexIds(JsonFormatter.Default.Format(request)));
+        var json = OtlpPayload.Encode(request, OtlpEncoding.Json);
 
         var (protobufCost, jsonCost) = request switch
         {
@@ -194,7 +217,7 @@ public sealed class OtlpParseCostTests
 
         Assert.True(protobuf.Length > 3_000_000, $"{name}: {protobuf.Length} bytes");
         Assert.True(protobufCost < 17 * protobuf.Length, $"{name}: protobuf takes {(double)protobufCost / protobuf.Length:F1} times its size.");
-        Assert.True(jsonCost < 10 * json.Length, $"{name}: OTLP/JSON takes {(double)jsonCost / json.Length:F1} times its size.");
+        Assert.True(jsonCost < 13 * json.Length, $"{name}: OTLP/JSON takes {(double)jsonCost / json.Length:F1} times its size.");
     }
 
     // Large requests of real telemetry, past the size at which the budget grows with the body, parse.
@@ -203,7 +226,7 @@ public sealed class OtlpParseCostTests
     {
         var logs = SdkLogs(25_000);
         var protobuf = logs.ToByteArray();
-        var json = Encoding.UTF8.GetBytes(HexIds(JsonFormatter.Default.Format(logs)));
+        var json = OtlpPayload.Encode(logs, OtlpEncoding.Json);
         var histograms = ExponentialHistograms(30_000).ToByteArray();
 
         Assert.True(protobuf.Length > 8_000_000 && histograms.Length > 8_000_000, $"{protobuf.Length}, {histograms.Length} bytes");
@@ -232,6 +255,235 @@ public sealed class OtlpParseCostTests
 
         Assert.Throws<TooManyRowsException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(records, OtlpEncoding.Protobuf, 1000, Expansion));
         Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(malformed, OtlpEncoding.Protobuf, 1000, Expansion));
+    }
+
+    // A request past the record cap is refused for that, wherever the budget is passed: before the record past the cap,
+    // or after it (here, by a record of 4 million empty attributes).
+    [Theory]
+    [InlineData(OtlpEncoding.Protobuf)]
+    [InlineData(OtlpEncoding.Json)]
+    public void The_record_cap_is_refused_for_wherever_the_budget_is_passed(OtlpEncoding encoding)
+    {
+        var (big, small) = (LargeRecord(encoding), SmallRecord(encoding));
+
+        Assert.Throws<TooLargeToParseException>(() => ParseLogs(Records(encoding, big), encoding, maxRows: 1));
+        Assert.Throws<TooManyRowsException>(() => ParseLogs(Records(encoding, big, small), encoding, maxRows: 1));
+        Assert.Throws<TooManyRowsException>(() => ParseLogs(Records(encoding, small, big), encoding, maxRows: 1));
+    }
+
+    // Bytes that don't read are malformed (400) wherever they are, past the budget or not; past the record cap, a request
+    // is refused for that unless they come before the record past it (as without a budget).
+    [Theory]
+    [InlineData(OtlpEncoding.Protobuf)]
+    [InlineData(OtlpEncoding.Json)]
+    public void Malformed_bytes_are_refused_before_the_budget_and_after_the_record_cap(OtlpEncoding encoding)
+    {
+        var (big, small, bad) = (LargeRecord(encoding), SmallRecord(encoding), BadRecord(encoding));
+        var overBudget = Records(encoding, big);
+        var overCap = Records(encoding, small, small);
+
+        Assert.Throws<InvalidEventException>(() => ParseLogs(Records(encoding, bad, big), encoding, maxRows: 1000));
+        Assert.Throws<InvalidEventException>(() => ParseLogs([.. overBudget, .. Trailing(encoding)], encoding, maxRows: 1000));
+        Assert.Throws<InvalidEventException>(() => ParseLogs(Records(encoding, bad, small, small), encoding, maxRows: 1));
+        Assert.Throws<TooManyRowsException>(() => ParseLogs([.. overCap, .. Trailing(encoding)], encoding, maxRows: 1));
+        Assert.Throws<TooManyRowsException>(() => ParseLogs(Records(encoding, small, small, bad), encoding, maxRows: 1));
+    }
+
+    // A message field that isn't repeated, sent K times in one message, is merged (a oneof's copied first) K times: K
+    // squared. Each occurrence counts the earlier ones again, more than merging allocates; so sent 10,000 times (too small
+    // to be costed otherwise) or 50,000 times, it is refused having allocated next to nothing, where 50,000 kvlist values
+    // of 16 bytes took 30 GB.
+    [Theory]
+    [MemberData(nameof(MergeNames))]
+    public void Merged_message_fields_count_what_merging_allocates(string name)
+    {
+        var shape = Merges.Single(s => s.Name == name);
+        var body = shape.Protobuf(2_000);
+        shape.Parse(body, OtlpEncoding.Protobuf, 0); // warm-up
+
+        var cost = shape.Cost(body, OtlpEncoding.Protobuf);
+        var (_, allocated) = Measure(() => shape.Parse(body, OtlpEncoding.Protobuf, 0));
+
+        Assert.True(allocated <= (2 * cost) + (64 * 1024), $"{name}: cost {cost / 1024} KB, allocated {allocated / 1024} KB.");
+        foreach (var times in new[] { 10_000, 50_000 })
+        {
+            var large = shape.Protobuf(times);
+            Assert.Throws<TooLargeToParseException>(() => shape.Parse(large, OtlpEncoding.Protobuf, Expansion)); // warm-up
+            var (_, refusing) = Measure(() => Assert.Throws<TooLargeToParseException>(() => shape.Parse(large, OtlpEncoding.Protobuf, Expansion)));
+            Assert.True(refusing < Megabyte, $"{name}, {times} times: refusing allocated {refusing / 1024} KB.");
+        }
+    }
+
+    // Sent once or twice, as a client may, a message field costs what it holds: a request of one is parsed.
+    [Fact]
+    public void A_resource_sent_twice_is_parsed()
+    {
+        var resource = Len(1, Len(1, Len(1, "service.name"u8.ToArray())));
+        var body = Len(1, [.. resource, .. resource, .. Len(2, Len(2, []))]);
+
+        var request = OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf, 1000, Expansion);
+
+        Assert.Equal(2, request.ResourceLogs[0].Resource.Attributes.Count);
+        Assert.InRange(Cost<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf), 1, 4096);
+    }
+
+    // OTLP/JSON values of a repeated field sent under both its names go in one list, as parsing adds them: counted as one
+    // list of them all (the second name and its array's start are tokens of their own).
+    [Fact]
+    public void Json_values_under_both_names_of_a_field_count_as_one_list()
+    {
+        var one = Encoding.UTF8.GetBytes(JsonMetrics($$$"""{"histogram":{"dataPoints":[{"bucketCounts":[{{{Items("0", 10)}}}]}]}}"""));
+        var both = Encoding.UTF8.GetBytes(JsonMetrics($$$"""{"histogram":{"dataPoints":[{"bucketCounts":[{{{Items("0", 5)}}}],"bucket_counts":[{{{Items("0", 5)}}}]}]}}"""));
+
+        Assert.Equal(Cost<ExportMetricsServiceRequest>(one, OtlpEncoding.Json) + (2 * OtlpParseCost.JsonToken), Cost<ExportMetricsServiceRequest>(both, OtlpEncoding.Json));
+        Assert.Equal(10, OtlpPayload.Parse<ExportMetricsServiceRequest>(both, OtlpEncoding.Json).ResourceMetrics[0].ScopeMetrics[0].Metrics[0].Histogram.DataPoints[0].BucketCounts.Count);
+    }
+
+    // OTLP/JSON numbers in an array are 2 bytes each and about 74 bytes to the JSON parser (a token, its text and value):
+    // refused at the default, whether the field is known or not (dropped, though read through all the same).
+    [Fact]
+    public void Json_arrays_of_small_numbers_are_refused()
+    {
+        var unknown = Encoding.UTF8.GetBytes(JsonLogs($$$"""{"x":[{{{Items("0", 3_000_000)}}}]}"""));
+        var indices = Encoding.UTF8.GetBytes(Find("stack location indices").Json!(3_000_000));
+
+        Assert.True(Cost<ExportLogsServiceRequest>(unknown, OtlpEncoding.Json) > 22 * unknown.Length);
+        Assert.True(Cost<ExportProfilesServiceRequest>(indices, OtlpEncoding.Json) > 22 * indices.Length);
+        Assert.Throws<TooLargeToParseException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(unknown, OtlpEncoding.Json, int.MaxValue, Expansion));
+    }
+
+    // A request is costed only when it could pass its budget: when it is larger than the budget over MaxPerByte, or sends
+    // a message field that isn't repeated twice in one message. So no field of OTLP's messages may cost more than
+    // MaxPerByte for the fewest bytes it can be sent in, as protobuf or OTLP/JSON: a message type added by a proto update
+    // that breaks it fails here. (A repeated field's array counts as if each value began it: at most 8 values' room and
+    // twice its own.)
+    [Fact]
+    public void No_field_costs_more_than_MaxPerByte_for_its_bytes()
+    {
+        var nodes = new HashSet<OtlpWire.Node>();
+        foreach (var root in new[]
+        {
+            OtlpWire.For<ExportLogsServiceRequest>().Root, OtlpWire.For<ExportTraceServiceRequest>().Root,
+            OtlpWire.For<ExportMetricsServiceRequest>().Root, OtlpWire.For<ExportProfilesServiceRequest>().Root,
+        })
+        {
+            Collect(root, nodes);
+        }
+
+        var worst = (Ratio: 0.0, Where: "");
+        foreach (var node in nodes)
+        {
+            foreach (var field in node.Fields)
+            {
+                foreach (var (encoding, cost, bytes) in Fewest(field))
+                {
+                    if ((double)cost / bytes > worst.Ratio)
+                    {
+                        worst = ((double)cost / bytes, $"{encoding} field {field.Number} of a {node.Size}-byte message");
+                    }
+                }
+            }
+        }
+
+        Assert.True(nodes.Count > 40, $"only {nodes.Count} message types reached");
+        Assert.True(worst.Ratio <= OtlpParseCost.MaxPerByte, $"{worst.Where} costs {worst.Ratio:F0} a byte.");
+        Assert.True(worst.Ratio > OtlpParseCost.MaxPerByte / 2, $"at most {worst.Ratio:F0} a byte: MaxPerByte could be lower.");
+        Assert.True(2 * OtlpParseCost.JsonToken / 3.0 <= OtlpParseCost.MaxPerByte); // an unknown property, "":0
+
+        static void Collect(OtlpWire.Node node, HashSet<OtlpWire.Node> nodes)
+        {
+            if (nodes.Add(node))
+            {
+                foreach (var field in node.Fields)
+                {
+                    if (field.Message is { } message)
+                    {
+                        Collect(message, nodes);
+                    }
+                }
+            }
+        }
+    }
+
+    // What a field costs, sent in the fewest bytes it can be with values of up to 16 bytes, as protobuf and OTLP/JSON.
+    private static IEnumerable<(string Encoding, long Cost, long Bytes)> Fewest(OtlpWire.FieldInfo field)
+    {
+        var tag = field.Number < 16 ? 1 : 2;
+        var list = field.Repeated ? OtlpParseCost.Array(8, field.ElementSize) + (2 * field.ElementSize) : 0;
+        var name = Math.Min(field.JsonName.Length, field.Name?.Length ?? int.MaxValue) + 3; // "name":
+        for (var n = 0; n <= 16; n++)
+        {
+            // Protobuf: a tag and a value, one by one; packed, n values in one field.
+            var (value, bytes) = field switch
+            {
+                { Message: { } message } => (message.Size, 1),
+                { Kind: FieldType.String } => (OtlpParseCost.String(n), 1 + n),
+                { Kind: FieldType.Bytes } => (OtlpParseCost.Bytes(n), 1 + n),
+                _ => (field.Boxed ? OtlpParseCost.Box : 0, Math.Max(1, field.FixedSize)),
+            };
+            yield return ("protobuf", value + list, tag + bytes);
+            if (field.Packable && n > 0)
+            {
+                yield return ("packed", list + (2L * field.ElementSize * n), tag + 1 + (n * Math.Max(1, field.FixedSize)));
+            }
+
+            // OTLP/JSON: a property and its value; a repeated field's, an array, and each value with its comma.
+            var (json, text) = field switch
+            {
+                { Message: { } message } => (message.Size, 2), // {}
+                { Kind: FieldType.String } => (OtlpParseCost.String(n), 2 + n),
+                { Kind: FieldType.Bytes } => (n == 0 ? 0 : OtlpParseCost.Bytes(((3L * n) + 3) / 4), 2 + n),
+                _ => (field.Boxed ? OtlpParseCost.Box : 0, 1),
+            };
+            json += OtlpParseCost.JsonToken;
+            if (field.Repeated)
+            {
+                yield return ("JSON", 2 * OtlpParseCost.JsonToken, name + 2); // "name":[]
+                yield return ("JSON", json + list, text + 1);
+            }
+            else
+            {
+                yield return ("JSON", OtlpParseCost.JsonToken + json, name + text);
+            }
+        }
+    }
+
+    private static ExportLogsServiceRequest ParseLogs(byte[] body, OtlpEncoding encoding, int maxRows) =>
+        OtlpPayload.Parse<ExportLogsServiceRequest>(body, encoding, maxRows, Expansion);
+
+    // A log record of 4 million empty attributes (8 MB of protobuf, 12 MB of OTLP/JSON), past its budget.
+    private static byte[] LargeRecord(OtlpEncoding encoding) => encoding == OtlpEncoding.Protobuf
+        ? Len(2, Repeat(Len(6, []), 4_000_000))
+        : Encoding.UTF8.GetBytes($$$"""{"attributes":[{{{Items("{}", 4_000_000)}}}]}""");
+
+    private static byte[] SmallRecord(OtlpEncoding encoding) => encoding == OtlpEncoding.Protobuf ? Len(2, []) : "{}"u8.ToArray();
+
+    // A record that doesn't read: a field of wire type 6; a control character in a string.
+    private static byte[] BadRecord(OtlpEncoding encoding) => encoding == OtlpEncoding.Protobuf
+        ? Len(2, [0x0E])
+        : "{\"severityText\":\"\u0001\"}"u8.ToArray();
+
+    // Bytes after the request that don't read: a field of wire type 6 at its top level; text after its JSON object.
+    private static byte[] Trailing(OtlpEncoding encoding) => encoding == OtlpEncoding.Protobuf ? [0x16] : " x"u8.ToArray();
+
+    // One scope's log records, in a resource.
+    private static byte[] Records(OtlpEncoding encoding, params byte[][] records)
+    {
+        if (encoding == OtlpEncoding.Protobuf)
+        {
+            return Len(1, Len(2, [.. records.SelectMany(r => r)]));
+        }
+
+        var json = new MemoryStream();
+        json.Write("""{"resourceLogs":[{"scopeLogs":[{"logRecords":["""u8);
+        for (var i = 0; i < records.Length; i++)
+        {
+            json.Write(i == 0 ? [] : ","u8);
+            json.Write(records[i]);
+        }
+
+        json.Write("]}]}]}"u8);
+        return json.ToArray();
     }
 
     // /api/ingest/json counts its items on the bytes, allocating nothing, before it builds the document.
@@ -297,12 +549,6 @@ public sealed class OtlpParseCostTests
     private static string JsonTraces(string span) => $$$"""{"resourceSpans":[{"scopeSpans":[{"spans":[{{{span}}}]}]}]}""";
 
     private static string JsonMetrics(string metric) => $$$"""{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{{{metric}}}]}]}]}""";
-
-    // OTLP/JSON's ids are hex, where the proto3 JSON formatter writes base64.
-    private static string HexIds(string json) => System.Text.RegularExpressions.Regex.Replace(
-        json,
-        "\"(traceId|spanId|parentSpanId)\": \"([^\"]*)\"",
-        m => $"\"{m.Groups[1].Value}\": \"{Convert.ToHexString(Convert.FromBase64String(m.Groups[2].Value))}\"");
 
     private static byte[] Logs(byte[] record) => Len(1, Len(2, Len(2, record)));
 

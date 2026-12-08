@@ -30,8 +30,9 @@ public sealed class IngestOptions
     /// <summary>
     /// Most an OTLP request may take in memory once parsed, as a multiple of its (decompressed) body, and at least
     /// <see cref="Ingest.Otlp.OtlpParseCost.MinBudget"/> (64 MiB); worked out on its bytes before it is parsed
-    /// (<see cref="Ingest.Otlp.OtlpParseCost"/>), a request past it gets 413 (gRPC <c>RESOURCE_EXHAUSTED</c>). Real telemetry
-    /// takes 4 to 17 times its size; many tiny nested values, 25 to 80 times. 0 turns the check off.
+    /// (<see cref="Ingest.Otlp.OtlpParseCost"/>), a request whose estimate is past it gets 413 (gRPC <c>RESOURCE_EXHAUSTED</c>), counted
+    /// in <c>telltail.ingest.requests.too_large_to_parse</c>. SDK telemetry takes 4 to 17 times its size; some shapes with
+    /// tiny keys and large profiles, 20 to 30; many tiny nested values, 25 to 80. 0 turns the check off.
     /// </summary>
     public int OtlpMaxExpansion { get; set; } = DefaultOtlpMaxExpansion;
 

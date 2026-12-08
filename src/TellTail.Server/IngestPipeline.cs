@@ -25,6 +25,7 @@ public static class IngestPipeline
             .ValidateOnStart();
         builder.Services.AddMetrics();
         builder.Services.AddSingleton<IngestMetrics>();
+        builder.Services.AddSingleton<OtlpParseRefusals>();
         builder.Services.AddSingleton<IngestQueue>();
         builder.Services.AddSingleton<IngestRedaction>();
         builder.Services.AddSingleton<IngestFilters>();

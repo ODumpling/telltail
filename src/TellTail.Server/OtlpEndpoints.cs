@@ -245,6 +245,7 @@ public static class OtlpEndpoints
         catch (TooLargeToParseException ex)
         {
             // Worked out on the body before it is parsed: many tiny nested values take far more parsed than sent.
+            http.RequestServices.GetRequiredService<OtlpParseRefusals>().Refused(OtlpParseRefusals.Signal<TRequest>(), ex);
             return Error(encoding, StatusCodes.Status413PayloadTooLarge, ex.Message);
         }
         catch (UnsupportedEncodingException ex)
@@ -311,7 +312,7 @@ public static class OtlpEndpoints
         {
             httpContext.Response.StatusCode = statusCode;
             httpContext.Response.ContentType = OtlpPayload.ContentType(encoding);
-            return httpContext.Response.Body.WriteAsync(OtlpPayload.Encode(message, encoding)).AsTask();
+            return httpContext.Response.Body.WriteAsync(OtlpPayload.EncodeResponse(message, encoding)).AsTask();
         }
     }
 }
