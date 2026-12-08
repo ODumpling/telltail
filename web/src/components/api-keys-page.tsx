@@ -20,6 +20,7 @@ import {
 import { parseProperties } from '@/lib/properties'
 import { BrowserFields, BrowserSettings, BrowserSnippet } from '@/components/api-key-browser'
 import { emptyBrowserDraft, isBrowserAccess, parseBrowserDraft } from '@/lib/browser-access'
+import { useMounted } from '@/lib/use-mounted'
 
 export function ApiKeysPage() {
   const { data, isPending, isError } = useQuery(apiKeysQuery)
@@ -80,6 +81,7 @@ export function ApiKeysPage() {
 }
 
 function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismiss: () => void }) {
+  const mounted = useMounted()
   const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
   return (
     <div role="status" className="flex flex-col gap-3 rounded-md border border-primary/40 bg-primary/5 p-4">
@@ -100,8 +102,8 @@ function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismis
             // The clipboard API is missing on plain-HTTP origins other than localhost.
             if (!navigator.clipboard) return setCopy('failed')
             navigator.clipboard.writeText(created.token).then(
-              () => setCopy('copied'),
-              () => setCopy('failed'),
+              () => mounted() && setCopy('copied'),
+              () => mounted() && setCopy('failed'),
             )
           }}
         >
@@ -121,6 +123,7 @@ function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismis
 const anyLevel = ''
 
 function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (created: CreatedApiKey) => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [title, setTitle] = useState('')
@@ -135,9 +138,10 @@ function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
     mutationFn: createApiKey,
     onSuccess: (result) => {
       void queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey })
-      onCreated(result)
+      if (mounted()) onCreated(result)
     },
     onError: (error) => {
+      if (!mounted()) return
       const fieldErrors = error instanceof ApiError ? error.errors : {}
       setErrors(
         Object.keys(fieldErrors).length > 0

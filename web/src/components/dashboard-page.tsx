@@ -91,6 +91,7 @@ import {
 } from '@/lib/panels'
 import { formatValue, toTimeSeries, type TimeSeries } from '@/lib/time-series'
 import type { DashboardSearch } from '@/routes/dashboards.$dashboardId'
+import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -705,6 +706,7 @@ function errorsFrom(error: Error): Record<string, string> {
 
 /** Edits title, defaults and panels (add, remove, reorder, resize); saving replaces the dashboard at once. */
 function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const id = useId()
@@ -726,10 +728,10 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
     onSuccess: (saved) => {
       queryClient.setQueryData(dashboardQuery(dashboard.id).queryKey, saved)
       void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey, exact: true })
-      onDone()
+      if (mounted()) onDone()
     },
     onError: (error) => {
-      setErrors(errorsFrom(error))
+      if (mounted()) setErrors(errorsFrom(error))
       // Saved meanwhile: fetch their version, shown on Cancel (the draft is kept).
       if (error instanceof ApiError && error.status === 409)
         void queryClient.invalidateQueries({ queryKey: dashboardQuery(dashboard.id).queryKey, exact: true })
@@ -744,7 +746,7 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
       void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
       void navigate({ to: '/dashboards' })
     },
-    onError: (error) => setErrors(errorsFrom(error)),
+    onError: (error) => mounted() && setErrors(errorsFrom(error)),
   })
   const busy = save.isPending || remove.isPending
 

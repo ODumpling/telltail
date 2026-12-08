@@ -12,15 +12,17 @@ import {
   type AssistantProvider,
   type AssistantSettings,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 /** Settings › Assistant (Admins): the language model endpoint, and whether the assistant and data sharing are on. */
 export function AssistantSettingsPage() {
   const { data, isPending, isError, refetch } = useQuery(assistantSettingsQuery)
   // Bumped to start the form again from the latest settings (after someone else saved them).
   const [generation, setGeneration] = useState(0)
+  const mounted = useMounted()
   const reload = async () => {
     await refetch()
-    setGeneration((g) => g + 1)
+    if (mounted()) setGeneration((g) => g + 1)
   }
 
   return (
@@ -61,19 +63,23 @@ function AssistantForm({ settings, onReload }: { settings: AssistantSettings; on
   const [version, setVersion] = useState(settings.version)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [conflict, setConflict] = useState(false)
+  const mounted = useMounted()
   const anthropic = provider === 'anthropic'
 
   const save = useMutation({
     mutationFn: saveAssistantSettings,
     onSuccess: (saved) => {
-      setErrors({})
-      setApiKey('')
-      setRemoveKey(false)
-      setVersion(saved.version)
+      if (mounted()) {
+        setErrors({})
+        setApiKey('')
+        setRemoveKey(false)
+        setVersion(saved.version)
+      }
       queryClient.setQueryData(assistantSettingsQuery.queryKey, saved)
       void queryClient.invalidateQueries({ queryKey: assistantStatusQuery.queryKey, exact: true })
     },
     onError: (error) => {
+      if (!mounted()) return
       if (error instanceof ApiError && error.status === 409) {
         setErrors({})
         setConflict(true)

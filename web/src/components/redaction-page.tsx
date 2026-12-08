@@ -14,6 +14,7 @@ import {
   type RedactionAction,
   type RedactionRule,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 const defaultScope = 'defaults'
 
@@ -85,6 +86,7 @@ function RulesForm({
   keyRules?: boolean
   apiKey?: ApiKey
 }) {
+  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const [rules, setRules] = useState(saved)
@@ -99,8 +101,8 @@ function RulesForm({
         queryClient.setQueryData(redactionQuery.queryKey, await saveRedaction(next))
       }
     },
-    onSuccess: () => setErrors({}),
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
+    onSuccess: () => mounted() && setErrors({}),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
   })
 
   function update(next: RedactionRule[]) {

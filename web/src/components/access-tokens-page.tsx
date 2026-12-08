@@ -16,6 +16,7 @@ import {
   type AccessToken,
   type CreatedAccessToken,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 /** Settings › Access tokens: the signed-in user's personal access tokens, for scripts and the command-line client. */
 export function AccessTokensPage() {
@@ -87,6 +88,7 @@ export function AccessTokensPage() {
 }
 
 function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; onDismiss: () => void }) {
+  const mounted = useMounted()
   const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
   return (
     <div role="status" className="flex flex-col gap-3 rounded-md border border-primary/40 bg-primary/5 p-4">
@@ -108,8 +110,8 @@ function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; o
             // The clipboard API is missing on plain-HTTP origins other than localhost.
             if (!navigator.clipboard) return setCopy('failed')
             navigator.clipboard.writeText(created.token).then(
-              () => setCopy('copied'),
-              () => setCopy('failed'),
+              () => mounted() && setCopy('copied'),
+              () => mounted() && setCopy('failed'),
             )
           }}
         >
@@ -130,6 +132,7 @@ function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; o
 }
 
 function CreateTokenForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (created: CreatedAccessToken) => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [name, setName] = useState('')
@@ -140,9 +143,9 @@ function CreateTokenForm({ onCancel, onCreated }: { onCancel: () => void; onCrea
     mutationFn: createAccessToken,
     onSuccess: (result) => {
       void queryClient.invalidateQueries({ queryKey: accessTokensQuery.queryKey })
-      onCreated(result)
+      if (mounted()) onCreated(result)
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t create the token. Try again.')),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t create the token. Try again.')),
   })
 
   function submit(event: FormEvent) {

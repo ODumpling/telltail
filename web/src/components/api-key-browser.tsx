@@ -8,6 +8,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { apiKeysQuery, errorsFrom, saveApiKeyBrowserAccess, type ApiKey, type BrowserAccess } from '@/lib/api'
 import { draftOf, isBrowserAccess, parseBrowserDraft, type BrowserDraft } from '@/lib/browser-access'
 import { browserSnippet } from '@/lib/browser-snippet'
+import { useMounted } from '@/lib/use-mounted'
 
 /** Allowed origins and rate limits of a public key, for the create form and the settings editor. */
 export function BrowserFields({
@@ -90,6 +91,7 @@ export function BrowserFields({
 
 /** The OpenTelemetry web SDK setup for a public key, with a copy button. */
 export function BrowserSnippet({ token }: { token: string | null }) {
+  const mounted = useMounted()
   const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
   const snippet = browserSnippet(window.location.origin, token)
   return (
@@ -103,8 +105,8 @@ export function BrowserSnippet({ token }: { token: string | null }) {
           onClick={() => {
             if (!navigator.clipboard) return setCopy('failed')
             navigator.clipboard.writeText(snippet).then(
-              () => setCopy('copied'),
-              () => setCopy('failed'),
+              () => mounted() && setCopy('copied'),
+              () => mounted() && setCopy('failed'),
             )
           }}
         >
@@ -131,6 +133,7 @@ export function BrowserSnippet({ token }: { token: string | null }) {
 
 /** A public key's settings editor and snippet, shown under its row. */
 export function BrowserSettings({ apiKey, onClose }: { apiKey: ApiKey; onClose: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState(() => draftOf(apiKey))
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -138,9 +141,9 @@ export function BrowserSettings({ apiKey, onClose }: { apiKey: ApiKey; onClose: 
     mutationFn: (access: BrowserAccess) => saveApiKeyBrowserAccess(apiKey.id, access),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey })
-      onClose()
+      if (mounted()) onClose()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
   })
 
   function submit(event: FormEvent) {

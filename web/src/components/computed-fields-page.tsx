@@ -20,6 +20,7 @@ import {
   type ComputedFieldKind,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
+import { useMounted } from '@/lib/use-mounted'
 
 const namePattern = /^[A-Za-z_][A-Za-z0-9_]*$/
 
@@ -107,12 +108,15 @@ function invalidateFields(queryClient: QueryClient) {
 }
 
 function FieldRow({ field, canEdit, editing, onEdit }: { field: ComputedField; canEdit: boolean; editing: boolean; onEdit: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
   const remove = useMutation({
     mutationFn: () => deleteComputedField(field.id),
-    onMutate: () => setError(null),
-    onError: (e) => setError(errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.'),
+    onMutate: () => {
+      if (mounted()) setError(null)
+    },
+    onError: (e) => mounted() && setError(errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.'),
     onSettled: () => invalidateFields(queryClient),
   })
 
@@ -185,6 +189,7 @@ function validate(form: FormState): Record<string, string> {
 }
 
 function FieldForm({ field, onDone }: { field: ComputedField | null; onDone: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [form, setForm] = useState<FormState>(() => ({
@@ -202,9 +207,9 @@ function FieldForm({ field, onDone }: { field: ComputedField | null; onDone: () 
     mutationFn: (input: ComputedFieldInput) => (field ? updateComputedField(field.id, input) : createComputedField(input)),
     onSuccess: () => {
       void invalidateFields(queryClient)
-      onDone()
+      if (mounted()) onDone()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the field. Try again.')),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t save the field. Try again.')),
   })
 
   function submit(event: FormEvent) {

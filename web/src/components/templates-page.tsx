@@ -14,6 +14,7 @@ import {
   type TemplateKind,
 } from '@/lib/api'
 import { exportFileName, saveFile } from '@/lib/export'
+import { useMounted } from '@/lib/use-mounted'
 
 /**
  * Settings › Templates (Editors): config as code. Export signals, dashboards, notification channels and alert rules as
@@ -91,6 +92,7 @@ function ImportSection() {
   const [createOnly, setCreateOnly] = useState(false)
   const [plan, setPlan] = useState<TemplateImportResult | null>(null)
   const [outcome, setOutcome] = useState<TemplateImportResult | null>(null)
+  const mounted = useMounted()
 
   const run = useMutation({
     mutationFn: (dryRun: boolean) =>
@@ -100,13 +102,17 @@ function ImportSection() {
       ),
     onSuccess: (result) => {
       if (result.dryRun) {
-        setPlan(result)
-        setOutcome(null)
+        if (mounted()) {
+          setPlan(result)
+          setOutcome(null)
+        }
         return
       }
 
-      setOutcome(result)
-      setPlan(result.applied ? null : result)
+      if (mounted()) {
+        setOutcome(result)
+        setPlan(result.applied ? null : result)
+      }
       if (result.applied) {
         for (const key of [['signals'], ['dashboards'], ['alerts'], ['workspaces']]) void queryClient.invalidateQueries({ queryKey: key })
       }
@@ -125,6 +131,7 @@ function ImportSection() {
       }
     }
 
+    if (!mounted()) return
     setFiles(errors.length > 0 ? [] : loaded)
     setFileErrors(errors)
     setPlan(null)

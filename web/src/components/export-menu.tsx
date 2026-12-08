@@ -3,6 +3,7 @@ import { Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import type { ExportOption } from '@/lib/export'
+import { useMounted } from '@/lib/use-mounted'
 
 /**
  * An **Export** menu of download formats. `onExport` may be async (a server download): the button shows progress
@@ -27,6 +28,7 @@ export function ExportMenu<F extends string>({
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const mounted = useMounted()
 
   async function run(format: F) {
     setBusy(true)
@@ -34,9 +36,9 @@ export function ExportMenu<F extends string>({
     try {
       await onExport(format)
     } catch (e) {
-      setError(errorMessage(e instanceof Error ? e : new Error(String(e))))
+      if (mounted()) setError(errorMessage(e instanceof Error ? e : new Error(String(e))))
     } finally {
-      setBusy(false)
+      if (mounted()) setBusy(false)
     }
   }
 

@@ -45,6 +45,7 @@ import {
 import { hasRole } from '@/lib/auth'
 import { formatSpan } from '@/lib/format'
 import { describeSignals } from '@/lib/signals'
+import { useMounted } from '@/lib/use-mounted'
 
 const durationPattern = /^\d{1,6}\s*[smhd]$/i
 
@@ -228,28 +229,42 @@ function RuleRow({
   onSelect: () => void
   onEdit: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
   const refresh = () => queryClient.invalidateQueries({ queryKey: alertsQuery.queryKey })
-  const onError = (e: Error) => setMessage({ text: errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.', error: true })
+  const onError = (e: Error) =>
+    mounted() && setMessage({ text: errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.', error: true })
 
   const mute = useMutation({
     mutationFn: () => setAlertMuted(rule.id, !rule.muted),
-    onMutate: () => setMessage(null),
+    onMutate: () => {
+      if (mounted()) setMessage(null)
+    },
     onError,
     onSettled: refresh,
   })
-  const remove = useMutation({ mutationFn: () => deleteAlert(rule.id), onMutate: () => setMessage(null), onError, onSettled: refresh })
+  const remove = useMutation({
+    mutationFn: () => deleteAlert(rule.id),
+    onMutate: () => {
+      if (mounted()) setMessage(null)
+    },
+    onError,
+    onSettled: refresh,
+  })
   const test = useMutation({
     mutationFn: () => testAlert(rule.id),
-    onMutate: () => setMessage(null),
+    onMutate: () => {
+      if (mounted()) setMessage(null)
+    },
     onSuccess: (entry) =>
+      mounted() &&
       setMessage(
         entry.delivery === 'sent'
           ? { text: 'Test notification sent.', error: false }
           : { text: `Test failed: ${entry.detail ?? 'no notifier is set up.'}`, error: true },
       ),
-    onError: (e) => setMessage({ text: Object.values(errorsFrom(e, 'Couldn’t send a test. Try again.'))[0], error: true }),
+    onError: (e) => mounted() && setMessage({ text: Object.values(errorsFrom(e, 'Couldn’t send a test. Try again.'))[0], error: true }),
     onSettled: () => queryClient.invalidateQueries({ queryKey: alertHistoryQuery(rule.id).queryKey }),
   })
   const busy = mute.isPending || remove.isPending || test.isPending
@@ -575,18 +590,23 @@ function GroupsSection({ rule, canEdit }: { rule: AlertRule; canEdit: boolean })
 }
 
 function GroupRow({ rule, group, canEdit }: { rule: AlertRule; group: AlertGroup; canEdit: boolean }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
   const mute = useMutation({
     mutationFn: () => setAlertGroupMuted(rule.id, group.id, !group.muted),
-    onMutate: () => setError(null),
-    onError: (e) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.'),
+    onMutate: () => {
+      if (mounted()) setError(null)
+    },
+    onError: (e) => mounted() && setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.'),
     onSettled: () => queryClient.invalidateQueries({ queryKey: alertGroupsQuery(rule.id).queryKey }),
   })
   const remove = useMutation({
     mutationFn: () => deleteAlertGroup(rule.id, group.id),
-    onMutate: () => setError(null),
-    onError: (e) => setError(errorsFrom(e, 'Couldn’t remove. Try again.').form ?? 'Couldn’t remove. Try again.'),
+    onMutate: () => {
+      if (mounted()) setError(null)
+    },
+    onError: (e) => mounted() && setError(errorsFrom(e, 'Couldn’t remove. Try again.').form ?? 'Couldn’t remove. Try again.'),
     // The rule's state and history change with it.
     onSettled: () => queryClient.invalidateQueries({ queryKey: ['alerts'] }),
   })
@@ -838,6 +858,7 @@ const anomalyInput = (form: FormState) => ({
 })
 
 function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: AlertRule | null) => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [form, setForm] = useState(() => toForm(rule))
@@ -860,11 +881,11 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
     mutationFn: (input: AlertRuleInput) => (rule ? updateAlert(rule.id, input) : createAlert(input)),
     onSuccess: (saved) => {
       void queryClient.invalidateQueries({ queryKey: alertsQuery.queryKey })
-      onDone(saved)
+      if (mounted()) onDone(saved)
     },
     onError: (error) => {
       const next = errorsFrom(error, 'Couldn’t save the rule. Try again.')
-      setErrors(next)
+      if (mounted()) setErrors(next)
       // A chosen signal was deleted meanwhile: reload the list, so the form shows which chosen ones are gone.
       if (next.signalIds) void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
     },
@@ -907,9 +928,12 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
         group,
         days,
       }).then((chart) => ({ chart, days })),
-    onMutate: () => setErrors((e) => Object.fromEntries(Object.entries(e).filter(([key]) => key !== 'preview'))),
-    onSuccess: setPreview,
+    onMutate: () => {
+      if (mounted()) setErrors((e) => Object.fromEntries(Object.entries(e).filter(([key]) => key !== 'preview')))
+    },
+    onSuccess: (result) => mounted() && setPreview(result),
     onError: (error) => {
+      if (!mounted()) return
       setPreview(null)
       const { form: message, ...fields } = errorsFrom(error, 'Couldn’t preview. Try again.')
       setErrors((e) => ({ ...e, ...fields, ...(message && { preview: message }) }))

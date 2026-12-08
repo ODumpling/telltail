@@ -22,6 +22,7 @@ import {
   type PluginState,
 } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
+import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -170,20 +171,25 @@ function usedByText(instance: PluginInstance): string {
 }
 
 function InstanceRow({ instance, editing, onEdit }: { instance: PluginInstance; editing: boolean; onEdit: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
   const settled = () => queryClient.invalidateQueries({ queryKey: pluginInstancesQuery.queryKey })
   const remove = useMutation({
     mutationFn: () => deletePluginInstance(instance.id),
-    onMutate: () => setMessage(null),
-    onError: (e) => setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true }),
+    onMutate: () => {
+      if (mounted()) setMessage(null)
+    },
+    onError: (e) => mounted() && setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true }),
     onSettled: settled,
   })
   const restart = useMutation({
     mutationFn: () => restartPluginInstance(instance.id),
-    onMutate: () => setMessage(null),
-    onSuccess: () => setMessage({ text: 'Restarting on every node.', error: false }),
-    onError: () => setMessage({ text: 'Couldn’t restart. Try again.', error: true }),
+    onMutate: () => {
+      if (mounted()) setMessage(null)
+    },
+    onSuccess: () => mounted() && setMessage({ text: 'Restarting on every node.', error: false }),
+    onError: () => mounted() && setMessage({ text: 'Couldn’t restart. Try again.', error: true }),
     onSettled: settled,
   })
   const busy = remove.isPending || restart.isPending
@@ -366,6 +372,7 @@ function InstanceForm({
   plugins: InstalledPlugin[]
   onDone: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [pluginId, setPluginId] = useState(instance?.pluginId ?? (plugins.length === 1 ? plugins[0].id : ''))
@@ -380,9 +387,9 @@ function InstanceForm({
     mutationFn: (input: PluginInstanceInput) => (instance ? updatePluginInstance(instance.id, input) : createPluginInstance(input)),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['plugins'] })
-      onDone()
+      if (mounted()) onDone()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the instance. Try again.')),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t save the instance. Try again.')),
   })
 
   function choosePlugin(next: string) {

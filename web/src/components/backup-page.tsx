@@ -15,6 +15,7 @@ import {
 } from '@/lib/api'
 import { saveFile } from '@/lib/export'
 import { formatBytes, formatCount, formatDateTime, formatEvery } from '@/lib/format'
+import { useMounted } from '@/lib/use-mounted'
 
 /** The server refuses shorter ones (`MetadataBackups.MinPassphraseLength`). */
 const minPassphraseLength = 12
@@ -47,14 +48,16 @@ function CreateBackup() {
   const [passphrase, setPassphrase] = useState('')
   const [confirm, setConfirm] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const mounted = useMounted()
   const create = useMutation({
     mutationFn: createBackup,
     onSuccess: ({ blob, fileName }) => {
       saveFile(blob, fileName)
+      if (!mounted()) return
       setPassphrase('')
       setConfirm('')
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t create the backup. Try again.')),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t create the backup. Try again.')),
   })
 
   function submit(event: FormEvent) {
@@ -127,16 +130,19 @@ function RestoreBackup() {
   const [file, setFile] = useState<File | null>(null)
   const [passphrase, setPassphrase] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const mounted = useMounted()
   const restore = useMutation({
     mutationFn: ({ archive, passphrase }: { archive: File; passphrase: string }) => restoreBackup(archive, passphrase),
     onSuccess: () => {
-      setFile(null)
-      setPassphrase('')
+      if (mounted()) {
+        setFile(null)
+        setPassphrase('')
+      }
       if (fileInput.current) fileInput.current.value = ''
       // Everything may have changed, the signed-in user included: re-read it all (a 401 sends us to sign in).
       void queryClient.invalidateQueries()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t restore the backup. Try again.')),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t restore the backup. Try again.')),
   })
 
   function submit(event: FormEvent) {

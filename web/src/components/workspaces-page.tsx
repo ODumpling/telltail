@@ -26,6 +26,7 @@ import {
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
+import { useMounted } from '@/lib/use-mounted'
 
 const kinds: { kind: SavedQueryKind; label: string }[] = [
   { kind: 'events', label: 'Events filter' },
@@ -191,6 +192,7 @@ export function WorkspacesPage() {
 
 /** Create (no `initial`) or edit a workspace; the server checks the queries. */
 function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () => void }) {
+  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const { data: auth } = useQuery(authStateQuery)
@@ -218,14 +220,14 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
     onSuccess: (workspace) => {
       void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
       if (!initial) choose(workspace.id)
-      onDone()
+      if (mounted()) onDone()
     },
     onError: async (e) => {
-      setErrors(errorsFrom(e, 'Couldn’t save the workspace. Try again.'))
+      if (mounted()) setErrors(errorsFrom(e, 'Couldn’t save the workspace. Try again.'))
       if (e instanceof ApiError && e.status === 409) {
         await queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
         // An edit can start again from the current version; a create just tries again.
-        setConflict(!!initial)
+        if (mounted()) setConflict(!!initial)
       }
     },
   })

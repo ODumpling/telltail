@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import type { ComputedValue, LogEvent } from '@/lib/api'
 import { editorText } from '@/test/editor'
+import { detachRenderedRouters } from '@/test/rendered-routers'
+import { settleWithoutWindow } from '@/test/without-window'
 
 const id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'
 
@@ -201,6 +203,21 @@ describe('Event details', () => {
 
     expect(JSON.parse(await navigator.clipboard.readText())).toEqual(stored)
     expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument()
+  })
+
+  it('a copy that settles after the panel unmounts doesn’t reach it (#306)', async () => {
+    stubApi()
+    const user = userEvent.setup()
+    let copied!: () => void
+    vi.spyOn(navigator.clipboard, 'writeText').mockReturnValue(new Promise<void>((resolve) => (copied = resolve)))
+    const { unmount } = renderApp(`/events?event=${id}`)
+
+    await user.click(await within(await panel()).findByRole('button', { name: 'Copy JSON' }))
+    expect(navigator.clipboard.writeText).toHaveBeenCalled()
+    unmount()
+    detachRenderedRouters()
+
+    expect(await settleWithoutWindow(copied)).toEqual([])
   })
 
   it('copies the server’s JSON as is, so large integers keep every digit', async () => {

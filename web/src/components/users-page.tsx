@@ -21,6 +21,7 @@ import {
   type Role,
   type User,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -178,6 +179,7 @@ function UserTokens({ user, onClose }: { user: User; onClose: () => void }) {
 }
 
 function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (user: User) => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [userName, setUserName] = useState('')
@@ -189,9 +191,9 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
     mutationFn: createUser,
     onSuccess: (user) => {
       void queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
-      onCreated(user)
+      if (mounted()) onCreated(user)
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.')),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.')),
   })
 
   function submit(event: FormEvent) {
@@ -286,13 +288,14 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
 }
 
 function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: () => void; onDone: () => void }) {
+  const mounted = useMounted()
   const id = useId()
   const [password, setPassword] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
   const reset = useMutation({
     mutationFn: () => resetPassword(user.id, password),
-    onSuccess: onDone,
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.')),
+    onSuccess: () => mounted() && onDone(),
+    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.')),
   })
 
   function submit(event: FormEvent) {
@@ -357,17 +360,27 @@ function UserRow({
   onResetPassword: () => void
   onShowTokens: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
-  const onError = (e: Error) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
+  const onError = (e: Error) => mounted() && setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
   const onSettled = () => queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
   const update = useMutation({
     mutationFn: (changes: { role?: Role; disabled?: boolean }) => updateUser(user.id, changes),
-    onMutate: () => setError(null),
+    onMutate: () => {
+      if (mounted()) setError(null)
+    },
     onError,
     onSettled,
   })
-  const remove = useMutation({ mutationFn: () => deleteUser(user.id), onMutate: () => setError(null), onError, onSettled })
+  const remove = useMutation({
+    mutationFn: () => deleteUser(user.id),
+    onMutate: () => {
+      if (mounted()) setError(null)
+    },
+    onError,
+    onSettled,
+  })
   const busy = update.isPending || remove.isPending
 
   return (

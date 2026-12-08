@@ -40,6 +40,7 @@ import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery }
 import type { BaselineOption } from '@/lib/rate-change'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
+import { useMounted } from '@/lib/use-mounted'
 
 const eventExportOptions: ExportOption<EventExportFormat>[] = [
   { format: 'csv', label: 'CSV' },
@@ -65,12 +66,13 @@ export function EventsPage() {
   const unknownIds = Boolean(signalList.data) && selectedIds.some((id) => !signalList.data?.some((s) => s.id === id))
   // A failed refetch keeps the ids as they are (the server skips unknown ones).
   const [checked, setChecked] = useState<{ ids: string | undefined; ok: boolean }>()
+  const mounted = useMounted()
   const checkedNow = checked !== undefined && checked.ids === signalsParam
   const { refetch: refetchSignals } = signalList
   useEffect(() => {
     if (unknownIds && !checkedNow)
-      void refetchSignals().then((result) => setChecked({ ids: signalsParam, ok: !result.isError }))
-  }, [unknownIds, checkedNow, signalsParam, refetchSignals])
+      void refetchSignals().then((result) => mounted() && setChecked({ ids: signalsParam, ok: !result.isError }))
+  }, [unknownIds, checkedNow, signalsParam, refetchSignals, mounted])
   const trustedList = unknownIds && !(checkedNow && checked.ok) ? undefined : signalList.data
   const signals = useMemo(() => selectSignals(selectedIds, trustedList), [selectedIds, trustedList])
   // Wait for the list so the first search already knows which ids still exist.
