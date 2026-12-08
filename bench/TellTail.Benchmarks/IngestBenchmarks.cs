@@ -15,6 +15,9 @@ public class IngestBenchmarks
 {
     private const int Batch = 100;
 
+    /// <summary>The server's default <c>Ingest:OtlpMaxExpansion</c>, so OTLP parsing is measured with its memory budget checked.</summary>
+    private const int OtlpMaxExpansion = 20;
+
     private static readonly DateTimeOffset Now = new(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
 
     private byte[] _clef = [];
@@ -77,15 +80,15 @@ public class IngestBenchmarks
 
     [Benchmark(OperationsPerInvoke = Batch, Description = "OTLP logs protobuf (parse + map)")]
     public OtlpLogBatch OtlpLogsProtobuf() =>
-        OtlpLogNormalizer.Normalize(OtlpPayload.Parse<ExportLogsServiceRequest>(_otlpLogsProtobuf, OtlpEncoding.Protobuf), Now);
+        OtlpLogNormalizer.Normalize(OtlpPayload.Parse<ExportLogsServiceRequest>(_otlpLogsProtobuf, OtlpEncoding.Protobuf, maxExpansion: OtlpMaxExpansion), Now);
 
     [Benchmark(OperationsPerInvoke = Batch, Description = "OTLP logs JSON (parse + map)")]
     public OtlpLogBatch OtlpLogsJson() =>
-        OtlpLogNormalizer.Normalize(OtlpPayload.Parse<ExportLogsServiceRequest>(_otlpLogsJson, OtlpEncoding.Json), Now);
+        OtlpLogNormalizer.Normalize(OtlpPayload.Parse<ExportLogsServiceRequest>(_otlpLogsJson, OtlpEncoding.Json, maxExpansion: OtlpMaxExpansion), Now);
 
     [Benchmark(OperationsPerInvoke = Batch, Description = "OTLP spans protobuf (parse + map)")]
     public OtlpSpanBatch OtlpSpansProtobuf() =>
-        OtlpSpanNormalizer.Normalize(OtlpPayload.Parse<ExportTraceServiceRequest>(_otlpTracesProtobuf, OtlpEncoding.Protobuf), Now);
+        OtlpSpanNormalizer.Normalize(OtlpPayload.Parse<ExportTraceServiceRequest>(_otlpTracesProtobuf, OtlpEncoding.Protobuf, maxExpansion: OtlpMaxExpansion), Now);
 
     [Benchmark(Description = "Message template render")]
     public string Render() => MessageTemplates.Render(SampleData.Template, _properties);

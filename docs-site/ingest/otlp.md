@@ -138,4 +138,15 @@ A request with more records (log records, spans or metric data points) than `Ing
 
 Profiles are parsed first, then refused at the first sample past the limit as their rows are built.
 
-Fields the server doesn't know are dropped as they are read. A request within the record limit is parsed whole before its records are converted, so its memory grows with the body. Many tiny nested values, such as millions of empty attributes, can make a 30 MB body take about 1 GB while it is converted ([#291](https://github.com/ODumpling/telltail/issues/291)). That cost grows with the decompressed body, so lower the request body limit if it matters.
+Fields the server doesn't know are dropped as they are read. A request within the record limit is parsed whole before its records are converted, so what it takes in memory is bounded by its size: at most `Ingest:OtlpMaxExpansion` (20 by default) times its decompressed body, or 64 MiB, whichever is more. The server works this out on the request's bytes before it parses it, by the message types the request holds:
+- each message counts the object it is parsed into (40 to 200 bytes, by its type);
+- each string counts twice its length, and each byte string its length;
+- each repeated field counts the array its values are kept in (room for 8, doubling as it fills);
+- OTLP/JSON counts its message the same way, plus 32 bytes for each property name and value.
+
+A request past it is refused as a whole before it is parsed, `413` (gRPC `RESOURCE_EXHAUSTED`), and it applies to profiles too. Real telemetry sent as protobuf takes 4 to 17 times its size: an SDK's logs and spans about 6, metrics 5 to 12, and records of many one-letter attributes with integer values the most. OTLP/JSON takes less, as it is larger to send. Many tiny nested values take far more. An empty attribute, span event, link, exemplar, array value or profile sample is 2 bytes of protobuf and 50 to 160 bytes parsed, 25 to 80 times. So a 28 MB request of 14 million empty attributes, which took 940 MB to parse, is refused having allocated next to nothing, and no request within the default 30 MB body limit can hold more than about 600 MB once parsed. If a client is refused, have it send smaller requests, or raise the setting (`0` turns the check off).
+
+Parsing allocates more than the parsed request holds, for the collector to reclaim:
+- the arrays a repeated field outgrows, up to as much again;
+- for OTLP/JSON, the rewritten body (about its size), and short-lived text and tokens of up to about 50 bytes for each byte of it.
+

@@ -7,6 +7,8 @@ public sealed class IngestOptions
 
     public const string DefaultOtlpGrpcUrl = "http://*:4317";
 
+    public const int DefaultOtlpMaxExpansion = 20;
+
     /// <summary>
     /// Where OTLP/gRPC listens (HTTP/2 only, beside the HTTP URLs; read at startup); empty turns it off. Its port must
     /// differ from the HTTP ports.
@@ -24,6 +26,14 @@ public sealed class IngestOptions
     /// as it is built (<see cref="IngestPipeline.MaxIngestRows"/>).
     /// </summary>
     public int QueueCapacity { get; set; } = 50_000;
+
+    /// <summary>
+    /// Most an OTLP request may take in memory once parsed, as a multiple of its (decompressed) body, and at least
+    /// <see cref="Ingest.Otlp.OtlpParseCost.MinBudget"/> (64 MiB); worked out on its bytes before it is parsed
+    /// (<see cref="Ingest.Otlp.OtlpParseCost"/>), a request past it gets 413 (gRPC <c>RESOURCE_EXHAUSTED</c>). Real telemetry
+    /// takes 4 to 17 times its size; many tiny nested values, 25 to 80 times. 0 turns the check off.
+    /// </summary>
+    public int OtlpMaxExpansion { get; set; } = DefaultOtlpMaxExpansion;
 
     /// <summary>The batch writer commits once it holds this many events (requests are never split).</summary>
     public int BatchSize { get; set; } = 5_000;

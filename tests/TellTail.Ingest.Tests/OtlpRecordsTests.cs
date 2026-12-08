@@ -188,6 +188,57 @@ public sealed class OtlpRecordsTests
         }
     }
 
+    // Encode writes what Parse reads: OTLP/JSON ids as hex, where proto3 JSON would write base64 that parsing refuses.
+    [Fact]
+    public void Encode_writes_OTLP_JSON_that_parses_back()
+    {
+        var traceId = ByteString.CopyFrom(Convert.FromHexString("5b8efff798038103d269b633813fc60c"));
+        var spanId = ByteString.CopyFrom(Convert.FromHexString("eee19b7ec3c1b174"));
+        var logs = new ExportLogsServiceRequest
+        {
+            ResourceLogs =
+            {
+                new ResourceLogs
+                {
+                    ScopeLogs =
+                    {
+                        new ScopeLogs
+                        {
+                            LogRecords =
+                            {
+                                new LogRecord { TraceId = traceId, SpanId = spanId, Body = new AnyValue { StringValue = "héllo \"x\"" } },
+                                new LogRecord { Body = new AnyValue { BytesValue = ByteString.CopyFromUtf8("not an id") } },
+                            },
+                        },
+                    },
+                },
+            },
+        };
+        var spans = new ExportTraceServiceRequest
+        {
+            ResourceSpans =
+            {
+                new OpenTelemetry.Proto.Trace.V1.ResourceSpans
+                {
+                    ScopeSpans =
+                    {
+                        new OpenTelemetry.Proto.Trace.V1.ScopeSpans
+                        {
+                            Spans = { new OpenTelemetry.Proto.Trace.V1.Span { TraceId = traceId, SpanId = spanId, ParentSpanId = spanId, Name = "s" } },
+                        },
+                    },
+                },
+            },
+        };
+
+        var json = OtlpPayload.Encode(logs, OtlpEncoding.Json);
+        Assert.Contains("\"traceId\":\"5b8efff798038103d269b633813fc60c\"", Encoding.UTF8.GetString(json));
+        Assert.Equal(logs, OtlpPayload.Parse<ExportLogsServiceRequest>(json, OtlpEncoding.Json, maxExpansion: 20));
+        var spansJson = OtlpPayload.Encode(spans, OtlpEncoding.Json);
+        Assert.Contains("\"parentSpanId\":\"eee19b7ec3c1b174\"", Encoding.UTF8.GetString(spansJson));
+        Assert.Equal(spans, OtlpPayload.Parse<ExportTraceServiceRequest>(spansJson, OtlpEncoding.Json));
+    }
+
     // OtlpWire's assumptions about the protos: no maps or groups (it leaves map entries to parsing and has no group
     // fields), and small field numbers (its tables are indexed by them). A proto update that breaks one fails here.
     [Fact]

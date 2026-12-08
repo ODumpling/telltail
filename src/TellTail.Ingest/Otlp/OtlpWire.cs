@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Text;
+using System.Text.Json;
 using Google.Protobuf;
 using Google.Protobuf.Reflection;
 
@@ -6,8 +8,9 @@ namespace TellTail.Ingest.Otlp;
 
 /// <summary>
 /// Reads a protobuf request on its bytes, by its message's descriptors, before it is parsed
-/// (<see cref="OtlpPayload.ParseProtobuf{T}"/>): counts its records (<see cref="OtlpRecords"/>) and refuses bytes that
-/// don't read as a message. It allocates nothing.
+/// (<see cref="OtlpPayload.ParseProtobuf{T}"/>): counts its records (<see cref="OtlpRecords"/>), works out what parsing
+/// it would take in memory (<see cref="OtlpParseCost"/>), and refuses bytes that don't read as a message. It allocates
+/// nothing.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -18,8 +21,8 @@ namespace TellTail.Ingest.Otlp;
 /// <para>
 /// Everything else it refuses, parsing refuses too: a tag, length or varint that doesn't read; field number 0; a length
 /// past the end of what holds it; a group not closed by its own end-group tag, or an end-group tag without its start;
-/// messages and groups nested deeper than parsing takes. Strings, bytes, packed numbers and unknown fields' contents are
-/// skipped unread, for parsing to check; a packed field with a negative length is empty to parsing, so skipped here too.
+/// messages and groups nested deeper than parsing takes. Strings, bytes and unknown fields' contents are skipped unread,
+/// for parsing to check; a packed field with a negative length is empty to parsing, so skipped here too.
 /// </para>
 /// </remarks>
 internal sealed class OtlpWire
@@ -28,13 +31,14 @@ internal sealed class OtlpWire
     // being dropped is checked one level deeper (one fewer nested group than parsing took when it kept unknown fields).
     private const int RecursionLimit = 100;
 
-    private readonly Node _root;
-
     /// <summary>A walk of <paramref name="request"/>, counting the messages in <paramref name="records"/> fields.</summary>
     internal OtlpWire(MessageDescriptor request, IReadOnlyCollection<FieldDescriptor> records)
     {
-        _root = Node.For(request, records, []);
+        Root = Node.For(request, records, []);
     }
+
+    /// <summary>The request's message type.</summary>
+    internal Node Root { get; }
 
     /// <summary>The walk of an OTLP request type, counting its records (none for a type without a cap here).</summary>
     public static OtlpWire For<T>()
@@ -43,22 +47,31 @@ internal sealed class OtlpWire
     /// <summary>The records in a protobuf request, counting no further than one past <paramref name="stopAbove"/>.</summary>
     /// <exception cref="InvalidEventException">The bytes don't read as the message (before the count passed
     /// <paramref name="stopAbove"/>).</exception>
-    public long Count(ReadOnlySequence<byte> protobuf, long stopAbove = long.MaxValue)
+    public long Count(ReadOnlySequence<byte> protobuf, long stopAbove = long.MaxValue) => Read(protobuf, stopAbove, long.MaxValue).Records;
+
+    /// <summary>
+    /// The records in a protobuf request and what parsing it would take (<see cref="OtlpParseCost"/>), stopping once the
+    /// records pass <paramref name="stopAbove"/> or the cost passes <paramref name="budget"/>.
+    /// </summary>
+    /// <exception cref="InvalidEventException">The bytes don't read as the message (before either limit was passed).</exception>
+    public (long Records, long Cost) Read(ReadOnlySequence<byte> protobuf, long stopAbove, long budget)
     {
         var reader = new SequenceReader<byte>(protobuf);
-        long count = 0;
-        if (!Walk(ref reader, protobuf.Length, _root, 0, ref count, stopAbove) && count <= stopAbove)
+        var walk = new State { StopAbove = stopAbove, Budget = budget, Cost = Root.Size };
+        if (!Walk(ref reader, protobuf.Length, Root, 0, ref walk) && walk.Count <= stopAbove && walk.Cost <= budget)
         {
             throw new InvalidEventException(
                 $"Malformed OTLP protobuf payload: no valid field at byte {reader.Consumed} (a bad tag, wire type, length or nesting).");
         }
 
-        return count;
+        return (walk.Count, walk.Cost);
     }
 
-    // Returns false on malformed bytes, and once past stopAbove.
-    private static bool Walk(ref SequenceReader<byte> reader, long end, Node node, int depth, ref long count, long stopAbove)
+    // Returns false on malformed bytes, and once past either limit.
+    private static bool Walk(ref SequenceReader<byte> reader, long end, Node node, int depth, ref State walk)
     {
+        // How many values each repeated field of this message has so far: its array grows as parsing adds them.
+        Span<int> counts = node.HasRepeated ? stackalloc int[node.Width] : default;
         while (reader.Consumed < end)
         {
             if (!TryReadTag(ref reader, end, out var field, out var wireType))
@@ -66,10 +79,24 @@ internal sealed class OtlpWire
                 return false;
             }
 
-            if (wireType == WireFormat.WireType.LengthDelimited && node.IsPacked(field))
+            var info = node.Field(field);
+            if (wireType == WireFormat.WireType.LengthDelimited && info is { Packable: true })
             {
                 // Parsing reads packed values to the field's length, and takes a field with none, or a negative one, as empty.
-                if (!TryReadVarint(ref reader, end, out var packed) || !TryAdvance(ref reader, end, Math.Max(0, (int)(uint)packed)))
+                if (!TryReadVarint(ref reader, end, out var packed))
+                {
+                    return false;
+                }
+
+                var length = Math.Max(0, (int)(uint)packed);
+                if (end - reader.Consumed < length)
+                {
+                    return false;
+                }
+
+                var values = info.FixedSize > 0 ? (length + info.FixedSize - 1) / info.FixedSize : CountVarints(reader.UnreadSequence.Slice(0, length));
+                reader.Advance(length);
+                if (!walk.Add(OtlpParseCost.Grow(ref counts[field], values, info.ElementSize)))
                 {
                     return false;
                 }
@@ -77,9 +104,9 @@ internal sealed class OtlpWire
                 continue;
             }
 
-            if (wireType != WireFormat.WireType.LengthDelimited || node.Message(field) is not { } message)
+            if (info is null || wireType != info.WireType)
             {
-                // Not a message field, or one with another wire type (an unknown field to parsing).
+                // A field this version doesn't know, or one sent with another wire type: an unknown field to parsing.
                 if (!Skip(ref reader, end, field, wireType, depth))
                 {
                     return false;
@@ -88,23 +115,64 @@ internal sealed class OtlpWire
                 continue;
             }
 
-            if (!TryReadLength(ref reader, end, out var length) || end - reader.Consumed < length || depth >= RecursionLimit)
+            var cost = info.Repeated ? OtlpParseCost.Grow(ref counts[field], 1, info.ElementSize) : 0;
+            if (info.Message is { } message)
+            {
+                if (!TryReadLength(ref reader, end, out var length) || end - reader.Consumed < length || depth >= RecursionLimit)
+                {
+                    return false;
+                }
+
+                if (info.Records && ++walk.Count > walk.StopAbove)
+                {
+                    return false;
+                }
+
+                if (!walk.Add(cost + message.Size) || !Walk(ref reader, reader.Consumed + length, message, depth + 1, ref walk))
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            if (wireType == WireFormat.WireType.LengthDelimited)
+            {
+                // A string or bytes.
+                if (!TryReadLength(ref reader, end, out var length) || !TryAdvance(ref reader, end, length))
+                {
+                    return false;
+                }
+
+                cost += info.Kind == FieldType.String ? OtlpParseCost.String(length) : OtlpParseCost.Bytes(length);
+            }
+            else if (!Skip(ref reader, end, field, wireType, depth))
             {
                 return false;
             }
 
-            if (node.IsRecords(field) && ++count > stopAbove)
-            {
-                return false;
-            }
-
-            if (!Walk(ref reader, reader.Consumed + length, message, depth + 1, ref count, stopAbove))
+            if (!walk.Add(cost + (info.Boxed ? OtlpParseCost.Box : 0)))
             {
                 return false;
             }
         }
 
         return true;
+    }
+
+    // Packed varints: one ends at each byte without its high bit.
+    private static int CountVarints(ReadOnlySequence<byte> packed)
+    {
+        var count = 0;
+        foreach (var segment in packed)
+        {
+            foreach (var b in segment.Span)
+            {
+                count += b >> 7 ^ 1;
+            }
+        }
+
+        return count;
     }
 
     // Skips a field as parsing drops an unknown one, but fails on wire types 6 and 7, as parsing used to.
@@ -205,20 +273,54 @@ internal sealed class OtlpWire
         return true;
     }
 
-    /// <summary>A message type: which of its fields hold messages, which of those are records, and which are packable.</summary>
-    private sealed class Node
+    private struct State
     {
-        private Node?[] _messages = [];
-        private bool[] _records = [];
-        private bool[] _packed = [];
+        public long Count;
+        public long StopAbove;
+        public long Cost;
+        public long Budget;
 
-        public Node? Message(int field) => (uint)field < (uint)_messages.Length ? _messages[field] : null;
+        // False once past the budget.
+        public bool Add(long cost)
+        {
+            Cost += cost;
+            return Cost <= Budget;
+        }
+    }
 
-        // Only for a field Message() found.
-        public bool IsRecords(int field) => _records[field];
+    /// <summary>
+    /// A message type: its fields (by number) as parsing reads them, which hold the records, and what an instance of it
+    /// takes in memory.
+    /// </summary>
+    internal sealed class Node
+    {
+        private FieldInfo?[] _fields = [];
+        private FieldInfo[] _named = [];
 
-        // A repeated number, enum or bool: parsing takes its values packed (length-delimited) as well as one by one.
-        public bool IsPacked(int field) => (uint)field < (uint)_packed.Length && _packed[field];
+        /// <summary>What one instance takes in memory once parsed, its empty repeated fields included (<see cref="OtlpParseCost"/>).</summary>
+        public long Size { get; private set; }
+
+        /// <summary>Whether a field is repeated: parsing grows an array for it.</summary>
+        public bool HasRepeated { get; private set; }
+
+        /// <summary>One past its largest field number.</summary>
+        public int Width => _fields.Length;
+
+        public FieldInfo? Field(int field) => (uint)field < (uint)_fields.Length ? _fields[field] : null;
+
+        /// <summary>The field an OTLP/JSON property names, by its JSON or proto name, as the JSON parser takes it; null if none.</summary>
+        public FieldInfo? Field(ref Utf8JsonReader reader)
+        {
+            foreach (var field in _named)
+            {
+                if (reader.ValueTextEquals(field.JsonName) || reader.ValueTextEquals(field.Name))
+                {
+                    return field;
+                }
+            }
+
+            return null;
+        }
 
         // One node per message type, so types that nest themselves (AnyValue) end.
         public static Node For(MessageDescriptor message, IReadOnlyCollection<FieldDescriptor> records, Dictionary<MessageDescriptor, Node> nodes)
@@ -228,28 +330,64 @@ internal sealed class OtlpWire
                 return node;
             }
 
-            node = new Node();
+            node = new Node { Size = OtlpParseCost.Message(message) };
             nodes[message] = node;
             var fields = message.Fields.InFieldNumberOrder();
-            var size = fields.Count == 0 ? 0 : fields[fields.Count - 1].FieldNumber + 1;
-            node._messages = new Node?[size];
-            node._records = new bool[size];
-            node._packed = new bool[size];
+            node._fields = new FieldInfo?[fields.Count == 0 ? 0 : fields[fields.Count - 1].FieldNumber + 1];
             foreach (var field in fields)
             {
-                node._packed[field.FieldNumber] = field.IsRepeated
-                    && field.FieldType is not (FieldType.Message or FieldType.Group or FieldType.String or FieldType.Bytes);
-
                 // Map entries are left to parsing, which skips their other fields as it always has (OTLP has no maps).
-                if (field.FieldType == FieldType.Message && !field.IsMap)
+                if (field.IsMap)
                 {
-                    node._messages[field.FieldNumber] = For(field.MessageType, records, nodes);
-                    node._records[field.FieldNumber] = records.Contains(field);
+                    continue;
+                }
+
+                var info = new FieldInfo(field, records.Contains(field));
+                node._fields[field.FieldNumber] = info;
+                node.HasRepeated |= info.Repeated;
+                if (field.FieldType == FieldType.Message)
+                {
+                    info.Message = For(field.MessageType, records, nodes);
                 }
             }
 
+            node._named = [.. node._fields.OfType<FieldInfo>()];
             return node;
         }
+    }
+
+    /// <summary>A field of a message type, as parsing reads it and stores it.</summary>
+    internal sealed class FieldInfo(FieldDescriptor field, bool records)
+    {
+        public FieldType Kind { get; } = field.FieldType;
+
+        public bool Repeated { get; } = field.IsRepeated;
+
+        /// <summary>Whether it holds the records counted (<see cref="OtlpRecords"/>).</summary>
+        public bool Records { get; } = records;
+
+        /// <summary>A repeated number, enum or bool: parsing takes its values packed (length-delimited) as well as one by one.</summary>
+        public bool Packable { get; } = field.IsRepeated && field.FieldType is not (FieldType.Message or FieldType.Group or FieldType.String or FieldType.Bytes);
+
+        /// <summary>Bytes a packed value takes on the wire when fixed (fixed32, float, ...), else 0 (varints).</summary>
+        public int FixedSize { get; } = OtlpParseCost.FixedSize(field.FieldType);
+
+        /// <summary>Bytes one value takes in a repeated field's array.</summary>
+        public int ElementSize { get; } = OtlpParseCost.ElementSize(field.FieldType);
+
+        /// <summary>A number or bool in a oneof: parsing stores it boxed, an object of its own each time it is read.</summary>
+        public bool Boxed { get; } = field.RealContainingOneof is not null
+            && field.FieldType is not (FieldType.Message or FieldType.Group or FieldType.String or FieldType.Bytes);
+
+        /// <summary>The wire type parsing reads it with (one by one, for a repeated scalar).</summary>
+        public WireFormat.WireType WireType { get; } = OtlpParseCost.WireType(field.FieldType);
+
+        /// <summary>The message type it holds; null for anything else.</summary>
+        public Node? Message { get; set; }
+
+        public byte[] JsonName { get; } = Encoding.UTF8.GetBytes(field.JsonName);
+
+        public byte[] Name { get; } = Encoding.UTF8.GetBytes(field.Name);
     }
 
     private static class Cache<T>

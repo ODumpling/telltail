@@ -26,7 +26,7 @@ public static class EventEndpoints
     /// <summary>
     /// Accepts a JSON array of events; all or none are stored (minus those below the key's minimum level). 415 for a body
     /// that isn't JSON, 400 for an empty or malformed one, 413 over the request body limit (a public key's cap, or the
-    /// server's) or with more events than the ingest queue holds (before any is built).
+    /// server's) or with more events than the ingest queue holds (counted on the body, before any is built).
     /// </summary>
     private static async Task<IResult> IngestJson(HttpContext http, CancellationToken cancellationToken)
     {
@@ -37,10 +37,29 @@ public static class EventEndpoints
             return TypedResults.StatusCode(StatusCodes.Status415UnsupportedMediaType);
         }
 
+        var maxRows = http.MaxIngestRows();
         JsonElement body;
+        byte[]? buffer = null;
         try
         {
-            body = await http.Request.ReadFromJsonAsync<JsonElement>(cancellationToken);
+            // The body's items are counted on its bytes before its document is built: a document takes up to 13 times
+            // what it reads, so a body of many tiny items over the limit is refused without building one.
+            var options = JsonSerializerOptionsFor(http);
+            int length;
+            (buffer, length) = await ReadBodyAsync(http.Request, cancellationToken);
+            var json = buffer.AsMemory(0, length);
+            json = json.Span.StartsWith(Utf8Bom) ? json[Utf8Bom.Length..] : json; // as the serializer reads a stream
+            switch (JsonItems.Count(json.Span, JsonItems.ReaderOptions(options)))
+            {
+                case null:
+                    return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["body"] = ["Expected a JSON array of events."] });
+                case var items when items > maxRows:
+                    // Every item is an event or the request is refused, so its length is the events it would build.
+                    return TypedResults.Problem(
+                        statusCode: StatusCodes.Status413PayloadTooLarge, title: http.TooManyRows(TooManyRowsException.Describe("events", maxRows)).Title);
+            }
+
+            body = JsonSerializer.Deserialize<JsonElement>(json.Span, options);
         }
         catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
         {
@@ -55,18 +74,12 @@ public static class EventEndpoints
         {
             return TypedResults.BadRequest();
         }
-
-        if (body.ValueKind != JsonValueKind.Array)
+        finally
         {
-            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["body"] = ["Expected a JSON array of events."] });
-        }
-
-        // Every item is an event or the request is refused, so its length is the events it would build.
-        var maxRows = http.MaxIngestRows();
-        if (body.GetArrayLength() > maxRows)
-        {
-            return TypedResults.Problem(
-                statusCode: StatusCodes.Status413PayloadTooLarge, title: http.TooManyRows(TooManyRowsException.Describe("events", maxRows)).Title);
+            if (buffer is not null)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
 
         var ingestedAt = DateTimeOffset.UtcNow;
@@ -88,6 +101,72 @@ public static class EventEndpoints
 
         var accepted = http.GetApiKey() is { } key ? ApiKeyIngest.Apply(events, key) : events;
         return await http.StoreAsync(accepted, cancellationToken) ?? TypedResults.Ok(new IngestResult(accepted.Count));
+    }
+
+    private static ReadOnlySpan<byte> Utf8Bom => [0xEF, 0xBB, 0xBF];
+
+    // The serializer options request bodies are read with (ReadFromJsonAsync's).
+    private static JsonSerializerOptions JsonSerializerOptionsFor(HttpContext http) =>
+        http.RequestServices.GetService<IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>>()?.Value.SerializerOptions
+            ?? JsonSerializerOptions.Web;
+
+    /// <summary>
+    /// The body, whole, in a pooled buffer for the caller to return, as UTF-8: another charset is transcoded, as
+    /// <c>ReadFromJsonAsync</c> reads it. The request body limit (a public key's cap, or the server's) bounds it.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The charset isn't a known encoding.</exception>
+    private static async Task<(byte[] Buffer, int Length)> ReadBodyAsync(HttpRequest request, CancellationToken cancellationToken)
+    {
+        var charset = Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(request.ContentType, out var mediaType) ? mediaType.Charset : default;
+        System.Text.Encoding? encoding = null;
+        if (charset.HasValue && !charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                encoding = System.Text.Encoding.GetEncoding(charset.Value!);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new InvalidOperationException($"Unable to read the request as JSON because the request content type charset '{charset}' is not a known encoding.", ex);
+            }
+        }
+
+        var body = encoding is null || encoding.CodePage == System.Text.Encoding.UTF8.CodePage
+            ? request.Body
+            : System.Text.Encoding.CreateTranscodingStream(request.Body, encoding, System.Text.Encoding.UTF8, leaveOpen: true);
+        // Sized by Content-Length up to 1 MiB, then doubling: the limit applies as the body is read, not to what it claims.
+        var pool = System.Buffers.ArrayPool<byte>.Shared;
+        var buffer = pool.Rent((int)Math.Clamp((request.ContentLength ?? 0) + 1, 16 * 1024, 1024 * 1024));
+        var length = 0;
+        try
+        {
+            int read;
+            while ((read = await body.ReadAsync(buffer.AsMemory(length), cancellationToken)) > 0)
+            {
+                length += read;
+                if (length == buffer.Length)
+                {
+                    var larger = pool.Rent(buffer.Length * 2);
+                    buffer.AsSpan(0, length).CopyTo(larger);
+                    pool.Return(buffer);
+                    buffer = larger;
+                }
+            }
+
+            return (buffer, length);
+        }
+        catch
+        {
+            pool.Return(buffer);
+            throw;
+        }
+        finally
+        {
+            if (!ReferenceEquals(body, request.Body))
+            {
+                await body.DisposeAsync();
+            }
+        }
     }
 
     /// <summary>
