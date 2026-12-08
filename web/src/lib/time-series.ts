@@ -70,7 +70,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
 }
 
 /** Every bucket start from the one holding `from` to the last before `to` (or the data's own extent). */
-function bucketTimes(result: AggregateQueryResult, timeIndex: number, dataTimes: number[]) {
+export function bucketTimes(result: AggregateQueryResult, timeIndex: number, dataTimes: number[]) {
   const unique = [...new Set(dataTimes)].sort((a, b) => a - b)
   const width = bucketWidth(result.columns[timeIndex].name)
   if (!width) return unique

@@ -200,7 +200,31 @@ public sealed partial class TemplateService(
         dashboard.Title,
         dashboard.TimeRange,
         dashboard.RefreshInterval,
-        [.. dashboard.Panels.Select(p => new PanelTemplate(p.Title, p.Query, p.Visualization.ToString().ToLowerInvariant(), p.Width, p.Height))]);
+        [.. dashboard.Panels.Select(p => new PanelTemplate(p.Title, p.Query, DashboardService.Name(p.Visualization), p.Width, p.Height, ToTemplate(p.Options)))]);
+
+    private static PanelOptionsTemplate? ToTemplate(PanelOptions? options) => options is null
+        ? null
+        : new(
+            options.Donut,
+            options.Orientation is { } orientation ? DashboardService.Name(orientation) : null,
+            options.Limit,
+            options.Min,
+            options.Max,
+            options.Unit,
+            options.Colors.Count == 0 ? null : [.. options.Colors],
+            options.Thresholds.Count == 0 ? null : [.. options.Thresholds.Select(t => new ThresholdTemplate(t.Value, t.Color))]);
+
+    private static PanelOptionsInput? ToInput(PanelOptionsTemplate? options) => options is null
+        ? null
+        : new(
+            options.Donut,
+            options.Orientation,
+            options.Limit,
+            options.Min,
+            options.Max,
+            options.Unit,
+            options.Colors,
+            options.Thresholds?.Select(t => t is null ? null : new ThresholdInput(t.Value, t.Color)).ToList());
 
     /// <summary>
     /// The channel without its secrets: the token, the webhook signing secret, and the URL when it is one
@@ -572,7 +596,7 @@ public sealed partial class TemplateService(
                 template.Title,
                 template.TimeRange,
                 template.RefreshInterval,
-                template.Panels?.Select(p => p is null ? null : new PanelInput(p.Title, p.Query, p.Visualization, p.Width, p.Height)).ToList() ?? []);
+                template.Panels?.Select(p => p is null ? null : new PanelInput(p.Title, p.Query, p.Visualization, p.Width, p.Height, ToInput(p.Options))).ToList() ?? []);
             return await ApplyAsync<DashboardTemplate>(
                 DashboardItem,
                 template.Title,

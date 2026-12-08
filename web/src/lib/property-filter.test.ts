@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type cases from './property-filter.cases.json'
 import fixtureText from './property-filter.cases.json?raw'
 import { parseJson } from '@/lib/json'
-import { appendFilter, propertyFilter, type FilterTarget } from '@/lib/property-filter'
+import { appendFilter, hasClause, propertyFilter, type FilterTarget } from '@/lib/property-filter'
 
 // As event details read it: integers beyond 2^53 keep their digits.
 const fixture = parseJson<typeof cases>(fixtureText)
@@ -67,5 +67,19 @@ describe('appendFilter', () => {
     expect(appendFilter(`"x or y"`, 'A = 1')).toBe(`"x or y" and A = 1`)
     expect(appendFilter('(A = 1 or B = 2) and C = 3', 'D = 4')).toBe('(A = 1 or B = 2) and C = 3 and D = 4')
     expect(appendFilter('@or = 1', 'D = 4')).toBe('@or = 1 and D = 4')
+  })
+})
+
+describe('hasClause', () => {
+  it('is true for the clause alone or anded on at the end', () => {
+    expect(hasClause(' K = 1 ', 'K = 1')).toBe(true)
+    expect(hasClause('A = 1 and K = 1', 'K = 1')).toBe(true)
+    expect(hasClause('(A = 1 or B = 2) and K = 1', 'K = 1')).toBe(true)
+  })
+
+  it('is false when a top-level or comes first, or the clause is elsewhere', () => {
+    expect(hasClause('A = 1 or B = 2 and K = 1', 'K = 1')).toBe(false)
+    expect(hasClause('K = 1 and A = 1', 'K = 1')).toBe(false)
+    expect(hasClause('', 'K = 1')).toBe(false)
   })
 })

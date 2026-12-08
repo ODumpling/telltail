@@ -89,15 +89,16 @@ public sealed class ClickHouseMigration : IDisposable
             "timestamp",
             "id",
             "toString(id)",
-            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group",
+            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group, pattern",
             "timestamp DateTime64(6, 'UTC'), ingested_at DateTime64(6, 'UTC'), id FixedString(16), level String, message_template String, " +
             "message String, template_hash UInt32, exception Nullable(String), service Nullable(String), environment Nullable(String), " +
             "trace_id Nullable(String), span_id Nullable(String), attributes String, resource Map(String, String), api_key_id Nullable(UInt32), " +
-            "error_group Nullable(String)",
+            "error_group Nullable(String), pattern Nullable(String)",
             // DuckDB writes a UUID as its 16 bytes (Parquet UUID type), which ClickHouse doesn't convert by itself.
             new Dictionary<string, string> { ["id"] = "toUUID(UUIDNumToString(id))" },
-            // Segments written before error grouping (SegmentInfo.Format 0) don't have it.
-            ["error_group"]),
+            // Segments written before error grouping (SegmentInfo.Format 0) have neither error_group nor pattern; those
+            // written before log patterns (format 1) have no pattern.
+            ["error_group", "pattern"]),
         new(
             "spans",
             DuckDbEventStore.SpanSegmentsFolder,

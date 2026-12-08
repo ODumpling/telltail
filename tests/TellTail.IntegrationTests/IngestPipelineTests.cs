@@ -13,6 +13,7 @@ using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
+using TellTail.Ingest.Text;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -277,6 +278,49 @@ public sealed class IngestPipelineTests
 
         Assert.Equal(["e"], store.Committed.Select(e => e.Message));
         Assert.Equal(["p1", "p2"], Assert.Single(store.ProfileBatches).Select(p => p.Stack[0]));
+        Assert.Equal(0, queue.Depth);
+    }
+
+    [Fact]
+    public async Task An_event_whose_pattern_throws_is_stored_without_one_and_counted()
+    {
+        var store = new FakeStore();
+        var options = Options.Create(new IngestOptions { BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
+        using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var scope = meters.GetRequiredService<IMeterFactory>();
+        long failed = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Scope == scope && instrument.Name == "telltail.ingest.pattern.failed")
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => Interlocked.Add(ref failed, value));
+        listener.Start();
+
+        var metrics = new IngestMetrics(scope);
+        var queue = new IngestQueue(options, metrics, NullLogger<IngestQueue>.Instance, TimeProvider.System);
+        var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
+        using var writer = new BatchWriter(
+            queue, store, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+        await writer.StartAsync(Ct);
+
+        // A message the pattern can't be worked out from (here none at all): a bug there must not fail the request.
+        var bad = Event("bad") with { Message = null!, Pattern = "0123456789abcdef" };
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("ok"), bad], out var events));
+
+        lifetime.StopApplication();
+        await events.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await writer.StopAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Equal(
+            [EventPatterns.Of("ok", "ok").Key, null],
+            store.Committed.Select(e => e.Pattern));
+        Assert.Equal(1, Interlocked.Read(ref failed));
         Assert.Equal(0, queue.Depth);
     }
 

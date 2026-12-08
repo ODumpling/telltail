@@ -104,6 +104,80 @@ public static class MessageTemplates
             : output.ToString();
     }
 
+    /// <summary>
+    /// Whether <paramref name="template"/> has a property token (<c>{Name}</c> as <see cref="Render"/> reads one) whose
+    /// name is letters, digits and <c>_</c>, not starting with a digit, and whose format (if any) has no whitespace or is a
+    /// date and time format (<c>{Timestamp:yyyy-MM-dd HH:mm:ss}</c>: whitespace only among date and time letters, digits,
+    /// punctuation and quoted text), so it renders differently with the property than without. Braces that Render would
+    /// also leave as they are but that aren't a property read like one aren't: JSON such as <c>{"id":42}</c>,
+    /// <c>{200}</c>, and printed structs such as <c>{Method:GET Path:/users/42}</c>. One pass, however the braces nest.
+    /// </summary>
+    public static bool HasProperty(string template)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        var open = -1;
+        for (var i = 0; i < template.Length; i++)
+        {
+            var c = template[i];
+            if (c == '}' && open >= 0)
+            {
+                // Render takes the first } after a { as its token's end (the token has no { in it: open is the last one).
+                if (TryParseToken(template.AsSpan(open + 1, i - open - 1), out var name, out _, out var format)
+                    && (char.IsLetter(name[0]) || name[0] == '_')
+                    && name.All(n => char.IsLetterOrDigit(n) || n == '_')
+                    && (format is null || IsFormat(format)))
+                {
+                    return true;
+                }
+
+                open = -1;
+            }
+            else if (c is '{' or '}' && i + 1 < template.Length && template[i + 1] == c)
+            {
+                // {{ and }} are text; a { before {{ doesn't open a token either (its token would have a { in it).
+                open = -1;
+                i++;
+            }
+            else if (c == '{')
+            {
+                open = i;
+            }
+        }
+
+        return false;
+    }
+
+    // A property's format: anything without whitespace; with whitespace, a date and time format (letters only those
+    // custom date and time formats use, outside quoted text).
+    private static bool IsFormat(string format)
+    {
+        if (!format.Any(char.IsWhiteSpace))
+        {
+            return true;
+        }
+
+        var quote = '\0';
+        foreach (var c in format)
+        {
+            if (quote != '\0')
+            {
+                quote = c == quote ? '\0' : quote;
+            }
+            else if (c is '\'' or '"')
+            {
+                quote = c;
+            }
+            else if (char.IsLetter(c) && !DateTimeFormatLetters.Contains(c, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private const string DateTimeFormatLetters = "dfFghHKmMstyz";
+
     private const int MaxAlignment = 1000;
 
     // [@|$]Name[,alignment][:format]; an empty format counts as none.

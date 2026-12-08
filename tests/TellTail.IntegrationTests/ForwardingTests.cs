@@ -14,6 +14,7 @@ using TellTail.Data.Audit;
 using TellTail.Data.Users;
 using TellTail.Ingest;
 using TellTail.Ingest.Otlp;
+using TellTail.Ingest.Text;
 using TellTail.Server;
 using static TellTail.Server.ForwardingEndpoints;
 
@@ -101,6 +102,28 @@ public sealed class ForwardingTests
         Assert.Equal(7, e.Attributes["UserId"].GetInt32());
         Assert.Equal("""{"A":1.5,"B":[true,"x"]}""", e.Attributes["Nested"].GetRawText());
         Assert.Equal("h1", e.Resource["host.name"]);
+    }
+
+    [Theory]
+    [InlineData("clef")]
+    [InlineData("otlp")]
+    public async Task A_template_sent_alone_is_forwarded_as_one_so_the_receiver_gives_it_the_same_pattern(string kind)
+    {
+        var receiver = new FakeReceiver();
+        await using var factory = Factory(receiver);
+        var admin = factory.CreateAuthenticatedClient();
+        await CreateAsync(admin, new { name = "Central", kind, url = "http://central.example:5341" });
+
+        // A template without its message or properties (its message is the template), and a plain line that reads the same.
+        await IngestAsync(factory, new { messageTemplate = "User {UserId} signed in" }, new { message = "Disk {Name} full" });
+
+        var received = (await WaitForEventsAsync(receiver, 2)).SelectMany(r => r.Events).ToDictionary(e => e.Message, e => EventPatterns.Of(e));
+        Assert.Equal(
+            EventPatterns.Of("User {UserId} signed in", "User {UserId} signed in", explicitTemplate: true),
+            received["User {UserId} signed in"]);
+        Assert.True(received["User {UserId} signed in"].Templated);
+        Assert.Equal(EventPatterns.Of("Disk {Name} full", "Disk {Name} full"), received["Disk {Name} full"]);
+        Assert.False(received["Disk {Name} full"].Templated);
     }
 
     [Fact]

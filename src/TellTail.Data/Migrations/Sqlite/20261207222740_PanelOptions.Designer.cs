@@ -11,8 +11,8 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261207222122_AnomalyDetection")]
-    partial class AnomalyDetection
+    [Migration("20261207222740_PanelOptions")]
+    partial class PanelOptions
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -203,52 +203,6 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.ToTable("AspNetUserTokens", (string)null);
                 });
 
-            modelBuilder.Entity("TellTail.Data.Alerts.AlertBaseline", b =>
-                {
-                    b.Property<int>("RuleId")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("SeriesId")
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Basis")
-                        .IsRequired()
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset>("ComputedAt")
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset>("HistoryFrom")
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset>("LearnedFrom")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Name")
-                        .HasMaxLength(1000)
-                        .HasColumnType("TEXT");
-
-                    b.Property<int>("Samples")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<bool>("Shortened")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("Slots")
-                        .IsRequired()
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Values")
-                        .HasMaxLength(4000)
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("RuleId", "SeriesId");
-
-                    b.ToTable("AlertBaselines", (string)null);
-                });
-
             modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
                 {
                     b.Property<int>("RuleId")
@@ -256,9 +210,6 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<string>("Id")
                         .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset?>("BandlessSince")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Channels")
@@ -270,9 +221,6 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<DateTimeOffset?>("FiringSince")
                         .HasColumnType("TEXT");
-
-                    b.Property<double?>("LastExpected")
-                        .HasColumnType("REAL");
 
                     b.Property<DateTimeOffset?>("LastNotifiedAt")
                         .HasColumnType("TEXT");
@@ -359,39 +307,6 @@ namespace TellTail.Data.Migrations.Sqlite
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
 
-                    b.Property<string>("AnomalyDirection")
-                        .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("TEXT");
-
-                    b.Property<double>("AnomalyMinDeviation")
-                        .HasColumnType("REAL");
-
-                    b.Property<TimeSpan>("AnomalyMinHistory")
-                        .HasColumnType("TEXT");
-
-                    b.Property<double>("AnomalySensitivity")
-                        .HasColumnType("REAL");
-
-                    b.Property<DateTimeOffset?>("BandlessSince")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("BaselineBasis")
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("BaselineError")
-                        .HasMaxLength(1000)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset?>("BaselineRefreshedAt")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Condition")
-                        .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("TEXT");
-
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("TEXT");
 
@@ -428,9 +343,6 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<DateTimeOffset?>("LastEvaluatedAt")
                         .HasColumnType("TEXT");
-
-                    b.Property<double?>("LastExpected")
-                        .HasColumnType("REAL");
 
                     b.Property<DateTimeOffset?>("LastNotifiedAt")
                         .HasColumnType("TEXT");
@@ -1712,15 +1624,6 @@ namespace TellTail.Data.Migrations.Sqlite
                         .IsRequired();
                 });
 
-            modelBuilder.Entity("TellTail.Data.Alerts.AlertBaseline", b =>
-                {
-                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
-                        .WithMany()
-                        .HasForeignKey("RuleId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
             modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
                 {
                     b.HasOne("TellTail.Data.Alerts.AlertRule", null)
@@ -1794,6 +1697,61 @@ namespace TellTail.Data.Migrations.Sqlite
 
                             b1.WithOwner()
                                 .HasForeignKey("DashboardId");
+
+                            b1.OwnsOne("TellTail.Data.Dashboards.PanelOptions", "Options", b2 =>
+                                {
+                                    b2.Property<int>("DashboardPanelDashboardId");
+
+                                    b2.Property<int>("DashboardPanel__synthesizedOrdinal");
+
+                                    b2.PrimitiveCollection<string>("Colors")
+                                        .IsRequired();
+
+                                    b2.Property<bool?>("Donut");
+
+                                    b2.Property<int?>("Limit");
+
+                                    b2.Property<double?>("Max");
+
+                                    b2.Property<double?>("Min");
+
+                                    b2.Property<string>("Orientation");
+
+                                    b2.Property<string>("Unit");
+
+                                    b2.HasKey("DashboardPanelDashboardId", "DashboardPanel__synthesizedOrdinal");
+
+                                    b2.ToTable("Dashboards");
+
+                                    b2.WithOwner()
+                                        .HasForeignKey("DashboardPanelDashboardId", "DashboardPanel__synthesizedOrdinal");
+
+                                    b2.OwnsMany("TellTail.Data.Dashboards.PanelThreshold", "Thresholds", b3 =>
+                                        {
+                                            b3.Property<int>("PanelOptionsDashboardPanelDashboardId");
+
+                                            b3.Property<int>("PanelOptionsDashboardPanel__synthesizedOrdinal");
+
+                                            b3.Property<int>("__synthesizedOrdinal")
+                                                .ValueGeneratedOnAddOrUpdate();
+
+                                            b3.Property<string>("Color")
+                                                .IsRequired();
+
+                                            b3.Property<double>("Value");
+
+                                            b3.HasKey("PanelOptionsDashboardPanelDashboardId", "PanelOptionsDashboardPanel__synthesizedOrdinal", "__synthesizedOrdinal");
+
+                                            b3.ToTable("Dashboards");
+
+                                            b3.WithOwner()
+                                                .HasForeignKey("PanelOptionsDashboardPanelDashboardId", "PanelOptionsDashboardPanel__synthesizedOrdinal");
+                                        });
+
+                                    b2.Navigation("Thresholds");
+                                });
+
+                            b1.Navigation("Options");
                         });
 
                     b.Navigation("Panels");

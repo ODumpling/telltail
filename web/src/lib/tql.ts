@@ -313,6 +313,7 @@ export const builtIns = [
   'Environment',
   'ErrorGroup',
   'EventType',
+  'Pattern',
   'Id',
 ] as const
 
