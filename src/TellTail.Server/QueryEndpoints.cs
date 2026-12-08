@@ -32,7 +32,7 @@ public static class QueryEndpoints
     /// can be (<see cref="TqlParser.MaxLength"/>), so it couldn't be opened, or (as a safety net) doesn't parse again.
     /// The result's <c>drilldown</c> says how a row opens what it counts (<see cref="Drilldown"/>: the <c>where</c> as
     /// run, the TQL each group key is compared with, the time bucket's width), for dashboards' drilldowns; left out when
-    /// the <c>where</c> can't be written out as a filter.
+    /// the <c>where</c> can't be written out as a filter. Its <c>now()</c> is written in as the instant the query ran.
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
@@ -98,17 +98,19 @@ public static class QueryEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
         }
 
+        // One now() for the query and its drilldown's where (written in as this instant).
+        var now = time.GetUtcNow();
         var result = await events.AggregateAsync(
             new EventAggregation
             {
                 Query = query with { Where = where },
                 From = request.From,
                 To = request.To,
-                Now = time.GetUtcNow(),
+                Now = now,
                 Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);
-        return TypedResults.Ok(result with { Query = resolved, Drilldown = Drilldown.Of(query, computed) });
+        return TypedResults.Ok(result with { Query = resolved, Drilldown = Drilldown.Of(query, computed, now) });
     }
 
     // The query as run, printed back, if it can be opened elsewhere (Events, the metrics explorer): no longer than a query
@@ -190,11 +192,12 @@ public static class QueryEndpoints
             }
 
             var limit = limits.CapRows(request.Limit ?? MetricAggregation.DefaultLimit);
-            var result = await metrics.RunAsync(query, request.From, request.To, time.GetUtcNow(), limit, cancellationToken);
+            var now = time.GetUtcNow();
+            var result = await metrics.RunAsync(query, request.From, request.To, now, limit, cancellationToken);
             return TypedResults.Ok(result with
             {
                 Query = variables is null ? null : Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)),
-                Drilldown = Drilldown.Of(query),
+                Drilldown = Drilldown.Of(query, now),
             });
         }
         catch (TqlException ex)

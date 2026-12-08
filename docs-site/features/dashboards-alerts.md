@@ -25,24 +25,26 @@ metric rate(http.server.request.duration) group by time(1m), @Service
 
 ### Drilldowns
 
-Click a group in a panel to see the events it counts: Events opens filtered by the panel's `where` (with the variables' values and the ad-hoc filters written in, and the same signals) and the group's keys, over the group's time bucket (or, without one, the dashboard's time range):
+Click a group in a panel to see the events it counts: Events opens filtered by the panel's `where` (with the variables' values and the ad-hoc filters written in, and the same signals) and the group's keys, over the group's time bucket or, without one, the time range the panel's result covered. A relative range (the last hour) is fixed to the times it covered when the panel ran, and `now()` in the `where` to that instant, so a click shows the events the panel counted, not the last hour's as of the click; the panel's title still opens its query over the live range.
 
 | Panel | Click | Opens |
 | --- | --- | --- |
-| Chart | A point | Its time bucket (cut to the time range at either end), and its line's group when the click is close to one line (else every line's events in that bucket) |
+| Chart | A point | Its time bucket (cut to the time range at either end), and its line's group when the click is within 24px of a shown line's point in that bucket, even with one line (else, or when that line's filter would be too long, every line's events in that bucket) |
 | Table | A row, or the link at its start | The row's group (and bucket) |
-| Bar, pie | A bar, slice or legend entry | Its group; "Other" is many groups, so it opens nothing |
+| Bar, pie | A bar, slice or legend entry | Its group; "Other" is many groups, so a click on it does nothing |
 | Heatmap | A cell | Its time bucket and row |
-| Map | A country or point | Its group (a country matched by several values, such as `us` and `US`, opens nothing) |
-| Single value, gauge | The value | The panel's `where`, over the time range |
+| Map | A country or point, or its name among the largest listed under the map | Its group (a place matched by several rows, such as `us` and `US`, is many groups: a click on it does nothing) |
+| Single value, gauge | The value | The row it shows (the first): its groups and time bucket, else the panel's `where` over the time range |
 
-For `select count(*) where @Level = 'Error' group by time(5m), @Service`, a click on the `checkout` line at 10:05 opens `@Level = 'Error' and @Service = 'checkout'` from 10:05 to 10:10. Each key is compared with its value as TQL writes it: text quoted (`'O''Brien'`), numbers, `true`/`false`, and `= null` for the group without a value (missing or null), so the filter matches exactly the group's events. 200 and `'200'` are different groups, and different filters.
+For `select count(*) where @Level = 'Error' group by time(5m), @Service`, a click on the `checkout` line at 10:05 opens `@Level = 'Error' and @Service = 'checkout'` from 10:05 to 10:10. Each key is compared with its value as TQL writes it: text quoted (`'O''Brien'`), numbers, `true`/`false`, and `= null` for the group without a value (missing or null), so the filter matches exactly the group's events. 200 and `'200'` are different groups, and different filters. A number expression's group without a value also holds the events where it overflows to infinity (a result can't hold infinity), so its filter takes those in too: `((N * 10) = null or (N * 10) > 1.7976931348623157E+308 or (N * 10) < -1.7976931348623157E+308)`.
+
+Integers of 2^53 or more in size are compared by their digits where the browser keeps them (`JSON.rawJSON`). Where it can't, the value is rounded and compared as a number, so the filter may take in neighbouring integers' groups (9007199254740992 and 9007199254740993 open the same events); so may an integer at either end of the range the stores compare exactly (-2^63 to 2^64 - 1, about -9.2e18 and 1.8e19), which equals the numbers past that end that round to it. The link's tooltip says when a key may include adjacent values.
 
 Group keys that are expressions open the same way, the expression on the left (`(Elapsed - (Elapsed % 100)) = 300`, `(if (@Level = 'Error') then 'bad' else 'ok') = 'bad'`, `lower(@Service) = 'api'`). A key that can't be written as a comparison, or a value no TQL literal holds (an object or array), is left out, so the filter is wider than the group; the link's tooltip says which keys it doesn't narrow by. A panel whose `where` can't be written out (an `if` that an All variable left with a condition that is always true) has no drilldowns: a click opens its query, as on any other part of the panel.
 
-A metric panel's line opens the [metrics explorer](/features/metrics) with the query narrowed to that line's keys, over the dashboard's time range (a single bucket would be one point). On the Events page, an aggregate query's points and rows open their events the same way, and a click on a bar of the [histogram](/query/#time-range) narrows the range to its bucket (and, on one level's part of the bar, the filter to that level).
+A metric panel's line opens the [metrics explorer](/features/metrics) with the query narrowed to that line's keys, over the time range the panel covered (a single bucket would be one point). On the Events page, an aggregate query's points and rows open their events the same way, and a click on a bar of the [histogram](/query/#time-range) narrows the range to its bucket (and, on one level's part of the bar, the filter to that level).
 
-Table rows, bars and legend entries are links: Tab reaches them and Enter opens them (Ctrl, ⌘ or Shift opens a new tab, as with any link). Chart points, slices, cells and places are for the mouse; from the keyboard, Enter on a single value or gauge opens its events, and on any other panel opens its query.
+Table rows, bars, legend entries and a map's largest places are links: Tab reaches them and Enter opens them (Ctrl, ⌘ or Shift opens a new tab, as with any link), and the panel's description says its groups link to their events. Chart points and heatmap cells are for the mouse (on the Events page, a chart's Table view lists its rows as links); from the keyboard, Enter on a single value or gauge opens its events, and on any other panel opens its query.
 
 ### Variables
 

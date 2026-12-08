@@ -146,7 +146,7 @@ function HistogramChart({
         const at = data.levels.findIndex(
           ({ counts }, i) => counts[index] > 0 && value >= (i > 0 ? sums[i - 1][index] : 0) && value <= sums[i][index],
         )
-        pick(at < 0 ? range : { ...range, level: data.levels[at].level === '(none)' ? null : data.levels[at].level })
+        pick(at < 0 ? range : { ...range, level: data.levels[at].value })
       })
       if (typeof ResizeObserver === 'undefined') return
       resize = new ResizeObserver(() => plot?.setSize({ width: element.clientWidth, height }))

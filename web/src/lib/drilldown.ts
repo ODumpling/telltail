@@ -1,4 +1,5 @@
 import type { AggregateQueryResult } from '@/lib/api'
+import { isRawJson } from '@/lib/json'
 import { literal } from '@/lib/property-filter'
 
 /** Longest query the server takes (`TqlParser.MaxLength`): a longer drilldown couldn't be opened. */
@@ -7,8 +8,10 @@ export const maxQueryLength = 4096
 /**
  * What a clicked group opens: for an event query, the Events filter (`query`, undefined for none); for a metric
  * query, the metrics explorer's query. `from`/`to` (ISO) are the clicked time bucket's bounds, inside the range the
- * result ran over; without them the panel's own range applies. `dropped`: the group keys the filter leaves out, as
+ * result ran over; without them the result's own range applies. `dropped`: the group keys the filter leaves out, as
  * the result names them (a key no comparison stands for, or a value no TQL literal holds), so it is wider than the group.
+ * `approximate`: the keys whose value is an integer too large to tell from its neighbours (see {@link isApproximate}),
+ * so the filter may take in adjacent values' groups too.
  */
 export type DrillDown = {
   kind: 'events' | 'metrics'
@@ -16,14 +19,38 @@ export type DrillDown = {
   from?: string
   to?: string
   dropped: string[]
+  approximate: string[]
+}
+
+/** 2^53, 2^63 and 2^64: where doubles stop holding every integer, and the bounds of the integers stores keep exact. */
+const twoTo53 = 2 ** 53
+const twoTo63 = 2 ** 63
+const twoTo64 = 2 ** 64
+
+/**
+ * Whether `key = value` may match other values than the group's, for a value of a property (not a number expression,
+ * whose groups are doubles, compared as doubles). A whole number of 2^53 or more in size that isn't kept as its digits
+ * (rounded where the browser can't keep them, or stored as a double) is compared as a double, which every integer it
+ * rounds from equals. An integer kept exactly compares exactly with stored integers from -2^63 to 2^64 - 1, but as a
+ * double with stored numbers outside that range: one whose double is at or past either end (2^64 - 1 is 2^64) equals
+ * those that round to the same double.
+ */
+export function isApproximate(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isInteger(value) && Math.abs(value) >= twoTo53
+  if (isRawJson(value)) {
+    const double = Number(value.rawJSON)
+    return double <= -twoTo63 || double >= twoTo64
+  }
+  return false
 }
 
 /**
  * The drilldown of one group of a result, from the server's `drilldown` (see `Drilldown` on the server): its `where`
  * and `key = value` for each group key given a value. `values` are in column order, like a row: `undefined` leaves a
  * column out (a chart click with no series picked, a time bucket not clicked), `null` is the group of no value
- * (`key = null`). A time value (ISO or ms) narrows an event query to its bucket. Null when the result has no drilldown
- * (a `where` that can't be written out) or the filter would be longer than a query can be.
+ * (`key = null`, or the server's `nulls` filter for it: a number expression's also holds its overflows). A time value
+ * (ISO or ms) narrows an event query to its bucket. Null when the result has no drilldown (a `where` that can't be
+ * written out) or the filter would be longer than a query can be.
  */
 export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilldown' | 'from' | 'to'>, values: readonly unknown[]): DrillDown | null {
   const spec = result.drilldown
@@ -31,6 +58,7 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
   const metric = spec.metric != null
   const conditions = spec.where ? [spec.where] : []
   const dropped: string[] = []
+  const approximate: string[] = []
   let bucket: { from: string; to: string } | undefined
   result.columns.forEach((column, i) => {
     const value = values[i]
@@ -41,14 +69,19 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
       return
     }
     const key = spec.keys[i]
+    const nulls = value === null ? spec.nulls?.[i] : null
     const text = key == null ? null : literal(value)
     if (key == null || text === null) dropped.push(column.name)
-    else conditions.push(`${key} = ${text}`)
+    else if (nulls) conditions.push(nulls)
+    else {
+      conditions.push(`${key} = ${text}`)
+      if (column.type !== 'number' && isApproximate(value)) approximate.push(column.name)
+    }
   })
   const filter = conditions.join(' and ')
   const query = metric ? `${spec.metric}${filter ? ` where ${filter}` : ''}${spec.groupBy ? ` group by ${spec.groupBy}` : ''}` : filter || undefined
   if (query && query.length > maxQueryLength) return null
-  return { kind: metric ? 'metrics' : 'events', query, ...bucket, dropped }
+  return { kind: metric ? 'metrics' : 'events', query, ...bucket, dropped, approximate }
 }
 
 /** A bucket from its start for `width` ms, within the bounds the result ran over (the first and last buckets can stick out). */
@@ -60,10 +93,15 @@ function bucketBounds(start: unknown, width: number | null | undefined, { from, 
   return { from: new Date(low).toISOString(), to: new Date(high).toISOString() }
 }
 
-/** What a drilldown's tooltip says: where it goes, and the keys it can't narrow by. */
+/** What a drilldown's tooltip says: where it goes, the keys it can't narrow by, and those it narrows only roughly. */
 export function drillTitle(drill: DrillDown, what?: string): string {
   const target = drill.kind === 'metrics' ? 'View in Metrics' : 'View events'
+  const notes = [
+    ...(drill.dropped.length > 0
+      ? [`not narrowed by ${drill.dropped.join(', ')}: ${drill.dropped.length === 1 ? 'it' : 'they'} can’t be written as a filter`]
+      : []),
+    ...(drill.approximate.length > 0 ? [`${drill.approximate.join(', ')} may include adjacent values: integers this large can’t be told apart`] : []),
+  ]
   const head = what ? `${what}: ${target}` : target
-  if (drill.dropped.length === 0) return head
-  return `${head} (not narrowed by ${drill.dropped.join(', ')}: ${drill.dropped.length === 1 ? 'it' : 'they'} can’t be written as a filter)`
+  return notes.length === 0 ? head : `${head} (${notes.join('; ')})`
 }

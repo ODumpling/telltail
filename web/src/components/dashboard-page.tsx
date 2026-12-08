@@ -17,6 +17,7 @@ import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } 
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
 import { drillFor, pickPoint, useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
 import { FilterBar, VariableControls, VariablesEditor } from '@/components/dashboard-variables'
+import type { MapPlace } from '@/components/geo-map'
 import { ExportMenu } from '@/components/export-menu'
 import { PanelOptionsEditor } from '@/components/panel-options-editor'
 import { BarChart, Gauge, HeatmapChart, PieChart, SingleValue, Summary } from '@/components/panel-visualizations'
@@ -324,14 +325,15 @@ function PanelView({
   // The result's summary and the Enter hint describe the focusable result.
   const summaryId = useId()
   const hintId = useId()
-  // Drilldowns: a click on a group (a point, bar, slice, cell, place or row) opens its events, in the panel's range
-  // unless it is a time bucket's, with the signals (a metric's series opens in Metrics). Only for the result shown.
-  const drill = useMemo(
-    () => (data && !error ? drillFor(data, range, metric ? undefined : signalsParam) : undefined),
-    [data, error, range, metric, signalsParam],
-  )
-  // A single value or gauge is one group: a click (or Enter) on it opens its events rather than the query.
-  const whole = drill && (panel.visualization === 'value' || panel.visualization === 'gauge') ? drill([]) : null
+  // Drilldowns: a click on a group (a point, bar, slice, cell, place or row) opens its events over the bounds the
+  // result ran over (the title link keeps the live range) unless it is a time bucket's, with the signals (a metric's
+  // series opens in Metrics). Only for the result shown.
+  const drill = useMemo(() => (data && !error ? drillFor(data, metric ? undefined : signalsParam) : undefined), [data, error, metric, signalsParam])
+  // Whether its groups have links to tab to: a table's rows, a bar or pie's entries, a map's largest places (a chart's
+  // points and a heatmap's cells are only clicked), for the Enter hint to mention.
+  const groupLinks = useMemo(() => Boolean(drill && data && !['chart', 'heatmap'].includes(shape(panel, data)?.kind ?? 'table')), [drill, data, panel])
+  // A single value or gauge shows its first row: a click (or Enter) on it opens that row's events rather than the query.
+  const whole = drill && data && (panel.visualization === 'value' || panel.visualization === 'gauge') ? drill(data.rows[0] ?? []) : null
 
   function open(event: KeyboardEvent | MouseEvent) {
     if (whole) openDrill(whole, event)
@@ -399,7 +401,7 @@ function PanelView({
           {whole
             ? `Press Enter to view its ${metric ? 'series in Metrics' : 'events'}.`
             : events
-              ? `Press Enter to open in ${target}.${drill ? ' Its groups link to their events.' : ''}`
+              ? `Press Enter to open in ${target}.${groupLinks ? ' Its groups link to their events.' : ''}`
               : `${unopenable}.`}
         </span>
         {isPending ? (
@@ -496,9 +498,9 @@ function groupDrills(result: AggregateQueryResult, shaped: Shaped, drill: Drill)
       values[keyIndex] = bucket.value
       return drill(values, bucket.label)
     },
-    place: (place: { keys: string[] } | { lat: number; lon: number }): DrillLink | null => {
+    place: (place: MapPlace): DrillLink | 'several' | null => {
       const rows = mapRows(result, place)
-      return rows.length === 1 ? drill(rows[0]) : null
+      return rows.length > 1 ? 'several' : rows.length === 1 ? drill(rows[0]) : null
     },
   }
 }
@@ -574,6 +576,7 @@ function PanelResult({
           onPick={drills?.point && ((index, line, event) => {
             const link = drills.point?.(index, line)
             if (link) open(link, event)
+            return Boolean(link)
           })}
         />
       </>

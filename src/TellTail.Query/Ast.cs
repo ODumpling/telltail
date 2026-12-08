@@ -722,6 +722,24 @@ public static class OperandExtensions
             AndPredicate.PrintingFlat = outer;
         }
     }
+
+    /// <summary>
+    /// As <see cref="ToQueryText(TqlNode)"/>, with each <c>now()</c> (<c>now() - 1h</c>) written as the instant it was at
+    /// <paramref name="now"/>, the time the node ran: opened later, it means what it meant then.
+    /// </summary>
+    public static string ToQueryText(this TqlNode node, DateTimeOffset now)
+    {
+        var outer = NowLiteral.PrintingAt;
+        NowLiteral.PrintingAt = now;
+        try
+        {
+            return node.ToQueryText();
+        }
+        finally
+        {
+            NowLiteral.PrintingAt = outer;
+        }
+    }
 }
 
 public abstract record Literal(TextSpan Span) : Operand(Span);
@@ -821,9 +839,15 @@ public sealed record NowLiteral(TimeSpan Offset, TextSpan Span) : Literal(Span)
     /// <summary>The largest offset from now() (100 years either way).</summary>
     public static readonly TimeSpan MaxOffset = TimeSpan.FromDays(36525);
 
-    public override string ToString() => Offset == TimeSpan.Zero
-        ? "now()"
-        : $"(now() {(Offset < TimeSpan.Zero ? "-" : "+")} {DurationLiteral.Format(Offset.Duration())})";
+    // Set while printing with OperandExtensions.ToQueryText(node, now): the instant now() was.
+    [ThreadStatic]
+    internal static DateTimeOffset? PrintingAt;
+
+    public override string ToString() => PrintingAt is { } at
+        ? new TimestampLiteral(at + Offset, Span).ToString()
+        : Offset == TimeSpan.Zero
+            ? "now()"
+            : $"(now() {(Offset < TimeSpan.Zero ? "-" : "+")} {DurationLiteral.Format(Offset.Duration())})";
 }
 
 /// <summary>

@@ -1,6 +1,6 @@
 import type { CSSProperties, MouseEvent, ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
-import { useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
+import { consume, useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
 import type { PanelOptions } from '@/lib/api'
 import {
   cssColor,
@@ -18,11 +18,36 @@ import {
 /** A category's drilldown: none for "Other" (many groups). */
 const categoryLink = (drill: Drill | undefined, c: Category) => (drill && !c.other ? drill(c.group ?? []) : null)
 
+/** What an "Other" mark's tooltip adds when the rest open their events. */
+const otherNote = 'many groups, so it doesn’t link to events'
+
 /**
- * Wraps `children` in a link to `link` (a focusable, keyboard reachable drilldown), or a plain element with `title`.
+ * Wraps `children` in a link to `link` (a focusable, keyboard reachable drilldown), or a plain element with `title`;
+ * with `several` (an "Other" mark among links), one whose clicks do nothing, saying why.
  */
-function MaybeLink({ link, title, className, children }: { link: DrillLink | null; title: string; className: string; children: ReactNode }) {
-  if (!link) return <div className={className} title={title}>{children}</div>
+function MaybeLink({
+  link,
+  title,
+  className,
+  children,
+  several = false,
+}: {
+  link: DrillLink | null
+  title: string
+  className: string
+  children: ReactNode
+  several?: boolean
+}) {
+  if (!link)
+    return several ? (
+      <div className={className} title={`${title} · ${otherNote}`} onClick={consume}>
+        {children}
+      </div>
+    ) : (
+      <div className={className} title={title}>
+        {children}
+      </div>
+    )
   return (
     <Link
       to={link.to}
@@ -35,16 +60,21 @@ function MaybeLink({ link, title, className, children }: { link: DrillLink | nul
   )
 }
 
-/** A drawing's click (a slice, a cell): opens the link, handled so the panel doesn't open its query too. */
+/**
+ * A drawing's click (a slice, a cell): opens the link, handled so the panel doesn't open its query too; with no link,
+ * handled all the same for a mark of `several` groups ("Other"), else left to the panel.
+ */
 function useClickDrill() {
   const open = useOpenDrill()
-  return (link: DrillLink | null) =>
+  return (link: DrillLink | null, several = false) =>
     link
       ? (event: MouseEvent) => {
           event.preventDefault()
           open(link, event)
         }
-      : undefined
+      : several
+        ? consume
+        : undefined
 }
 
 /**
@@ -130,7 +160,7 @@ export function PieChart({
               strokeWidth={inner ? 46 - inner : 46}
               data-slice={slices[0].label}
               className={categoryLink(drill, slices[0]) ? 'cursor-pointer' : undefined}
-              onClick={click(categoryLink(drill, slices[0]))}
+              onClick={click(categoryLink(drill, slices[0]), Boolean(drill && slices[0].other))}
             >
               <title>{`${slices[0].label}: ${formatNumber(slices[0].value)} (100%)`}</title>
             </circle>
@@ -147,7 +177,7 @@ export function PieChart({
               strokeLinejoin="round"
               data-slice={c.label}
               className={categoryLink(drill, c) ? 'cursor-pointer' : undefined}
-              onClick={click(categoryLink(drill, c))}
+              onClick={click(categoryLink(drill, c), Boolean(drill && c.other))}
             >
               <title>{`${c.label}: ${formatNumber(c.value)} (${percent(c.value, total)})`}</title>
             </path>
@@ -162,7 +192,7 @@ export function PieChart({
       <ul aria-label="Legend" className="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-auto text-xs">
         {colored.map((c, i) => (
           <li key={i} data-color={c.value > 0 ? c.color : undefined}>
-            <MaybeLink link={categoryLink(drill, c)} title={c.label} className="flex min-w-0 items-center gap-1.5">
+            <MaybeLink link={categoryLink(drill, c)} several={Boolean(drill && c.other)} title={c.label} className={`flex min-w-0 items-center gap-1.5${drill ? ' min-h-6' : ''}`}>
               <Swatch color={c.value > 0 ? c.color : 'transparent'} className={c.value > 0 ? '' : 'border'} />
               <span className="min-w-0 flex-1 truncate">{c.label}</span>
               <span className="shrink-0 tabular-nums text-muted-foreground">
@@ -222,7 +252,13 @@ export function BarChart({
           {data.items.map((c, i) => {
             const { start, size } = extent(c.value)
             return (
-              <MaybeLink key={i} link={categoryLink(drill, c)} className="flex min-w-0 flex-1 flex-col items-center" title={`${c.label}: ${formatNumber(c.value)}`}>
+              <MaybeLink
+                key={i}
+                link={categoryLink(drill, c)}
+                several={Boolean(drill && c.other)}
+                className="flex min-w-0 flex-1 flex-col items-center"
+                title={`${c.label}: ${formatNumber(c.value)}`}
+              >
                 <span className="text-[10px] tabular-nums text-muted-foreground">{formatNumber(c.value)}</span>
                 <div className="relative w-full flex-1">
                   <div
@@ -258,7 +294,8 @@ export function BarChart({
           <MaybeLink
             key={i}
             link={categoryLink(drill, c)}
-            className="grid grid-cols-[minmax(0,8rem)_1fr_auto] items-center gap-2 text-xs"
+            several={Boolean(drill && c.other)}
+            className={`grid grid-cols-[minmax(0,8rem)_1fr_auto] items-center gap-2 text-xs${drill ? ' min-h-6' : ''}`}
             title={`${c.label}: ${formatNumber(c.value)}`}
           >
             <span className="truncate">{c.label}</span>

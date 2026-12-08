@@ -107,17 +107,34 @@ const results: Record<string, AggregateResult> = {
     truncated: false,
     drilldown: { where: null, keys: [null, 'host', null], bucket: 300_000, metric: 'metric rate(requests)', groupBy: 'time(5m), host' },
   },
+  'select count(*) group by Country': {
+    columns: [
+      { name: 'Country', type: 'string', kind: 'group' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    // US twice (by code and in lower case): one country of two groups.
+    rows: [
+      ['FR', 5],
+      ['US', 3],
+      ['us', 2],
+    ],
+    truncated: false,
+    drilldown: { where: null, keys: ['Country', null], bucket: null },
+  },
 }
 
-const panel = (title: string, query: string, visualization: DashboardPanel['visualization']): DashboardPanel => ({
+const panel = (title: string, query: string, visualization: DashboardPanel['visualization'], options?: DashboardPanel['options']): DashboardPanel => ({
   title,
   query,
   visualization,
   width: 6,
   height: 2,
+  ...(options && { options }),
 })
 
-function show(...panels: DashboardPanel[]) {
+const show = (...panels: DashboardPanel[]) => showAt(`${range}&signals=4`, ...panels)
+
+function showAt(search: string, ...panels: DashboardPanel[]) {
   const dashboard: Dashboard = {
     id: 7,
     title: 'Drilldowns',
@@ -145,7 +162,7 @@ function show(...panels: DashboardPanel[]) {
       return new Response(null, { status: 404 })
     }),
   )
-  return renderApp(`/dashboards/7?${range}&signals=4`)
+  return renderApp(`/dashboards/7?${search}`)
 }
 
 const bounds = { from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:07:00.000Z' }
@@ -259,11 +276,74 @@ describe('Dashboard drilldowns', () => {
     const { router } = show(panel('Requests', 'metric rate(requests) group by time(5m), host', 'chart'))
     await waitFor(() => expect(charts).toHaveLength(1))
 
-    charts[0].cursor = { idx: 0, top: 50 }
+    // 1px from its only line's point (4, drawn at 96px).
+    charts[0].cursor = { idx: 0, top: 95 }
     fireEvent.click(charts[0].over)
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/metrics'))
     expect(router.state.location.search).toEqual({ query: "metric rate(requests) where host = 'h1' group by time(5m), host", ...bounds })
+  })
+
+  it('opens a relative range’s groups over the bounds the result ran over, not the preset read again', async () => {
+    const { router } = showAt('range=1h', panel('By service', 'select count(*) group by @Service, Status', 'table'))
+    const table = await screen.findByRole('table', { name: 'By service' })
+    // The title still opens the panel's query over the live range.
+    expect(screen.getByRole('link', { name: /By service/ })).toHaveAttribute('href', expect.stringContaining('range=1h'))
+
+    fireEvent.click(within(table).getByRole('link', { name: "it's · 500: View events" }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    const { range: preset, from, to } = router.state.location.search as { range?: string; from: string; to: string }
+    expect(preset).toBeUndefined()
+    expect(Date.parse(to) - Date.parse(from)).toBe(60 * 60_000)
+    expect(Math.abs(Date.now() - Date.parse(to))).toBeLessThan(60_000)
+  })
+
+  it('opens the row a single value shows: its groups and time bucket', async () => {
+    const actor = userEvent.setup()
+    const { router } = show(panel('Errors', "select count(*) where @Level = 'Error' group by time(5m), @Service", 'value'))
+    const result = await screen.findByRole('group', { name: /^Errors \(/ })
+    await waitFor(() => expect(result).toHaveAttribute('title', 'View events'))
+
+    await actor.click(await screen.findByText('2'))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toEqual({
+      filter: "@Level = 'Error' and @Service = 'api'",
+      signals: 4,
+      from: '2026-12-03T10:00:00.000Z',
+      to: '2026-12-03T10:05:00.000Z',
+    })
+  })
+
+  it('opens nothing from an "Other" bar or slice, or a country of several groups, rather than the panel’s query', async () => {
+    const { router, container } = show(
+      panel('Routes', 'select count(*) group by Route', 'bar', { limit: 1 }),
+      panel('Shares', 'select count(*) group by Route', 'pie', { limit: 1 }),
+      panel('Countries', 'select count(*) group by Country', 'map'),
+    )
+    const bars = await screen.findByRole('group', { name: /Bar: Routes/ })
+    await screen.findByRole('img', { name: /Map: Countries/ })
+
+    fireEvent.click(within(bars).getByText('Other'))
+    fireEvent.click(container.querySelector('[data-slice="Other"]')!)
+    fireEvent.click(container.querySelector('path[data-country="US"]')!)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(router.state.location.pathname).toBe('/dashboards/7')
+
+    // A country of one group opens it, from the map or its name in the list of the largest (the keyboard route).
+    const france = screen.getByRole('link', { name: /^France 5/ })
+    expect(france).toHaveAttribute('title', expect.stringContaining('View events'))
+    expect(screen.queryByRole('link', { name: /^United States/ })).not.toBeInTheDocument()
+    fireEvent.click(container.querySelector('path[data-country="FR"]')!)
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toEqual({ filter: "Country = 'FR'", signals: 4, ...bounds })
+  })
+
+  it('says its groups link to their events only where they are links (not a chart’s points or a heatmap’s cells)', async () => {
+    show(panel('Errors', "select count(*) where @Level = 'Error' group by time(5m), @Service", 'chart'), panel('By service', 'select count(*) group by @Service, Status', 'table'))
+    const chart = await screen.findByRole('group', { name: /^Errors \(/ })
+    const table = await screen.findByRole('group', { name: /^By service \(/ })
+    await waitFor(() => expect(table).toHaveAccessibleDescription(/Its groups link to their events\./))
+    expect(chart).toHaveAccessibleDescription(/Press Enter to open in Events\.$/)
   })
 
   it('opens nothing after a drag across the chart (zooming it)', async () => {

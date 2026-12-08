@@ -1,12 +1,17 @@
 {
-  "description": "Drilldown golden cases, shared by the web tests (drillDown writes each row's filter, bounds and dropped keys from the result's columns and drilldown) and the integration tests (each query, over from/to, gives these columns, drilldown and rows, and each row's filter, over its bounds or else from/to, counts exactly the row's count(*) events; with dropped keys, at least them).",
+  "description": "Drilldown golden cases, shared by the web tests (drillDown writes each row's filter, bounds, dropped and approximate keys from the result's columns and drilldown) and the integration tests (each query, over from/to, gives these columns, drilldown and rows, and each row's filter, over its bounds or else from/to, lists through /api/events exactly the row's events, by message; with dropped or approximate keys, at least them: exactly `lists`). Event k is at `to`, outside the range; g and h start buckets.",
   "events": [
     { "timestamp": "2026-12-03T10:01:00Z", "level": "Error", "service": "api", "message": "a", "Status": 500, "Route": "/a", "Elapsed": 120, "Name": "O'Brien" },
     { "timestamp": "2026-12-03T10:02:00Z", "level": "Error", "service": "api", "message": "b", "Status": "500", "Route": "/a", "Elapsed": 340, "Retry": true },
     { "timestamp": "2026-12-03T10:07:00Z", "level": "Information", "service": "web", "message": "c", "Status": 200, "Route": null, "Elapsed": 99.5, "Retry": false },
     { "timestamp": "2026-12-03T10:08:00Z", "level": "Warning", "message": "d", "Status": 404, "Elapsed": 1e21 },
     { "timestamp": "2026-12-03T10:12:00Z", "level": "Error", "service": "web", "message": "e", "Status": 500, "Name": "O'Brien", "Retry": true, "Big": 12345678901234567890 },
-    { "timestamp": "2026-12-03T10:13:00Z", "level": "Information", "service": "web", "message": "f", "Tags": ["a"], "Name": "x", "Big": 1 }
+    { "timestamp": "2026-12-03T10:13:00Z", "level": "Information", "service": "web", "message": "f", "Tags": ["a"], "Name": "x", "Big": 1 },
+    { "timestamp": "2026-12-03T10:00:00Z", "level": "Debug", "message": "g", "N": 1e308, "Big2": 9007199254740992 },
+    { "timestamp": "2026-12-03T10:05:00Z", "level": "Debug", "message": "h", "N": -1e308, "Big2": 9007199254740993 },
+    { "timestamp": "2026-12-03T10:10:00Z", "level": "Debug", "message": "i", "N": 1, "Big2": 18446744073709551615 },
+    { "timestamp": "2026-12-03T10:11:00Z", "level": "Debug", "message": "j", "Big2": 18446744073709551616 },
+    { "timestamp": "2026-12-03T10:14:00Z", "level": "Error", "service": "api", "message": "k", "N": 1e308, "Big2": 9007199254740993 }
   ],
   "from": "2026-12-03T10:00:00.000Z",
   "to": "2026-12-03T10:14:00.000Z",
@@ -16,9 +21,9 @@
       "columns": [{ "name": "@Service", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": null, "keys": ["@Service", null], "bucket": null },
       "rows": [
-        { "values": ["web", 3], "filter": "@Service = 'web'" },
-        { "values": ["api", 2], "filter": "@Service = 'api'" },
-        { "values": [null, 1], "filter": "@Service = null" }
+        { "values": [null, 5], "filter": "@Service = null", "events": ["d", "g", "h", "i", "j"] },
+        { "values": ["web", 3], "filter": "@Service = 'web'", "events": ["c", "e", "f"] },
+        { "values": ["api", 2], "filter": "@Service = 'api'", "events": ["a", "b"] }
       ]
     },
     {
@@ -26,8 +31,8 @@
       "columns": [{ "name": "Status", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": "@Level = 'Error'", "keys": ["Status", null], "bucket": null },
       "rows": [
-        { "values": [500, 2], "filter": "@Level = 'Error' and Status = 500" },
-        { "values": ["500", 1], "filter": "@Level = 'Error' and Status = '500'" }
+        { "values": [500, 2], "filter": "@Level = 'Error' and Status = 500", "events": ["a", "e"] },
+        { "values": ["500", 1], "filter": "@Level = 'Error' and Status = '500'", "events": ["b"] }
       ]
     },
     {
@@ -35,11 +40,14 @@
       "columns": [{ "name": "time(5m)", "type": "time", "kind": "group" }, { "name": "@Level", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": null, "keys": [null, "@Level", null], "bucket": 300000 },
       "rows": [
-        { "values": ["2026-12-03T10:00:00+00:00", "Error", 2], "filter": "@Level = 'Error'", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:05:00.000Z" },
-        { "values": ["2026-12-03T10:05:00+00:00", "Information", 1], "filter": "@Level = 'Information'", "from": "2026-12-03T10:05:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
-        { "values": ["2026-12-03T10:05:00+00:00", "Warning", 1], "filter": "@Level = 'Warning'", "from": "2026-12-03T10:05:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
-        { "values": ["2026-12-03T10:10:00+00:00", "Error", 1], "filter": "@Level = 'Error'", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z" },
-        { "values": ["2026-12-03T10:10:00+00:00", "Information", 1], "filter": "@Level = 'Information'", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z" }
+        { "values": ["2026-12-03T10:00:00+00:00", "Error", 2], "filter": "@Level = 'Error'", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:05:00.000Z", "events": ["a", "b"] },
+        { "values": ["2026-12-03T10:00:00+00:00", "Debug", 1], "filter": "@Level = 'Debug'", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:05:00.000Z", "events": ["g"] },
+        { "values": ["2026-12-03T10:05:00+00:00", "Debug", 1], "filter": "@Level = 'Debug'", "from": "2026-12-03T10:05:00.000Z", "to": "2026-12-03T10:10:00.000Z", "events": ["h"] },
+        { "values": ["2026-12-03T10:05:00+00:00", "Information", 1], "filter": "@Level = 'Information'", "from": "2026-12-03T10:05:00.000Z", "to": "2026-12-03T10:10:00.000Z", "events": ["c"] },
+        { "values": ["2026-12-03T10:05:00+00:00", "Warning", 1], "filter": "@Level = 'Warning'", "from": "2026-12-03T10:05:00.000Z", "to": "2026-12-03T10:10:00.000Z", "events": ["d"] },
+        { "values": ["2026-12-03T10:10:00+00:00", "Debug", 2], "filter": "@Level = 'Debug'", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z", "events": ["i", "j"] },
+        { "values": ["2026-12-03T10:10:00+00:00", "Error", 1], "filter": "@Level = 'Error'", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z", "events": ["e"] },
+        { "values": ["2026-12-03T10:10:00+00:00", "Information", 1], "filter": "@Level = 'Information'", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z", "events": ["f"] }
       ]
     },
     {
@@ -47,9 +55,9 @@
       "columns": [{ "name": "Retry", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": null, "keys": ["Retry", null], "bucket": null },
       "rows": [
-        { "values": [null, 3], "filter": "Retry = null" },
-        { "values": [true, 2], "filter": "Retry = true" },
-        { "values": [false, 1], "filter": "Retry = false" }
+        { "values": [null, 7], "filter": "Retry = null", "events": ["a", "d", "f", "g", "h", "i", "j"] },
+        { "values": [true, 2], "filter": "Retry = true", "events": ["b", "e"] },
+        { "values": [false, 1], "filter": "Retry = false", "events": ["c"] }
       ]
     },
     {
@@ -57,20 +65,47 @@
       "columns": [{ "name": "Name", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": "((Status = 500) or (Status = 200))", "keys": ["Name", null], "bucket": null },
       "rows": [
-        { "values": ["O'Brien", 2], "filter": "((Status = 500) or (Status = 200)) and Name = 'O''Brien'" },
-        { "values": [null, 1], "filter": "((Status = 500) or (Status = 200)) and Name = null" }
+        { "values": ["O'Brien", 2], "filter": "((Status = 500) or (Status = 200)) and Name = 'O''Brien'", "events": ["a", "e"] },
+        { "values": [null, 1], "filter": "((Status = 500) or (Status = 200)) and Name = null", "events": ["c"] }
       ]
     },
     {
       "query": "select count(*) group by Elapsed - Elapsed % 100",
       "columns": [{ "name": "Elapsed - (Elapsed % 100)", "type": "number", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
-      "drilldown": { "where": null, "keys": ["(Elapsed - (Elapsed % 100))", null], "bucket": null },
+      "drilldown": {
+        "where": null,
+        "keys": ["(Elapsed - (Elapsed % 100))", null],
+        "nulls": ["((Elapsed - (Elapsed % 100)) = null or (Elapsed - (Elapsed % 100)) > 1.7976931348623157E+308 or (Elapsed - (Elapsed % 100)) < -1.7976931348623157E+308)", null],
+        "bucket": null
+      },
       "rows": [
-        { "values": [null, 2], "filter": "(Elapsed - (Elapsed % 100)) = null" },
-        { "values": [0, 1], "filter": "(Elapsed - (Elapsed % 100)) = 0" },
-        { "values": [100, 1], "filter": "(Elapsed - (Elapsed % 100)) = 100" },
-        { "values": [300, 1], "filter": "(Elapsed - (Elapsed % 100)) = 300" },
-        { "values": [1e21, 1], "filter": "(Elapsed - (Elapsed % 100)) = 1e+21" }
+        {
+          "values": [null, 6],
+          "filter": "((Elapsed - (Elapsed % 100)) = null or (Elapsed - (Elapsed % 100)) > 1.7976931348623157E+308 or (Elapsed - (Elapsed % 100)) < -1.7976931348623157E+308)",
+          "events": ["e", "f", "g", "h", "i", "j"]
+        },
+        { "values": [0, 1], "filter": "(Elapsed - (Elapsed % 100)) = 0", "events": ["c"] },
+        { "values": [100, 1], "filter": "(Elapsed - (Elapsed % 100)) = 100", "events": ["a"] },
+        { "values": [300, 1], "filter": "(Elapsed - (Elapsed % 100)) = 300", "events": ["b"] },
+        { "values": [1e21, 1], "filter": "(Elapsed - (Elapsed % 100)) = 1e+21", "events": ["d"] }
+      ]
+    },
+    {
+      "query": "select count(*) group by N * 10",
+      "columns": [{ "name": "N * 10", "type": "number", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": {
+        "where": null,
+        "keys": ["(N * 10)", null],
+        "nulls": ["((N * 10) = null or (N * 10) > 1.7976931348623157E+308 or (N * 10) < -1.7976931348623157E+308)", null],
+        "bucket": null
+      },
+      "rows": [
+        {
+          "values": [null, 9],
+          "filter": "((N * 10) = null or (N * 10) > 1.7976931348623157E+308 or (N * 10) < -1.7976931348623157E+308)",
+          "events": ["a", "b", "c", "d", "e", "f", "g", "h", "j"]
+        },
+        { "values": [10, 1], "filter": "(N * 10) = 10", "events": ["i"] }
       ]
     },
     {
@@ -78,8 +113,8 @@
       "columns": [{ "name": "if (@Level = 'Error') then 'bad' else 'ok'", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": null, "keys": ["(if (@Level = 'Error') then 'bad' else 'ok')", null], "bucket": null },
       "rows": [
-        { "values": ["bad", 3], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'bad'" },
-        { "values": ["ok", 3], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'ok'" }
+        { "values": ["ok", 7], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'ok'", "events": ["c", "d", "f", "g", "h", "i", "j"] },
+        { "values": ["bad", 3], "filter": "(if (@Level = 'Error') then 'bad' else 'ok') = 'bad'", "events": ["a", "b", "e"] }
       ]
     },
     {
@@ -87,10 +122,10 @@
       "columns": [{ "name": "Tags", "type": "json", "kind": "group" }, { "name": "@Service", "type": "string", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": null, "keys": ["Tags", "@Service", null], "bucket": null },
       "rows": [
-        { "values": [null, "api", 2], "filter": "Tags = null and @Service = 'api'" },
-        { "values": [null, "web", 2], "filter": "Tags = null and @Service = 'web'" },
-        { "values": [["a"], "web", 1], "filter": "@Service = 'web'", "dropped": ["Tags"] },
-        { "values": [null, null, 1], "filter": "Tags = null and @Service = null" }
+        { "values": [null, null, 5], "filter": "Tags = null and @Service = null", "events": ["d", "g", "h", "i", "j"] },
+        { "values": [null, "api", 2], "filter": "Tags = null and @Service = 'api'", "events": ["a", "b"] },
+        { "values": [null, "web", 2], "filter": "Tags = null and @Service = 'web'", "events": ["c", "e"] },
+        { "values": [["a"], "web", 1], "filter": "@Service = 'web'", "dropped": ["Tags"], "events": ["f"], "lists": ["c", "e", "f"] }
       ]
     },
     {
@@ -98,9 +133,21 @@
       "columns": [{ "name": "Big", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": null, "keys": ["Big", null], "bucket": null },
       "rows": [
-        { "values": [null, 4], "filter": "Big = null" },
-        { "values": [1, 1], "filter": "Big = 1" },
-        { "values": [12345678901234567890, 1], "filter": "Big = 12345678901234567890" }
+        { "values": [null, 8], "filter": "Big = null", "events": ["a", "b", "c", "d", "g", "h", "i", "j"] },
+        { "values": [1, 1], "filter": "Big = 1", "events": ["f"] },
+        { "values": [12345678901234567890, 1], "filter": "Big = 12345678901234567890", "events": ["e"] }
+      ]
+    },
+    {
+      "query": "select count(*) group by Big2",
+      "columns": [{ "name": "Big2", "type": "json", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }],
+      "drilldown": { "where": null, "keys": ["Big2", null], "bucket": null },
+      "rows": [
+        { "values": [null, 6], "filter": "Big2 = null", "events": ["a", "b", "c", "d", "e", "f"] },
+        { "values": [1.8446744073709552E+19, 1], "filter": "Big2 = 1.8446744073709552e+19", "approximate": ["Big2"], "events": ["j"], "lists": ["i", "j"] },
+        { "values": [18446744073709551615, 1], "filter": "Big2 = 18446744073709551615", "approximate": ["Big2"], "events": ["i"], "lists": ["i", "j"] },
+        { "values": [9007199254740992, 1], "filter": "Big2 = 9007199254740992", "events": ["g"] },
+        { "values": [9007199254740993, 1], "filter": "Big2 = 9007199254740993", "events": ["h"] }
       ]
     },
     {
@@ -108,16 +155,16 @@
       "columns": [{ "name": "Route", "type": "json", "kind": "group" }, { "name": "time(10m)", "type": "time", "kind": "group" }, { "name": "count(*)", "type": "number", "kind": "aggregate" }, { "name": "avg(Elapsed)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": null, "keys": ["Route", null, null, null], "bucket": 600000 },
       "rows": [
-        { "values": ["/a", "2026-12-03T10:00:00+00:00", 2, 230], "filter": "Route = '/a'", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
-        { "values": [null, "2026-12-03T10:00:00+00:00", 2, 5e20], "filter": "Route = null", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:10:00.000Z" },
-        { "values": [null, "2026-12-03T10:10:00+00:00", 2, null], "filter": "Route = null", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z" }
+        { "values": [null, "2026-12-03T10:00:00+00:00", 4, 5e20], "filter": "Route = null", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:10:00.000Z", "events": ["c", "d", "g", "h"] },
+        { "values": ["/a", "2026-12-03T10:00:00+00:00", 2, 230], "filter": "Route = '/a'", "from": "2026-12-03T10:00:00.000Z", "to": "2026-12-03T10:10:00.000Z", "events": ["a", "b"] },
+        { "values": [null, "2026-12-03T10:10:00+00:00", 4, null], "filter": "Route = null", "from": "2026-12-03T10:10:00.000Z", "to": "2026-12-03T10:14:00.000Z", "events": ["e", "f", "i", "j"] }
       ]
     },
     {
       "query": "select count(*) where has(Status)",
       "columns": [{ "name": "count(*)", "type": "number", "kind": "aggregate" }],
       "drilldown": { "where": "has(Status)", "keys": [null], "bucket": null },
-      "rows": [{ "values": [5], "filter": "has(Status)" }]
+      "rows": [{ "values": [5], "filter": "has(Status)", "events": ["a", "b", "c", "d", "e"] }]
     }
   ]
 }

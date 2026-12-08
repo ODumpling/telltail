@@ -12,9 +12,12 @@ namespace TellTail.Query;
 /// </summary>
 /// <remarks>
 /// A key is compared as the group is formed: the group of no value (missing, null, or no value of the expression's type)
-/// is exactly <c>key = null</c>, and a value of one JSON type matches only that type (200 and '200' are two groups and
-/// two filters). A key that can't be written as a comparison (<see cref="Keys"/> null) and a value no literal holds (an
-/// object or array) are left out, so the filter is wider than the group.
+/// is <c>key = null</c> (or, for a number expression, which also has no value when it overflows, <see cref="Nulls"/>),
+/// and a value of one JSON type matches only that type (200 and '200' are two groups and two filters). A key that can't
+/// be written as a comparison (<see cref="Keys"/> null) and a value no literal holds (an object or array) are left out,
+/// so the filter is wider than the group. <c>now()</c> in the <see cref="Where"/> is written as the instant the query
+/// ran (see <see cref="Of(AggregateQuery, ComputedFields?, DateTimeOffset?)"/>), so a row opened later still means the
+/// events it counted.
 /// </remarks>
 public sealed record Drilldown
 {
@@ -30,6 +33,15 @@ public sealed record Drilldown
     /// that can't be compared (a comparison on it wouldn't parse, or wouldn't read as that key).
     /// </summary>
     public required IReadOnlyList<string?> Keys { get; init; }
+
+    /// <summary>
+    /// For each result column, the filter for its group of no value where that isn't <c>key = null</c>; null when it is
+    /// (and the whole list null, left out of the JSON, when it is for every column). A number expression's group of no
+    /// value also holds the events where it overflows to infinity (results hold none), which <c>key = null</c> doesn't
+    /// match: <c>(key = null or key &gt; 1.7976931348623157E+308 or key &lt; -1.7976931348623157E+308)</c>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string?>? Nulls { get; init; }
 
     /// <summary>The time bucket's width in milliseconds, when the query groups by <c>time()</c>; else null.</summary>
     public long? Bucket { get; init; }
@@ -51,30 +63,48 @@ public sealed record Drilldown
     /// opening a row with less than its <c>where</c> would show events it doesn't count.
     /// </summary>
     /// <param name="computed">The computed fields the query was parsed with.</param>
-    public static Drilldown? Of(AggregateQuery query, ComputedFields? computed = null)
+    /// <param name="now">The instant the query ran at (its <c>now()</c>), written into the where in place of <c>now()</c>.</param>
+    public static Drilldown? Of(AggregateQuery query, ComputedFields? computed = null, DateTimeOffset? now = null)
     {
         ArgumentNullException.ThrowIfNull(query);
-        if (!TryWhere(query.Where, text => TqlParser.Parse(text, TqlTarget.Events, computed), out var where))
+        if (!TryWhere(query.Where, now, text => TqlParser.Parse(text, TqlTarget.Events, computed), out var where))
         {
             return null;
         }
 
+        var keys = new List<string?>();
+        var nulls = new List<string?>();
+        foreach (var group in query.GroupBy)
+        {
+            var key = Key(group, TqlTarget.Events, computed);
+            var overflows = key is not null && Overflows(group);
+            var nullFilter = overflows ? $"({key} = null or {key} > {MaxDouble} or {key} < -{MaxDouble})" : null;
+
+            // (It always parses where key = null does; if it didn't, the key would be left out rather than miss events.)
+            keys.Add(nullFilter is null || Parses(() => TqlParser.Parse(nullFilter, TqlTarget.Events, computed)) ? key : null);
+            nulls.Add(keys[^1] is null ? null : nullFilter);
+        }
+
+        nulls.AddRange(query.Aggregates.Select(_ => (string?)null));
         return new Drilldown
         {
             Where = where,
-            Keys = [.. query.GroupBy.Select(g => Key(g, TqlTarget.Events, computed)), .. query.Aggregates.Select(_ => (string?)null)],
+            Keys = [.. keys, .. query.Aggregates.Select(_ => (string?)null)],
+            Nulls = nulls.Exists(n => n is not null) ? nulls : null,
             Bucket = Milliseconds(query.TimeBucket),
         };
     }
 
     /// <summary>The drilldown of a metric query as run, or null when its <c>where</c> or group keys don't print to parse again.</summary>
-    public static Drilldown? Of(MetricQuery query)
+    /// <param name="query">The query.</param>
+    /// <param name="now">The instant the query ran at (its <c>now()</c>), written into the where in place of <c>now()</c>.</param>
+    public static Drilldown? Of(MetricQuery query, DateTimeOffset? now = null)
     {
         ArgumentNullException.ThrowIfNull(query);
         var metric = "metric " + query.AggregateName;
         var groupBy = query.GroupBy.Count == 0 ? null : string.Join(", ", query.GroupBy.Select(g => g.ToQueryText()));
         var tail = groupBy is null ? "" : " group by " + groupBy;
-        if (!TryWhere(query.Where, text => TqlParser.ParseMetric($"{metric} where {text}{tail}"), out var where)
+        if (!TryWhere(query.Where, now, text => TqlParser.ParseMetric($"{metric} where {text}{tail}"), out var where)
             || !Parses(() => TqlParser.ParseMetric(metric + tail)))
         {
             return null;
@@ -94,7 +124,7 @@ public sealed record Drilldown
 
     // The where printed to parse again: flat, and without the pair around an and run or a single comparison (or the
     // like), which an appended "and x = 1" can follow as is; an or or a not keeps its pair, so the and can't split it.
-    private static bool TryWhere(Predicate? predicate, Action<string> parse, out string? where)
+    private static bool TryWhere(Predicate? predicate, DateTimeOffset? now, Action<string> parse, out string? where)
     {
         where = null;
         if (predicate is null)
@@ -102,7 +132,7 @@ public sealed record Drilldown
             return true;
         }
 
-        var text = predicate.ToQueryText();
+        var text = now is { } at ? predicate.ToQueryText(at) : predicate.ToQueryText();
         var root = predicate;
         while (root is AllVariablePart or ArrayMatch)
         {
@@ -156,8 +186,30 @@ public sealed record Drilldown
             ValueComparison { Operator: ComparisonOperator.Equal, Right: NullLiteral } v => v.Left,
             _ => null,
         };
-        return left is not null && left.ToString() == operand.ToString() ? text : null;
+        return left is not null && left.ToQueryText() == operand.ToQueryText() ? text : null;
     }
+
+    // The largest finite double: a number expression past it (either way) is infinite, a group of no value.
+    private static readonly string MaxDouble = double.MaxValue.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+
+    // Whether the key is a number expression (or a computed field defined as one) that can overflow: its group of no
+    // value holds its NaN and ±infinity too (results hold neither), where "key = null" holds for NaN but not infinity.
+    private static bool Overflows(GroupKey group) => group switch
+    {
+        ExpressionGroup e => e.Expression.Types() == ValueTypes.Number && MayOverflow(e.Expression),
+        PropertyGroup { Property: ComputedProperty { Alias: null } c } => c.Value.Types() == ValueTypes.Number && MayOverflow(c.Value),
+        _ => false,
+    };
+
+    // Arithmetic can overflow (attributes, columns, literals and functions are finite).
+    private static bool MayOverflow(Operand operand) => operand switch
+    {
+        Arithmetic => true,
+        Negation n => MayOverflow(n.Operand),
+        Conditional c => MayOverflow(c.Then) || MayOverflow(c.Else),
+        ComputedProperty c => MayOverflow(c.Value),
+        _ => false,
+    };
 
     private static bool Parses(Action parse)
     {

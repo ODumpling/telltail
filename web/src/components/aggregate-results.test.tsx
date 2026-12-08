@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import { isAggregateQuery, type AggregateResult } from '@/lib/api'
+import { nearestLine } from '@/components/drilldown'
 
 // uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead.
 const plots = vi.hoisted(() => [] as { options: { series: { label?: string }[] }; data: unknown[][] }[])
@@ -170,7 +171,7 @@ describe('Aggregate queries', () => {
     expect(isAggregateQuery(text)).toBe(expected)
   })
 
-  it('opens a row’s group as an event filter, exact integers kept, in the same range', async () => {
+  it('opens a row’s group as an event filter, exact integers kept, over the bounds the result ran over', async () => {
     const actor = userEvent.setup()
     const result = `{"columns":[{"name":"UserId","type":"json","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}],
       "rows":[[9007199254740993,3],[null,1]],"truncated":false,
@@ -182,6 +183,26 @@ describe('Aggregate queries', () => {
     const table = await screen.findByRole('table', { name: 'Query result' })
     expect(within(table).getByRole('link', { name: '(none): View events' })).toBeInTheDocument()
     await actor.click(within(table).getByRole('link', { name: '9007199254740993: View events' }))
-    await vi.waitFor(() => expect(router.state.location.search).toEqual({ filter: "@Level = 'Error' and UserId = 9007199254740993", range: '24h' }))
+    await vi.waitFor(() => expect(router.state.location.search).toMatchObject({ filter: "@Level = 'Error' and UserId = 9007199254740993" }))
+    // The last 24 hours as they were when the result ran, not read again.
+    const { range, from, to } = router.state.location.search as { range?: string; from: string; to: string }
+    expect(range).toBeUndefined()
+    expect(Date.parse(to) - Date.parse(from)).toBe(24 * 60 * 60_000)
+  })
+
+  // A value v drawn at 100 - v px, the pointer at `top`; series 0 is time.
+  const plot = (top: number, lines: (number | null)[][], shown = lines.map(() => true)) => ({
+    cursor: { top } as never,
+    series: [{}, ...shown.map((show) => ({ show }))] as never,
+    data: [[0, 1], ...lines] as never,
+    valToPos: (value: number) => 100 - value,
+  })
+
+  it('picks the shown line whose point is within 24px of the pointer, even the only one, and none past it', () => {
+    expect(nearestLine(plot(95, [[4, 4]]), 0)).toBe(0)
+    expect(nearestLine(plot(50, [[4, 4]]), 0)).toBeNull()
+    expect(nearestLine(plot(95, [[4, 4]], [false]), 0)).toBeNull()
+    expect(nearestLine(plot(95, [[4, null]]), 1)).toBeNull()
+    expect(nearestLine(plot(90, [[4, 4], [10, 10]]), 0)).toBe(1)
   })
 })

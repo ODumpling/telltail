@@ -1,8 +1,9 @@
-import { useMemo, type MouseEvent } from 'react'
+import { Fragment, useMemo, type MouseEvent } from 'react'
+import { Link } from '@tanstack/react-router'
 import type { PanelOptions } from '@/lib/api'
 // Bundled, not fetched: works offline. Natural Earth 1:110m countries (public domain); see countries-110m.mjs.
 import countries from '@/lib/geo/countries-110m.json'
-import { useOpenDrill, type DrillLink } from '@/components/drilldown'
+import { consume, useOpenDrill, type DrillLink } from '@/components/drilldown'
 import { Summary } from '@/components/panel-visualizations'
 import { countryKey, formatNumber, mapLatitudes, minShade, seriesColor, type MapData } from '@/lib/panels'
 
@@ -18,11 +19,15 @@ byKey.set('UNITED STATES', byKey.get('US')!)
 /** How many places the caption names. */
 const topCount = 5
 
+/** A place on the map: a country (by the keys of the values it was matched by) or a point. */
+export type MapPlace = { keys: string[] } | { lat: number; lon: number }
+
 /**
  * World map (equirectangular, Antarctica left out) of counts by country, shaded light to dark in the panel's first
  * colour, or by latitude and longitude, as circles sized by value. Places have tooltips; the largest are also
- * listed as text. Loaded on demand: the outline is ~110 kB. With `drill`, a click on a country (given the keys of the
- * values it was matched by) or a point opens its events.
+ * listed as text. Loaded on demand: the outline is ~110 kB. With `drill`, a click on a place, or its name in the list
+ * of the largest (a link, the keyboard route), opens its events; a place of `'several'` groups (a country matched by
+ * more than one row) doesn't, and its click does nothing.
  */
 export default function GeoMap({
   data,
@@ -35,13 +40,14 @@ export default function GeoMap({
   options?: PanelOptions | null
   label: string
   id?: string
-  drill?: (place: { keys: string[] } | { lat: number; lon: number }) => DrillLink | null
+  drill?: (place: MapPlace) => DrillLink | 'several' | null
 }) {
   const open = useOpenDrill()
-  // Worked out on click; handled, so the panel doesn't open its query too.
-  const pick = (place: { keys: string[] } | { lat: number; lon: number }) => (event: MouseEvent) => {
+  // Worked out on click; handled, so the panel doesn't open its query too (nor for a place of several groups).
+  const pick = (place: MapPlace) => (event: MouseEvent) => {
     const link = drill?.(place)
-    if (!link) return
+    if (link === 'several') consume(event)
+    if (!link || link === 'several') return
     event.preventDefault()
     open(link, event)
   }
@@ -63,10 +69,13 @@ export default function GeoMap({
     return { matched: found, keys: keysOf, unmatched: missing }
   }, [data])
 
-  const top =
+  const largest: { text: string; place: MapPlace }[] =
     data.kind === 'countries'
-      ? [...matched].sort((a, b) => b[1] - a[1]).map(([c, v]) => `${c.n} ${formatNumber(v)}`)
-      : [...data.points].sort((a, b) => b.value - a.value).map((p) => `${p.lat.toFixed(1)}, ${p.lon.toFixed(1)}: ${formatNumber(p.value)}`)
+      ? [...matched].sort((a, b) => b[1] - a[1]).map(([c, v]) => ({ text: `${c.n} ${formatNumber(v)}`, place: { keys: keys.get(c) ?? [] } }))
+      : [...data.points]
+          .sort((a, b) => b.value - a.value)
+          .map((p) => ({ text: `${p.lat.toFixed(1)}, ${p.lon.toFixed(1)}: ${formatNumber(p.value)}`, place: { lat: p.lat, lon: p.lon } }))
+  const top = largest.map((p) => p.text)
   const places = data.kind === 'countries' ? matched.size : data.points.length
   const summary = `${label}: ${data.aggregate} ${data.kind === 'countries' ? 'by country' : 'by location'}, ${places.toLocaleString()} ${places === 1 ? 'place' : 'places'}${top.length > 0 ? `; most: ${top.slice(0, 10).join(', ')}` : ''}`
 
@@ -118,7 +127,28 @@ export default function GeoMap({
             ))}
       </svg>
       <p className="truncate text-[10px] text-muted-foreground" title={top.join(' · ')}>
-        {top.length === 0 ? 'No locations matched.' : top.slice(0, topCount).join(' · ')}
+        {top.length === 0
+          ? 'No locations matched.'
+          : largest.slice(0, topCount).map((p, i) => {
+              const link = drill?.(p.place)
+              return (
+                <Fragment key={i}>
+                  {i > 0 && ' · '}
+                  {link && link !== 'several' ? (
+                    <Link
+                      to={link.to}
+                      search={link.search}
+                      title={`${p.text} · ${link.title}`}
+                      className="rounded-sm underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                    >
+                      {p.text}
+                    </Link>
+                  ) : (
+                    p.text
+                  )}
+                </Fragment>
+              )
+            })}
         {unmatched > 0 && ` · ${formatNumber(unmatched)} not on the map`}
       </p>
     </div>

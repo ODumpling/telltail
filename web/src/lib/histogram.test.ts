@@ -65,14 +65,30 @@ describe('histogram', () => {
     expect(h.times.map((t) => new Date(t).toISOString().slice(11, 16))).toEqual(['10:00', '10:01', '10:02', '10:03'])
     expect(h.total).toBe(7)
     expect(h.levels).toEqual([
-      { level: 'Information', counts: [3, 0, 0, 1] },
-      { level: 'Error', counts: [0, 2, 0, 0] },
-      { level: 'Custom', counts: [0, 1, 0, 0] },
+      { level: 'Information', value: 'Information', counts: [3, 0, 0, 1] },
+      { level: 'Error', value: 'Error', counts: [0, 2, 0, 0] },
+      { level: 'Custom', value: 'Custom', counts: [0, 1, 0, 0] },
     ])
     expect(stack(h.levels)).toEqual([
       [3, 0, 0, 1],
       [3, 2, 0, 1],
       [3, 3, 0, 1],
+    ])
+  })
+
+  it('keeps events without a level apart from a level named "(none)"', () => {
+    const start = Date.parse('2026-12-03T10:00:00Z')
+    const result = {
+      columns: [],
+      truncated: false,
+      rows: [
+        ['2026-12-03T10:00:00Z', null, 2],
+        ['2026-12-03T10:00:00Z', '(none)', 1],
+      ],
+    }
+    expect(toHistogram(result, 60_000, start, start + 60_000).levels).toEqual([
+      { level: '(none)', value: null, counts: [2] },
+      { level: '(none)', value: '(none)', counts: [1] },
     ])
   })
 

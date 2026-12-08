@@ -154,8 +154,8 @@ export function EventsPage() {
       search: (prev) => ({ filter: narrowed || undefined, signals: prev.signals, event: undefined, view: prev.view, range: undefined, from: start, to: end }),
     })
   }
-  // An aggregate result's groups open their events here, with the same signals.
-  const drill = useMemo(() => (results.data ? drillFor(results.data, range, signalsParam) : undefined), [results.data, range, signalsParam])
+  // An aggregate result's groups open their events here, over the bounds it ran over, with the same signals.
+  const drill = useMemo(() => (results.data ? drillFor(results.data, signalsParam) : undefined), [results.data, signalsParam])
 
   const toggleSignal = (id: number) =>
     void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)) }) })

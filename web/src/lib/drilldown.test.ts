@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest'
 import type cases from './drilldown.cases.json'
 import fixtureText from './drilldown.cases.json?raw'
 import type { AggregateQueryResult, ResultColumn } from '@/lib/api'
-import { drillDown, drillTitle, maxQueryLength } from '@/lib/drilldown'
+import { drillDown, drillTitle, isApproximate, maxQueryLength } from '@/lib/drilldown'
 import { parseJson } from '@/lib/json'
+import type { TimeSeries } from '@/lib/time-series'
+import { pickPoint, type Drill } from '@/components/drilldown'
 
 // As results are read: integers beyond 2^53 keep their digits.
 const fixture = parseJson<typeof cases>(fixtureText)
@@ -20,6 +22,7 @@ describe('drillDown', () => {
         query: row.filter,
         ...('from' in row && { from: row.from, to: row.to }),
         dropped: 'dropped' in row ? row.dropped : [],
+        approximate: 'approximate' in row ? row.approximate : [],
       })
     },
   )
@@ -42,17 +45,62 @@ describe('drillDown', () => {
       from: '2026-12-03T10:00:00.000Z',
       to: '2026-12-03T10:01:00.000Z',
       dropped: [],
+      approximate: [],
     })
-    expect(drillDown(byService, [undefined, 'api'])).toEqual({ kind: 'events', query: "@Level = 'Error' and @Service = 'api'", dropped: [] })
-    expect(drillDown({ ...byService, drilldown: { ...byService.drilldown!, where: null } }, [])).toEqual({ kind: 'events', query: undefined, dropped: [] })
+    expect(drillDown(byService, [undefined, 'api'])).toEqual({ kind: 'events', query: "@Level = 'Error' and @Service = 'api'", dropped: [], approximate: [] })
+    expect(drillDown({ ...byService, drilldown: { ...byService.drilldown!, where: null } }, [])).toEqual({
+      kind: 'events',
+      query: undefined,
+      dropped: [],
+      approximate: [],
+    })
   })
 
   it('drops a key no comparison stands for, or a value no literal holds, and says so', () => {
     const drill = drillDown({ ...byService, drilldown: { ...byService.drilldown!, keys: [null, null, null] } }, [undefined, 'api'])!
-    expect(drill).toEqual({ kind: 'events', query: "@Level = 'Error'", dropped: ['@Service'] })
+    expect(drill).toEqual({ kind: 'events', query: "@Level = 'Error'", dropped: ['@Service'], approximate: [] })
     expect(drillTitle(drill, 'api')).toBe('api: View events (not narrowed by @Service: it can’t be written as a filter)')
     expect(drillDown(byService, [undefined, 'line\nbreak'])!.dropped).toEqual(['@Service'])
     expect(drillTitle(drillDown(byService, [undefined, 'api'])!)).toBe('View events')
+  })
+
+  it('marks an integer too large to tell from its neighbours, as kept or rounded where the browser can’t keep digits', () => {
+    const byBig: AggregateQueryResult = {
+      columns: [
+        { name: 'Big', type: 'json', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [],
+      truncated: false,
+      drilldown: { where: null, keys: ['Big', null], bucket: null },
+    }
+    // Without JSON.rawJSON, 9007199254740992 and 9007199254740993 parse to one number: one filter, compared as a double,
+    // that both groups' events match, and the tooltip says so.
+    const rounded = drillDown(byBig, [JSON.parse('9007199254740993')])!
+    expect(rounded).toEqual({ kind: 'events', query: 'Big = 9.007199254740992e+15', dropped: [], approximate: ['Big'] })
+    expect(drillDown(byBig, [JSON.parse('9007199254740992')])!.query).toBe(rounded.query)
+    expect(drillTitle(rounded, '9007199254740992')).toBe(
+      '9007199254740992: View events (Big may include adjacent values: integers this large can’t be told apart)',
+    )
+    // Kept as digits, they are exact inside the stores' integer range; at its ends (where a double is 2^64 or -2^63),
+    // they equal stored numbers outside it that round alike.
+    const raw = (digits: string) => parseJson<unknown[]>(`[${digits}]`)[0]
+    expect(isApproximate(raw('9007199254740993'))).toBe(false)
+    expect(isApproximate(raw('-9223372036854775295'))).toBe(false)
+    expect(isApproximate(raw('-9223372036854775807'))).toBe(true)
+    expect(isApproximate(raw('18446744073709550591'))).toBe(false)
+    expect(isApproximate(raw('18446744073709550592'))).toBe(true)
+    expect(isApproximate(raw('18446744073709551615'))).toBe(true)
+    expect(isApproximate(raw('-9223372036854775808'))).toBe(true)
+    expect(isApproximate(raw('99999999999999999999999'))).toBe(true)
+    expect(isApproximate(2 ** 53 - 1)).toBe(false)
+    expect(isApproximate(1.5)).toBe(false)
+    // A number expression's groups are doubles, compared as doubles: exact.
+    const byExpression = { ...byBig, columns: [{ name: 'Big * 1', type: 'number', kind: 'group' }, byBig.columns[1]] } satisfies AggregateQueryResult
+    expect(drillDown(byExpression, [2 ** 60])!.approximate).toEqual([])
+    expect(drillTitle({ kind: 'events', query: 'x', dropped: ['Tags'], approximate: ['Big'] })).toBe(
+      'View events (not narrowed by Tags: it can’t be written as a filter; Big may include adjacent values: integers this large can’t be told apart)',
+    )
   })
 
   it('has none without the server’s drilldown, or past the longest query', () => {
@@ -69,8 +117,42 @@ describe('drillDown', () => {
       kind: 'metrics',
       query: "metric rate(requests) where @Service = 'api' and host = 'it''s' group by time(1m), host",
       dropped: [],
+      approximate: [],
     })
     expect(drillTitle(drillDown(metric, [])!)).toBe('View in Metrics')
     expect(drillDown({ ...metric, drilldown: { ...metric.drilldown!, where: null, groupBy: undefined } }, [])!.query).toBe('metric rate(requests)')
+  })
+})
+
+describe('pickPoint', () => {
+  const result: AggregateQueryResult = {
+    columns: [
+      { name: 'time(1m)', type: 'time', kind: 'group' },
+      { name: '@Service', type: 'string', kind: 'group' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [],
+    truncated: false,
+    drilldown: { where: null, keys: [null, '@Service', null], bucket: 60_000 },
+  }
+  const long = 'x'.repeat(maxQueryLength)
+  const series: TimeSeries = {
+    times: [Date.parse('2026-12-03T10:00:00Z')],
+    series: [
+      { label: 'api', values: [1], group: [undefined, 'api'] },
+      { label: 'long', values: [2], group: [undefined, long] },
+    ],
+    hidden: 0,
+  }
+  const drill: Drill = (values, what) => {
+    const d = drillDown(result, values)
+    return d && ({ to: '/events', search: { filter: d.query, from: d.from, to: d.to }, title: drillTitle(d, what) } as const)
+  }
+
+  it('opens the line picked, or the whole bucket when none was or its filter would be too long', () => {
+    const pick = pickPoint(result, series, drill)
+    expect(pick(0, 0)?.search).toEqual({ filter: "@Service = 'api'", from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
+    expect(pick(0, null)?.search).toEqual({ filter: undefined, from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
+    expect(pick(0, 1)?.search).toEqual({ filter: undefined, from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
   })
 })

@@ -468,12 +468,14 @@ export type AggregateResult = {
 
 /**
  * The server's `Drilldown`: a row opens `where and key = value ...` (each `keys[i]` the TQL its column's value is
- * compared with; null for the time bucket, aggregates and keys no comparison stands for), over its time bucket
- * (`bucket` ms wide). A metric query's row opens `metric where ... group by groupBy` in the metrics explorer.
+ * compared with; null for the time bucket, aggregates and keys no comparison stands for; `nulls[i]`, where set, the
+ * filter for its group of no value instead of `key = null`), over its time bucket (`bucket` ms wide). A metric
+ * query's row opens `metric where ... group by groupBy` in the metrics explorer.
  */
 export type Drilldown = {
   where: string | null
   keys: (string | null)[]
+  nulls?: (string | null)[]
   bucket: number | null
   metric?: string
   groupBy?: string

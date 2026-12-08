@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using TellTail.Query;
 
 namespace TellTail.IntegrationTests;
 
@@ -9,7 +10,8 @@ namespace TellTail.IntegrationTests;
 /// Dashboard drilldowns end to end: each case of <c>web/src/lib/drilldown.cases.json</c> (shared with the web tests,
 /// which check that <c>drillDown</c> writes each row's filter from the result) runs its panel query through
 /// <c>POST /api/query</c>, which must give the case's columns, drilldown and rows; then each row's filter, over the
-/// row's bounds, must count exactly the row's events (at least them, where the filter leaves keys out).
+/// row's bounds, must list on the Events page (<c>GET /api/events</c>) exactly the row's events, by message, as many
+/// as it counts (where the filter leaves keys out or may take in adjacent values, them and the case's <c>lists</c>).
 /// </summary>
 public abstract partial class StorageConformanceTests<TBackend>
 {
@@ -21,7 +23,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     [Theory]
     [MemberData(nameof(DrilldownCases))]
-    public async Task Each_rows_drilldown_counts_exactly_its_events(int index, string query)
+    public async Task Each_rows_drilldown_lists_exactly_its_events(int index, string query)
     {
         var data = await Backend.DatasetAsync("drilldowns", Drilldowns.GetProperty("events").GetRawText());
         var from = Drilldowns.GetProperty("from").GetString();
@@ -44,23 +46,61 @@ public abstract partial class StorageConformanceTests<TBackend>
         foreach (var row in rows)
         {
             var filter = row.TryGetProperty("filter", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null;
-            var count = await DrilldownQueryAsync(data, new
+            var listed = await DrilldownEventsAsync(
+                data, filter, row.TryGetProperty("from", out var rowFrom) ? rowFrom.GetString() : from, row.TryGetProperty("to", out var rowTo) ? rowTo.GetString() : to);
+            var expectedEvents = row.GetProperty("events").EnumerateArray().Select(e => e.GetString()!).Order(StringComparer.Ordinal).ToList();
+            Assert.Equal(expectedEvents.Count, row.GetProperty("values")[countColumn].GetDouble());
+            var wider = row.TryGetProperty("dropped", out var dropped) && dropped.GetArrayLength() > 0
+                || row.TryGetProperty("approximate", out var approximate) && approximate.GetArrayLength() > 0;
+            if (wider)
             {
-                query = filter is null ? "select count(*)" : $"select count(*) where {filter}",
-                from = row.TryGetProperty("from", out var rowFrom) ? rowFrom.GetString() : from,
-                to = row.TryGetProperty("to", out var rowTo) ? rowTo.GetString() : to,
-            });
-            var counted = count.GetProperty("rows")[0][0].GetDouble();
-            var events = row.GetProperty("values")[countColumn].GetDouble();
-            if (row.TryGetProperty("dropped", out var dropped) && dropped.GetArrayLength() > 0)
-            {
-                Assert.True(counted >= events, $"{filter}: {counted} < {events}");
+                // A filter wider than the group: its events and the others it takes in (lists), no more.
+                Assert.True(expectedEvents.All(listed.Contains), $"{filter}: lists {string.Join(",", listed)}, not all of {string.Join(",", expectedEvents)}");
+                Assert.Equal(row.GetProperty("lists").EnumerateArray().Select(e => e.GetString()!), listed);
             }
             else
             {
-                Assert.True(counted == events, $"{filter}: {counted} events, the row counts {events}");
+                Assert.True(expectedEvents.SequenceEqual(listed), $"{filter}: lists {string.Join(",", listed)}, the row is {string.Join(",", expectedEvents)}");
             }
         }
+    }
+
+    // A where with now() opens as it ran: the instant written in, so the drilldown means the events it counted later on.
+    [Fact]
+    public async Task A_drilldowns_now_is_the_instant_the_query_ran()
+    {
+        var data = await Backend.DatasetAsync("drilldowns", Drilldowns.GetProperty("events").GetRawText());
+        var result = await DrilldownQueryAsync(data, new { query = "select count(*) where @Timestamp < now() group by @Level", from = "2026-12-03T10:00:00Z", to = "2026-12-03T10:14:00Z" });
+
+        var where = result.GetProperty("drilldown").GetProperty("where").GetString()!;
+        Assert.DoesNotContain("now()", where, StringComparison.Ordinal);
+        var instant = Assert.IsType<TimestampLiteral>(Assert.IsType<Comparison>(TqlParser.Parse(where)).Value).Value;
+        Assert.InRange(instant, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow);
+        Assert.Equal(["a", "b", "e"], await DrilldownEventsAsync(data, $"{where} and @Level = 'Error'", "2026-12-03T10:00:00Z", "2026-12-03T10:14:00Z"));
+    }
+
+    // The messages of the events the Events page lists for a filter over a range, in order.
+    private static async Task<List<string>> DrilldownEventsAsync(Dataset data, string? filter, string? from, string? to)
+    {
+        var listed = new List<string>();
+        string? after = null;
+        do
+        {
+            var url = "/api/events?limit=1000"
+                + (filter is null ? "" : $"&filter={Uri.EscapeDataString(filter)}")
+                + (from is null ? "" : $"&from={Uri.EscapeDataString(from)}")
+                + (to is null ? "" : $"&to={Uri.EscapeDataString(to)}")
+                + (after is null ? "" : $"&after={Uri.EscapeDataString(after)}");
+            var response = await data.Client.GetAsync(url, Ct);
+            Assert.True(response.StatusCode == HttpStatusCode.OK, $"{filter}: {await response.Content.ReadAsStringAsync(Ct)}");
+            var page = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            listed.AddRange(page.GetProperty("events").EnumerateArray().Select(e => e.GetProperty("message").GetString()!));
+            after = page.TryGetProperty("next", out var next) && next.ValueKind == JsonValueKind.String ? next.GetString() : null;
+        }
+        while (after is not null);
+
+        listed.Sort(StringComparer.Ordinal);
+        return listed;
     }
 
     // A dashboard's variables and ad-hoc filters are in the drilldown's where, as run; an if kept on All has none.

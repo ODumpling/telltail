@@ -48,7 +48,8 @@ export type Histogram = {
   /** Bucket starts, ms. */
   times: number[]
   width: number
-  levels: { level: string; counts: number[] }[]
+  /** `level`: its name as shown ('(none)' for events without one); `value`: the stored level (null: none). */
+  levels: { level: string; value: string | null; counts: number[] }[]
   total: number
 }
 
@@ -66,27 +67,28 @@ export function histogramExtent(result: AggregateResult, width: number, start: n
 }
 
 export function toHistogram(result: AggregateResult, width: number, start: number, end: number): Histogram {
-  const counts = new Map<string, Map<number, number>>()
+  // By stored level, null for none: a level named "(none)" is another bar.
+  const counts = new Map<string | null, Map<number, number>>()
   let total = 0
   for (const [time, level, count] of result.rows) {
     const t = Date.parse(String(time))
     const n = Number(count)
-    const name = level == null ? '(none)' : String(level)
-    const byTime = counts.get(name) ?? new Map<number, number>()
+    const value = level == null ? null : String(level)
+    const byTime = counts.get(value) ?? new Map<number, number>()
     byTime.set(t, (byTime.get(t) ?? 0) + n)
-    counts.set(name, byTime)
+    counts.set(value, byTime)
     total += n
   }
   const [low, high] = histogramExtent(result, width, start, end)
   const times: number[] = []
   for (let t = low; t < high; t += width) times.push(t)
   const known = levelOrder.filter((l) => counts.has(l))
-  const other = [...counts.keys()].filter((l) => !levelOrder.includes(l))
+  const other = [...counts.keys()].filter((l) => l === null || !levelOrder.includes(l))
   return {
     times,
     width,
     total,
-    levels: [...known, ...other].map((level) => ({ level, counts: times.map((t) => counts.get(level)!.get(t) ?? 0) })),
+    levels: [...known, ...other].map((value) => ({ level: value ?? '(none)', value, counts: times.map((t) => counts.get(value)!.get(t) ?? 0) })),
   }
 }
 

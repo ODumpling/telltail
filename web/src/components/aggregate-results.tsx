@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { ArrowUpRight } from 'lucide-react'
 import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
-import { dragged, pickPoint, useOpenDrill, type Drill } from '@/components/drilldown'
+import { dragged, nearestLine, pickPoint, useOpenDrill, type Drill } from '@/components/drilldown'
 import { ExportMenu } from '@/components/export-menu'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -57,6 +57,7 @@ export function AggregateResults({ result, drill }: { result: AggregateQueryResu
           onPick={pick && ((index, line, event) => {
             const link = pick(index, line)
             if (link) open(link, event)
+            return Boolean(link)
           })}
         />
       ) : (
@@ -66,15 +67,13 @@ export function AggregateResults({ result, drill }: { result: AggregateQueryResu
   )
 }
 
-/** Within this many px of a line's point, a click picks that line. */
-const pickDistance = 24
-
 /**
  * uPlot line chart; colors come from the `--series-n` CSS variables (or `colors`, CSS colours by series, which may
  * name them), the hover legend shows each value. Points show when sparse (uPlot's default) and always for isolated
  * values, so a series with a single value is visible. `height` is the plot area's, without the legend. With `onPick`,
- * a click on the plot picks the bucket under the pointer (its index) and the line nearest to it, if one is close
- * (null otherwise, unless there is only one); the click is then handled (`preventDefault`).
+ * a click on the plot picks the bucket under the pointer (its index) and the shown line whose point there is nearest
+ * to it, if one is close (null otherwise); when `onPick` opened something (it returns true), the click is handled
+ * (`preventDefault`), else it goes on to what is around the chart.
  */
 export function TimeSeriesChart({
   data,
@@ -87,7 +86,7 @@ export function TimeSeriesChart({
   height?: number
   label?: string
   colors?: string[]
-  onPick?: (index: number, line: number | null, event: globalThis.MouseEvent) => void
+  onPick?: (index: number, line: number | null, event: globalThis.MouseEvent) => boolean
 }) {
   const ref = useRef<HTMLDivElement>(null)
   // The latest handler, read at click time: a new one doesn't redraw the chart.
@@ -140,8 +139,7 @@ export function TimeSeriesChart({
         over.addEventListener('click', (event) => {
           const index = chart.cursor.idx
           if (!picked.current || index == null || dragged(down, event)) return
-          event.preventDefault()
-          picked.current(index, nearestLine(chart, index), event)
+          if (picked.current(index, nearestLine(chart, index), event)) event.preventDefault()
         })
       }
       if (typeof ResizeObserver === 'undefined') return
@@ -166,34 +164,19 @@ export function TimeSeriesChart({
   )
 }
 
-/** The shown line whose point at `index` is nearest the pointer, within {@link pickDistance}; the only one if there is one. */
-function nearestLine(u: uPlot, index: number): number | null {
-  if (u.series.length === 2) return 0
-  const top = u.cursor.top
-  if (top == null) return null
-  let best: number | null = null
-  let distance = pickDistance
-  for (let s = 1; s < u.series.length; s++) {
-    const value = u.data[s][index]
-    if (!u.series[s].show || value == null) continue
-    const d = Math.abs(u.valToPos(value, 'y') - top)
-    if (d <= distance) {
-      distance = d
-      best = s - 1
-    }
-  }
-  return best
-}
-
 /**
  * The result's rows. With `drill`, each row starts with a link to its group's events (the keyboard route), and a click
  * anywhere on the row follows it too.
  */
 export function ResultTable({ result, label = 'Query result', drill }: { result: AggregateQueryResult; label?: string; drill?: Drill }) {
   const open = useOpenDrill()
+  // Worked out once per result: a table can have thousands of rows.
+  const links = useMemo(() => {
+    if (!drill) return undefined
+    const groups = result.columns.flatMap((c, i) => (c.kind === 'group' ? [i] : []))
+    return result.rows.map((row) => drill(row, groups.length > 0 ? groups.map((i) => formatValue(row[i])).join(' · ') : undefined))
+  }, [result, drill])
   if (result.rows.length === 0) return <p className="text-sm text-muted-foreground">No groups matched.</p>
-  const groups = result.columns.flatMap((c, i) => (c.kind === 'group' ? [i] : []))
-  const links = drill && result.rows.map((row) => drill(row, groups.length > 0 ? groups.map((i) => formatValue(row[i])).join(' · ') : undefined))
 
   // A row's link, from a click elsewhere on it: not when selecting text to copy, or on a link of its own.
   function openRow(event: MouseEvent, r: number) {
@@ -231,7 +214,7 @@ export function ResultTable({ result, label = 'Query result', drill }: { result:
                       search={links[r].search}
                       title={links[r].title}
                       aria-label={links[r].title}
-                      className="inline-flex rounded-sm p-1 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                      className="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
                     >
                       <ArrowUpRight aria-hidden className="size-3.5" />
                     </Link>

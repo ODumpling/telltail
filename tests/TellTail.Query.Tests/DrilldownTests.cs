@@ -139,6 +139,57 @@ public sealed class DrilldownTests
         Assert.Equal(["@Service", null, null], Drilldown.Of(query)!.Keys);
     }
 
+    [Fact]
+    public void A_key_with_an_all_variables_part_is_compared_as_it_runs()
+    {
+        // All drops its side of the and: the key prints (and compares) as the side that runs.
+        var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = null });
+        var query = TqlParser.ParseAggregate("select count(*) group by if @Service = {{v}} and @Level = 'Error' then 'a' else 'b'", variables: variables);
+
+        Assert.Equal(["(if (@Level = 'Error') then 'a' else 'b')", null], Drilldown.Of(query)!.Keys);
+    }
+
+    // A number expression's group of no value holds its NaN and ±infinity (results hold neither), which "= null" alone
+    // misses for infinity; keys that can't overflow have none.
+    [Fact]
+    public void Nulls_of_number_expressions_that_can_overflow_take_infinity_too()
+    {
+        var query = TqlParser.ParseAggregate(
+            "select count(*) group by @Service, N * 10, -(N * 10), length(Name), $kb, $route, if x = 1 then N * 2 else 0, if x = 1 then 'a' else 'b'", Computed);
+        var drilldown = Drilldown.Of(query, Computed)!;
+
+        const string max = "1.7976931348623157E+308";
+        string Overflow(string key) => $"({key} = null or {key} > {max} or {key} < -{max})";
+        Assert.Equal(
+            [null, Overflow("(N * 10)"), Overflow("(-(N * 10))"), null, Overflow("$kb"), null, Overflow("(if (x = 1) then (N * 2) else 0)"), null, null],
+            drilldown.Nulls);
+        foreach (var filter in drilldown.Nulls!.OfType<string>())
+        {
+            Assert.IsType<OrPredicate>(TqlParser.Parse(filter, TqlTarget.Events, Computed));
+        }
+
+        Assert.Null(Drilldown.Of(TqlParser.ParseAggregate("select count(*) group by @Service, length(Name)"))!.Nulls);
+    }
+
+    // now() is the instant the query ran: opened later, the where still means the same events.
+    [Fact]
+    public void Now_is_written_in_as_the_instant_the_query_ran()
+    {
+        var now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+        var query = TqlParser.ParseAggregate("select count(*) where @Timestamp > now() - 1h and @Timestamp <= now() group by @Service");
+
+        var where = Drilldown.Of(query, now: now)!.Where!;
+
+        Assert.Equal("(@Timestamp > '2026-12-03T09:00:00.0000000Z') and (@Timestamp <= '2026-12-03T10:00:00.0000000Z')", where);
+        var parsed = Assert.IsType<AndPredicate>(TqlParser.Parse(where));
+        Assert.Equal(now.AddHours(-1), Assert.IsType<TimestampLiteral>(Assert.IsType<Comparison>(parsed.Left).Value).Value);
+        Assert.Equal("((@Timestamp > (now() - 1h)) and (@Timestamp <= now()))", query.Where!.ToString());
+        Assert.Equal("@Timestamp > (now() - 1h)", Drilldown.Of(TqlParser.ParseAggregate("select count(*) where @Timestamp > now() - 1h"))!.Where);
+        Assert.Equal(
+            "metric max(cpu) where @Timestamp > '2026-12-03T09:00:00.0000000Z'",
+            $"metric max(cpu) where {Drilldown.Of(TqlParser.ParseMetric("metric max(cpu) where @Timestamp > now() - 1h"), now)?.Where}");
+    }
+
     [Theory]
     [InlineData("metric rate(http.server.requests)", "metric rate(http.server.requests)", null, null, new string?[] { null }, null)]
     [InlineData("metric avg(cpu) where host = 'a' or host = 'b' group by time(1m), host", "metric avg(cpu)", "((host = 'a') or (host = 'b'))", "time(1m), host", new[] { null, "host", null }, 60_000L)]
