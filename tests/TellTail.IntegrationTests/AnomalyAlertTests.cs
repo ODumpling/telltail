@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Alerts.Anomaly;
 using TellTail.Data;
+using TellTail.Data.Alerts;
 using TellTail.Data.Computed;
 using TellTail.Data.Users;
 
@@ -315,6 +316,79 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         Assert.Contains("The baseline learned the outage as normal", resolved.GetProperty("detail").GetString());
         Assert.Contains("The baseline learned the outage as normal", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
     }
+
+    [Fact]
+    public async Task A_resolve_of_a_firing_that_started_long_after_the_count_stopped_says_so()
+    {
+        await Seasonal();
+        var id = await Create(Rule());
+        await Learn(id, Day);
+
+        // No events after the second day: expecting 400 an hour, it fires.
+        var after = Day.AddDays(2);
+        await Slots(id, s => s with { Expected = [.. s.Expected.Select(_ => (double?)400)], Spread = [.. s.Spread.Select(_ => (double?)1)] });
+        await Runner.EvaluateAsync(id, after.AddHours(4), Ct);
+        Assert.Equal(["firing -"], Deliveries());
+
+        // A refresh from before the firing started learned an outage that began 20 days before it as normal: the count
+        // has been at 0 since, so the firing was on the outage (as when an outage is learned hour by hour on the day it is,
+        // and a firing starts and resolves again then). It once had to start within a day of the stop to say so.
+        await Slots(
+            id,
+            s => s with { Expected = [.. s.Expected.Select(_ => (double?)0)], Spread = [.. s.Spread.Select(_ => (double?)1)], StoppedAt = after.AddDays(-20) },
+            computedAt: after.AddHours(3));
+        await Runner.EvaluateAsync(id, after.AddHours(5), Ct);
+        Assert.Equal(["firing -", "resolved -"], Deliveries());
+        Assert.Contains("The baseline learned the outage as normal", await ResolveDetail(id));
+        Assert.Contains("The baseline learned the outage as normal", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task A_resolve_while_the_count_is_still_stopped_says_so_and_one_with_traffic_doesnt()
+    {
+        await Seasonal();
+        var id = await Create(Rule());
+        await Learn(id, Day);
+        static BaselineSlots Expecting(BaselineSlots s, double expected, double spread) =>
+            s with { Expected = [.. s.Expected.Select(_ => (double?)expected)], Spread = [.. s.Spread.Select(_ => (double?)spread)] };
+
+        // Traffic back (about 4 an hour) where the hour's range (4 ± 9) takes in 0, with an outage at the last refresh:
+        // a recovery, as far as anyone can tell, so nothing said.
+        await Slots(id, s => Expecting(s, 400, 1));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        await Slots(id, s => Expecting(s, 4, 3) with { OutageSince = Day.AddHours(3) });
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        Assert.Equal(["firing -", "resolved -"], Deliveries());
+        Assert.Null(await ResolveDetail(id));
+
+        // Still none (no events after the second day): not a recovery, and the resolve says so.
+        var after = Day.AddDays(2);
+        await Slots(id, s => Expecting(s, 400, 1) with { OutageSince = null });
+        await Runner.EvaluateAsync(id, after.AddHours(4), Ct);
+        await Slots(id, s => Expecting(s, 4, 3) with { OutageSince = after });
+        await Runner.EvaluateAsync(id, after.AddHours(5), Ct);
+        Assert.Equal(["firing -", "resolved -", "firing -", "resolved -"], Deliveries());
+        Assert.Contains("Not a recovery: the count has been at or near 0 since", await ResolveDetail(id));
+        Assert.Contains("Not a recovery", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+    }
+
+    // Changes the rule's baseline's slots (as a refresh at `computedAt` would have learned them, if given).
+    private async Task Slots(int id, Func<BaselineSlots, BaselineSlots> change, DateTimeOffset? computedAt = null)
+    {
+        using var scope = _server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var baseline = await db.AlertBaselines.SingleAsync(b => b.RuleId == id, Ct);
+        baseline.Slots = change(baseline.Slots);
+        baseline.ComputedAt = computedAt ?? baseline.ComputedAt;
+        await db.SaveChangesAsync(Ct);
+    }
+
+    // The detail of the rule's latest resolve.
+    private async Task<string?> ResolveDetail(int id) =>
+        (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
+            .First(h => h.GetProperty("kind").GetString() == "resolved").GetProperty("detail") is { ValueKind: JsonValueKind.String } detail
+            ? detail.GetString()
+            : null;
 
     [Fact]
     public async Task A_resolve_sent_again_after_a_failed_delivery_still_says_why()

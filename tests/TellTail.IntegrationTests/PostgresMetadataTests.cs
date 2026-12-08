@@ -352,6 +352,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 AssertSameTime(new DateTimeOffset(2026, 11, 10, 9, 0, 0, TimeSpan.Zero), baseline.LearnedFrom);
                 AssertSameTime(new DateTimeOffset(2026, 11, 28, 6, 0, 0, TimeSpan.Zero), Assert.NotNull(baseline.Slots.ShiftedAt));
                 AssertSameTime(new DateTimeOffset(2026, 11, 5, 18, 0, 0, TimeSpan.Zero), Assert.NotNull(baseline.Slots.StoppedAt));
+                AssertSameTime(new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.Zero), Assert.NotNull(baseline.Slots.OutageSince));
                 Assert.Equal(
                     ((double?)4.5, (double?)1.25, (double?)0, (double?)1, (double?)null),
                     (baseline.Slots.Expected[0], baseline.Slots.Spread[0], baseline.Slots.Expected[1], baseline.Slots.Spread[1], baseline.Slots.Expected[2]));

@@ -691,6 +691,64 @@ public sealed class AnomalyModelTests
     }
 
     [Theory]
+    [InlineData(60, false)]
+    [InlineData(60, true)]
+    [InlineData(10, true)]
+    public void Every_resolve_of_a_count_that_stopped_says_why(int windowMinutes, bool businessHours)
+    {
+        // A count that stops for good, learned again every hour. Its resolve said why only when the firing had started
+        // within a day of the stop: at 1h a steady count (10 a minute) learns the outage hour by hour on the day it does, so
+        // it fired and resolved again then without a reason. One busy by day and quiet otherwise (business hours at UTC+10, 20
+        // a minute and 1) was found stopped from its usual count over all hours, which its quiet hours kept under 5, so only
+        // in the last few days, after its resolves: none said why (at 10m, the quiet hours' range takes in 0, so it also
+        // resolves there every day). Each hour is now judged by its own usual count, and a resolve while the count is still
+        // stopped says so too.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + (businessHours ? 1 : 0));
+        var stop = Sunday.AddDays(28).AddHours(13);
+        double Rate(DateTimeOffset at) => !businessHours ? 10 : Weekend(at, 10) || at.AddHours(10).Hour is < 9 or >= 17 ? 1 : 20;
+        var (fired, resolves) = Alerting(window, stop, 30, at => at >= stop ? 0 : Poisson(random, Rate(at) * window.TotalMinutes));
+
+        var days = Days(fired, fired, from: 0);
+        Assert.True(fired[0] > 0.2 && fired.Skip(28).All(f => f == 0), $"fired by day: {days}");
+        Assert.NotEmpty(resolves);
+        Assert.All(resolves, r => Assert.True(r.Stop is { } s && (s.At - stop).Duration() <= Hour, $"resolve at {r.At:u} (firing since {r.Since:u}) said nothing"));
+        Assert.True(resolves[^1].Stop!.Value.Learned || businessHours, $"last resolve at {resolves[^1].At:u}");
+        if (!businessHours)
+        {
+            // It fired again on the day the outage was learned, and resolved again.
+            Assert.True(resolves.Count >= 2 && resolves[^1].Since > stop.AddDays(20), string.Join(", ", resolves.Select(r => $"{r.Since:u}–{r.At:u}")));
+        }
+    }
+
+    [Theory]
+    [InlineData(1, 2)]
+    [InlineData(10, 2)]
+    [InlineData(60, 2)]
+    [InlineData(60, 10)]
+    public void A_step_in_a_count_with_traffic_on_weekdays_only_is_learned(int windowMinutes, double factor)
+    {
+        // Events only on weekdays from 9:00 to 17:00 UTC (20 a minute, a quarter of the hours), `factor` times as many from
+        // a Sunday on. The hours without traffic, 0 at either level, counted as windows that hadn't moved, so under a third
+        // were outside: the step was never learned, fired on every busy window and caught nothing more. A count's window
+        // that expects 0 and has 0 isn't judged for a shift now.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + (int)factor);
+        var step = Sunday.AddDays(28).AddHours(13);
+        static bool Busy(DateTimeOffset at) => !Weekend(at, 0) && at.Hour is >= 9 and < 17;
+        double Rate(DateTimeOffset at) => Busy(at) ? 20 * window.TotalMinutes * (at >= step ? factor : 1) : 0;
+        var (fired, caught, judged) = Rolling(
+            window, step, 14, TimeSpan.FromHours(windowMinutes == 1 ? 24 : 6), counts: true,
+            at => Poisson(random, Rate(at)), Rate, counted: Busy);
+
+        // Busy windows only: a weekend has none. Twice as many on top is caught once the step is learned (day 3).
+        var days = Days(fired, caught, from: 0);
+        var busy = Enumerable.Range(3, 11).Where(d => judged[d] > 0).ToList();
+        Assert.True(fired[1] > 0.5, $"fired by day: {days}");
+        Assert.True(busy.All(d => fired[d] <= 0.02) && busy.All(d => caught[d] > 0.9), $"fired by day: {days}");
+    }
+
+    [Theory]
     [InlineData(10)]
     [InlineData(60)]
     public void A_past_multi_day_incident_leaves_its_hours_catching(int windowMinutes)
@@ -711,9 +769,10 @@ public sealed class AnomalyModelTests
 
     // A series of `value` from four weeks before `from` to `days` after it, learned again every `every` from its last 28
     // days and judged (N = 3, both directions) until the next: by day from `from`, the share of windows that fired, that
-    // caught the value plus `delta`, and that had a band.
+    // caught the value plus `delta`, and that had a band (of the windows `counted`, if given).
     private static (double[] Fired, double[] Caught, double[] Judged) Rolling(
-        TimeSpan window, DateTimeOffset from, int days, TimeSpan every, bool counts, Func<DateTimeOffset, double> value, Func<DateTimeOffset, double> delta)
+        TimeSpan window, DateTimeOffset from, int days, TimeSpan every, bool counts, Func<DateTimeOffset, double> value, Func<DateTimeOffset, double> delta,
+        Func<DateTimeOffset, bool>? counted = null)
     {
         var start = from.AddDays(-28);
         var all = new List<(DateTimeOffset Start, double Value)>();
@@ -731,6 +790,11 @@ public sealed class AnomalyModelTests
             for (var i = last; i < Math.Min(all.Count, last + (int)(every / window)); i++)
             {
                 var (at, v) = all[i];
+                if (counted?.Invoke(at) == false)
+                {
+                    continue;
+                }
+
                 var day = (int)((at - from).Ticks / TimeSpan.TicksPerDay);
                 total[day]++;
                 if (AnomalyModel.Band(slots, at + window, window, 3, counts) is { } band)
@@ -746,6 +810,53 @@ public sealed class AnomalyModelTests
             [.. fired.Select((f, d) => (double)f / Math.Max(1, judged[d]))],
             [.. caught.Select((c, d) => (double)c / Math.Max(1, judged[d]))],
             [.. judged.Select((j, d) => (double)j / Math.Max(1, total[d]))]);
+    }
+
+    // A count of `value` from four weeks before `from` to `days` after it, learned again every hour from its last 28 days
+    // and evaluated every window (N = 3, both directions) as an alert would: by day from `from`, the share of windows
+    // that fired; and each resolve after `from`, with why (AnomalyModel.Stop).
+    private static (double[] Fired, List<(DateTimeOffset At, DateTimeOffset Since, (DateTimeOffset At, bool Learned)? Stop)> Resolves) Alerting(
+        TimeSpan window, DateTimeOffset from, int days, Func<DateTimeOffset, double> value)
+    {
+        var start = from.AddDays(-28);
+        var all = new List<(DateTimeOffset Start, double Value)>();
+        for (var at = start; at < from.AddDays(days); at += window)
+        {
+            all.Add((at, value(at)));
+        }
+
+        var (fired, judged) = (new int[days], new int[days]);
+        var resolves = new List<(DateTimeOffset, DateTimeOffset, (DateTimeOffset, bool)?)>();
+        DateTimeOffset? since = null;
+        for (var learned = from; learned < from.AddDays(days); learned += Hour)
+        {
+            var first = (int)((learned.AddDays(-28) - start) / window);
+            var last = (int)((learned - start) / window);
+            var slots = AnomalyModel.Learn(all[first..last], window, counts: true);
+            for (var i = last; i < Math.Min(all.Count, last + (int)(Hour / window)); i++)
+            {
+                var (at, v) = all[i];
+                if (AnomalyModel.Band(slots, at + window, window, 3, counts: true) is not { } band)
+                {
+                    continue;
+                }
+
+                var day = (int)((at - from).Ticks / TimeSpan.TicksPerDay);
+                var met = AnomalyModel.Deviates(band, v, AnomalyDirection.Both, 0);
+                (fired[day], judged[day]) = (fired[day] + (met ? 1 : 0), judged[day] + 1);
+                if (met)
+                {
+                    since ??= at + window;
+                }
+                else if (since is { } s)
+                {
+                    resolves.Add((at + window, s, AnomalyModel.Stop(slots, band, s, v)));
+                    since = null;
+                }
+            }
+        }
+
+        return ([.. fired.Select((f, d) => (double)f / Math.Max(1, judged[d]))], resolves);
     }
 
     private static string Days(double[] fired, double[] caught, int from) =>

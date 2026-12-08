@@ -750,11 +750,13 @@ public sealed partial class AlertEvaluator(
                 reason = evaluation.Reasons[seriesId] =
                     $"The baseline learned the new level as normal: it changed at {AlertMessage.Time(shifted)} and has held since (going back to the old level now fires).";
             }
-            else if (!met && state.Status == AlertStatus.Firing && anomaly.LearnedStop(seriesId, state.FiringSince) is { } stopped)
+            else if (!met && state.Status == AlertStatus.Firing && anomaly.Stop(seriesId, state.FiringSince, value) is (var stopped, var learned))
             {
-                // Not a recovery either: the count stopped and has stayed stopped for most of the lookback.
-                reason = evaluation.Reasons[seriesId] =
-                    $"The baseline learned the outage as normal: the count has been at or near 0 since {AlertMessage.Time(stopped)}, most of the lookback (it may have stopped for good).";
+                // Not a recovery either: the count stopped, and has stayed stopped for most of the lookback (learned), or
+                // this hour's range takes in 0 (it usually has few, or varies widely).
+                reason = evaluation.Reasons[seriesId] = learned
+                    ? $"The baseline learned the outage as normal: the count has been at or near 0 since {AlertMessage.Time(stopped)}, most of the lookback (it may have stopped for good)."
+                    : $"Not a recovery: the count has been at or near 0 since {AlertMessage.Time(stopped)}, and this hour's usual range takes in 0; it fires again in the hours whose range doesn't while it stays stopped.";
             }
 
             return met;
@@ -1274,7 +1276,7 @@ public sealed partial class AlertEvaluator(
         AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, ComputedFields computed, TimeSpan lookback, DateTimeOffset now, bool counts)
     {
         /// <summary>How far from a firing's start a level shift its baseline learned may be, to be what it fired on.</summary>
-        public static readonly TimeSpan ShiftFiring = TimeSpan.FromDays(1);
+        public static readonly TimeSpan ShiftFiring = AnomalyModel.StopFiring;
 
         private readonly string _basis = AnomalyBaselines.Basis(rule, computed);
         private readonly Dictionary<string, AlertBaseline> _baselines = Usable(rule, baselines, computed);
@@ -1307,14 +1309,12 @@ public sealed partial class AlertEvaluator(
                 : null;
 
         /// <summary>
-        /// Where the series' count stopped, when its baseline learned that outage as normal (<see cref="BaselineSlots.StoppedAt"/>)
-        /// and it is what a firing since <paramref name="firingSince"/> fired on: learned after the firing started, and the stop
-        /// within <see cref="ShiftFiring"/> of its start. Null otherwise.
+        /// Where the series' count stopped, when that is why a firing since <paramref name="firingSince"/> now resolves
+        /// (<see cref="AnomalyModel.Stop"/>). Null otherwise.
         /// </summary>
-        public DateTimeOffset? LearnedStop(string seriesId, DateTimeOffset? firingSince) =>
-            firingSince is { } since && _baselines.TryGetValue(seriesId, out var baseline) && baseline.Slots.StoppedAt is { } at
-                && baseline.ComputedAt > since && (at - since).Duration() <= ShiftFiring
-                ? at
+        public (DateTimeOffset At, bool Learned)? Stop(string seriesId, DateTimeOffset? firingSince, double? value) =>
+            firingSince is { } since && _baselines.TryGetValue(seriesId, out var baseline) && Band(seriesId) is { } band
+                ? AnomalyModel.Stop(baseline.Slots, band, since, value)
                 : null;
 
         /// <summary>Whether the series deviates; with no band, <paramref name="firing"/> (it stays as it is).</summary>

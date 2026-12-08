@@ -150,6 +150,12 @@ public static class AnomalyModel
     /// <summary>An outage is looked for only in hours that usually have at least this many (per window).</summary>
     public const double OutageLevel = 5;
 
+    /// <summary>
+    /// How long after a firing's start a count may have stopped (or its level shifted) for that to be what it fired on
+    /// (see <see cref="Stop"/>).
+    /// </summary>
+    public static readonly TimeSpan StopFiring = TimeSpan.FromDays(1);
+
     /// <summary>The shortest outage (see <see cref="WithoutOutages"/>).</summary>
     public static readonly TimeSpan MinOutage = TimeSpan.FromHours(1);
 
@@ -183,57 +189,80 @@ public static class AnomalyModel
     /// 0 for buckets without events where the query counts. <paramref name="counts"/>: the query counts (its spread is
     /// at least √expected). Outages (of a count) and past incidents are left out (<see cref="WithoutOutages"/>,
     /// <see cref="WithoutIncidents"/>), and a series whose level has shifted (<see cref="ShiftedAt"/>) learns only from
-    /// since it did (<see cref="BaselineSlots.ShiftedAt"/>). A count that stopped long enough ago for its outage to be learned
-    /// as normal says where (<see cref="Stopped"/>).
+    /// since it did (<see cref="BaselineSlots.ShiftedAt"/>). A count that is stopped at the end says where it stopped, and
+    /// whether its outage is learned as normal yet (<see cref="Stopped"/>).
     /// </summary>
     public static BaselineSlots Learn(IEnumerable<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts)
     {
         var list = values.Where(v => double.IsFinite(v.Value)).OrderBy(v => v.Start).ToList();
-        var (outage, stopped) = (false, (DateTimeOffset?)null);
+        var all = list;
         if (counts)
         {
-            var all = list;
             list = WithoutOutages(list, window);
-            (outage, stopped) = (list.Count < all.Count, Stopped(all, list, window));
         }
 
         var clean = WithoutIncidents(list, window, counts);
+        BaselineSlots slots;
         if (ShiftedAt(clean, window, counts) is not { } from)
         {
             // Hours a long outage left too few days of take the other daily profile's, or all values, as after a shift.
-            return LearnAll(CollectionsMarshal.AsSpan(clean), window, counts, fill: outage) with { StoppedAt = stopped };
+            slots = LearnAll(CollectionsMarshal.AsSpan(clean), window, counts, fill: list.Count < all.Count);
+        }
+        else
+        {
+            // The incidents since the shift only: days of the level before it would move what is usual, and leave out others.
+            var since = list.FindIndex(v => v.Start >= from);
+            slots = LearnAll(CollectionsMarshal.AsSpan(WithoutIncidents(list[since..], window, counts)), window, counts, fill: true) with { ShiftedAt = from };
         }
 
-        // The incidents since the shift only: days of the level before it would move what is usual, and leave out others.
-        var since = list.FindIndex(v => v.Start >= from);
-        return LearnAll(CollectionsMarshal.AsSpan(WithoutIncidents(list[since..], window, counts)), window, counts, fill: true) with { ShiftedAt = from, StoppedAt = stopped };
+        return counts ? Stopped(all, slots, window) : slots;
     }
 
     /// <summary>
-    /// Where a count stopped, when its outage up to the end is learned as normal (<see cref="BaselineSlots.StoppedAt"/>):
-    /// the start of its values at the end at most <see cref="OutageShare"/> of its usual count (as <see cref="WithoutOutages"/>
-    /// finds an hour's, from all its values; at least <see cref="OutageLevel"/>), when they are at least half its values and
-    /// <paramref name="kept"/> (what WithoutOutages left) has some of them: its hours no longer have enough days of traffic
-    /// in the lookback for it to be left out. Null otherwise.
+    /// <paramref name="slots"/> with where the count stopped, when it is stopped at the end of <paramref name="all"/>: the
+    /// start of its values at the end each at most <see cref="OutageShare"/> of what its hour of the day (on weekdays, or
+    /// on weekends) usually has (as <see cref="WithoutOutages"/> finds it, from all its values), at least
+    /// <see cref="MinOutage"/> and <see cref="MinOutageWindows"/> long and with values in hours that usually have at least
+    /// <see cref="OutageLevel"/>. <see cref="BaselineSlots.StoppedAt"/> when its outage is learned as normal (one of those
+    /// hours now expects at most that share of its usual count) and is at least half the values: it has stopped for most of
+    /// the lookback; else <see cref="BaselineSlots.OutageSince"/> (still an outage: it fires in the hours that usually have
+    /// traffic, and hours that usually have few can't tell it from their usual). Each hour is judged by its own usual count,
+    /// so a count that is busy by day and quiet at night (or on weekends) is found stopped as soon as one that isn't.
     /// </summary>
-    private static DateTimeOffset? Stopped(
-        List<(DateTimeOffset Start, double Value)> all, List<(DateTimeOffset Start, double Value)> kept, TimeSpan window)
+    private static BaselineSlots Stopped(List<(DateTimeOffset Start, double Value)> all, BaselineSlots slots, TimeSpan window)
     {
-        if (all.Count == 0 || kept.Count == 0 || Usual([.. all.Select(v => v.Value)]) is not (>= OutageLevel and var usual))
+        if (all.Count == 0)
         {
-            return null;
+            return slots;
         }
 
+        var levels = Levels(all, window);
+        double Level(int i) => levels[Daily(SlotOf(all[i].Start + window, window))];
         var from = all.Count;
-        while (from > 0 && all[from - 1].Value <= OutageShare * usual)
+        while (from > 0 && all[from - 1].Value <= OutageShare * Level(from - 1))
         {
             from--;
         }
 
-        return all.Count - from >= Math.Max(all.Count / 2, MinOutageWindows) && all[^1].Start + window - all[from].Start >= MinOutage
-            && kept[^1].Start >= all[from].Start
-            ? all[from].Start
-            : null;
+        if (all.Count - from < MinOutageWindows || all[^1].Start + window - all[from].Start < MinOutage)
+        {
+            return slots;
+        }
+
+        var (busy, learned) = (false, false);
+        for (var i = from; i < all.Count && !learned; i++)
+        {
+            if (Level(i) is >= OutageLevel and var level)
+            {
+                busy = true;
+                learned = slots.Expected[SlotOf(all[i].Start + window, window)] is { } expected && expected <= OutageShare * level;
+            }
+        }
+
+        var at = all[from].Start;
+        return !busy ? slots
+            : learned && all.Count - from >= all.Count / 2 ? slots with { StoppedAt = at }
+            : slots with { OutageSince = at };
     }
 
     /// <summary>
@@ -270,16 +299,24 @@ public static class AnomalyModel
             var first = values.FindIndex(v => v.Start >= recent);
             var before = LearnAll(CollectionsMarshal.AsSpan(values)[..first], window, counts);
             var sides = new int?[values.Count - first];
-            var (above, below, judged) = Outside(values, first, before, window, counts, sides);
+            var idle = new bool[values.Count - first];
+            var (above, below, judged) = Outside(values, first, before, window, counts, sides, idle);
             var outside = Math.Max(above, below);
             if (judged < MinShiftValues || outside <= judged * ShiftShare)
             {
                 continue;
             }
 
-            // Still shifted: its last day at least half as often outside on that side as the whole span.
+            // Still shifted: its last day at least half as often outside on that side as the whole span (a count's last day
+            // of traffic, when its last day was idle: a weekend without any).
             var side = above > below ? 1 : -1;
             var last = sides[(lastDay - first)..].Where(s => s is not null).ToList();
+            if (last.Count == 0 && counts)
+            {
+                var latest = values[first + Array.FindLastIndex(sides, s => s is not null)].Start + window;
+                last = [.. sides[(values.FindIndex(first, v => v.Start >= latest - TimeSpan.FromDays(1)) - first)..].Where(s => s is not null)];
+            }
+
             if (last.Count == 0 || (double)last.Count(s => s == side) / last.Count < (double)outside / judged / 2)
             {
                 continue;
@@ -298,8 +335,9 @@ public static class AnomalyModel
                 }
             }
 
-            // From just after the last value judged before it (hours the bands before had too little of are judged by none).
-            while (at > first && sides[at - first - 1] is null)
+            // From just after the last value judged before it (hours the bands before had too little of are judged by none;
+            // idle ones were, and are the same at either level).
+            while (at > first && sides[at - first - 1] is null && !idle[at - first - 1])
             {
                 at--;
             }
@@ -574,13 +612,7 @@ public static class AnomalyModel
     /// </summary>
     public static List<(DateTimeOffset Start, double Value)> WithoutOutages(List<(DateTimeOffset Start, double Value)> values, TimeSpan window)
     {
-        var daily = new List<double>[DailyGroups];
-        foreach (var (start, value) in values)
-        {
-            (daily[Daily(Slot(start + (window / 2)))] ??= []).Add(value);
-        }
-
-        var levels = daily.Select(d => d is null ? 0 : Usual(d)).ToArray();
+        var levels = Levels(values, window);
         bool Out((DateTimeOffset Start, double Value) v) =>
             levels[Daily(Slot(v.Start + (window / 2)))] is var level && level >= OutageLevel && v.Value <= OutageShare * level;
 
@@ -613,6 +645,18 @@ public static class AnomalyModel
         }
 
         return kept ?? values;
+    }
+
+    // Each hour of the day's (on weekdays, or on weekends) usual count, for finding outages (Usual; 0 for one without values).
+    private static double[] Levels(List<(DateTimeOffset Start, double Value)> values, TimeSpan window)
+    {
+        var daily = new List<double>[DailyGroups];
+        foreach (var (start, value) in values)
+        {
+            (daily[Daily(Slot(start + (window / 2)))] ??= []).Add(value);
+        }
+
+        return [.. daily.Select(d => d is null ? 0 : Usual(d))];
     }
 
     // An hour's usual count, for finding outages: the median of its values that aren't an outage's (over OutageShare of
@@ -782,9 +826,11 @@ public static class AnomalyModel
     }
 
     // How many of values[from..] are above and below their bands, of how many judged; with each one's side (+1, -1, 0; null
-    // with no band) into `sides`.
+    // with no band, or idle) into `sides`, and whether it is idle into `idle`. A count's window that expects 0 and has 0 is
+    // idle, not judged: an hour without traffic can't move with a level, so a count with traffic in few hours (weekdays 9 to
+    // 17 only) has its shift judged by those, not diluted by the hours that are 0 at any level.
     private static (int Above, int Below, int Judged) Outside(
-        List<(DateTimeOffset Start, double Value)> values, int from, BaselineSlots slots, TimeSpan window, bool counts, int?[]? sides)
+        List<(DateTimeOffset Start, double Value)> values, int from, BaselineSlots slots, TimeSpan window, bool counts, int?[]? sides, bool[]? idle = null)
     {
         var (above, below, judged) = (0, 0, 0);
         for (var i = from; i < values.Count; i++)
@@ -792,6 +838,12 @@ public static class AnomalyModel
             var (start, value) = values[i];
             if (!Expect(slots, start + window, window, out var expected, out var spread))
             {
+                continue;
+            }
+
+            if (counts && expected == 0 && value == 0)
+            {
+                idle?[i - from] = true;
                 continue;
             }
 
@@ -925,6 +977,28 @@ public static class AnomalyModel
         }
 
         return new AnomalyBand(expected, spread, counts ? Math.Max(0, expected - (sensitivity * spread)) : expected - (sensitivity * spread), expected + (sensitivity * spread), slots.Sources[slot]);
+    }
+
+    /// <summary>
+    /// Where a count stopped, when that is why a series firing since <paramref name="firingSince"/> no longer deviates
+    /// from <paramref name="band"/> (learned from <paramref name="slots"/>) with <paramref name="value"/>: it stopped before the
+    /// firing started (or within <see cref="StopFiring"/> after), and its baseline either learned the outage as normal
+    /// (<see cref="BaselineSlots.StoppedAt"/>; Learned) or still finds it stopped (<see cref="BaselineSlots.OutageSince"/>)
+    /// with the value at most <see cref="OutageShare"/> of what this hour expects: an hour whose range takes in 0 (it
+    /// usually has few, or varies widely). As the count stayed at or near 0 from the stop up to the refresh, a firing that
+    /// started since was on the outage however long after the stop: a refresh learns the outage hour by hour, so a firing
+    /// can start and resolve again on the day it does. Null otherwise.
+    /// </summary>
+    public static (DateTimeOffset At, bool Learned)? Stop(BaselineSlots slots, AnomalyBand band, DateTimeOffset firingSince, double? value)
+    {
+        if (slots.StoppedAt is { } stopped && stopped <= firingSince + StopFiring)
+        {
+            return (stopped, true);
+        }
+
+        return slots.OutageSince is { } outage && outage <= firingSince + StopFiring && (value ?? 0) <= OutageShare * Math.Max(band.Expected, 0)
+            ? (outage, false)
+            : null;
     }
 
     // What `slots` expect of a window ending at `end`, and its spread; false if its hour has too little history (Band

@@ -61,14 +61,17 @@ public sealed class AlertBaseline
 /// seen, and where they were learned from (<see cref="Sources"/>: <c>w</c> the same hour of the week, <c>d</c> the same hour of
 /// other days, <c>a</c> all hours, <c>-</c> none). <see cref="ShiftedAt"/>: where the series' level shifted, when they were
 /// learned only from there (the new level is normal). <see cref="StoppedAt"/>: where a count stopped, when it has been stopped
-/// for long enough that its outage is learned as normal (it is expected to stay at 0).
+/// for long enough that its outage is learned as normal (it is expected to stay at 0). <see cref="OutageSince"/>: where a
+/// count stopped, when it is still stopped but its outage isn't learned as normal yet (it fires in the hours that usually
+/// have traffic).
 /// </summary>
 public sealed record BaselineSlots(
     double?[] Expected,
     double?[] Spread,
     string Sources,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? ShiftedAt = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? StoppedAt = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? StoppedAt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? OutageSince = null)
 {
     public const int Count = 168;
 }
