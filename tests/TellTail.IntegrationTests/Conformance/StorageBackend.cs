@@ -417,10 +417,8 @@ public sealed class ArchivedEmbeddedBackend : EmbeddedBackend
             new Dictionary<string, string>(settings)
             {
                 ["Storage:Archive:Bucket"] = "conformance",
+                // Queries read past the tiny cache: MaxQueryBytes, unset, is at least 10 GiB whatever the cache's size.
                 ["Storage:Archive:CacheBytes"] = "1",
-
-                // Queries read past the tiny cache (MaxQueryBytes defaults to CacheBytes).
-                ["Storage:Archive:MaxQueryBytes"] = long.MaxValue.ToString(System.Globalization.CultureInfo.InvariantCulture),
             },
             s =>
             {

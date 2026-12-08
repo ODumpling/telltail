@@ -11,8 +11,10 @@ namespace TellTail.Storage.Embedded;
 /// Each download goes to its own file name (never reused), so deleting an evicted file can't race a new download of the
 /// same segment. Concurrent requests for one segment share a download; it is cancelled only when every request waiting
 /// on it is. A download is checked against the size and MD5 the catalog recorded before it can be read (segments
-/// archived before the MD5 was recorded: the size only). The folder is emptied
-/// when the cache is created (at startup): what was there isn't tracked.
+/// archived before the MD5 was recorded: the size only), the MD5 computed as it is written. A download that fails the
+/// check is remembered for <see cref="DamagedRetryAfter"/> (or until the segment is dropped): requests for it meanwhile
+/// fail at once with the same error rather than downloading the damaged object again. The folder is emptied when the
+/// cache is created (at startup): what was there isn't tracked.
 /// </remarks>
 internal sealed class ArchiveCache
 {
@@ -27,6 +29,9 @@ internal sealed class ArchiveCache
     // Downloaded entries, most recently used first.
     private readonly LinkedList<Entry> _lru = new();
     private readonly List<string> _undeleted = [];
+
+    // Objects whose download failed the size or MD5 check, by key: what the catalog expected, when, and the error.
+    private readonly Dictionary<string, Damaged> _damaged = new(StringComparer.Ordinal);
     private long _bytes;
     private long _sequence;
     private long _hits;
@@ -86,6 +91,12 @@ internal sealed class ArchiveCache
     public long Failures => Interlocked.Read(ref _failures);
 
     /// <summary>
+    /// How long a download that failed its size or MD5 check is remembered: requests for the same object (under the same
+    /// catalog entry) meanwhile fail without downloading it again. A restored object is read once it has passed.
+    /// </summary>
+    public TimeSpan DamagedRetryAfter { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
     /// The archived segment <paramref name="key"/> (cataloged as <paramref name="relativePath"/>, <paramref name="bytes"/>
     /// long, its MD5 <paramref name="md5"/> in hex, if recorded) as a local file, downloaded if it isn't cached; it stays
     /// until the pin is disposed.
@@ -97,6 +108,16 @@ internal sealed class ArchiveCache
         {
             if (!_entries.TryGetValue(key, out entry!) || entry.Abandoned)
             {
+                if (_damaged.TryGetValue(key, out var damaged))
+                {
+                    if (damaged.Bytes == bytes && damaged.Md5 == md5 && Environment.TickCount64 - damaged.At < (long)DamagedRetryAfter.TotalMilliseconds)
+                    {
+                        throw new SegmentArchiveException(damaged.Message);
+                    }
+
+                    _damaged.Remove(key);
+                }
+
                 Interlocked.Increment(ref _misses);
                 var name = $"{Path.GetFileNameWithoutExtension(relativePath)}-{++_sequence}{Path.GetExtension(relativePath)}";
                 entry = new Entry(key, Path.Combine(_folder, Path.GetDirectoryName(relativePath) ?? "", name), bytes, md5);
@@ -156,6 +177,7 @@ internal sealed class ArchiveCache
         string? delete = null;
         lock (_gate)
         {
+            _damaged.Remove(key);
             if (_entries.TryGetValue(key, out var entry))
             {
                 _entries.Remove(key);
@@ -189,30 +211,26 @@ internal sealed class ArchiveCache
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(entry.Path)!);
+            long length;
+            string actual;
             await using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+            await using (var hashing = new HashingStream(file))
             {
-                await _archive.DownloadAsync(entry.Key, file, entry.Cancel.Token);
+                // Hashed as it is written, rather than read back afterwards.
+                await _archive.DownloadAsync(entry.Key, hashing, entry.Cancel.Token);
+                (length, actual) = (hashing.Length, hashing.Md5());
             }
 
-            var length = new FileInfo(temp).Length;
             if (length != entry.Bytes)
             {
-                throw new SegmentArchiveException($"The archived segment {entry.Key} has {length} bytes; the catalog says {entry.Bytes}.");
+                throw Damage(entry, $"The archived segment {entry.Key} has {length} bytes; the catalog says {entry.Bytes}.");
             }
 
-            if (entry.Md5 is { } expected)
+            if (entry.Md5 is { } expected && !string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
             {
-                string actual;
-                await using (var read = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous))
-                {
-                    actual = Convert.ToHexStringLower(await MD5.HashDataAsync(read, entry.Cancel.Token));
-                }
-
-                if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new SegmentArchiveException(
-                        $"The archived segment {entry.Key} is damaged: its MD5 is {actual}, but it was uploaded as {expected}. Restore the object from a bucket version or replica.");
-                }
+                throw Damage(
+                    entry,
+                    $"The archived segment {entry.Key} is damaged: its MD5 is {actual}, but it was uploaded as {expected}. Restore the object from a bucket version or replica.");
             }
 
             File.Move(temp, entry.Path);
@@ -267,6 +285,28 @@ internal sealed class ArchiveCache
         }
 
         Evict();
+    }
+
+    /// <summary>Remembers that <paramref name="entry"/>'s object failed its check (for <see cref="DamagedRetryAfter"/>).</summary>
+    private SegmentArchiveException Damage(Entry entry, string message)
+    {
+        var now = Environment.TickCount64;
+        lock (_gate)
+        {
+            // Bounded: expired ones go as others are added, and each key is an archived segment's (dropped with it).
+            foreach (var expired in _damaged.Where(d => now - d.Value.At >= (long)DamagedRetryAfter.TotalMilliseconds).Select(d => d.Key).ToList())
+            {
+                _damaged.Remove(expired);
+            }
+
+            // Not if the segment was dropped (or replaced) meanwhile.
+            if (_entries.TryGetValue(entry.Key, out var current) && current == entry)
+            {
+                _damaged[entry.Key] = new Damaged(entry.Bytes, entry.Md5, now, message);
+            }
+        }
+
+        return new SegmentArchiveException(message);
     }
 
     private void Release(Entry entry)
@@ -350,6 +390,72 @@ internal sealed class ArchiveCache
         catch (UnauthorizedAccessException)
         {
             return false;
+        }
+    }
+
+    /// <summary>A download that failed its check: what the catalog expected, when (<see cref="Environment.TickCount64"/>), and the error.</summary>
+    private sealed record Damaged(long Bytes, string? Md5, long At, string Message);
+
+    /// <summary>Writes through to a stream, counting the bytes and computing their MD5.</summary>
+    private sealed class HashingStream(Stream inner) : Stream
+    {
+        private readonly IncrementalHash _md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+        private long _length;
+
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => _length;
+
+        public override long Position
+        {
+            get => _length;
+            set => throw new NotSupportedException();
+        }
+
+        /// <summary>The MD5 of what was written (hex, lower case); once, when done.</summary>
+        public string Md5() => Convert.ToHexStringLower(_md5.GetHashAndReset());
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            inner.Write(buffer);
+            _md5.AppendData(buffer);
+            _length += buffer.Length;
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await inner.WriteAsync(buffer, cancellationToken);
+            _md5.AppendData(buffer.Span);
+            _length += buffer.Length;
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _md5.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
     }
 

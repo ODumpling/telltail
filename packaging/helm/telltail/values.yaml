@@ -168,7 +168,7 @@ archive:
   forcePathStyle: false
   cacheBytes: 10737418240
   # Most bytes of archived segments one query may read (a query needing more is refused with a message to narrow its
-  # time range). 0: the same as cacheBytes.
+  # time range). 0: the same as cacheBytes, but at least 10 GiB (10737418240).
   maxQueryBytes: 0
   # Secret with keys access-key-id and secret-access-key. Empty: the pod's own credentials (e.g. an IAM role for its
   # service account).

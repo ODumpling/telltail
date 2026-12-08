@@ -215,7 +215,7 @@ public sealed partial class DuckDbEventStore
                 _sealLock.Release();
             }
 
-            _reaper.Retire(inputs.SelectMany(SegmentFiles), inputs.Where(s => s.ArchiveKey is not null).Select(s => s.Path));
+            RetireSegments(inputs.SelectMany(SegmentFiles), inputs.Where(s => s.ArchiveKey is not null).Select(s => s.Path));
             return rows == 0
                 ? new Rewrite(inputs, null)
                 : new Rewrite(inputs, (await ReadSegmentsAsync(connection, signal, id, CancellationToken.None)).Single());

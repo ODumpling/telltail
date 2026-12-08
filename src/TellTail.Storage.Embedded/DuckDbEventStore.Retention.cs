@@ -89,7 +89,8 @@ public sealed partial class DuckDbEventStore
                 return result;
             }
 
-            foreach (var rewrite in await RemoveExpiredEventsAsync(policy, now, hold, cancellationToken))
+            var (rewrites, paused) = await RemoveExpiredEventsAsync(policy, now, hold, cancellationToken);
+            foreach (var rewrite in rewrites)
             {
                 result = result with
                 {
@@ -100,7 +101,8 @@ public sealed partial class DuckDbEventStore
                 };
             }
 
-            return result;
+            // Stopped part-way by a pause: what it did is counted, and the next pass picks up the rest.
+            return result with { Paused = paused };
         }
         finally
         {
@@ -167,7 +169,7 @@ public sealed partial class DuckDbEventStore
             _sealLock.Release();
         }
 
-        _reaper.Retire(files, archived.Select(a => a.Path));
+        RetireSegments(files, archived.Select(a => a.Path));
         return expired;
     }
 
@@ -178,15 +180,17 @@ public sealed partial class DuckDbEventStore
     /// batches that fit in the cache (<see cref="ArchiveBatches"/>), each released before the next is downloaded, so a
     /// rules change that makes every archived segment a candidate needs at most about the cache's size of disk at once.
     /// Between batches the maintenance lock is let go (<see cref="MaintenanceHold"/>): an archive or compaction pass, or
-    /// a cutover's <see cref="PauseRetentionAsync"/>, waits for one batch, not the whole sweep (a pause stops it there).
+    /// a cutover's <see cref="PauseRetentionAsync"/>, waits for one batch, not the whole sweep (a pause stops it there:
+    /// <c>Paused</c>). The whole sweep applies <paramref name="policy"/> as the pass read it: rules saved meanwhile apply
+    /// from the next pass.
     /// </summary>
-    private async Task<List<Rewrite>> RemoveExpiredEventsAsync(
+    private async Task<(List<Rewrite> Rewrites, bool Paused)> RemoveExpiredEventsAsync(
         RetentionPolicy policy, DateTimeOffset now, MaintenanceHold hold, CancellationToken cancellationToken)
     {
         var rewrites = new List<Rewrite>();
         if (!RewritesAllowed())
         {
-            return rewrites;
+            return (rewrites, false);
         }
 
         var ages = policy.EventRules.Select(r => r.Age).Concat(policy.Events is { } age ? [age] : []).ToList();
@@ -204,19 +208,24 @@ public sealed partial class DuckDbEventStore
         var local = listed.Where(s => s.ArchiveKey is null).ToList();
         if (local.Count > 0 && !await RemoveExpiredFromAsync(local, expiry, fingerprint, now, rewrites, cancellationToken))
         {
-            return rewrites;
+            return (rewrites, false);
         }
 
         var budget = _archiveCache?.Capacity ?? long.MaxValue;
         foreach (var batch in ArchiveBatches(listed.Where(s => s.ArchiveKey is not null).OrderBy(s => s.MaxTimestamp).ThenBy(s => s.Id), budget))
         {
-            if (!await hold.YieldAsync(cancellationToken) || !await RemoveExpiredFromAsync(batch, expiry, fingerprint, now, rewrites, cancellationToken))
+            if (!await hold.YieldAsync(cancellationToken))
+            {
+                return (rewrites, true);
+            }
+
+            if (!await RemoveExpiredFromAsync(batch, expiry, fingerprint, now, rewrites, cancellationToken))
             {
                 break;
             }
         }
 
-        return rewrites;
+        return (rewrites, false);
     }
 
     /// <summary>

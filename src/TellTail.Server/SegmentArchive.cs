@@ -83,7 +83,7 @@ internal sealed class ArchiveOptionsValidator(string? resolvedProvider = null) :
 
         if (archive.MaxQueryBytes is <= 0)
         {
-            errors.Add("Storage:Archive:MaxQueryBytes must be positive (unset: CacheBytes).");
+            errors.Add("Storage:Archive:MaxQueryBytes must be positive (unset: CacheBytes, at least 10 GiB).");
         }
 
         if (!string.IsNullOrWhiteSpace(archive.ServiceUrl))
@@ -163,6 +163,10 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
                 FilePath = localPath,
                 MD5Digest = Convert.ToBase64String(md5),
                 ContentType = "application/vnd.apache.parquet",
+
+                // A plain body with its Content-Length, not aws-chunked with a streaming signature, which some
+                // S3-compatible services handle poorly. Content-MD5 checks the body.
+                UseChunkEncoding = false,
             },
             cancellationToken);
     }

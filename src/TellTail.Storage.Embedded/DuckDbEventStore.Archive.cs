@@ -79,14 +79,24 @@ public sealed partial class DuckDbEventStore
     private string _archivePrefix = "";
     private long? _maxQueryBytes;
 
-    /// <summary>Segments (all signals) in object storage now, and their bytes.</summary>
+    /// <summary>
+    /// Archived segments (all signals) still cataloged, and their bytes. Not those retention or a rewrite has removed from
+    /// the catalog, whose objects wait for running queries to finish before they are deleted.
+    /// </summary>
     public (int Segments, long Bytes) ArchivedTotals
     {
         get
         {
-            var archived = _archived.Values.ToList();
+            var archived = _archived.Values.Where(a => !a.Retired).ToList();
             return (archived.Count, archived.Sum(a => a.Bytes));
         }
+    }
+
+    /// <summary>For tests: how long the cache remembers a damaged download (<see cref="Embedded.ArchiveCache.DamagedRetryAfter"/>).</summary>
+    internal TimeSpan ArchiveDamagedRetryAfter
+    {
+        get => _archiveCache?.DamagedRetryAfter ?? TimeSpan.Zero;
+        set => (_archiveCache ?? throw new InvalidOperationException("The store has no archive (UseArchive).")).DamagedRetryAfter = value;
     }
 
     /// <summary>The archive's local cache, once <see cref="UseArchive"/> has set one.</summary>
@@ -101,8 +111,8 @@ public sealed partial class DuckDbEventStore
     /// Reads archived segments from <paramref name="archive"/> (keys starting with <paramref name="prefix"/>), keeping
     /// downloads in <c>&lt;data&gt;/archive-cache</c> (emptied now) up to <paramref name="cacheBytes"/>; needed for
     /// <see cref="ArchiveAsync"/>. One query reads at most <paramref name="maxQueryBytes"/> of archived segments
-    /// (<c>null</c>: <paramref name="cacheBytes"/>), else it fails with <see cref="ArchivedDataLimitException"/>. Call
-    /// once, right after <see cref="Open"/>.
+    /// (<c>null</c>: <see cref="DefaultMaxQueryBytes"/>), else it fails with <see cref="ArchivedDataLimitException"/>.
+    /// Call once, right after <see cref="Open"/>.
     /// </summary>
     public void UseArchive(ISegmentArchive archive, string? prefix, long cacheBytes, long? maxQueryBytes = null)
     {
@@ -113,9 +123,16 @@ public sealed partial class DuckDbEventStore
         }
 
         _archivePrefix = NormalizePrefix(prefix);
-        _maxQueryBytes = maxQueryBytes ?? Math.Max(0, cacheBytes);
+        _maxQueryBytes = maxQueryBytes ?? DefaultMaxQueryBytes(cacheBytes);
         _archiveCache = new ArchiveCache(Path.Combine(_dataPath, Embedded.ArchiveCache.FolderName), cacheBytes, archive);
     }
+
+    /// <summary>
+    /// The archived bytes one query may read when <c>Storage:Archive:MaxQueryBytes</c> isn't set: the cache's size, but
+    /// at least <see cref="ArchiveOptions.DefaultCacheBytes"/>, so a small (or zero) cache doesn't refuse every query
+    /// over archived data.
+    /// </summary>
+    public static long DefaultMaxQueryBytes(long cacheBytes) => Math.Max(cacheBytes, ArchiveOptions.DefaultCacheBytes);
 
     /// <summary>An object key prefix as used: no leading slash, a trailing one unless empty.</summary>
     public static string NormalizePrefix(string? prefix)
@@ -524,6 +541,25 @@ public sealed partial class DuckDbEventStore
         }
     }
 
+    /// <summary>
+    /// Hands the reaper local <paramref name="files"/> and archived segments (<paramref name="archivedPaths"/>) whose
+    /// catalog rows are committed as deleted; the archived ones no longer count in <see cref="ArchivedTotals"/>, but stay
+    /// readable until no query can be reading them.
+    /// </summary>
+    private void RetireSegments(IEnumerable<string> files, IEnumerable<string> archivedPaths)
+    {
+        var archived = archivedPaths.ToList();
+        foreach (var path in archived)
+        {
+            if (_archived.TryGetValue(path, out var segment))
+            {
+                _archived.TryUpdate(path, segment with { Retired = true }, segment);
+            }
+        }
+
+        _reaper.Retire(files, archived);
+    }
+
     /// <summary>Called by the reaper once no query can be reading the archived segment at <paramref name="path"/>.</summary>
     private void ArchivedDue(string path)
     {
@@ -588,8 +624,14 @@ public sealed partial class DuckDbEventStore
         return paths;
     }
 
-    /// <summary>An archived segment: its object key, size and MD5 (hex; <c>null</c> if archived before it was recorded).</summary>
-    private sealed record ArchivedSegment(string Key, long Bytes, string? Md5);
+    /// <summary>
+    /// An archived segment: its object key, size and MD5 (hex; <c>null</c> if archived before it was recorded), and
+    /// whether its catalog row is gone (<see cref="RetireSegments"/>).
+    /// </summary>
+    private sealed record ArchivedSegment(string Key, long Bytes, string? Md5)
+    {
+        public bool Retired { get; init; }
+    }
 
     /// <summary>A query's hold on segment files (<see cref="SegmentFileReaper"/>) and on archived segments it downloaded.</summary>
     private sealed class QueryLease : IDisposable

@@ -87,7 +87,8 @@ public sealed class ArchiveOptions
 
     /// <summary>
     /// Most bytes of archived segments one query may read (downloaded, or found in the cache); a query that needs more
-    /// fails at once (a 400 saying so) rather than downloading it all. Unset: <see cref="CacheBytes"/>. Per-filter
+    /// fails (a 400 saying so) rather than downloading it all. Unset: <see cref="CacheBytes"/>, but at least
+    /// <see cref="DefaultCacheBytes"/> (so a small or zero cache doesn't refuse every query over archived data). Per-filter
     /// retention isn't limited by it: it works through archived segments in batches that fit in the cache.
     /// </summary>
     public long? MaxQueryBytes { get; set; }

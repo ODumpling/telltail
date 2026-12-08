@@ -247,10 +247,14 @@ public sealed class ArchiveStoreTests : IDisposable
         var search = store.SearchAsync(new EventSearch { From = Now.AddDays(-41), To = Now.AddDays(-39), Limit = 100 }, Ct);
         await downloading.Task.WaitAsync(Ct);
 
+        Assert.Equal(2, store.ArchivedTotals.Segments);
         var result = await store.ApplyRetentionAsync(new RetentionPolicy(TimeSpan.FromDays(30), null), Now, Ct);
         Assert.Equal(1, result.SegmentsDeleted);
         Assert.Equal(expired.Rows, result.RowsDeleted);
         Assert.Equal([key], await store.ListPendingArchiveDeletesAsync(Ct));
+
+        // No longer cataloged, so no longer counted (a migration isn't refused for it), though the search still reads it.
+        Assert.Equal(1, store.ArchivedTotals.Segments);
         Assert.True(File.Exists(Local(expired.Bloom!)), "Its sidecar waits for the search too.");
 
         // The search may still read it: the object stays.
@@ -509,7 +513,9 @@ public sealed class ArchiveStoreTests : IDisposable
         for (var i = 0; i < 6; i++)
         {
             using var archiving = Open();
-            await Seal(archiving, Now.AddDays(-40 + i), "alpha", $"day {i}");
+            var at = Now.AddDays(-40 + i);
+            await archiving.AppendAsync([Event(at, "alpha", $"day {i}"), Event(at.AddMinutes(1), "alpha", $"debug {i}", LogLevels.Debug)], Ct);
+            await archiving.SealAsync(Ct);
             await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct);
         }
 
@@ -526,19 +532,23 @@ public sealed class ArchiveStoreTests : IDisposable
             return Task.CompletedTask;
         };
 
-        await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
+        var stopped = await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
 
+        // It reports that it stopped, with what it removed before then.
         Assert.Equal(2, _archive.Downloads);
+        Assert.Equal((true, 2, 2L), (stopped.Paused, stopped.SegmentsRewritten, stopped.RowsDeleted));
         Assert.NotNull(pausing);
         using (await pausing.WaitAsync(TimeSpan.FromSeconds(10), Ct))
         {
             Assert.Equal(RetentionResult.PausedResult, await store.ApplyRetentionAsync(DebugFor(10), Now, Ct));
         }
 
-        // Resumed: the four left are checked; the two already checked aren't downloaded again.
+        // Resumed: the four left are checked; the two already done (local now) aren't downloaded again.
         _archive.BeforeDownload = null;
-        await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
+        var resumed = await store.ApplyRetentionAsync(DebugFor(10), Now, Ct);
         Assert.Equal(6, _archive.Downloads);
+        Assert.Equal((false, 4, 4L), (resumed.Paused, resumed.SegmentsRewritten, resumed.RowsDeleted));
+        Assert.Equal(Enumerable.Range(0, 6).Select(i => $"day {i}"), (await SearchAll(store)).Select(e => e.Message).Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -578,7 +588,8 @@ public sealed class ArchiveStoreTests : IDisposable
         var key = Prefix + segment.Path;
 
         // Same size, one byte changed (a size check alone passes it).
-        var damaged = _archive.Objects[key].ToArray();
+        var original = _archive.Objects[key];
+        var damaged = original.ToArray();
         damaged[damaged.Length / 2] ^= 0xFF;
         _archive.Objects[key] = damaged;
 
@@ -589,6 +600,35 @@ public sealed class ArchiveStoreTests : IDisposable
         Assert.Empty(Directory.EnumerateFiles(Path.Combine(_dataPath, "archive-cache"), "*", SearchOption.AllDirectories));
         Assert.Equal(1, store.ArchiveCache!.Failures);
         Assert.Equal(0, store.ArchiveCache.Bytes);
+
+        // Remembered: the next query fails the same way without downloading the damaged object again.
+        var downloads = _archive.Downloads;
+        var again = await Assert.ThrowsAsync<SegmentArchiveException>(() => SearchAll(store));
+        Assert.Equal(error.Message, again.Message);
+        Assert.Equal(downloads, _archive.Downloads);
+
+        // Restored (from a bucket version, say): read once the failure is no longer remembered.
+        _archive.Objects[key] = original;
+        store.ArchiveDamagedRetryAfter = TimeSpan.Zero;
+        Assert.Equal(["first", "first", "first"], (await SearchAll(store)).Select(e => e.Message));
+        Assert.Equal(downloads + 1, _archive.Downloads);
+    }
+
+    [Fact]
+    public async Task A_small_or_zero_cache_still_reads_archived_data_with_MaxQueryBytes_unset()
+    {
+        Assert.Equal(ArchiveOptions.DefaultCacheBytes, DuckDbEventStore.DefaultMaxQueryBytes(0));
+        Assert.Equal(ArchiveOptions.DefaultCacheBytes, DuckDbEventStore.DefaultMaxQueryBytes(1));
+        Assert.Equal(3 * ArchiveOptions.DefaultCacheBytes, DuckDbEventStore.DefaultMaxQueryBytes(3 * ArchiveOptions.DefaultCacheBytes));
+
+        using var store = Open(cacheBytes: 0);
+        await Seal(store, Now.AddDays(-30), "alpha", "first");
+        await Seal(store, Now.AddDays(-20), "beta", "second");
+        var expected = await Snapshot(store);
+        await store.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct);
+
+        Assert.Equal(expected, await Snapshot(store));
+        Assert.Equal(0, store.ArchiveCache!.Bytes);
     }
 
     [Fact]
@@ -841,6 +881,108 @@ public sealed class ArchiveServerTests
         var page = await client.GetStringAsync("/api/events?filter=" + Uri.EscapeDataString("@Level = 'Warning'"), Ct);
         Assert.Contains("Disk low", page, StringComparison.Ordinal);
         Assert.Equal(1, store.ArchiveCache!.Misses);
+    }
+
+    [Fact]
+    public async Task Uploads_send_a_plain_body_with_its_content_md5()
+    {
+        // A raw TCP endpoint that records each request's head and answers 200.
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var heads = new System.Collections.Concurrent.ConcurrentQueue<(string Head, long Body)>();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var serving = Task.Run(() => ServeAsync(listener, heads, stop.Token), CancellationToken.None);
+
+        var directory = Directory.CreateTempSubdirectory("telltail-s3-").FullName;
+        try
+        {
+            var file = Path.Combine(directory, "segment.parquet");
+            var content = Enumerable.Range(0, 5000).Select(i => (byte)i).ToArray();
+            await File.WriteAllBytesAsync(file, content, Ct);
+            var md5 = System.Security.Cryptography.MD5.HashData(content);
+            using var archive = new TellTail.Server.S3SegmentArchive(new ArchiveOptions
+            {
+                Bucket = "bucket",
+                ServiceUrl = $"http://127.0.0.1:{port}",
+                ForcePathStyle = true,
+                AccessKeyId = "key",
+                SecretAccessKey = "secret",
+            });
+
+            await archive.UploadAsync("telltail/segment.parquet", file, md5, Ct);
+
+            var (head, body) = Assert.Single(heads);
+            var lines = head.Split("\r\n");
+            string? Header(string name) =>
+                lines.Skip(1).Select(l => l.Split(':', 2)).Where(p => p.Length == 2 && p[0].Trim().Equals(name, StringComparison.OrdinalIgnoreCase)).Select(p => p[1].Trim()).SingleOrDefault();
+
+            Assert.Matches(@"^PUT /bucket/telltail/segment.parquet[ ?]", lines[0]);
+            Assert.Equal(Convert.ToBase64String(md5), Header("Content-MD5"));
+            Assert.Equal("5000", Header("Content-Length"));
+            Assert.Equal(5000, body);
+            Assert.DoesNotContain("aws-chunked", head, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("STREAMING-", Header("x-amz-content-sha256") ?? "", StringComparison.Ordinal);
+            Assert.Null(Header("x-amz-decoded-content-length"));
+            Assert.Null(Header("x-amz-trailer"));
+            Assert.Null(Header("x-amz-sdk-checksum-algorithm"));
+            Assert.DoesNotContain(lines, l => l.StartsWith("x-amz-checksum-", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            listener.Stop();
+            await serving.ContinueWith(_ => { }, TaskScheduler.Default);
+            Directory.Delete(directory, recursive: true);
+        }
+
+        static async Task ServeAsync(System.Net.Sockets.TcpListener listener, System.Collections.Concurrent.ConcurrentQueue<(string, long)> heads, CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                using var client = await listener.AcceptTcpClientAsync(token);
+                var stream = client.GetStream();
+                var buffer = new byte[1 << 16];
+                var received = new List<byte>();
+                int end;
+                while ((end = IndexOf(received, "\r\n\r\n"u8)) < 0)
+                {
+                    var n = await stream.ReadAsync(buffer, token);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    received.AddRange(buffer.AsSpan(0, n));
+                }
+
+                var head = System.Text.Encoding.Latin1.GetString([.. received.Take(end)]);
+                long body = received.Count - end - 4;
+                var length = head.Split("\r\n").Select(l => l.Split(':', 2)).Where(p => p.Length == 2 && p[0].Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                    .Select(p => long.Parse(p[1].Trim(), System.Globalization.CultureInfo.InvariantCulture)).FirstOrDefault();
+                if (head.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
+                {
+                    await stream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), token);
+                }
+
+                while (body < length)
+                {
+                    var n = await stream.ReadAsync(buffer, token);
+                    if (n == 0)
+                    {
+                        break;
+                    }
+
+                    body += n;
+                }
+
+                heads.Enqueue((head, body));
+                await stream.WriteAsync("HTTP/1.1 200 OK\r\nETag: \"etag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
+                await stream.FlushAsync(token);
+            }
+        }
+
+        static int IndexOf(List<byte> bytes, ReadOnlySpan<byte> value) => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(bytes).IndexOf(value);
     }
 
     private static string Flatten(Exception error)
