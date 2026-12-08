@@ -269,7 +269,16 @@ public sealed partial class DuckDbEventStore
         var profileSegments = await ReadSegmentsAsync(connection, ProfileSignal, id: null, cancellationToken);
         var hotFile = Path.Combine(_dataPath, FileName);
         var hotBytes = FileLength(hotFile) + FileLength(hotFile + ".wal");
-        return new StorageUsage(hotRows, hotBytes, segments, hotSpanRows, spanSegments) { MetricHotRows = hotMetricRows, MetricSegments = metricSegments, ProfileHotRows = hotProfileRows, ProfileSegments = profileSegments };
+        return new StorageUsage(hotRows, hotBytes, segments, hotSpanRows, spanSegments)
+        {
+            MetricHotRows = hotMetricRows,
+            MetricSegments = metricSegments,
+            ProfileHotRows = hotProfileRows,
+            ProfileSegments = profileSegments,
+            // A segment removed since this snapshot (a rewrite or retention) may have both files gone: not counted.
+            ProfileSegmentsMissingFrames = profileSegments.Count(s =>
+                s.Frames is { } frames && !File.Exists(FullPath(frames)) && (s.ArchiveKey is not null || File.Exists(FullPath(s.Path)))),
+        };
     }
 
     private static long FileLength(string path)

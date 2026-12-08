@@ -4,6 +4,7 @@ using System.Text;
 using DuckDB.NET.Data;
 using DuckDB.NET.Data.DataChunk.Reader;
 using DuckDB.NET.Data.DataChunk.Writer;
+using TellTail.Core.Profiles;
 using TellTail.Core.Storage;
 using TellTail.Query.Sql;
 
@@ -540,80 +541,228 @@ public sealed partial class DuckDbEventStore
     /// names are loaded once into a dictionary, and each row's ids are looked up there as the copy streams
     /// (<see cref="FrameNameLookup"/>): time linear in the frames file's names plus the segment's frames, memory for the
     /// names and a row group per thread (<see cref="NamedRowGroupBytes"/>), not the rows (#280). Each stack keeps its
-    /// order; the rows don't (the database's <c>preserve_insertion_order</c> is off during the copy, then restored: pass a
-    /// connection to a database of its own). Files of a format before <see cref="SegmentInfo.FrameIdsFormat"/> already
-    /// hold names: <c>false</c>, nothing written.
+    /// order; the rows don't (the database's <c>preserve_insertion_order</c> is off during the copy, then restored: the
+    /// connection must be to a database of its own, so internal).
+    /// <para>
+    /// A frames file missing, or lacking names its segment uses (lost: never deleted before its segment), is completed
+    /// from <paramref name="lost"/>: a frame id is a hash of its name, so any frames file or the hot table naming it has
+    /// its name (checked against the id). Ids still unnamed are written as <c>&lt;unknown frame …&gt;</c>, as reads show
+    /// them, if <see cref="LostFrameNames.Placeholders"/>; otherwise nothing is written and it throws.
+    /// </para>
     /// </summary>
-    /// <exception cref="FileNotFoundException">The segment holds frame ids but its frames file is gone (<see cref="FileNotFoundException.FileName"/>).</exception>
-    /// <exception cref="DuckDBException">A frame of the segment has no name in its frames file.</exception>
-    public static async Task<bool> WriteProfileSegmentWithNamesAsync(
-        DuckDBConnection connection, string segment, string output, CancellationToken cancellationToken = default)
+    /// <returns>
+    /// <c>null</c> for a file of a format before <see cref="SegmentInfo.FrameIdsFormat"/>, which already holds names:
+    /// nothing written. Otherwise how many frame ids were written as placeholders (0 unless some were lost).
+    /// </returns>
+    /// <exception cref="MissingFrameNamesException">Some frame ids have no name anywhere, and placeholders weren't asked for.</exception>
+    internal static async Task<int?> WriteProfileSegmentWithNamesAsync(
+        DuckDBConnection connection, string segment, string output, LostFrameNames? lost = null, CancellationToken cancellationToken = default)
     {
         await using (var describe = connection.CreateCommand())
         {
             describe.CommandText = $"SELECT column_type FROM (DESCRIBE SELECT stack FROM read_parquet({Literal(segment)}))";
             if (await describe.ExecuteScalarAsync(cancellationToken) is not "UBIGINT[]")
             {
-                return false;
+                return null;
             }
         }
 
         var framesFile = Path.ChangeExtension(segment, FramesExtension);
         var names = new Dictionary<ulong, string>();
-        try
+        var missingFile = !File.Exists(framesFile);
+        if (!missingFile)
         {
-            if (!File.Exists(framesFile))
+            try
             {
-                throw new FileNotFoundException($"The profile segment {segment} has no frames file.", framesFile);
+                await using var read = connection.CreateCommand();
+                read.CommandText = $"SELECT frame_id, name FROM read_parquet({Literal(framesFile)})";
+                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    names.TryAdd(reader.GetFieldValue<ulong>(0), reader.GetString(1));
+                }
             }
-
-            await using var read = connection.CreateCommand();
-            read.CommandText = $"SELECT frame_id, name FROM read_parquet({Literal(framesFile)})";
-            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
+            catch (DuckDBException) when (!File.Exists(framesFile))
             {
-                names.TryAdd(reader.GetFieldValue<ulong>(0), reader.GetString(1));
+                missingFile = true;
             }
-        }
-        catch (DuckDBException e) when (!File.Exists(framesFile))
-        {
-            throw new FileNotFoundException($"The profile segment {segment} has no frames file.", framesFile, e);
         }
 
         var lookup = FrameNameLookup.For(connection);
-        lookup.Load(names, segment);
-        string? preserveOrder = null;
+        try
+        {
+            if (missingFile)
+            {
+                var placeholders = await CompleteFrameNamesAsync(connection, segment, framesFile, missingFile, names, lost, cancellationToken);
+                lookup.Load(names, segment);
+                await CopyWithNamesAsync(connection, lookup, segment, output, cancellationToken);
+                return placeholders;
+            }
+
+            lookup.Load(names, segment);
+            try
+            {
+                await CopyWithNamesAsync(connection, lookup, segment, output, cancellationToken);
+                return 0;
+            }
+            catch (DuckDBException) when (lookup.FoundUnknown)
+            {
+                // The frames file lacks some names (never expected): completed as for a missing one, then copied again.
+                File.Delete(output);
+                var placeholders = await CompleteFrameNamesAsync(connection, segment, framesFile, missingFile, names, lost, cancellationToken);
+                lookup.Load(names, segment);
+                await CopyWithNamesAsync(connection, lookup, segment, output, cancellationToken);
+                return placeholders;
+            }
+        }
+        finally
+        {
+            lookup.Load(null, "");
+        }
+    }
+
+    // The copy itself, with preserve_insertion_order off (for the row group byte limit) and then restored. A failure to
+    // restore it while unwinding from the copy's own failure is dropped (the copy's is the one to see); after a copy that
+    // succeeded it surfaces.
+    private static async Task CopyWithNamesAsync(
+        DuckDBConnection connection, FrameNameLookup lookup, string segment, string output, CancellationToken cancellationToken)
+    {
+        string? preserveOrder;
+        await using (var setting = connection.CreateCommand())
+        {
+            setting.CommandText = "SELECT current_setting('preserve_insertion_order')::VARCHAR";
+            preserveOrder = (string?)await setting.ExecuteScalarAsync(cancellationToken) == "true" ? "true" : "false";
+        }
+
         try
         {
             await using var copy = connection.CreateCommand();
-            copy.CommandText = "SELECT current_setting('preserve_insertion_order')::VARCHAR";
-            preserveOrder = (string?)await copy.ExecuteScalarAsync(cancellationToken);
             copy.CommandText = "SET preserve_insertion_order = false";
             await copy.ExecuteNonQueryAsync(cancellationToken);
             copy.CommandText =
                 $"COPY (SELECT * REPLACE ({lookup.Function}(src.stack) AS stack) FROM read_parquet({Literal(segment)}) AS src) " +
                 $"TO {Literal(output)} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE_BYTES '{NamedRowGroupBytes}')";
             await copy.ExecuteNonQueryAsync(cancellationToken);
-            return true;
         }
-        finally
+        catch
         {
-            lookup.Load(null, "");
-            if (preserveOrder is not null)
+            try
             {
-                try
+                await RestoreAsync();
+            }
+#pragma warning disable CA1031 // Unwinding: the copy's own exception is rethrown.
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+            }
+
+            throw;
+        }
+
+        await RestoreAsync();
+
+        async Task RestoreAsync()
+        {
+            await using var restore = connection.CreateCommand();
+            restore.CommandText = $"SET preserve_insertion_order = {preserveOrder}";
+            await restore.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// Adds to <paramref name="names"/> the names of the frame ids <paramref name="segment"/> uses that it lacks, from the
+    /// other frames files in <see cref="LostFrameNames.Folder"/> and then <see cref="LostFrameNames.HotNames"/>, each
+    /// checked against its id; then placeholders for those still unnamed, or throws.
+    /// </summary>
+    /// <returns>How many placeholders were added.</returns>
+    private static async Task<int> CompleteFrameNamesAsync(
+        DuckDBConnection connection, string segment, string framesFile, bool missingFile, Dictionary<ulong, string> names, LostFrameNames? lost,
+        CancellationToken cancellationToken)
+    {
+        var unnamed = new HashSet<ulong>();
+        await using (var used = connection.CreateCommand())
+        {
+            used.CommandText = $"SELECT DISTINCT unnest(stack) FROM read_parquet({Literal(segment)})";
+            await using var reader = await used.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var id = reader.GetFieldValue<ulong>(0);
+                if (!names.ContainsKey(id))
                 {
-                    await using var restore = connection.CreateCommand();
-                    restore.CommandText = $"SET preserve_insertion_order = {(preserveOrder == "true" ? "true" : "false")}";
-                    await restore.ExecuteNonQueryAsync(CancellationToken.None);
-                }
-                catch (DuckDBException)
-                {
-                    // Unwinding from the copy's own failure (a connection that broke): that error is the one to see.
+                    unnamed.Add(id);
                 }
             }
         }
+
+        void Found(ulong id, string name)
+        {
+            if (unnamed.Contains(id) && ProfileSample.FrameId(name) == id)
+            {
+                unnamed.Remove(id);
+                names[id] = name;
+            }
+        }
+
+        if (unnamed.Count > 0 && lost?.Folder is { } folder && Directory.Exists(folder))
+        {
+            var others = Directory.EnumerateFiles(folder, "*" + FramesExtension, SearchOption.AllDirectories)
+                .Where(f => !string.Equals(Path.GetFullPath(f), Path.GetFullPath(framesFile), StringComparison.OrdinalIgnoreCase))
+                .Order(StringComparer.Ordinal)
+                .ToList();
+            foreach (var other in others)
+            {
+                try
+                {
+                    await using var read = connection.CreateCommand();
+                    read.CommandText = $"SELECT frame_id, name FROM read_parquet({Literal(other)}) WHERE frame_id IN (SELECT unnest($ids))";
+                    read.Parameters.Add(new DuckDBParameter("ids", unnamed.ToList()));
+                    await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                    while (await reader.ReadAsync(cancellationToken))
+                    {
+                        Found(reader.GetFieldValue<ulong>(0), reader.GetString(1));
+                    }
+                }
+                catch (DuckDBException)
+                {
+                    // Deleted with its segment since listed (by a server running alongside), or unreadable: only a place
+                    // to look, and a cataloged one fails its own segment's copy.
+                }
+
+                if (unnamed.Count == 0)
+                {
+                    break;
+                }
+            }
+        }
+
+        if (unnamed.Count > 0 && lost?.HotNames is { } hot)
+        {
+            foreach (var (id, name) in await hot([.. unnamed], cancellationToken))
+            {
+                Found(id, name);
+            }
+        }
+
+        if (unnamed.Count == 0)
+        {
+            return 0;
+        }
+
+        if (lost?.Placeholders is not true)
+        {
+            throw new MissingFrameNamesException(segment, framesFile, missingFile, unnamed.Count, unnamed.Min());
+        }
+
+        foreach (var id in unnamed)
+        {
+            names[id] = UnknownFrameName(id);
+        }
+
+        return unnamed.Count;
     }
+
+    /// <summary>How a frame id with no name is shown: by reads, and by the event migration when asked to.</summary>
+    internal static string UnknownFrameName(ulong id) => $"<unknown frame {id:x16}>";
 
     /// <summary>
     /// The size a row group of <see cref="WriteProfileSegmentWithNamesAsync"/>'s output is cut at. The copy buffers a row
@@ -634,6 +783,7 @@ public sealed partial class DuckDbEventStore
 
         private volatile Dictionary<ulong, string>? _names;
         private volatile string _segment = "";
+        private volatile bool _foundUnknown;
 
         /// <summary>The function's name.</summary>
         public string Function { get; } = "telltail_frame_names_" + Guid.NewGuid().ToString("N");
@@ -645,9 +795,13 @@ public sealed partial class DuckDbEventStore
             return lookup;
         });
 
+        /// <summary>Whether the function failed on an id with no name since the last <see cref="Load"/>.</summary>
+        public bool FoundUnknown => _foundUnknown;
+
         /// <summary>Sets the names the function looks up (<c>null</c>: none, so it fails) and the segment its errors name.</summary>
         public void Load(Dictionary<ulong, string>? names, string segment)
         {
+            _foundUnknown = false;
             _segment = segment;
             _names = names;
         }
@@ -667,9 +821,13 @@ public sealed partial class DuckDbEventStore
                 var stack = new List<string>(ids.Count);
                 foreach (var id in ids)
                 {
-                    stack.Add(names.TryGetValue(id, out var name)
-                        ? name
-                        : throw new InvalidOperationException($"The profile segment {_segment} has a frame with no name in its frames file: {id:x16}"));
+                    if (!names.TryGetValue(id, out var name))
+                    {
+                        _foundUnknown = true;
+                        throw new InvalidOperationException($"The profile segment {_segment} has a frame with no name in its frames file: {id:x16}");
+                    }
+
+                    stack.Add(name);
                 }
 
                 writer.WriteValue(stack, row);

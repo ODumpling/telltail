@@ -90,6 +90,9 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
 
         // Segment files first, then the frames files whose segment file is gone: a delete of a segment file that fails
         // (retried later) never leaves it without its names, for a reader of segment files (an event migration).
+        // An archived segment's leftover local segment file (archived after a crash, its delete at open failing as the file
+        // was held) keeps its frames file here too, until an open deletes both: harmless, a small uncataloged file that
+        // nothing reads, and the order still holds.
         var failed = due.Where(r => !IsFramesFile(r.Path) && !TryDelete(r.Path)).ToList();
         failed.AddRange(due.Where(r => IsFramesFile(r.Path) && (Path.Exists(Path.ChangeExtension(r.Path, ".parquet")) || !TryDelete(r.Path))));
         if (failed.Count > 0)

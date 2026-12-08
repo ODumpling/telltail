@@ -53,6 +53,13 @@ export function StoragePage() {
       ) : (
         <>
           <StorageStats usage={data} />
+          {data.profiles.missingFramesFiles > 0 && (
+            <p role="alert" className="max-w-prose rounded-md border border-destructive/50 p-3 text-sm text-destructive">
+              Profile segments missing their frames file: {formatCount(data.profiles.missingFramesFiles)}. Their stacks
+              show &lt;unknown frame …&gt;, compaction leaves them unmerged, and a move to ClickHouse stops at them. Restore
+              each seg-&lt;id&gt;.frames beside its segment file from a backup of the data folder; the server log names them.
+            </p>
+          )}
           {isAdmin && (
             <StorageUsageSection
               range={search.range ?? defaultUsageRange}

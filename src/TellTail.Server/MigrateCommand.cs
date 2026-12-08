@@ -16,14 +16,15 @@ namespace TellTail.Server;
 /// <c>telltail migrate metadata --to postgres [--connection &lt;cs&gt;] [--overwrite]</c>: copies the SQLite metadata store
 /// (<c>&lt;Storage:DataPath&gt;/telltail.db</c>) into PostgreSQL. The connection string may come from
 /// <c>Metadata:ConnectionString</c> (e.g. an environment variable) instead of the command line; it is never printed.
-/// <c>telltail migrate events --to clickhouse [--connection &lt;cs&gt;] [--cutover]</c>: see <see cref="RunEventsAsync"/>.
+/// <c>telltail migrate events --to clickhouse [--connection &lt;cs&gt;] [--cutover] [--unknown-frames placeholder]</c>: see
+/// <see cref="RunEventsAsync"/>.
 /// </summary>
 public static class MigrateCommand
 {
     public const string Usage =
         """
         Usage: telltail migrate metadata --to postgres [--connection <connection string>] [--overwrite]
-               telltail migrate events --to clickhouse [--connection <connection string>] [--cutover]
+               telltail migrate events --to clickhouse [--connection <connection string>] [--cutover] [--unknown-frames placeholder]
         """;
 
     public static bool Matches(string[] args) => args is ["migrate", ..];
@@ -32,7 +33,7 @@ public static class MigrateCommand
     public static async Task<int> RunAsync(
         string[] args, IConfiguration configuration, string contentRoot, TextWriter output, TextWriter error, CancellationToken cancellationToken)
     {
-        if (!TryParse(args, out var what, out var connection, out var flag, out var problem))
+        if (!TryParse(args, out var what, out var connection, out var flag, out var unknownFrames, out var problem))
         {
             await error.WriteLineAsync(problem);
             await error.WriteLineAsync(Usage);
@@ -41,7 +42,9 @@ public static class MigrateCommand
 
         var dataPath = Path.GetFullPath(configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.DataPath)}"] ?? new StorageOptions().DataPath, contentRoot);
         return what == "events"
-            ? await RunEventsAsync(dataPath, connection ?? configuration[$"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.ConnectionString)}"], flag, output, error, cancellationToken)
+            ? await RunEventsAsync(
+                dataPath, connection ?? configuration[$"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.ConnectionString)}"], flag, unknownFrames, output, error,
+                cancellationToken)
             : await RunMetadataAsync(dataPath, connection ?? configuration[$"{MetadataOptions.SectionName}:{nameof(MetadataOptions.ConnectionString)}"], flag, output, error, cancellationToken);
     }
 
@@ -117,10 +120,13 @@ public static class MigrateCommand
     /// ClickHouse, and copies the segments sealed before it started. <c>--cutover</c> needs the server stopped: it
     /// seals and copies the rest, verifies, and switches the server to ClickHouse. Interrupted runs resume where
     /// they stopped. The connection string may come from <c>Storage:ClickHouse:ConnectionString</c>, or, when
-    /// resuming, from the migration's state; it is never printed.
+    /// resuming, from the migration's state; it is never printed. <c>--unknown-frames placeholder</c> copies a profile
+    /// segment whose frames file is lost, and whose frame ids no other frames file names, with those frames as
+    /// <c>&lt;unknown frame …&gt;</c> (<see cref="UnknownFrameNames.Placeholder"/>); without it the copy stops at it.
     /// </summary>
     private static async Task<int> RunEventsAsync(
-        string dataPath, string? connection, bool cutover, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+        string dataPath, string? connection, bool cutover, UnknownFrameNames unknownFrames, TextWriter output, TextWriter error,
+        CancellationToken cancellationToken)
     {
         string? target = null;
         if (!string.IsNullOrWhiteSpace(connection))
@@ -151,10 +157,12 @@ public static class MigrateCommand
 
         await output.WriteLineAsync($"Migrating events and spans in {dataPath} to ClickHouse {target ?? "(the migration in progress)"} ...");
         var progress = new SyncProgress<EventMigrationProgress>(p => output.WriteLine(
-            $"  [{p.Done}/{p.Total}] {p.Path}: {p.Rows} rows ({p.Rows - p.Inserted} already there)"));
+            $"  [{p.Done}/{p.Total}] {p.Path}: {p.Rows} rows ({p.Rows - p.Inserted} already there)"
+            + (p.UnknownFrames > 0 ? $", {p.UnknownFrames} lost frame names copied as <unknown frame …>" : "")));
         try
         {
             using var migration = await ClickHouseMigration.OpenAsync(dataPath, string.IsNullOrWhiteSpace(connection) ? null : connection, cancellationToken);
+            migration.UnknownFrames = unknownFrames;
             var copied = await migration.BackfillAsync(progress, cancellationToken);
             await output.WriteLineAsync($"Copied {copied} segment(s) sealed before the migration started.");
             if (!cutover)
@@ -223,11 +231,13 @@ public static class MigrateCommand
         }
     }
 
-    private static bool TryParse(string[] args, out string what, out string? connection, out bool flag, out string problem)
+    private static bool TryParse(
+        string[] args, out string what, out string? connection, out bool flag, out UnknownFrameNames unknownFrames, out string problem)
     {
         what = "";
         connection = null;
         flag = false;
+        unknownFrames = UnknownFrameNames.Fail;
         problem = "";
         if (args is not ["migrate", "metadata" or "events", .. var rest])
         {
@@ -251,6 +261,19 @@ public static class MigrateCommand
                     break;
                 case var option when option == flagName:
                     flag = true;
+                    break;
+                case "--unknown-frames" when what == "events" && i + 1 < rest.Length:
+                    var value = rest[++i];
+                    if (string.Equals(value, "placeholder", StringComparison.OrdinalIgnoreCase))
+                    {
+                        unknownFrames = UnknownFrameNames.Placeholder;
+                    }
+                    else if (!string.Equals(value, "fail", StringComparison.OrdinalIgnoreCase))
+                    {
+                        problem = "--unknown-frames takes fail (the default) or placeholder.";
+                        return false;
+                    }
+
                     break;
                 case ['-', '-', ..] when rest[i].Contains('=', StringComparison.Ordinal):
                     // A configuration override (e.g. --Storage:DataPath=/data); the host's configuration has it.

@@ -263,7 +263,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         using var duck = new DuckDBConnection("DataSource=:memory:");
         await duck.OpenAsync(Ct);
         var output = Path.Combine(_dataPath, "named.parquet");
-        Assert.True(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(merged.Path), output, Ct));
+        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(merged.Path), output, cancellationToken: Ct));
         await using var command = duck.CreateCommand();
         command.CommandText = $"SELECT array_to_string(stack, ';') || ' ' || sum(value) FROM read_parquet('{output}') GROUP BY stack ORDER BY sum(value) DESC";
         await using var reader = await command.ExecuteReaderAsync(Ct);
@@ -304,12 +304,76 @@ public sealed class ProfileFrameIdsTests : IDisposable
         Assert.Equal([(1, lost)], reports);
 
         var output = Path.Combine(_dataPath, "named.parquet");
-        var error = await Assert.ThrowsAsync<DuckDBException>(() => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, Ct));
-        Assert.Contains($"The profile segment {Local(segment.Path)} has a frame with no name in its frames file: {lost:x16}", error.Message, StringComparison.Ordinal);
+        var lostFrames = new LostFrameNames(Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), null, Placeholders: false);
+        var error = await Assert.ThrowsAsync<MissingFrameNamesException>(
+            () => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, lostFrames, Ct));
+        Assert.Equal((frames, false, 1), (error.FramesFile, error.MissingFile, error.Count));
+        Assert.Equal(
+            $"The profile segment {Local(segment.Path)} has 1 frame ids with no name (one: {lost:x16}): its frames file {frames} lacks them, "
+            + "and no other frames file or the hot table has them.",
+            error.Message);
+        Assert.False(File.Exists(output));
 
         File.Delete(frames);
-        var missing = await Assert.ThrowsAsync<FileNotFoundException>(() => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, Ct));
-        Assert.Equal(frames, missing.FileName);
+        error = await Assert.ThrowsAsync<MissingFrameNamesException>(
+            () => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, cancellationToken: Ct));
+        Assert.Equal((frames, true, 3), (error.FramesFile, error.MissingFile, error.Count));
+        Assert.Contains($"its frames file {frames} is missing", error.Message, StringComparison.Ordinal);
+    }
+
+    // #280 r3: a frame id is a hash of its name, so the names a lost frames file held (missing, or damaged without some) are
+    // looked up in the other segments' frames files and the hot table, each checked against its id (a frames file naming
+    // an id wrongly is ignored), and the segment converts whole. Ids named nowhere fail the conversion unless placeholders
+    // are asked for: then they read <unknown frame …>, as reads show them.
+    [Fact]
+    public async Task A_lost_frames_file_is_completed_from_other_frames_files_and_the_hot_table()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var first = (await SealAsync(store, Sample(Now.AddMinutes(-9), 1, "main;a;b")))!;
+        var second = (await SealAsync(store, Sample(Now.AddMinutes(-8), 2, "main;a;hot")))!;
+        await SealAsync(store, Sample(Now.AddMinutes(-7), 8, "a;c"));
+        await store.AppendAsync([Sample(Now.AddMinutes(-1), 4, "x;hot")], Ct);
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        var folder = Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder);
+        var output = Path.Combine(_dataPath, "named.parquet");
+
+        // The first segment's frames file lacks "a": the others have it.
+        var frames = Local(first.Frames!);
+        await using (var command = duck.CreateCommand())
+        {
+            command.CommandText = $"COPY (SELECT * FROM read_parquet('{frames}') WHERE name != 'a') TO '{frames}.damaged' (FORMAT parquet)";
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        File.Move(frames + ".damaged", frames, overwrite: true);
+        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(first.Path), output, new LostFrameNames(folder, null, false), Ct));
+        Assert.Equal(["main;a;b 1"], await NamedStacksAsync(duck, output));
+
+        // The second's is gone: "main" is in the first's (damaged as it is), "a" in the third's, "hot" only in the hot table.
+        // A frames file naming "hot"'s id wrongly is no help.
+        File.Delete(Local(second.Frames!));
+        await using (var command = duck.CreateCommand())
+        {
+            command.CommandText =
+                $"COPY (SELECT {ProfileSample.FrameId("hot")}::UBIGINT AS frame_id, 'not hot' AS name) TO '{Path.Combine(folder, "forged" + DuckDbEventStore.FramesExtension)}' (FORMAT parquet)";
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        File.Delete(output);
+        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(
+            duck, Local(second.Path), output, new LostFrameNames(folder, store.ReadHotFrameNamesAsync, false), Ct));
+        Assert.Equal(["main;a;hot 2"], await NamedStacksAsync(duck, output));
+
+        File.Delete(output);
+        var error = await Assert.ThrowsAsync<MissingFrameNamesException>(
+            () => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(second.Path), output, new LostFrameNames(folder, null, false), Ct));
+        Assert.Equal((Local(second.Frames!), true, 1), (error.FramesFile, error.MissingFile, error.Count));
+        Assert.Contains($"(one: {ProfileSample.FrameId("hot"):x16})", error.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(output));
+
+        Assert.Equal(1, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(second.Path), output, new LostFrameNames(folder, null, true), Ct));
+        Assert.Equal([$"main;a;<unknown frame {ProfileSample.FrameId("hot"):x16}> 2"], await NamedStacksAsync(duck, output));
     }
 
     // A frames file a seal wrote but never cataloged (a crash before the commit) is deleted on open, like its segment
@@ -399,8 +463,8 @@ public sealed class ProfileFrameIdsTests : IDisposable
         await duck.OpenAsync(Ct);
         var output = Path.Combine(_dataPath, "named.parquet");
 
-        Assert.True(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(current.Path), output, Ct));
-        Assert.False(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(older.Path), Path.Combine(_dataPath, "unused.parquet"), Ct));
+        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(current.Path), output, cancellationToken: Ct));
+        Assert.Null(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(older.Path), Path.Combine(_dataPath, "unused.parquet"), cancellationToken: Ct));
 
         await using var command = duck.CreateCommand();
         command.CommandText = $"SELECT array_to_string(stack, ';'), value, stack_size, typeof(stack) FROM read_parquet('{output}') ORDER BY value";
@@ -442,7 +506,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
 
         var output = Path.Combine(_dataPath, "named.parquet");
-        Assert.True(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, Ct));
+        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, cancellationToken: Ct));
 
         // Every row's names, in order: their hash is the row's stack id.
         await using var command = duck.CreateCommand();
@@ -489,7 +553,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
 
         var output = Path.Combine(_dataPath, "named.parquet");
         var started = System.Diagnostics.Stopwatch.StartNew();
-        Assert.True(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, segment, output, Ct));
+        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, segment, output, cancellationToken: Ct));
         var elapsed = started.Elapsed;
 
         await using (var command = duck.CreateCommand())
@@ -583,6 +647,21 @@ public sealed class ProfileFrameIdsTests : IDisposable
     {
         await store.AppendAsync(samples, Ct);
         return await store.SealProfilesAsync(Ct);
+    }
+
+    /// <summary>The rows of a file <see cref="DuckDbEventStore.WriteProfileSegmentWithNamesAsync"/> wrote: stack and value, by value.</summary>
+    private static async Task<string[]> NamedStacksAsync(DuckDBConnection duck, string output)
+    {
+        await using var command = duck.CreateCommand();
+        command.CommandText = $"SELECT array_to_string(stack, ';') || ' ' || value FROM read_parquet('{output}') ORDER BY value";
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var rows = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add(reader.GetString(0));
+        }
+
+        return [.. rows];
     }
 
     private static async Task<string[]> StacksAsync(DuckDbEventStore store) =>

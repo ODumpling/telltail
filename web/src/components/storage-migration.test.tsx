@@ -15,7 +15,7 @@ const usage: StorageUsage = {
   segments: [],
   spans: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
   metrics: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
-  profiles: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+  profiles: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [], missingFramesFiles: 0 },
   lastRetentionRun: null,
 }
 
@@ -29,6 +29,7 @@ const idle: MigrationStatus = {
   error: null,
   verification: null,
   restartRequired: false,
+  lostFrameNames: false,
 }
 
 const target = { host: 'ch.internal', port: 8123, secure: false, database: 'telltail', username: 'default' }
@@ -123,6 +124,29 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     await user.click(within(form).getByRole('button', { name: 'Test connection' }))
     expect(await within(form).findByText('Enter a host name.')).toBeInTheDocument()
     expect(within(form).getByLabelText('Host')).toHaveAttribute('aria-invalid', 'true')
+  })
+
+  it('offers resuming with placeholders only when the copy stopped at lost profile frame names', async () => {
+    const error = 'The profile segment segments/profiles/x.parquet has 1 frame ids with no name …'
+    const calls = stub([migration({ phase: 'failed', target, error, lostFrameNames: true })])
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText(error)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Resume with placeholders' }))
+    expect(posted(calls, '/api/admin/storage/migration/resume?unknownFrames=placeholder')).toHaveLength(1)
+    expect(posted(calls, '/api/admin/storage/migration/resume')).toHaveLength(0)
+  })
+
+  it('offers no placeholders for other copy failures', async () => {
+    stub([migration({ phase: 'failed', target, error: 'ClickHouse didn’t answer in time.' })])
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByRole('button', { name: 'Resume' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Resume with placeholders' })).not.toBeInTheDocument()
   })
 
   it('shows live progress with rate and time left, and pauses (after the segment in progress) and resumes', async () => {

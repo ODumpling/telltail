@@ -85,6 +85,7 @@ const usage: StorageUsage = {
     segmentCount: 1,
     segmentRows: 8_000,
     segmentBytes: 64 * 1024,
+    missingFramesFiles: 0,
     segments: [
       segment({
         id: 'p',
@@ -157,11 +158,12 @@ describe('Settings > Storage', () => {
     expect(within(profileSegments).getByRole('columnheader', { name: 'Samples' })).toBeInTheDocument()
     const [profileRow] = within(profileSegments).getAllByRole('row').slice(1)
     expect(within(profileRow).getAllByRole('cell')[1]).toHaveTextContent((8_000).toLocaleString())
+    expect(screen.queryByText(/missing their frames file/)).not.toBeInTheDocument()
   })
 
   it('shows zero metric data points and profile samples when there are none, like spans', async () => {
     const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
-    stubStorage({ ...usage, metrics: none, profiles: none })
+    stubStorage({ ...usage, metrics: none, profiles: { ...none, missingFramesFiles: 0 } })
 
     renderApp('/settings/storage')
 
@@ -174,6 +176,15 @@ describe('Settings > Storage', () => {
     expect(stat('Profile samples')).toHaveTextContent(/^Profile samples0/)
     expect(screen.getByText('No sealed profile segments yet.')).toBeInTheDocument()
     expect(screen.getByText('No sealed metric segments yet.')).toBeInTheDocument()
+  })
+
+  it('warns of profile segments missing their frames file', async () => {
+    stubStorage({ ...usage, profiles: { ...usage.profiles, missingFramesFiles: 2 } })
+    renderApp('/settings/storage')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /^Profile segments missing their frames file: 2. Their stacks show <unknown frame …>/,
+    )
   })
 
   it('shows the last retention run', async () => {

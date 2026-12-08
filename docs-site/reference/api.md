@@ -144,7 +144,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, metricsDays, auditDays }` (null or omitted = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |
 | `GET` | `/api/audit` | Admin | `action`, `actor`, `target`, `outcome`, `from`, `to`, `before`, `limit` (default 100, max 500) → `{ entries, next }` |
-| `GET` | `/api/admin/storage` | Viewer | Storage usage (events, spans under `spans`, metric data points under `metrics`, profile samples under `profiles`) and the last retention run |
+| `GET` | `/api/admin/storage` | Viewer | Storage usage (events, spans under `spans`, metric data points under `metrics`, profile samples under `profiles`, with `missingFramesFiles`: embedded profile segments whose [frames file](/features/profiles#how-samples-are-stored) is missing) and the last retention run |
 | `GET` | `/api/admin/storage/usage` | Admin | `by` (`service`, `level`, `eventType`, `signal`, `time`), `from`, `to` (default the last 24 hours), `top` (default 10, max 100), `sort` (`bytes`, `events`), `bytes` (`false`: count events only) → `{ by, from, to, total, groups: [{ key, label, events, bytes }], other, bucketMs, skipped }`: events and estimated bytes; see [Storage usage](/operations/storage-usage) |
 
 ## Forwarding
@@ -175,11 +175,11 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/storage/migration` | Admin | Status and progress |
+| `GET` | `/api/admin/storage/migration` | Admin | Status and progress; `lostFrameNames`: the copy stopped at a profile segment whose frames file is lost |
 | `POST` | `/api/admin/storage/migration/test` | Admin | Test a ClickHouse connection |
 | `POST` | `/api/admin/storage/migration` | Admin | Start copying |
 | `POST` | `/api/admin/storage/migration/pause` | Admin | Pause |
-| `POST` | `/api/admin/storage/migration/resume` | Admin | Resume |
+| `POST` | `/api/admin/storage/migration/resume` | Admin | Resume; `?unknownFrames=placeholder` copies frame names lost with a frames file as `<unknown frame …>` (this run only; default `fail`) |
 | `POST` | `/api/admin/storage/migration/cutover` | Admin | Copy the rest, verify and switch |
 
 ## Signals

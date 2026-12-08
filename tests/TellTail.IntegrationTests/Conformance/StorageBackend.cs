@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
@@ -286,20 +287,23 @@ public sealed class BloomEmbeddedBackend : EmbeddedBackend
 
 /// <summary>
 /// Embedded DuckDB with every batch sealed, the seals shredding all, none, one, then two properties in turn: queries read
-/// segments with typed columns, without, and with different ones at once. Every other seal writes the format from before
-/// profile frame ids (stacks of names), so profile reads mix both.
+/// segments with typed columns, without, and with different ones at once. Each server's seals alternate between the
+/// format from before profile frame ids (stacks of names), first, and the current one, so profile reads mix both, and a
+/// data set's first batch is in the older format whatever ran before it.
 /// </summary>
 public sealed class ShreddedEmbeddedBackend : EmbeddedBackend
 {
     private static readonly int[] Shredded = [int.MaxValue, 0, 1, 2];
+    private readonly ConditionalWeakTable<TellTailFactory, StrongBox<int>> _serverSeals = [];
     private int _seals;
 
     public override Task CheckpointAsync(TellTailFactory server)
     {
         var store = server.Services.GetRequiredService<DuckDbEventStore>();
-        var seal = Interlocked.Increment(ref _seals);
-        store.ShreddedProperties = Shredded[seal % Shredded.Length];
-        store.WriteFormat = seal % 2 == 0 ? SegmentInfo.CurrentFormat : SegmentInfo.FrameIdsFormat - 1;
+        store.ShreddedProperties = Shredded[Interlocked.Increment(ref _seals) % Shredded.Length];
+        store.WriteFormat = Interlocked.Increment(ref _serverSeals.GetOrCreateValue(server).Value) % 2 == 0
+            ? SegmentInfo.CurrentFormat
+            : SegmentInfo.FrameIdsFormat - 1;
         return base.CheckpointAsync(server);
     }
 

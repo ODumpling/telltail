@@ -269,7 +269,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         }
 
         var stacks = picked.Select(p => new StackValue(
-            p.Names ?? [.. p.Ids!.Select(id => byId.TryGetValue(id, out var name) ? name : names.Share($"<unknown frame {id:x16}>"))],
+            p.Names ?? [.. p.Ids!.Select(id => byId.TryGetValue(id, out var name) ? name : names.Share(UnknownFrameName(id)))],
             p.Value)).ToList();
         return new ProfileStacks(stacks, total, count);
     }
@@ -280,6 +280,16 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     /// deleted, or rewritten without some names, by hand (one that can't be read fails the read). The server logs a warning.
     /// </summary>
     public Action<int, ulong>? UnknownFrames { get; set; }
+
+    /// <summary>
+    /// The names the hot table holds of <paramref name="ids"/> (those it has): for the event migration, which looks there
+    /// for names a profile segment's lost frames file held (<see cref="LostFrameNames"/>).
+    /// </summary>
+    public async Task<IReadOnlyDictionary<ulong, string>> ReadHotFrameNamesAsync(IReadOnlyCollection<ulong> ids, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        return await ReadFrameNamesAsync(connection, $"SELECT frame_id, name FROM {ProfileSignal.FramesTable}", ids, new FrameNames(), cancellationToken);
+    }
 
     // The names of frames ids from frames (hot table and segments' frames files, in the read's snapshot), shared.
     private static async Task<Dictionary<ulong, string>> ReadFrameNamesAsync(

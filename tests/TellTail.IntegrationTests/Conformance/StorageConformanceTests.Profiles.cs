@@ -279,17 +279,27 @@ public abstract partial class StorageConformanceTests<TBackend>
         // Each name read is one string, however many stacks hold it.
         Assert.Equal(stacks.Stacks.Count + 1023, stacks.Stacks.SelectMany(s => s.Stack).Distinct(ReferenceEqualityComparer.Instance).Count());
         // The stacks read are 7 × 512 Ki characters (1 MiB each); the 41 others were never read. Each name read is a new
-        // string, made on the read's thread by the drivers' synchronous Read (their ReadAsync calls it) or GetFieldValue:
-        // ClickHouse reads every frame of each stack, embedded each distinct name once (frame ids, #280: the 1,023 names
-        // the stacks share and the 7 roots, 1.8 MB measured). The lower bound, those distinct names, catches the count
-        // losing most of the read, as when a driver moves that work off the thread; it can't see extra frames read off
-        // the thread while the names are still read on it.
-        // The upper bound, 32 MiB, is two-thirds of all 48 stacks' frames: ClickHouse's reader (BinaryReader.ReadString
-        // building each name in StringBuilder chunks) is estimated at 18.2 MiB, which leaves it 75% headroom, while a read
-        // of about 32 stacks' frames or more fails (all 48: 52.5 MB on embedded before frame ids).
+        // string, made on the read's thread by the drivers' synchronous Read (their ReadAsync calls it) or GetFieldValue.
+        // The lower bounds catch the count losing most of the read, as when a driver moves that work off the thread; they
+        // can't see extra frames read off the thread while the names are still read on it.
         const long nameBytes = 512L * sizeof(char);
         const long stackBytes = 1024L * nameBytes;
-        Assert.InRange(allocated, (stacks.Stacks.Count + 1023) * nameBytes, 32 * stackBytes - 1);
+        if (Backend is ClickHouseBackend or MigratedBackend or ShreddedEmbeddedBackend)
+        {
+            // Every frame of each stack read: ClickHouse stores names, and Shredded's first seal, which holds these top
+            // stacks, writes the format from before frame ids (stacks of names). From the 7 stacks to 32 MiB, two-thirds of
+            // all 48 stacks' frames: ClickHouse measures 19.2 MB (BinaryReader.ReadString building each name in
+            // StringBuilder chunks), 75% headroom, and Shredded 7.8 MB, while a read of about 32 stacks' frames or more
+            // fails (all 48: 52.5 MB on embedded before frame ids).
+            Assert.InRange(allocated, stacks.Stacks.Count * stackBytes, 32 * stackBytes - 1);
+        }
+        else
+        {
+            // Frame ids (#280): each distinct name read once, the 1,023 the stacks share and the 7 roots (1.05 MB). Up to
+            // 4 MiB: Embedded, Sealed, Bloom, Compacted and Archived all measure 1.78 MB, so 2.3× headroom, while reading
+            // the names once per frame (the 7 stacks' 7 MiB, as before frame ids) fails.
+            Assert.InRange(allocated, (stacks.Stacks.Count + 1023) * nameBytes, 4 * 1024 * 1024 - 1);
+        }
     }
 
     // Past the call tree's node limit a stack stops at its last node (FlameGraphTests has the probe): every backend
