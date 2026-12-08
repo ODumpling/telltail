@@ -17,7 +17,8 @@ it('a route load still in flight when the test ends does not reach the unmounted
   vi.stubGlobal('window', undefined)
   try {
     answer(signedIn())
-    await vi.waitFor(() => expect(router.state.status).toBe('idle'))
+    // The redirect to /settings/api-keys imports that page on first use; give a cold CI run time for it.
+    await vi.waitFor(() => expect(router.state.status).toBe('idle'), { timeout: 5000 })
     expect(router.state.location.pathname).toMatch(/^\/settings/)
   } finally {
     vi.unstubAllGlobals()

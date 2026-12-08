@@ -234,6 +234,20 @@ describe('Trace page', () => {
     renderApp(`/traces/${traceId}`)
 
     expect(await screen.findByRole('heading', { name: 'Trace not found' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Find this trace’s logs' })).toBeInTheDocument()
+  })
+
+  it('shows a failed reload of an empty trace as an error, not as "not found"', async () => {
+    let answer = () => Response.json({ traceId, spans: [], truncated: false })
+    stubApi(() => answer())
+    const { queryClient } = renderApp(`/traces/${traceId}`)
+    await screen.findByRole('heading', { name: 'Trace not found' })
+
+    answer = () => Response.json({ title: 'Storage unavailable', detail: 'The store is not answering.' }, { status: 503 })
+    await queryClient.refetchQueries({ queryKey: ['traces', traceId] })
+
+    expect(await screen.findByRole('heading', { name: 'Couldn’t load the trace' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Trace not found' })).not.toBeInTheDocument()
   })
 
   it('rejects a malformed id without asking the server', async () => {
