@@ -108,8 +108,9 @@ public sealed class OtlpGrpcTests(TellTailFactory factory) : IClassFixture<TellT
         var ex = await Assert.ThrowsAsync<RpcException>(() =>
             Invoker(server).AsyncUnaryCall(OtlpGrpc.ExportLogs, null, new(cancellationToken: Ct), OtlpIngestTests.Request("off")).ResponseAsync);
 
-        // Not mapped, so the path falls to the signed-in-user fallback policy (mapped, it would succeed without a key here).
-        Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+        // Not mapped, so it is a web-app path, which takes GET and HEAD only: 404 for a gRPC call (UseUnservedPaths), the same
+        // with or without a sign-in (it used to fall to the sign-in policy: Unauthenticated).
+        Assert.Equal(StatusCode.Unimplemented, ex.StatusCode);
     }
 
     /// <summary>The <c>grpc-status</c> for a raw Export call whose one message is flagged gzip-compressed.</summary>

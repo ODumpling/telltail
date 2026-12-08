@@ -64,6 +64,9 @@ try
     app.UseBrowserIngestPreflight();
     app.UseCsrfProtection();
     app.UseAuthentication();
+    // Ends requests no endpoint serves (404, 405) before authorization, so nothing after it sees them: the public key
+    // and rate-limit middleware below only act on endpoints. Move it if one of them starts handling such requests.
+    app.UseUnservedPaths();
     app.UseAuthorization();
     app.UsePublicApiKeys();
     app.UseRateLimiter();
