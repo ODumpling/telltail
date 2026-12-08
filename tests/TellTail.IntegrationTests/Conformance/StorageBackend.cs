@@ -286,7 +286,8 @@ public sealed class BloomEmbeddedBackend : EmbeddedBackend
 
 /// <summary>
 /// Embedded DuckDB with every batch sealed, the seals shredding all, none, one, then two properties in turn: queries read
-/// segments with typed columns, without, and with different ones at once.
+/// segments with typed columns, without, and with different ones at once. Every other seal writes the format from before
+/// profile frame ids (stacks of names), so profile reads mix both.
 /// </summary>
 public sealed class ShreddedEmbeddedBackend : EmbeddedBackend
 {
@@ -295,7 +296,10 @@ public sealed class ShreddedEmbeddedBackend : EmbeddedBackend
 
     public override Task CheckpointAsync(TellTailFactory server)
     {
-        server.Services.GetRequiredService<DuckDbEventStore>().ShreddedProperties = Shredded[Interlocked.Increment(ref _seals) % Shredded.Length];
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var seal = Interlocked.Increment(ref _seals);
+        store.ShreddedProperties = Shredded[seal % Shredded.Length];
+        store.WriteFormat = seal % 2 == 0 ? SegmentInfo.CurrentFormat : SegmentInfo.FrameIdsFormat - 1;
         return base.CheckpointAsync(server);
     }
 
@@ -304,14 +308,25 @@ public sealed class ShreddedEmbeddedBackend : EmbeddedBackend
 
 /// <summary>
 /// Embedded DuckDB with every batch sealed, then compacted as if days had passed: reads come from merged segments (the
-/// data sets span days, so several), each written through the same rewrite path compaction uses.
+/// data sets span days, so several), each written through the same rewrite path compaction uses. Every other seal writes
+/// the format from before profile frame ids, so merges turn stacks of names into frame ids beside ones already so.
 /// </summary>
 public sealed class CompactedEmbeddedBackend : EmbeddedBackend
 {
+    private int _seals;
+
+    public override Task CheckpointAsync(TellTailFactory server)
+    {
+        server.Services.GetRequiredService<DuckDbEventStore>().WriteFormat =
+            Interlocked.Increment(ref _seals) % 2 == 0 ? SegmentInfo.CurrentFormat : SegmentInfo.FrameIdsFormat - 1;
+        return base.CheckpointAsync(server);
+    }
+
     protected override async Task FinishAsync(Dataset dataset)
     {
         await CheckpointAsync(dataset.Server);
         var store = dataset.Server.Services.GetRequiredService<DuckDbEventStore>();
+        store.WriteFormat = SegmentInfo.CurrentFormat;
         var before = await store.ListSegmentsAsync(TestContext.Current.CancellationToken);
         var result = await store.CompactAsync(
             Core.Storage.RetentionPolicy.KeepForever, DateTimeOffset.UtcNow.AddYears(50), long.MaxValue, TestContext.Current.CancellationToken);
