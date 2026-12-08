@@ -5,6 +5,7 @@ import type { Role } from '@/lib/api'
 import { createQueryClient } from '@/lib/query-client'
 import { searchSerialization } from '@/lib/search'
 import { routeTree } from '@/routeTree.gen'
+import { trackRenderedRouter } from './rendered-routers'
 
 /** Renders the full app (router + query client) at the given path; returns the router too, to check where it went. */
 export function renderApp(path = '/') {
@@ -15,6 +16,7 @@ export function renderApp(path = '/') {
     history: createMemoryHistory({ initialEntries: [path] }),
     ...searchSerialization,
   })
+  trackRenderedRouter(router)
   return {
     router,
     queryClient,

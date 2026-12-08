@@ -228,6 +228,14 @@ describe('Trace page', () => {
     expect(screen.getByRole('link', { name: 'Find this trace’s logs' })).toBeInTheDocument()
   })
 
+  it('says the same for a trace with no spans instead of failing to draw it', async () => {
+    stubApi(() => Response.json({ traceId, spans: [], truncated: false }))
+
+    renderApp(`/traces/${traceId}`)
+
+    expect(await screen.findByRole('heading', { name: 'Trace not found' })).toBeInTheDocument()
+  })
+
   it('rejects a malformed id without asking the server', async () => {
     const fetchMock = stubApi(() => Response.json({}))
 

@@ -1,12 +1,14 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterEach, vi } from 'vitest'
+import { detachRenderedRouters } from './rendered-routers'
 
 // jsdom lacks scrollTo; the router calls it on navigation.
 window.scrollTo = () => {}
 
 afterEach(() => {
   cleanup()
+  detachRenderedRouters()
   vi.unstubAllGlobals()
 })
 

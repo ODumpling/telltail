@@ -44,7 +44,8 @@ export function TracePage({ traceId }: { traceId: string }) {
   const { data, error, isPending } = useQuery({ ...traceQuery(traceId), enabled: valid })
 
   if (!valid) return <Message title="Not a trace id" text="A trace id is 32 hexadecimal digits." />
-  if (error instanceof NotFoundError)
+  // The server answers 404 for a trace with no spans; an empty list (e.g. retention between two reads) is the same thing.
+  if (error instanceof NotFoundError || data?.spans.length === 0)
     return (
       <Message
         title="Trace not found"
