@@ -1431,13 +1431,20 @@ public sealed class EnrichmentTests : IDisposable
         public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
     }
 
-    /// <summary>A clock whose time and timestamps (elapsed time) are both moved on by <see cref="Offset"/>.</summary>
+    /// <summary>
+    /// A stopped clock whose time and timestamps (elapsed time) move only when <see cref="Offset"/> does, so a pause on a
+    /// busy machine can't carry a test past a deadline it checks.
+    /// </summary>
     private sealed class SteppedTime : TimeProvider
     {
+        private readonly DateTimeOffset _start = System.GetUtcNow();
+
         public TimeSpan Offset { get; set; }
 
-        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
+        public override DateTimeOffset GetUtcNow() => _start + Offset;
 
-        public override long GetTimestamp() => System.GetTimestamp() + (long)(Offset.TotalSeconds * TimestampFrequency);
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Offset.Ticks;
     }
 }

@@ -46,10 +46,10 @@ public sealed partial class UserAgents : IUserAgentParser
     /// <summary>The longest one pattern may take on a string (ua-parser's patterns backtrack).</summary>
     public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(50);
 
-    /// <summary>How long a string that failed to parse parses as nothing before it is first tried again.</summary>
+    /// <summary>How long a string that failed to parse waits (parsing as its last parse did) before it is first tried again.</summary>
     public static readonly TimeSpan FirstRetryAfter = TimeSpan.FromSeconds(5);
 
-    /// <summary>The longest a string that keeps failing parses as nothing before it is tried again.</summary>
+    /// <summary>The longest a string that keeps failing waits (parsing as its last parse did) before it is tried again.</summary>
     public static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(1);
 
     /// <summary>How many failed strings are remembered (to skip them until they are tried again).</summary>
@@ -83,7 +83,9 @@ public sealed partial class UserAgents : IUserAgentParser
     private readonly LruCache<string, UserAgentInfo> _cache = new(CacheSize);
     private readonly LruCache<string, Failure> _failed = new(FailureCacheSize);
     private readonly ConcurrentDictionary<string, Lazy<UserAgentInfo>> _parsing = new(StringComparer.Ordinal);
-    private int _warned;
+    // Each warning is logged once: one kind firing first mustn't silence the other.
+    private int _warnedFailed;
+    private int _warnedSlow;
 
     public UserAgents(ILogger<UserAgents> logger, TimeProvider time)
         : this(logger, time, null)
@@ -140,17 +142,18 @@ public sealed partial class UserAgents : IUserAgentParser
     }
 
     /// <summary>
-    /// How long a string that failed <paramref name="failures"/> times in a row parses as nothing: <see cref="FirstRetryAfter"/>,
-    /// doubled for each further failure, at most <see cref="MaxRetryAfter"/>.
+    /// How long a string that failed <paramref name="failures"/> times in a row waits before it is tried again:
+    /// <see cref="FirstRetryAfter"/>, doubled for each further failure, at most <see cref="MaxRetryAfter"/>.
     /// </summary>
     internal static TimeSpan RetryAfter(int failures) =>
         TimeSpan.FromTicks(Math.Min(MaxRetryAfter.Ticks, FirstRetryAfter.Ticks << Math.Clamp(failures - 1, 0, 16)));
 
-    // Whether the string failed and isn't to be tried again yet (failure: its record, if it has one).
+    // Whether the string failed and isn't to be tried again yet (failure: its record, if it has one). Measured as elapsed
+    // time, so the wall clock being set back can't stretch the wait.
     private bool Waiting(string userAgent, [NotNullWhen(true)] out Failure? failure)
     {
         failure = _failed.TryGet(userAgent, out var found) ? found : null;
-        return failure is { } f && _time.GetUtcNow() < f.RetryAt;
+        return failure is { } f && _time.GetElapsedTime(f.FailedAt) < f.Wait;
     }
 
     private UserAgentInfo ParseOnce(string userAgent)
@@ -181,7 +184,7 @@ public sealed partial class UserAgents : IUserAgentParser
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (Interlocked.Exchange(ref _warned, 1) == 0)
+            if (Interlocked.Exchange(ref _warnedFailed, 1) == 0)
             {
                 LogFailed(ex.GetType().Name);
             }
@@ -195,7 +198,7 @@ public sealed partial class UserAgents : IUserAgentParser
             // A pattern may have given up on the part it left unknown: what it found is used, until the string is tried
             // again too, but not kept. Logged only when it happens to a string twice in a row: a single slow parse is
             // often a pause (a collection, the patterns' compilation), and the string is read again within seconds.
-            if (Failed(userAgent, failure, info) >= 2 && Interlocked.Exchange(ref _warned, 1) == 0)
+            if (Failed(userAgent, failure, info) >= 2 && Interlocked.Exchange(ref _warnedSlow, 1) == 0)
             {
                 LogMayHaveTimedOut(_matchTimeout.TotalMilliseconds);
             }
@@ -216,11 +219,12 @@ public sealed partial class UserAgents : IUserAgentParser
     private int Failed(string userAgent, Failure? failure, UserAgentInfo fallback)
     {
         var failures = (failure?.Count ?? 0) + 1;
-        _failed.Set(userAgent, new Failure(_time.GetUtcNow() + RetryAfter(failures), failures, fallback));
+        _failed.Set(userAgent, new Failure(_time.GetTimestamp(), RetryAfter(failures), failures, fallback));
         return failures;
     }
 
-    // Browser, system and device all recognized: no pattern can have given up partway.
+    // Browser, system and device all recognized, so the parse is kept (a part may still come from a broader pattern than
+    // one that gave up: see the remarks).
     private static bool AllRecognized(ClientInfo client) =>
         Known(client.Browser?.Family) is not null && Known(client.OS?.Family) is not null && Known(client.Device?.Family) is not null;
 
@@ -300,6 +304,8 @@ public sealed partial class UserAgents : IUserAgentParser
     /// <summary>
     /// A Fire TV model in the device part (in parentheses): a word of its own, AFT and upper-case letters or digits
     /// (<c>; AFTMM Build/</c>), wherever it is (not only where <c>aft</c> first appears, as in <c>Minecraft/1.0 (...; AFTKA)</c>).
+    /// Its time limit is fixed (tests can't raise it, unlike <see cref="MatchTimeout"/>): it runs in linear time, in
+    /// microseconds on a 1,024-character string, and a timeout is a failure like the parse's own (see the remarks).
     /// </summary>
     [GeneratedRegex(@"\([^()]*\bAFT[A-Z0-9]+\b", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 100)]
     private static partial Regex FireTvModel();
@@ -321,10 +327,11 @@ public sealed partial class UserAgents : IUserAgentParser
     private partial void LogMayHaveTimedOut(double limitMs);
 
     /// <summary>
-    /// A string that failed to parse <see cref="Count"/> times in a row, not parsed again until <see cref="RetryAt"/>;
-    /// meanwhile it parses as <see cref="Fallback"/> (what its last parse recognized, or nothing after a throw).
+    /// A string that failed to parse <see cref="Count"/> times in a row, last at <see cref="FailedAt"/> (a
+    /// <see cref="TimeProvider.GetTimestamp"/>), not parsed again until <see cref="Wait"/> has passed; meanwhile it parses
+    /// as <see cref="Fallback"/> (what its last parse recognized, or nothing after a throw).
     /// </summary>
-    private readonly record struct Failure(DateTimeOffset RetryAt, int Count, UserAgentInfo Fallback);
+    private readonly record struct Failure(long FailedAt, TimeSpan Wait, int Count, UserAgentInfo Fallback);
 }
 
 /// <summary>

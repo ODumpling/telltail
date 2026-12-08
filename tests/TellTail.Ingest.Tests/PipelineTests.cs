@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Core.Pipelines;
@@ -535,33 +534,18 @@ public sealed class PipelineTests
     [Fact]
     public void An_extract_pattern_runs_within_the_services_match_timeout()
     {
-        // A long text the pattern reads to its end (a fresh regex builds its states as it goes, so each run is slow).
-        var text = string.Concat(Enumerable.Range(0, PipelineCompiler.MaxExtractInput / 8).Select(i => $"a{i % 1000:000}b-c "));
-        var extract = new ExtractProcessor { Pattern = @"(?<word>(?:[a-z]\d+[a-z]-[a-z]\s)+)!" };
+        // Checked on the compiled pattern, not by running it: a real run times out only if the limit's coarse clock ticks
+        // during it, which made this check slow and timing-dependent. How a timeout is reported is
+        // A_pattern_that_times_out_is_counted's.
+        var extract = new ExtractProcessor { Pattern = @"(?<word>\w+)" };
 
-        string? Error(PipelineServices services)
-        {
-            var state = new PipelineEvent(Plain(text));
-            new CompiledPipeline("global", [new CompiledProcessor(0, "extract", PipelineCompiler.Compile(extract, services: services), null, false)])
-                .Run(state);
-            return state.Event.Attributes.TryGetValue(Pipeline.ErrorAttribute, out var error) ? error.GetString() : null;
-        }
+        TimeSpan Limit(PipelineServices? services) =>
+            Assert.IsType<ExtractStep>(PipelineCompiler.Compile(extract, services: services)).MatchTimeout;
 
-        // The limit is checked against a coarse clock, so a run times out once that clock ticks during it.
-        var tiny = new PipelineServices(matchTimeout: TimeSpan.FromTicks(1));
-        var started = Stopwatch.GetTimestamp();
-        string? timedOut;
-        do
-        {
-            timedOut = Error(tiny);
-        }
-        while (timedOut != "global[0] extract: the pattern took too long" && Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(20));
-
-        Assert.Equal("global[0] extract: the pattern took too long", timedOut);
-        for (var i = 0; i < 5; i++)
-        {
-            Assert.Equal("global[0] extract: the pattern didn't match", Error(Generous));
-        }
+        Assert.Equal(PipelineCompiler.MatchTimeout, Limit(null));
+        Assert.Equal(PipelineCompiler.MatchTimeout, Limit(PipelineServices.None));
+        Assert.Equal(TimeSpan.FromSeconds(30), Limit(new PipelineServices(matchTimeout: TimeSpan.FromSeconds(30))));
+        Assert.Equal(TimeSpan.FromTicks(1), Limit(new PipelineServices(matchTimeout: TimeSpan.FromTicks(1))));
     }
 
     private sealed class ThrowingStep : ProcessorStep

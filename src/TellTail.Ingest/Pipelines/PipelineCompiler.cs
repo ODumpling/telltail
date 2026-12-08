@@ -494,6 +494,9 @@ public abstract class ProcessorStep
 
 internal sealed class ExtractStep(string field, Regex regex, (string Group, string Field, bool Number)[] captures) : ProcessorStep
 {
+    /// <summary>The pattern's time limit (<see cref="PipelineServices.MatchTimeout"/>).</summary>
+    internal TimeSpan MatchTimeout => regex.MatchTimeout;
+
     public override string? Apply(PipelineEvent e, out bool applied)
     {
         applied = false;
