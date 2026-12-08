@@ -78,6 +78,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- A request no endpoint serves gets the same answer signed in or not, instead of `401` for anonymous clients: `OPTIONS` (CORS preflights included), `POST` and other methods to a web-app path such as `/events` are `405` with `Allow: GET, HEAD` (`404` for some two-segment paths), and a missing file such as `/app.js` is `404`.
 - An ingest request with more records than `Ingest:QueueCapacity` is refused before its records are built, as profiles already were. This covers OTLP logs, traces and metrics over HTTP and gRPC, CLEF at `/ingest/clef` and `/api/events/raw`, and JSON at `/api/ingest/json`. The refusal is `413` (gRPC `RESOURCE_EXHAUSTED`), keeps the CORS headers for a public key, and stores none of the request.
   - OTLP logs, traces and metrics are counted on their encoded bytes, before they are parsed (profiles, as before, stop at the first sample past the limit while they are converted).
   - A protobuf OTLP request is read through on its bytes before it is parsed, with or without a limit: one that doesn't read as the message (a field of wire type 6 or 7 included) is `400` (gRPC `INVALID_ARGUMENT`, whose detail now starts "Malformed OTLP protobuf payload:" as over HTTP), and unknown groups nested 100 deep, which parsed before, are refused too.

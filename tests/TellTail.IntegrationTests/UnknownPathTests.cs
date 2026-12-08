@@ -101,6 +101,58 @@ public sealed class UnknownPathTests : IAsyncDisposable
         Assert.Equal("POST", Header(response, "Access-Control-Allow-Methods"));
     }
 
+
+
+    public static TheoryData<string> WebAppPaths => ["/", "/events", "/foo/bar", "/a/b/c", "/missing.js"];
+
+    [Theory]
+    [MemberData(nameof(WebAppPaths))]
+    public async Task Web_app_paths_answer_anonymous_clients_as_signed_in_ones(string path)
+    {
+        // No endpoint takes these (the web app serves GET and HEAD), so they fell to the sign-in policy: 401.
+        var anonymous = _server.CreateClient();
+        foreach (var (kind, method, preflight) in new[]
+        {
+            ("GET", HttpMethod.Get, false),
+            ("HEAD", HttpMethod.Head, false),
+            ("OPTIONS", HttpMethod.Options, false),
+            ("preflight", HttpMethod.Options, true),
+            ("POST", HttpMethod.Post, false),
+            ("DELETE", HttpMethod.Delete, false),
+        })
+        {
+            HttpRequestMessage Request() => preflight ? Preflight(path, "POST") : new HttpRequestMessage(method, path);
+            var signedIn = await _admin.SendAsync(Request(), Ct);
+            var response = await anonymous.SendAsync(Request(), Ct);
+            Assert.True(response.StatusCode == signedIn.StatusCode, $"{kind} {path}: {(int)response.StatusCode}, signed in {(int)signedIn.StatusCode}");
+            Assert.NotEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.Empty(response.Headers.WwwAuthenticate);
+            Assert.Null(Header(response, "Access-Control-Allow-Origin"));
+
+            var expected = (kind, path) switch
+            {
+                ("GET" or "HEAD", "/missing.js") => HttpStatusCode.NotFound,
+                ("GET" or "HEAD", _) => HttpStatusCode.OK,
+                // Two segments: gRPC's catch-all for unknown methods is a candidate, so routing finds no endpoint.
+                (_, "/foo/bar") => HttpStatusCode.NotFound,
+                _ => HttpStatusCode.MethodNotAllowed,
+            };
+            Assert.True(response.StatusCode == expected, $"{kind} {path}: {(int)response.StatusCode}, expected {(int)expected}");
+            if (expected == HttpStatusCode.MethodNotAllowed)
+            {
+                Assert.Equal(["GET", "HEAD"], response.Content.Headers.Allow);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Api_endpoints_still_need_a_sign_in()
+    {
+        var anonymous = _server.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/dashboards", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsJsonAsync("/api/dashboards", new { title = "x" }, Ct)).StatusCode);
+    }
+
     private static async Task AssertNotFound(TellTailFactory server, HttpClient admin, string path, string token)
     {
         var anonymous = server.CreateClient();

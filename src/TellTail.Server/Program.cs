@@ -64,6 +64,7 @@ try
     app.UseBrowserIngestPreflight();
     app.UseCsrfProtection();
     app.UseAuthentication();
+    app.UseUnservedPaths();
     app.UseAuthorization();
     app.UsePublicApiKeys();
     app.UseRateLimiter();

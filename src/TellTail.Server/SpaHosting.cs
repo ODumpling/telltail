@@ -7,6 +7,10 @@ namespace TellTail.Server;
 /// </summary>
 public static class SpaHosting
 {
+    // Routing's endpoint for a path whose endpoints don't take the request's method (HttpMethodMatcherPolicy); it
+    // answers 405 with Allow and carries no metadata.
+    private const string MethodNotAllowedEndpoint = "405 HTTP Method Not Supported";
+
     /// <summary>Static files; call before authorization so assets never need a sign-in.</summary>
     public static WebApplication UseSpaFiles(this WebApplication app)
     {
@@ -14,6 +18,36 @@ public static class SpaHosting
         app.UseStaticFiles();
         return app;
     }
+
+    /// <summary>
+    /// Answers requests no endpoint serves the same for everyone, before authorization: 404 when nothing matched (a
+    /// missing file such as <c>/app.js</c>), and routing's 405 for a method the web app doesn't take (it serves
+    /// <c>GET</c> and <c>HEAD</c>), <c>OPTIONS</c> and CORS preflights included. Without an endpoint policy they fell to
+    /// the sign-in fallback policy, and anonymous clients got 401.
+    /// </summary>
+    /// <remarks>
+    /// Unknown <c>/api</c>, <c>/health</c>, <c>/hubs</c>, <c>/ingest</c> and OTLP paths never get here: their 404
+    /// fallbacks (<see cref="MapSpa"/>) take every method.
+    /// </remarks>
+    public static WebApplication UseUnservedPaths(this WebApplication app)
+    {
+        app.Use((context, next) =>
+        {
+            var endpoint = context.GetEndpoint();
+            if (endpoint is null)
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return Task.CompletedTask;
+            }
+
+            return IsMethodNotAllowed(endpoint) ? endpoint.RequestDelegate!(context) : next(context);
+        });
+        return app;
+    }
+
+    internal static bool IsMethodNotAllowed(Endpoint endpoint) =>
+        endpoint is not RouteEndpoint && endpoint.RequestDelegate is not null && endpoint.Metadata.Count == 0
+        && endpoint.DisplayName == MethodNotAllowedEndpoint;
 
     public static WebApplication MapSpa(this WebApplication app)
     {
