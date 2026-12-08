@@ -1,5 +1,5 @@
 {
-  "description": "Drilldown golden cases, shared by the web tests (drillDown writes each row's filter, bounds, dropped and approximate keys from the result's columns and drilldown) and the integration tests (each query, over from/to, gives these columns, drilldown and rows, and each row's filter, over its bounds or else from/to, lists through /api/events exactly the row's events, by message; with dropped or approximate keys, at least them: exactly `lists`). Event k is at `to`, outside the range; g and h start buckets.",
+  "description": "Drilldown golden cases, shared by the web tests (drillDown writes each row's filter, bounds, dropped and approximate keys from the result's columns and drilldown, and a case's uncounted count(P) columns, whose drilldowns list the group's events without P too) and the integration tests (each query, over from/to, gives these columns, drilldown and rows, and each row's filter, over its bounds or else from/to, lists through /api/events exactly the row's events, by message; with dropped or approximate keys, at least them: exactly `lists`). Event k is at `to`, outside the range; g and h start buckets.",
   "events": [
     { "timestamp": "2026-12-03T10:01:00Z", "level": "Error", "service": "api", "message": "a", "Status": 500, "Route": "/a", "Elapsed": 120, "Name": "O'Brien" },
     { "timestamp": "2026-12-03T10:02:00Z", "level": "Error", "service": "api", "message": "b", "Status": "500", "Route": "/a", "Elapsed": 340, "Retry": true },
@@ -24,6 +24,21 @@
         { "values": [null, 5], "filter": "@Service = null", "events": ["d", "g", "h", "i", "j"] },
         { "values": ["web", 3], "filter": "@Service = 'web'", "events": ["c", "e", "f"] },
         { "values": ["api", 2], "filter": "@Service = 'api'", "events": ["a", "b"] }
+      ]
+    },
+    {
+      "query": "select count(*), count(Elapsed) group by @Service",
+      "columns": [
+        { "name": "@Service", "type": "string", "kind": "group" },
+        { "name": "count(*)", "type": "number", "kind": "aggregate" },
+        { "name": "count(Elapsed)", "type": "number", "kind": "aggregate" }
+      ],
+      "drilldown": { "where": null, "keys": ["@Service", null, null], "bucket": null },
+      "uncounted": ["count(Elapsed)"],
+      "rows": [
+        { "values": [null, 5, 1], "filter": "@Service = null", "events": ["d", "g", "h", "i", "j"] },
+        { "values": ["web", 3, 1], "filter": "@Service = 'web'", "events": ["c", "e", "f"] },
+        { "values": ["api", 2, 2], "filter": "@Service = 'api'", "events": ["a", "b"] }
       ]
     },
     {

@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { AggregateQueryResult } from '@/lib/api'
-import { parseJson } from '@/lib/json'
+import { keepsExactIntegers, parseJson } from '@/lib/json'
 import {
   checkNumbers,
   compactOptions,
   cssColor,
   gaugeScale,
   isAdditive,
+  mapRowIndex,
   mapRows,
   maxHeatmapCells,
   niceCeiling,
@@ -135,6 +136,17 @@ describe('toHeatmap', () => {
     expect((toHeatmap(big) as Heatmap).buckets.map((b) => b.label)).toEqual(['5', '9007199254740993', '12345678901234567890'])
   })
 
+  // Opus r5: their doubles are equal, so they kept the result's order (which differs between stores).
+  it.skipIf(!keepsExactIntegers)('orders integers whose doubles are equal by their digits, in either order given', () => {
+    const t = '2026-12-03T10:00:00+00:00'
+    const rows = [`["${t}", 18446744073709551616, 1]`, `["${t}", 18446744073709551615, 1]`, `["${t}", 9007199254740993, 1]`, `["${t}", 9007199254740992, 1]`]
+    const expected = ['9007199254740992', '9007199254740993', '18446744073709551615', '18446744073709551616']
+    for (const order of [rows, [...rows].reverse()]) {
+      const big = { ...latency, rows: parseJson<unknown[][]>(`[${order.join(', ')}]`) }
+      expect((toHeatmap(big) as Heatmap).buckets.map((b) => b.label)).toEqual(expected)
+    }
+  })
+
   it('needs time and exactly one other key', () => {
     expect(toHeatmap(byService())).toBeNull()
     expect(toHeatmap({ ...latency, truncated: true })).toBeNull()
@@ -225,6 +237,43 @@ describe('toMapData', () => {
       truncated: false,
     }
     expect(mapRows(byPoint, { lat: 1, lon: 2 })).toEqual([[1, 2, 5]])
+  })
+
+  // Opus r5: each place filtered every row, so a map of 10,000 points read 10^8 rows (7 s) to work out its links.
+  it('reads a map result’s rows once for all its places, and finds each place’s as the filter did', () => {
+    const n = 10_000
+    // String coordinates, as JSON group keys come; a country column first, which a points map doesn't use.
+    const rows = Array.from({ length: n }, (_, i) => [String((i % 180) - 90), String(i / 100), i + 1])
+    let reads = 0
+    const counting = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++
+        return Reflect.get(target, key, receiver)
+      },
+    })
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: 'lat', type: 'json', kind: 'group' },
+        { name: 'lon', type: 'json', kind: 'group' },
+        { name: 'sum(x)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: counting,
+      truncated: false,
+    }
+    const at = mapRowIndex(result)
+    const found = rows.filter((row, i) => at({ lat: (i % 180) - 90, lon: i / 100 }).length === 1 && at({ lat: (i % 180) - 90, lon: i / 100 })[0] === row)
+    expect(found).toHaveLength(n)
+    // Each row once to index it, and once more for each lookup that returns it (twice per place here).
+    expect(reads).toBe(3 * n)
+    // -0 is 0, as the filter compared them; a place of several rows has them in the result's order.
+    const twice: AggregateQueryResult = { ...result, rows: [[0, 1, 2], ['-0', '1', 3]] }
+    expect(mapRowIndex(twice)({ lat: -0, lon: 1 })).toEqual([[0, 1, 2], ['-0', '1', 3]])
+    const countries: AggregateQueryResult = {
+      columns: [{ name: 'country', type: 'json', kind: 'group' }, result.columns[2]],
+      rows: [['us', 1], ['FR', 2], ['US ', 3]],
+      truncated: false,
+    }
+    expect(mapRowIndex(countries)({ keys: ['US', 'FR', 'US'] })).toEqual([['us', 1], ['FR', 2], ['US ', 3]])
   })
 
   it('needs a location key', () => {

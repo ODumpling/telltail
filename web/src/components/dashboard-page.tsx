@@ -81,7 +81,7 @@ import {
   toCategories,
   toHeatmap,
   compactOptions,
-  mapRows,
+  mapRowIndex,
   toMapData,
   visualizationLabels,
   type Categories,
@@ -490,6 +490,8 @@ const GeoMap = lazy(() => import('@/components/geo-map'))
 function groupDrills(result: AggregateQueryResult, shaped: Shaped, drill: Drill) {
   const timeIndex = result.columns.findIndex((c) => c.type === 'time')
   const keyIndex = result.columns.findIndex((c, i) => c.kind === 'group' && i !== timeIndex)
+  // A map's rows, read once into lookups on its first place (a map works out every place's link).
+  let rowsAt: ReturnType<typeof mapRowIndex> | undefined
   return {
     point: shaped?.kind === 'chart' ? pickPoint(result, shaped.series, drill) : undefined,
     cell: (time: number, bucket: HeatmapBucket): DrillLink | null => {
@@ -499,7 +501,8 @@ function groupDrills(result: AggregateQueryResult, shaped: Shaped, drill: Drill)
       return drill(values, bucket.label)
     },
     place: (place: MapPlace): DrillLink | 'several' | null => {
-      const rows = mapRows(result, place)
+      rowsAt ??= mapRowIndex(result)
+      const rows = rowsAt(place)
       return rows.length > 1 ? 'several' : rows.length === 1 ? drill(rows[0]) : null
     },
   }
@@ -599,7 +602,14 @@ function PanelResult({
           </p>
         }
       >
-        <GeoMap data={shaped.data} options={panel.options} label={label} id={summaryId} drill={drills?.place} />
+        <GeoMap
+          data={shaped.data}
+          options={panel.options}
+          label={label}
+          id={summaryId}
+          drill={drills?.place}
+          metric={result.drilldown?.metric != null}
+        />
       </Suspense>
     )
   const note = panel.visualization === 'table' ? '' : fallbackNote(panel.visualization, result)

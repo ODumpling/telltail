@@ -268,11 +268,12 @@ public abstract partial class StorageConformanceTests<TBackend>
             var opened = await DrilldownQueryAsync(data, new { query = "metric max(drill.future) where host = 'a' group by host", from = start, to = end });
             Assert.Equal("[[\"a\",2]]", opened.GetProperty("rows").GetRawText());
 
-            // By the hour: no bucket after now.
+            // By the hour: no bucket after the instant that query ran (its own end, not the one above).
             var hourly = await DrilldownQueryAsync(data, new { query = "metric max(drill.future) group by time(1h), host", from = start });
+            var hourlyEnd = hourly.GetProperty("drilldown").GetProperty("to").GetDateTimeOffset();
             Assert.All(hourly.GetProperty("rows").EnumerateArray(), row =>
             {
-                Assert.True(row[0].GetDateTimeOffset() < end, row.GetRawText());
+                Assert.True(row[0].GetDateTimeOffset() < hourlyEnd, row.GetRawText());
                 Assert.True(row[2].GetDouble() <= 2, row.GetRawText());
             });
         }

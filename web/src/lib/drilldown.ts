@@ -1,7 +1,7 @@
 import type { AggregateQueryResult } from '@/lib/api'
 import { isRawJson } from '@/lib/json'
 import { literal } from '@/lib/property-filter'
-import { earlierInstant, laterInstant } from '@/lib/time-range'
+import { compareInstants, earlierInstant, laterInstant } from '@/lib/time-range'
 
 /** Longest query the server takes (`TqlParser.MaxLength`): a longer drilldown couldn't be opened. */
 export const maxQueryLength = 4096
@@ -14,6 +14,9 @@ export const maxQueryLength = 4096
  * `approximate`: the keys whose value is an integer too large to tell from its neighbours (see {@link isApproximate}),
  * so the filter may take in adjacent values' groups too. `readsNow` (left out when none): the group keys left out because
  * they use a computed field defined with now(), which would be read again when opened, so it is wider than the group too.
+ * `uncounted` (left out when none): an event query's `count(P)` columns. The drilldown lists the group's events, its
+ * members, so those without a value for P too, which the count leaves out (as `count(distinct P)` and the other
+ * aggregates of a property skip them; decision 51).
  */
 export type DrillDown = {
   kind: 'events' | 'metrics'
@@ -23,6 +26,7 @@ export type DrillDown = {
   dropped: string[]
   approximate: string[]
   readsNow?: string[]
+  uncounted?: string[]
 }
 
 /** 2^53, 2^63 and 2^64: where doubles stop holding every integer, and the bounds of the integers stores keep exact. */
@@ -84,10 +88,12 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
       if (column.type !== 'number' && isApproximate(value)) approximate.push(column.name)
     }
   })
+  // A count of a property's values (not count(*) or count(distinct ...)): its events without one are listed, not counted.
+  const uncounted = metric ? [] : result.columns.filter((c) => c.kind === 'aggregate' && /^count\((?!\*\)|distinct )/i.test(c.name)).map((c) => c.name)
   const filter = conditions.join(' and ')
   const query = metric ? `${spec.metric}${filter ? ` where ${filter}` : ''}${spec.groupBy ? ` group by ${spec.groupBy}` : ''}` : filter || undefined
   if (query && query.length > maxQueryLength) return null
-  return { kind: metric ? 'metrics' : 'events', query, ...bucket, dropped, approximate, ...(readsNow.length > 0 && { readsNow }) }
+  return { kind: metric ? 'metrics' : 'events', query, ...bucket, dropped, approximate, ...(readsNow.length > 0 && { readsNow }), ...(uncounted.length > 0 && { uncounted }) }
 }
 
 /**
@@ -110,12 +116,14 @@ function bucketBounds(start: unknown, width: number | null | undefined, { from, 
   if (!width || !Number.isFinite(begin)) return undefined
   const low = laterInstant(begin, from)
   const high = earlierInstant(begin + width, to)
-  return { from: low, to: Date.parse(high) < Date.parse(low) ? low : high }
+  // Compared exactly: a start finer than a millisecond past the bucket's end is after it, not equal.
+  return { from: low, to: compareInstants(high, low) < 0 ? low : high }
 }
 
 /**
  * What a drilldown's events are wider than its group by, for a tooltip: the keys it can't narrow by, and those it
- * narrows only roughly; undefined when it is exactly the group.
+ * narrows only roughly; and wider than what a `count(P)` counted (its events without P); undefined when it is exactly
+ * the group, and only that.
  */
 export function drillNote(drill: DrillDown): string | undefined {
   const notes = [
@@ -126,6 +134,7 @@ export function drillNote(drill: DrillDown): string | undefined {
       ? [`not narrowed by ${drill.readsNow.join(', ')}: ${drill.readsNow.length === 1 ? 'it uses' : 'they use'} now(), which would be read again, not as the query ran`]
       : []),
     ...(drill.approximate.length > 0 ? [`${drill.approximate.join(', ')} may include adjacent values: integers this large can’t be told apart`] : []),
+    ...(drill.uncounted?.length ? [`lists the group’s events without a value too, which ${drill.uncounted.join(' and ')} doesn’t count`] : []),
   ]
   return notes.length === 0 ? undefined : notes.join('; ')
 }

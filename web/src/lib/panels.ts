@@ -171,7 +171,7 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
 
   const times = bucketTimes(result, timeIndex, result.rows.map((row) => Date.parse(String(row[timeIndex]))))
   const sorted = [...buckets.values()].sort((a, b) => {
-    if (a.number !== null && b.number !== null) return a.number - b.number
+    if (a.number !== null && b.number !== null) return a.number - b.number || exactOrder(a.value, b.value)
     if (a.number !== null || b.number !== null) return a.number !== null ? -1 : 1
     if (a.key === 'null' || b.key === 'null') return a.key === 'null' ? 1 : -1
     return a.label.localeCompare(b.label)
@@ -181,6 +181,20 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
   const cells = sorted.map((b) => times.map((t) => values.get(b.key)?.get(t) ?? empty))
   const max = Math.max(0, ...cells.flat().map((v) => v ?? 0))
   return { times, buckets: sorted, cells, max, aggregate: result.columns[aggregate].name, bucket: result.columns[keyIndex].name }
+}
+
+// An integer exactly, kept as its digits or a double that is one; null otherwise.
+const exactInteger = (value: unknown) =>
+  isRawJson(value) ? BigInt(value.rawJSON) : typeof value === 'number' && Number.isInteger(value) ? BigInt(value) : null
+
+/**
+ * Two heatmap keys whose doubles are equal (2^64 - 1 kept as its digits, and 2^64), ordered by their exact values
+ * where both are integers (Opus r5), so their rows don't swap with the order the result gave them in; else a tie.
+ */
+function exactOrder(a: unknown, b: unknown) {
+  const x = exactInteger(a)
+  const y = exactInteger(b)
+  return x === null || y === null || x === y ? 0 : x < y ? -1 : 1
 }
 
 export type MapPoint = { lat: number; lon: number; value: number }
@@ -246,23 +260,53 @@ export const countryKey = (value: string) => value.trim().toUpperCase()
 /**
  * The rows of a map's result behind a place: a country's (whose key, by `countryKey`, is one of `keys`) or a point's
  * (at `lat`, `lon`), as `toMapData` reads them: not the rows it leaves off the map (a value that isn't a finite
- * number, or for a point, not above 0).
+ * number, or for a point, not above 0). For many places, {@link mapRowIndex}.
  */
-export function mapRows(result: AggregateQueryResult, place: { keys: string[] } | { lat: number; lon: number }): unknown[][] {
+export function mapRows(result: AggregateQueryResult, place: MapPlaceKey): unknown[][] {
+  return mapRowIndex(result)(place)
+}
+
+type MapPlaceKey = { keys: string[] } | { lat: number; lon: number }
+
+/**
+ * {@link mapRows} for every place of a result: the rows are read once, into maps by country key and by point, so a
+ * map of 10,000 points doesn't read 10,000 rows for each (Opus r5: 7 s on the main thread). Each place's rows are in
+ * the result's order.
+ */
+export function mapRowIndex(result: AggregateQueryResult): (place: MapPlaceKey) => unknown[][] {
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' ? [i] : []))
   const aggregate = numberAggregate(result)
   const counted = (row: unknown[], positive: boolean) => {
     const value = row[aggregate]
     return typeof value === 'number' && Number.isFinite(value) && (!positive || value > 0)
   }
-  if ('keys' in place) {
-    const keys = new Set(place.keys)
-    return result.rows.filter((row) => typeof row[groups[0]] === 'string' && keys.has(countryKey(row[groups[0]] as string)) && counted(row, false))
-  }
   const lat = groups.find((i) => isLatitude(result.columns[i].name))
   const lon = groups.find((i) => isLongitude(result.columns[i].name))
-  if (lat === undefined || lon === undefined) return []
-  return result.rows.filter((row) => coordinate(row[lat]) === place.lat && coordinate(row[lon]) === place.lon && counted(row, true))
+  // Row indexes, so a place of several keys lists its rows in the result's order.
+  const byCountry = new Map<string, number[]>()
+  const byPoint = new Map<string, number[]>()
+  const add = (index: Map<string, number[]>, key: string, i: number) => {
+    const rows = index.get(key)
+    if (rows) rows.push(i)
+    else index.set(key, [i])
+  }
+  // A point's key: equal for coordinates that are === (0 and -0 alike), as the filter compared them; none for NaN.
+  const pointKey = (a: number, b: number) => (Number.isNaN(a) || Number.isNaN(b) ? null : `${a},${b}`)
+  result.rows.forEach((row, i) => {
+    const country = row[groups[0]]
+    if (typeof country === 'string' && counted(row, false)) add(byCountry, countryKey(country), i)
+    if (lat === undefined || lon === undefined || !counted(row, true)) return
+    const key = pointKey(coordinate(row[lat]), coordinate(row[lon]))
+    if (key !== null) add(byPoint, key, i)
+  })
+  return (place) => {
+    if (!('keys' in place)) {
+      const key = pointKey(place.lat, place.lon)
+      return (key === null ? [] : (byPoint.get(key) ?? [])).map((i) => result.rows[i])
+    }
+    const indexes = [...new Set(place.keys)].flatMap((key) => byCountry.get(key) ?? [])
+    return indexes.sort((a, b) => a - b).map((i) => result.rows[i])
+  }
 }
 
 /** Which settings each visualization reads. `colors`: several (one per series), or `color`: only the first. */

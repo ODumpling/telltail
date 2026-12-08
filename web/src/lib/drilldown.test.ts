@@ -23,6 +23,8 @@ describe('drillDown', () => {
         ...('from' in row && { from: row.from, to: row.to }),
         dropped: 'dropped' in row ? row.dropped : [],
         approximate: 'approximate' in row ? row.approximate : [],
+        // Its count(P) columns: the drilldown lists the group's events, those without P too (decision 51).
+        ...('uncounted' in c && { uncounted: c.uncounted }),
       })
     },
   )
@@ -79,6 +81,50 @@ describe('drillDown', () => {
     // Inside the range, the bucket's own bounds.
     const wide = { ...fine, drilldown: { ...fine.drilldown, from: '2026-12-03T09:59:59.9995Z', to: '2026-12-03T10:01:00.0005Z' } }
     expect(drillDown(wide, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:01:00.000Z' })
+  })
+
+  // Gemini r5: compared to the millisecond, a start 0.5 ms past the bucket's end let it end before it started.
+  it('compares a bucket’s bounds within one millisecond exactly', () => {
+    const within = (from: string, to: string) => ({ ...byService, drilldown: { ...byService.drilldown!, from, to } })
+    const bucket = [Date.parse('2026-12-03T10:00:00Z'), 'api']
+    // Populated: both bounds inside the bucket, a fraction of a millisecond apart.
+    expect(drillDown(within('2026-12-03T10:00:30.0001Z', '2026-12-03T10:00:30.0009Z'), bucket)).toMatchObject({
+      from: '2026-12-03T10:00:30.0001Z',
+      to: '2026-12-03T10:00:30.0009Z',
+    })
+    // Equal: empty, at that instant.
+    expect(drillDown(within('2026-12-03T10:00:30.0005Z', '2026-12-03T10:00:30.0005Z'), bucket)).toMatchObject({
+      from: '2026-12-03T10:00:30.0005Z',
+      to: '2026-12-03T10:00:30.0005Z',
+    })
+    // A start 0.5 ms past the bucket's end: empty at the start, never reversed.
+    const next = [Date.parse('2026-12-03T10:00:00Z'), 'api']
+    expect(drillDown(within('2026-12-03T10:01:00.0005Z', '2026-12-03T10:02:00Z'), next)).toMatchObject({
+      from: '2026-12-03T10:01:00.0005Z',
+      to: '2026-12-03T10:01:00.0005Z',
+    })
+  })
+
+  // GPT Sol r5: count(Elapsed) said 1 where its drilldown listed the group's 3 events. It lists the group (its
+  // members), and the tooltip says so for a count of a property's values (not count(*) or count(distinct ...)).
+  it('says a count of a property’s values doesn’t count the events without one that it lists', () => {
+    const counts: AggregateQueryResult = {
+      columns: [
+        { name: '@Service', type: 'string', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+        { name: 'count(Elapsed)', type: 'number', kind: 'aggregate' },
+        { name: 'count(distinct Route)', type: 'number', kind: 'aggregate' },
+        { name: 'avg(Elapsed)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [],
+      truncated: false,
+      drilldown: { where: null, keys: ['@Service', null, null, null, null], bucket: null },
+    }
+    const drill = drillDown(counts, ['web'])!
+    expect(drill).toEqual({ kind: 'events', query: "@Service = 'web'", dropped: [], approximate: [], uncounted: ['count(Elapsed)'] })
+    expect(drillTitle(drill, 'web')).toBe('web: View events (lists the group’s events without a value too, which count(Elapsed) doesn’t count)')
+    // Only counts of events: count(*) alone, other aggregates and metric series have no note.
+    expect(drillNote(drillDown({ ...counts, columns: counts.columns.filter((c) => c.name !== 'count(Elapsed)') }, ['web'])!)).toBeUndefined()
   })
 
   it('says a key left out for reading now() again is why, not that no filter stands for it', () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bucketCount, bucketFor, histogramQuery, maxBuckets, stack, toHistogram, zoomRange } from '@/lib/histogram'
-import { exactInstant, resolveTimeRange } from '@/lib/time-range'
+import { compareInstants, exactInstant, resolveTimeRange } from '@/lib/time-range'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -107,6 +107,25 @@ describe('histogram', () => {
     // Bounds finer than a millisecond are kept as given where they cut the span.
     const fine = { from: '2026-12-03T10:00:30.2505Z', to: '2026-12-03T11:00:30.2505Z' }
     expect(zoomRange(Date.parse('2026-12-03T10:00:00Z'), Date.parse('2026-12-03T11:01:00Z'), fine)).toEqual(fine)
+  })
+
+  // GPT Sol, Gemini r5: the emptiness check cut both bounds to the same millisecond, so this bar wouldn't open.
+  it('compares bounds within one millisecond exactly', () => {
+    const second = { from: Date.parse('2026-12-03T12:00:00Z'), to: Date.parse('2026-12-03T12:00:01Z') }
+    const populated = { from: '2026-12-03T12:00:00.0001000Z', to: '2026-12-03T12:00:00.0009000Z' }
+    expect(zoomRange(second.from, second.to, populated)).toEqual(populated)
+    expect(zoomRange(second.from, second.to, { from: '2026-12-03T12:00:00.0005Z', to: '2026-12-03T12:00:00.0005Z' })).toBeNull()
+    expect(zoomRange(second.from, second.to, { from: populated.to, to: populated.from })).toBeNull()
+  })
+
+  it('orders instants to 100 ns, across offsets and digit counts', () => {
+    expect(compareInstants('2026-12-03T12:00:00.0001Z', '2026-12-03T12:00:00.0009Z')).toBeLessThan(0)
+    expect(compareInstants('2026-12-03T12:00:00.0009Z', '2026-12-03T12:00:00.0001Z')).toBeGreaterThan(0)
+    expect(compareInstants('2026-12-03T12:00:00.0005Z', '2026-12-03T12:00:00.0005000Z')).toBe(0)
+    expect(compareInstants('2026-12-03T12:00:00.0005Z', '2026-12-03T12:00:00.000Z')).toBeGreaterThan(0)
+    expect(compareInstants('2026-12-03T14:00:00.0005+02:00', '2026-12-03T12:00:00.0005Z')).toBe(0)
+    expect(compareInstants('2026-12-03T12:00:00.001Z', '2026-12-03T12:00:00.0009999Z')).toBeGreaterThan(0)
+    expect(compareInstants('nope', '2026-12-03T12:00:00Z')).toBeNaN()
   })
 
   it('keeps an instant finer than a millisecond as given, and writes others in UTC', () => {

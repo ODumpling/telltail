@@ -61,6 +61,19 @@ export const laterInstant = (ms: number, iso?: string) => (iso !== undefined && 
 /** The earlier of `ms` and the bound `iso`, as ISO, as {@link laterInstant}: a bound parsed before `ms` is before it. */
 export const earlierInstant = (ms: number, iso?: string) => (iso !== undefined && Date.parse(iso) < ms ? exactInstant(iso) : new Date(ms).toISOString())
 
+// The 100 ns ticks past an instant's millisecond (its 4th to 7th fraction digits), which `Date.parse` drops.
+const subMs = (iso: string) => Number(/T\d{2}:\d{2}:\d{2}\.\d{3}(\d{1,4})/.exec(iso)?.[1].padEnd(4, '0') ?? 0)
+
+/**
+ * Compares two ISO instants exactly, to the server's 100 ns: negative when `a` is earlier, 0 when they are the same
+ * instant, positive when later (NaN if either isn't one). `Date.parse` alone cuts both to their millisecond, so two
+ * bounds within one would compare equal.
+ */
+export const compareInstants = (a: string, b: string) => {
+  const ms = Date.parse(a) - Date.parse(b)
+  return ms !== 0 ? ms : subMs(a) - subMs(b)
+}
+
 const pad = (n: number, width = 2) => String(n).padStart(width, '0')
 
 /** Local `YYYY-MM-DDTHH:mm` (`:ss` too with `seconds`, unless 0, as the input writes it), the `datetime-local` input format. */

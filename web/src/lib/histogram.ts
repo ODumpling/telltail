@@ -1,5 +1,5 @@
 import type { AggregateResult } from '@/lib/api'
-import { earlierInstant, laterInstant } from '@/lib/time-range'
+import { compareInstants, earlierInstant, laterInstant } from '@/lib/time-range'
 
 const second = 1_000
 const minute = 60 * second
@@ -107,8 +107,9 @@ export function stack(levels: Histogram['levels']) {
 export function zoomRange(fromMs: number, toMs: number, bounds: { from?: string; to?: string } = {}) {
   const start = Math.floor(Math.min(fromMs, toMs) / second) * second
   const end = Math.max(Math.ceil(Math.max(fromMs, toMs) / second) * second, start + second)
-  const from = Math.max(start, bounds.from ? Date.parse(bounds.from) : -Infinity)
-  const to = Math.min(end, bounds.to ? Date.parse(bounds.to) : Infinity)
-  // The list's own bound where it cuts the span, as given (it may be finer than a millisecond).
-  return to > from ? { from: laterInstant(start, bounds.from), to: earlierInstant(end, bounds.to) } : null
+  // The list's own bound where it cuts the span, as given (it may be finer than a millisecond), and compared exactly:
+  // bounds within one millisecond of each other can still hold events.
+  const from = laterInstant(start, bounds.from)
+  const to = earlierInstant(end, bounds.to)
+  return compareInstants(to, from) > 0 ? { from, to } : null
 }

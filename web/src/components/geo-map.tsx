@@ -31,7 +31,7 @@ type PlaceLink = DrillLink | 'several' | null
  * listed as text. Loaded on demand: the outline is ~110 kB. With `drill`, a click on a place, or its name in the list
  * of the largest (a link, the keyboard route), opens its events; a place of `'several'` groups (a country matched by
  * more than one row) doesn't, and its click (on the map or in the list) does nothing. Its summary says so when one of
- * the largest is a link.
+ * the largest is a link, naming what they open (`metric`: series in Metrics).
  */
 export default function GeoMap({
   data,
@@ -39,12 +39,15 @@ export default function GeoMap({
   label,
   id,
   drill,
+  metric = false,
 }: {
   data: MapData
   options?: PanelOptions | null
   label: string
   id?: string
   drill?: (place: MapPlace) => DrillLink | 'several' | null
+  /** A metric panel's map: its places open series in Metrics, not events. */
+  metric?: boolean
 }) {
   const open = useOpenDrill()
   // Handled, so the panel doesn't open its query too (nor for a place of several groups, which opens nothing).
@@ -98,7 +101,7 @@ export default function GeoMap({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1">
-      <Summary id={id} text={linked ? `${summary}. Its largest places link to their events.` : summary} />
+      <Summary id={id} text={linked ? `${summary}. Its largest places link to their ${metric ? 'series in Metrics' : 'events'}.` : summary} />
       <svg
         viewBox={`0 ${90 - mapLatitudes.north} 360 ${mapLatitudes.north - mapLatitudes.south}`}
         role="img"

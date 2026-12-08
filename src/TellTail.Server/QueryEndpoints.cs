@@ -85,10 +85,11 @@ public static class QueryEndpoints
 
         // One now() for the query and its drilldown's where (written in as this instant), which also ends a range without
         // an end (unless openEnd): events stamped later aren't counted, so a row opened over the result's range lists what
-        // it counted. The range is checked as it runs, so the drilldown's range, opened again, passes the same check.
+        // it counted. The range is checked as it runs, so the drilldown's range, opened again, passes the same check; a
+        // range left open (openEnd) is checked as the event list checks it, against the clock (not now rounded up).
         var now = Drilldown.Instant(time.GetUtcNow());
         var to = End(request, now);
-        if (limits.Value.CheckRange(request.From, to ?? now, time) is { } tooWide)
+        if (limits.Value.CheckRange(request.From, to, time) is { } tooWide)
         {
             return tooWide;
         }
@@ -203,10 +204,10 @@ public static class QueryEndpoints
                     new Dictionary<string, string[]> { ["filters"] = ["Ad-hoc filters narrow events; a metric query can't use them."] });
             }
 
-            // As an event query's: one now(), which also ends a range without an end, checked as it runs.
+            // As an event query's: one now(), which also ends a range without an end, checked as it runs (open: as listed).
             var now = Drilldown.Instant(time.GetUtcNow());
             var to = End(request, now);
-            if (limits.CheckRange(request.From, to ?? now, time) is { } tooWide)
+            if (limits.CheckRange(request.From, to, time) is { } tooWide)
             {
                 return tooWide;
             }
@@ -239,7 +240,8 @@ public static class QueryEndpoints
     /// <param name="OpenEnd">
     /// Without <c>to</c>, leave the range open, as the event list does (events and points stamped after now count too;
     /// the Events histogram, so its bars add up to the list), instead of ending it at the instant the query ran. The
-    /// drilldown's <c>to</c> is then left out.
+    /// drilldown's <c>to</c> is then left out, and <c>Query:MaxRange</c> is checked up to the clock, as the list checks
+    /// it. Ignored when <c>to</c> is given.
     /// </param>
     public sealed record QueryRequest(
         string? Query,

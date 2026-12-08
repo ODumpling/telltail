@@ -113,6 +113,15 @@ const results: Record<string, AggregateResult> = {
     truncated: false,
     drilldown: { where: null, keys: [null, 'host', null], bucket: 300_000, metric: 'metric rate(requests)', groupBy: 'time(5m), host' },
   },
+  'metric max(cpu) group by country': {
+    columns: [
+      { name: 'country', type: 'string', kind: 'group' },
+      { name: 'max(cpu)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [['FR', 0.5]],
+    truncated: false,
+    drilldown: { where: null, keys: ['country', null], bucket: null, metric: 'metric max(cpu)', groupBy: 'country' },
+  },
   // 2^64, past the 64-bit integers: it equals every stored number that rounds alike (2^64 - 1 too).
   'select count(*) group by time(5m), UserId': {
     columns: [
@@ -488,6 +497,14 @@ describe('Dashboard drilldowns', () => {
     expect(map).not.toHaveAccessibleDescription(/Its groups link/)
     // Its only place is of several groups: no links.
     expect(several).not.toHaveAccessibleDescription(/link to their events/)
+  })
+
+  // Opus r5: a metric map's places open series in Metrics, and its summary says so.
+  it('says a metric map’s largest places link to their series in Metrics', async () => {
+    show(panel('CPU', 'metric max(cpu) group by country', 'map'))
+    const map = await screen.findByRole('group', { name: /^CPU \(/ })
+    await screen.findByRole('img', { name: /Map: CPU/ })
+    await waitFor(() => expect(map).toHaveAccessibleDescription(/Its largest places link to their series in Metrics\./))
   })
 
   it('opens nothing after a drag across the chart (zooming it)', async () => {
