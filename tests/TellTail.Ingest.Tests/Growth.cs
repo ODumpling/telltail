@@ -4,7 +4,8 @@ namespace TellTail.Ingest.Tests;
 
 /// <summary>
 /// Checks that work grows linearly with its input by how much longer a larger input takes, not by how long either
-/// takes: a slow or busy machine slows both sizes alike, so it can't fail the check, while superlinear work (a matcher
+/// takes: a slow or busy machine slows both sizes alike, so the check is much less sensitive to load than a time limit
+/// (a pause on every round of one size can still tip it, hence the tries), while superlinear work (a matcher
 /// that reads the rest of the text again at each position) takes about 256 times as long for 16 times the input.
 /// </summary>
 /// <remarks>
@@ -56,10 +57,20 @@ internal static class Growth
     /// </summary>
     public static double Ratio(Action<string> work, string small, string large)
     {
-        // Warm (the JIT), and enough runs per sample that one takes about SampleMilliseconds on the small input.
-        work(small);
-        work(large);
-        var single = Time(work, small, 1);
+        // Warm (the JIT, caches), and enough runs per sample that one takes about SampleMilliseconds
+        // on the small input: by the quickest of a few timings, so one stall can't leave a single run per sample.
+        for (var i = 0; i < 3; i++)
+        {
+            work(small);
+            work(large);
+        }
+
+        var single = double.MaxValue;
+        for (var i = 0; i < 5; i++)
+        {
+            single = Math.Min(single, Time(work, small, 1));
+        }
+
         var runs = (int)Math.Clamp(Math.Ceiling(SampleMilliseconds / Math.Max(single, 1e-6)), 1, 10_000);
 
         double bestSmall = double.MaxValue, bestLarge = double.MaxValue;

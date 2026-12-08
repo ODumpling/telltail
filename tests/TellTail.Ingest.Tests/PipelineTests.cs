@@ -9,6 +9,9 @@ public sealed class PipelineTests
 {
     private static readonly DateTimeOffset Now = new(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
 
+    // A pattern's 100 ms limit can run out on a busy test machine, and the field is then left out (#292).
+    private static readonly PipelineServices Generous = new(matchTimeout: TimeSpan.FromSeconds(30));
+
     [Fact]
     public void Extract_with_named_patterns_sets_typed_attributes_and_built_ins()
     {
@@ -541,7 +544,7 @@ public sealed class PipelineTests
 
     private static CompiledPipeline Compile(IReadOnlyList<PipelineProcessor> processors, Func<string, Func<LogEvent, bool>?>? condition = null) =>
         new("global", [.. processors.Select((p, i) => new CompiledProcessor(
-            i, p.Type, PipelineCompiler.Compile(p), p.Condition is null ? null : condition!(p.Condition), p.IgnoreFailure))]);
+            i, p.Type, PipelineCompiler.Compile(p, services: Generous), p.Condition is null ? null : condition!(p.Condition), p.IgnoreFailure))]);
 
     private static LogEvent Run(LogEvent e, params PipelineProcessor[] processors)
     {

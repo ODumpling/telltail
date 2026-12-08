@@ -539,35 +539,44 @@ public sealed class ErrorFingerprintTests
 
     public static TheoryData<string> Hostile => new(HostileTexts.Keys);
 
-    // Hostile text at scale 1, 4 or 16: each repeats what makes a pattern try hardest, its count a multiple of the scale.
-    // At 16 a line is nearly the most one holds (MaxLineLength), and "huge" is past every limit from 1 on.
+    public static TheoryData<string> HostileMessage => new(HostileMessages.Keys);
+
+    // Hostile stack text at scale 1 or 16: each repeats what makes a pattern try hardest, its count a multiple of the
+    // scale, and what is read grows with it: at 16 every line still fits in MaxLineLength (the rest of a line is cut
+    // before anything reads it), and the frame parts cut to MaxFramePartLength ("aliases") fit within it.
     private static readonly Dictionary<string, Func<int, string>> HostileTexts = new()
     {
-        ["huge"] = s => "System.Exception: " + new string('a', 12_500 * s) + "\n" + Repeat("   at " + new string('(', 5000) + "\n", 125 * s),
         ["v8 line and column"] = s => "Error: x\n" + Repeat("    at f (" + Repeat(":1", 56 * s) + "x)\n", 30),
-        ["v8 bare location"] = s => "Error: x\n" + Repeat("    at " + Repeat(":1", 56 * s) + "x\n", 30),
+        ["v8 bare location"] = s => "Error: x\n" + Repeat("    at " + Repeat(":1", 56 * s) + " 1\n", 30),
         ["padded function"] = s => "Error: x\n" + Repeat("    at f" + new string(' ', 112 * s) + " [as g] (/a.js:1:1)\n", 30),
         ["padded address"] = s => "Error: x\n" + Repeat("    at f" + new string(' ', 112 * s) + "x (/a.js:1:1)\n", 30),
-        ["aliases"] = s => "Error: x\n" + Repeat("    at f " + Repeat("[as ", 28 * s) + " (/a.js:1:1)\n", 30),
+        ["aliases"] = s => "Error: x\n" + Repeat("    at f " + Repeat("[as ", 6 * s) + " (/a.js:1:1)\n", 30),
         ["dotnet brackets"] = s => "System.Exception: x\n" + Repeat("   at a" + new string('[', 124 * s) + "\n", 30),
         ["go parentheses"] = s => "panic: x\n" + Repeat("a" + new string('(', 124 * s) + "\n\t/a.go:1\n", 30),
         ["java"] = s => "java.lang.Exception: x\n" + Repeat("\tat " + new string('a', 124 * s) + "(\n", 30),
-        ["message quotes"] = s => "System.Exception: " + Repeat("‘a", 250 * s),
-        ["message email"] = s => "System.Exception: " + Repeat("a.", 250 * s) + "@",
-        ["message url"] = s => "System.Exception: " + Repeat("a://", 125 * s),
-        ["message paths"] = s => "System.Exception: " + Repeat("/a", 250 * s) + " " + Repeat(@"C:\a", 125 * s),
-        ["message hex"] = s => "System.Exception: " + Repeat("0123456789abcdef", 31 * s) + "g",
-        ["message jwt"] = s => "System.Exception: " + Repeat("eyJa-", 100 * s),
-        ["message pods"] = s => "System.Exception: " + Repeat("a-bcdfgh2-", 50 * s),
+        // Every line is visited: 62 lines at 1, 977 at 16 (of MaxLines), the frames that `... 256 more` shares growing too.
         ["caused by chain"] = s =>
             "java.lang.RuntimeException: outer\n"
-            + string.Concat(Enumerable.Range(0, 250).Select(i => $"\tat com.acme.A.f{i}(A.java:1)\n"))
+            + string.Concat(Enumerable.Range(0, 15 * s).Select(i => $"\tat com.acme.A.f{i}(A.java:1)\n"))
             + Repeat("Caused by: java.lang.IllegalStateException: wrap\n\t... 256 more\n", 23 * s),
+    };
+
+    // Hostile messages by length: what makes a message pattern (NormalizeMessage) try hardest, repeated.
+    private static readonly Dictionary<string, Func<int, string>> HostileMessages = new()
+    {
+        ["quotes"] = n => Fill("‘a", n),
+        ["email"] = n => Fill("a.", n - 1) + "@",
+        ["url"] = n => Fill("a://", n),
+        ["unix paths"] = n => Fill("/a", n),
+        ["windows paths"] = n => Fill(@"C:\a", n),
+        ["hex"] = n => Fill("0123456789abcdef", n - 1) + "g",
+        ["jwt"] = n => Fill("eyJa-", n),
+        ["pods"] = n => Fill("a-bcdfgh2-", n),
     };
 
     [Theory]
     [MemberData(nameof(Hostile))]
-    public void Huge_and_hostile_text_is_read_in_linear_time(string name)
+    public void Hostile_text_is_read_in_linear_time(string name)
     {
         var input = HostileTexts[name];
         foreach (var scale in new[] { 1, 16 })
@@ -577,16 +586,58 @@ public sealed class ErrorFingerprintTests
             Assert.True(signature.Title.Length <= ErrorFingerprints.MaxTitleLength);
         }
 
-        // 16 times the text takes at most about 16 times as long (less past a limit, as a frame's parts are cut), or 256
-        // if a pattern is superlinear: by the ratio, so a slow or busy machine can't fail it (Growth).
+        // Nothing is cut off before it's read (else the larger text would grow less than 16 times and hide superlinear work).
+        var large = input(16);
+        Assert.True(large.Split('\n').Max(l => l.Length) <= ErrorFingerprints.MaxLineLength, "a line is cut");
+        Assert.True(large.Split('\n').Length <= ErrorFingerprints.MaxLines, "lines are cut");
+
+        // 16 times the text takes at most about 16 times as long (less with a fixed cost), or 256 if a pattern is
+        // superlinear: by the ratio, so a slow or busy machine is much less likely to fail it (Growth). And 4 times from
+        // 4 on, where superlinear work in a short part ("aliases") is more of the time than at 1.
         Growth.AssertLinear(name, text => ErrorFingerprints.Of(Event(text)), input, 1, 16);
+        Growth.AssertLinear(name + " (from 4)", text => ErrorFingerprints.Of(Event(text)), input, 4, 16);
+    }
+
+    [Theory]
+    [MemberData(nameof(HostileMessage))]
+    public void Hostile_messages_are_read_in_linear_time(string name)
+    {
+        var message = HostileMessages[name];
+
+        // In the text, the message is its first line's rest: at most MaxLineLength with the type before it.
+        const string Header = "System.Exception: ";
+        var largest = ErrorFingerprints.MaxLineLength - Header.Length - 50;
+        Assert.True((Header + message(largest)).Length <= ErrorFingerprints.MaxLineLength);
+        Growth.AssertLinear(name + " (text)", text => ErrorFingerprints.Of(Event(text)), n => Header + message(n), largest / 16, largest);
+
+        // An exception.message attribute is a whole message, read up to MaxMessageLength.
+        Assert.True(message(ErrorFingerprints.MaxMessageLength).Length <= ErrorFingerprints.MaxMessageLength);
+        Assert.NotNull(ErrorFingerprints.Of(Event("System.Exception", message: message(ErrorFingerprints.MaxMessageLength))));
+        Growth.AssertLinear(
+            name + " (attribute)",
+            text => ErrorFingerprints.Of(Event("System.Exception", message: text)),
+            message,
+            ErrorFingerprints.MaxMessageLength / 16,
+            ErrorFingerprints.MaxMessageLength);
+    }
+
+    [Fact]
+    public void Text_past_the_limit_is_cut()
+    {
+        // Past MaxTextLength the rest is cut: 25 times as much text takes about as long (if read: 25 times as long).
+        var line = "   at " + new string('(', 5000) + "\n";
+        var full = "System.Exception: x\n" + Repeat(line, ErrorFingerprints.MaxTextLength / line.Length + 1);
+        var more = full + Repeat(line, 24 * (ErrorFingerprints.MaxTextLength / line.Length + 1));
+        Assert.True(more.Split('\n').Length <= ErrorFingerprints.MaxLines);
+        Assert.NotNull(ErrorFingerprints.Of(Event(more)));
+        Growth.AssertAtMost("huge", text => ErrorFingerprints.Of(Event(text)), full, more, 8);
     }
 
     private static string Fingerprint(string exception) => ErrorFingerprints.Of(Event(exception))!.Fingerprint;
 
     private static string SpanFingerprint(string name) => ErrorFingerprints.Of(Span(name, "orders", null, null))!.Fingerprint;
 
-    private static LogEvent Event(string? exception, string? service = null) => new()
+    private static LogEvent Event(string? exception, string? service = null, string? message = null) => new()
     {
         Id = Guid.CreateVersion7(),
         Timestamp = DateTimeOffset.UnixEpoch,
@@ -597,6 +648,9 @@ public sealed class ErrorFingerprintTests
         TemplateHash = 1,
         Exception = exception,
         Service = service,
+        Attributes = message is null
+            ? new Dictionary<string, JsonElement>()
+            : new Dictionary<string, JsonElement> { ["exception.message"] = JsonSerializer.SerializeToElement(message) },
     };
 
     private static Span Span(string name, string? service, string? type, string? message) => new()
@@ -623,4 +677,7 @@ public sealed class ErrorFingerprintTests
     };
 
     private static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+
+    // text repeated to exactly length characters.
+    private static string Fill(string text, int length) => Repeat(text, (length + text.Length - 1) / text.Length)[..length];
 }

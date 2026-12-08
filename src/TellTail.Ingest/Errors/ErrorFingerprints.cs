@@ -78,14 +78,17 @@ public static partial class ErrorFingerprints
     /// <summary>Longest <see cref="ErrorSignature.Culprit"/>.</summary>
     public const int MaxCulpritLength = 300;
 
-    // How much of an exception's text is read.
-    private const int MaxTextLength = 64 * 1024;
-    private const int MaxLines = 1000;
-    private const int MaxLineLength = 2000;
+    // How much of an exception's text is read (internal for the tests, which size hostile text to these).
+    internal const int MaxTextLength = 64 * 1024;
+    internal const int MaxLines = 1000;
+    internal const int MaxLineLength = 2000;
     private const int MaxFrameLength = 200;
 
     // A frame's raw parts (method, function, location) are cut to this before they're normalized.
-    private const int MaxFramePartLength = 2 * MaxFrameLength;
+    internal const int MaxFramePartLength = 2 * MaxFrameLength;
+
+    // How much of a message (an exception.message attribute is a whole message, not a line) or a span name is normalized.
+    internal const int MaxMessageLength = MaxLineLength * 4;
     private const int MaxNormalizedMessageLength = 500;
 
     // Frames read per exception (top ones and the application frames searched below them).
@@ -284,7 +287,7 @@ public static partial class ErrorFingerprints
     /// </summary>
     public static string NormalizeMessage(string message)
     {
-        var text = Cut(message, MaxLineLength * 4);
+        var text = Cut(message, MaxMessageLength);
         text = JwtPattern().Replace(text, "<jwt>");
         text = GuidPattern().Replace(text, "<guid>");
         text = QuotedPattern().Replace(text, "<str>");
@@ -306,7 +309,7 @@ public static partial class ErrorFingerprints
     /// </summary>
     public static string NormalizeSpanName(string name)
     {
-        var text = Cut(name, MaxLineLength * 4);
+        var text = Cut(name, MaxMessageLength);
         text = GuidPattern().Replace(text, "<guid>");
         text = HexPattern().Replace(text, "<hex>");
         text = NumberPattern().Replace(text, "<n>");

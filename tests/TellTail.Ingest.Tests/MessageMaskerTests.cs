@@ -308,7 +308,7 @@ public sealed class MessageMaskerTests
         ["pairs"] = n => Fill("a=", n),
         ["pair values"] = n => "k=" + Fill("1:", n - 2),
         ["pair urls"] = n => Fill("k=a://", n - 1) + ":",
-        ["pair windows paths"] = n => Fill("k=C:\a", n - 1) + ".",
+        ["pair windows paths"] = n => Fill(@"k=C:\a", n - 1) + ".",
         ["pair url punctuation"] = n => Fill("k=a://", n * 9 / 20) + new string('.', n / 2) + "x",
         ["pair brackets"] = n => "k=" + Fill("({[<", n - 2),
         ["pair closing brackets"] = n => Fill("k=(a)}", n),
@@ -333,7 +333,7 @@ public sealed class MessageMaskerTests
         // A hostile input costs a constant factor more per character than a plain one (more matchers try at each
         // position), while a superlinear matcher reads the rest of the text again at each position (k=a://k=a://... took
         // 2.7 ms when it did). So 16 times the input takes at most about 16 times as long, or 256 if superlinear (Growth:
-        // by the ratio, so a slow or busy machine can't fail it). Also from 64 characters: masking stops at MaxLength
+        // by the ratio, so a slow or busy machine is much less likely to fail it). Also from 64 characters: masking stops at MaxLength
         // characters of output, which most of these reach within the first 500 or so.
         var input = HostileInputs[name];
         Growth.AssertLinear(name, Mask, input, 64, 1024);

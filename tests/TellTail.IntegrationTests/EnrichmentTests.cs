@@ -19,6 +19,7 @@ using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.LookupTables;
 using TellTail.Data.Users;
+using TellTail.Ingest.Pipelines;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -649,18 +650,21 @@ public sealed class EnrichmentTests : IDisposable
         Assert.Equal(8, calls); // one that parsed is kept
     }
 
-    // ua-parser gives up on a pattern past its time limit without saying so: the string comes back unknown (as Other).
-    // A parse that took at least half the limit isn't kept however it came out, and is tried again soon.
+    // ua-parser gives up on a pattern past its time limit without saying so: that part comes back unknown (as Other). A
+    // parse that took at least half the limit and left a part unknown may have run out of time: what it recognized is
+    // used for that event, but isn't kept, and the string is tried again soon.
     [Fact]
-    public void A_user_agent_whose_parse_ran_out_of_time_is_not_kept()
+    public void A_slow_user_agent_parse_that_left_a_part_unrecognized_is_used_but_not_kept()
     {
         var clock = new SteppedTime();
         var real = UAParser.Parser.GetDefault();
         var limit = TimeSpan.FromMinutes(10);
         var calls = 0;
         var slow = true;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
         var parser = new UserAgents(
-            NullLogger<UserAgents>.Instance,
+            loggers.CreateLogger<UserAgents>(),
             clock,
             ua =>
             {
@@ -674,13 +678,101 @@ public sealed class EnrichmentTests : IDisposable
             },
             limit);
 
-        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
-        slow = false;
+        // curl names no system or device.
+        var first = parser.Parse("curl/8.5.0")!;
+        Assert.Equal("curl", first.Browser);
+        Assert.Null(first.Os);
+        Assert.Empty(logs.Messages); // once can be a pause
+
+        // Not kept: nothing until it is tried again.
         Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
         Assert.Equal(1, calls);
 
+        // Slow and partial again: now it's worth a warning (once).
         clock.Offset += UserAgents.FirstRetryAfter;
         Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
+        Assert.Contains("may have run out of time", Assert.Single(logs.Messages).Text, StringComparison.Ordinal);
+
+        slow = false;
+        clock.Offset += UserAgents.RetryAfter(2);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(3, calls); // one that came out quickly is kept
+        Assert.Single(logs.Messages);
+    }
+
+    // A slow parse that recognized the browser, system and device lost nothing (a pause, the patterns' background
+    // compilation): it is kept, and not warned about.
+    [Fact]
+    public void A_slow_user_agent_parse_that_recognized_everything_is_kept()
+    {
+        const string IPhone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
+        var parser = new UserAgents(
+            loggers.CreateLogger<UserAgents>(),
+            clock,
+            ua =>
+            {
+                calls++;
+                clock.Offset += limit;
+                return real.Parse(ua);
+            },
+            limit);
+
+        Assert.Equal("Mobile Safari", parser.Parse(IPhone)!.Browser);
+        Assert.Equal("iOS", parser.Parse(IPhone)!.Os);
+        Assert.Equal("iPhone", parser.Parse(IPhone)!.DeviceModel);
+        Assert.Equal(1, calls);
+        Assert.Empty(logs.Messages);
+    }
+
+    // At a string's first sighting, and when it is tried again, the callers asking for it at once share one parse.
+    [Fact]
+    public async Task A_user_agent_is_parsed_once_however_many_ask_for_it_at_once()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var calls = 0;
+        var failing = false;
+        using var started = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        var parser = new UserAgents(
+            NullLogger<UserAgents>.Instance,
+            clock,
+            ua =>
+            {
+                Interlocked.Increment(ref calls);
+                started.Release();
+                release.Wait(TimeSpan.FromSeconds(30));
+                return failing ? throw new RegexMatchTimeoutException() : real.Parse(ua);
+            },
+            TimeSpan.FromMinutes(10));
+
+        async Task<UserAgentInfo?[]> AllAtOnceAsync()
+        {
+            release.Reset();
+            var parses = Enumerable.Range(0, 8).Select(_ => Task.Run(() => parser.Parse("curl/8.5.0"))).ToList();
+            Assert.True(await started.WaitAsync(TimeSpan.FromSeconds(30), Ct));
+            // Give the others time to ask while the first parse is running.
+            await Task.Delay(200, Ct);
+            release.Set();
+            return await Task.WhenAll(parses);
+        }
+
+        failing = true;
+        Assert.All(await AllAtOnceAsync(), info => Assert.True(info!.IsEmpty));
+        Assert.Equal(1, calls);
+
+        failing = false;
+        clock.Offset += UserAgents.FirstRetryAfter;
+        Assert.All(await AllAtOnceAsync(), info => Assert.Equal("curl", info!.Browser));
+        Assert.Equal(2, calls);
         Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
         Assert.Equal(2, calls);
     }
@@ -1159,7 +1251,7 @@ public sealed class EnrichmentTests : IDisposable
     public void A_fire_tv_model_is_found_past_an_earlier_aft()
     {
         var nothing = UAParser.Parser.GetDefault().Parse("curl/8.5.0");
-        var parser = new UserAgents(NullLogger<UserAgents>.Instance, TimeProvider.System, _ => nothing);
+        var parser = new UserAgents(NullLogger<UserAgents>.Instance, TimeProvider.System, _ => nothing, TimeSpan.FromMinutes(10));
         Assert.Equal("tv", parser.Parse("Minecraft/1.0 (Linux; Android 9; AFTKA Build/PS7633.3445N)")!.DeviceType);
         Assert.Equal("tv", parser.Parse("App/2.0 (Linux; Android 9; aftermath; AFTMM)")!.DeviceType);
         Assert.Null(parser.Parse("Minecraft/1.0 (Windows NT 10.0; Win64)")!.DeviceType);
