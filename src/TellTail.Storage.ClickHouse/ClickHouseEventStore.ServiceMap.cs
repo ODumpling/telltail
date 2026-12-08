@@ -175,7 +175,8 @@ public sealed partial class ClickHouseEventStore
             ["max_bytes_before_external_group_by"] = ServiceMapSpillBytes,
             ["max_bytes_before_external_sort"] = ServiceMapSpillBytes,
             // Its pipelines run in milliseconds: compiling their expressions, aggregates or sorts never pays off (it took
-            // up to 50 ms on CI, with compile_expressions alone off).
+            // up to 50 ms on CI, with compile_expressions alone off). With all three off, CI's map queries took 136–180 ms
+            // in all, the pipeline 1–6 ms of it: the rest is parsing, analysis and planning (ClickHouseQueryLog reports it).
             ["compile_expressions"] = 0,
             ["compile_aggregate_expressions"] = 0,
             ["compile_sort_description"] = 0,

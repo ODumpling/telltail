@@ -64,6 +64,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServiceMapSpillBytes;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServiceMapSpillBytes = 1;
             try
             {
@@ -73,6 +74,10 @@ public abstract partial class StorageConformanceTests<TBackend>
             {
                 clickHouse.ServiceMapSpillBytes = spillBytes;
             }
+
+            // The rerun really asked to spill (it compares results only, so it would pass with the settings dropped).
+            Assert.True(await ClickHouseQueryLog.CountWithSettingAsync(data, spilling, "max_bytes_before_external_group_by", "1", Ct) > 0);
+            Assert.True(await ClickHouseQueryLog.CountWithSettingAsync(data, spilling, "max_bytes_before_external_sort", "1", Ct) > 0);
 
             await ClickHouseQueryLog.ReportServiceMapAsync(data, since, "the conformance map, then spilling", Ct);
         }

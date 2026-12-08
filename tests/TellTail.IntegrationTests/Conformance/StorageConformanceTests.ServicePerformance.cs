@@ -97,6 +97,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServicePerformanceSpillBytes;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServicePerformanceSpillBytes = 1;
             try
             {
@@ -108,6 +109,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             {
                 clickHouse.ServicePerformanceSpillBytes = spillBytes;
             }
+
+            // The rerun really asked to spill (it compares results only, so it would pass with the setting dropped).
+            Assert.True(await ClickHouseQueryLog.CountWithSettingAsync(data, spilling, "max_bytes_before_external_group_by", "1", Ct) > 0);
         }
     }
 
@@ -191,6 +195,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServicePerformanceSpillBytes;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServicePerformanceSpillBytes = 1;
             try
             {
@@ -200,6 +205,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             {
                 clickHouse.ServicePerformanceSpillBytes = spillBytes;
             }
+
+            // The rerun really asked to spill (it compares results only, so it would pass with the setting dropped).
+            Assert.True(await ClickHouseQueryLog.CountWithSettingAsync(data, spilling, "max_bytes_before_external_group_by", "1", Ct) > 0);
         }
     }
 

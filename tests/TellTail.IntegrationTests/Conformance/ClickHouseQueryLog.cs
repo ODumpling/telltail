@@ -86,6 +86,30 @@ internal static class ClickHouseQueryLog
         AppendArtifact($"service map: {label}\t\t{line}");
     }
 
+    /// <summary>
+    /// How many queries finished on <paramref name="data"/> since <paramref name="since"/> with <paramref name="setting"/>
+    /// set to <paramref name="value"/>, from system.query_log's <c>Settings</c>; asserted by the spill reruns, which
+    /// compare results only and so would pass with the setting dropped.
+    /// </summary>
+    public static async Task<long> CountWithSettingAsync(Dataset data, long since, string setting, string value, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("since", since);
+        parameters.AddParameter("setting", setting);
+        parameters.AddParameter("value", value);
+        return Convert.ToInt64(await client.ExecuteScalarAsync(
+            """
+            SELECT count()
+            FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase()
+              AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
+              AND Settings[{setting:String}] = {value:String}
+            """,
+            parameters, null, cancellationToken), CultureInfo.InvariantCulture);
+    }
+
     // The ProfileEvents reported: CPU and waits, compiling, index analysis, what was read and spilled. ClickHouse 25.8
     // counts no analysis or planning time (QueryParseMicroseconds, QueryAnalysisMicroseconds, QueryPlanBuildMicroseconds
     // and QueryPlanOptimizeMicroseconds come in later versions, reported when there).
