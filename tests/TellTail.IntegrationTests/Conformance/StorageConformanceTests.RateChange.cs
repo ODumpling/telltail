@@ -1112,15 +1112,18 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["Code=9007199254740993 60/0 +1", "Code=9007199254740992 0/60 -1"], Changes(result));
     }
 
-    [Fact]
-    public async Task Rate_change_leaves_out_request_ids_in_a_short_spike_beside_a_health_check_against_the_whole_range()
+    [Theory]
+    [InlineData("12:30:00Z", "12:31:00Z")]
+    [InlineData("12:30:35Z", "12:31:20Z")]
+    public async Task Rate_change_leaves_out_request_ids_in_a_short_spike_beside_a_health_check_against_the_whole_range(string from, string to)
     {
         // 30 lines to a request and a health check's line once a minute, which falls among a request's lines in the
-        // spike: lines of a value spread across the other window don't break a request's run, so RequestId is still
-        // left out (before, the requests in the minute were compared and significant: q34 30/30 z 42.3).
+        // minute's spike: lines of a value spread across the other window don't break a request's run; and isn't in the
+        // 45 seconds' spike between two of them, where under one of its lines is expected. So RequestId is still left out
+        // (before, the requests in the spike were compared and significant: q34 30/30 z 42.3 in the minute).
         var data = await RateChangeWindowsDatasetAsync();
 
-        var result = await RateChangeAsync(data, "from=2027-01-09T12:30:00Z&to=2027-01-09T12:31:00Z&baselineFrom=2027-01-09T11:00:00Z&baselineTo=2027-01-09T13:00:00Z");
+        var result = await RateChangeAsync(data, $"from=2027-01-09T{from}&to=2027-01-09T{to}&baselineFrom=2027-01-09T11:00:00Z&baselineTo=2027-01-09T13:00:00Z");
 
         Assert.Equal(4, result.GetProperty("properties").GetInt32());
         Assert.Empty(Changes(result));
@@ -1142,16 +1145,175 @@ public abstract partial class StorageConformanceTests<TBackend>
     [Theory]
     [InlineData("from=2026-12-28T12:05:00Z&to=2026-12-28T12:55:00Z&baselineFrom=2026-12-28T12:00:00Z&baselineTo=2026-12-28T13:00:00Z")]
     [InlineData("from=2026-12-28T11:10:00Z&to=2026-12-28T12:50:00Z&baselineFrom=2026-12-28T11:00:00Z&baselineTo=2026-12-28T13:00:00Z")]
+    [InlineData("from=2026-12-28T12:00:00Z&to=2026-12-28T13:00:00Z&baselineFrom=2026-12-28T12:05:00Z&baselineTo=2026-12-28T12:55:00Z")]
     public async Task Rate_change_against_the_whole_range_treats_sessions_cut_by_a_long_spikes_edges_as_ordinary(string windows)
     {
         // A spike dragged across most of the range: the baseline outside it is two slivers of 5 or 10 minutes, shorter
         // than many sessions, which its edges cut in two. A session cut so, ordinary on both sides, is ordinary (before,
-        // the slivers' share of it made several significant: s240 6/21 z -7.43).
+        // the slivers' share of it made several significant: s240 6/21 z -7.43). So too the mirror, a spike holding a
+        // baseline dragged across most of it: the spike outside it is two slivers (before, s240 21/6 z 7.43 and nine more
+        // were significant).
         var data = await RateChangeWholeRangeDatasetAsync();
 
         var result = await RateChangeAsync(data, windows);
 
         Assert.DoesNotContain(result.GetProperty("changes").EnumerateArray(), c => c.GetProperty("significant").GetBoolean());
+    }
+
+    // Analyses on days of 2028, over 11:00-13:00. 1 January: a line a second with Route, and jobs of 100 lines over 3
+    // minutes every 4 minutes, but the one at 12:04 logs 400. 2 January (11:40-12:20): users of 24 lines over 2 minutes,
+    // a new one every 30 seconds, but u10 (12:05) logs 144; User anonymous on 4 lines in 5 all along. 3 January: jobs of
+    // 50 lines over 2.5 minutes every 3 minutes, from 11:00 and from 12:00; in the spike hour a huge job of 1000 lines
+    // (12:10-12:20) and a medium one of 250 (12:35-12:45). 4 January: six jobs of 25 lines over 2 minutes in 11:00-12:00,
+    // four in 12:00-13:00, and two runaways of 250 over 10 minutes. 5 January: jobs of 150 lines over 3 minutes, one after
+    // another, and a runaway logging 5 lines in the 5 seconds before 12:00 and 400 over 5 minutes after. 6 January:
+    // Version v1 until 11:59, then v2 for 10 minutes (a fifth failing), then hotfixes of 10 minutes each. 7 January: 26
+    // jobs of 60 lines over 11:00-12:00, 27 over 12:00-13:00, and a runaway's 30 lines spread over the spike hour.
+    // 8 January: 195 loggers of 100 lines each hour; target on 300 lines in 11:00-12:00 and 400 in 12:00-13:00. 9 January
+    // (12:00-13:00): three lines a second, errors 2% but 4% over 12:05-12:55.
+    private Task<Dataset> RateChangeOrdinaryDatasetAsync()
+    {
+        static string Event(DateTimeOffset at, string extra, bool failed = false) =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request"{{(failed ? """, "level": "Error" """ : "")}}{{extra}} }""";
+
+        static DateTimeOffset Day(int day, int hour = 11) => new(2028, 1, day, hour, 0, 0, TimeSpan.Zero);
+        static IEnumerable<DateTimeOffset> Spread(DateTimeOffset start, TimeSpan over, int count) =>
+            Enumerable.Range(0, count).Select(i => start.AddTicks((over.Ticks * i / count) + (3 * TimeSpan.TicksPerSecond / 10)));
+        List<string> lines = [];
+
+        lines.AddRange(Enumerable.Range(0, 7200).Select(i => Event(Day(1).AddSeconds(i), $", \"Route\": \"/a{i % 5}\"")));
+        lines.AddRange(Enumerable.Range(0, 30).SelectMany(job => Spread(Day(1).AddMinutes(4 * job), TimeSpan.FromMinutes(3), job == 16 ? 400 : 100)
+            .Select(at => Event(at, $", \"Job\": \"j{job}\""))));
+
+        lines.AddRange(Enumerable.Range(0, 80).SelectMany(user => Spread(Day(2).AddMinutes(40).AddSeconds(30 * user), TimeSpan.FromMinutes(2), user == 50 ? 144 : 24)
+            .Select(at => Event(at, $", \"User\": \"u{user}\""))));
+        lines.AddRange(Spread(Day(2).AddMinutes(40), TimeSpan.FromMinutes(40), 4 * 80 * 24).Select(at => Event(at, """, "User": "anonymous" """)));
+
+        foreach (var hour in new[] { 11, 12 })
+        {
+            lines.AddRange(Enumerable.Range(0, 20).SelectMany(job => Spread(Day(3, hour).AddMinutes(3 * job), TimeSpan.FromMinutes(2.5), 50)
+                .Select(at => Event(at, $", \"Job\": \"{(hour == 11 ? "b" : "s")}{job}\""))));
+        }
+
+        lines.AddRange(Spread(Day(3, 12).AddMinutes(10), TimeSpan.FromMinutes(10), 1000).Select(at => Event(at, """, "Job": "huge" """)));
+        lines.AddRange(Spread(Day(3, 12).AddMinutes(35), TimeSpan.FromMinutes(10), 250).Select(at => Event(at, """, "Job": "medium" """)));
+
+        lines.AddRange(Enumerable.Range(0, 6).SelectMany(job => Spread(Day(4).AddMinutes(10 * job), TimeSpan.FromMinutes(2), 25).Select(at => Event(at, $", \"Job\": \"b{job}\""))));
+        lines.AddRange(new[] { 0, 25, 48, 58 }.SelectMany((minute, job) => Spread(Day(4, 12).AddMinutes(minute), TimeSpan.FromMinutes(2), 25).Select(at => Event(at, $", \"Job\": \"s{job}\""))));
+        lines.AddRange(new[] { 12, 36 }.SelectMany((minute, job) => Spread(Day(4, 12).AddMinutes(minute), TimeSpan.FromMinutes(10), 250).Select(at => Event(at, $", \"Job\": \"runaway{job + 1}\""))));
+
+        lines.AddRange(Enumerable.Range(0, 6000).Select(i => Event(Day(5).AddTicks(i * 12 * TimeSpan.TicksPerSecond / 10), $", \"Job\": \"j{i / 150}\"")));
+        lines.AddRange(Enumerable.Range(0, 5).Select(i => Event(Day(5, 12).AddSeconds(i - 5), """, "Job": "runaway" """)));
+        lines.AddRange(Enumerable.Range(0, 400).Select(i => Event(Day(5, 12).AddMilliseconds((i * 800) + 200), """, "Job": "runaway" """)));
+
+        lines.AddRange(Enumerable.Range(0, 6000).Select(i =>
+        {
+            var at = Day(6).AddTicks(i * 12 * TimeSpan.TicksPerSecond / 10);
+            var minute = (at - Day(6)).TotalMinutes;
+            var version = minute < 59 ? "v1" : $"v{2 + (int)((minute - 59) / 10)}";
+            return Event(at, $", \"Version\": \"{version}\"", failed: version == "v2" && i % 5 == 0);
+        }));
+
+        lines.AddRange(Enumerable.Range(0, 53 * 60).Select(i =>
+        {
+            var (second, at) = (i >= 26 * 60, i % (26 * 60));
+            return Event(Day(7, second ? 12 : 11).AddSeconds(at * (second ? 3600.0 / 1620 : 3600.0 / 1560)), $", \"Job\": \"j{i / 60}\"");
+        }));
+        lines.AddRange(Enumerable.Range(0, 30).Select(i => Event(Day(7, 12).AddSeconds(60 + (i * 115)), """, "Job": "runaway" """)));
+
+        foreach (var hour in new[] { 11, 12 })
+        {
+            var start = Day(8, hour);
+            lines.AddRange(Enumerable.Range(0, 195).SelectMany(logger => Enumerable.Range(0, 100).Select(i => Event(start.AddMilliseconds((logger * 18200) + (i * 100)), $", \"Logger\": \"logger{logger}\""))));
+            var target = hour == 11 ? 300 : 400;
+            lines.AddRange(Enumerable.Range(0, target).Select(i => Event(start.AddMilliseconds((3600000L * i / target) + 27), """, "Logger": "target" """)));
+            lines.AddRange(Enumerable.Range(0, 500 - target).Select(i => Event(start.AddMilliseconds((3600000L * i / (500 - target)) + 45), $", \"Logger\": \"other{hour}\"")));
+        }
+
+        lines.AddRange(Enumerable.Range(0, 10800).Select(i =>
+        {
+            var at = Day(9, 12).AddTicks(i * TimeSpan.TicksPerSecond / 3);
+            var high = at >= Day(9, 12).AddMinutes(5) && at < Day(9, 12).AddMinutes(55);
+            return Event(at, $", \"Route\": \"/a{i % 7}\"", failed: i % (high ? 25 : 50) == 0);
+        }));
+
+        return Backend.DatasetAsync("rate-change-ordinary", [.. lines.Chunk(15000).Select(chunk => (Batch)("[" + string.Join(",", chunk) + "]"))]);
+    }
+
+    [Theory]
+    [InlineData("from=2028-01-01T12:00:00Z&to=2028-01-01T12:15:00Z", "Job=j16 400/0 +0.25")]
+    [InlineData("from=2028-01-02T12:00:00Z&to=2028-01-02T12:20:00Z", "User=u50 144/0 +0.029")]
+    [InlineData("from=2028-01-03T12:00:00Z&to=2028-01-03T13:00:00Z", "Job=huge 1000/0 +0.444", "Job=medium 250/0 +0.111")]
+    [InlineData("from=2028-01-04T12:00:00Z&to=2028-01-04T13:00:00Z", "Job=runaway1 250/0 +0.417", "Job=runaway2 250/0 +0.417")]
+    public async Task Rate_change_measures_an_ordinary_value_by_the_others_not_itself_nor_a_dominant_or_runaway_one(string windows, params string[] significant)
+    {
+        // The size of an ordinary value is the mean of the others: not the value itself (a runaway among a few jobs was
+        // a quarter of its own measure: j16 400/0 z 19.2), not a user anonymous on 4 lines in 5 (u50 144/0 z 9.6), and not
+        // another runaway too large to be ordinary, found first (a huge job hid a medium one 5 times its peers, z 11.0;
+        // two runaways 10 times their peers hid each other, z 9.68). Before, each was may be chance.
+        var data = await RateChangeOrdinaryDatasetAsync();
+
+        var result = await RateChangeAsync(data, windows);
+
+        Assert.Equal(significant, Changes(result).Where((_, i) => result.GetProperty("changes")[i].GetProperty("significant").GetBoolean()));
+    }
+
+    [Theory]
+    [InlineData("from=2028-01-05T12:00:00Z&to=2028-01-05T13:00:00Z", "Job=runaway 400/5 +0.116")]
+    [InlineData("from=2028-01-06T12:00:00Z&to=2028-01-06T13:00:00Z", "Version=v2 450/50 +0.133")]
+    public async Task Rate_change_marks_a_value_cut_where_the_windows_meet_significant_unless_it_is_one_ordinary_value_carried_on(string windows, string value)
+    {
+        // A runaway of 405 lines started 5 seconds before the spike, among jobs of 150 (more than twice the largest of
+        // them), and a bad deploy that replaced v1, which ran through the baseline (a steady baseline: its turnover is the
+        // change itself): each is cut where the windows meet, and significant. Before, both were may be chance as
+        // ordinary values carried across the edge (400/5 z 19.0; 450/50 z 18.7).
+        var data = await RateChangeOrdinaryDatasetAsync();
+
+        var result = await RateChangeAsync(data, windows);
+
+        var row = result.GetProperty("changes")[Array.IndexOf(Changes(result), value)];
+        Assert.True(row.GetProperty("significant").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Rate_change_judges_hundreds_of_values_so_turnover_doesnt_crowd_out_a_runaway()
+    {
+        // 53 jobs of 60 lines, each only one hour has (a change of 3.6 to 3.8 points), and a runaway's 30 lines spread
+        // over the spike (1.8 points, z 5.35): significant and first (before, the 50 values judged were all jobs, and the
+        // runaway wasn't listed).
+        var data = await RateChangeOrdinaryDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2028-01-07T12:00:00Z&to=2028-01-07T13:00:00Z");
+
+        Assert.Equal("Job=runaway 30/0 +0.018", Changes(result)[0]);
+        Assert.Equal([true, .. Enumerable.Repeat(false, result.GetProperty("changes").GetArrayLength() - 1)], result.GetProperty("changes").EnumerateArray().Select(c => c.GetProperty("significant").GetBoolean()));
+    }
+
+    [Fact]
+    public async Task Rate_change_counts_every_value_of_a_property_among_those_compared()
+    {
+        // 198 loggers; target from 300 to 400 of 20000 lines (z 3.81, p 0.00014): under the cut for 198 values and the
+        // properties beside them, may be chance (before, the samples' estimate of the loggers was a few dozen, and it was
+        // significant).
+        var data = await RateChangeOrdinaryDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2028-01-08T12:00:00Z&to=2028-01-08T13:00:00Z");
+
+        var target = result.GetProperty("changes")[Array.IndexOf(Changes(result), "Logger=target 400/300 +0.005")];
+        Assert.Equal((3.81, false), (Math.Round(target.GetProperty("zScore").GetDouble(), 2), target.GetProperty("significant").GetBoolean()));
+    }
+
+    [Fact]
+    public async Task Rate_change_against_an_overlapping_baseline_lists_a_change_judged_by_half_a_point()
+    {
+        // Errors from 2% to 4% over 12:05-12:55, against the whole hour: as listed, 4% against 3.7% (a third of a point),
+        // but as judged, 4% against the 2% outside the spike (z 4.12). Listed and significant (before, not listed at all).
+        var data = await RateChangeOrdinaryDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2028-01-09T12:05:00Z&to=2028-01-09T12:55:00Z&baselineFrom=2028-01-09T12:00:00Z&baselineTo=2028-01-09T13:00:00Z");
+
+        var error = result.GetProperty("changes")[Array.IndexOf(Changes(result), "@Level=Error 360/396 +0.003")];
+        Assert.Equal((4.12, true), (Math.Round(error.GetProperty("zScore").GetDouble(), 2), error.GetProperty("significant").GetBoolean()));
     }
 
     private static string[] Changes(JsonElement result) =>

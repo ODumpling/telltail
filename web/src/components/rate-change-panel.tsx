@@ -15,6 +15,7 @@ import {
   formatChange,
   formatRatio,
   formatShare,
+  overlapNote,
   type BaselineOption,
   type RateChange,
   type TimeWindow,
@@ -55,7 +56,7 @@ export function RateChangePanel({
   const sameAsShown = spike.from === shown.from && spike.to === shown.to
   const option = sameAsShown && baseline === 'range' ? 'previous' : baseline
   const compared = baselineWindow(option, spike, shown)
-  const overlaps = Date.parse(compared.from) < Date.parse(spike.to) && Date.parse(spike.from) < Date.parse(compared.to)
+  const overlap = overlapNote(spike, compared)
   const { data, error, isPending } = useQuery(rateChangeQuery({ filter, signals, spike, baseline: compared }))
 
   return (
@@ -70,7 +71,7 @@ export function RateChangePanel({
             {data && ` (${data.events.toLocaleString()} ${data.events === 1 ? 'event' : 'events'})`}, compared with{' '}
             {formatDateTime(compared.from)} – {formatDateTime(compared.to)}
             {data && ` (${data.baselineEvents.toLocaleString()})`}.
-            {overlaps && ' The windows overlap: each change is judged on each window’s time outside the other.'}
+            {overlap && ` ${overlap}`}
           </p>
         </div>
         <div className="flex items-center gap-2">

@@ -5,7 +5,10 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
+using TellTail.Query;
 using TellTail.Server;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
@@ -267,6 +270,94 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         Assert.Equal(
             ["@Level=Information 197/198 -0.005", "@Level=Error 3/2 +0.005"],
             Changes(result).Select(c => c[..c.IndexOf(" z", StringComparison.Ordinal)]));
+    }
+
+    [Fact]
+    public async Task A_query_that_fails_stops_the_others_before_the_analysis_ends()
+    {
+        // Jobs of 5 minutes beside one stuck (so Job is compared, comes and goes, and its reference counts are queried); each per-value query fails
+        // once a reference count has started, which waits until it is cancelled. The failure is the response (400, as a
+        // store's archive limit is), and the reference counts were cancelled and had ended by then (before, the gate
+        // was released with them still running, and their slot's semaphore disposed under them).
+        var running = new FailingQuery.Counts();
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
+        {
+            services.AddSingleton(sp => new FailingQuery(sp.GetRequiredService<DuckDbEventStore>(), running));
+            services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<FailingQuery>());
+        });
+        var client = server.CreateAuthenticatedClient();
+        var start = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
+        await IngestAsync(client, Enumerable.Range(0, 360).Select(i => At(start.AddSeconds(i * 20), $"\"Job\": \"{(i % 3 == 0 ? "stuck" : $"j{i / 15}")}\"")));
+
+        using var response = await client.GetAsync("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("Injected per-value failure", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("detail").GetString());
+        Assert.True(running.Started > 0);
+        Assert.Equal((running.Started, 0), (running.Cancelled, running.Active));
+    }
+
+    [Fact]
+    public void Fishers_exact_test_of_a_large_table_sums_only_its_tails()
+    {
+        // 20,000 events of 20,000 against none of 100,000,000: one split of each 20,001 a loop over all of them reads;
+        // the tails are a few terms either side of the mode (expected 4).
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        Assert.Equal(0, RateChangeEndpoints.FisherExact(20_000, 20_000, 0, 100_000_000), 12);
+        Assert.Equal(1, RateChangeEndpoints.FisherExact(5, 100_000_000, 5, 100_000_000), 9);
+        Assert.Equal(0.0765, RateChangeEndpoints.FisherExact(5, 1500, 1, 20), 4);
+        Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1));
+    }
+
+    // Reads through the embedded store; a per-value query fails once a reference count (count distinct) has started,
+    // and a reference count waits until it is cancelled.
+    private sealed class FailingQuery(IEventQuery inner, FailingQuery.Counts counts) : IEventQuery
+    {
+        private readonly TaskCompletionSource _referenceStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public sealed class Counts
+        {
+            public int Started;
+            public int Cancelled;
+            public int Active;
+        }
+
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            inner.SearchAsync(search, cancellationToken);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            inner.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
+        {
+            if (aggregation.Query.Aggregates.Any(a => a.Function == AggregateFunction.CountDistinct))
+            {
+                Interlocked.Increment(ref counts.Started);
+                Interlocked.Increment(ref counts.Active);
+                _referenceStarted.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref counts.Cancelled);
+                    throw;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref counts.Active);
+                }
+            }
+
+            if (aggregation.Query.GroupBy.Any(g => g is PropertyGroup))
+            {
+                await _referenceStarted.Task.WaitAsync(cancellationToken);
+                throw new QueryTooLargeException("Injected per-value failure");
+            }
+
+            return await inner.AggregateAsync(aggregation, cancellationToken);
+        }
     }
 
     // An event at hour:minute with these attributes (JSON members).

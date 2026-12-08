@@ -7,6 +7,7 @@ import {
   formatChange,
   formatRatio,
   formatShare,
+  overlapNote,
   type RateChange,
   type RateChangeProperty,
 } from '@/lib/rate-change'
@@ -98,5 +99,23 @@ describe('formatting', () => {
     expect(displayValue(change({ value: 'web' }))).toBe('web')
     expect(displayValue(change({ value: true }))).toBe('true')
     expect(displayValue(change({ value: parseJson<{ v: RateChange['value'] }>('{"v":12345678901234567890}').v }))).toBe('12345678901234567890')
+  })
+})
+
+describe('overlapNote', () => {
+  const at = (hh: string) => `2026-12-03T${hh}:00.000Z`
+  const spike = { from: at('10:10'), to: at('10:20') }
+
+  it('says which window holds the other, or that they overlap in part', () => {
+    expect(overlapNote(spike, { from: at('10:00'), to: at('11:00') })).toMatch(/^The baseline holds the spike/)
+    expect(overlapNote(spike, { from: at('10:12'), to: at('10:18') })).toMatch(/^The spike holds the baseline/)
+    expect(overlapNote(spike, { from: at('10:05'), to: at('10:15') })).toMatch(/^The windows overlap/)
+    expect(overlapNote(spike, { from: at('10:15'), to: at('10:40') })).toMatch(/^The windows overlap/)
+  })
+
+  it('says nothing when the windows only meet or are apart', () => {
+    expect(overlapNote(spike, { from: at('10:00'), to: at('10:10') })).toBeNull()
+    expect(overlapNote(spike, { from: at('10:20'), to: at('10:30') })).toBeNull()
+    expect(overlapNote(spike, { from: at('09:00'), to: at('09:10') })).toBeNull()
   })
 })

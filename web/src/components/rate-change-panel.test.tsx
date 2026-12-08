@@ -174,11 +174,14 @@ function drag(left = 600, width = 300) {
   plots[0].options.hooks.setSelect[0](u)
 }
 
+// The chart loads after a dynamic import and the histogram query: allow for a busy machine.
+const chartLoaded = () => waitFor(() => expect(plots).toHaveLength(1), { timeout: 5000 })
+
 describe('Rate change', () => {
   it('compares a dragged spike with the period before and adds a clicked value to the filter', async () => {
     const analyses = stubApi()
     const { router } = renderApp(`/events?${range}&filter=${encodeURIComponent("@Service = 'web' or @Service = 'api'")}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
     expect(screen.getByRole('button', { name: 'Compare' })).toHaveAttribute('aria-pressed', 'true')
@@ -219,7 +222,7 @@ describe('Rate change', () => {
   it('compares the whole range from the keyboard against another baseline, and closes', async () => {
     const analyses = stubApi()
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     screen.getByRole('button', { name: 'Compare' }).focus()
     await userEvent.keyboard('{Enter}')
@@ -250,7 +253,7 @@ describe('Rate change', () => {
     const analyses = stubApi()
     const user = userEvent.setup()
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await user.click(screen.getByRole('button', { name: 'Compare' }))
     await user.click(screen.getByRole('button', { name: 'Compare the whole range' }))
@@ -290,7 +293,7 @@ describe('Rate change', () => {
     const analyses = stubApi()
     const user = userEvent.setup()
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     // 10:10:05 to 10:10:20: both in the same minute.
     await user.click(screen.getByRole('button', { name: 'Compare' }))
@@ -320,7 +323,7 @@ describe('Rate change', () => {
     const analyses = stubApi()
     const user = userEvent.setup()
     renderApp(`/events?from=2026-12-03T10%3A00%3A00.250Z&to=2026-12-03T11%3A00%3A00.000Z`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await user.click(screen.getByRole('button', { name: 'Compare' }))
     await user.click(screen.getByRole('button', { name: 'Compare the whole range' }))
@@ -339,7 +342,7 @@ describe('Rate change', () => {
     stubApi({ refuseWeek: true })
     const user = userEvent.setup()
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await user.click(screen.getByRole('button', { name: 'Compare' }))
     drag()
@@ -354,7 +357,7 @@ describe('Rate change', () => {
   it('says when the server is busy with other analyses', async () => {
     stubApi({ busy: true })
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
     drag()
@@ -365,7 +368,7 @@ describe('Rate change', () => {
   it('says how many properties were compared when no value changed enough', async () => {
     stubApi({ unchanged: true })
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
     drag()
@@ -377,7 +380,7 @@ describe('Rate change', () => {
   it('says when only values it can’t list changed enough', async () => {
     stubApi({ unlisted: true })
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
     drag()
@@ -390,7 +393,7 @@ describe('Rate change', () => {
     const analyses = stubApi()
     const user = userEvent.setup()
     const { router } = renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await user.click(screen.getByRole('button', { name: 'Compare' }))
     drag()
@@ -410,7 +413,7 @@ describe('Rate change', () => {
     const analyses = stubApi()
     const user = userEvent.setup()
     renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     await user.click(screen.getByRole('button', { name: 'Compare' }))
     drag()
@@ -425,7 +428,7 @@ describe('Rate change', () => {
   it('zooms as before when not comparing', async () => {
     const analyses = stubApi()
     const { router } = renderApp(`/events?${range}`)
-    await waitFor(() => expect(plots).toHaveLength(1))
+    await chartLoaded()
 
     drag()
 

@@ -202,16 +202,17 @@ function HistogramChart({
 }
 
 /**
- * Shows `spike` as the chart's selection box, the part of it on the plot (cleared when null or off the plot), without
- * running the select hook.
+ * Shows `spike` as the chart's selection box, the part of it on the plot (cleared when null, off the plot, or before
+ * the chart has a plot area to measure), without running the select hook.
  */
 function mark(plot: uPlot, spike: TimeWindow | null) {
-  const plotWidth = plot.over.clientWidth
-  const left = spike ? Math.max(plot.valToPos(Date.parse(spike.from) / 1000, 'x'), 0) : 0
-  const right = spike ? Math.min(plot.valToPos(Date.parse(spike.to) / 1000, 'x'), plotWidth) : 0
-  if (!spike || !(right > 0 && left < plotWidth)) {
+  const over = plot.over as HTMLElement | undefined
+  const plotWidth = over?.clientWidth ?? 0
+  const left = spike && over ? Math.max(plot.valToPos(Date.parse(spike.from) / 1000, 'x'), 0) : 0
+  const right = spike && over ? Math.min(plot.valToPos(Date.parse(spike.to) / 1000, 'x'), plotWidth) : 0
+  if (!spike || !over || !(right > 0 && left < plotWidth)) {
     if (plot.select?.width > 0) plot.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false)
     return
   }
-  plot.setSelect({ left, top: 0, width: Math.max(right - left, 1), height: plot.over.clientHeight }, false)
+  plot.setSelect({ left, top: 0, width: Math.max(right - left, 1), height: over.clientHeight }, false)
 }

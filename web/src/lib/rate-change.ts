@@ -22,7 +22,10 @@ export type RateChange = {
   change: number
   /** `share / baselineShare`; null with no baseline events. */
   ratio: number | null
-  /** The change's two-proportion z-score; null when a window had no events. */
+  /**
+   * The change's two-proportion z-score; when the windows overlap, of each window's events outside the other. Null when
+   * a window had no events, or, overlapping, had none outside the other (then nothing is significant).
+   */
   zScore: number | null
   /**
    * Whether the change is too large to be chance, as the server judges it: one of its two event counts is at least 5,
@@ -134,4 +137,18 @@ export function displayValue(change: RateChange): string {
   if (typeof value === 'string') return value
   if (typeof value === 'object') return value.rawJSON
   return String(value)
+}
+
+/**
+ * What the panel says when the windows overlap, as the server judges them: a baseline holding the spike (the whole range)
+ * is judged on its time outside the spike, a spike holding the baseline on its time outside it, and windows overlapping
+ * in part each on its time outside the other. Null when they don't overlap.
+ */
+export function overlapNote(spike: TimeWindow, baseline: TimeWindow): string | null {
+  const [from, to, baselineFrom, baselineTo] = [spike.from, spike.to, baseline.from, baseline.to].map((t) => Date.parse(t))
+  if (!(baselineFrom < to && from < baselineTo)) return null
+  if (baselineFrom <= from && to <= baselineTo)
+    return 'The baseline holds the spike: each change is judged against the baseline’s time outside the spike.'
+  if (from <= baselineFrom && baselineTo <= to) return 'The spike holds the baseline: each change is judged on the spike’s time outside it.'
+  return 'The windows overlap: each change is judged on each window’s time outside the other.'
 }
