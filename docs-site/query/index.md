@@ -33,7 +33,7 @@ Each query you run is kept in your query history, so you don't have to type it a
 
 The range picker offers relative ranges (last 5 minutes to last 30 days) and an absolute from/to range. With no range selected, the search covers all time. In the URL: `?range=1h`, or `?from=...&to=...` as ISO timestamps.
 
-The histogram above the list counts the matching events over time, stacked by level. Drag across it to zoom to that span; click a bar to narrow the range to its bucket, and, on one level's part of the bar, the query to that level too (`and @Level = 'Error'`). While [Compare](#rate-change) is on, a drag picks a spike instead and a click does nothing. An aggregate query's chart points and table rows open their own events the same way as on dashboards ([drilldowns](/features/dashboards-alerts#drilldowns)).
+The histogram above the list counts the matching events over time, stacked by level. Drag across it to zoom to that span; click a bar to narrow the range to its bucket, and, on one level's part of the bar, the query to that level too (`and @Level = 'Error'`). Click a level in the legend to hide it: the levels above it come down in its place. While [Compare](#rate-change) is on, a drag picks a spike instead and a click does nothing. An aggregate query's chart points and table rows open their own events the same way as on dashboards ([drilldowns](/features/dashboards-alerts#drilldowns)).
 
 ## Rate change
 

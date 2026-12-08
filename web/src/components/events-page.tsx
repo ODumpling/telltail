@@ -32,6 +32,7 @@ import {
   type LogEvent,
 } from '@/lib/api'
 import { saveFile, type ExportOption } from '@/lib/export'
+import { maxQueryLength } from '@/lib/drilldown'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { firstLine, formatTimestamp } from '@/lib/format'
 import { appendFilter, hasClause, propertyFilter } from '@/lib/property-filter'
@@ -162,10 +163,13 @@ export function EventsPage() {
 
   // A histogram bar: its bucket, and the level clicked, if one was (a filter that already narrows to it keeps it once),
   // with the filter the bar counted (the list's, or as it ran when it reads now(); then with the signals written in when
-  // one of them does).
+  // one of them does). Past the longest query the server takes, as a chart point's drilldown does: the bucket without
+  // the level, or, when the filter alone is too long, nothing.
   const pickBar = ({ from: start, to: end, level, filter: counted, signalsInWhere }: HistogramPick) => {
     const clause = level === undefined ? null : propertyFilter({ builtIn: 'Level' }, level, 'include')
-    const narrowed = !clause || hasClause(counted, clause) ? counted.trim() : appendFilter(counted, clause)
+    const withLevel = !clause || hasClause(counted, clause) ? counted.trim() : appendFilter(counted, clause)
+    const narrowed = withLevel.length <= maxQueryLength ? withLevel : counted.trim()
+    if (narrowed.length > maxQueryLength) return
     void navigate({
       search: (prev) => ({
         filter: narrowed || undefined,

@@ -1,12 +1,18 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import type { AggregateResult, Drilldown, LogEvent } from '@/lib/api'
 
+type Bars = { size: [number, number]; each: (u: unknown, seriesIdx: number, idx: number, left: number, top: number, width: number, height: number) => void }
+type Series = { label?: string; show?: boolean; paths?: { bars: Bars }; value?: (u: unknown, v: number | null, si: number, idx: number | null) => string }
 type Options = {
-  series: { label?: string; value?: (u: unknown, v: number | null, si: number, idx: number | null) => string }[]
-  hooks: { setSelect: ((u: unknown) => void)[] }
+  series: Series[]
+  hooks: {
+    setSelect: ((u: unknown) => void)[]
+    drawClear: ((u: unknown) => void)[]
+    setSeries: ((u: unknown, seriesIdx: number | null, opts: { show?: boolean }) => void)[]
+  }
   scales: { x: { range: [number, number] } }
   cursor: { dataIdx: (u: unknown, seriesIdx: number, closestIdx: number, x: number) => number | null }
 }
@@ -16,31 +22,69 @@ type Select = { left: number; top: number; width: number; height: number }
 // uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead, and the selection box it is
 // told to show over a plot area 600 pixels wide (the x scale's range across it). Each with its overlay (the plot area
 // that takes clicks, 600 by 120, at the page's top left in jsdom, so a click's clientX/clientY are pixels on the plot)
-// and y scale (pixels from the top are 100 - v), to click.
-type Plot = { options: Options; data: number[][]; over: HTMLElement; select: () => Select }
+// and y scale (pixels from the top are 100 - v), to click. On its canvas (`display.pxRatio` device pixels to a CSS
+// pixel) the plot starts 50 CSS pixels in, past the y axis, and its bars are drawn as uPlot 1.6.32's `bars()` draws
+// them, telling `each`: one per bucket of the x data, from its start, `size[0]` of its width, but touching when the gap
+// would be under a device pixel.
+type Plot = { options: Options; data: () => number[][]; over: HTMLElement; select: () => Select; plot: unknown; toggle: (seriesIdx: number) => void }
 const plots = vi.hoisted(() => [] as Plot[])
+const display = vi.hoisted(() => ({ pxRatio: 1 }))
 vi.mock('uplot', () => ({
   default: Object.assign(
     class {
       over: HTMLElement
       select: Select = { left: 0, top: 0, width: 0, height: 0 }
       options: Options
+      data: number[][]
+      series: Series[]
       constructor(options: Options, data: number[][], element: HTMLElement) {
         this.options = options
+        this.data = data
+        this.series = options.series.map((s) => ({ ...s, show: s.show ?? true }))
         this.over = Object.defineProperties(element.appendChild(document.createElement('div')), {
           clientWidth: { value: 600 },
           clientHeight: { value: 120 },
         })
-        plots.push({ options, data, over: this.over, select: () => this.select })
+        plots.push({
+          options,
+          data: () => this.data,
+          over: this.over,
+          select: () => this.select,
+          plot: this,
+          toggle: (i) => this.setSeries(i, { show: !this.series[i].show }),
+        })
+        this.draw()
+      }
+      draw() {
+        this.options.hooks.drawClear?.forEach((hook) => hook(this))
+        const ratio = display.pxRatio
+        const column = (this.over.clientWidth * ratio) / this.data[0].length
+        this.series.forEach((s, si) => {
+          const bars = s.paths?.bars
+          if (si === 0 || !s.show || !bars) return
+          let gap = column * (1 - bars.size[0])
+          if (gap < 1) gap = 0
+          this.data[0].forEach((_, i) => bars.each(this, si, i, 50 * ratio + i * column, 0, column - gap, 0))
+        })
       }
       // The x scale's range across the plot's width; the y scale 100 down to -20 from top to bottom.
       posToVal(px: number, scale: 'x' | 'y') {
         const [start, end] = this.options.scales.x.range
         return scale === 'x' ? start + ((end - start) * px) / this.over.clientWidth : 100 - px
       }
-      valToPos(value: number) {
+      valToPos(value: number, _scale: 'x', canvasPixels = false) {
         const [start, end] = this.options.scales.x.range
-        return ((value - start) / (end - start)) * this.over.clientWidth
+        const css = ((value - start) / (end - start)) * this.over.clientWidth
+        return canvasPixels ? (50 + css) * display.pxRatio : css
+      }
+      setSeries(i: number, opts: { show?: boolean }) {
+        this.series[i] = { ...this.series[i], ...opts }
+        this.options.hooks.setSeries?.forEach((hook) => hook(this, i, opts))
+        this.draw()
+      }
+      setData(data: number[][]) {
+        this.data = data
+        this.draw()
       }
       setSelect(select: Select) {
         this.select = select
@@ -48,7 +92,7 @@ vi.mock('uplot', () => ({
       setSize() {}
       destroy() {}
     },
-    { paths: { bars: () => () => null } },
+    { paths: { bars: (bars: Bars) => ({ bars }) } },
   ),
 }))
 
@@ -85,6 +129,7 @@ vi.mock('@microsoft/signalr', () => ({
 
 afterEach(() => {
   plots.length = 0
+  display.pxRatio = 1
   vi.useRealTimers()
 })
 
@@ -189,8 +234,8 @@ describe('Event histogram', () => {
     // Top of the stack first; the legend shows each level's own count.
     const series = plots[0].options.series.slice(1)
     expect(series.map((s) => s.label)).toEqual(['Error', 'Warning', 'Information'])
-    const first = plots[0].data[1].findIndex((v) => v > 0)
-    expect(plots[0].data.slice(1).map((values) => values[first])).toEqual([6, 5, 3])
+    const first = plots[0].data()[1].findIndex((v) => v > 0)
+    expect(plots[0].data().slice(1).map((values) => values[first])).toEqual([6, 5, 3])
     expect(series.map((s) => s.value!(null, null, 0, first))).toEqual(['1', '2', '3'])
     expect(screen.getByRole('img', { name: /Information 3, Warning 2, Error 1/ })).toBeInTheDocument()
   })
@@ -321,8 +366,8 @@ describe('Event histogram', () => {
     const [start] = plots[0].options.scales.x.range
     const { dataIdx } = plots[0].options.cursor
 
-    // 3.5 pixels in, 21s into the first bucket (its bar covers 27s of its 30s): that bar, in the legend too.
-    expect(dataIdx(null, 1, 1, start + 21)).toBe(0)
+    // 3.5 pixels in, 21s into the first bucket: that bar, in the legend too.
+    expect(dataIdx(plots[0].plot, 1, 1, start + 21)).toBe(0)
     fireEvent.click(plots[0].over, { clientX: 3.5, clientY: 10 })
     await waitFor(() =>
       expect(router.state.location.search).toEqual({ from: '2026-12-03T09:30:00.000Z', to: '2026-12-03T09:30:30.000Z' }),
@@ -330,6 +375,9 @@ describe('Event histogram', () => {
   })
 
   it('does nothing on a click in the gap between two bars, which the legend shows as no bar', async () => {
+    // At 3 device pixels a CSS pixel, a 5-pixel bucket is 15 device pixels: its gap (1.5) is drawn, so its bar covers
+    // 4.5 CSS pixels, 27s of its 30s. (At 2, the gap is 10 × (1 - 0.9), just under 1: not drawn.)
+    display.pxRatio = 3
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
     const next = '2026-12-03T09:30:30.000Z'
@@ -339,12 +387,55 @@ describe('Event histogram', () => {
     const [start] = plots[0].options.scales.x.range
 
     // 4.7 pixels in: 28.2s, past the first bar's 27s and before the second's start.
-    expect(plots[0].options.cursor.dataIdx(null, 1, 1, start + 28.2)).toBeNull()
+    expect(plots[0].options.cursor.dataIdx(plots[0].plot, 1, 1, start + 28.2)).toBeNull()
     fireEvent.click(plots[0].over, { clientX: 4.7, clientY: 10 })
+    // Nothing opens, even once the router has had its turn.
+    await act(async () => {})
+    expect(router.state.location.search).toEqual({ range: '1h' })
     // The second bar still opens.
     fireEvent.click(plots[0].over, { clientX: 5.5, clientY: 10 })
     await waitFor(() =>
       expect(router.state.location.search).toEqual({ from: '2026-12-03T09:30:30.000Z', to: '2026-12-03T09:31:00.000Z' }),
+    )
+  })
+
+  it('opens a narrow bar clicked near its end: uPlot draws narrow bars touching, without the gap', async () => {
+    // 120 bars over 600 pixels at 1 device pixel a CSS pixel: a gap of half a device pixel, which uPlot doesn't draw.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    const next = '2026-12-03T09:30:30.000Z'
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 3], [next, 'Information', 5]])))
+    const { router } = renderApp('/events?range=1h')
+    await waitFor(() => expect(plots).toHaveLength(1))
+    const [start] = plots[0].options.scales.x.range
+
+    // 4.75 pixels in, 95% across the first bucket (28.5s): the first bar, in the legend too.
+    expect(plots[0].options.cursor.dataIdx(plots[0].plot, 1, 1, start + 28.5)).toBe(0)
+    fireEvent.click(plots[0].over, { clientX: 4.75, clientY: 10 })
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ from: '2026-12-03T09:30:00.000Z', to: '2026-12-03T09:30:30.000Z' }),
+    )
+  })
+
+  it('takes a level hidden from the legend out of the stack, so a click where it was picks the level drawn there', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    // Bottom to top: Information 3, Warning 2, Error 1.
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 3], [from, 'Warning', 2], [from, 'Error', 1]])))
+    const { router } = renderApp('/events?range=1h')
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    // Series top first: Error, Warning, Information. Hiding Information brings Warning down to 0 to 2, Error 2 to 3.
+    act(() => plots[0].toggle(3))
+    expect(plots[0].data().slice(1).map((values) => values[0])).toEqual([3, 2, 0])
+    // At 1, where Information was drawn: Warning.
+    fireEvent.click(plots[0].over, { clientX: 2, clientY: 99 })
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        filter: "@Level = 'Warning'",
+        from: '2026-12-03T09:30:00.000Z',
+        to: '2026-12-03T09:30:30.000Z',
+      }),
     )
   })
 
@@ -384,16 +475,71 @@ describe('Event histogram', () => {
     )
   })
 
-  it('offers no click on a bar when the result can’t say how it ran', async () => {
+  it.each([
+    ['a computed field (one may read now())', `filter=${encodeURIComponent('$recent and a')}`],
+    ['a signal (one may read now())', 'signals=4'],
+    ['now()', `filter=${encodeURIComponent('@Timestamp > now\u0085() - 1m')}`],
+  ])('offers no click on a bar when the result can’t say how it ran and the filter has %s', async (_what, search) => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
     stubApi(({ from }) => Response.json({ ...counts([[from, 'Information', 3]]), drilldown: undefined }))
-    const { router } = renderApp('/events?range=1h')
+    const { router } = renderApp(`/events?range=1h&${search}`)
     expect(await screen.findByText(/Drag across the chart to zoom in/)).toBeInTheDocument()
+    await waitFor(() => expect(plots).toHaveLength(1))
+    const before = router.state.location.search
+
+    fireEvent.click(plots[0].over, { clientX: 2, clientY: 99 })
+    await act(async () => {})
+    expect(router.state.location.search).toEqual(before)
+  })
+
+  it('opens a bar with the filter as typed when the result can’t say how it ran but the filter holds the same events whenever it is read', async () => {
+    // A filter the server couldn't write out as it ran (too long once printed, say), with no signal, computed field or
+    // now(): read again, it holds what the bar counted.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    stubApi(({ from }) => Response.json({ ...counts([[from, 'Information', 3]]), drilldown: undefined }))
+    const { router } = renderApp(`/events?range=1h&filter=${encodeURIComponent("Message = 'cost: $5'")}`)
+    expect(await screen.findByText(/Click a bar to see its events/)).toBeInTheDocument()
     await waitFor(() => expect(plots).toHaveLength(1))
 
     fireEvent.click(plots[0].over, { clientX: 2, clientY: 99 })
-    expect(router.state.location.search).toEqual({ range: '1h' })
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        filter: "Message = 'cost: $5' and @Level = 'Information'",
+        from: '2026-12-03T09:30:00.000Z',
+        to: '2026-12-03T09:30:30.000Z',
+      }),
+    )
+  })
+
+  it('opens a bar’s bucket without its level when the level would make the filter longer than the server takes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 3]])))
+    // 4090 characters: with " and @Level = 'Information'", past 4096.
+    const filter = `a = '${'x'.repeat(4084)}'`
+    const { router } = renderApp(`/events?range=1h&filter=${encodeURIComponent(filter)}`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    // In the Information part.
+    fireEvent.click(plots[0].over, { clientX: 2, clientY: 99 })
+    await waitFor(() => expect(router.state.location.search).toEqual({ filter, from: '2026-12-03T09:30:00.000Z', to: '2026-12-03T09:30:30.000Z' }))
+  })
+
+  it('opens nothing for a bar whose filter alone is longer than the server takes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    const ran = `a = '${'x'.repeat(4100)}'`
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 3]], { where: ran })))
+    // The filter as it ran (now() written out) is what the bar opens with.
+    const { router } = renderApp(`/events?range=1h&filter=${encodeURIComponent('@Timestamp > now() - 1m')}`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+    const before = router.state.location.search
+
+    fireEvent.click(plots[0].over, { clientX: 2, clientY: 10 })
+    await act(async () => {})
+    expect(router.state.location.search).toEqual(before)
   })
 
   it('over all time, sizes the buckets to the days with data first (not stretched to now)', async () => {

@@ -1,6 +1,9 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import { QueryClientProvider } from '@tanstack/react-query'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { RateChangePanel } from '@/components/rate-change-panel'
+import { createQueryClient } from '@/lib/query-client'
 import { renderApp, signedIn } from '@/test/render-app'
 import type { LogEvent } from '@/lib/api'
 import type { RateChangeResult } from '@/lib/rate-change'
@@ -434,5 +437,29 @@ describe('Rate change', () => {
 
     await waitFor(() => expect(router.state.location.search).toMatchObject({ from: '2026-12-03T10:10:00.000Z', to: '2026-12-03T10:15:00.000Z' }))
     expect(analyses).toHaveLength(0)
+  })
+
+  it('takes a spike that is the whole range shown, written another way, as the whole range: not its own baseline', async () => {
+    const analyses = stubApi()
+    // The same instants as the range shown, written with other digits and an offset.
+    render(
+      <QueryClientProvider client={createQueryClient({ onUnauthorized: () => {}, retry: false })}>
+        <RateChangePanel
+          filter=""
+          spike={{ from: '2026-12-03T10:00:00.00050Z', to: '2026-12-03T12:00:00.000+01:00' }}
+          shown={{ from: '2026-12-03T10:00:00.0005Z', to: '2026-12-03T11:00:00.000Z' }}
+          baseline="range"
+          onSpikeChange={() => {}}
+          onBaselineChange={() => {}}
+          onFilter={() => {}}
+          onClose={() => {}}
+        />
+      </QueryClientProvider>,
+    )
+
+    expect(screen.getByRole('option', { name: 'The whole range shown' })).toBeDisabled()
+    // Against the period as long before it instead.
+    await waitFor(() => expect(analyses).toHaveLength(1))
+    expect(analyses[0].get('baselineTo')).toBe('2026-12-03T10:00:00.0005Z')
   })
 })

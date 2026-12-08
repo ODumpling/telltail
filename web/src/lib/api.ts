@@ -707,7 +707,7 @@ export const eventHistogramQuery = ({
 }) =>
   queryOptions({
     queryKey: ['histogram', { filter, from, to, ...(signals.ids.length > 0 && { signals: signals.key }) }],
-    // `drilldown`: how the bars ran (their filter as written out, see `barFilter`); left out when they can't be opened.
+    // `drilldown`: how the bars ran (their filter as written out, see `barFilter`); left out when it can't be written out.
     queryFn: async (): Promise<Histogram & { bucket: string; truncated: boolean; drilldown?: Drilldown }> => {
       let start = from ? Date.parse(from) : undefined
       let end = to ? Date.parse(to) : Date.now()

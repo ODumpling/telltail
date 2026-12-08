@@ -139,18 +139,24 @@ describe('histogram', () => {
     expect(shiftInstant('1970-01-01T00:00:00.0002Z', { ms: 0, ticks: 7000 }, -1)).toBe('1969-12-31T23:59:59.9995Z')
   })
 
-  it('finds the bar under a time as the chart draws them: none in the gap after one, or outside', () => {
-    const times = [0, 1000, 2000]
-    expect(barAt(times, 1000, 0)).toBe(0)
+  it('finds the bar drawn under a pixel: none in a gap between bars, or outside them', () => {
+    // Bars with gaps between them, as uPlot draws wide ones.
+    const wide = [0, 1, 2].map((i) => ({ left: 10 + i * 20, width: 18 }))
+    expect(barAt(wide, 10)).toBe(0)
     // Past the middle of the first bar, where the second's start is nearer: still the first.
-    expect(barAt(times, 1000, 750)).toBe(0)
-    expect(barAt(times, 1000, 899)).toBe(0)
-    expect(barAt(times, 1000, 900)).toBeNull()
-    expect(barAt(times, 1000, 1000)).toBe(1)
-    expect(barAt(times, 1000, 2950)).toBeNull()
-    expect(barAt(times, 1000, -1)).toBeNull()
-    expect(barAt(times, 1000, 3000)).toBeNull()
-    expect(barAt([], 1000, 0)).toBeNull()
+    expect(barAt(wide, 27.9)).toBe(0)
+    expect(barAt(wide, 28)).toBeNull()
+    expect(barAt(wide, 30)).toBe(1)
+    expect(barAt(wide, 9.9)).toBeNull()
+    expect(barAt(wide, 68)).toBeNull()
+    // Touching bars (uPlot drops a gap under a device pixel): 95% across the first is still the first.
+    const touching = [0, 1, 2].map((i) => ({ left: i * 5, width: 5 }))
+    expect(barAt(touching, 4.75)).toBe(0)
+    expect(barAt(touching, 5)).toBe(1)
+    expect(barAt(touching, 15)).toBeNull()
+    // Nothing drawn yet (or every level hidden).
+    expect(barAt([], 0)).toBeNull()
+    expect(barAt(touching, Number.NaN)).toBeNull()
   })
 
   it('keeps an instant finer than a millisecond as given, and writes others in UTC', () => {

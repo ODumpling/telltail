@@ -93,24 +93,33 @@ export function toHistogram(result: AggregateResult, width: number, start: numbe
   }
 }
 
-/** How much of its bucket's width a bar covers, from the bucket's start: the rest, to the next bar, is a gap. */
+/**
+ * How much of its bucket's width a bar is asked to cover, from the bucket's start. The chart may draw it wider: uPlot
+ * drops a gap narrower than one device pixel, so narrow bars touch. Where a bar is, is read from how it was drawn
+ * ({@link barAt}), not worked out from this.
+ */
 export const barWidth = 0.9
 
+/** Where a bar was drawn across the plot, in canvas pixels: from `left`, `width` wide. */
+export type BarSpan = { left: number; width: number }
+
 /**
- * The bar under `ms` (an index into `times`), as the chart draws them: bucket i spans [times[i], times[i] + width),
- * and its bar covers the first {@link barWidth} of it. Null in the gap after a bar and outside the buckets.
+ * The bar drawn under `px` (canvas pixels across the plot), by its index in `bars` (as the chart last drew them, one
+ * per bucket). Null in a gap between bars, outside them, and before any are drawn.
  */
-export function barAt(times: readonly number[], width: number, ms: number): number | null {
-  if (times.length === 0 || !(width > 0) || !Number.isFinite(ms)) return null
-  const index = Math.floor((ms - times[0]) / width)
-  if (index < 0 || index >= times.length) return null
-  return ms - times[index] < width * barWidth ? index : null
+export function barAt(bars: readonly (BarSpan | undefined)[], px: number): number | null {
+  if (!Number.isFinite(px)) return null
+  const index = bars.findIndex((bar) => bar != null && px >= bar.left && px < bar.left + bar.width)
+  return index < 0 ? null : index
 }
 
-/** Cumulative counts, bottom level first: the top of each level's bar. */
-export function stack(levels: Histogram['levels']) {
+/**
+ * Cumulative counts, bottom level first: the top of each level's bar. A level not `shown` (hidden from the legend)
+ * counts as none, so the levels above it are drawn down where it was.
+ */
+export function stack(levels: Histogram['levels'], shown?: readonly boolean[]) {
   const sums: number[][] = []
-  levels.forEach(({ counts }, i) => sums.push(counts.map((n, j) => n + (i > 0 ? sums[i - 1][j] : 0))))
+  levels.forEach(({ counts }, i) => sums.push(counts.map((n, j) => (shown?.[i] === false ? 0 : n) + (i > 0 ? sums[i - 1][j] : 0))))
   return sums
 }
 

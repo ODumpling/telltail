@@ -151,8 +151,12 @@ export function drillNote(drill: DrillDown): string | undefined {
   return notes.length === 0 ? undefined : notes.join('; ')
 }
 
-/** Whether a filter calls now() (outside strings and quoted names): it means other events each time it is read. */
-export const callsNow = (filter: string) => /(?<![\p{L}\p{N}_.@$])now\s*\(/iu.test(unquoted(filter))
+/**
+ * Whether a filter calls now() (outside strings and quoted names): it means other events each time it is read. Between
+ * `now` and `(`, the whitespace the server's lexer skips (.NET `char.IsWhiteSpace`: tab to carriage return, U+0085 and
+ * the Unicode space, line and paragraph separators), not JS `\s`, which leaves out U+0085 and takes in U+FEFF.
+ */
+export const callsNow = (filter: string) => /(?<![\p{L}\p{N}_.@$])now[\t-\r\u0085\p{Zs}\p{Zl}\p{Zp}]*\(/iu.test(unquoted(filter))
 
 /**
  * The filter a bar of the Events histogram opens with, from the histogram result's `drilldown` (`spec`): the list's
@@ -160,8 +164,18 @@ export const callsNow = (filter: string) => /(?<![\p{L}\p{N}_.@$])now\s*\(/iu.te
  * so no longer hold what the bar counted; then the server's `where` as the bars ran (now() written as the instant
  * they ran), with the signals written in when one of them calls it (`signalsInWhere`: opened without them), as a
  * group's drilldown does (decision 28).
+ *
+ * Without a `spec` (the server couldn't write the filter as it ran: a computed field defined with now(), or a filter
+ * that is too long or doesn't parse back once printed), the list's filter as typed when it is sure to hold the same
+ * events when read again: no selected signals (one may call now()), no computed field (`$name`, which may) and no
+ * now(). Otherwise null: the bars can't be opened.
  */
-export function barFilter(filter: string, spec: Pick<Drilldown, 'where' | 'signalsInWhere'>): { filter: string; signalsInWhere: boolean } {
+export function barFilter(
+  filter: string,
+  spec: Pick<Drilldown, 'where' | 'signalsInWhere'> | null | undefined,
+  hasSignals: boolean,
+): { filter: string; signalsInWhere: boolean } | null {
+  if (!spec) return hasSignals || unquoted(filter).includes('$') || callsNow(filter) ? null : { filter: filter.trim(), signalsInWhere: false }
   const signalsInWhere = Boolean(spec.signalsInWhere)
   return { filter: signalsInWhere || callsNow(filter) ? (spec.where ?? '') : filter.trim(), signalsInWhere }
 }

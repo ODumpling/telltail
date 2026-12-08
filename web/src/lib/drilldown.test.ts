@@ -310,15 +310,34 @@ describe('pickPoint', () => {
 describe('barFilter', () => {
   it('keeps the list’s filter unless it or a signal reads now(): then the filter as the bars ran', () => {
     const ran = "@Timestamp > '2026-12-03T10:29:00.0000000Z'"
-    expect(barFilter(' a or b ', { where: '(a or b)' })).toEqual({ filter: 'a or b', signalsInWhere: false })
-    expect(barFilter('@Timestamp > now() - 1m', { where: ran })).toEqual({ filter: ran, signalsInWhere: false })
-    expect(barFilter('a', { where: `x and a`, signalsInWhere: true })).toEqual({ filter: 'x and a', signalsInWhere: true })
-    expect(barFilter('', { where: null })).toEqual({ filter: '', signalsInWhere: false })
+    expect(barFilter(' a or b ', { where: '(a or b)' }, false)).toEqual({ filter: 'a or b', signalsInWhere: false })
+    expect(barFilter('@Timestamp > now() - 1m', { where: ran }, false)).toEqual({ filter: ran, signalsInWhere: false })
+    expect(barFilter('a', { where: `x and a`, signalsInWhere: true }, true)).toEqual({ filter: 'x and a', signalsInWhere: true })
+    expect(barFilter('', { where: null }, false)).toEqual({ filter: '', signalsInWhere: false })
+  })
+
+  it('without a spec, keeps the list’s filter only when it reads the same events whenever it is read', () => {
+    expect(barFilter(' a or b ', undefined, false)).toEqual({ filter: 'a or b', signalsInWhere: false })
+    // A `$` in a string isn't a computed field.
+    expect(barFilter("Message = '$5'", null, false)).toEqual({ filter: "Message = '$5'", signalsInWhere: false })
+    expect(barFilter('', undefined, false)).toEqual({ filter: '', signalsInWhere: false })
+    expect(barFilter('a', undefined, true)).toBeNull()
+    expect(barFilter('$recent', undefined, false)).toBeNull()
+    expect(barFilter('@Timestamp > now() - 1m', undefined, false)).toBeNull()
   })
 
   it('tells a call of now() from the word in text, a name or another function', () => {
     expect(callsNow('@Timestamp > NOW ( ) - 1h')).toBe(true)
     expect(callsNow("Message = 'now()'")).toBe(false)
     expect(callsNow('`now(`(1) = 2 or snow(x) or a.now(1) or now = 1')).toBe(false)
+  })
+
+  it('skips the whitespace the server’s lexer does between now and (, and only that', () => {
+    // .NET's char.IsWhiteSpace: U+0085 (which JS \s leaves out), no-break and other Unicode spaces, line separators.
+    for (const space of ['\u0085', ' ', ' ', ' ', ' ', ' ', '　', '\t\n\v\f\r'])
+      expect(callsNow(`@Timestamp > now${space}() - 1h`)).toBe(true)
+    // U+FEFF (in JS \s) and U+200B aren't whitespace there: the lexer refuses them, so no call.
+    expect(callsNow('@Timestamp > now﻿() - 1h')).toBe(false)
+    expect(callsNow('@Timestamp > now​() - 1h')).toBe(false)
   })
 })

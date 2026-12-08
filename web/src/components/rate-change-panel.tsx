@@ -52,8 +52,9 @@ export function RateChangePanel({
   onClose: () => void
 }) {
   const id = useId()
-  // Comparing the whole range with itself says nothing: the period before instead.
-  const sameAsShown = spike.from === shown.from && spike.to === shown.to
+  // Comparing the whole range with itself says nothing: the period before instead. Compared as instants: the same one
+  // can be written more than one way (`.0005Z`, `.00050Z`, an offset).
+  const sameAsShown = compareInstants(spike.from, shown.from) === 0 && compareInstants(spike.to, shown.to) === 0
   const option = sameAsShown && baseline === 'range' ? 'previous' : baseline
   const compared = baselineWindow(option, spike, shown)
   const overlap = overlapNote(spike, compared)
