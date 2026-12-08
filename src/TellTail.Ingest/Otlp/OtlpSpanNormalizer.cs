@@ -60,16 +60,13 @@ public static class OtlpSpanNormalizer
                         }
 
                         var normalized = Normalize(span, scopeSpans.Scope, resource, service, environment, ingestedAt);
-                        var key = (normalized.TraceId, normalized.SpanId);
-                        if (spans.Count >= maxRows && !seen.Contains(key))
+                        if (!seen.Add((normalized.TraceId, normalized.SpanId)))
                         {
-                            throw new TooManyRowsException("spans", maxRows); // one past the cap; a repeat isn't a row
+                            continue; // a span sent twice in one request is stored once, as first sent; a repeat isn't a row
                         }
 
-                        if (seen.Add(key))
-                        {
-                            spans.Add(normalized); // a span sent twice in one request is stored once, as first sent
-                        }
+                        TooManyRowsException.ThrowIfFull(spans.Count, maxRows, "spans");
+                        spans.Add(normalized);
                     }
                     catch (Exception ex) when (ex is InvalidEventException or ArgumentException)
                     {

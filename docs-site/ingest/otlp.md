@@ -129,13 +129,13 @@ The profiles protocol is still in development upstream (`v1development`): its me
 
 ## Limits
 
-The request body limit is the server's request body limit (30 MB by default); over gRPC it applies to the decompressed message.
+The request body limit is the server's request body limit (`Kestrel:Limits:MaxRequestBodySize`, 30 MB by default, or a [public key](/ingest/browser)'s cap when lower). It applies to the body once decompressed too, over HTTP and gRPC, so lowering it also bounds what a gzipped request expands to. With the server's limit removed, OTLP/HTTP still stops decompressing at 30 MB, and gRPC has no limit.
 
-A request with more records (log records, spans or metric data points) than `Ingest:QueueCapacity` is refused as a whole, `413` (gRPC `RESOURCE_EXHAUSTED`). The records are counted on the request's encoded bytes before it is parsed, so a small, highly compressible request of many tiny records is refused without being parsed. Records count as sent:
+A request with more records (log records, spans or metric data points) than `Ingest:QueueCapacity` is refused as a whole, `413` (gRPC `RESOURCE_EXHAUSTED`). The records are counted on the request's encoded bytes before it is parsed, so a small, highly compressible request of many tiny records is refused without being parsed. (A protobuf request is read through on its bytes first whatever its size, and one that doesn't read as the message, a field of wire type 6 or 7 included, is refused with `400`, gRPC `INVALID_ARGUMENT`.) Records count as sent:
 - records rejected in `partial_success` count;
 - a span repeated in the request counts each time;
 - data points of every metric type count, as do points flagged as having no recorded value, which aren't stored.
 
 Profiles are parsed first, then refused at the first sample past the limit as their rows are built.
 
-Fields the server doesn't know are dropped as they are read. A request within the record limit is parsed whole before its records are converted, so its memory grows with the body. Many tiny nested values, such as millions of empty attributes, can make a 30 MB body take about 1 GB while it is converted ([#291](https://github.com/ODumpling/telltail/issues/291)). Lower the request body limit if that matters.
+Fields the server doesn't know are dropped as they are read. A request within the record limit is parsed whole before its records are converted, so its memory grows with the body. Many tiny nested values, such as millions of empty attributes, can make a 30 MB body take about 1 GB while it is converted ([#291](https://github.com/ODumpling/telltail/issues/291)). That cost grows with the decompressed body, so lower the request body limit if it matters.

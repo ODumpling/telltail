@@ -158,21 +158,135 @@ public sealed class OtlpRecordsTests
         Assert.Equal(request, OtlpPayload.Parse<ExportMetricsServiceRequest>(json, OtlpEncoding.Json, 8));
     }
 
-    // A message whose length runs past the end: parsing builds what is there before failing, so that much counts.
+    // A message whose length runs past what holds it doesn't parse: refused as malformed on the bytes, whatever the cap.
     [Fact]
-    public void Records_past_a_length_that_runs_out_still_count()
+    public void A_length_past_the_end_is_malformed()
     {
-        var records = Repeat(Len(2, []), Cap + 1);
-        var body = (byte[])[0x0A, 0xFF, 0xFF, 0xFF, 0x07, .. Len(2, records)]; // resource_logs claiming 16 MB
+        var records = Repeat(Len(2, []), Sent);
+        var body = (byte[])[0x0A, 0xFF, 0xFF, 0xFF, 0x7F, .. Len(2, records)]; // resource_logs claiming 256 MB
+        var inner = Len(1, [0x12, 0xFF, 0xFF, 0x3F, .. Repeat(Len(2, []), Cap + 1)]); // scope_logs claiming 1 MB in a short resource_logs
 
-        Assert.Equal(Cap + 1, OtlpRecords.Logs.Count(new ReadOnlySequence<byte>(body)));
-        Assert.Throws<TooManyRowsException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf, Cap));
-        Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf, Cap + 1));
+        Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf, Cap));
+        Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf));
+        Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(inner, OtlpEncoding.Protobuf, Cap));
+        var (_, allocated) = Measure(() => Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf, Cap)));
+        Assert.True(allocated < Bounded, $"Refusing allocated {allocated / 1024} KB.");
+    }
+
+    // Wire types 6 and 7 don't exist. Parsing, dropping unknown fields, skips one as if it were empty; kept, it failed. So
+    // one is refused on the bytes as malformed, before parsing and whatever the cap, wherever it is: otherwise one ahead of
+    // the records would stop the count short and the request would be parsed whole.
+    [Theory]
+    [InlineData("top level", 0x16)] // field 2, wire type 6
+    [InlineData("top level", 0x1F)] // field 3, wire type 7
+    [InlineData("in a resource", 0x16)]
+    [InlineData("in a scope", 0x0E)]
+    [InlineData("in a group", 0x2E)]
+    [InlineData("in the first record", 0x0E)]
+    public void A_field_of_wire_type_6_or_7_is_malformed(string where, byte tag)
+    {
+        Check<ExportLogsServiceRequest>([1, 2, 2]);
+        Check<ExportTraceServiceRequest>([1, 2, 2]);
+        Check<ExportMetricsServiceRequest>([1, 2, 2, Metric.GaugeFieldNumber, 1]);
+
+        // `path`: the field numbers from the request to the records.
+        void Check<T>(int[] path)
+            where T : IMessage<T>, new()
+        {
+            var body = Prefixed(where, tag, path);
+
+            Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<T>(body, OtlpEncoding.Protobuf, Cap)); // warm-up
+            var (exception, allocated) = Measure(() => Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<T>(body, OtlpEncoding.Protobuf, Cap)));
+
+            Assert.StartsWith("Malformed OTLP protobuf payload: ", exception.Message);
+            Assert.True(allocated < Bounded, $"{typeof(T).Name}, {where}: refusing allocated {allocated / 1024} KB.");
+            Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<T>(body, OtlpEncoding.Protobuf)); // no cap (Kafka, object storage, ...)
+            Assert.Throws<InvalidEventException>(() => OtlpPayload.ParseProtobuf<T>(Segments(body, 5), Cap)); // gRPC
+        }
+    }
+
+    // A request with `tag` where `where` says, ahead of a million empty records.
+    private static byte[] Prefixed(string where, byte tag, int[] path)
+    {
+        var level = where switch { "top level" => 0, "in a resource" => 1, "in a scope" => 2, _ => -1 };
+        var records = Repeat(Len(path[^1], []), Sent);
+        var contents = where switch
+        {
+            "in a group" => (byte[])[.. Group(5, [tag]), .. records],
+            "in the first record" => [.. Len(path[^1], [tag]), .. records],
+            _ => records,
+        };
+
+        // From what holds the records out to the request.
+        for (var k = path.Length - 1; ; k--)
+        {
+            contents = k == level ? [tag, .. contents] : contents;
+            if (k == 0)
+            {
+                return contents;
+            }
+
+            contents = Len(path[k - 1], contents);
+        }
+    }
+
+    // Nesting as deep as parsing takes is read, one level deeper is malformed: messages 100 deep (here attribute values in
+    // a log record), unknown groups 99 deep at the top level (one fewer than parsing took when unknown fields were kept).
+    [Fact]
+    public void Nesting_is_refused_where_parsing_refuses_it()
+    {
+        byte[] Messages(int depth)
+        {
+            // request → resource_logs → scope_logs → log_records → attributes → value (an AnyValue, 5 deep), then its
+            // array_value and that one's values in turn, a level each, to the deepest message.
+            var value = (byte[])[];
+            for (var level = depth; level > 5; level--)
+            {
+                value = Len(level % 2 == 0 ? 5 : 1, value);
+            }
+
+            return Len(1, Len(2, Len(2, Len(6, Len(2, value)))));
+        }
+
+        byte[] Groups(int depth)
+        {
+            var groups = (byte[])[];
+            for (var i = 0; i < depth; i++)
+            {
+                groups = Group(5, groups);
+            }
+
+            return groups;
+        }
+
+        foreach (var (body, parses) in new[] { (Messages(100), true), (Messages(101), false), (Groups(99), true), (Groups(100), false) })
+        {
+            var parser = new MessageParser<ExportLogsServiceRequest>(() => new()).WithDiscardUnknownFields(true);
+            Assert.Equal(parses, Record.Exception(() => parser.ParseFrom(body)) is null);
+            Assert.Equal(parses, Record.Exception(() => OtlpRecords.Logs.Count(new ReadOnlySequence<byte>(body))) is null);
+            Assert.Equal(parses, Record.Exception(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Protobuf, Cap)) is null);
+        }
+    }
+
+    // A repeated number's values can come packed, in one length-delimited field: parsing takes a negative length there as
+    // none, so the bytes after it still read.
+    [Fact]
+    public void A_packed_field_with_a_negative_length_is_empty_as_parsing_reads_it()
+    {
+        // A histogram data point's bucket_counts (field 6, packed fixed64) with length -1, then flags = 7.
+        var point = (byte[])[0x32, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, .. Varint(10, 7)];
+        var body = Len(1, Len(2, Len(2, Len(Metric.HistogramFieldNumber, Len(1, point)))));
+
+        var parsed = OtlpPayload.Parse<ExportMetricsServiceRequest>(body, OtlpEncoding.Protobuf, Cap);
+
+        var histogram = parsed.ResourceMetrics[0].ScopeMetrics[0].Metrics[0].Histogram.DataPoints.Single();
+        Assert.Equal((7u, 0), (histogram.Flags, histogram.BucketCounts.Count));
     }
 
     // OTLP/JSON takes the proto field names too, and escapes in names; records under other fields don't count.
     [Theory]
     [InlineData("""{"resource_logs":[{"scope_logs":[{"log_records":[{},{},{}]}]}]}""", 3)]
+    [InlineData("""{"resourceLogs":[{"scope_logs":[{"logRecords":[{},{}]}]}]}""", 2)]
     [InlineData("""{"resourceLogs":[{"scopeLogs":[{"logRecords":[{},{}]},{"logRecords":[{"body":{"stringValue":"x"}}]}]}]}""", 3)]
     [InlineData("""{"resourceLogs":[{"scopeLogs":[{"logRecords":[{}]}],"x":{"logRecords":[{},{},{}]}}],"logRecords":[{},{}]}""", 1)]
     [InlineData("""{"resourceLogs":[{"scopeLogs":[{"scope":{"logRecords":[{},{},{}]},"logRecords":[{"attributes":[{"key":"logRecords","value":{"arrayValue":{"values":[{},{}]}}}]}]}]}]}""", 1)]
@@ -228,7 +342,24 @@ public sealed class OtlpRecordsTests
     {
         byte[] body = [.. "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\""u8, 0xC3, 0x28, .. "\"}}]}]}]}"u8];
 
-        Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, Cap));
+        var exception = Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(body, OtlpEncoding.Json, Cap));
+        Assert.Equal("Malformed OTLP JSON payload: text that is not valid UTF-8.", exception.Message);
+    }
+
+    // A key repeated in one object: a repeated field gets the values of every occurrence, all of them counted; another
+    // field takes the last value; a oneof set twice is malformed.
+    [Fact]
+    public void Json_keys_repeated_in_an_object_are_read()
+    {
+        var twice = Encoding.UTF8.GetBytes("""{"resourceLogs":[{"scopeLogs":[{"logRecords":[{}],"logRecords":[{},{}]}]}]}""");
+        var scalar = Encoding.UTF8.GetBytes("""{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityText":"a","severityText":"b"}]}]}]}""");
+        var oneof = Encoding.UTF8.GetBytes(
+            """{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"q","gauge":{"dataPoints":[{}]},"sum":{"dataPoints":[{}]}}]}]}]}""");
+
+        Assert.Throws<TooManyRowsException>(() => OtlpPayload.Parse<ExportLogsServiceRequest>(twice, OtlpEncoding.Json, 2));
+        Assert.Equal(3, OtlpPayload.Parse<ExportLogsServiceRequest>(twice, OtlpEncoding.Json, 3).ResourceLogs[0].ScopeLogs[0].LogRecords.Count);
+        Assert.Equal("b", OtlpPayload.Parse<ExportLogsServiceRequest>(scalar, OtlpEncoding.Json, Cap).ResourceLogs[0].ScopeLogs[0].LogRecords[0].SeverityText);
+        Assert.Throws<InvalidEventException>(() => OtlpPayload.Parse<ExportMetricsServiceRequest>(oneof, OtlpEncoding.Json, Cap));
     }
 
     private static (T Result, long Allocated) Measure<T>(Func<T> action)

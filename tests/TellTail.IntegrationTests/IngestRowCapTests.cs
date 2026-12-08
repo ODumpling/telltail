@@ -150,6 +150,56 @@ public sealed class IngestRowCapTests : IAsyncDisposable
         await invoker.AsyncUnaryCall(OtlpGrpc.ExportMetrics, null, options, Points(Run(), Cap));
     }
 
+    // Compressed, the message is counted once gzip is undone; the refusal doesn't break the channel.
+    [Fact]
+    public async Task Grpc_gzip_over_the_cap_is_resource_exhausted_and_the_channel_still_works()
+    {
+        var invoker = OtlpGrpcTests.Invoker(_server);
+        var gzip = new CallOptions(new Metadata { { "grpc-internal-encoding-request", "gzip" } }, cancellationToken: Ct);
+        var under = Run();
+
+        var refused = await Assert.ThrowsAsync<RpcException>(() => invoker.AsyncUnaryCall(OtlpGrpc.ExportLogs, null, gzip, Logs(Run(), Cap + 1)).ResponseAsync);
+        await invoker.AsyncUnaryCall(OtlpGrpc.ExportLogs, null, gzip, Logs(under, Cap));
+
+        Assert.Equal(StatusCode.ResourceExhausted, refused.StatusCode);
+        Assert.Equal($"Too many events in one request; {TooMany}.", refused.Status.Detail);
+        Assert.Equal(Cap, (await Events()).Count(e => Run(e) == under));
+    }
+
+    // A field of wire type 6 or 7 (there are none) ahead of the records: parsing, dropping unknown fields, would skip it as
+    // if empty, so the bytes are refused as malformed (400, gRPC INVALID_ARGUMENT) before parsing, as they were when unknown
+    // fields were kept, rather than counted short (here none counted, so over the cap) and parsed whole.
+    [Fact]
+    public async Task A_field_of_wire_type_6_or_7_is_malformed_over_http_and_grpc()
+    {
+        var client = _server.CreateClient();
+        var invoker = OtlpGrpcTests.Invoker(_server);
+        var cases = new (string Path, Method<byte[], byte[]> Method, byte[] Body)[]
+        {
+            ("/v1/logs", Raw(OtlpGrpc.ExportLogs), [0x16, .. Logs(Run(), Cap + 1).ToByteArray()]), // field 2, wire type 6
+            ("/v1/traces", Raw(OtlpGrpc.ExportTraces), [0x1F, .. Spans(OtlpTraceTests.NewTraceId(), Cap + 1).ToByteArray()]), // field 3, wire type 7
+            ("/v1/metrics", Raw(OtlpGrpc.ExportMetrics), [0x0E, .. Points(Run(), Cap + 1).ToByteArray()]), // field 1, wire type 6
+        };
+
+        foreach (var (path, method, body) in cases)
+        {
+            var content = new ByteArrayContent(body);
+            content.Headers.ContentType = new("application/x-protobuf");
+            var response = await client.PostAsync(path, content, Ct);
+            var grpc = await Assert.ThrowsAsync<RpcException>(() => invoker.AsyncUnaryCall(method, null, new(cancellationToken: Ct), body).ResponseAsync);
+
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            var status = Google.Rpc.Status.Parser.ParseFrom(await response.Content.ReadAsByteArrayAsync(Ct));
+            Assert.Equal(3, status.Code); // INVALID_ARGUMENT
+            Assert.StartsWith("Malformed OTLP protobuf payload: ", status.Message);
+            Assert.Equal(StatusCode.InvalidArgument, grpc.StatusCode);
+            Assert.StartsWith("Malformed OTLP protobuf payload: ", grpc.Status.Detail);
+        }
+
+        static Method<byte[], byte[]> Raw<TRequest, TResponse>(Method<TRequest, TResponse> method) =>
+            new(MethodType.Unary, method.ServiceName, method.Name, Marshallers.Create(b => b, b => b), Marshallers.Create(b => b, b => b));
+    }
+
     // Counted on the request's bytes, before it is parsed, as sent: records the conversion would reject (here one with a
     // trace id of the wrong length, and a data point with no recorded value) count too.
     [Theory]

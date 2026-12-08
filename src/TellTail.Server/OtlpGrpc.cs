@@ -288,7 +288,7 @@ public static class OtlpGrpc
                 {
                     return OtlpPayload.ParseProtobuf<TRequest>(context.PayloadAsReadOnlySequence(), maxRows);
                 }
-                catch (InvalidProtocolBufferException ex)
+                catch (InvalidEventException ex)
                 {
                     throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
                 }

@@ -59,16 +59,19 @@ public static class OtlpPayload
     public static T Parse<T>(ReadOnlyMemory<byte> body, OtlpEncoding encoding, int maxRows = int.MaxValue)
         where T : IMessage<T>, new()
     {
+        if (encoding == OtlpEncoding.Protobuf)
+        {
+            return ParseProtobuf<T>(new ReadOnlySequence<byte>(body), maxRows);
+        }
+
         try
         {
-            return encoding == OtlpEncoding.Protobuf
-                ? ParseProtobuf<T>(new ReadOnlySequence<byte>(body), maxRows)
-                : ParseJson<T>(body.Span, maxRows);
+            return ParseJson<T>(body.Span, maxRows);
         }
         catch (Exception ex) when (ex is InvalidProtocolBufferException or InvalidJsonException or JsonException or FormatException
-            or InvalidOperationException)
+            or InvalidOperationException && ex is not InvalidEventException)
         {
-            throw new InvalidEventException($"Malformed OTLP {(encoding == OtlpEncoding.Json ? "JSON" : "protobuf")} payload: {ex.Message}");
+            throw new InvalidEventException($"Malformed OTLP JSON payload: {ex.Message}");
         }
     }
 
@@ -76,25 +79,37 @@ public static class OtlpPayload
     /// Parses a binary protobuf request message (OTLP/gRPC's too), refusing one with more than <paramref name="maxRows"/>
     /// records before parsing it. Fields this version doesn't know are dropped.
     /// </summary>
+    /// <remarks>
+    /// The request is read on its bytes first (<see cref="OtlpWire"/>), whatever the cap: that counts its records, and
+    /// refuses bytes parsing would skip while dropping unknown fields but used to refuse (wire types 6 and 7).
+    /// </remarks>
     /// <exception cref="TooManyRowsException">The request has more than <paramref name="maxRows"/> records.</exception>
-    /// <exception cref="InvalidProtocolBufferException">The bytes are malformed.</exception>
+    /// <exception cref="InvalidEventException">The bytes are malformed.</exception>
     public static T ParseProtobuf<T>(ReadOnlySequence<byte> body, int maxRows = int.MaxValue)
         where T : IMessage<T>, new()
     {
-        if (maxRows < int.MaxValue)
+        if (OtlpWire.For<T>().Count(body, maxRows) > maxRows)
         {
-            OtlpRecords.For<T>()?.ThrowIfOver(body, maxRows);
+            throw new TooManyRowsException(OtlpRecords.For<T>()!.What, maxRows);
         }
 
-        return Parsers<T>.DiscardingUnknownFields.ParseFrom(body);
+        try
+        {
+            return Parsers<T>.DiscardingUnknownFields.ParseFrom(body);
+        }
+        catch (Exception ex) when (ex is InvalidProtocolBufferException or InvalidOperationException)
+        {
+            throw new InvalidEventException($"Malformed OTLP protobuf payload: {ex.Message}");
+        }
     }
 
     public static byte[] Encode(IMessage message, OtlpEncoding encoding) => encoding == OtlpEncoding.Json
         ? System.Text.Encoding.UTF8.GetBytes(JsonFormatter.Default.Format(message))
         : message.ToByteArray();
 
-    // OTLP/JSON is rewritten token by token into what the proto3 JSON parser takes (hex ids as base64) and streamed to it,
-    // counting records on the way: no tree of the document is built, and parsing builds only the message.
+    // OTLP/JSON is rewritten token by token into what the proto3 JSON parser takes (hex ids as base64), counting records
+    // on the way, then parsed: no tree of the document is built, but the rewritten text is buffered whole (about the
+    // body's size) before parsing starts, and parsing builds the message.
     private static T ParseJson<T>(ReadOnlySpan<byte> body, int maxRows)
         where T : IMessage<T>, new()
     {
@@ -115,7 +130,7 @@ public static class OtlpPayload
         var reader = new Utf8JsonReader(json, new JsonReaderOptions { MaxDepth = MaxJsonDepth });
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
         {
-            throw new InvalidEventException("Expected a JSON object.");
+            throw new FormatException("Expected a JSON object.");
         }
 
         // Per open container: whether it is an array, and its step on the way to the records (-1: off the way). An object
@@ -255,7 +270,7 @@ public static class OtlpPayload
 
             if (!System.Text.Unicode.Utf8.IsValid(text))
             {
-                throw new InvalidEventException("Malformed OTLP JSON payload: text that is not valid UTF-8.");
+                throw new FormatException("text that is not valid UTF-8.");
             }
 
             if (propertyName)
