@@ -164,12 +164,20 @@ public static class IngestPipeline
 
     /// <summary>
     /// Most rows one request may build: the ingest queue's capacity, as a larger request could never be queued. Ingest
-    /// parsers refuse a request at the first row past it (<see cref="Ingest.TooManyRowsException"/>), before the rest are built.
+    /// parsers refuse a request at the first row past it (<see cref="Ingest.TooManyRowsException"/>), before the rest are built;
+    /// OTLP requests are counted on their bytes, before they are parsed (<see cref="Ingest.Otlp.OtlpRecords"/>).
     /// </summary>
     public static int MaxIngestRows(this HttpContext http) => http.RequestServices.GetRequiredService<IngestQueue>().Capacity;
 
-    /// <summary>A request refused for building more than <see cref="MaxIngestRows"/> rows: 413, as when the queue refuses it.</summary>
-    public static StoreFailure TooManyRows(Ingest.TooManyRowsException exception) => new(StatusCodes.Status413PayloadTooLarge, exception.Message);
+    /// <summary>
+    /// A request refused for more than <see cref="MaxIngestRows"/> rows: 413, as when the queue refuses it, counted in
+    /// <c>telltail.ingest.requests.too_many_records</c>.
+    /// </summary>
+    public static StoreFailure TooManyRows(this HttpContext http, string message)
+    {
+        http.RequestServices.GetRequiredService<IngestMetrics>().TooManyRecords();
+        return new(StatusCodes.Status413PayloadTooLarge, message);
+    }
 
     private static ValueTask<Ingest.Redaction.Redactor> RedactorAsync(this HttpContext http, CancellationToken cancellationToken) =>
         http.RequestServices.GetRequiredService<IngestRedaction>().GetAsync(http.GetApiKey(), cancellationToken);
@@ -187,7 +195,7 @@ public static class IngestPipeline
                 SetRetryAfter(http);
                 return new(StatusCodes.Status429TooManyRequests, "Ingest queue is full; retry later.");
             case EnqueueResult.TooLarge:
-                return new(StatusCodes.Status413PayloadTooLarge, Ingest.TooManyRowsException.Describe(what, queue.Capacity));
+                return http.TooManyRows(Ingest.TooManyRowsException.Describe(what, queue.Capacity));
             case EnqueueResult.Closed:
                 SetRetryAfter(http);
                 return new(StatusCodes.Status503ServiceUnavailable, "Server is shutting down.");

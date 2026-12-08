@@ -37,8 +37,9 @@ public sealed class IngestRowCapTests
         AssertBounded(refused, built);
     }
 
+    // The normalizer counts rows as built (its cap backs up the count on the bytes, OtlpRecordsTests, which counts as sent).
     [Fact]
-    public void Rejected_log_records_dont_count_toward_the_cap()
+    public void Rejected_log_records_dont_count_toward_the_normalizers_cap()
     {
         var request = Logs(Cap);
         request.ResourceLogs[0].ScopeLogs[0].LogRecords.Add(new LogRecord { TraceId = ByteString.CopyFrom(1, 2, 3) }); // wrong length

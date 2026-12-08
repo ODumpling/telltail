@@ -3,7 +3,8 @@ namespace TellTail.Ingest;
 /// <summary>
 /// An ingest request builds more rows (events, spans or metric data points) than the ingest queue holds: it could never be
 /// queued, so it is refused as a whole (413; gRPC <c>RESOURCE_EXHAUSTED</c>) at the first row past the cap, before the rest
-/// are built. Rows are counted as built, before an API key's minimum level or ingest filters drop any.
+/// are built (OTLP requests on their bytes, before they are parsed: <see cref="Otlp.OtlpRecords"/>). Rows count before an
+/// API key's minimum level or ingest filters drop any.
 /// </summary>
 /// <param name="what">What the rows are, plural (<c>events</c>, <c>spans</c>, ...).</param>
 /// <param name="maxRows">Most rows the request may build (the ingest queue's capacity).</param>

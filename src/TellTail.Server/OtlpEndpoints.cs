@@ -76,7 +76,7 @@ public static class OtlpEndpoints
         }
         catch (TooManyRowsException ex)
         {
-            return (null, IngestPipeline.TooManyRows(ex));
+            return (null, http.TooManyRows(ex.Message));
         }
 
         var key = http.GetApiKey();
@@ -106,7 +106,7 @@ public static class OtlpEndpoints
         }
         catch (TooManyRowsException ex)
         {
-            return (null, IngestPipeline.TooManyRows(ex));
+            return (null, http.TooManyRows(ex.Message));
         }
 
         var key = http.GetApiKey();
@@ -136,7 +136,7 @@ public static class OtlpEndpoints
         }
         catch (TooManyRowsException ex)
         {
-            return (null, IngestPipeline.TooManyRows(ex));
+            return (null, http.TooManyRows(ex.Message));
         }
 
         var key = http.GetApiKey();
@@ -175,7 +175,7 @@ public static class OtlpEndpoints
         }
         catch (ProfileTooLargeException ex) when (ex.WholeRequest)
         {
-            return (null, new StoreFailure(StatusCodes.Status413PayloadTooLarge, ex.Message));
+            return (null, http.TooManyRows(ex.Message));
         }
 
         var key = http.GetApiKey();
@@ -206,7 +206,11 @@ public static class OtlpEndpoints
             ? Error(encoding, failure.StatusCode, failure.Title)
             : new OtlpResult(result.Response!, encoding, StatusCodes.Status200OK);
 
-    /// <summary>Decodes the request body, mapping transport failures to OTLP errors, then hands it to <paramref name="store"/>.</summary>
+    /// <summary>
+    /// Decodes the request body, mapping transport failures to OTLP errors, then hands it to <paramref name="store"/>. A
+    /// request with more records than the ingest queue holds is refused (413) on its bytes, before it is parsed
+    /// (<see cref="OtlpRecords"/>).
+    /// </summary>
     private static async Task<IResult> IngestAsync<TRequest>(
         HttpContext http, CancellationToken cancellationToken, Func<TRequest, OtlpEncoding, Task<IResult>> store)
         where TRequest : IMessage<TRequest>, new()
@@ -225,11 +229,16 @@ public static class OtlpEndpoints
                 return Error(encoding, StatusCodes.Status413PayloadTooLarge, "Request body is too large.");
             }
 
-            request = OtlpPayload.Parse<TRequest>(body, encoding);
+            request = OtlpPayload.Parse<TRequest>(body, encoding, http.MaxIngestRows());
         }
         catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
         {
             return Error(encoding, StatusCodes.Status413PayloadTooLarge, "Request body is too large.");
+        }
+        catch (TooManyRowsException ex)
+        {
+            // Counted on the body before it is parsed: parsing builds every record.
+            return Error(encoding, StatusCodes.Status413PayloadTooLarge, http.TooManyRows(ex.Message).Title);
         }
         catch (UnsupportedEncodingException ex)
         {

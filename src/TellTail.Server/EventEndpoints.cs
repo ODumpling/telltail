@@ -62,10 +62,11 @@ public static class EventEndpoints
         }
 
         // Every item is an event or the request is refused, so its length is the events it would build.
-        if (body.GetArrayLength() > http.MaxIngestRows())
+        var maxRows = http.MaxIngestRows();
+        if (body.GetArrayLength() > maxRows)
         {
             return TypedResults.Problem(
-                statusCode: StatusCodes.Status413PayloadTooLarge, title: TooManyRowsException.Describe("events", http.MaxIngestRows()));
+                statusCode: StatusCodes.Status413PayloadTooLarge, title: http.TooManyRows(TooManyRowsException.Describe("events", maxRows)).Title);
         }
 
         var ingestedAt = DateTimeOffset.UtcNow;

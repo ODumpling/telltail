@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -5,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Google.Protobuf;
 using Grpc.Core;
+using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Trace.V1;
 using OpenTelemetry.Proto.Metrics.V1;
@@ -14,8 +16,9 @@ using OtlpSpan = OpenTelemetry.Proto.Trace.V1.Span;
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// A request with more rows than the ingest queue holds (here 2) is refused while it is built, at the first row past the
-/// cap: 413 (gRPC <c>RESOURCE_EXHAUSTED</c>), nothing stored, as when the queue refuses it. One at the cap is stored.
+/// A request with more rows than the ingest queue holds (here 2) is refused before they are built (OTLP: on its bytes,
+/// before it is parsed; CLEF at the first row past the cap): 413 (gRPC <c>RESOURCE_EXHAUSTED</c>), nothing stored, as
+/// when the queue refuses it. One at the cap is stored.
 /// </summary>
 public sealed class IngestRowCapTests : IAsyncDisposable
 {
@@ -145,6 +148,53 @@ public sealed class IngestRowCapTests : IAsyncDisposable
         await invoker.AsyncUnaryCall(OtlpGrpc.ExportLogs, null, options, Logs(Run(), Cap));
         await invoker.AsyncUnaryCall(OtlpGrpc.ExportTraces, null, options, Spans(OtlpTraceTests.NewTraceId(), Cap));
         await invoker.AsyncUnaryCall(OtlpGrpc.ExportMetrics, null, options, Points(Run(), Cap));
+    }
+
+    // Counted on the request's bytes, before it is parsed, as sent: records the conversion would reject (here one with a
+    // trace id of the wrong length, and a data point with no recorded value) count too.
+    [Theory]
+    [InlineData("application/x-protobuf")]
+    [InlineData("application/json")]
+    public async Task Otlp_records_count_as_sent_including_ones_that_would_be_rejected(string contentType)
+    {
+        var client = _server.CreateClient();
+        var logs = Logs(Run(), Cap);
+        logs.ResourceLogs[0].ScopeLogs[0].LogRecords.Add(new OpenTelemetry.Proto.Logs.V1.LogRecord { TraceId = ByteString.CopyFrom(1, 2, 3) });
+        var points = Points(Run(), Cap);
+        points.ResourceMetrics[0].ScopeMetrics[0].Metrics[0].Gauge.DataPoints.Add(
+            new NumberDataPoint { TimeUnixNano = OtlpMetricTests.Nanos(OtlpMetricTests.T0), Flags = (uint)DataPointFlags.NoRecordedValueMask });
+
+        await AssertOtlpStatus(await client.PostAsync("/v1/logs", Otlp(logs, contentType), Ct), contentType, "Too many events in one request");
+        await AssertOtlpStatus(await client.PostAsync("/v1/metrics", Otlp(points, contentType), Ct), contentType, "Too many data points in one request");
+    }
+
+    [Fact]
+    public async Task Refusals_are_counted_in_a_metric()
+    {
+        var scope = _server.Services.GetRequiredService<IMeterFactory>();
+        long refused = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Scope == scope && instrument.Name == "telltail.ingest.requests.too_many_records")
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, _, _) => Interlocked.Add(ref refused, value));
+        listener.Start();
+        var client = _server.CreateClient();
+
+        await client.PostAsync("/ingest/clef", Clef(Run(), Cap + 1), Ct);
+        await client.PostAsync("/api/ingest/json", Json(Run(), Cap + 1), Ct);
+        await client.PostAsync("/v1/logs", Otlp(Logs(Run(), Cap + 1), "application/x-protobuf"), Ct);
+        await Assert.ThrowsAsync<RpcException>(() => OtlpGrpcTests.Invoker(_server)
+            .AsyncUnaryCall(OtlpGrpc.ExportLogs, null, new CallOptions(cancellationToken: Ct), Logs(Run(), Cap + 1)).ResponseAsync);
+        await client.PostAsync("/v1/logs", Otlp(Logs(Run(), Cap), "application/x-protobuf"), Ct); // at the cap: stored
+
+        Assert.Equal(4, Interlocked.Read(ref refused));
     }
 
     // With the compat header too; rows count as built, before the key's minimum level drops any.

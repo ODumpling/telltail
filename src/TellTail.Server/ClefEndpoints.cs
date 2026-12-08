@@ -36,7 +36,7 @@ public static class ClefEndpoints
         }
         catch (TooManyRowsException ex)
         {
-            return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: ex.Message);
+            return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: http.TooManyRows(ex.Message).Title);
         }
 
         var key = http.GetApiKey();
