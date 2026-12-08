@@ -9,8 +9,29 @@ namespace TellTail.Server;
 
 /// <summary>A dashboard as submitted for create or update; the panel list replaces the saved one, in order.</summary>
 /// <param name="Version">On update, the version the edit started from: a save over a newer one is refused (409). Null skips the check.</param>
+/// <param name="Variables">
+/// The variables, in order, replacing the saved ones; null (left out): none on create, the saved ones kept on update (so
+/// a client that doesn't know variables keeps them).
+/// </param>
 public sealed record DashboardInput(
-    string? Title, string? TimeRange, string? RefreshInterval, IReadOnlyList<PanelInput?>? Panels, int? Version = null);
+    string? Title, string? TimeRange, string? RefreshInterval, IReadOnlyList<PanelInput?>? Panels, int? Version = null,
+    IReadOnlyList<VariableInput?>? Variables = null);
+
+/// <summary>A dashboard variable as submitted (see <see cref="DashboardVariable"/>).</summary>
+/// <param name="Kind"><c>text</c>, <c>list</c> or <c>query</c>.</param>
+/// <param name="Options">A list's values; ignored for the other kinds.</param>
+/// <param name="Query">A query variable's TQL; ignored for the other kinds.</param>
+/// <param name="Multi">List and query: more than one value can be picked; ignored for text.</param>
+/// <param name="IncludeAll">List and query: offer All; ignored for text.</param>
+public sealed record VariableInput(
+    string? Name,
+    string? Kind,
+    string? Label = null,
+    IReadOnlyList<string?>? Options = null,
+    string? Query = null,
+    bool? Multi = null,
+    bool? IncludeAll = null,
+    IReadOnlyList<string?>? Default = null);
 
 /// <param name="Visualization">One of <see cref="DashboardService.Visualizations"/>.</param>
 /// <param name="Options">How the result is drawn; null or left out: the defaults.</param>
@@ -31,7 +52,10 @@ public sealed record PanelOptionsInput(
 
 public sealed record ThresholdInput(double? Value, string? Color);
 
-/// <summary>Validates and stores dashboards. Every panel query must parse as a TQL aggregate.</summary>
+/// <summary>
+/// Validates and stores dashboards. Every panel query must parse as a TQL aggregate or metric query, naming only the
+/// dashboard's variables.
+/// </summary>
 public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
 {
     /// <summary>Relative ranges a dashboard may default to (the web app's presets).</summary>
@@ -47,6 +71,32 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
 
     /// <summary><see cref="BarOrientation.Horizontal"/> → <c>horizontal</c>.</summary>
     public static string Name(BarOrientation orientation) => orientation.ToString().ToLowerInvariant();
+
+    /// <summary><see cref="VariableKind.Text"/> → <c>text</c>.</summary>
+    public static string Name(VariableKind kind) => kind.ToString().ToLowerInvariant();
+
+    /// <summary>Variable kinds, as the API spells them.</summary>
+    public static readonly string[] VariableKinds = [.. Enum.GetValues<VariableKind>().Select(Name)];
+
+    /// <summary>The variables a saved query may name, to check it: their values are only known when it runs.</summary>
+    public static QueryVariables Variables(IEnumerable<DashboardVariable> variables) => QueryVariables.Named(variables.Select(v => v.Name));
+
+    /// <summary>
+    /// Parses a panel's (or query variable's) query as it is saved: a metric query, or else an aggregate, naming
+    /// <paramref name="variables"/>.
+    /// </summary>
+    /// <exception cref="TqlException">It doesn't parse.</exception>
+    public static void ParseQuery(string query, ComputedFields computed, QueryVariables variables)
+    {
+        if (TqlParser.IsMetric(query))
+        {
+            TqlParser.ParseMetric(query, variables);
+        }
+        else
+        {
+            TqlParser.ParseAggregate(query, computed, variables);
+        }
+    }
 
     public async Task<IReadOnlyList<Dashboard>> ListAsync(CancellationToken cancellationToken = default) =>
         (await db.Dashboards.AsNoTracking().ToListAsync(cancellationToken))
@@ -107,6 +157,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             TimeRange = dashboard.TimeRange,
             RefreshInterval = dashboard.RefreshInterval,
             Panels = dashboard.Panels,
+            Variables = dashboard.Variables,
             CreatedAt = dashboard.CreatedAt,
             UpdatedAt = dashboard.UpdatedAt,
             Version = dashboard.Version,
@@ -138,7 +189,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     }
 
     private static bool UsesComputedFields(DashboardInput input) =>
-        ComputedFieldStore.UseComputedFields(input.Panels?.Select(p => p?.Query) ?? []);
+        ComputedFieldStore.UseComputedFields([.. input.Panels?.Select(p => p?.Query) ?? [], .. input.Variables?.Select(v => v?.Query) ?? []]);
 
     /// <summary>False if it doesn't exist.</summary>
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>
@@ -167,16 +218,21 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             errors["refreshInterval"] = [$"Choose one of {string.Join(", ", RefreshIntervals)}, or none."];
         }
 
+        // Left out on update: the saved ones (re-checked, so a panel can't name one that doesn't exist).
+        var variables = input.Variables is null ? dashboard.Variables : VariableList(input.Variables, errors, computed);
+
         var inputs = input.Panels ?? [];
         if (inputs.Count > Dashboard.MaxPanels)
         {
             errors["panels"] = [$"A dashboard holds at most {Dashboard.MaxPanels} panels."];
         }
 
+        // Panel queries may name every variable (one that is invalid too: its own error is the one to fix).
+        var named = input.Variables is null ? Variables(variables) : ValidNames(input.Variables);
         var panels = new List<DashboardPanel>();
         for (var i = 0; i < inputs.Count && i < Dashboard.MaxPanels; i++)
         {
-            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed) is { } panel)
+            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed, named) is { } panel)
             {
                 panels.Add(panel);
             }
@@ -191,10 +247,172 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         dashboard.TimeRange = range;
         dashboard.RefreshInterval = refresh;
         dashboard.Panels = panels;
+        dashboard.Variables = [.. variables];
         return null;
     }
 
-    private static DashboardPanel? Panel(PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed)
+    /// <summary>The valid variables of <paramref name="inputs"/>, adding errors (keyed <c>variables[i].field</c>) for the others.</summary>
+    private static List<DashboardVariable> VariableList(IReadOnlyList<VariableInput?> inputs, Dictionary<string, string[]> errors, ComputedFields computed)
+    {
+        if (inputs.Count > DashboardVariable.MaxVariables)
+        {
+            errors["variables"] = [$"A dashboard holds at most {DashboardVariable.MaxVariables} variables."];
+        }
+
+        var variables = new List<DashboardVariable>();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < inputs.Count && i < DashboardVariable.MaxVariables; i++)
+        {
+            var key = $"variables[{i.ToString(CultureInfo.InvariantCulture)}]";
+            var count = errors.Count;
+
+            // A query variable may name the ones before it.
+            var variable = Variable(inputs[i], key, errors, computed, ValidNames(inputs.Take(i)));
+            if (inputs[i]?.Name?.Trim() is { } name && QueryVariables.IsValidName(name) && !names.Add(name))
+            {
+                errors[$"{key}.name"] = [$"Another variable is called {name}; give each a different name (ignoring case)."];
+            }
+            else if (variable is not null && errors.Count == count)
+            {
+                variables.Add(variable);
+            }
+        }
+
+        return variables;
+    }
+
+    private static DashboardVariable? Variable(
+        VariableInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables earlier)
+    {
+        var count = errors.Count;
+        input ??= new VariableInput(null, null);
+
+        var name = input.Name?.Trim();
+        if (!QueryVariables.IsValidName(name))
+        {
+            errors[$"{key}.name"] = [$"Enter a name of letters, digits and _, not starting with a digit, at most {QueryVariables.MaxNameLength} characters (queries use it as {{{{name}}}})."];
+        }
+
+        var label = input.Label?.Trim();
+        if (label is { Length: > DashboardVariable.MaxLabelLength } || label?.Any(char.IsControl) == true)
+        {
+            errors[$"{key}.label"] = [$"Use at most {DashboardVariable.MaxLabelLength} characters, with no control characters."];
+        }
+
+        var kindName = input.Kind?.Trim().ToLowerInvariant();
+        VariableKind? kind = Enum.GetValues<VariableKind>().Where(k => Name(k) == kindName).Select(k => (VariableKind?)k).FirstOrDefault();
+        if (kind is null)
+        {
+            errors[$"{key}.kind"] = [$"Choose one of {string.Join(", ", VariableKinds)}."];
+        }
+
+        var variable = new DashboardVariable
+        {
+            Name = name ?? "",
+            Label = string.IsNullOrEmpty(label) ? null : label,
+            Kind = kind ?? VariableKind.Text,
+            Multi = kind is not VariableKind.Text && input.Multi == true,
+            IncludeAll = kind is not VariableKind.Text && input.IncludeAll == true,
+        };
+
+        if (kind == VariableKind.List)
+        {
+            var options = input.Options ?? [];
+            if (options.Count is 0 or > DashboardVariable.MaxOptions)
+            {
+                errors[$"{key}.options"] = [$"Enter 1 to {DashboardVariable.MaxOptions} values to choose from."];
+            }
+            else
+            {
+                for (var i = 0; i < options.Count; i++)
+                {
+                    if (ValueProblem(options[i], allowEmpty: false) is { } problem)
+                    {
+                        errors[$"{key}.options[{i.ToString(CultureInfo.InvariantCulture)}]"] = [problem];
+                    }
+                    else if (variable.Options.Contains(options[i]!, StringComparer.Ordinal))
+                    {
+                        errors[$"{key}.options[{i.ToString(CultureInfo.InvariantCulture)}]"] = ["This value is listed already; list each once."];
+                    }
+                    else
+                    {
+                        variable.Options.Add(options[i]!);
+                    }
+                }
+            }
+        }
+
+        if (kind == VariableKind.Query)
+        {
+            var query = input.Query?.Trim() ?? "";
+            if (query.Length == 0)
+            {
+                errors[$"{key}.query"] = ["Enter a query whose first column holds the values, such as select count(*) group by @Service."];
+            }
+            else if (query.Length > DashboardPanel.MaxQueryLength)
+            {
+                errors[$"{key}.query"] = [$"Use at most {DashboardPanel.MaxQueryLength} characters."];
+            }
+            else
+            {
+                try
+                {
+                    ParseQuery(query, computed, earlier);
+                    variable.Query = query;
+                }
+                catch (TqlException ex)
+                {
+                    errors[$"{key}.query"] = [ex.Message];
+                }
+            }
+        }
+
+        var defaults = input.Default ?? [];
+        if (defaults.Count > (variable.Multi ? DashboardVariable.MaxOptions : 1))
+        {
+            errors[$"{key}.default"] = [variable.Multi ? $"Choose at most {DashboardVariable.MaxOptions} values." : "Choose one value, or none."];
+        }
+        else
+        {
+            for (var i = 0; i < defaults.Count; i++)
+            {
+                var value = defaults[i];
+                var at = $"{key}.default[{i.ToString(CultureInfo.InvariantCulture)}]";
+                if (ValueProblem(value, allowEmpty: kind == VariableKind.Text) is { } problem)
+                {
+                    errors[at] = [problem];
+                }
+                else if (kind == VariableKind.List && !variable.Options.Contains(value!, StringComparer.Ordinal) && !errors.ContainsKey($"{key}.options"))
+                {
+                    errors[at] = ["Choose one of the values listed."];
+                }
+                else if (variable.Default.Contains(value!, StringComparer.Ordinal))
+                {
+                    errors[at] = ["This value is chosen already."];
+                }
+                // An empty text box is no value (All).
+                else if (value!.Length > 0)
+                {
+                    variable.Default.Add(value);
+                }
+            }
+        }
+
+        return errors.Count > count ? null : variable;
+    }
+
+    /// <summary>The variables of these inputs whose names are valid, to check queries against.</summary>
+    private static QueryVariables ValidNames(IEnumerable<VariableInput?> inputs) =>
+        QueryVariables.Named(inputs.Select(v => v?.Name?.Trim()).OfType<string>().Where(n => QueryVariables.IsValidName(n)));
+
+    /// <summary>What is wrong with a variable's option or default value, or null.</summary>
+    private static string? ValueProblem(string? value, bool allowEmpty) =>
+        value is null || (value.Length == 0 && !allowEmpty) ? "Enter a value."
+        : value.Length > DashboardVariable.MaxValueLength ? $"Use at most {DashboardVariable.MaxValueLength} characters."
+        : value.Any(char.IsControl) ? "Use no control characters (such as line breaks)."
+        : null;
+
+    private static DashboardPanel? Panel(PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables variables)
     {
         var count = errors.Count;
         input ??= new PanelInput(null, null, null, null, null);
@@ -214,14 +432,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                if (TqlParser.IsMetric(query))
-                {
-                    TqlParser.ParseMetric(query);
-                }
-                else
-                {
-                    TqlParser.ParseAggregate(query, computed);
-                }
+                ParseQuery(query, computed, variables);
             }
             catch (TqlException ex)
             {

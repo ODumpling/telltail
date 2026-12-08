@@ -314,6 +314,12 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 ("gauge", "ms", "teal", "red"),
                 (dashboard.GetProperty("panels")[1].GetProperty("visualization").GetString(), options.GetProperty("unit").GetString(),
                     options.GetProperty("colors")[0].GetString(), options.GetProperty("thresholds")[0].GetProperty("color").GetString()));
+            // Variables (their own JSON column) are copied too.
+            var variables = dashboard.GetProperty("variables");
+            Assert.Equal(
+                ("service", "api|web", "api", "select count(*) where @Service in {{service}} group by host"),
+                (variables[0].GetProperty("name").GetString(), string.Join('|', variables[0].GetProperty("options").EnumerateArray().Select(o => o.GetString())),
+                    variables[0].GetProperty("default")[0].GetString(), variables[1].GetProperty("query").GetString()));
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
             var migratedAlerts = (await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray().ToList();
             Assert.Equal(2, migratedAlerts.Count);

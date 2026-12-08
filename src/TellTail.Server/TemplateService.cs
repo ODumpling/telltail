@@ -200,7 +200,19 @@ public sealed partial class TemplateService(
         dashboard.Title,
         dashboard.TimeRange,
         dashboard.RefreshInterval,
+        dashboard.Variables.Count == 0 ? null : [.. dashboard.Variables.Select(ToTemplate)],
         [.. dashboard.Panels.Select(p => new PanelTemplate(p.Title, p.Query, DashboardService.Name(p.Visualization), p.Width, p.Height, ToTemplate(p.Options)))]);
+
+    /// <summary>The variable with what isn't set (no options, no default, false) left out.</summary>
+    private static VariableTemplate ToTemplate(DashboardVariable variable) => new(
+        variable.Name,
+        DashboardService.Name(variable.Kind),
+        variable.Label,
+        variable.Options.Count == 0 ? null : [.. variable.Options],
+        variable.Query,
+        variable.Multi ? true : null,
+        variable.IncludeAll ? true : null,
+        variable.Default.Count == 0 ? null : [.. variable.Default]);
 
     private static PanelOptionsTemplate? ToTemplate(PanelOptions? options) => options is null
         ? null
@@ -593,7 +605,8 @@ public sealed partial class TemplateService(
                 template.Title,
                 template.TimeRange,
                 template.RefreshInterval,
-                template.Panels?.Select(p => p is null ? null : new PanelInput(p.Title, p.Query, p.Visualization, p.Width, p.Height, ToInput(p.Options))).ToList() ?? []);
+                template.Panels?.Select(p => p is null ? null : new PanelInput(p.Title, p.Query, p.Visualization, p.Width, p.Height, ToInput(p.Options))).ToList() ?? [],
+                Variables: template.Variables?.Select(v => v is null ? null : new VariableInput(v.Name, v.Kind, v.Label, v.Options, v.Query, v.Multi, v.IncludeAll, v.Default)).ToList() ?? []);
             return await ApplyAsync<DashboardTemplate>(
                 DashboardItem,
                 template.Title,

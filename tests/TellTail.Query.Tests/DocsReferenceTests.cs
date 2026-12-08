@@ -81,6 +81,7 @@ public sealed class DocsReferenceTests
         Assert.Contains("p matches 'regex'", operators);
         Assert.Contains("p in [v1, v2, ...]", operators);
         Assert.Contains("p not in [v1, v2, ...]", operators);
+        Assert.Contains("`{{name}}`", Reference, StringComparison.Ordinal);
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
@@ -112,6 +113,7 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxOrderKeys}", limits["`order by` keys"]);
         Assert.Equal($"1 to {TqlParser.MaxLimit}", limits["`limit`"]);
         Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);
+        Assert.Equal($"{QueryVariables.MaxValues}", limits["Values of one dashboard variable (a query is given)"]);
         Assert.Equal($"{TqlParser.MaxElementSteps}", limits["`[?]` and `[*]` in one property path"]);
         Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);
         Assert.Equal($"{ComputedFields.MaxDefinitionLength} characters", limits["Computed field definition"]);
@@ -121,7 +123,10 @@ public sealed class DocsReferenceTests
             limits["Computed field definitions one query's references add (each reference counts its definition's length)"]);
     }
 
-    /// <summary>Every line of every <c>```tql</c> block on every page is a valid filter (events or spans), aggregate or metric query.</summary>
+    /// <summary>
+    /// Every line of every <c>```tql</c> block on every page is a valid filter (events or spans), aggregate or metric query;
+    /// one naming dashboard variables (<c>{{name}}</c>) is an aggregate or metric query that parses with them.
+    /// </summary>
     [Fact]
     public void Every_tql_example_in_the_docs_parses()
     {
@@ -155,14 +160,16 @@ public sealed class DocsReferenceTests
 
     private static string? Parses(string query)
     {
+        // Dashboard variables, as a dashboard naming them would check the query.
+        var variables = TqlParser.VariableReferences(query) is { Count: > 0 } names ? QueryVariables.Named(names) : null;
         if (TqlParser.IsMetric(query))
         {
-            return Try(() => TqlParser.ParseMetric(query));
+            return Try(() => TqlParser.ParseMetric(query, variables));
         }
 
         if (TqlParser.IsAggregate(query))
         {
-            return Try(() => TqlParser.ParseAggregate(query, Computed));
+            return Try(() => TqlParser.ParseAggregate(query, Computed, variables));
         }
 
         return Try(() => TqlParser.Parse(query, computed: Computed)) is { } eventsError && Try(() => TqlParser.Parse(query, TqlTarget.Spans)) is not null

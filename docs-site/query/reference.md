@@ -119,6 +119,22 @@ select count(*), avg($kb) group by $user
 - **Not everywhere:** span filters, ingest filters, event forwarding and retention rules can't use them (a definition change would quietly change what is dropped, sent or deleted), and a definition can't use another computed field.
 - An unknown name is an error, and so is a field whose stored definition no longer parses.
 
+### Dashboard variables
+
+`{{name}}` stands for the value(s) of a [dashboard variable](/features/dashboards-alerts#variables), chosen above the dashboard's panels. It goes after a comparison operator, `in` or `not in`, or a text operator:
+
+```tql
+select count(*) where @Service = {{service}} group by time(5m)
+select count(*) where @Service in {{service}} and @Environment = {{env}} group by @Level
+select count(*) where StatusCode >= {{min_status}} and @Message ci_contains {{search}}
+```
+
+- **Values, never query text.** Each value becomes a literal of the parsed query, sent to the store as a bound parameter like any value written in quotes: a value such as `x' or 1=1` is only ever compared as that text. Values are text; one that reads as a TQL number (`500`, `-1.5`) also compares as that number where the other side can hold one (an attribute, `@EventType`, arithmetic), and `true`/`false` also as a boolean where it can hold one: `StatusCode = {{status}}` with `500` is `StatusCode in [500, '500']`. An ordering (`<`, `>=`, ...) uses the number when the value reads as one.
+- **Several values:** `=` and `in` match any of them, `!=` and `not in` none of them, `like`, `ci_contains` and `matches` any of them. An ordering takes one value.
+- **All** (or no value): every comparison on the variable is left out, as if it were true, so one dashboard can show every service or one: `@Service in {{service}} and @Level = 'Error'` is `@Level = 'Error'`. Under `not` a left-out comparison is still true, so `not (@Service = {{service}})` matches nothing.
+- **Names** are ASCII letters, digits and `_`, not starting with a digit, at most 64 characters, matched ignoring case; spaces inside the braces are allowed (`{{ service }}`). A variable stands on its own: not on the left of a comparison, in arithmetic, a function, a list (`in [...]`), `select` or `group by`.
+- **Dashboards only.** Panel queries and query variables can use them; searches, live tail, signals and alert rules can't (`{{name}}` there is an error), so a saved filter never depends on a value chosen in someone's browser. A dashboard's [ad-hoc filters](/features/dashboards-alerts#ad-hoc-filters) are bound the same way.
+
 ## Values
 
 | Literal | Examples |
@@ -486,6 +502,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | `time()` bucket width | 1s to 366d |
 | `now()` offset | 36525 days either way |
 | Values in one `in [...]` list | 256 |
+| Values of one dashboard variable (a query is given) | 100 |
 | Computed field definition | 1000 characters |
 | Computed fields | 100 |
 | Computed field definitions one query's references add (each reference counts its definition's length) | 4096 characters |

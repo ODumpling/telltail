@@ -323,25 +323,25 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
 
         foreach (var dashboard in (await db.Dashboards.AsNoTracking().ToListAsync(cancellationToken)).OrderBy(d => d.Title, StringComparer.CurrentCultureIgnoreCase))
         {
+            var variables = DashboardService.Variables(dashboard.Variables);
             foreach (var panel in dashboard.Panels.Where(p => Names(p.Query)))
             {
-                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => ParsePanel(panel.Query, computed)));
+                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => DashboardService.ParseQuery(panel.Query, computed, variables)));
+            }
+
+            for (var i = 0; i < dashboard.Variables.Count; i++)
+            {
+                var variable = dashboard.Variables[i];
+                if (variable.Query is { } query && Names(query))
+                {
+                    // Its query may use the variables before it.
+                    var earlier = DashboardService.Variables(dashboard.Variables.Take(i));
+                    uses.Add(($"dashboard “{dashboard.Title}” variable {variable.Name}", computed => DashboardService.ParseQuery(query, computed, earlier)));
+                }
             }
         }
 
         return uses;
-    }
-
-    private static void ParsePanel(string query, TellTail.Query.ComputedFields computed)
-    {
-        if (TqlParser.IsMetric(query))
-        {
-            TqlParser.ParseMetric(query);
-        }
-        else
-        {
-            TqlParser.ParseAggregate(query, computed);
-        }
     }
 
     private static string Describe(IEnumerable<string> items)

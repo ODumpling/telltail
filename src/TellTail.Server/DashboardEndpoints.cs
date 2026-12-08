@@ -101,12 +101,15 @@ public static class DashboardEndpoints
             ("time range", before.TimeRange != after.TimeRange),
             ("auto-refresh", before.RefreshInterval != after.RefreshInterval),
             // By value: options hold lists, which records compare by reference.
+            ("variables", Json(before.Variables) != Json(after.Variables)),
             ("panels", Json(before.Panels) != Json(after.Panels)),
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
         return $"{(changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}")}; {Summary(after)}";
     }
 
     private static string Json(List<DashboardPanel> panels) => JsonSerializer.Serialize(panels.Select(PanelDto.From), JsonSerializerOptions.Web);
+
+    private static string Json(List<DashboardVariable> variables) => JsonSerializer.Serialize(variables.Select(VariableDto.From), JsonSerializerOptions.Web);
 
     private static string Summary(Dashboard dashboard) =>
         dashboard.Panels.Count == 1 ? "1 panel" : $"{dashboard.Panels.Count.ToString(CultureInfo.InvariantCulture)} panels";
@@ -116,6 +119,7 @@ public static class DashboardEndpoints
         dashboard.Title,
         dashboard.TimeRange,
         dashboard.RefreshInterval,
+        dashboard.Variables.Select(VariableDto.From).ToList(),
         dashboard.Panels.Select(PanelDto.From).ToList(),
         dashboard.CreatedAt,
         dashboard.UpdatedAt,
@@ -124,11 +128,13 @@ public static class DashboardEndpoints
     /// <param name="TimeRange">Default relative range (<c>1h</c>); null = all time.</param>
     /// <param name="RefreshInterval">Auto-refresh (<c>30s</c>); null = off.</param>
     /// <param name="Version">Goes up on every save; send it back with an update to refuse overwriting a newer save.</param>
+    /// <param name="Variables">Variables panel queries name as <c>{{name}}</c>, in order (none: empty).</param>
     public sealed record DashboardDto(
         int Id,
         string Title,
         string? TimeRange,
         string? RefreshInterval,
+        IReadOnlyList<VariableDto> Variables,
         IReadOnlyList<PanelDto> Panels,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
@@ -170,4 +176,24 @@ public static class DashboardEndpoints
     }
 
     public sealed record ThresholdDto(double Value, string Color);
+
+    /// <summary>A dashboard variable (see <see cref="DashboardVariable"/>).</summary>
+    /// <param name="Label">What the control is labelled; null: the name.</param>
+    /// <param name="Kind"><c>text</c>, <c>list</c> or <c>query</c>.</param>
+    /// <param name="Options">A list's values (empty for the other kinds).</param>
+    /// <param name="Query">A query variable's TQL (null for the other kinds).</param>
+    /// <param name="Default">The value(s) chosen when the URL has none; empty: All, or a list's (or query's) first value when it has no All.</param>
+    public sealed record VariableDto(
+        string Name, string? Label, string Kind, IReadOnlyList<string> Options, string? Query, bool Multi, bool IncludeAll, IReadOnlyList<string> Default)
+    {
+        public static VariableDto From(DashboardVariable variable) => new(
+            variable.Name,
+            variable.Label,
+            DashboardService.Name(variable.Kind),
+            [.. variable.Options],
+            variable.Query,
+            variable.Multi,
+            variable.IncludeAll,
+            [.. variable.Default]);
+    }
 }

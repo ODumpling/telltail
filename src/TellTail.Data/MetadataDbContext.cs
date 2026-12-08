@@ -281,6 +281,11 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                 options.OwnsMany(o => o.Thresholds);
             });
         });
+        dashboard.OwnsMany(d => d.Variables, variable =>
+        {
+            variable.ToJson();
+            variable.Property(v => v.Kind).HasConversion<string>();
+        });
 
         var signal = modelBuilder.Entity<Signal>();
         signal.Property(s => s.Title).HasMaxLength(Signal.MaxTitleLength);

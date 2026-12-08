@@ -1,0 +1,239 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data;
+using static TellTail.Server.DashboardEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Dashboard variables and ad-hoc filters: saving and checking them, and running panel queries with their values bound
+/// (<c>POST /api/query</c> with <c>variables</c> and <c>filters</c>).
+/// </summary>
+public sealed class DashboardVariableTests : IAsyncDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly TellTailFactory _server = new();
+
+    public async ValueTask DisposeAsync()
+    {
+        await _server.DisposeAsync();
+        SqliteConnection.ClearAllPools();
+    }
+
+    private static object Panel(string title, string query) => new { title, query, visualization = "chart", width = 6, height = 2 };
+
+    [Fact]
+    public async Task Variables_save_normalized_and_read_back_in_order()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        var response = await editor.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Per service",
+                variables = new object[]
+                {
+                    new { name = " env ", kind = "LIST", label = " Environment ", options = new[] { "prod", "staging" }, @default = new[] { "prod" } },
+                    new { name = "service", kind = "query", query = " select count(*) where Env = {{env}} group by @Service ", multi = true, includeAll = true },
+                    // Text: options, query, multi and All don't apply, and are dropped.
+                    new { name = "search", kind = "text", options = new[] { "x" }, query = "select count(*)", multi = true, includeAll = true, @default = new[] { "" } },
+                },
+                panels = new[] { Panel("Errors", "select count(*) where @Service in {{service}} and Env = {{ENV}} and @Message ci_contains {{search}} group by time(5m)") },
+            },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var dashboard = (await response.Content.ReadFromJsonAsync<DashboardDto>(Ct))!;
+        Assert.Equal(
+            [
+                ("env", "Environment", "list", "prod|staging", null, false, false, "prod"),
+                ("service", null, "query", "", "select count(*) where Env = {{env}} group by @Service", true, true, ""),
+                ("search", null, "text", "", null, false, false, ""),
+            ],
+            dashboard.Variables.Select(v => (v.Name, v.Label, v.Kind, string.Join('|', v.Options), v.Query, v.Multi, v.IncludeAll, string.Join('|', v.Default))));
+
+        // Left out on update: kept. An empty list: removed (and the panel naming them no longer saves).
+        var kept = await editor.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", new { title = "Renamed", panels = new[] { Panel("Errors", "select count(*) where Env = {{env}}") } }, Ct);
+        Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
+        Assert.Equal(["env", "service", "search"], (await kept.Content.ReadFromJsonAsync<DashboardDto>(Ct))!.Variables.Select(v => v.Name));
+
+        var refused = await editor.PutAsJsonAsync(
+            $"/api/dashboards/{dashboard.Id}", new { title = "Renamed", variables = Array.Empty<object>(), panels = new[] { Panel("Errors", "select count(*) where Env = {{env}}") } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Equal(
+            "Unknown variable {{env}}: add it to the dashboard's variables.",
+            (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("panels[0].query")[0].GetString());
+
+        var removed = await editor.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", new { title = "Renamed", variables = Array.Empty<object>(), panels = Array.Empty<object>() }, Ct);
+        Assert.Empty((await removed.Content.ReadFromJsonAsync<DashboardDto>(Ct))!.Variables);
+
+        // The audit entry names what changed.
+        var audit = await _server.CreateAuthenticatedClient().GetFromJsonAsync<JsonElement>("/api/audit?action=dashboard.update", Ct);
+        Assert.Contains(
+            audit.GetProperty("entries").EnumerateArray(),
+            e => e.GetProperty("details").GetString() == "Changed variables, panels; 0 panels");
+    }
+
+    [Fact]
+    public async Task Invalid_variables_are_rejected_field_by_field()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        var response = await editor.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Bad",
+                variables = new object?[]
+                {
+                    new { name = "1st", kind = "text" },
+                    new { name = "env", kind = "dropdown" },
+                    new { name = "list", kind = "list", options = new[] { "a", "a", "", "b\nc" }, @default = new[] { "z" } },
+                    new { name = "one", kind = "list", options = new[] { "a", "b" }, @default = new[] { "a", "b" } },
+                    new { name = "q", kind = "query", query = "select count(* group" },
+                    new { name = "early", kind = "query", query = "select count(*) where x = {{late}} group by x" },
+                    new { name = "late", kind = "text", label = new string('l', 101) },
+                    new { name = "LATE", kind = "text" },
+                    new { name = "empty", kind = "query" },
+                    null,
+                },
+                panels = new[] { Panel("p", "select count(*) where a = {{nope}} and b = {{q}}") },
+            },
+            Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        Assert.Equal(
+            [
+                "panels[0].query", "variables[0].name", "variables[1].kind", "variables[2].default[0]", "variables[2].options[1]",
+                "variables[2].options[2]", "variables[2].options[3]", "variables[3].default", "variables[4].query", "variables[5].query",
+                "variables[6].label", "variables[7].name", "variables[8].query", "variables[9].kind", "variables[9].name",
+            ],
+            errors.EnumerateObject().Select(e => e.Name).Order(StringComparer.Ordinal));
+        Assert.Equal("Unknown variable {{late}}; use one of {{env}}, {{list}}, {{one}}, {{q}}, or add it to the dashboard's variables.", errors.GetProperty("variables[5].query")[0].GetString());
+
+        // The panel names a variable that isn't there; one that is (if invalid) is not a second error.
+        Assert.StartsWith("Unknown variable {{nope}}", errors.GetProperty("panels[0].query")[0].GetString(), StringComparison.Ordinal);
+        Assert.Empty(await editor.GetFromJsonAsync<List<DashboardDto>>("/api/dashboards", Ct) ?? []);
+
+        var tooMany = Enumerable.Range(0, 21).Select(i => new { name = $"v{i}", kind = "text" }).ToArray();
+        var full = await editor.PostAsJsonAsync("/api/dashboards", new { title = "Full", variables = tooMany }, Ct);
+        Assert.True((await full.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("variables", out _));
+    }
+
+    /// <summary>Dashboards saved before variables existed (no variables in the column at all) read and save as having none.</summary>
+    [Fact]
+    public async Task Dashboards_saved_before_variables_existed_still_load()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        var created = await (await editor.PostAsJsonAsync("/api/dashboards", new { title = "Old", panels = new[] { Panel("Total", "select count(*)") } }, Ct))
+            .Content.ReadFromJsonAsync<DashboardDto>(Ct);
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            await db.Database.ExecuteSqlAsync($"UPDATE \"Dashboards\" SET \"Variables\" = NULL WHERE \"Id\" = {created!.Id}", Ct);
+        }
+
+        var read = await editor.GetFromJsonAsync<DashboardDto>($"/api/dashboards/{created.Id}", Ct);
+        Assert.Empty(read!.Variables);
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsJsonAsync($"/api/dashboards/{created.Id}", new { title = "Old", panels = new[] { Panel("Total", "select count(*)") } }, Ct)).StatusCode);
+    }
+
+    private async Task<HttpClient> SeedAsync()
+    {
+        var client = _server.CreateAuthenticatedClient();
+        var events = new[]
+        {
+            new { timestamp = "2026-12-01T10:00:00Z", message = "a", app = "api", status = (object)500 },
+            new { timestamp = "2026-12-01T10:00:01Z", message = "b", app = "api", status = (object)200 },
+            new { timestamp = "2026-12-01T10:00:02Z", message = "c", app = "web", status = (object)"500" },
+            new { timestamp = "2026-12-01T10:00:03Z", message = "d", app = "x' or 1=1 --", status = (object)404 },
+        };
+        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        return client;
+    }
+
+    private static async Task<JsonElement> RunAsync(HttpClient client, object request, HttpStatusCode expected = HttpStatusCode.OK)
+    {
+        var response = await client.PostAsJsonAsync("/api/query", request, Ct);
+        Assert.Equal(expected, response.StatusCode);
+        return await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+    }
+
+    private static long Count(JsonElement result) => result.GetProperty("rows")[0][0].GetInt64();
+
+    [Fact]
+    public async Task Panel_queries_run_with_their_variables_bound()
+    {
+        var client = await SeedAsync();
+        const string Query = "select count(*) where app in {{app}} and status = {{status}}";
+
+        var one = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = ["api"], ["status"] = ["500"] } });
+        Assert.Equal(1, Count(one));
+        Assert.Equal("select count(*) where ((app in ['api']) and (status in [500, '500']))", one.GetProperty("query").GetString());
+
+        // Several values; a value that reads as a number matches the number or the text.
+        Assert.Equal(2, Count(await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = ["api", "web"], ["status"] = ["500"] } })));
+
+        // All (null, or no values): the comparison is left out.
+        var all = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = null, ["status"] = [] } });
+        Assert.Equal(4, Count(all));
+        Assert.Equal("select count(*)", all.GetProperty("query").GetString());
+
+        // A value is only ever a value.
+        var injected = await RunAsync(client, new { query = "select count(*) where app = {{app}}", variables = new Dictionary<string, string[]?> { ["app"] = ["x' or 1=1 --"] } });
+        Assert.Equal(1, Count(injected));
+        Assert.Equal(0, Count(await RunAsync(client, new { query = "select count(*) where app = {{app}}", variables = new Dictionary<string, string[]?> { ["app"] = ["api' or '1'='1"] } })));
+
+        // Without variables, a query that names one is refused; so are unknown names and invalid values.
+        var refused = await RunAsync(client, new { query = Query }, HttpStatusCode.BadRequest);
+        Assert.Equal("Variables such as {{app}} can only be used in dashboard panel queries.", refused.GetProperty("errors").GetProperty("query")[0].GetString());
+        var unknown = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = null } }, HttpStatusCode.BadRequest);
+        Assert.Equal("Unknown variable {{status}}; use one of {{app}}, or add it to the dashboard's variables.", unknown.GetProperty("errors").GetProperty("query")[0].GetString());
+        var invalid = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["a b"] = null } }, HttpStatusCode.BadRequest);
+        Assert.True(invalid.GetProperty("errors").TryGetProperty("variables", out _));
+
+        // A plain query's result has no query.
+        Assert.False((await RunAsync(client, new { query = "select count(*)" })).TryGetProperty("query", out _));
+    }
+
+    [Fact]
+    public async Task Ad_hoc_filters_narrow_every_event_query()
+    {
+        var client = await SeedAsync();
+        var filtered = await RunAsync(client, new
+        {
+            query = "select count(*) where @Message != 'z'",
+            filters = new[] { new { property = "app", @operator = "=", value = "api" }, new { property = "status", @operator = ">=", value = "500" } },
+        });
+        Assert.Equal(1, Count(filtered));
+        Assert.Equal("select count(*) where (((@Message != 'z') and (app = 'api')) and (status >= 500))", filtered.GetProperty("query").GetString());
+
+        Assert.Equal(1, Count(await RunAsync(client, new { query = "select count(*)", filters = new[] { new { property = "app", @operator = "ci_contains", value = "' OR 1=1" } } })));
+
+        var invalid = await RunAsync(
+            client,
+            new
+            {
+                query = "select count(*)",
+                filters = new[] { new { property = "app = 'x' or 1", @operator = "=", value = "1" }, new { property = "app", @operator = "drop", value = "1" } },
+            },
+            HttpStatusCode.BadRequest);
+        Assert.Equal(["filters[0]", "filters[1]"], invalid.GetProperty("errors").EnumerateObject().Select(e => e.Name));
+
+        var metric = await RunAsync(
+            client, new { query = "metric rate(x)", filters = new[] { new { property = "app", @operator = "=", value = "api" } } }, HttpStatusCode.BadRequest);
+        Assert.True(metric.GetProperty("errors").TryGetProperty("filters", out _));
+    }
+
+    [Fact]
+    public async Task Viewers_run_panel_queries_with_variables()
+    {
+        await SeedAsync();
+        var viewer = _server.CreateAuthenticatedClient("Viewer");
+        Assert.Equal(2, Count(await RunAsync(viewer, new { query = "select count(*) where app = {{app}}", variables = new Dictionary<string, string[]?> { ["app"] = ["api"] } })));
+    }
+}
