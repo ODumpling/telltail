@@ -180,8 +180,9 @@ describe('toTimeSeries edge cases', () => {
     const series = toTimeSeries({ columns: [...columns], rows: [[iso(t0), 200, 1], [iso(t0), '200', 2]], truncated: false })!
 
     expect(series.series).toEqual([
-      { label: '200', values: [1] },
-      { label: '200', values: [2] },
+      // Each with its own typed key, to open its events by.
+      { label: '200', values: [1], group: [undefined, 200, undefined] },
+      { label: '200', values: [2], group: [undefined, '200', undefined] },
     ])
   })
 

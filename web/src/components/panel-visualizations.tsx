@@ -1,4 +1,6 @@
-import type { CSSProperties } from 'react'
+import type { CSSProperties, MouseEvent, ReactNode } from 'react'
+import { Link } from '@tanstack/react-router'
+import { useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
 import type { PanelOptions } from '@/lib/api'
 import {
   cssColor,
@@ -10,7 +12,40 @@ import {
   type Categories,
   type Category,
   type Heatmap,
+  type HeatmapBucket,
 } from '@/lib/panels'
+
+/** A category's drilldown: none for "Other" (many groups). */
+const categoryLink = (drill: Drill | undefined, c: Category) => (drill && !c.other ? drill(c.group ?? []) : null)
+
+/**
+ * Wraps `children` in a link to `link` (a focusable, keyboard reachable drilldown), or a plain element with `title`.
+ */
+function MaybeLink({ link, title, className, children }: { link: DrillLink | null; title: string; className: string; children: ReactNode }) {
+  if (!link) return <div className={className} title={title}>{children}</div>
+  return (
+    <Link
+      to={link.to}
+      search={link.search}
+      title={`${title} · ${link.title}`}
+      className={`${className} rounded-sm outline-none hover:bg-accent/60 focus-visible:ring-[3px] focus-visible:ring-ring/50`}
+    >
+      {children}
+    </Link>
+  )
+}
+
+/** A drawing's click (a slice, a cell): opens the link, handled so the panel doesn't open its query too. */
+function useClickDrill() {
+  const open = useOpenDrill()
+  return (link: DrillLink | null) =>
+    link
+      ? (event: MouseEvent) => {
+          event.preventDefault()
+          open(link, event)
+        }
+      : undefined
+}
 
 /**
  * A visualization's summary as hidden text, for the panel to be described by (`aria-describedby` reads hidden
@@ -54,7 +89,21 @@ function slicePath(start: number, end: number, outer: number, inner: number) {
  * Values must be positive: zero and negative ones are left out (and listed as such). `id` goes on the labelled
  * drawing, so the panel can be described by it.
  */
-export function PieChart({ data, options, label, id }: { data: Categories; options?: PanelOptions | null; label: string; id?: string }) {
+export function PieChart({
+  data,
+  options,
+  label,
+  id,
+  drill,
+}: {
+  data: Categories
+  options?: PanelOptions | null
+  label: string
+  id?: string
+  /** A click on a slice, or its legend entry (a link), opens its group's events. */
+  drill?: Drill
+}) {
+  const click = useClickDrill()
   // Each category's colour by its place in the legend, so a slice and its legend entry always match.
   const colored: (Category & { color: string })[] = data.items.map((c, i) => ({ ...c, color: c.other ? otherColor : seriesColor(options, i) }))
   const slices = colored.filter((c) => c.value > 0)
@@ -72,7 +121,17 @@ export function PieChart({ data, options, label, id }: { data: Categories; optio
           <circle cx={50} cy={50} r={46} fill="none" stroke="var(--border)" strokeWidth={2} />
         ) : slices.length === 1 ? (
           <g>
-            <circle cx={50} cy={50} r={inner ? (46 + inner) / 2 : 23} fill="none" stroke={slices[0].color} strokeWidth={inner ? 46 - inner : 46} data-slice={slices[0].label}>
+            <circle
+              cx={50}
+              cy={50}
+              r={inner ? (46 + inner) / 2 : 23}
+              fill="none"
+              stroke={slices[0].color}
+              strokeWidth={inner ? 46 - inner : 46}
+              data-slice={slices[0].label}
+              className={categoryLink(drill, slices[0]) ? 'cursor-pointer' : undefined}
+              onClick={click(categoryLink(drill, slices[0]))}
+            >
               <title>{`${slices[0].label}: ${formatNumber(slices[0].value)} (100%)`}</title>
             </circle>
           </g>
@@ -87,6 +146,8 @@ export function PieChart({ data, options, label, id }: { data: Categories; optio
               strokeWidth={1}
               strokeLinejoin="round"
               data-slice={c.label}
+              className={categoryLink(drill, c) ? 'cursor-pointer' : undefined}
+              onClick={click(categoryLink(drill, c))}
             >
               <title>{`${c.label}: ${formatNumber(c.value)} (${percent(c.value, total)})`}</title>
             </path>
@@ -100,15 +161,15 @@ export function PieChart({ data, options, label, id }: { data: Categories; optio
       </svg>
       <ul aria-label="Legend" className="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-auto text-xs">
         {colored.map((c, i) => (
-          <li key={i} className="flex min-w-0 items-center gap-1.5" data-color={c.value > 0 ? c.color : undefined}>
-            <Swatch color={c.value > 0 ? c.color : 'transparent'} className={c.value > 0 ? '' : 'border'} />
-            <span className="min-w-0 flex-1 truncate" title={c.label}>
-              {c.label}
-            </span>
-            <span className="shrink-0 tabular-nums text-muted-foreground">
-              {formatNumber(c.value)}
-              {c.value > 0 ? ` · ${percent(c.value, total)}` : ''}
-            </span>
+          <li key={i} data-color={c.value > 0 ? c.color : undefined}>
+            <MaybeLink link={categoryLink(drill, c)} title={c.label} className="flex min-w-0 items-center gap-1.5">
+              <Swatch color={c.value > 0 ? c.color : 'transparent'} className={c.value > 0 ? '' : 'border'} />
+              <span className="min-w-0 flex-1 truncate">{c.label}</span>
+              <span className="shrink-0 tabular-nums text-muted-foreground">
+                {formatNumber(c.value)}
+                {c.value > 0 ? ` · ${percent(c.value, total)}` : ''}
+              </span>
+            </MaybeLink>
           </li>
         ))}
         <Hidden count={data.hidden} />
@@ -123,7 +184,20 @@ function Hidden({ count }: { count: number }) {
 }
 
 /** Bars from zero, horizontal (labels beside) or vertical (labels below), each with its value; thresholds colour them. */
-export function BarChart({ data, options, label, id }: { data: Categories; options?: PanelOptions | null; label: string; id?: string }) {
+export function BarChart({
+  data,
+  options,
+  label,
+  id,
+  drill,
+}: {
+  data: Categories
+  options?: PanelOptions | null
+  label: string
+  id?: string
+  /** Each bar links to its group's events. */
+  drill?: Drill
+}) {
   const values = data.items.map((c) => c.value)
   const low = Math.min(0, ...values)
   const high = Math.max(0, ...values)
@@ -141,13 +215,14 @@ export function BarChart({ data, options, label, id }: { data: Categories; optio
 
   if (vertical)
     return (
-      <div role="img" aria-label={`${label}: ${summary || 'no values'}`} className="flex min-h-0 flex-1 flex-col">
+      // A group of links when its bars open events (an image's content isn't reachable).
+      <div role={drill ? 'group' : 'img'} aria-label={`${label}: ${summary || 'no values'}`} className="flex min-h-0 flex-1 flex-col">
         <Summary id={id} text={`${label}: ${summary || 'no values'}`} />
         <div className="flex min-h-0 flex-1 items-stretch gap-1">
           {data.items.map((c, i) => {
             const { start, size } = extent(c.value)
             return (
-              <div key={i} className="flex min-w-0 flex-1 flex-col items-center" title={`${c.label}: ${formatNumber(c.value)}`}>
+              <MaybeLink key={i} link={categoryLink(drill, c)} className="flex min-w-0 flex-1 flex-col items-center" title={`${c.label}: ${formatNumber(c.value)}`}>
                 <span className="text-[10px] tabular-nums text-muted-foreground">{formatNumber(c.value)}</span>
                 <div className="relative w-full flex-1">
                   <div
@@ -155,7 +230,7 @@ export function BarChart({ data, options, label, id }: { data: Categories; optio
                     style={{ bottom: `${start}%`, height: `${size}%`, background: colorOf(c) } as CSSProperties}
                   />
                 </div>
-              </div>
+              </MaybeLink>
             )
           })}
         </div>
@@ -171,18 +246,27 @@ export function BarChart({ data, options, label, id }: { data: Categories; optio
     )
 
   return (
-    <div role="img" aria-label={`${label}: ${summary || 'no values'}`} className="flex min-h-0 flex-1 flex-col justify-center gap-1 overflow-auto">
+    <div
+      role={drill ? 'group' : 'img'}
+      aria-label={`${label}: ${summary || 'no values'}`}
+      className="flex min-h-0 flex-1 flex-col justify-center gap-1 overflow-auto"
+    >
       <Summary id={id} text={`${label}: ${summary || 'no values'}`} />
       {data.items.map((c, i) => {
         const { start, size } = extent(c.value)
         return (
-          <div key={i} className="grid grid-cols-[minmax(0,8rem)_1fr_auto] items-center gap-2 text-xs" title={`${c.label}: ${formatNumber(c.value)}`}>
+          <MaybeLink
+            key={i}
+            link={categoryLink(drill, c)}
+            className="grid grid-cols-[minmax(0,8rem)_1fr_auto] items-center gap-2 text-xs"
+            title={`${c.label}: ${formatNumber(c.value)}`}
+          >
             <span className="truncate">{c.label}</span>
             <div className="relative h-3">
               <div className="absolute inset-y-0 rounded-sm" style={{ left: `${start}%`, width: `${size}%`, background: colorOf(c) }} />
             </div>
             <span className="tabular-nums text-muted-foreground">{formatNumber(c.value)}</span>
-          </div>
+          </MaybeLink>
         )
       })}
       {data.hidden > 0 && <p className="text-xs text-muted-foreground">{data.hidden.toLocaleString()} more not shown</p>}
@@ -198,7 +282,21 @@ const timeLabel = (ms: number) =>
  * Time across, the bucket key up (largest at the top): each cell shaded from light to dark in one colour by its
  * value, with a tooltip; empty cells are left blank.
  */
-export function HeatmapChart({ data, options, label, id }: { data: Heatmap; options?: PanelOptions | null; label: string; id?: string }) {
+export function HeatmapChart({
+  data,
+  options,
+  label,
+  id,
+  drill,
+}: {
+  data: Heatmap
+  options?: PanelOptions | null
+  label: string
+  id?: string
+  /** A click on a cell opens the events of its bucket and key: the link for a time and a row. */
+  drill?: (time: number, bucket: HeatmapBucket) => DrillLink | null
+}) {
+  const click = useClickDrill()
   const color = seriesColor(options, 0)
   const rows = [...data.buckets].reverse()
   const cells = [...data.cells].reverse()
@@ -237,6 +335,9 @@ export function HeatmapChart({ data, options, label, id }: { data: Heatmap; opti
                   height={1}
                   fill={color}
                   fillOpacity={minShade + (1 - minShade) * (data.max > 0 ? value / data.max : 0)}
+                  className={drill ? 'cursor-pointer' : undefined}
+                  // Worked out on click: a heatmap has thousands of cells.
+                  onClick={drill ? (event) => click(drill(data.times[t], rows[r]))?.(event) : undefined}
                 >
                   <title>{`${timeLabel(data.times[t])} · ${data.bucket} ${rows[r].label}: ${formatNumber(value)}`}</title>
                 </rect>

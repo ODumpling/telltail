@@ -5,11 +5,12 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
+import { drillFor } from '@/components/drilldown'
 import { AskButton, AskPanel, ExplainQueryError } from '@/components/assistant'
 import { PatternsView } from '@/components/patterns-view'
 import { EventDetails } from '@/components/event-details'
 import { ExportMenu } from '@/components/export-menu'
-import { EventHistogram } from '@/components/event-histogram'
+import { EventHistogram, type HistogramPick } from '@/components/event-histogram'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
 import { SaveQueryButton } from '@/components/save-query-button'
@@ -32,7 +33,7 @@ import {
 import { saveFile, type ExportOption } from '@/lib/export'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { firstLine, formatTimestamp } from '@/lib/format'
-import { appendFilter, hasClause } from '@/lib/property-filter'
+import { appendFilter, hasClause, propertyFilter } from '@/lib/property-filter'
 import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
@@ -144,6 +145,17 @@ export function EventsPage() {
         to: next.to,
       }),
     })
+
+  // A histogram bar: its bucket, and the level clicked, if one was (a filter that already narrows to it keeps it once).
+  const pickBar = ({ from: start, to: end, level }: HistogramPick) => {
+    const clause = level === undefined ? null : propertyFilter({ builtIn: 'Level' }, level, 'include')
+    const narrowed = !clause || hasClause(filter, clause) ? filter.trim() : appendFilter(filter, clause)
+    void navigate({
+      search: (prev) => ({ filter: narrowed || undefined, signals: prev.signals, event: undefined, view: prev.view, range: undefined, from: start, to: end }),
+    })
+  }
+  // An aggregate result's groups open their events here, with the same signals.
+  const drill = useMemo(() => (results.data ? drillFor(results.data, range, signalsParam) : undefined), [results.data, range, signalsParam])
 
   const toggleSignal = (id: number) =>
     void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)) }) })
@@ -314,6 +326,7 @@ export function EventsPage() {
           signals={signals}
           from={data.pages[0].from} to={data.pages[0].to}
           onZoom={applyRange}
+          onPick={pickBar}
         />
       )}
       <div className="flex min-h-0 flex-1 gap-4">
@@ -333,7 +346,7 @@ export function EventsPage() {
                 {queryErrorMessage(results.error, 'Couldn’t run the query. Check that the server is running, then refresh.')}
               </p>
             ) : (
-              <AggregateResults result={results.data} />
+              <AggregateResults result={results.data} drill={drill} />
             )
           ) : patterns ? (
             patternResults.isPending ? (

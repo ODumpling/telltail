@@ -1,5 +1,5 @@
 import type { AggregateQueryResult, PanelOptions, PanelThreshold, PanelVisualization } from '@/lib/api'
-import { bucketTimes, formatValue } from '@/lib/time-series'
+import { bucketTimes, formatValue, groupValues } from '@/lib/time-series'
 
 /** Each visualization's name in the UI. */
 export const visualizationLabels: Record<PanelVisualization, string> = {
@@ -83,7 +83,8 @@ export function singleNumber(result: AggregateQueryResult): { value: number | nu
   return { value: typeof value === 'number' && Number.isFinite(value) ? value : null, name: result.columns[index].name }
 }
 
-export type Category = { label: string; value: number; other?: boolean }
+/** A bar or slice; `group`: its group keys' values in column order (see `groupValues`), none for "Other" or without keys. */
+export type Category = { label: string; value: number; other?: boolean; group?: unknown[] }
 
 /** Categories of a result: the largest `limit` groups (or the first, when ordered), with the rest as "Other" if adding up means something. */
 export type Categories = { items: Category[]; aggregate: string; hidden: number }
@@ -107,11 +108,12 @@ export function toCategories(result: AggregateQueryResult, limit: number): Categ
     .map((row, order) => ({
       label: groups.length === 0 ? result.columns[aggregate].name : groups.map((i) => formatValue(row[i])).join(' · '),
       value: row[aggregate],
+      group: groupValues(result, groups, row),
       order,
     }))
-    .filter((c): c is { label: string; value: number; order: number } => typeof c.value === 'number' && Number.isFinite(c.value))
+    .filter((c): c is { label: string; value: number; group: unknown[] | undefined; order: number } => typeof c.value === 'number' && Number.isFinite(c.value))
   if (!result.ordered) all.sort((a, b) => b.value - a.value || a.order - b.order)
-  const shown: Category[] = all.slice(0, limit).map(({ label, value }) => ({ label, value }))
+  const shown: Category[] = all.slice(0, limit).map(({ label, value, group }) => ({ label, value, ...(group && { group }) }))
   const rest = all.slice(limit)
   const name = result.columns[aggregate].name
   const additive = isAdditive(name)
@@ -126,7 +128,8 @@ export function toCategories(result: AggregateQueryResult, limit: number): Categ
  */
 export const isAdditive = (aggregate: string) => /^(count\((?!distinct\s)|sum\()/i.test(aggregate)
 
-export type HeatmapBucket = { key: string; label: string; number: number | null }
+/** A heatmap row: its key as JSON (`key`), as text, as a number (null for text), and the value itself. */
+export type HeatmapBucket = { key: string; label: string; number: number | null; value: unknown }
 
 /** Time × bucket counts: `cells[bucket][time]`, null where no group matched. */
 export type Heatmap = { times: number[]; buckets: HeatmapBucket[]; cells: (number | null)[][]; max: number; aggregate: string; bucket: string }
@@ -154,7 +157,7 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
   for (const row of result.rows) {
     const raw = row[keyIndex] ?? null
     const key = JSON.stringify(raw)
-    if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number: typeof raw === 'number' ? raw : null })
+    if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number: typeof raw === 'number' ? raw : null, value: raw })
     const value = row[aggregate]
     if (typeof value !== 'number' || !Number.isFinite(value)) continue
     const time = Date.parse(String(row[timeIndex]))
@@ -236,6 +239,22 @@ export function toMapData(result: AggregateQueryResult): MapData | null {
 }
 
 export const countryKey = (value: string) => value.trim().toUpperCase()
+
+/**
+ * The rows of a map's result behind a place: a country's (whose key, by `countryKey`, is one of `keys`) or a point's
+ * (at `lat`, `lon`), as `toMapData` reads them.
+ */
+export function mapRows(result: AggregateQueryResult, place: { keys: string[] } | { lat: number; lon: number }): unknown[][] {
+  const groups = result.columns.flatMap((c, i) => (c.kind === 'group' ? [i] : []))
+  if ('keys' in place) {
+    const keys = new Set(place.keys)
+    return result.rows.filter((row) => typeof row[groups[0]] === 'string' && keys.has(countryKey(row[groups[0]] as string)))
+  }
+  const lat = groups.find((i) => isLatitude(result.columns[i].name))
+  const lon = groups.find((i) => isLongitude(result.columns[i].name))
+  if (lat === undefined || lon === undefined) return []
+  return result.rows.filter((row) => coordinate(row[lat]) === place.lat && coordinate(row[lon]) === place.lon)
+}
 
 /** Which settings each visualization reads. `colors`: several (one per series), or `color`: only the first. */
 export const panelSettings: Record<PanelVisualization, readonly string[]> = {

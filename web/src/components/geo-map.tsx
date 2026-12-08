@@ -1,7 +1,8 @@
-import { useMemo } from 'react'
+import { useMemo, type MouseEvent } from 'react'
 import type { PanelOptions } from '@/lib/api'
 // Bundled, not fetched: works offline. Natural Earth 1:110m countries (public domain); see countries-110m.mjs.
 import countries from '@/lib/geo/countries-110m.json'
+import { useOpenDrill, type DrillLink } from '@/components/drilldown'
 import { Summary } from '@/components/panel-visualizations'
 import { countryKey, formatNumber, mapLatitudes, minShade, seriesColor, type MapData } from '@/lib/panels'
 
@@ -20,22 +21,46 @@ const topCount = 5
 /**
  * World map (equirectangular, Antarctica left out) of counts by country, shaded light to dark in the panel's first
  * colour, or by latitude and longitude, as circles sized by value. Places have tooltips; the largest are also
- * listed as text. Loaded on demand: the outline is ~110 kB.
+ * listed as text. Loaded on demand: the outline is ~110 kB. With `drill`, a click on a country (given the keys of the
+ * values it was matched by) or a point opens its events.
  */
-export default function GeoMap({ data, options, label, id }: { data: MapData; options?: PanelOptions | null; label: string; id?: string }) {
+export default function GeoMap({
+  data,
+  options,
+  label,
+  id,
+  drill,
+}: {
+  data: MapData
+  options?: PanelOptions | null
+  label: string
+  id?: string
+  drill?: (place: { keys: string[] } | { lat: number; lon: number }) => DrillLink | null
+}) {
+  const open = useOpenDrill()
+  // Worked out on click; handled, so the panel doesn't open its query too.
+  const pick = (place: { keys: string[] } | { lat: number; lon: number }) => (event: MouseEvent) => {
+    const link = drill?.(place)
+    if (!link) return
+    event.preventDefault()
+    open(link, event)
+  }
   const color = seriesColor(options, 0)
   const shade = (value: number) => minShade + (1 - minShade) * (data.max > 0 ? value / data.max : 0)
 
-  const { matched, unmatched } = useMemo(() => {
-    if (data.kind !== 'countries') return { matched: new Map<Country, number>(), unmatched: data.unmatched }
+  const { matched, keys, unmatched } = useMemo(() => {
+    const keysOf = new Map<Country, string[]>()
+    if (data.kind !== 'countries') return { matched: new Map<Country, number>(), keys: keysOf, unmatched: data.unmatched }
     const found = new Map<Country, number>()
     let missing = data.unmatched
     for (const [key, value] of data.values) {
       const country = byKey.get(key)
-      if (country) found.set(country, (found.get(country) ?? 0) + value)
-      else missing += value
+      if (country) {
+        found.set(country, (found.get(country) ?? 0) + value)
+        keysOf.set(country, [...(keysOf.get(country) ?? []), key])
+      } else missing += value
     }
-    return { matched: found, unmatched: missing }
+    return { matched: found, keys: keysOf, unmatched: missing }
   }, [data])
 
   const top =
@@ -65,6 +90,8 @@ export default function GeoMap({ data, options, label, id }: { data: MapData; op
               stroke="var(--background)"
               strokeWidth={0.25}
               data-country={country.c || undefined}
+              className={drill && value !== undefined ? 'cursor-pointer' : undefined}
+              onClick={drill && value !== undefined ? pick({ keys: keys.get(country) ?? [] }) : undefined}
             >
               <title>{value === undefined ? country.n : `${country.n}: ${formatNumber(value)}`}</title>
             </path>
@@ -83,6 +110,8 @@ export default function GeoMap({ data, options, label, id }: { data: MapData; op
                 fillOpacity={0.6}
                 stroke="var(--background)"
                 strokeWidth={0.3}
+                className={drill ? 'cursor-pointer' : undefined}
+                onClick={drill ? pick({ lat: p.lat, lon: p.lon }) : undefined}
               >
                 <title>{`${p.lat.toFixed(2)}, ${p.lon.toFixed(2)}: ${formatNumber(p.value)}`}</title>
               </circle>

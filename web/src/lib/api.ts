@@ -462,6 +462,21 @@ export type AggregateResult = {
   truncated: boolean
   /** With dashboard variables or ad-hoc filters: the query as run, printed back as TQL (their values written in). */
   query?: string
+  /** How a row opens what it counts (see `drillDown`); missing when its rows can't be opened. */
+  drilldown?: Drilldown
+}
+
+/**
+ * The server's `Drilldown`: a row opens `where and key = value ...` (each `keys[i]` the TQL its column's value is
+ * compared with; null for the time bucket, aggregates and keys no comparison stands for), over its time bucket
+ * (`bucket` ms wide). A metric query's row opens `metric where ... group by groupBy` in the metrics explorer.
+ */
+export type Drilldown = {
+  where: string | null
+  keys: (string | null)[]
+  bucket: number | null
+  metric?: string
+  groupBy?: string
 }
 
 /**

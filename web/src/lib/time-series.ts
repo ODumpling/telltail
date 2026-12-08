@@ -8,7 +8,11 @@ export function bucketWidth(name: string): number | undefined {
   return match ? Number(match[1]) * unitMs[match[2] as keyof typeof unitMs] : undefined
 }
 
-export type Series = { label: string; values: (number | null)[] }
+/**
+ * A line: its label and value per bucket; `group`, when the result has group keys besides time, is its keys' values in
+ * column order (undefined in the other columns), to open its events.
+ */
+export type Series = { label: string; values: (number | null)[]; group?: unknown[] }
 
 /** Chart data: bucket starts (ms) and one value per bucket per series; `hidden` series didn't fit. */
 export type TimeSeries = { times: number[]; series: Series[]; hidden: number }
@@ -38,7 +42,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
   const aggregates = result.columns.flatMap((c, i) => (c.kind === 'aggregate' && c.type === 'number' ? [i] : []))
   if (aggregates.length === 0) return null
 
-  const found = new Map<string, { label: string; aggregate: number; points: Map<number, number | null> }>()
+  const found = new Map<string, { label: string; aggregate: number; group?: unknown[]; points: Map<number, number | null> }>()
   for (const row of result.rows) {
     const time = Date.parse(String(row[timeIndex]))
     const groupLabel = groups.map((i) => formatValue(row[i])).join(' · ')
@@ -48,7 +52,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
       const name = result.columns[a].name
       const label = !groupLabel ? name : aggregates.length > 1 ? `${groupLabel} · ${name}` : groupLabel
       const key = `${groupKey}|${a}`
-      const series = found.get(key) ?? { label, aggregate: a, points: new Map() }
+      const series = found.get(key) ?? { label, aggregate: a, group: groupValues(result, groups, row), points: new Map() }
       series.points.set(time, typeof row[a] === 'number' ? row[a] : null)
       found.set(key, series)
     }
@@ -62,9 +66,9 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
   return {
     times,
     hidden: ranked.length - shown.length,
-    series: shown.map(({ label, aggregate, points }) => {
+    series: shown.map(({ label, aggregate, group, points }) => {
       const empty = !result.partial && result.columns[aggregate].name.startsWith('count(') ? 0 : null
-      return { label, values: times.map((t) => (points.has(t) ? points.get(t)! : empty)) }
+      return { label, values: times.map((t) => (points.has(t) ? points.get(t)! : empty)), ...(group && { group }) }
     }),
   }
 }
@@ -91,4 +95,10 @@ export function bucketTimes(result: AggregateQueryResult, timeIndex: number, dat
 export function isolatedPoints(values: ArrayLike<number | null | undefined>): number[] | null {
   const isolated = Array.from(values).flatMap((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? [i] : []))
   return isolated.length > 0 ? isolated : null
+}
+
+/** A row's values in the `groups` columns (null for none), undefined in the others; undefined without groups. */
+export function groupValues(result: AggregateQueryResult, groups: number[], row: readonly unknown[]): unknown[] | undefined {
+  if (groups.length === 0) return undefined
+  return result.columns.map((_, i) => (groups.includes(i) ? (row[i] ?? null) : undefined))
 }

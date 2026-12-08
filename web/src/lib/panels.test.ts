@@ -36,8 +36,8 @@ describe('toCategories', () => {
   it('keeps the largest groups and adds up the rest of a count as Other', () => {
     expect(toCategories(byService(), 2)).toEqual({
       items: [
-        { label: 'api', value: 7 },
-        { label: '(none)', value: 4 },
+        { label: 'api', value: 7, group: ['api', undefined] },
+        { label: '(none)', value: 4, group: [null, undefined] },
         { label: 'Other', value: 6, other: true },
       ],
       aggregate: 'count(*)',
@@ -64,7 +64,7 @@ describe('toCategories', () => {
       ],
       truncated: false,
     }
-    expect(toCategories(result, 1)).toEqual({ items: [{ label: 'a', value: 5 }], aggregate: 'count(distinct UserId)', hidden: 2 })
+    expect(toCategories(result, 1)).toEqual({ items: [{ label: 'a', value: 5, group: ['a', undefined] }], aggregate: 'count(distinct UserId)', hidden: 2 })
   })
 
   it('adds up counts and sums only', () => {

@@ -169,4 +169,19 @@ describe('Aggregate queries', () => {
   ])('isAggregateQuery(%j) is %s', (text, expected) => {
     expect(isAggregateQuery(text)).toBe(expected)
   })
+
+  it('opens a row’s group as an event filter, exact integers kept, in the same range', async () => {
+    const actor = userEvent.setup()
+    const result = `{"columns":[{"name":"UserId","type":"json","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}],
+      "rows":[[9007199254740993,3],[null,1]],"truncated":false,
+      "drilldown":{"where":"@Level = 'Error'","keys":["UserId",null],"bucket":null}}`
+    stubApi(() => new Response(result, { headers: { 'Content-Type': 'application/json' } }))
+
+    const { router } = renderApp(`/events?range=24h&filter=${encodeURIComponent("select count(*) where @Level = 'Error' group by UserId")}`)
+
+    const table = await screen.findByRole('table', { name: 'Query result' })
+    expect(within(table).getByRole('link', { name: '(none): View events' })).toBeInTheDocument()
+    await actor.click(within(table).getByRole('link', { name: '9007199254740993: View events' }))
+    await vi.waitFor(() => expect(router.state.location.search).toEqual({ filter: "@Level = 'Error' and UserId = 9007199254740993", range: '24h' }))
+  })
 })

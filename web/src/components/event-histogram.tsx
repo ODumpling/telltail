@@ -2,12 +2,14 @@ import { useEffect, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
+import { dragged } from '@/components/drilldown'
 import { eventHistogramQuery, queryErrorMessage, type SelectedSignals } from '@/lib/api'
 import { levelOrder, stack, zoomRange, type Histogram } from '@/lib/histogram'
 
 /**
  * Event counts over time, stacked by level, for the list's filter and the exact bounds its first page used (so the
- * bars add up to the events the list pages through). Dragging across it zooms to that span.
+ * bars add up to the events the list pages through). Dragging across it zooms to that span; a click on a bar narrows to
+ * its bucket (`onPick`), and to the level of the part of the stack clicked (null for events without one).
  */
 export function EventHistogram({
   filter,
@@ -15,12 +17,14 @@ export function EventHistogram({
   from,
   to,
   onZoom,
+  onPick,
 }: {
   filter: string
   signals?: SelectedSignals
   from?: string
   to?: string
   onZoom: (range: { from: string; to: string }) => void
+  onPick?: (pick: HistogramPick) => void
 }) {
   const { data, error, isPending } = useQuery(eventHistogramQuery({ filter, signals, from, to }))
 
@@ -38,30 +42,35 @@ export function EventHistogram({
   return (
     <section aria-label="Event histogram" className="flex shrink-0 flex-col gap-1">
       <p className="text-sm text-muted-foreground tabular-nums">
-        {data.total.toLocaleString()} {data.total === 1 ? 'event' : 'events'}, {data.bucket} per bar
-. Drag across the chart to zoom in.
+        {data.total.toLocaleString()} {data.total === 1 ? 'event' : 'events'}, {data.bucket} per bar.
+        {onPick ? ' Click a bar to see its events (a level’s part: that level’s), or drag across the chart to zoom in.' : ' Drag across the chart to zoom in.'}
       </p>
-      <HistogramChart data={data} bounds={{ from, to }} onZoom={onZoom} />
+      <HistogramChart data={data} bounds={{ from, to }} onZoom={onZoom} onPick={onPick} />
     </section>
   )
 }
 
 const height = 150
 
+/** A clicked bar: its bucket's bounds (within the list's), and the level clicked (null: none), if a level's part was. */
+export type HistogramPick = { from: string; to: string; level?: string | null }
+
 function HistogramChart({
   data,
   bounds,
   onZoom,
+  onPick,
 }: {
   data: Histogram
   bounds: { from?: string; to?: string }
   onZoom: (range: { from: string; to: string }) => void
+  onPick?: (pick: HistogramPick) => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const zoom = useRef({ onZoom, bounds })
+  const zoom = useRef({ onZoom, onPick, bounds })
   useEffect(() => {
-    zoom.current = { onZoom, bounds }
-  }, [onZoom, bounds])
+    zoom.current = { onZoom, onPick, bounds }
+  }, [onZoom, onPick, bounds])
 
   useEffect(() => {
     const element = ref.current
@@ -120,7 +129,25 @@ function HistogramChart({
           ],
         },
       }
-      plot = new UPlot(options, [data.times.map((t) => t / 1000), ...order.map((i) => sums[i])], element)
+      const chart = new UPlot(options, [data.times.map((t) => t / 1000), ...order.map((i) => sums[i])], element)
+      plot = chart
+      // A click (not the end of a drag, which zooms) on a bar: its bucket, and the level under the pointer.
+      const over = chart.over as HTMLElement | undefined
+      let down: { x: number; y: number } | null = null
+      over?.addEventListener('mousedown', (event) => (down = { x: event.clientX, y: event.clientY }))
+      over?.addEventListener('click', (event) => {
+        const index = chart.cursor.idx
+        const pick = zoom.current.onPick
+        if (!pick || index == null || dragged(down, event) || !sums.at(-1)?.[index]) return
+        const range = zoomRange(data.times[index], data.times[index] + data.width, zoom.current.bounds)
+        if (!range) return
+        const top = chart.cursor.top
+        const value = top == null ? NaN : chart.posToVal(top, 'y')
+        const at = data.levels.findIndex(
+          ({ counts }, i) => counts[index] > 0 && value >= (i > 0 ? sums[i - 1][index] : 0) && value <= sums[i][index],
+        )
+        pick(at < 0 ? range : { ...range, level: data.levels[at].level === '(none)' ? null : data.levels[at].level })
+      })
       if (typeof ResizeObserver === 'undefined') return
       resize = new ResizeObserver(() => plot?.setSize({ width: element.clientWidth, height }))
       resize.observe(element)

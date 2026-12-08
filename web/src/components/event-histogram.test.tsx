@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
@@ -10,12 +10,24 @@ type Options = {
 }
 
 // uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead.
-const plots = vi.hoisted(() => [] as { options: Options; data: number[][] }[])
+// Each with its overlay (the plot area that takes clicks), cursor and y scale (pixels from the top are 100 - v), to click.
+type Plot = { options: Options; data: number[][]; over: HTMLElement; cursor: { idx: number | null; top: number | null } }
+const plots = vi.hoisted(() => [] as Plot[])
 vi.mock('uplot', () => ({
   default: Object.assign(
     class {
-      constructor(options: Options, data: number[][]) {
-        plots.push({ options, data })
+      options: Options
+      data: number[][]
+      over: HTMLElement
+      cursor: Plot['cursor'] = { idx: null, top: null }
+      constructor(options: Options, data: number[][], element: HTMLElement) {
+        this.options = options
+        this.data = data
+        this.over = element.appendChild(document.createElement('div'))
+        plots.push(this)
+      }
+      posToVal(top: number) {
+        return 100 - top
       }
       setSize() {}
       destroy() {}
@@ -193,6 +205,42 @@ describe('Event histogram', () => {
         filter: 'a',
         from: '2026-12-03T10:01:00.000Z',
         to: '2026-12-03T10:03:01.000Z',
+      }),
+    )
+  })
+
+  it('narrows to a clicked bar’s bucket, and to the level of the part clicked', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    // Information (3) at the bottom of the first bar, Error (1) above it: Error from 3 to 4.
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 3], [from, 'Error', 1]])))
+    const { router } = renderApp(`/events?range=1h&filter=${encodeURIComponent('a or b')}`)
+    expect(await screen.findByText(/Click a bar to see its events/)).toBeInTheDocument()
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    // Above the stack: the bucket only.
+    plots[0].cursor = { idx: 0, top: 10 }
+    fireEvent.click(plots[0].over)
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({ filter: 'a or b', from: '2026-12-03T09:30:00.000Z', to: '2026-12-03T09:30:30.000Z' }),
+    )
+  })
+
+  it('adds the level of the part of a bar clicked to the filter', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 3], [from, 'Error', 1]])))
+    const { router } = renderApp(`/events?range=1h&filter=${encodeURIComponent('a or b')}`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    // At 3.5: Error's part.
+    plots[0].cursor = { idx: 0, top: 96.5 }
+    fireEvent.click(plots[0].over)
+    await waitFor(() =>
+      expect(router.state.location.search).toEqual({
+        filter: "(a or b) and @Level = 'Error'",
+        from: '2026-12-03T09:30:00.000Z',
+        to: '2026-12-03T09:30:30.000Z',
       }),
     )
   })
