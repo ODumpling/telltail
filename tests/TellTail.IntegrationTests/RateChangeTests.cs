@@ -84,20 +84,21 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     [Fact]
     public async Task Significant_changes_come_first_and_unchanged_values_are_left_out()
     {
-        // 20 events an hour. Color: red 7 then 14, blue the rest (a 35 point swing whose z-score, 2.22, is under the
-        // 2.58 that the five values compared need). Code=503 on 6 spike events (30 points, z 2.66). Team: core on every
-        // event.
+        // 20 events an hour. Color: red 6 then 14, blue the rest (a 40 point swing whose z-score, 2.53, is under the
+        // 2.58 that the five values compared need). Code=503 on 7 spike events (35 points, z 2.91; with so few events
+        // Fisher's exact test decides, p 0.0083, under the 0.01 each value has; on 6 events, p 0.020, it would be chance).
+        // Team: core on every event.
         await using var server = TellTailFactory.With(new Dictionary<string, string>());
         var client = server.CreateAuthenticatedClient();
-        var events = Enumerable.Range(0, 20).Select(i => Event(11, i, $"\"Color\": \"{(i < 7 ? "red" : "blue")}\""))
-            .Concat(Enumerable.Range(0, 20).Select(i => Event(12, i, $"\"Color\": \"{(i < 14 ? "red" : "blue")}\"" + (i % 3 == 0 && i < 18 ? ", \"Code\": 503" : ""))));
+        var events = Enumerable.Range(0, 20).Select(i => Event(11, i, $"\"Color\": \"{(i < 6 ? "red" : "blue")}\""))
+            .Concat(Enumerable.Range(0, 20).Select(i => Event(12, i, $"\"Color\": \"{(i < 14 ? "red" : "blue")}\"" + (i % 3 == 0 && i < 21 ? ", \"Code\": 503" : ""))));
         await IngestAsync(client, events);
 
         var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
 
         // The four built-ins (always), Code and Color; Team didn't change, so it isn't compared. No 0 point rows.
         Assert.Equal(6, result.GetProperty("properties").GetInt32());
-        Assert.Equal(["Code=503 6/0 +0.3 z2.66 significant", "Color=red 14/7 +0.35 z2.22", "Color=blue 6/13 -0.35 z-2.22"], Changes(result));
+        Assert.Equal(["Code=503 7/0 +0.35 z2.91 significant", "Color=red 14/6 +0.4 z2.53", "Color=blue 6/14 -0.4 z-2.53"], Changes(result));
         Assert.False(result.GetProperty("truncated").GetBoolean());
     }
 
@@ -128,12 +129,24 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     [InlineData(5, 5, 0, 0, true)]
     [InlineData(5, 60, 0, 600, true)] // z 7.1
     [InlineData(0, 60, 5, 600, false)] // z -0.97
+    [InlineData(5, 1500, 1, 20, false)] // z -3.31, but under 1 event expected in the baseline: Fisher's p 0.0765
+    [InlineData(60, 1500, 6, 20, true)] // z -12.3, Fisher's p far under 0.05
+    [InlineData(150, 1500, 100, 2000, true)] // z 5.68, enough events expected in every cell: the z-score decides
+    [InlineData(110, 1500, 120, 2000, false)] // z 1.52
     public void A_change_is_significant_on_five_events_with_a_large_enough_z_score(long events, long total, long baselineEvents, long baselineTotal, bool significant)
     {
         var z = RateChangeEndpoints.ZScore(events, total, baselineEvents, baselineTotal);
 
-        Assert.Equal(significant, RateChangeEndpoints.IsSignificant(events, baselineEvents, z, RateChangeEndpoints.SignificantZ(1)));
+        Assert.Equal(significant, RateChangeEndpoints.IsSignificant(events, total, baselineEvents, baselineTotal, z, 1));
     }
+
+    [Theory]
+    [InlineData(5, 1500, 1, 20, 0.0765)]
+    [InlineData(3, 3, 0, 3, 0.1)]
+    [InlineData(0, 10, 0, 10, 1)]
+    [InlineData(10, 10, 0, 10, 0.00001)]
+    public void Fishers_exact_test_is_two_sided(long events, long total, long baselineEvents, long baselineTotal, double p) =>
+        Assert.Equal(p, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), 4);
 
     [Fact]
     public void The_z_score_a_change_needs_grows_with_the_values_compared()
@@ -224,6 +237,36 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         }
 
         held[1].Dispose();
+    }
+
+    [Fact]
+    public async Task Windows_near_the_earliest_time_with_an_offset_are_read_in_utc()
+    {
+        // 01:00-06:00 at -05:00 on 1 January of year 1 is 06:00-11:00 UTC; its period before, read at the offset, started
+        // before the earliest time there is (before, a 500).
+        var response = await _client.GetAsync("/api/events/rate-change?from=0001-01-01T01:00:00-05:00&to=0001-01-01T06:00:00-05:00", Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("0001-01-01T01:00:00.0000000+00:00", result.GetProperty("baselineFrom").GetDateTimeOffset().ToString("O", CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task A_change_of_exactly_half_a_point_is_listed_either_way()
+    {
+        // 200 events in each hour, errors 2 then 3: both shares changed by exactly half a point, where 0.015 - 0.01 in
+        // doubles is just under it and 0.985 - 0.99 just over (before, only Information was listed).
+        await using var server = TellTailFactory.With(new Dictionary<string, string>());
+        var client = server.CreateAuthenticatedClient();
+        var start = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
+        await IngestAsync(client, Enumerable.Range(0, 400).Select(i =>
+            At(start.AddSeconds(i * 18), $"\"level\": \"{((i < 200 ? i < 2 : i < 203) ? "Error" : "Information")}\"")));
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        Assert.Equal(
+            ["@Level=Information 197/198 -0.005", "@Level=Error 3/2 +0.005"],
+            Changes(result).Select(c => c[..c.IndexOf(" z", StringComparison.Ordinal)]));
     }
 
     // An event at hour:minute with these attributes (JSON members).

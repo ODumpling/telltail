@@ -9,6 +9,8 @@ import { toLocalInput } from '@/lib/time-range'
 type FakePlot = {
   select: { left: number; width: number }
   posToVal: (px: number) => number
+  valToPos: (value: number) => number
+  over: { clientWidth: number; clientHeight: number }
   setSelect: (select: { left: number; width: number }, fire: boolean) => void
 }
 type Options = { hooks: { setSelect: ((u: FakePlot) => void)[] } }
@@ -19,7 +21,8 @@ vi.mock('uplot', () => ({
   default: Object.assign(
     class {
       select = { left: 0, width: 0 }
-      over = { clientHeight: 100 }
+      // An hour wide.
+      over = { clientWidth: 3600, clientHeight: 100 }
       private readonly record: { options: Options; selects: { left: number; width: number }[] }
       constructor(options: Options) {
         this.record = { options, selects: [] }
@@ -164,6 +167,8 @@ function drag(left = 600, width = 300) {
   const u: FakePlot = {
     select: { left, width },
     posToVal: (px) => Date.parse('2026-12-03T10:00:00Z') / 1000 + px,
+    valToPos: (value) => value - Date.parse('2026-12-03T10:00:00Z') / 1000,
+    over: { clientWidth: 3600, clientHeight: 100 },
     setSelect: () => {},
   }
   plots[0].options.hooks.setSelect[0](u)
@@ -199,8 +204,8 @@ describe('Rate change', () => {
       'Notestwo\nlines40% (8)80% (8)−40 pp ×0.5may be chance',
     ])
     expect(screen.getByText('Showing the 3 largest changes.')).toBeInTheDocument()
-    expect(screen.getByText(/marked “may be chance” rest on too few events/)).toBeInTheDocument()
-    expect(screen.getByText('may be chance')).toHaveAttribute('title', 'Too few events to tell this change from chance (z = -1.2)')
+    expect(screen.getByText(/marked “may be chance” can’t be told from chance: they rest on too few events/)).toBeInTheDocument()
+    expect(screen.getByText('may be chance')).toHaveAttribute('title', 'Can’t be told from chance: too few events, one of many values that come and go, or not borne out outside the overlap (z = -1.2)')
     // A value the query box can't hold isn't a button.
     expect(within(rows[2]).queryByRole('button')).not.toBeInTheDocument()
 
@@ -399,6 +404,22 @@ describe('Rate change', () => {
     // Still comparing: the next drag picks a spike in the new range.
     expect(screen.getByRole('button', { name: 'Compare' })).toHaveAttribute('aria-pressed', 'true')
     expect(analyses).toHaveLength(1)
+  })
+
+  it('compares again on Refresh, with a request it can cancel', async () => {
+    const analyses = stubApi()
+    const user = userEvent.setup()
+    renderApp(`/events?${range}`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    await user.click(screen.getByRole('button', { name: 'Compare' }))
+    drag()
+    await screen.findByRole('table', { name: 'Property values whose share changed most' })
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() => expect(analyses).toHaveLength(2))
+    const calls = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).startsWith('/api/events/rate-change?'))
+    expect(calls.every(([, init]) => init?.signal instanceof AbortSignal)).toBe(true)
   })
 
   it('zooms as before when not comparing', async () => {

@@ -163,9 +163,12 @@ function HistogramChart({
               const { bounds, compare, onZoom } = current.current
               u.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false)
               const range = zoomRange(a * 1000, b * 1000, bounds)
-              if (!range) return
-              if (compare) compare.onSelect(range)
-              else onZoom(range)
+              // A drag that picks no time (outside the bounds) leaves the spike as it was.
+              if (!range) mark(u, compare?.spike ?? null)
+              else if (compare) {
+                mark(u, range)
+                compare.onSelect(range)
+              } else onZoom(range)
             },
           ],
         },
@@ -198,13 +201,17 @@ function HistogramChart({
   )
 }
 
-/** Shows `spike` as the chart's selection box (cleared when null), without running the select hook. */
+/**
+ * Shows `spike` as the chart's selection box, the part of it on the plot (cleared when null or off the plot), without
+ * running the select hook.
+ */
 function mark(plot: uPlot, spike: TimeWindow | null) {
-  if (!spike) {
+  const plotWidth = plot.over.clientWidth
+  const left = spike ? Math.max(plot.valToPos(Date.parse(spike.from) / 1000, 'x'), 0) : 0
+  const right = spike ? Math.min(plot.valToPos(Date.parse(spike.to) / 1000, 'x'), plotWidth) : 0
+  if (!spike || !(right > 0 && left < plotWidth)) {
     if (plot.select?.width > 0) plot.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false)
     return
   }
-  const left = plot.valToPos(Date.parse(spike.from) / 1000, 'x')
-  const right = plot.valToPos(Date.parse(spike.to) / 1000, 'x')
   plot.setSelect({ left, top: 0, width: Math.max(right - left, 1), height: plot.over.clientHeight }, false)
 }

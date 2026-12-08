@@ -125,7 +125,10 @@ export function EventsPage() {
       return
     }
     void queryClient.resetQueries({ queryKey: aggregate ? selectQuery.queryKey : query.queryKey, exact: true })
-    if (!aggregate) void queryClient.resetQueries({ queryKey: ['histogram'] })
+    if (!aggregate) {
+      void queryClient.resetQueries({ queryKey: ['histogram'] })
+      void queryClient.resetQueries({ queryKey: ['rate-change'] })
+    }
   }
 
   // Rate change: while comparing, a drag on the histogram picks the spike to compare with a baseline.
@@ -334,7 +337,7 @@ export function EventsPage() {
           onCompare={setComparison}
         />
       )}
-      {!aggregate && !live && comparing && comparison && (
+      {!aggregate && !patterns && !live && comparing && comparison && (
         <RateChangePanel
           filter={filter}
           signals={signals}

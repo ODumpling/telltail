@@ -44,8 +44,8 @@ export const queryErrorMessage = (error: Error | null, fallback: string) => (err
 const csrfHeaders = { 'X-TellTail-Csrf': '1' }
 
 /** GET returning the response body as text; throws the typed errors below for failures. */
-async function getText(path: string): Promise<string> {
-  const response = await fetch(path, { headers: { Accept: 'application/json' } })
+async function getText(path: string, signal?: AbortSignal): Promise<string> {
+  const response = await fetch(path, { headers: { Accept: 'application/json' }, signal })
   if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
   if (response.status === 404) throw new NotFoundError(`${path} failed: 404`)
@@ -617,11 +617,12 @@ export const rateChangeQuery = ({
 }) =>
   queryOptions({
     queryKey: ['rate-change', { filter, spike, baseline, ...(signals.ids.length > 0 && { signals: signals.key }) }],
-    queryFn: async () => {
+    // Cancelled (and the server stops) when the windows change or the panel closes.
+    queryFn: async ({ signal }) => {
       const params = new URLSearchParams({ from: spike.from, to: spike.to, baselineFrom: baseline.from, baselineTo: baseline.to })
       if (filter.trim()) params.set('filter', filter)
       if (signals.ids.length > 0) params.set('signals', signals.ids.join(','))
-      return parseJson<RateChangeResult>(await getText(`/api/events/rate-change?${params}`))
+      return parseJson<RateChangeResult>(await getText(`/api/events/rate-change?${params}`, signal))
     },
     staleTime: Infinity,
     gcTime: 0,

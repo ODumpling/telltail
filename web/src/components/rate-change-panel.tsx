@@ -55,6 +55,7 @@ export function RateChangePanel({
   const sameAsShown = spike.from === shown.from && spike.to === shown.to
   const option = sameAsShown && baseline === 'range' ? 'previous' : baseline
   const compared = baselineWindow(option, spike, shown)
+  const overlaps = Date.parse(compared.from) < Date.parse(spike.to) && Date.parse(spike.from) < Date.parse(compared.to)
   const { data, error, isPending } = useQuery(rateChangeQuery({ filter, signals, spike, baseline: compared }))
 
   return (
@@ -69,6 +70,7 @@ export function RateChangePanel({
             {data && ` (${data.events.toLocaleString()} ${data.events === 1 ? 'event' : 'events'})`}, compared with{' '}
             {formatDateTime(compared.from)} – {formatDateTime(compared.to)}
             {data && ` (${data.baselineEvents.toLocaleString()})`}.
+            {overlaps && ' The windows overlap: each change is judged on each window’s time outside the other.'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -131,7 +133,9 @@ export function RateChangePanel({
           {data.truncated && <p className="mt-1 text-xs text-muted-foreground">Showing the {data.changes.length} largest changes.</p>}
           {data.changes.some((c) => !c.significant) && (
             <p className="mt-1 text-xs text-muted-foreground">
-              Changes marked “may be chance” rest on too few events to tell them from chance (5 at least, and more the more values were compared); they come last.
+              Changes marked “may be chance” can’t be told from chance: they rest on too few events (5 at least, and more the more
+              values were compared), are one of many values that come and go in both windows (a session among sessions), or
+              aren’t borne out by the windows’ time outside each other. They come last.
             </p>
           )}
         </div>
@@ -161,7 +165,7 @@ function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange:
           from: from === shownFrom ? spike.from : fromLocalInput(from),
           to: to === shownTo ? spike.to : fromLocalInput(to),
         }
-        if (!next.from || !next.to || next.from >= next.to) {
+        if (!next.from || !next.to || !(Date.parse(next.from) < Date.parse(next.to))) {
           setError('Give a spike start before its end.')
           return
         }
@@ -248,7 +252,7 @@ function ChangeRow({ change, onFilter }: { change: RateChange; onFilter: (clause
         {!significant && (
           <span
             className="ml-1 text-xs text-muted-foreground italic"
-            title={`Too few events to tell this change from chance${change.zScore === null ? '' : ` (z = ${change.zScore.toFixed(1)})`}`}
+            title={`Can’t be told from chance: too few events, one of many values that come and go, or not borne out outside the overlap${change.zScore === null ? '' : ` (z = ${change.zScore.toFixed(1)})`}`}
           >
             may be chance
           </span>

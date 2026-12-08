@@ -25,9 +25,11 @@ export type RateChange = {
   /** The change's two-proportion z-score; null when a window had no events. */
   zScore: number | null
   /**
-   * Whether the change is too large to be chance, as the server judges it: the larger of its two event counts is at
-   * least 5, and its z-score is past 1.96 either way, more the more values were compared (or null: a window had no
-   * events).
+   * Whether the change is too large to be chance, as the server judges it: one of its two event counts is at least 5,
+   * and its z-score is past 1.96 either way, more the more values were compared (or, with few events expected in a
+   * window, Fisher's exact test agrees; or null: a window had no events). Overlapping windows are judged on each one's
+   * time outside the other, and the change must go the way the listed shares do. Not when the value is one of many that
+   * come and go in both windows (a session among sessions): that may be chance however large the change.
    */
   significant: boolean
 }
