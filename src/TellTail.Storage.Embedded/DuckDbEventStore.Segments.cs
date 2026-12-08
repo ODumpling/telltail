@@ -91,6 +91,10 @@ public sealed partial class DuckDbEventStore
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS format INTEGER;
         UPDATE profile_segments SET format = 1 WHERE format IS NULL;
         ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS stack_bytes BIGINT;
+        ALTER TABLE segments ADD COLUMN IF NOT EXISTS shredded_paths MAP(VARCHAR, VARCHAR);
+        ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS shredded_paths MAP(VARCHAR, VARCHAR);
+        ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS shredded_paths MAP(VARCHAR, VARCHAR);
+        ALTER TABLE profile_segments ADD COLUMN IF NOT EXISTS shredded_paths MAP(VARCHAR, VARCHAR);
         """;
 
     /// <summary>
@@ -153,7 +157,7 @@ public sealed partial class DuckDbEventStore
 
     private static readonly Signal[] Signals = [EventSignal, SpanSignal, MetricSignal, ProfileSignal];
 
-    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded, bloom, format";
+    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded, shredded_paths, bloom, format";
 
     private readonly SemaphoreSlim _sealLock = new(1, 1);
 
@@ -280,14 +284,14 @@ public sealed partial class DuckDbEventStore
                 reader.GetFieldValue<List<string>>(6),
                 reader.GetFieldValue<List<string>>(7),
                 reader.GetFieldValue<DateTimeOffset>(8),
-                ReadShredded(reader.IsDBNull(9) ? null : reader.GetFieldValue<Dictionary<string, string>>(9)),
-                GetNullableString(reader, 10),
-                reader.IsDBNull(11) ? 0 : reader.GetInt32(11),
-                GetNullableString(reader, 12))
+                ReadShredded(reader, 9),
+                GetNullableString(reader, 11),
+                reader.IsDBNull(12) ? 0 : reader.GetInt32(12),
+                GetNullableString(reader, 13))
             {
-                ExpiryCheckedAt = reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
-                ExpiryPolicy = GetNullableString(reader, 14),
-                StackBytes = reader.IsDBNull(15) ? null : reader.GetInt64(15),
+                ExpiryCheckedAt = reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14),
+                ExpiryPolicy = GetNullableString(reader, 15),
+                StackBytes = reader.IsDBNull(16) ? null : reader.GetInt64(16),
             });
         }
 
@@ -447,7 +451,7 @@ public sealed partial class DuckDbEventStore
             command.Parameters.Add(new DuckDBParameter("after_ts", after.Timestamp));
         }
 
-        command.CommandText = $"SELECT path, min_ts, max_ts, shredded, format FROM {catalog}"
+        command.CommandText = $"SELECT path, min_ts, max_ts, shredded, shredded_paths, format FROM {catalog}"
             + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
             + (oldestFirst ? " ORDER BY min_ts, id" : " ORDER BY max_ts DESC, id DESC");
         AddTimeParameters(command, search.From, search.To);
@@ -460,8 +464,8 @@ public sealed partial class DuckDbEventStore
                 reader.GetString(0),
                 reader.GetFieldValue<DateTimeOffset>(1),
                 reader.GetFieldValue<DateTimeOffset>(2),
-                ReadShredded(reader.IsDBNull(3) ? null : reader.GetFieldValue<Dictionary<string, string>>(3)),
-                reader.IsDBNull(4) ? 0 : reader.GetInt32(4)));
+                ReadShredded(reader, 3),
+                reader.IsDBNull(5) ? 0 : reader.GetInt32(5)));
         }
 
         return segments;

@@ -413,7 +413,8 @@ public sealed partial class DuckDbEventStore
                coalesce(list(DISTINCT service ORDER BY service) FILTER (WHERE service IS NOT NULL), []),
                {signal.Levels},
                $sealed_at,
-               map($shredded_names, $shredded_types),
+               map([]::VARCHAR[], []::VARCHAR[]),
+               map($shredded_paths, $shredded_types),
                $bloom,
                $format{(signal.StackBytes is null ? "" : ",\n       " + signal.StackBytes)}
         FROM {source}
@@ -424,7 +425,7 @@ public sealed partial class DuckDbEventStore
         string? bloom, int format)
     {
         command.Parameters.Add(new DuckDBParameter("format", format));
-        command.Parameters.Add(new DuckDBParameter("shredded_names", shredded.Select(p => p.Name).ToList()));
+        command.Parameters.Add(new DuckDBParameter("shredded_paths", shredded.Select(p => p.Pointer).ToList()));
         command.Parameters.Add(new DuckDBParameter("shredded_types", shredded.Select(p => p.Type.ToString()).ToList()));
         command.Parameters.Add(new DuckDBParameter("bloom", (object?)bloom ?? DBNull.Value));
         command.Parameters.Add(new DuckDBParameter("id", id));

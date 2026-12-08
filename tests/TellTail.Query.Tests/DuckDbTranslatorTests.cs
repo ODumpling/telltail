@@ -168,14 +168,25 @@ public sealed class DuckDbTranslatorTests
     }
 
     [Fact]
-    public void Typed_attribute_columns_replace_the_json_value_of_top_level_attributes_as_their_type()
+    public void Typed_attribute_columns_replace_the_json_value_of_attribute_paths_as_their_type()
     {
-        static string? Columns(string key, SqlType type) => (key, type) switch
+        static string? Columns(IReadOnlyList<string> path, SqlType type) => (path, type) switch
         {
-            ("Path", SqlType.String) => "p_str",
-            ("Elapsed", SqlType.Number) => "e_num",
+            (["Path"], SqlType.String) => "p_str",
+            (["Elapsed"], SqlType.Number) => "e_num",
+            (["Client", "Ip"], SqlType.String) => "ip_str",
             _ => null,
         };
+
+        // The nested path Client -> Ip reads its column; the top-level key "Client.Ip" and Client itself never do.
+        var nested = SqlTranslator.Translate(
+            TqlParser.Parse("Client.Ip = 'a' and `Client.Ip` = 'b' and Client = 'c'"), DuckDbDialect.Instance, columns: Columns);
+        Assert.Equal(
+            "(coalesce(ip_str = $tql0, false) AND " +
+            $"coalesce({Str.Replace("$tql0", "$tql1", StringComparison.Ordinal)} = $tql2, false) AND " +
+            $"coalesce({Str.Replace("$tql0", "$tql3", StringComparison.Ordinal)} = $tql4, false))",
+            nested.Sql);
+        Assert.Equal(["a", "/Client.Ip", "b", "/Client", "c"], nested.Parameters.Select(p => p.Value));
 
         var filter = SqlTranslator.Translate(
             TqlParser.Parse("Path like '/a%' and Elapsed > 5 and Path = 1 and has(Path) and Http.Path = 'x'"), DuckDbDialect.Instance, columns: Columns);

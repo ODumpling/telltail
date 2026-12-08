@@ -80,13 +80,13 @@ public sealed class SegmentTests : IDisposable
         Assert.Equal(before, await SearchAll(store), EventComparer.Instance);
         Assert.Equal([segment], await store.ListSegmentsAsync(Ct), SegmentComparer.Instance);
 
-        // Parquet carries the logical event schema, zstd, sorted by service then timestamp.
+        // Parquet carries the logical event schema (plus shredded columns: ShreddingTests), zstd, sorted by service then timestamp.
         await using var duck = new DuckDBConnection("DataSource=:memory:");
         await duck.OpenAsync(Ct);
         Assert.Equal(
             ["timestamp", "ingested_at", "id", "level", "message_template", "message", "template_hash", "exception",
              "service", "environment", "trace_id", "span_id", "attributes", "resource", "api_key_id", "error_group", "pattern"],
-            await Strings(duck, $"SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{file}'))"));
+            await Strings(duck, $"SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{file}')) WHERE NOT starts_with(column_name, '__shred')"));
         Assert.Equal(["ZSTD"], await Strings(duck, $"SELECT DISTINCT compression FROM parquet_metadata('{file}')"));
         Assert.Equal(
             ["a|10:00:01", "b|10:00:02", "b|10:00:03", "-|10:00:00"],

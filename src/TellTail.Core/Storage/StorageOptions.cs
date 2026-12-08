@@ -26,8 +26,9 @@ public sealed class StorageOptions
     public const int DefaultShreddedProperties = 16;
 
     /// <summary>
-    /// Embedded store: each segment written (seal, compaction, retention rewrite) also stores its most frequent top-level
-    /// attributes, up to this many, as typed columns that filters on them read instead of the JSON; 0 = off.
+    /// Embedded store: each segment written (seal, compaction, retention rewrite) also stores its most frequent attribute
+    /// paths (top-level, or keys of nested objects up to four keys deep), up to this many, as typed columns that filters
+    /// on them read instead of the JSON; 0 = off.
     /// </summary>
     public int ShreddedProperties { get; set; } = DefaultShreddedProperties;
 

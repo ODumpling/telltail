@@ -2,7 +2,7 @@ namespace TellTail.Storage.Embedded;
 
 /// <summary>A sealed Parquet segment as recorded in the catalog.</summary>
 /// <param name="Path">File path relative to the data folder, with forward slashes (also for an archived segment, which has no file there).</param>
-/// <param name="Shredded">Top-level attributes the file also stores as typed columns, by name.</param>
+/// <param name="Shredded">Attribute paths the file also stores as typed columns, in column order (<c>__shred0</c>, ...).</param>
 /// <param name="Bloom">Its token bloom sidecar, relative like <paramref name="Path"/>; <c>null</c> when it has none.</param>
 /// <param name="Format">
 /// Which columns the file holds: <see cref="CurrentFormat"/>, or an older format, whose missing columns read NULL
