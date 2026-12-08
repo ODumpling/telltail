@@ -39,7 +39,7 @@ Deletion is coarse, so data can outlive its cutoff for a while:
 
 ## Compaction
 
-Embedded storage seals small segments often. In the background, the segments of each finished UTC hour are merged into one, then those of each finished UTC day (`Storage:Compaction:*`, on by default, every 10 minutes). Merging also drops events the policy has already expired. Each merge swaps the files in one catalog step, so searches and paging stay correct while it runs. Compaction pauses while a [migration](/operations/migration) to ClickHouse is copying segments. Segments moved to [object storage](/operations/tiered-storage) aren't compacted.
+Embedded storage seals small segments often. In the background, the segments of each finished UTC hour are merged into one, then those of each finished UTC day (`Storage:Compaction:*`, on by default, every 10 minutes), up to `Storage:Compaction:MaxRows` rows a segment (10 million) and, for profile samples, `Storage:Compaction:MaxProfileStackBytes` of stacks (1 GiB, as a merge sorts its rows like a seal does), or none at 0 or less; a segment already holding half of either is left as it is. Merging also drops events the policy has already expired. Each merge swaps the files in one catalog step, so searches and paging stay correct while it runs. Compaction pauses while a [migration](/operations/migration) to ClickHouse is copying segments. Segments moved to [object storage](/operations/tiered-storage) aren't compacted.
 
 ## API
 
