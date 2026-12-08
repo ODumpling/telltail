@@ -129,6 +129,118 @@ public sealed class CompactionTests : IDisposable
     }
 
     [Fact]
+    public void Plans_groups_closed_by_rows_then_by_stack_bytes_in_one_bucket()
+    {
+        var day = Now.AddDays(-1);
+        var minute = 0;
+        SegmentInfo Segment(string name, long rows, long? stackBytes) =>
+            new(Guid.CreateVersion7(), name, day.AddMinutes(minute), day.AddMinutes(++minute), rows, 1, [], [], day, []) { StackBytes = stackBytes };
+
+        var segments = new[]
+        {
+            Segment("a", 40, 100), Segment("b", 40, 100), Segment("c", 30, 100), Segment("d", 10, 500), Segment("e", 10, 400),
+            Segment("f", 10, 2), Segment("g", 10, 501), Segment("h", 5, null), Segment("i", 5, 3),
+        };
+
+        var groups = DuckDbEventStore.PlanCompaction(segments, Now, maxRows: 100, maxStackBytes: 1001)
+            .Select(g => string.Concat(g.Select(s => s.Path))).ToArray();
+
+        // Rows close the first group (c would make 110 of 100), bytes the second (f would make 1002 of 1001). Half of 1001
+        // rounds up: 500 is under it and merges, 501 isn't and is left alone, and so is h, whose size is unknown.
+        Assert.Equal(["ab", "cde", "fi"], groups);
+    }
+
+    // #281 r1: the docs say profile segments aren't merged at 0 or less, so empty stacks (0 bytes) aren't either.
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    public async Task Profile_segments_are_not_merged_at_a_stack_byte_limit_of_zero_or_less(long limit)
+    {
+        var segments = new[] { 0, 1, 2 }.Select(i => new SegmentInfo(
+            Guid.CreateVersion7(), $"s{i}", Day(-1).AddHours(i), Day(-1).AddHours(i), 1, 1, [], [], Day(-1), []) { StackBytes = 0 });
+        Assert.Empty(DuckDbEventStore.PlanCompaction(segments, Now, MaxRows, limit));
+
+        using var store = DuckDbEventStore.Open(_dataPath);
+        for (var i = 0; i < 3; i++)
+        {
+            await SealProfiles(store, Day(-1).AddHours(i), 3, stack: []);
+        }
+
+        await Seal(store, Day(-1).AddHours(1), 5);
+        await Seal(store, Day(-1).AddHours(2), 5);
+
+        var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, limit, Ct);
+
+        // The events still merge.
+        Assert.Equal((2, 1), (result.SegmentsMerged, result.SegmentsWritten));
+        Assert.All(await store.ListProfileSegmentsAsync(Ct), s => Assert.Equal((3L, 0L), (s.Rows, s.StackBytes!.Value)));
+        Assert.Equal(3, (await store.ListProfileSegmentsAsync(Ct)).Count);
+    }
+
+    // #281 r1: the backfill read every profile segment without stack_bytes, so one missing file (DuckDB: "No files
+    // found") threw out of every pass and no profile segment merged again. It reads only segments a pass could merge.
+    [Fact]
+    public async Task A_missing_profile_file_outside_any_group_does_not_stop_the_others_merging()
+    {
+        SegmentInfo current;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                await SealProfiles(store, Day(-1).AddHours(i), 3);
+            }
+
+            current = await SealProfiles(store, Now.AddMinutes(1), 3); // the current hour: not merged yet
+        }
+
+        DropStackBytesColumn();
+        File.Delete(Path.Combine(_dataPath, current.Path));
+
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct);
+
+            Assert.Equal((4, 1), (result.SegmentsMerged, result.SegmentsWritten));
+            Assert.Empty(result.Unreadable);
+            var profiles = await store.ListProfileSegmentsAsync(Ct);
+            Assert.Equal([3L, 12L], profiles.Select(s => s.Rows).Order());
+            Assert.Null(Assert.Single(profiles, s => s.Id == current.Id).StackBytes);
+        }
+    }
+
+    [Fact]
+    public async Task A_missing_profile_file_in_a_bucket_is_left_alone_and_the_others_merge()
+    {
+        var sealedProfiles = new List<SegmentInfo>();
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                sealedProfiles.Add(await SealProfiles(store, Day(-1).AddHours(i), 3));
+            }
+        }
+
+        DropStackBytesColumn();
+        var missing = sealedProfiles[1];
+        File.Delete(Path.Combine(_dataPath, missing.Path));
+
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct);
+
+            Assert.Equal((3, 1), (result.SegmentsMerged, result.SegmentsWritten));
+            Assert.Equal(missing.Path, Assert.Single(result.Unreadable).Path);
+            var profiles = await store.ListProfileSegmentsAsync(Ct);
+            Assert.Equal([3L, 9L], profiles.Select(s => s.Rows).Order());
+            Assert.Null(Assert.Single(profiles, s => s.Id == missing.Id).StackBytes);
+
+            // The next pass tries it again, and still leaves it alone.
+            var again = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct);
+            Assert.Equal((0, missing.Path), (again.SegmentsMerged, Assert.Single(again.Unreadable).Path));
+        }
+    }
+
+    [Fact]
     public async Task Profile_segments_merge_up_to_the_stack_byte_limit_and_other_signals_ignore_it()
     {
         using var store = DuckDbEventStore.Open(_dataPath);
@@ -159,7 +271,7 @@ public sealed class CompactionTests : IDisposable
     }
 
     // Catalogs written before stack_bytes existed: the column is added empty on open, and the next compaction pass reads
-    // each local segment's total from its file once, records it, and plans with it.
+    // the total of each segment it could merge from its file, records it, and plans with it.
     [Fact]
     public async Task Profile_segments_cataloged_without_stack_bytes_get_it_from_their_files_and_still_merge()
     {
@@ -175,13 +287,7 @@ public sealed class CompactionTests : IDisposable
             size = (await store.ListProfileSegmentsAsync(Ct))[0].StackBytes!.Value;
         }
 
-        using (var duck = new DuckDB.NET.Data.DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}"))
-        {
-            duck.Open();
-            using var drop = duck.CreateCommand();
-            drop.CommandText = "ALTER TABLE profile_segments DROP COLUMN stack_bytes";
-            drop.ExecuteNonQuery();
-        }
+        DropStackBytesColumn();
 
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
@@ -466,21 +572,34 @@ public sealed class CompactionTests : IDisposable
         return (await store.SealAsync(Ct))!;
     }
 
-    /// <summary>Seals <paramref name="count"/> profile samples a second apart from <paramref name="start"/>, stacks of one size.</summary>
-    private static async Task<SegmentInfo> SealProfiles(DuckDbEventStore store, DateTimeOffset start, int count)
+    /// <summary>
+    /// Seals <paramref name="count"/> profile samples a second apart from <paramref name="start"/>, stacks of one size
+    /// (or each <paramref name="stack"/>).
+    /// </summary>
+    private static async Task<SegmentInfo> SealProfiles(DuckDbEventStore store, DateTimeOffset start, int count, string[]? stack = null)
     {
-        await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Sample(start.AddSeconds(i), i))], Ct);
+        await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Sample(start.AddSeconds(i), i, stack))], Ct);
         return (await store.SealProfilesAsync(Ct))!;
     }
 
-    private static Core.Profiles.ProfileSample Sample(DateTimeOffset at, int leaf) => new()
+    /// <summary>Drops the catalog's <c>stack_bytes</c>, as in a catalog written before it existed; open adds it back empty.</summary>
+    private void DropStackBytesColumn()
+    {
+        using var duck = new DuckDB.NET.Data.DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}");
+        duck.Open();
+        using var drop = duck.CreateCommand();
+        drop.CommandText = "ALTER TABLE profile_segments DROP COLUMN stack_bytes";
+        drop.ExecuteNonQuery();
+    }
+
+    private static Core.Profiles.ProfileSample Sample(DateTimeOffset at, int leaf, string[]? stack = null) => new()
     {
         Timestamp = at,
         EndTime = at,
         Service = "checkout",
         Type = "cpu",
         Unit = "nanoseconds",
-        Stack = ["main", "work", $"leaf{leaf % 10}"],
+        Stack = stack ?? ["main", "work", $"leaf{leaf % 10}"],
         Value = 1,
         ProfileId = "p",
         IngestedAt = Now,

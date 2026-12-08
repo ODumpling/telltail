@@ -33,7 +33,7 @@ public sealed record SegmentInfo(
     /// bounds what compacting them sorts. <c>null</c> for other signals, and for a profile segment cataloged before the
     /// column existed until a compaction pass reads it from its file.
     /// </summary>
-    public long? StackBytes { get; init; }
+    internal long? StackBytes { get; init; }
 
     /// <summary>Archived event segments: when per-filter retention last found no expired event in it.</summary>
     internal DateTimeOffset? ExpiryCheckedAt { get; init; }

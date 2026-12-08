@@ -29,6 +29,11 @@ public sealed partial class SegmentCompactor(
         var compaction = options.Value.Compaction;
         var result = await store.CompactAsync(
             RetentionRunner.ToPolicy(settings), time.GetUtcNow(), compaction.MaxRows, compaction.MaxProfileStackBytes, cancellationToken);
+        foreach (var unreadable in result.Unreadable)
+        {
+            LogUnreadable(unreadable.Path, unreadable.Error);
+        }
+
         if (result.SegmentsMerged > 0)
         {
             LogCompacted(result.SegmentsMerged, result.SegmentsWritten, result.BytesBefore, result.BytesAfter, result.RowsDropped);
@@ -61,6 +66,9 @@ public sealed partial class SegmentCompactor(
 
     [LoggerMessage(LogLevel.Information, "Compacted {Merged} segments into {Written} ({BytesBefore} → {BytesAfter} bytes, {Dropped} expired rows dropped)")]
     private partial void LogCompacted(int merged, int written, long bytesBefore, long bytesAfter, long dropped);
+
+    [LoggerMessage(LogLevel.Warning, "Compaction left profile segment {Path} as it is: its stacks' sizes couldn't be read from the file ({Error})")]
+    private partial void LogUnreadable(string path, string error);
 
     [LoggerMessage(LogLevel.Error, "Compaction pass failed; retrying in {Delay}")]
     private partial void LogFailed(Exception exception, TimeSpan delay);
