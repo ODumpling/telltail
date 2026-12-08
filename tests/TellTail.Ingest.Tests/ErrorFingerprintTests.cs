@@ -537,49 +537,49 @@ public sealed class ErrorFingerprintTests
         Assert.Null(spans[1].ErrorGroup);
     }
 
-    public static TheoryData<string, string> Hostile => new()
+    public static TheoryData<string> Hostile => new(HostileTexts.Keys);
+
+    // Hostile text at scale 1, 4 or 16: each repeats what makes a pattern try hardest, its count a multiple of the scale.
+    // At 16 a line is nearly the most one holds (MaxLineLength), and "huge" is past every limit from 1 on.
+    private static readonly Dictionary<string, Func<int, string>> HostileTexts = new()
     {
-        { "huge", "System.Exception: " + new string('a', 200_000) + "\n" + string.Concat(Enumerable.Repeat("   at " + new string('(', 5000) + "\n", 2000)) },
-        { "v8 line and column", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f (" + string.Concat(Enumerable.Repeat(":1", 900)) + "x)\n", 30)) },
-        { "v8 bare location", "Error: x\n" + string.Concat(Enumerable.Repeat("    at " + string.Concat(Enumerable.Repeat(":1", 900)) + "x\n", 30)) },
-        { "padded function", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f" + new string(' ', 1800) + " [as g] (/a.js:1:1)\n", 30)) },
-        { "padded address", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f" + new string(' ', 1800) + "x (/a.js:1:1)\n", 30)) },
-        { "aliases", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f " + string.Concat(Enumerable.Repeat("[as ", 450)) + " (/a.js:1:1)\n", 30)) },
-        { "dotnet brackets", "System.Exception: x\n" + string.Concat(Enumerable.Repeat("   at a" + new string('[', 1990) + "\n", 30)) },
-        { "go parentheses", "panic: x\n" + string.Concat(Enumerable.Repeat("a" + new string('(', 1990) + "\n\t/a.go:1\n", 30)) },
-        { "java", "java.lang.Exception: x\n" + string.Concat(Enumerable.Repeat("\tat " + new string('a', 1990) + "(\n", 30)) },
-        { "message quotes", "System.Exception: " + string.Concat(Enumerable.Repeat("‘a", 4000)) },
-        { "message email", "System.Exception: " + string.Concat(Enumerable.Repeat("a.", 4000)) + "@" },
-        { "message url", "System.Exception: " + string.Concat(Enumerable.Repeat("a://", 2000)) },
-        { "message paths", "System.Exception: " + string.Concat(Enumerable.Repeat("/a", 4000)) + " " + string.Concat(Enumerable.Repeat(@"C:\a", 2000)) },
-        { "message hex", "System.Exception: " + string.Concat(Enumerable.Repeat("0123456789abcdef", 500)) + "g" },
-        { "message jwt", "System.Exception: " + string.Concat(Enumerable.Repeat("eyJa-", 1600)) },
-        { "message pods", "System.Exception: " + string.Concat(Enumerable.Repeat("a-bcdfgh2-", 800)) },
-        {
-            "caused by chain",
+        ["huge"] = s => "System.Exception: " + new string('a', 12_500 * s) + "\n" + Repeat("   at " + new string('(', 5000) + "\n", 125 * s),
+        ["v8 line and column"] = s => "Error: x\n" + Repeat("    at f (" + Repeat(":1", 56 * s) + "x)\n", 30),
+        ["v8 bare location"] = s => "Error: x\n" + Repeat("    at " + Repeat(":1", 56 * s) + "x\n", 30),
+        ["padded function"] = s => "Error: x\n" + Repeat("    at f" + new string(' ', 112 * s) + " [as g] (/a.js:1:1)\n", 30),
+        ["padded address"] = s => "Error: x\n" + Repeat("    at f" + new string(' ', 112 * s) + "x (/a.js:1:1)\n", 30),
+        ["aliases"] = s => "Error: x\n" + Repeat("    at f " + Repeat("[as ", 28 * s) + " (/a.js:1:1)\n", 30),
+        ["dotnet brackets"] = s => "System.Exception: x\n" + Repeat("   at a" + new string('[', 124 * s) + "\n", 30),
+        ["go parentheses"] = s => "panic: x\n" + Repeat("a" + new string('(', 124 * s) + "\n\t/a.go:1\n", 30),
+        ["java"] = s => "java.lang.Exception: x\n" + Repeat("\tat " + new string('a', 124 * s) + "(\n", 30),
+        ["message quotes"] = s => "System.Exception: " + Repeat("‘a", 250 * s),
+        ["message email"] = s => "System.Exception: " + Repeat("a.", 250 * s) + "@",
+        ["message url"] = s => "System.Exception: " + Repeat("a://", 125 * s),
+        ["message paths"] = s => "System.Exception: " + Repeat("/a", 250 * s) + " " + Repeat(@"C:\a", 125 * s),
+        ["message hex"] = s => "System.Exception: " + Repeat("0123456789abcdef", 31 * s) + "g",
+        ["message jwt"] = s => "System.Exception: " + Repeat("eyJa-", 100 * s),
+        ["message pods"] = s => "System.Exception: " + Repeat("a-bcdfgh2-", 50 * s),
+        ["caused by chain"] = s =>
             "java.lang.RuntimeException: outer\n"
             + string.Concat(Enumerable.Range(0, 250).Select(i => $"\tat com.acme.A.f{i}(A.java:1)\n"))
-            + string.Concat(Enumerable.Repeat("Caused by: java.lang.IllegalStateException: wrap\n\t... 256 more\n", 370))
-        },
+            + Repeat("Caused by: java.lang.IllegalStateException: wrap\n\t... 256 more\n", 23 * s),
     };
 
     [Theory]
     [MemberData(nameof(Hostile))]
-    public void Huge_and_hostile_text_is_read_in_bounded_time(string name, string text)
+    public void Huge_and_hostile_text_is_read_in_linear_time(string name)
     {
-        var signature = ErrorFingerprints.Of(Event(text));
-        Assert.NotNull(signature);
-        Assert.True(signature.Title.Length <= ErrorFingerprints.MaxTitleLength);
-
-        const int Runs = 20;
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        for (var i = 0; i < Runs; i++)
+        var input = HostileTexts[name];
+        foreach (var scale in new[] { 1, 16 })
         {
-            ErrorFingerprints.Of(Event(text));
+            var signature = ErrorFingerprints.Of(Event(input(scale)));
+            Assert.NotNull(signature);
+            Assert.True(signature.Title.Length <= ErrorFingerprints.MaxTitleLength);
         }
 
-        var perEvent = started.Elapsed / Runs;
-        Assert.True(perEvent < TimeSpan.FromMilliseconds(20), $"{name}: {perEvent.TotalMilliseconds:F2} ms per event");
+        // 16 times the text takes at most about 16 times as long (less past a limit, as a frame's parts are cut), or 256
+        // if a pattern is superlinear: by the ratio, so a slow or busy machine can't fail it (Growth).
+        Growth.AssertLinear(name, text => ErrorFingerprints.Of(Event(text)), input, 1, 16);
     }
 
     private static string Fingerprint(string exception) => ErrorFingerprints.Of(Event(exception))!.Fingerprint;
@@ -621,4 +621,6 @@ public sealed class ErrorFingerprintTests
                 }),
             ],
     };
+
+    private static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
 }

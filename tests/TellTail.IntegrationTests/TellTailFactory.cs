@@ -92,6 +92,10 @@ public class TellTailFactory : WebApplicationFactory<Program>
             builder.UseSetting(key, value);
         }
 
+        // The user agent patterns' 50 ms limit can run out on a busy test machine, and the string then parses as nothing.
+        builder.ConfigureTestServices(s => s.AddSingleton(sp => new UserAgents(
+            sp.GetRequiredService<ILogger<UserAgents>>(), sp.GetRequiredService<TimeProvider>(), parse: null, matchTimeout: TimeSpan.FromSeconds(30))));
+
         if (TestServices is not null)
         {
             builder.ConfigureTestServices(TestServices);

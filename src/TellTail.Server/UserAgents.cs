@@ -8,23 +8,33 @@ namespace TellTail.Server;
 /// <summary>
 /// Parses user agent strings for <c>useragent</c> processors with ua-parser's patterns (the UAParser.Core package), keeping
 /// the last <see cref="CacheSize"/> results: user agents repeat heavily, so most events cost a dictionary lookup. The
-/// patterns are compiled on first use. Never throws: a string that takes too long (a pattern's time limit, which a busy
-/// server can hit on an ordinary string), or fails, parses as nothing, and is tried again after
-/// <see cref="FailureRetryInterval"/>, not kept as nothing.
+/// patterns are compiled on first use. Never throws.
 /// </summary>
+/// <remarks>
+/// ua-parser gives up on a pattern past its time limit (<see cref="MatchTimeout"/>, which a busy server can reach on an
+/// ordinary string) without saying so: the string comes back partly or wholly unknown. So a parse that took at least
+/// half the limit counts as failed, as one that throws does (the limit is checked against a clock that can lag by a
+/// tick, about 16 ms, so a pattern can give up a little before the limit). A failed string parses as nothing and isn't
+/// kept: it is tried again <see cref="FirstRetryAfter"/> later, then, while it keeps failing, twice as long after each
+/// try, up to <see cref="MaxRetryAfter"/>. A string that was only unlucky is read again within seconds, while one that
+/// always takes too long (a hostile one) costs one try a minute.
+/// </remarks>
 public sealed partial class UserAgents : IUserAgentParser
 {
     /// <summary>How many parsed user agents are kept (least recently used ones go first).</summary>
     public const int CacheSize = 10_000;
 
-    /// <summary>How long a string that failed to parse parses as nothing before it is tried again.</summary>
-    public static readonly TimeSpan FailureRetryInterval = TimeSpan.FromMinutes(1);
+    /// <summary>The longest one pattern may take on a string (ua-parser's patterns backtrack).</summary>
+    public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>How long a string that failed to parse parses as nothing before it is first tried again.</summary>
+    public static readonly TimeSpan FirstRetryAfter = TimeSpan.FromSeconds(5);
+
+    /// <summary>The longest a string that keeps failing parses as nothing before it is tried again.</summary>
+    public static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(1);
 
     /// <summary>How many failed strings are remembered (to skip them until they are tried again).</summary>
     private const int FailureCacheSize = 1000;
-
-    /// <summary>The longest one pattern may take on a string (ua-parser's patterns backtrack).</summary>
-    private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(50);
 
     private static readonly UserAgentInfo Nothing = new();
 
@@ -48,9 +58,10 @@ public sealed partial class UserAgents : IUserAgentParser
 
     private readonly ILogger<UserAgents> _logger;
     private readonly TimeProvider _time;
-    private readonly Func<string, ClientInfo> _parse;
+    private readonly TimeSpan _matchTimeout;
+    private readonly Lazy<Func<string, ClientInfo>> _parse;
     private readonly LruCache<string, UserAgentInfo> _cache = new(CacheSize);
-    private readonly LruCache<string, DateTimeOffset> _failed = new(FailureCacheSize);
+    private readonly LruCache<string, Failure> _failed = new(FailureCacheSize);
     private int _warned;
 
     public UserAgents(ILogger<UserAgents> logger, TimeProvider time)
@@ -58,18 +69,22 @@ public sealed partial class UserAgents : IUserAgentParser
     {
     }
 
+    /// <param name="logger">Where the first failure is logged.</param>
+    /// <param name="time">The clock for retries and for timing a parse.</param>
     /// <param name="parse">The parser (tests swap it); ua-parser's by default.</param>
-    internal UserAgents(ILogger<UserAgents> logger, TimeProvider time, Func<string, ClientInfo>? parse)
+    /// <param name="matchTimeout">The patterns' time limit, <see cref="MatchTimeout"/> by default (tests give a busy machine longer).</param>
+    internal UserAgents(ILogger<UserAgents> logger, TimeProvider time, Func<string, ClientInfo>? parse, TimeSpan? matchTimeout = null)
     {
         _logger = logger;
         _time = time;
-        if (parse is null)
-        {
-            var parser = new Lazy<Parser>(() => Parser.GetDefault(new ParserOptions { MatchTimeOut = MatchTimeout }, null));
-            parse = userAgent => parser.Value.Parse(userAgent, false);
-        }
-
-        _parse = parse;
+        var limit = _matchTimeout = matchTimeout ?? MatchTimeout;
+        _parse = parse is null
+            ? new Lazy<Func<string, ClientInfo>>(() =>
+            {
+                var parser = Parser.GetDefault(new ParserOptions { MatchTimeOut = limit }, null);
+                return userAgent => parser.Parse(userAgent, false);
+            })
+            : new Lazy<Func<string, ClientInfo>>(() => parse);
     }
 
     public UserAgentInfo? Parse(string userAgent)
@@ -79,31 +94,62 @@ public sealed partial class UserAgents : IUserAgentParser
             return cached;
         }
 
-        if (_failed.TryGet(userAgent, out var retryAt) && _time.GetUtcNow() < retryAt)
+        var failed = _failed.TryGet(userAgent, out var failure);
+        if (failed && _time.GetUtcNow() < failure.RetryAt)
         {
             return Nothing;
         }
 
-        UserAgentInfo info;
+        // Compiling the patterns (the first parse) isn't timed.
+        var parse = _parse.Value;
+        string? problem = null;
+        var info = Nothing;
         try
         {
-            info = Describe(_parse(userAgent), userAgent);
+            var started = _time.GetTimestamp();
+            var client = parse(userAgent);
+            if (_time.GetElapsedTime(started) >= _matchTimeout / 2)
+            {
+                // A pattern may have given up: what came back can't be trusted.
+                problem = "it took too long";
+            }
+            else
+            {
+                info = Describe(client, userAgent);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            // A pattern that took too long on this string (or failed): it parses as nothing for a while, then is tried again.
+            problem = ex.GetType().Name;
+        }
+
+        if (problem is not null)
+        {
             if (Interlocked.Exchange(ref _warned, 1) == 0)
             {
-                LogFailed(ex.GetType().Name);
+                LogFailed(problem);
             }
 
-            _failed.Set(userAgent, _time.GetUtcNow() + FailureRetryInterval);
+            var failures = failed ? failure.Count + 1 : 1;
+            _failed.Set(userAgent, new Failure(_time.GetUtcNow() + RetryAfter(failures), failures));
             return Nothing;
+        }
+
+        if (failed)
+        {
+            _failed.Remove(userAgent);
         }
 
         _cache.Set(userAgent, info);
         return info;
     }
+
+    /// <summary>
+    /// How long a string that failed <paramref name="failures"/> times in a row parses as nothing: <see cref="FirstRetryAfter"/>,
+    /// doubled for each further failure, at most <see cref="MaxRetryAfter"/>.
+    /// </summary>
+    internal static TimeSpan RetryAfter(int failures) =>
+        TimeSpan.FromTicks(Math.Min(MaxRetryAfter.Ticks, FirstRetryAfter.Ticks << Math.Clamp(failures - 1, 0, 16)));
 
     private static UserAgentInfo Describe(ClientInfo client, string userAgent)
     {
@@ -195,8 +241,11 @@ public sealed partial class UserAgents : IUserAgentParser
         return known.Count == 0 ? null : string.Join('.', known);
     }
 
-    [LoggerMessage(LogLevel.Warning, "Parsing a user agent failed ({ExceptionType}), so it parsed as nothing; such strings are tried again a minute later")]
-    private partial void LogFailed(string exceptionType);
+    [LoggerMessage(LogLevel.Warning, "Parsing a user agent failed ({Problem}), so it parsed as nothing; such strings are tried again 5 seconds later, then less often (at most a minute apart) while they keep failing")]
+    private partial void LogFailed(string problem);
+
+    /// <summary>A string that failed to parse <see cref="Count"/> times in a row, skipped until <see cref="RetryAt"/>.</summary>
+    private readonly record struct Failure(DateTimeOffset RetryAt, int Count);
 }
 
 /// <summary>
@@ -237,6 +286,17 @@ internal sealed class LruCache<TKey, TValue>(int capacity)
 
         value = default!;
         return false;
+    }
+
+    public void Remove(TKey key)
+    {
+        lock (_lock)
+        {
+            if (_entries.Remove(key, out var node))
+            {
+                _order.Remove(node);
+            }
+        }
     }
 
     public void Set(TKey key, TValue value)

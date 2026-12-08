@@ -603,29 +603,86 @@ public sealed class EnrichmentTests : IDisposable
         Assert.False(warnings.ContainsKey("processors[3].field"));
     }
 
-    // A pattern's time limit can be hit on an ordinary string when the server is busy: a failure isn't kept for good.
+    // A pattern's time limit can be hit on an ordinary string when the server is busy: a failure isn't kept, but tried
+    // again within seconds; one that keeps failing (a hostile string) less and less often, at most a minute apart.
     [Fact]
-    public void A_user_agent_that_failed_to_parse_is_tried_again_a_minute_later()
+    public void A_user_agent_that_failed_to_parse_is_tried_again_soon_then_less_often()
     {
-        var clock = new OffsetTime();
+        var clock = new SteppedTime();
         var real = UAParser.Parser.GetDefault();
         var calls = 0;
         var failing = true;
-        var parser = new UserAgents(NullLogger<UserAgents>.Instance, clock, ua =>
-        {
-            calls++;
-            return failing ? throw new RegexMatchTimeoutException() : real.Parse(ua);
-        });
+        var parser = new UserAgents(
+            NullLogger<UserAgents>.Instance,
+            clock,
+            ua =>
+            {
+                calls++;
+                return failing ? throw new RegexMatchTimeoutException() : real.Parse(ua);
+            },
+            TimeSpan.FromMinutes(10));
 
         Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
         Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
         Assert.Equal(1, calls); // not tried again at once
 
+        Assert.Equal(
+            [5, 10, 20, 40, 60, 60],
+            Enumerable.Range(1, 6).Select(n => UserAgents.RetryAfter(n).TotalSeconds));
+        Assert.Equal(UserAgents.FirstRetryAfter, UserAgents.RetryAfter(1));
+        Assert.Equal(UserAgents.MaxRetryAfter, UserAgents.RetryAfter(int.MaxValue));
+        for (var failures = 1; failures <= 6; failures++)
+        {
+            clock.Offset += UserAgents.RetryAfter(failures) - TimeSpan.FromSeconds(1);
+            Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+            Assert.Equal(failures, calls); // not yet
+
+            clock.Offset += TimeSpan.FromSeconds(1);
+            Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+            Assert.Equal(failures + 1, calls); // tried again, and failed again
+        }
+
         failing = false;
-        clock.Offset = UserAgents.FailureRetryInterval;
+        clock.Offset += UserAgents.MaxRetryAfter;
         Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
         Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
-        Assert.Equal(2, calls); // one that parsed is kept
+        Assert.Equal(8, calls); // one that parsed is kept
+    }
+
+    // ua-parser gives up on a pattern past its time limit without saying so: the string comes back unknown (as Other).
+    // A parse that took at least half the limit isn't kept however it came out, and is tried again soon.
+    [Fact]
+    public void A_user_agent_whose_parse_ran_out_of_time_is_not_kept()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var slow = true;
+        var parser = new UserAgents(
+            NullLogger<UserAgents>.Instance,
+            clock,
+            ua =>
+            {
+                calls++;
+                if (slow)
+                {
+                    clock.Offset += limit / 2;
+                }
+
+                return real.Parse(ua);
+            },
+            limit);
+
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        slow = false;
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(1, calls);
+
+        clock.Offset += UserAgents.FirstRetryAfter;
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
     }
 
     [Fact]
@@ -1184,5 +1241,15 @@ public sealed class EnrichmentTests : IDisposable
         public TimeSpan Offset { get; set; }
 
         public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
+    }
+
+    /// <summary>A clock whose time and timestamps (elapsed time) are both moved on by <see cref="Offset"/>.</summary>
+    private sealed class SteppedTime : TimeProvider
+    {
+        public TimeSpan Offset { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
+
+        public override long GetTimestamp() => System.GetTimestamp() + (long)(Offset.TotalSeconds * TimestampFrequency);
     }
 }
