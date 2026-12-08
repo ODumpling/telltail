@@ -479,6 +479,10 @@ export type Drilldown = {
   bucket: number | null
   metric?: string
   groupBy?: string
+  /** The instant the query ran (ISO): the end of a range without one (all time, or only a start). */
+  now?: string
+  /** The selected signals are written into `where` (they use now()): the row opens without them. */
+  signalsInWhere?: boolean
 }
 
 /**

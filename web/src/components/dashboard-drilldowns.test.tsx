@@ -4,26 +4,32 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import type { AggregateResult, Dashboard, DashboardPanel } from '@/lib/api'
 
-type Chart = { over: HTMLElement; cursor: { idx: number | null; top: number | null } }
+type Chart = {
+  over: HTMLElement
+  cursor: { idx: number | null; left?: number | null; top: number | null }
+  options: { hooks?: { setCursor?: ((u: Chart) => void)[] } }
+}
 
-// uPlot draws on a canvas jsdom doesn't have: a stand-in with its overlay (the plot area that takes clicks), its cursor
-// and a y scale where a value v is drawn at 100 - v px.
+// uPlot draws on a canvas jsdom doesn't have: a stand-in with its overlay (the plot area that takes clicks), its cursor,
+// its hooks and scales where bucket i is drawn at 100i px across and a value v at 100 - v px up.
 const charts = vi.hoisted(() => [] as Chart[])
 vi.mock('uplot', () => ({
   default: class {
     over: HTMLElement
-    cursor: Chart['cursor'] = { idx: null, top: null }
+    cursor: Chart['cursor'] = { idx: null, left: null, top: null }
+    options: Chart['options']
     series: { show: boolean }[]
     data: unknown[][]
-    constructor(options: { series: unknown[] }, data: unknown[][], element: HTMLElement) {
+    constructor(options: Chart['options'] & { series: unknown[] }, data: unknown[][], element: HTMLElement) {
       this.over = element.appendChild(document.createElement('div'))
       this.over.className = 'u-over'
+      this.options = options
       this.series = options.series.map(() => ({ show: true }))
       this.data = data
       charts.push(this)
     }
-    valToPos(value: number) {
-      return 100 - value
+    valToPos(value: number, scale: string) {
+      return scale === 'x' ? this.data[0].indexOf(value) * 100 : 100 - value
     }
     setSize() {}
     destroy() {}
@@ -107,6 +113,54 @@ const results: Record<string, AggregateResult> = {
     truncated: false,
     drilldown: { where: null, keys: [null, 'host', null], bucket: 300_000, metric: 'metric rate(requests)', groupBy: 'time(5m), host' },
   },
+  // 2^64, past the 64-bit integers: it equals every stored number that rounds alike (2^64 - 1 too).
+  'select count(*) group by time(5m), UserId': {
+    columns: [
+      { name: 'time(5m)', type: 'time', kind: 'group' },
+      { name: 'UserId', type: 'json', kind: 'group' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [[t0, 2 ** 64, 3]],
+    truncated: false,
+    drilldown: { where: null, keys: [null, 'UserId', null], bucket: 300_000 },
+  },
+  'select count(*) group by UserId': {
+    columns: [
+      { name: 'UserId', type: 'json', kind: 'group' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [[2 ** 64, 4]],
+    truncated: false,
+    drilldown: { where: null, keys: ['UserId', null], bucket: null },
+  },
+  // Its signals used now(): the server wrote them into the where as they ran, and gave the instant.
+  'select count(*) group by Status': {
+    columns: [
+      { name: 'Status', type: 'json', kind: 'group' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [[500, 2]],
+    truncated: false,
+    drilldown: {
+      where: "@Timestamp >= '2026-12-03T09:36:00.0000000Z'",
+      keys: ['Status', null],
+      bucket: null,
+      now: '2026-12-03T10:06:00.000Z',
+      signalsInWhere: true,
+    },
+  },
+  'select count(*) group by Nation': {
+    columns: [
+      { name: 'Nation', type: 'string', kind: 'group' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [
+      ['US', 3],
+      ['us', 2],
+    ],
+    truncated: false,
+    drilldown: { where: null, keys: ['Nation', null], bucket: null },
+  },
   'select count(*) group by Country': {
     columns: [
       { name: 'Country', type: 'string', kind: 'group' },
@@ -175,7 +229,7 @@ describe('Dashboard drilldowns', () => {
     await waitFor(() => expect(charts).toHaveLength(1))
 
     // The bucket at 10:00, 1px from web's point (30, drawn at 70px).
-    charts[0].cursor = { idx: 0, top: 71 }
+    charts[0].cursor = { idx: 0, left: 0, top: 71 }
     fireEvent.click(charts[0].over)
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
@@ -192,7 +246,7 @@ describe('Dashboard drilldowns', () => {
     await waitFor(() => expect(charts).toHaveLength(1))
 
     // The bucket at 10:05, which the range ends inside (10:07).
-    charts[0].cursor = { idx: 1, top: 10 }
+    charts[0].cursor = { idx: 1, left: 100, top: 10 }
     fireEvent.click(charts[0].over)
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
@@ -225,6 +279,55 @@ describe('Dashboard drilldowns', () => {
     await actor.click(within(bars).getByRole('link', { name: /\/a/ }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toEqual({ filter: "Route = '/a'", signals: 4, ...bounds })
+  })
+
+  it('opens the whole bucket when the pointer is level with a line’s point but 80px beside it', async () => {
+    const { router } = show(panel('Errors', "select count(*) where @Level = 'Error' group by time(5m), @Service", 'chart'))
+    await waitFor(() => expect(charts).toHaveLength(1))
+
+    // Level with web's point (30, drawn at 70px) in the bucket at 10:00 (drawn at 0px), 80px across from it.
+    charts[0].cursor = { idx: 0, left: 80, top: 70 }
+    fireEvent.click(charts[0].over)
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toEqual({ filter: "@Level = 'Error'", signals: 4, from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:05:00.000Z' })
+  })
+
+  it('says on a point, a slice and a cell where its group may include adjacent values', async () => {
+    const { container } = show(
+      panel('Users', 'select count(*) group by time(5m), UserId', 'chart'),
+      panel('Shares', 'select count(*) group by UserId', 'pie'),
+      panel('Heat', 'select count(*) group by time(5m), UserId', 'heatmap'),
+    )
+    await screen.findByRole('img', { name: /Heatmap: Heat/ })
+    await screen.findByRole('list', { name: 'Legend' })
+    await waitFor(() => expect(charts).toHaveLength(1))
+    const adjacent = /UserId may include adjacent values: integers this large can’t be told apart/
+
+    // The plot's tooltip follows the pointer: the point under it.
+    charts[0].cursor = { idx: 0, left: 0, top: 97 }
+    charts[0].options.hooks?.setCursor?.forEach((hook) => hook(charts[0]))
+    expect(charts[0].over.title).toMatch(adjacent)
+    expect(charts[0].over.title).toMatch(/: View events/)
+    charts[0].cursor = { idx: null, left: null, top: null }
+    charts[0].options.hooks?.setCursor?.forEach((hook) => hook(charts[0]))
+    expect(charts[0].over).not.toHaveAttribute('title')
+
+    expect(container.querySelector('[data-slice] title')?.textContent).toMatch(adjacent)
+    expect(container.querySelector('rect title')?.textContent).toMatch(adjacent)
+  })
+
+  it('opens over the instant it ran when its range has no end, without signals written into its where', async () => {
+    const { router } = showAt('from=2026-12-03T10:00:00.000Z&signals=4', panel('Statuses', 'select count(*) group by Status', 'table'))
+    const table = await screen.findByRole('table', { name: 'Statuses' })
+
+    fireEvent.click(within(table).getByRole('link', { name: '500: View events' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toEqual({
+      filter: "@Timestamp >= '2026-12-03T09:36:00.0000000Z' and Status = 500",
+      from: '2026-12-03T10:00:00.000Z',
+      to: '2026-12-03T10:06:00.000Z',
+    })
   })
 
   it('opens a pie slice’s events from the slice or its legend entry', async () => {
@@ -277,7 +380,7 @@ describe('Dashboard drilldowns', () => {
     await waitFor(() => expect(charts).toHaveLength(1))
 
     // 1px from its only line's point (4, drawn at 96px).
-    charts[0].cursor = { idx: 0, top: 95 }
+    charts[0].cursor = { idx: 0, left: 0, top: 95 }
     fireEvent.click(charts[0].over)
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/metrics'))
@@ -314,6 +417,26 @@ describe('Dashboard drilldowns', () => {
     })
   })
 
+  it('opens the row a gauge shows, from a click or Enter', async () => {
+    const actor = userEvent.setup()
+    const { router } = show(panel('Errors', "select count(*) where @Level = 'Error' group by time(5m), @Service", 'gauge'))
+    const result = await screen.findByRole('group', { name: /^Errors \(/ })
+    await waitFor(() => expect(result).toHaveAttribute('title', 'View events'))
+    const expected = { filter: "@Level = 'Error' and @Service = 'api'", signals: 4, from: '2026-12-03T10:00:00.000Z', to: '2026-12-03T10:05:00.000Z' }
+
+    await actor.click(within(result).getByLabelText('Gauge: Errors'))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toEqual(expected)
+
+    router.history.back()
+    const again = await screen.findByRole('group', { name: /^Errors \(/ })
+    await waitFor(() => expect(again).toHaveAccessibleDescription(/Press Enter to view its events\./))
+    again.focus()
+    await actor.keyboard('{Enter}')
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toEqual(expected)
+  })
+
   it('opens nothing from an "Other" bar or slice, or a country of several groups, rather than the panel’s query', async () => {
     const { router, container } = show(
       panel('Routes', 'select count(*) group by Route', 'bar', { limit: 1 }),
@@ -326,6 +449,11 @@ describe('Dashboard drilldowns', () => {
     fireEvent.click(within(bars).getByText('Other'))
     fireEvent.click(container.querySelector('[data-slice="Other"]')!)
     fireEvent.click(container.querySelector('path[data-country="US"]')!)
+    // In the list of the largest places too: a list that wraps, its place of several groups not a link.
+    const places = screen.getByRole('list', { name: 'Largest places' })
+    const unitedStates = within(places).getByText(/^United States/)
+    expect(unitedStates).toHaveAttribute('title', expect.stringContaining('many groups'))
+    fireEvent.click(unitedStates)
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(router.state.location.pathname).toBe('/dashboards/7')
 
@@ -346,11 +474,22 @@ describe('Dashboard drilldowns', () => {
     expect(chart).toHaveAccessibleDescription(/Press Enter to open in Events\.$/)
   })
 
+  it('says a map’s largest places link to their events only when one does', async () => {
+    show(panel('Countries', 'select count(*) group by Country', 'map'), panel('One country', 'select count(*) group by Nation', 'map'))
+    const map = await screen.findByRole('group', { name: /^Countries \(/ })
+    const several = await screen.findByRole('group', { name: /^One country \(/ })
+    await screen.findByRole('img', { name: /Map: One country/ })
+    await waitFor(() => expect(map).toHaveAccessibleDescription(/Its largest places link to their events\./))
+    expect(map).not.toHaveAccessibleDescription(/Its groups link/)
+    // Its only place is of several groups: no links.
+    expect(several).not.toHaveAccessibleDescription(/link to their events/)
+  })
+
   it('opens nothing after a drag across the chart (zooming it)', async () => {
     const { router } = show(panel('Errors', "select count(*) where @Level = 'Error' group by time(5m), @Service", 'chart'))
     await waitFor(() => expect(charts).toHaveLength(1))
 
-    charts[0].cursor = { idx: 0, top: 71 }
+    charts[0].cursor = { idx: 0, left: 0, top: 71 }
     fireEvent.mouseDown(charts[0].over, { clientX: 10, clientY: 10 })
     fireEvent.click(charts[0].over, { clientX: 80, clientY: 10 })
 

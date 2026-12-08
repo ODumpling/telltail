@@ -33,7 +33,8 @@ describe('toTimeSeries', () => {
       times: [t0, t0 + 5 * minute, t0 + 10 * minute],
       hidden: 0,
       series: [
-        { label: 'count(*)', values: [0, 3, 0] },
+        // The count's empty buckets are filled in as 0 (and marked, having no row).
+        { label: 'count(*)', values: [0, 3, 0], filled: [true, false, true] },
         { label: 'avg(Elapsed)', values: [null, 12.5, null] },
       ],
     })

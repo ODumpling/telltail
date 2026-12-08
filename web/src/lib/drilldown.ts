@@ -49,8 +49,9 @@ export function isApproximate(value: unknown): boolean {
  * and `key = value` for each group key given a value. `values` are in column order, like a row: `undefined` leaves a
  * column out (a chart click with no series picked, a time bucket not clicked), `null` is the group of no value
  * (`key = null`, or the server's `nulls` filter for it: a number expression's also holds its overflows). A time value
- * (ISO or ms) narrows an event query to its bucket. Null when the result has no drilldown (a `where` that can't be
- * written out) or the filter would be longer than a query can be.
+ * (ISO or ms) narrows an event query to its bucket, which ends by the instant the query ran (`drilldown.now`) when its
+ * range has no end. Null when the result has no drilldown (a `where` that can't be written out) or the filter would
+ * be longer than a query can be.
  */
 export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilldown' | 'from' | 'to'>, values: readonly unknown[]): DrillDown | null {
   const spec = result.drilldown
@@ -65,7 +66,7 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
     if (column.kind !== 'group' || value === undefined) return
     if (column.type === 'time') {
       // A metric's series opens over the panel's range, to be seen over time.
-      if (!metric) bucket = bucketBounds(value, spec.bucket, result)
+      if (!metric) bucket = bucketBounds(value, spec.bucket, ranAt(result))
       return
     }
     const key = spec.keys[i]
@@ -84,6 +85,14 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
   return { kind: metric ? 'metrics' : 'events', query, ...bucket, dropped, approximate }
 }
 
+/**
+ * The range a result ran over: its `from`/`to`, the end the instant it ran (the server's `drilldown.now`) when it
+ * has none (all time, or only a start), so a group opened later doesn't take in events newer than it counted.
+ */
+export function ranAt(result: Pick<AggregateQueryResult, 'drilldown' | 'from' | 'to'>): { from?: string; to?: string } {
+  return { from: result.from, to: result.to ?? result.drilldown?.now ?? undefined }
+}
+
 /** A bucket from its start for `width` ms, within the bounds the result ran over (the first and last buckets can stick out). */
 function bucketBounds(start: unknown, width: number | null | undefined, { from, to }: { from?: string; to?: string }) {
   const begin = typeof start === 'number' ? start : Date.parse(String(start))
@@ -93,15 +102,24 @@ function bucketBounds(start: unknown, width: number | null | undefined, { from, 
   return { from: new Date(low).toISOString(), to: new Date(high).toISOString() }
 }
 
-/** What a drilldown's tooltip says: where it goes, the keys it can't narrow by, and those it narrows only roughly. */
-export function drillTitle(drill: DrillDown, what?: string): string {
-  const target = drill.kind === 'metrics' ? 'View in Metrics' : 'View events'
+/**
+ * What a drilldown's events are wider than its group by, for a tooltip: the keys it can't narrow by, and those it
+ * narrows only roughly; undefined when it is exactly the group.
+ */
+export function drillNote(drill: DrillDown): string | undefined {
   const notes = [
     ...(drill.dropped.length > 0
       ? [`not narrowed by ${drill.dropped.join(', ')}: ${drill.dropped.length === 1 ? 'it' : 'they'} can’t be written as a filter`]
       : []),
     ...(drill.approximate.length > 0 ? [`${drill.approximate.join(', ')} may include adjacent values: integers this large can’t be told apart`] : []),
   ]
+  return notes.length === 0 ? undefined : notes.join('; ')
+}
+
+/** What a drilldown's tooltip says: where it goes, and {@link drillNote}. */
+export function drillTitle(drill: DrillDown, what?: string): string {
+  const target = drill.kind === 'metrics' ? 'View in Metrics' : 'View events'
   const head = what ? `${what}: ${target}` : target
-  return notes.length === 0 ? head : `${head} (${notes.join('; ')})`
+  const note = drillNote(drill)
+  return note ? `${head} (${note})` : head
 }

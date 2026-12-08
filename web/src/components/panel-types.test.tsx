@@ -249,7 +249,8 @@ describe('Panel types', () => {
     expect(uk).toHaveAttribute('fill-opacity', '1')
     expect(uk.querySelector('title')).toHaveTextContent('United Kingdom: 120')
     expect(map.querySelector('path[data-country="FR"]')).toHaveAttribute('fill', 'var(--muted)')
-    expect(within(region).getByText(/United Kingdom 120 · United States of America 80 · 3 not on the map/)).toBeInTheDocument()
+    const places = within(region).getByRole('list', { name: 'Largest places' })
+    expect(within(places).getAllByRole('listitem').map((p) => p.textContent)).toEqual(['United Kingdom 120', '· United States of America 80', '· 3 not on the map'])
   })
 
   it('plots latitude and longitude as circles sized by value', async () => {

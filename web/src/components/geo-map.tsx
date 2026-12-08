@@ -1,4 +1,4 @@
-import { Fragment, useMemo, type MouseEvent } from 'react'
+import { useMemo, type MouseEvent } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { PanelOptions } from '@/lib/api'
 // Bundled, not fetched: works offline. Natural Earth 1:110m countries (public domain); see countries-110m.mjs.
@@ -27,7 +27,8 @@ export type MapPlace = { keys: string[] } | { lat: number; lon: number }
  * colour, or by latitude and longitude, as circles sized by value. Places have tooltips; the largest are also
  * listed as text. Loaded on demand: the outline is ~110 kB. With `drill`, a click on a place, or its name in the list
  * of the largest (a link, the keyboard route), opens its events; a place of `'several'` groups (a country matched by
- * more than one row) doesn't, and its click does nothing.
+ * more than one row) doesn't, and its click (on the map or in the list) does nothing. Its summary says so when one of
+ * the largest is a link.
  */
 export default function GeoMap({
   data,
@@ -78,10 +79,13 @@ export default function GeoMap({
   const top = largest.map((p) => p.text)
   const places = data.kind === 'countries' ? matched.size : data.points.length
   const summary = `${label}: ${data.aggregate} ${data.kind === 'countries' ? 'by country' : 'by location'}, ${places.toLocaleString()} ${places === 1 ? 'place' : 'places'}${top.length > 0 ? `; most: ${top.slice(0, 10).join(', ')}` : ''}`
+  // The largest places, listed under the map, with their links.
+  const listed = largest.slice(0, topCount).map((p) => ({ ...p, link: drill?.(p.place) ?? null }))
+  const linked = listed.some((p) => p.link && p.link !== 'several')
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1">
-      <Summary id={id} text={summary} />
+      <Summary id={id} text={linked ? `${summary}. Its largest places link to their events.` : summary} />
       <svg
         viewBox={`0 ${90 - mapLatitudes.north} 360 ${mapLatitudes.north - mapLatitudes.south}`}
         role="img"
@@ -126,31 +130,37 @@ export default function GeoMap({
               </circle>
             ))}
       </svg>
-      <p className="truncate text-[10px] text-muted-foreground" title={top.join(' · ')}>
-        {top.length === 0
-          ? 'No locations matched.'
-          : largest.slice(0, topCount).map((p, i) => {
-              const link = drill?.(p.place)
-              return (
-                <Fragment key={i}>
-                  {i > 0 && ' · '}
-                  {link && link !== 'several' ? (
-                    <Link
-                      to={link.to}
-                      search={link.search}
-                      title={`${p.text} · ${link.title}`}
-                      className="rounded-sm underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                    >
-                      {p.text}
-                    </Link>
-                  ) : (
-                    p.text
-                  )}
-                </Fragment>
-              )
-            })}
-        {unmatched > 0 && ` · ${formatNumber(unmatched)} not on the map`}
-      </p>
+      {top.length === 0 ? (
+        <p className="text-[10px] text-muted-foreground">
+          No locations matched.{unmatched > 0 && ` ${formatNumber(unmatched)} not on the map.`}
+        </p>
+      ) : (
+        // Wrapping, not cut off: every place listed (and each link) can be seen when it has focus.
+        <ul aria-label="Largest places" className="flex flex-wrap gap-x-1 text-[10px] text-muted-foreground">
+          {listed.map(({ text, link }, i) => (
+            <li key={i}>
+              {i > 0 && '· '}
+              {link === 'several' ? (
+                <span title={`${text} · many groups, so it doesn’t link to events`} onClick={consume}>
+                  {text}
+                </span>
+              ) : link ? (
+                <Link
+                  to={link.to}
+                  search={link.search}
+                  title={`${text} · ${link.title}`}
+                  className="rounded-sm underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                >
+                  {text}
+                </Link>
+              ) : (
+                text
+              )}
+            </li>
+          ))}
+          {unmatched > 0 && <li>· {formatNumber(unmatched)} not on the map</li>}
+        </ul>
+      )}
     </div>
   )
 }

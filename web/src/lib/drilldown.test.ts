@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type cases from './drilldown.cases.json'
 import fixtureText from './drilldown.cases.json?raw'
 import type { AggregateQueryResult, ResultColumn } from '@/lib/api'
-import { drillDown, drillTitle, isApproximate, maxQueryLength } from '@/lib/drilldown'
+import { drillDown, drillNote, drillTitle, isApproximate, maxQueryLength, ranAt } from '@/lib/drilldown'
 import { parseJson } from '@/lib/json'
 import type { TimeSeries } from '@/lib/time-series'
 import { pickPoint, type Drill } from '@/components/drilldown'
@@ -56,6 +56,16 @@ describe('drillDown', () => {
     })
   })
 
+  it('ends a range without one at the instant the query ran', () => {
+    const now = '2026-12-03T10:00:30.000Z'
+    const open = { ...byService, drilldown: { ...byService.drilldown!, now }, from: '2026-12-03T09:00:00.000Z' }
+    expect(ranAt(open)).toEqual({ from: '2026-12-03T09:00:00.000Z', to: now })
+    expect(ranAt({ ...open, from: undefined })).toEqual({ from: undefined, to: now })
+    // A range with an end keeps it; a bucket past the instant ends there.
+    expect(ranAt({ ...open, to: '2026-12-03T09:30:00.000Z' }).to).toBe('2026-12-03T09:30:00.000Z')
+    expect(drillDown(open, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T10:00:00.000Z', to: now })
+  })
+
   it('drops a key no comparison stands for, or a value no literal holds, and says so', () => {
     const drill = drillDown({ ...byService, drilldown: { ...byService.drilldown!, keys: [null, null, null] } }, [undefined, 'api'])!
     expect(drill).toEqual({ kind: 'events', query: "@Level = 'Error'", dropped: ['@Service'], approximate: [] })
@@ -103,6 +113,12 @@ describe('drillDown', () => {
     )
   })
 
+  it('notes how it is wider than the group, for a mark’s tooltip', () => {
+    const json = { ...byService, columns: [byService.columns[0], { ...byService.columns[1], type: 'json' as const }, byService.columns[2]] }
+    expect(drillNote(drillDown(json, [undefined, 'api'])!)).toBeUndefined()
+    expect(drillNote(drillDown(json, [undefined, 2 ** 60])!)).toBe('@Service may include adjacent values: integers this large can’t be told apart')
+  })
+
   it('has none without the server’s drilldown, or past the longest query', () => {
     expect(drillDown({ ...byService, drilldown: undefined }, [undefined, 'api'])).toBeNull()
     expect(drillDown(byService, [undefined, 'x'.repeat(maxQueryLength)])).toBeNull()
@@ -148,6 +164,12 @@ describe('pickPoint', () => {
     const d = drillDown(result, values)
     return d && ({ to: '/events', search: { filter: d.query, from: d.from, to: d.to }, title: drillTitle(d, what) } as const)
   }
+
+  it('opens the whole bucket for a line without a row there (a count filled in as 0)', () => {
+    const filled: TimeSeries = { ...series, series: [{ ...series.series[0], values: [0], filled: [true] }] }
+    expect(pickPoint(result, filled, drill)(0, 0)?.search).toMatchObject({ filter: undefined })
+    expect(pickPoint(result, { ...filled, series: [{ ...filled.series[0], filled: [false] }] }, drill)(0, 0)?.search).toMatchObject({ filter: "@Service = 'api'" })
+  })
 
   it('opens the line picked, or the whole bucket when none was or its filter would be too long', () => {
     const pick = pickPoint(result, series, drill)

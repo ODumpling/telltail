@@ -329,9 +329,9 @@ function PanelView({
   // result ran over (the title link keeps the live range) unless it is a time bucket's, with the signals (a metric's
   // series opens in Metrics). Only for the result shown.
   const drill = useMemo(() => (data && !error ? drillFor(data, metric ? undefined : signalsParam) : undefined), [data, error, metric, signalsParam])
-  // Whether its groups have links to tab to: a table's rows, a bar or pie's entries, a map's largest places (a chart's
-  // points and a heatmap's cells are only clicked), for the Enter hint to mention.
-  const groupLinks = useMemo(() => Boolean(drill && data && !['chart', 'heatmap'].includes(shape(panel, data)?.kind ?? 'table')), [drill, data, panel])
+  // Whether its groups have links to tab to: a table's rows, a bar or pie's entries (a chart's points and a heatmap's
+  // cells are only clicked; a map's summary says whether its largest places are links), for the Enter hint to mention.
+  const groupLinks = useMemo(() => Boolean(drill && data && !['chart', 'heatmap', 'map'].includes(shape(panel, data)?.kind ?? 'table')), [drill, data, panel])
   // A single value or gauge shows its first row: a click (or Enter) on it opens that row's events rather than the query.
   const whole = drill && data && (panel.visualization === 'value' || panel.visualization === 'gauge') ? drill(data.rows[0] ?? []) : null
 
@@ -578,6 +578,7 @@ function PanelResult({
             if (link) open(link, event)
             return Boolean(link)
           })}
+          describe={drills?.point && ((index, line) => drills.point?.(index, line)?.title)}
         />
       </>
     )

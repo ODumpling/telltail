@@ -18,6 +18,10 @@ import {
 /** A category's drilldown: none for "Other" (many groups). */
 const categoryLink = (drill: Drill | undefined, c: Category) => (drill && !c.other ? drill(c.group ?? []) : null)
 
+/** A drawn mark's tooltip: what it shows, then what a click opens (and how that is wider than the group), or why it doesn't. */
+const markTitle = (text: string, link: DrillLink | null, several: boolean) =>
+  link ? `${text} · ${link.title}` : several ? `${text} · ${otherNote}` : text
+
 /** What an "Other" mark's tooltip adds when the rest open their events. */
 const otherNote = 'many groups, so it doesn’t link to events'
 
@@ -162,7 +166,7 @@ export function PieChart({
               className={categoryLink(drill, slices[0]) ? 'cursor-pointer' : undefined}
               onClick={click(categoryLink(drill, slices[0]), Boolean(drill && slices[0].other))}
             >
-              <title>{`${slices[0].label}: ${formatNumber(slices[0].value)} (100%)`}</title>
+              <title>{markTitle(`${slices[0].label}: ${formatNumber(slices[0].value)} (100%)`, categoryLink(drill, slices[0]), Boolean(drill && slices[0].other))}</title>
             </circle>
           </g>
         ) : (
@@ -179,7 +183,7 @@ export function PieChart({
               className={categoryLink(drill, c) ? 'cursor-pointer' : undefined}
               onClick={click(categoryLink(drill, c), Boolean(drill && c.other))}
             >
-              <title>{`${c.label}: ${formatNumber(c.value)} (${percent(c.value, total)})`}</title>
+              <title>{markTitle(`${c.label}: ${formatNumber(c.value)} (${percent(c.value, total)})`, categoryLink(drill, c), Boolean(drill && c.other))}</title>
             </path>
           ))
         )}
@@ -339,6 +343,9 @@ export function HeatmapChart({
   const cells = [...data.cells].reverse()
   // About six labelled rows, whatever the count.
   const every = Math.max(1, Math.ceil(rows.length / 6))
+  // How each row's cells open wider than their group (values that may include adjacent ones), for their tooltips: the
+  // same in every time bucket, so worked out once a row (a heatmap has thousands of cells).
+  const notes = drill ? rows.map((b) => drill(data.times[0], b)?.note) : []
   const middle = data.times[Math.floor((data.times.length - 1) / 2)]
   const last = data.times[data.times.length - 1]
   const summary = `${label}: ${data.aggregate} by ${data.bucket} over time, ${rows.length} buckets from ${data.buckets[0].label} to ${data.buckets[data.buckets.length - 1].label}, highest ${formatNumber(data.max)}`
@@ -376,7 +383,7 @@ export function HeatmapChart({
                   // Worked out on click: a heatmap has thousands of cells.
                   onClick={drill ? (event) => click(drill(data.times[t], rows[r]))?.(event) : undefined}
                 >
-                  <title>{`${timeLabel(data.times[t])} · ${data.bucket} ${rows[r].label}: ${formatNumber(value)}`}</title>
+                  <title>{`${timeLabel(data.times[t])} · ${data.bucket} ${rows[r].label}: ${formatNumber(value)}${notes[r] ? ` · ${notes[r]}` : ''}`}</title>
                 </rect>
               ),
             ),

@@ -59,6 +59,7 @@ export function AggregateResults({ result, drill }: { result: AggregateQueryResu
             if (link) open(link, event)
             return Boolean(link)
           })}
+          describe={pick && ((index, line) => pick(index, line)?.title)}
         />
       ) : (
         <ResultTable result={result} drill={drill} />
@@ -72,8 +73,10 @@ export function AggregateResults({ result, drill }: { result: AggregateQueryResu
  * name them), the hover legend shows each value. Points show when sparse (uPlot's default) and always for isolated
  * values, so a series with a single value is visible. `height` is the plot area's, without the legend. With `onPick`,
  * a click on the plot picks the bucket under the pointer (its index) and the shown line whose point there is nearest
- * to it, if one is close (null otherwise); when `onPick` opened something (it returns true), the click is handled
- * (`preventDefault`), else it goes on to what is around the chart.
+ * to it, if one is close and has a row there (null otherwise); when `onPick` opened something (it returns true), the
+ * click is handled (`preventDefault`), else it goes on to what is around the chart. `describe` gives the plot's
+ * tooltip for the point under the pointer, picked the same way (what a click there opens, and how it is wider than the
+ * group, such as values that may include adjacent ones).
  */
 export function TimeSeriesChart({
   data,
@@ -81,19 +84,23 @@ export function TimeSeriesChart({
   label = 'Time-series chart of the query result',
   colors,
   onPick,
+  describe,
 }: {
   data: TimeSeries
   height?: number
   label?: string
   colors?: string[]
   onPick?: (index: number, line: number | null, event: globalThis.MouseEvent) => boolean
+  describe?: (index: number, line: number | null) => string | undefined
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  // The latest handler, read at click time: a new one doesn't redraw the chart.
+  // The latest handlers, read at click (or hover) time: new ones don't redraw the chart.
   const picked = useRef(onPick)
+  const described = useRef(describe)
   useEffect(() => {
     picked.current = onPick
-  }, [onPick])
+    described.current = describe
+  }, [onPick, describe])
   const pickable = Boolean(onPick)
 
   useEffect(() => {
@@ -121,6 +128,21 @@ export function TimeSeriesChart({
       ],
     }
     const values: uPlot.AlignedData = [data.times.map((t) => t / 1000), ...data.series.map((s) => s.values)]
+    // A line is picked only where it has a row: a count filled in as 0 has no events to open.
+    const hasRow = (line: number, index: number) => !data.series[line]?.filled?.[index]
+    // The plot's tooltip: what a click under the pointer opens.
+    options.hooks = {
+      setCursor: [
+        (u) => {
+          const over = u.over as HTMLElement | undefined
+          const index = u.cursor.idx
+          if (!over || !described.current) return
+          const text = index == null ? undefined : described.current(index, nearestLine(u, index, hasRow))
+          if (text) over.title = text
+          else over.removeAttribute('title')
+        },
+      ],
+    }
 
     // Loaded on demand: only aggregate results need the chart library.
     let plot: uPlot | undefined
@@ -139,7 +161,7 @@ export function TimeSeriesChart({
         over.addEventListener('click', (event) => {
           const index = chart.cursor.idx
           if (!picked.current || index == null || dragged(down, event)) return
-          if (picked.current(index, nearestLine(chart, index), event)) event.preventDefault()
+          if (picked.current(index, nearestLine(chart, index, hasRow), event)) event.preventDefault()
         })
       }
       if (typeof ResizeObserver === 'undefined') return

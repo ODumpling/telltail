@@ -32,7 +32,8 @@ public static class QueryEndpoints
     /// can be (<see cref="TqlParser.MaxLength"/>), so it couldn't be opened, or (as a safety net) doesn't parse again.
     /// The result's <c>drilldown</c> says how a row opens what it counts (<see cref="Drilldown"/>: the <c>where</c> as
     /// run, the TQL each group key is compared with, the time bucket's width), for dashboards' drilldowns; left out when
-    /// the <c>where</c> can't be written out as a filter. Its <c>now()</c> is written in as the instant the query ran.
+    /// the <c>where</c> can't be written out as a filter. Its <c>now()</c> is written in as the instant the query ran
+    /// (also given as its <c>now</c>), and so are the signals when they use <c>now()</c> (<c>signalsInWhere</c>).
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
@@ -92,11 +93,17 @@ public static class QueryEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] });
         }
 
-        var (where, signalError) = await signals.CombineAsync(signalIds, query.Where, computed, cancellationToken);
+        // The signals' own filter, for the drilldown (written into its where when it uses now()), then ANDed before the
+        // query's where as SignalService.CombineAsync does.
+        var (signalFilter, signalError) = await signals.CombineAsync(signalIds, null, computed, cancellationToken);
         if (signalError is not null)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
         }
+
+        var where = signalFilter is null ? query.Where
+            : query.Where is null ? signalFilter
+            : new AndPredicate(signalFilter, query.Where, query.Where.Span);
 
         // One now() for the query and its drilldown's where (written in as this instant).
         var now = time.GetUtcNow();
@@ -110,7 +117,7 @@ public static class QueryEndpoints
                 Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);
-        return TypedResults.Ok(result with { Query = resolved, Drilldown = Drilldown.Of(query, computed, now) });
+        return TypedResults.Ok(result with { Query = resolved, Drilldown = Drilldown.Of(query, computed, now, signalFilter) });
     }
 
     // The query as run, printed back, if it can be opened elsewhere (Events, the metrics explorer): no longer than a query

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using TellTail.Alerts;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -98,7 +99,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "metric max(cpu) where host != 'z' group by host", bounds.from, bounds.to }, Ct);
         var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
         var drilldown = result.GetProperty("drilldown");
-        Assert.Equal("""{"where":"host != 'z'","keys":["host",null],"bucket":null,"metric":"metric max(cpu)","groupBy":"host"}""", drilldown.GetRawText());
+        Assert.True(
+            JsonNode.DeepEquals(JsonNode.Parse("""{"where":"host != 'z'","keys":["host",null],"bucket":null,"metric":"metric max(cpu)","groupBy":"host"}"""), WithoutNow(drilldown)),
+            drilldown.GetRawText());
 
         var row = result.GetProperty("rows")[0];
         var narrowed = $"metric max(cpu) where host != 'z' and host = '{row[0].GetString()}' group by host";

@@ -190,6 +190,68 @@ public sealed class DrilldownTests
             $"metric max(cpu) where {Drilldown.Of(TqlParser.ParseMetric("metric max(cpu) where @Timestamp > now() - 1h"), now)?.Where}");
     }
 
+    // A group key's now() is the instant too: opened later, the row 'new' still means the events it counted. Its
+    // overflow filter is built from that text, so it has none either.
+    [Fact]
+    public void Now_in_a_group_key_is_written_in_as_the_instant_the_query_ran()
+    {
+        var now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+        var query = TqlParser.ParseAggregate(
+            "select count(*) group by if @Timestamp > now() - 1h then 'new' else 'old', if @Timestamp > now() then N * 2 else 0, @Service");
+
+        var drilldown = Drilldown.Of(query, now: now)!;
+
+        Assert.Equal(
+            ["(if (@Timestamp > '2026-12-03T09:00:00.0000000Z') then 'new' else 'old')", "(if (@Timestamp > '2026-12-03T10:00:00.0000000Z') then (N * 2) else 0)", "@Service", null],
+            drilldown.Keys);
+        Assert.DoesNotContain(drilldown.Keys.Concat(drilldown.Nulls!), k => k is not null && k.Contains("now()", StringComparison.Ordinal));
+        Assert.Contains("'2026-12-03T10:00:00.0000000Z'", drilldown.Nulls![1], StringComparison.Ordinal);
+        Assert.Equal(now, drilldown.Now);
+        Assert.IsType<ValueComparison>(TqlParser.Parse(drilldown.Keys[0] + " = 'new'"));
+
+        // Without the instant, now() stays (and Now is left out).
+        var unpinned = Drilldown.Of(query)!;
+        Assert.Equal("(if (@Timestamp > (now() - 1h)) then 'new' else 'old')", unpinned.Keys[0]);
+        Assert.Null(unpinned.Now);
+    }
+
+    // A computed field defined with now() prints as $recent, which reads now() again when opened: as a key it is left
+    // out (the filter is wider, and says so), and in the where there is no drilldown.
+    [Fact]
+    public void A_computed_field_defined_with_now_is_not_read_again()
+    {
+        var computed = new ComputedFields([("recent", "if @Timestamp > now() - 1h then 'new' else 'old'"), ("kb", "Bytes / 1024")]);
+        var now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+
+        Assert.Equal([null, "$kb", null, null], Drilldown.Of(TqlParser.ParseAggregate("select count(*) group by $recent, $kb, if $recent = 'new' then 1 else 0", computed), computed, now)!.Keys);
+        Assert.Null(Drilldown.Of(TqlParser.ParseAggregate("select count(*) where $recent = 'new' group by @Service", computed), computed, now));
+        Assert.Null(Drilldown.Of(TqlParser.ParseAggregate("select count(*) where @Level = 'Error' and (if $recent = 'new' then 1 else 0) > 0", computed), computed, now));
+        Assert.Equal("$kb > 1", Drilldown.Of(TqlParser.ParseAggregate("select count(*) where $kb > 1", computed), computed, now)!.Where);
+    }
+
+    // Signals with now() are written into the where as they ran (and the row opens without them); others are opened
+    // again by id, as they hold the same events whenever they are read.
+    [Fact]
+    public void Signals_with_now_are_written_in_as_they_ran()
+    {
+        var computed = new ComputedFields([("recent", "if @Timestamp > now() - 1h then 'new' else 'old'")]);
+        var now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+        var query = TqlParser.ParseAggregate("select count(*) where @Level = 'Error' group by @Service", computed);
+
+        var recent = Drilldown.Of(query, computed, now, TqlParser.Parse("@Timestamp >= now() - 30m or @Service = 'api'"))!;
+        Assert.True(recent.SignalsInWhere);
+        Assert.Equal("((@Timestamp >= '2026-12-03T09:30:00.0000000Z') or (@Service = 'api')) and (@Level = 'Error')", recent.Where);
+        var alone = Drilldown.Of(TqlParser.ParseAggregate("select count(*)"), computed, now, TqlParser.Parse("@Timestamp >= now() - 30m"))!;
+        Assert.Equal("@Timestamp >= '2026-12-03T09:30:00.0000000Z'", alone.Where);
+
+        var plain = Drilldown.Of(query, computed, now, TqlParser.Parse("@Service = 'api'"))!;
+        Assert.False(plain.SignalsInWhere);
+        Assert.Equal("@Level = 'Error'", plain.Where);
+
+        // One whose computed field reads now() can't be written in.
+        Assert.Null(Drilldown.Of(query, computed, now, TqlParser.Parse("$recent = 'new'", computed: computed)));
+    }
+
     [Theory]
     [InlineData("metric rate(http.server.requests)", "metric rate(http.server.requests)", null, null, new string?[] { null }, null)]
     [InlineData("metric avg(cpu) where host = 'a' or host = 'b' group by time(1m), host", "metric avg(cpu)", "((host = 'a') or (host = 'b'))", "time(1m), host", new[] { null, "host", null }, 60_000L)]

@@ -2,15 +2,18 @@ import { useCallback, type MouseEvent } from 'react'
 import type uPlot from 'uplot'
 import { useNavigate, useRouter } from '@tanstack/react-router'
 import type { AggregateQueryResult } from '@/lib/api'
-import { drillDown, drillTitle } from '@/lib/drilldown'
+import { drillDown, drillNote, drillTitle, ranAt } from '@/lib/drilldown'
 import type { TimeRange } from '@/lib/time-range'
 import type { TimeSeries } from '@/lib/time-series'
 
-/** Where a clicked group goes, as router link options, and its tooltip (`title`). */
+/**
+ * Where a clicked group goes, as router link options, and its tooltip (`title`); `note`, when its events are wider
+ * than the group (keys it can't narrow by, values that may include adjacent ones), for a mark's own tooltip.
+ */
 export type DrillLink = (
   | { to: '/events'; search: { filter?: string; signals?: string } & TimeRange }
   | { to: '/metrics'; search: { query?: string } & TimeRange }
-) & { title: string }
+) & { title: string; note?: string }
 
 /**
  * A group's drilldown link: `values` in column order like a row (`undefined` leaves a column out, see `drillDown`);
@@ -19,21 +22,25 @@ export type DrillLink = (
 export type Drill = (values: readonly unknown[], what?: string) => DrillLink | null
 
 /**
- * The drilldown of a result's groups: Events (with the `signals`) or the metrics explorer, over the clicked bucket or
- * else the bounds the result ran over (`from`/`to`, not a preset such as the last hour, which would be read again
- * when the link opens and no longer be what the result counted). Undefined when the result has none (its rows don't
+ * The drilldown of a result's groups: Events (with the `signals`, unless the server wrote them into the where as they
+ * ran: they use now()) or the metrics explorer, over the clicked bucket or else the bounds the result ran over
+ * (`from`/`to`, not a preset such as the last hour, which would be read again when the link opens and no longer be
+ * what the result counted; without an end, the instant it ran). Undefined when the result has none (its rows don't
  * open anything).
  */
 export function drillFor(result: AggregateQueryResult, signals?: string): Drill | undefined {
   if (!result.drilldown) return undefined
+  const opened = result.drilldown.signalsInWhere ? undefined : signals
+  const range = ranAt(result)
   return (values, what) => {
     const drill = drillDown(result, values)
     if (!drill) return null
-    const bounds: TimeRange = drill.from ? { from: drill.from, to: drill.to } : { from: result.from, to: result.to }
+    const bounds: TimeRange = drill.from ? { from: drill.from, to: drill.to } : range
     const title = drillTitle(drill, what)
+    const note = drillNote(drill)
     return drill.kind === 'metrics'
-      ? { to: '/metrics', search: { query: drill.query, ...bounds }, title }
-      : { to: '/events', search: { filter: drill.query, signals, ...bounds }, title }
+      ? { to: '/metrics', search: { query: drill.query, ...bounds }, title, ...(note && { note }) }
+      : { to: '/events', search: { filter: drill.query, signals: opened, ...bounds }, title, ...(note && { note }) }
   }
 }
 
@@ -43,7 +50,7 @@ export function useOpenDrill() {
   const router = useRouter()
   return useCallback(
     (link: DrillLink, event?: Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'shiftKey'>) => {
-      const { title: _title, ...options } = link
+      const { title: _title, note: _note, ...options } = link
       if (event && (event.metaKey || event.ctrlKey || event.shiftKey)) window.open(router.buildLocation(options).href, '_blank', 'noopener')
       else void navigate(options)
     },
@@ -56,8 +63,9 @@ export const dragged = (down: { x: number; y: number } | null, event: Pick<globa
   down !== null && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 4
 
 /**
- * The drilldown of a chart's point: its bucket (by `index`), and the group of its line when one was picked (else, or
- * when the line's can't be opened, every line's: the bucket's events). Null when it can't be opened.
+ * The drilldown of a chart's point: its bucket (by `index`), and the group of its line when one was picked (else, when
+ * the line has no row there (a count filled in as 0), or when the line's can't be opened, every line's: the bucket's
+ * events). Null when it can't be opened.
  */
 export function pickPoint(result: AggregateQueryResult, series: TimeSeries, drill: Drill) {
   const timeIndex = result.columns.findIndex((c) => c.type === 'time')
@@ -67,7 +75,8 @@ export function pickPoint(result: AggregateQueryResult, series: TimeSeries, dril
     return drill(values)
   }
   return (index: number, line: number | null) => {
-    const group = line !== null ? series.series[line]?.group : undefined
+    const picked = line !== null ? series.series[line] : undefined
+    const group = picked?.filled?.[index] ? undefined : picked?.group
     if (!group) return bucket(index)
     const values = [...group]
     values[timeIndex] = series.times[index]
@@ -78,16 +87,25 @@ export function pickPoint(result: AggregateQueryResult, series: TimeSeries, dril
 /** Within this many px of a line's point, a click picks that line. */
 const pickDistance = 24
 
-/** The shown line with a point at `index` nearest the pointer, within {@link pickDistance}; null for none. */
-export function nearestLine(u: Pick<uPlot, 'cursor' | 'series' | 'data' | 'valToPos'>, index: number): number | null {
-  const top = u.cursor.top
-  if (top == null) return null
+/**
+ * The shown line with a point at `index` nearest the pointer, within {@link pickDistance} in the plot (across and
+ * up), that has a row there (`hasRow`: not a count filled in as 0); null for none.
+ */
+export function nearestLine(
+  u: Pick<uPlot, 'cursor' | 'series' | 'data' | 'valToPos'>,
+  index: number,
+  hasRow: (line: number, index: number) => boolean = () => true,
+): number | null {
+  const { left, top } = u.cursor
+  const time = u.data[0][index]
+  if (left == null || top == null || time == null) return null
+  const across = u.valToPos(time, 'x') - left
   let best: number | null = null
   let distance = pickDistance
   for (let s = 1; s < u.series.length; s++) {
     const value = u.data[s][index]
-    if (!u.series[s].show || value == null) continue
-    const d = Math.abs(u.valToPos(value, 'y') - top)
+    if (!u.series[s].show || value == null || !hasRow(s - 1, index)) continue
+    const d = Math.hypot(across, u.valToPos(value, 'y') - top)
     if (d <= distance) {
       distance = d
       best = s - 1

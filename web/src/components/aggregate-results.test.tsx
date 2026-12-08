@@ -190,12 +190,12 @@ describe('Aggregate queries', () => {
     expect(Date.parse(to) - Date.parse(from)).toBe(24 * 60 * 60_000)
   })
 
-  // A value v drawn at 100 - v px, the pointer at `top`; series 0 is time.
-  const plot = (top: number, lines: (number | null)[][], shown = lines.map(() => true)) => ({
-    cursor: { top } as never,
+  // Bucket i drawn at 100i px across, a value v at 100 - v px up; the pointer at `left`, `top`; series 0 is time.
+  const plot = (top: number, lines: (number | null)[][], shown = lines.map(() => true), left = 0) => ({
+    cursor: { left, top } as never,
     series: [{}, ...shown.map((show) => ({ show }))] as never,
     data: [[0, 1], ...lines] as never,
-    valToPos: (value: number) => 100 - value,
+    valToPos: (value: number, scale: string) => (scale === 'x' ? value * 100 : 100 - value),
   })
 
   it('picks the shown line whose point is within 24px of the pointer, even the only one, and none past it', () => {
@@ -204,5 +204,18 @@ describe('Aggregate queries', () => {
     expect(nearestLine(plot(95, [[4, 4]], [false]), 0)).toBeNull()
     expect(nearestLine(plot(95, [[4, null]]), 1)).toBeNull()
     expect(nearestLine(plot(90, [[4, 4], [10, 10]]), 0)).toBe(1)
+  })
+
+  it('measures across as well as up: a pointer level with a point but 80px beside it picks none', () => {
+    expect(nearestLine(plot(96, [[4, 4]], [true], 80), 0)).toBeNull()
+    expect(nearestLine(plot(96, [[4, 4]], [true], 20), 0)).toBe(0)
+    // 15px across and 15px up: 21px away.
+    expect(nearestLine(plot(81, [[4, 4]], [true], 115), 1)).toBe(0)
+    expect(nearestLine(plot(76, [[4, 4]], [true], 120), 1)).toBeNull()
+  })
+
+  it('picks only lines with a row there, not a count filled in as 0', () => {
+    expect(nearestLine(plot(100, [[0, 4], [3, 3]]), 0, (line) => line !== 0)).toBe(1)
+    expect(nearestLine(plot(100, [[0, 4]]), 0, () => false)).toBeNull()
   })
 })
