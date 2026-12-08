@@ -91,7 +91,10 @@ public static class OtlpGrpc
             .RequireAuthorization(ApiKeyAuthentication.IngestPolicy)
             .Add(endpoint =>
             {
-                // gRPC's catch-alls for unknown services and methods; see UnimplementedPreflightPolicy.
+                // gRPC's catch-alls for unknown services and methods; see UnimplementedPreflightPolicy. gRPC adds the
+                // global {unimplementedService}/{unimplementedMethod} catch-all with the first MapGrpcService call only,
+                // so it gets this convention (and the ingest policy) only while OtlpGrpcService is mapped first: map any
+                // other gRPC service (health, reflection) after this one. UnknownPathTests checks the marker.
                 if (!endpoint.Metadata.OfType<GrpcMethodMetadata>().Any())
                 {
                     endpoint.Metadata.Add(UnimplementedPreflightPolicy.Unimplemented.Instance);
@@ -103,11 +106,12 @@ public static class OtlpGrpc
     /// <summary>Keeps CORS preflights off gRPC's catch-all endpoints for unknown services and methods.</summary>
     /// <remarks>
     /// gRPC maps <c>{unimplementedService}/{unimplementedMethod}</c> (and <c>{service}/{unimplementedMethod}</c> per
-    /// service) to answer UNIMPLEMENTED, and its route constraint takes any CORS preflight. Those endpoints carry the
-    /// ingest policy, so a preflight to any two-segment path (<c>/api/nope</c>, <c>/v1/unknown</c>, <c>/hubs/nope</c>)
-    /// beat the 404 fallbacks (<see cref="SpaHosting.MapSpa"/>) and was challenged with 401 when keys are required or
-    /// it carried one. No gRPC call preflights (gRPC-Web isn't served), so without them a preflight routes like any
-    /// other request.
+    /// service) to answer UNIMPLEMENTED, and its route constraint takes any CORS preflight (<c>OPTIONS</c> with
+    /// <c>Access-Control-Request-Method</c>, with or without <c>Origin</c>). Those endpoints carry the ingest policy, so
+    /// a preflight to any two-segment path (<c>/api/nope</c>, <c>/v1/unknown</c>, <c>/hubs/nope</c>) beat the 404
+    /// fallbacks (<see cref="SpaHosting.MapSpa"/>) and was challenged with 401 when keys are required and it carried no
+    /// valid key (none, or a cookie), or in either mode when it carried an invalid key; a valid key got 404. No gRPC
+    /// call preflights (gRPC-Web isn't served), so without them a preflight routes like any other request.
     /// </remarks>
     internal sealed class UnimplementedPreflightPolicy : MatcherPolicy, IEndpointSelectorPolicy
     {
@@ -118,9 +122,9 @@ public static class OtlpGrpc
         public Task ApplyAsync(HttpContext httpContext, CandidateSet candidates)
         {
             var request = httpContext.Request;
-            if (!HttpMethods.IsOptions(request.Method)
-                || !request.Headers.ContainsKey(HeaderNames.Origin)
-                || !request.Headers.ContainsKey(HeaderNames.AccessControlRequestMethod))
+            // No Origin needed: gRPC's catch-all and ASP.NET's method matching take OPTIONS with
+            // Access-Control-Request-Method as a preflight without one.
+            if (!HttpMethods.IsOptions(request.Method) || !request.Headers.ContainsKey(HeaderNames.AccessControlRequestMethod))
             {
                 return Task.CompletedTask;
             }
