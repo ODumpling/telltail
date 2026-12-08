@@ -410,12 +410,19 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Segments that may hold matches for <paramref name="search"/> in its order: newest first by <c>max_ts</c>, oldest
-    /// first by <c>min_ts</c>.
+    /// first by <c>min_ts</c>. With <paramref name="ranges"/>, only those overlapping one of them too.
     /// </summary>
     private static async Task<List<SegmentFile>> ListSegmentsToSearchAsync(
-        DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken, string catalog = "segments")
+        DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken, string catalog = "segments",
+        IReadOnlyList<TimeWindow>? ranges = null)
     {
-        var where = new List<string>(3);
+        await using var command = connection.CreateCommand();
+        var where = new List<string>(4);
+        if (ranges is not null)
+        {
+            where.Add(RangesCondition(command, ranges, "max_ts", "min_ts"));
+        }
+
         if (search.From is not null)
         {
             where.Add("max_ts >= $from");
@@ -426,7 +433,6 @@ public sealed partial class DuckDbEventStore
             where.Add("min_ts < $to");
         }
 
-        await using var command = connection.CreateCommand();
         if (catalog == EventSignal.Catalog && IdSought(search.Filter) is { } id)
         {
             // Archived segments record their id range (DuckDbEventStore.Archive.cs): an event lookup skips the rest unread.
@@ -486,6 +492,29 @@ public sealed partial class DuckDbEventStore
             .Select(g =>
                 $"SELECT {signal.ReadColumns(g.Key)}{extra}{(filename ? ", filename" : "")} " +
                 $"FROM read_parquet([{string.Join(", ", g.Select(f => Literal(FullPath(f.Path))))}]{(filename ? ", filename = true" : "")})")) + ")";
+
+    /// <summary>
+    /// A condition that holds where <paramref name="end"/> reaches one of <paramref name="ranges"/>' starts and
+    /// <paramref name="start"/> is before its end (for rows, both the timestamp), with their bounds added to
+    /// <paramref name="command"/> (<c>$range_from_i</c>, <c>$range_to_i</c>); false with none.
+    /// </summary>
+    private static string RangesCondition(DuckDBCommand command, IReadOnlyList<TimeWindow> ranges, string end, string start)
+    {
+        if (ranges.Count == 0)
+        {
+            return "false";
+        }
+
+        var conditions = new string[ranges.Count];
+        for (var i = 0; i < ranges.Count; i++)
+        {
+            conditions[i] = $"({end} >= $range_from_{i} AND {start} < $range_to_{i})";
+            command.Parameters.Add(new DuckDBParameter($"range_from_{i}", ranges[i].From));
+            command.Parameters.Add(new DuckDBParameter($"range_to_{i}", ranges[i].To));
+        }
+
+        return "(" + string.Join(" OR ", conditions) + ")";
+    }
 
     private static void AddTimeParameters(DuckDBCommand command, DateTimeOffset? from, DateTimeOffset? to)
     {

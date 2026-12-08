@@ -43,11 +43,11 @@ export function resolveTimeRange(range: TimeRange, now = Date.now()): { from?: s
 
 const pad = (n: number, width = 2) => String(n).padStart(width, '0')
 
-/** Local `YYYY-MM-DDTHH:mm`, the `datetime-local` input format. */
-export function toLocalInput(iso: string | undefined) {
+/** Local `YYYY-MM-DDTHH:mm` (`:ss` too with `seconds`, unless 0, as the input writes it), the `datetime-local` input format. */
+export function toLocalInput(iso: string | undefined, { seconds = false } = {}) {
   if (!iso) return ''
   const d = new Date(iso)
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}${seconds && d.getSeconds() ? `:${pad(d.getSeconds())}` : ''}`
 }
 
 /** A `datetime-local` value (local time) as an ISO instant; empty stays open. */

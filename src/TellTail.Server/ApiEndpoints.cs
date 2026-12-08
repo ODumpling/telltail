@@ -26,6 +26,7 @@ public static class ApiEndpoints
         api.MapMetricEndpoints();
         api.MapProfileEndpoints();
         api.MapPropertyEndpoints();
+        api.MapRateChangeEndpoints();
         api.MapApiKeyEndpoints();
         api.MapStorageAdminEndpoints();
         api.MapStorageMigrationEndpoints();

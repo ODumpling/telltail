@@ -9,9 +9,10 @@ import { AskButton, AskPanel, ExplainQueryError } from '@/components/assistant'
 import { PatternsView } from '@/components/patterns-view'
 import { EventDetails } from '@/components/event-details'
 import { ExportMenu } from '@/components/export-menu'
-import { EventHistogram } from '@/components/event-histogram'
+import { EventHistogram, type CompareSelection } from '@/components/event-histogram'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
+import { RateChangePanel } from '@/components/rate-change-panel'
 import { SaveQueryButton } from '@/components/save-query-button'
 import { SignalsSidebar } from '@/components/signals-sidebar'
 import { TimeRangePicker } from '@/components/time-range-picker'
@@ -34,6 +35,7 @@ import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/
 import { firstLine, formatTimestamp } from '@/lib/format'
 import { appendFilter, hasClause } from '@/lib/property-filter'
 import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
+import type { BaselineOption } from '@/lib/rate-change'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -123,8 +125,16 @@ export function EventsPage() {
       return
     }
     void queryClient.resetQueries({ queryKey: aggregate ? selectQuery.queryKey : query.queryKey, exact: true })
-    if (!aggregate) void queryClient.resetQueries({ queryKey: ['histogram'] })
+    if (!aggregate) {
+      void queryClient.resetQueries({ queryKey: ['histogram'] })
+      void queryClient.resetQueries({ queryKey: ['rate-change'] })
+    }
   }
+
+  // Rate change: while comparing, a drag on the histogram picks the spike to compare with a baseline.
+  const [comparing, setComparing] = useState(false)
+  const [comparison, setComparison] = useState<CompareSelection | null>(null)
+  const [baseline, setBaseline] = useState<BaselineOption>('previous')
 
   const recordQuery = useRecordQuery()
   const applyFilter = (next: string) => {
@@ -132,7 +142,9 @@ export function EventsPage() {
     else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
   }
 
-  const applyRange = (next: TimeRange) =>
+  const applyRange = (next: TimeRange) => {
+    // A spike picked in the old range may be outside the new one.
+    setComparison(null)
     void navigate({
       search: (prev) => ({
         filter: prev.filter,
@@ -144,6 +156,7 @@ export function EventsPage() {
         to: next.to,
       }),
     })
+  }
 
   const toggleSignal = (id: number) =>
     void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)) }) })
@@ -312,8 +325,32 @@ export function EventsPage() {
         <EventHistogram
           filter={filter}
           signals={signals}
-          from={data.pages[0].from} to={data.pages[0].to}
+          from={data.pages[0].from}
+          to={data.pages[0].to}
           onZoom={applyRange}
+          comparing={comparing}
+          spike={comparison?.spike ?? null}
+          onComparingChange={(on) => {
+            setComparing(on)
+            if (!on) setComparison(null)
+          }}
+          onCompare={setComparison}
+        />
+      )}
+      {!aggregate && !patterns && !live && comparing && comparison && (
+        <RateChangePanel
+          filter={filter}
+          signals={signals}
+          spike={comparison.spike}
+          shown={comparison.shown}
+          baseline={baseline}
+          onSpikeChange={(spike) => setComparison({ spike, shown: comparison.shown })}
+          onBaselineChange={setBaseline}
+          onFilter={(clause) => applyFilter(appendFilter(filter, clause))}
+          onClose={() => {
+            setComparing(false)
+            setComparison(null)
+          }}
         />
       )}
       <div className="flex min-h-0 flex-1 gap-4">

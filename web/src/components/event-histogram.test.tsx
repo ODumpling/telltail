@@ -7,15 +7,30 @@ import type { AggregateResult, LogEvent } from '@/lib/api'
 type Options = {
   series: { label?: string; value?: (u: unknown, v: number | null, si: number, idx: number | null) => string }[]
   hooks: { setSelect: ((u: unknown) => void)[] }
+  scales: { x: { range: [number, number] } }
 }
 
-// uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead.
-const plots = vi.hoisted(() => [] as { options: Options; data: number[][] }[])
+type Select = { left: number; top: number; width: number; height: number }
+
+// uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead, and the selection box it is
+// told to show over a plot area 600 pixels wide (the x scale's range across it).
+const plots = vi.hoisted(() => [] as { options: Options; data: number[][]; select: () => Select }[])
 vi.mock('uplot', () => ({
   default: Object.assign(
     class {
+      over = { clientWidth: 600, clientHeight: 120 }
+      select: Select = { left: 0, top: 0, width: 0, height: 0 }
+      options: Options
       constructor(options: Options, data: number[][]) {
-        plots.push({ options, data })
+        this.options = options
+        plots.push({ options, data, select: () => this.select })
+      }
+      valToPos(value: number) {
+        const [start, end] = this.options.scales.x.range
+        return ((value - start) / (end - start)) * this.over.clientWidth
+      }
+      setSelect(select: Select) {
+        this.select = select
       }
       setSize() {}
       destroy() {}
@@ -97,6 +112,20 @@ function stubApi(query: (body: QueryBody) => Response) {
         const body = JSON.parse(String(init?.body)) as QueryBody
         queries.push(body)
         return query(body)
+      }
+      if (url.startsWith('/api/events/rate-change')) {
+        const params = new URL(url, 'http://x').searchParams
+        return Response.json({
+          from: params.get('from'),
+          to: params.get('to'),
+          baselineFrom: params.get('from'),
+          baselineTo: params.get('to'),
+          events: 0,
+          baselineEvents: 0,
+          properties: 0,
+          changes: [],
+          truncated: false,
+        })
       }
       if (url.startsWith('/api/events')) {
         searches.push(new URL(url, 'http://x').searchParams)
@@ -195,6 +224,29 @@ describe('Event histogram', () => {
         to: '2026-12-03T10:03:01.000Z',
       }),
     )
+  })
+
+  it('while comparing, marks the dragged spike on the chart and clears it when comparing stops', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    stubApi(({ from }) => Response.json(counts([[from, 'Information', 1]])))
+    renderApp('/events?range=1h')
+    await waitFor(() => expect(plots).toHaveLength(1))
+    // Before comparing (and before the plot has a spike) nothing is marked.
+    expect(plots[0].select().width).toBe(0)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const [start, end] = plots[0].options.scales.x.range
+    plots[0].options.hooks.setSelect[0]({
+      select: { left: 150, width: 300 },
+      posToVal: (px: number) => start + ((end - start) * px) / 600,
+      setSelect: () => {},
+    })
+
+    // The spike, as the chart's scale puts it: a quarter to three quarters across.
+    await waitFor(() => expect(plots[0].select()).toEqual({ left: 150, top: 0, width: 300, height: 120 }))
+    await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    await waitFor(() => expect(plots[0].select().width).toBe(0))
   })
 
   it('over all time, sizes the buckets to the days with data first (not stretched to now)', async () => {
