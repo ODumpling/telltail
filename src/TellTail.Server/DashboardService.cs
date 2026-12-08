@@ -84,42 +84,62 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     /// <summary>
     /// Parses a panel's (or query variable's) query as it is saved: a metric query, or else an aggregate, naming
     /// <paramref name="variables"/>, each set to All (so checked with values standing for any, see
-    /// <see cref="QueryVariables"/>). A fixed list without All (of <paramref name="lists"/>) can only be given its
-    /// values: the query must parse with one of them (the others All).
+    /// <see cref="QueryVariables"/>); then with the values the dashboard starts with, as the web app picks them (of
+    /// <paramref name="definitions"/>, those the query uses): a variable's default, else a fixed list's first value where
+    /// it offers no All (the others All). A list without All can only be given its own values, and starts with one of
+    /// them, so a query that parses with that one parses with some value it lists. At most two parses, then (and one more
+    /// per variable to name the one that fails).
     /// </summary>
     /// <exception cref="TqlException">It doesn't parse.</exception>
-    public static void ParseQuery(string query, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable>? lists = null)
+    public static void ParseQuery(string query, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable>? definitions = null)
     {
         Parse(variables);
         var used = TqlParser.VariableReferences(query).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var list in lists ?? [])
+        var starts = new List<(DashboardVariable Variable, IReadOnlyList<string> Values)>();
+        foreach (var variable in definitions ?? [])
         {
-            if (list is not { Kind: VariableKind.List, IncludeAll: false, Options.Count: > 0 } || !used.Contains(list.Name) || !variables.Names.Contains(list.Name, StringComparer.OrdinalIgnoreCase))
+            if (!used.Contains(variable.Name) || !variables.Names.Contains(variable.Name, StringComparer.OrdinalIgnoreCase)
+                || starts.Any(s => s.Variable.Name.Equals(variable.Name, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
 
-            TqlException? first = null;
-            foreach (var option in list.Options)
+            if (variable.Default.Count > 0)
             {
-                try
+                starts.Add((variable, variable.Multi ? variable.Default : [variable.Default[0]]));
+            }
+            else if (variable is { Kind: VariableKind.List, IncludeAll: false, Options.Count: > 0 })
+            {
+                starts.Add((variable, [variable.Options[0]]));
+            }
+        }
+
+        if (starts.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Parse(With(starts));
+        }
+        catch (TqlException together)
+        {
+            // The first variable that fails on its own (the others All), to name it; else they fail only together.
+            foreach (var (variable, values) in starts)
+            {
+                if ((starts.Count == 1 ? together : Fails([(variable, values)])) is { } alone)
                 {
-                    Parse(variables.With(list.Name, [option]));
-                    first = null;
-                    break;
-                }
-                catch (TqlException ex)
-                {
-                    first ??= ex;
+                    var which = variable.Default.Count > 0 ? "its default" : "its first value (it has no default, and no All)";
+                    throw new TqlException(
+                        $"{{{{{variable.Name}}}}} starts with {which}, {Quote(values)}, and this query fails with it: {alone.Message}",
+                        alone.Span);
                 }
             }
 
-            if (first is not null)
-            {
-                throw new TqlException(
-                    $"{{{{{list.Name}}}}} lists no value this query takes. With '{list.Options[0]}', the first: {first.Message}",
-                    first.Span);
-            }
+            throw new TqlException(
+                $"This query fails with the values the dashboard starts with ({string.Join(", ", starts.Select(s => $"{{{{{s.Variable.Name}}}}} = {Quote(s.Values)}"))}): {together.Message}",
+                together.Span);
         }
 
         void Parse(QueryVariables given)
@@ -133,6 +153,46 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
                 TqlParser.ParseAggregate(query, computed, given);
             }
         }
+
+        TqlException? Fails(IEnumerable<(DashboardVariable Variable, IReadOnlyList<string> Values)> given)
+        {
+            try
+            {
+                Parse(With(given));
+                return null;
+            }
+            catch (TqlException ex)
+            {
+                return ex;
+            }
+        }
+
+        // The variables, these with their starting values (the others All). Names and values were checked when saved,
+        // but a refusal is still the query's error, never a 500.
+        QueryVariables With(IEnumerable<(DashboardVariable Variable, IReadOnlyList<string> Values)> given)
+        {
+            var values = variables.Names.ToDictionary(n => n, n => (IReadOnlyList<string>?)null, StringComparer.OrdinalIgnoreCase);
+            foreach (var (variable, list) in given)
+            {
+                values[variable.Name] = list;
+            }
+
+            try
+            {
+                return QueryVariables.Of(values);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new TqlException(ex.Message, default);
+            }
+        }
+    }
+
+    /// <summary>Values for a message: quoted, each cut to 40 characters, at most three then how many more.</summary>
+    private static string Quote(IReadOnlyList<string> values)
+    {
+        var shown = values.Take(3).Select(v => $"'{(v.Length > 40 ? v[..40] + "…" : v)}'");
+        return string.Join(", ", shown) + (values.Count > 3 ? $" and {values.Count - 3} more" : "");
     }
 
     public async Task<IReadOnlyList<Dashboard>> ListAsync(CancellationToken cancellationToken = default) =>
@@ -264,8 +324,9 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             errors["panels"] = [$"A dashboard holds at most {Dashboard.MaxPanels} panels."];
         }
 
-        // Panel queries may name every variable (one that is invalid too: its own error is the one to fix).
-        var named = input.Variables is null ? Variables(variables) : ValidNames(input.Variables);
+        // Panel queries may name every variable (one that is invalid too: its own error is the one to fix), of the most
+        // a dashboard holds (past that, the count is the error).
+        var named = input.Variables is null ? Variables(variables) : ValidNames(input.Variables.Take(DashboardVariable.MaxVariables));
         var panels = new List<DashboardPanel>();
         for (var i = 0; i < inputs.Count && i < Dashboard.MaxPanels; i++)
         {
@@ -319,7 +380,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     }
 
     private static DashboardVariable? Variable(
-        VariableInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables earlier, IEnumerable<DashboardVariable> lists)
+        VariableInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables earlier, IEnumerable<DashboardVariable> definitions)
     {
         var count = errors.Count;
         input ??= new VariableInput(null, null);
@@ -394,7 +455,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             {
                 try
                 {
-                    ParseQuery(query, computed, earlier, lists);
+                    ParseQuery(query, computed, earlier, definitions);
                     variable.Query = query;
                 }
                 catch (TqlException ex)
@@ -450,7 +511,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         : null;
 
     private static DashboardPanel? Panel(
-        PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable> lists)
+        PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable> definitions)
     {
         var count = errors.Count;
         input ??= new PanelInput(null, null, null, null, null);
@@ -470,7 +531,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                ParseQuery(query, computed, variables, lists);
+                ParseQuery(query, computed, variables, definitions);
             }
             catch (TqlException ex)
             {

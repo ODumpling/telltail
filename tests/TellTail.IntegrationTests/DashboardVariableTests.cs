@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data;
+using TellTail.Data.Dashboards;
 using static TellTail.Server.DashboardEndpoints;
 
 namespace TellTail.IntegrationTests;
@@ -382,7 +383,10 @@ public sealed class DashboardVariableTests : IAsyncDisposable
         if (!saves)
         {
             var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
-            Assert.StartsWith("{{env}} lists no value this query takes. With 'prod', the first: ", errors.GetProperty("panels[0].query")[0].GetString(), StringComparison.Ordinal);
+            Assert.StartsWith(
+                "{{env}} starts with its first value (it has no default, and no All), 'prod', and this query fails with it: ",
+                errors.GetProperty("panels[0].query")[0].GetString(),
+                StringComparison.Ordinal);
         }
 
         // A text variable is checked with values standing for any: the same query saves (decision 13).
@@ -390,6 +394,104 @@ public sealed class DashboardVariableTests : IAsyncDisposable
             "/api/dashboards",
             new { title = "Envs", variables = new object[] { new { name = "env", kind = "text" } }, panels = new[] { Panel("Chosen", query) } },
             Ct)).StatusCode);
+    }
+
+    // A panel is checked with the values the dashboard starts with, as the web app picks them: a variable's default, else a
+    // list's first value where it offers no All. A value listed that suits it doesn't save one that starts with another.
+    [Theory]
+    [InlineData("list", new[] { "prod", "2026-01-01T00:00:00Z" }, false, new[] { "prod" }, "{{env}} starts with its default, 'prod', and this query fails with it: Compare @Timestamp")]
+    [InlineData("list", new[] { "prod", "2026-01-01T00:00:00Z" }, false, new string[0], "{{env}} starts with its first value (it has no default, and no All), 'prod', and this query fails with it: Compare @Timestamp")]
+    [InlineData("list", new[] { "prod", "2026-01-01T00:00:00Z" }, true, new[] { "prod" }, "{{env}} starts with its default, 'prod', and this query fails with it: Compare @Timestamp")]
+    [InlineData("text", new string[0], false, new[] { "prod" }, "{{env}} starts with its default, 'prod', and this query fails with it: Compare @Timestamp")]
+    [InlineData("list", new[] { "2026-01-01T00:00:00Z", "prod" }, false, new string[0], null)]
+    [InlineData("list", new[] { "prod", "2026-01-01T00:00:00Z" }, false, new[] { "2026-01-01T00:00:00Z" }, null)]
+    [InlineData("list", new[] { "prod", "2026-01-01T00:00:00Z" }, true, new string[0], null)]
+    public async Task The_values_a_dashboard_starts_with_are_checked(string kind, string[] options, bool includeAll, string[] @default, string? error)
+    {
+        var response = await _server.CreateAuthenticatedClient().PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Envs",
+                variables = new object[] { new { name = "env", kind, options, includeAll, @default } },
+                panels = new[] { Panel("At", "select count(*) where @Timestamp = {{env}}") },
+            },
+            Ct);
+        Assert.Equal(error is null ? HttpStatusCode.Created : HttpStatusCode.BadRequest, response.StatusCode);
+        if (error is not null)
+        {
+            var message = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("panels[0].query")[0].GetString();
+            Assert.StartsWith(error, message, StringComparison.Ordinal);
+        }
+    }
+
+    // Several variables that start with values: named one by one; a long value is cut in the message.
+    [Fact]
+    public async Task Starting_values_name_the_variable_that_fails()
+    {
+        var longValue = new string('x', 200);
+        var response = await _server.CreateAuthenticatedClient().PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Envs",
+                variables = new object[]
+                {
+                    new { name = "svc", kind = "list", options = new[] { "api" } },
+                    new { name = "env", kind = "list", options = new[] { longValue } },
+                },
+                panels = new[] { Panel("At", "select count(*) where @Service = {{svc}} and @Timestamp = {{env}}") },
+            },
+            Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var message = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("panels[0].query")[0].GetString();
+        Assert.StartsWith($"{{{{env}}}} starts with its first value (it has no default, and no All), '{new string('x', 40)}…', and this query fails", message, StringComparison.Ordinal);
+    }
+
+    // Checking many fixed lists (each with many values, the one that suits listed last) against a long panel takes a
+    // parse or two per panel, not one per value: Opus's r4 case, about 4 s a panel before. The comparisons on All come
+    // first, so a value that doesn't suit fails only after they are all checked.
+    [Fact]
+    public async Task Checking_fixed_lists_is_bounded()
+    {
+        var lists = Enumerable.Range(0, 19).Select(i => $"l{i}").ToList();
+        var parts = lists.Select(n => $"@Timestamp = {{{{{n}}}}}").ToList();
+        while ("select count(*) where ".Length + string.Join(" or ", parts.Prepend("@Id = {{t}}")).Length <= DashboardPanel.MaxQueryLength)
+        {
+            parts.Insert(0, "@Id = {{t}}");
+        }
+
+        var query = "select count(*) where " + string.Join(" or ", parts);
+        const string Date = "2026-01-01T00:00:00Z";
+        string[] options = [.. Enumerable.Range(0, 99).Select(i => $"prod{i}"), Date];
+        var variables = lists
+            .Select(n => (object)new { name = n, kind = "list", options, @default = new[] { Date } })
+            .Append(new { name = "t", kind = "text" })
+            .ToArray();
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var response = await _server.CreateAuthenticatedClient().PostAsJsonAsync(
+            "/api/dashboards",
+            new { title = "Lists", variables, panels = Enumerable.Range(0, 5).Select(i => Panel($"P{i}", query)).ToArray() },
+            Ct);
+        stopwatch.Stop();
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Saving took {stopwatch.Elapsed}.");
+    }
+
+    // Past the most variables a dashboard holds, the count is the error (a 400), not a 500 from checking the panels.
+    [Fact]
+    public async Task Too_many_variables_is_a_field_error()
+    {
+        var variables = Enumerable.Range(0, DashboardVariable.MaxVariables + 1)
+            .Select(i => (object)new { name = $"v{i}", kind = i == 0 ? "list" : "text", options = new[] { "a" } })
+            .ToArray();
+        var response = await _server.CreateAuthenticatedClient().PostAsJsonAsync(
+            "/api/dashboards",
+            new { title = "Many", variables, panels = new[] { Panel("P", "select count(*) where @Service = {{v0}}") } },
+            Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        Assert.Equal($"A dashboard holds at most {DashboardVariable.MaxVariables} variables.", errors.GetProperty("variables")[0].GetString());
     }
 
     // A query variable's query is checked against the fixed lists before it the same way.

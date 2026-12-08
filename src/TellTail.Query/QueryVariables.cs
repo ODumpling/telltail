@@ -28,7 +28,9 @@ namespace TellTail.Query;
 /// (<c>if @Service = {{service}} then Elapsed else 0</c> is <c>Elapsed + 0</c>, a number); where that is a value TQL
 /// doesn't take on its own (<c>sum(1)</c>, <c>group by 'a'</c>, <c>null</c>) the <c>if</c> stays, its condition always
 /// true (<c>true</c> in SQL; it prints as written, with the variable: <see cref="AllVariableCondition"/>), and the
-/// query printed back doesn't parse (so it isn't offered to open elsewhere). A comparison is left out only once some value makes it one TQL takes (as checked with a few values
+/// query printed back doesn't parse (so it isn't offered to open elsewhere). An <c>if</c> whose condition is only partly
+/// such comparisons is the rest of it, named as written too (<see cref="AllVariablePart"/>), so two that differ only in
+/// their variables are two columns. A comparison is left out only once some value makes it one TQL takes (as checked with a few values
 /// standing for any), so a query that fails with every value fails with All too.
 /// </para>
 /// <para>
@@ -168,6 +170,23 @@ public sealed class QueryVariables
     public static bool IsValidName([NotNullWhen(true)] string? name) =>
         name is { Length: > 0 and <= MaxNameLength } && (name[0] == '_' || char.IsAsciiLetter(name[0])) && name.All(c => c == '_' || char.IsAsciiLetterOrDigit(c));
 
-    /// <summary>The variable's values (null: All), or false if there is no such variable.</summary>
-    internal bool TryGet(string name, out IReadOnlyList<string>? values) => _values.TryGetValue(name, out values);
+    /// <summary>
+    /// The variable's name as given (<paramref name="canonical"/>, whatever case <paramref name="name"/> is written in) and
+    /// its values (null: All), or false if there is no such variable. A query prints a variable by this name, so
+    /// <c>{{Env}}</c> and <c>{{env}}</c> print alike.
+    /// </summary>
+    internal bool TryGet(string name, out string canonical, out IReadOnlyList<string>? values)
+    {
+        foreach (var (key, value) in _values)
+        {
+            if (key.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                (canonical, values) = (key, value);
+                return true;
+            }
+        }
+
+        (canonical, values) = (name, null);
+        return false;
+    }
 }

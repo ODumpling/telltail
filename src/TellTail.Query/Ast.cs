@@ -75,6 +75,23 @@ public sealed record AllVariableCondition(string Text, Predicate Shape, TextSpan
     public override string ToString() => Text;
 }
 
+/// <summary>
+/// In the condition of an <c>if</c>: an and or or of conditions, one side only comparisons on a dashboard variable set to
+/// All (an <see cref="AllVariableCondition"/>). It is the other side, <see cref="Rest"/> (All is no filter, and
+/// <c>x or All</c> is <c>x</c>, see <see cref="QueryVariables"/>), but prints as written, with the variable
+/// (<c>((@Service = {{service}}) and (@Level = 'Error'))</c>), so <c>if</c>s that differ only in the variables they test
+/// are different result columns, and an <c>order by</c> key written as a group key matches it. Printed to parse again
+/// (<see cref="OperandExtensions.ToQueryText"/>) it is <see cref="Rest"/>, as it runs.
+/// </summary>
+/// <param name="Left">The left side, as written.</param>
+/// <param name="And">Joined with and (else or).</param>
+/// <param name="Right">The right side, as written.</param>
+/// <param name="Rest">The side that isn't left out: <paramref name="Left"/> or <paramref name="Right"/>.</param>
+public sealed record AllVariablePart(Predicate Left, bool And, Predicate Right, Predicate Rest, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => AndPredicate.PrintingFlat ? Rest.ToString()! : $"({Left} {(And ? "and" : "or")} {Right})";
+}
+
 public sealed record NotPredicate(Predicate Operand, TextSpan Span) : Predicate(Span)
 {
     public override string ToString() => $"(not {Operand})";
@@ -681,7 +698,10 @@ public static class OperandExtensions
     /// <summary>
     /// The node (a query, a condition) printed to be parsed again: as <see cref="object.ToString"/>, but each run of and
     /// (or of or) in one pair of parentheses, <c>(a and b and c)</c>, so a long run (or many ad-hoc filters) doesn't nest
-    /// past <see cref="TqlParser.MaxDepth"/>. Not for result column names, which are <see cref="object.ToString"/>'s.
+    /// past <see cref="TqlParser.MaxDepth"/>, and an <see cref="AllVariablePart"/> as the side that runs. Not for result
+    /// column names, which are <see cref="object.ToString"/>'s. An <see cref="AllVariableCondition"/> (the condition of
+    /// an <c>if</c> kept under All) still prints as written, with the variable, never flat: such a query doesn't parse
+    /// again without the variables.
     /// </summary>
     public static string ToQueryText(this TqlNode node)
     {

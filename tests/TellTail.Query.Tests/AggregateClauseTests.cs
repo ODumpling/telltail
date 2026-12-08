@@ -158,9 +158,9 @@ public sealed class AggregateClauseTests
     [Fact]
     public void Having_and_order_by_check_every_kind_of_node()
     {
-        // AllVariableCondition (a dashboard variable set to All) is checked by its shape: see
-        // VariableTests.All_checks_the_comparison_it_leaves_out.
-        var kinds = new HashSet<Type> { typeof(AggregateValue), typeof(DurationLiteral), typeof(AllVariableCondition) };
+        // AllVariableCondition (a dashboard variable set to All) is checked by its shape, and AllVariablePart by both its
+        // sides: see VariableTests.All_checks_the_comparison_it_leaves_out and A_partly_left_out_if_is_checked_in_having.
+        var kinds = new HashSet<Type> { typeof(AggregateValue), typeof(DurationLiteral), typeof(AllVariableCondition), typeof(AllVariablePart) };
         foreach (var filter in EveryNode)
         {
             Collect(TqlParser.Parse(filter, computed: Computed), kinds);

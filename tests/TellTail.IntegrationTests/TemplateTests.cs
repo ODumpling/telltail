@@ -10,6 +10,7 @@ using TellTail.Core.Templates;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
+using TellTail.Data.Dashboards;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -1006,6 +1007,14 @@ public sealed class TemplateTests : IAsyncDisposable
             """{"kind":"Dashboard","version":1,"spec":{"title":"ops","variables":[{"name":"a b","kind":"text"}]}}""",
             HttpStatusCode.UnprocessableEntity);
         Assert.True(Item(invalid, "dashboard", "ops").Errors.ContainsKey("variables[0].name"));
+
+        // Past the most a dashboard holds (the first a fixed list a panel uses): the count is the error, not a 500.
+        var many = string.Join(',', Enumerable.Range(0, DashboardVariable.MaxVariables + 1).Select(i => i == 0 ? """{"name":"v0","kind":"list","options":["a"]}""" : $$"""{"name":"v{{i}}","kind":"text"}"""));
+        var tooMany = await ImportAsync(
+            client,
+            $$$"""{"kind":"Dashboard","version":1,"spec":{"title":"ops","variables":[{{{many}}}],"panels":[{"title":"E","query":"select count(*) where env = {{v0}}","visualization":"value","width":3,"height":1}]}}""",
+            HttpStatusCode.UnprocessableEntity);
+        Assert.True(Item(tooMany, "dashboard", "ops").Errors.ContainsKey("variables"));
     }
 
     [Fact]

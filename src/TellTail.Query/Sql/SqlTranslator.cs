@@ -234,6 +234,10 @@ public static partial class SqlTranslator
                     // if): no filter (see QueryVariables).
                     sql.Append("true");
                     break;
+                case AllVariablePart part:
+                    // An if's condition joined with such a comparison: the rest of it.
+                    Write(part.Rest, sql);
+                    break;
                 case HasPredicate has:
                     sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
                     break;

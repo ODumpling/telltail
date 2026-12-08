@@ -257,6 +257,10 @@ public static partial class TqlParser
     [GeneratedRegex(@"^\s*\d{4}-\d{2}-\d{2}")]
     private static partial Regex IsoDate();
 
+    // A variable as printed in a comparison left out under All (AllVariableCondition).
+    [GeneratedRegex(@"\{\{[A-Za-z0-9_]+\}\}")]
+    private static partial Regex VariableReference();
+
     // computed: the fields $name can name (null: none can be used here); definition: parsing a computed field's own
     // definition, which can't name one; variables: the dashboard variables {{name}} can name (null: none can be used here).
     // fold: an if whose condition is left out (on a variable set to All) becomes its then value where it can (else it
@@ -280,6 +284,10 @@ public static partial class TqlParser
         // While an order by key is parsed: the shapes of the comparisons left out of it, checked (as of aggregates) only
         // when it isn't a group key (which a property may be part of).
         private List<Predicate>? _orderShapes;
+
+        // While an if's condition is parsed (nested ifs count each): an and or or with a comparison left out is an
+        // AllVariablePart.
+        private int _condition;
 
         private const int OrPrecedence = 1;
         private const int AndPrecedence = 2;
@@ -732,9 +740,20 @@ public static partial class TqlParser
                     }
 
                     var text = operand.ToColumnText();
-                    key = groupBy.FirstOrDefault(g => g.ToString() == text)
-                        ?? (TqlNode?)aggregates.FirstOrDefault(a => a.ToString() == text)
-                        ?? RequireAggregates(operand, "order by");
+                    var found = groupBy.FirstOrDefault(g => g.ToString() == text)
+                        ?? (TqlNode?)aggregates.FirstOrDefault(a => a.ToString() == text);
+
+                    // Under All, a group key but for the variables it names: refused (with values it is a group key only
+                    // when they hold the same ones), saying so rather than naming a property in it.
+                    if (found is null && _orderShapes.Count > 0
+                        && groupBy.FirstOrDefault(g => VariableReference().Replace(g.ToString()!, "{{}}") == VariableReference().Replace(text, "{{}}")) is { } similar)
+                    {
+                        throw new TqlException(
+                            $"order by {text} names other variables than the group key {similar}; order by the group key as written in group by, with the same variables.",
+                            operand.Span);
+                    }
+
+                    key = found ?? RequireAggregates(operand, "order by");
 
                     // Not a group key: the comparisons left out of it (on a variable set to All) are of aggregates too, as
                     // they would be with a value.
@@ -806,6 +825,10 @@ public static partial class TqlParser
                     // A comparison on a variable set to All: as it is with a value.
                     case AllVariableCondition omitted:
                         Check(omitted.Shape);
+                        break;
+                    case AllVariablePart part:
+                        Check(part.Left);
+                        Check(part.Right);
                         break;
                     case AggregateValue { Aggregate.Function: AggregateFunction.First or AggregateFunction.Last } value
                         when value.Types() != ValueTypes.Number:
@@ -1290,6 +1313,8 @@ public static partial class TqlParser
                 var span = TextSpan.Between(leftPredicate.Span, right.Span);
 
                 // A comparison left out (on a variable set to All) leaves the other side on its own; two are one left out.
+                // In an if's condition the other side prints with it (AllVariablePart), so two ifs that differ only in
+                // their variables stay two columns (and two group keys).
                 var and = op.Kind == TokenKind.And;
                 left = (leftPredicate, right) switch
                 {
@@ -1297,8 +1322,8 @@ public static partial class TqlParser
                         $"({l} {(and ? "and" : "or")} {r})",
                         and ? new AndPredicate(l.Shape, r.Shape, span) : new OrPredicate(l.Shape, r.Shape, span),
                         span),
-                    (AllVariableCondition, _) => right,
-                    (_, AllVariableCondition) => leftPredicate,
+                    (AllVariableCondition, _) => _condition > 0 ? new AllVariablePart(leftPredicate, and, right, right, span) : right,
+                    (_, AllVariableCondition) => _condition > 0 ? new AllVariablePart(leftPredicate, and, right, leftPredicate, span) : leftPredicate,
                     _ => and ? new AndPredicate(leftPredicate, right, span) : new OrPredicate(leftPredicate, right, span),
                 };
             }
@@ -1635,7 +1660,17 @@ public static partial class TqlParser
         // the else branch compares the whole if (if c then 1 else 2 > 1 is (if c then 1 else 2) > 1).
         private Operand ParseConditional(Token start)
         {
-            var condition = RequirePredicate(ParseExpression(0));
+            Predicate condition;
+            _condition++;
+            try
+            {
+                condition = RequirePredicate(ParseExpression(0));
+            }
+            finally
+            {
+                _condition--;
+            }
+
             if (!IsWord(_current, "then"))
             {
                 throw _current.Kind == TokenKind.End
@@ -1806,6 +1841,10 @@ public static partial class TqlParser
             NotPredicate n => Depth(n.Operand),
             ValueComparison v => Math.Max(Depth(v.Left), Depth(v.Right)),
             ComputedProperty c => Depth(c.Value),
+
+            // As with a value (an if in the comparison left out still nests).
+            AllVariableCondition c => Depth(c.Shape),
+            AllVariablePart p => Math.Max(Depth(p.Left), Depth(p.Right)),
             _ => 0,
         };
 
@@ -1884,7 +1923,7 @@ public static partial class TqlParser
         }
 
         // property in [value, ...] / property not in [...] / property in {{variable}}; the caller has consumed in (or not,
-        // with in current). A variable set to All gives a constant (true).
+        // with in current). On a variable set to All: an AllVariableCondition, left out of the query (see Leave).
         // leftExpansion: the length of the computed field definitions left names (see Bound).
         private Predicate ParseInList(TqlNode left, Token op, int leftExpansion)
         {
@@ -1911,7 +1950,7 @@ public static partial class TqlParser
             {
                 var variable = Advance();
                 var span = TextSpan.Between(left.Span, variable.Span);
-                var given = Values(variable);
+                var (what, given) = Values(variable);
                 RequireStandalone(variable);
                 InList Bind(IReadOnlyList<string> values)
                 {
@@ -1923,7 +1962,7 @@ public static partial class TqlParser
                 }
 
                 return given is null
-                    ? Leave(span, $"({property} {name} {Ref(variable.Text)})", Shape(probe => Quantify(Bind([probe]))))
+                    ? Leave(span, $"({property} {name} {what})", Shape(probe => Quantify(Bind([probe]))))
                     : Bind(given);
             }
 
@@ -1975,8 +2014,10 @@ public static partial class TqlParser
 
         private static string Ref(string name) => "{{" + name + "}}";
 
-        // A variable's values (null: All), checking it can be used here and is one of the variables given.
-        private IReadOnlyList<string>? Values(Token variable)
+        // A variable's values (null: All), and its reference by the name it was given ({{env}} for {{Env}}: what prints,
+        // so ifs and keys that name it in other cases print alike), checking it can be used here and is one of the
+        // variables given.
+        private (string Ref, IReadOnlyList<string>? Values) Values(Token variable)
         {
             var name = Ref(variable.Text);
             if (variables is null)
@@ -1984,7 +2025,7 @@ public static partial class TqlParser
                 throw new TqlException($"Variables such as {name} can only be used in dashboard panel queries.", variable.Span);
             }
 
-            if (!variables.TryGet(variable.Text, out var values))
+            if (!variables.TryGet(variable.Text, out var canonical, out var values))
             {
                 throw new TqlException(
                     variables.Names.Count == 0
@@ -1993,7 +2034,7 @@ public static partial class TqlParser
                     variable.Span);
             }
 
-            return values;
+            return (Ref(canonical), values);
         }
 
         // A variable stands for its values on its own: not part of arithmetic after it (left of it, the comparison would
@@ -2011,9 +2052,8 @@ public static partial class TqlParser
         // the computed field definitions left names (see Bound).
         private Predicate BindVariable(TqlNode left, Token op, Token variable, int leftExpansion)
         {
-            var values = Values(variable);
+            var (what, values) = Values(variable);
             RequireStandalone(variable);
-            var what = Ref(variable.Text);
             if (values is not null)
             {
                 return BindValues(left, op, values, variable.Span, what, leftExpansion);

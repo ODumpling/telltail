@@ -66,7 +66,8 @@ public sealed class VariableTests
         Assert.Equal(expected, Where($"select count(*) where {condition}", Vars(("service", []))));
     }
 
-    // Each shape with v set to All, printed back: it parses again without variables, to the same query.
+    // Each shape with v set to All, printed back (as the query that ran is echoed): it parses again without variables,
+    // to the same query.
     [Theory]
     [InlineData("select count(*) where not (@Service = {{v}})", "select count(*)")]
     [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", "select sum(Elapsed + 0)")]
@@ -81,9 +82,9 @@ public sealed class VariableTests
     [InlineData("select max(Elapsed * (if @Service = {{v}} then 2 else 1))", "select max(Elapsed * 2)")]
     public void All_prints_a_query_that_parses_again(string query, string expected)
     {
-        var printed = TqlParser.ParseAggregate(query, variables: Vars(("v", null))).ToString();
+        var printed = TqlParser.ParseAggregate(query, variables: Vars(("v", null))).ToQueryText();
         Assert.Equal(expected, printed);
-        Assert.Equal(expected, TqlParser.ParseAggregate(printed).ToString());
+        Assert.Equal(expected, TqlParser.ParseAggregate(printed).ToQueryText());
     }
 
     // An if left with no condition is its then value; where TQL doesn't take that value on its own (sum(1)), or it is
@@ -461,6 +462,125 @@ public sealed class VariableTests
         // Not part of a group key, it is still a property of events.
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("select count(*) group by @Level order by if @Service in ['x'] then count(*) else 0"));
         Assert.StartsWith("order by takes a group key or aggregates; @Service is neither", error.Message, StringComparison.Ordinal);
+    }
+
+    // An if whose condition is partly on a variable set to All prints that part as written (AllVariablePart), so two
+    // such ifs that differ only in their variables are two columns (or group keys), and runs as the rest of it.
+    [Theory]
+    [InlineData("select count(*), sum(if @Service = {{v}} and @Level = 'Error' then 1 else 0), sum(if @Environment = {{w}} and @Level = 'Error' then 1 else 0) group by @Level")]
+    [InlineData("select count(*), sum(if @Level = 'Error' and @Service = {{v}} then 1 else 0), sum(if @Level = 'Error' and @Environment = {{w}} then 1 else 0) group by @Level")]
+    [InlineData("select count(*), sum(if @Service = {{v}} or @Level = 'Error' then 1 else 0), sum(if @Environment = {{w}} or @Level = 'Error' then 1 else 0)")]
+    [InlineData("select count(*) group by if @Service = {{v}} and @Level = 'Error' then 'a' else 'b', if @Environment = {{w}} and @Level = 'Error' then 'a' else 'b'")]
+    public void Partly_left_out_ifs_stay_distinct(string query)
+    {
+        var parsed = TqlParser.ParseAggregate(query, variables: Vars(("v", null), ("w", null)));
+        var conditions = parsed.Aggregates.Select(a => a.Argument).Concat(parsed.GroupBy.OfType<ExpressionGroup>().Select(g => g.Expression)).OfType<Conditional>().Select(c => c.Condition).ToList();
+        Assert.Equal(2, conditions.Count);
+        Assert.Contains("{{v}}", conditions[0].ToString(), StringComparison.Ordinal);
+        Assert.Contains("{{w}}", conditions[1].ToString(), StringComparison.Ordinal);
+
+        // Each runs as @Level = 'Error' (x or All is x).
+        var rest = TqlParser.Parse("@Level = 'Error'");
+        foreach (var condition in conditions)
+        {
+            foreach (var dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+            {
+                Assert.Equal(SqlTranslator.Translate(rest, dialect).Sql, SqlTranslator.Translate(condition, dialect).Sql);
+            }
+        }
+
+        // Printed to open elsewhere, it is what runs (so the two are the same, listed twice: no link is offered).
+        Assert.DoesNotContain("{{", parsed.ToQueryText(), StringComparison.Ordinal);
+        Assert.Contains("listed twice", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(parsed.ToQueryText())).Message, StringComparison.Ordinal);
+
+        // With values, the same query runs.
+        _ = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"]), ("w", ["prod"])));
+    }
+
+    // having and order by look at both sides of an if's condition partly left out: a property of events in the other
+    // side is refused (a query error, not a database one).
+    [Theory]
+    [InlineData("select count(*) having (if a = 1 and count(*) > {{v}} then 1 else 0) = 1", "is a property of events")]
+    [InlineData("select count(*) having (if count(*) > {{v}} or a = 1 then 1 else 0) = 1", "is a property of events")]
+    [InlineData("select count(*) group by OnlyGrouped order by if a = 1 and count(*) > {{v}} then count(*) else 0", "order by takes a group key or aggregates")]
+    public void A_partly_left_out_if_is_checked_in_having(string query, string message)
+    {
+        foreach (var values in new string[]?[] { null, ["1"] })
+        {
+            var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", values))));
+            Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void A_partly_left_out_if_prints_as_written_and_opens_as_it_runs()
+    {
+        var query = TqlParser.ParseAggregate("select sum(if @Service = {{v}} and @Level = 'Error' then 1 else 0)", variables: Vars(("v", null)));
+        Assert.Equal("sum(if ((@Service = {{v}}) and (@Level = 'Error')) then 1 else 0)", query.Columns[0].Name);
+        Assert.Equal("select sum(if (@Level = 'Error') then 1 else 0)", query.ToQueryText());
+
+        // Outside an if, the part on All is left out as before.
+        Assert.Equal("(@Level = 'Error')", Where("select count(*) where @Service = {{v}} and @Level = 'Error'", Vars(("v", null))));
+    }
+
+    // A variable prints by the name it was given, however a query writes it: ifs and keys naming it in other cases are
+    // the same column (or key) under All, as they are with a value.
+    [Theory]
+    [InlineData("select count(*) group by if @Service = {{Env}} then 1 else 0 order by if @Service = {{env}} then 1 else 0")]
+    [InlineData("select count(*) group by if @Service in {{ENV}} then 'a' else 'b' order by if @Service in {{env}} then 'a' else 'b'")]
+    [InlineData("select count(*) group by if @Service = {{eNv}} and @Level = 'Error' then 'a' else 'b' order by if @Service = {{Env}} and @Level = 'Error' then 'a' else 'b'")]
+    public void Names_print_as_given_whatever_their_case(string query)
+    {
+        foreach (var values in new string[]?[] { null, ["api"], ["api", "web"] })
+        {
+            var parsed = TqlParser.ParseAggregate(query, variables: Vars(("env", values)));
+            Assert.IsAssignableFrom<GroupKey>(parsed.OrderBy[0].Key);
+            if (values is null)
+            {
+                Assert.Contains("{{env}}", parsed.GroupBy[0].ToString(), StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("sum(if @Service = {{v}} then 1 else 0), sum(if @Service = {{V}} then 1 else 0)")]
+    [InlineData("sum(if @Service in {{v}} then 1 else 0), sum(if @Service in {{V}} then 1 else 0)")]
+    public void The_same_if_in_another_case_is_listed_twice_with_and_without_values(string columns)
+    {
+        foreach (var values in new string[]?[] { null, ["api"] })
+        {
+            var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate($"select {columns}", variables: Vars(("v", values))));
+            Assert.EndsWith("is listed twice.", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    // A comparison left out still nests as it does with a value.
+    [Fact]
+    public void An_if_left_out_nests_as_with_a_value()
+    {
+        var sum = "a" + string.Concat(Enumerable.Repeat(" + a", TqlParser.MaxDepth));
+        var query = $"select count(*) where (if {sum} = {{{{v}}}} then 1 else 0) = 1";
+        foreach (var values in new string[]?[] { null, ["1"] })
+        {
+            var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", values))));
+            Assert.StartsWith("Expression is nested too deeply", error.Message, StringComparison.Ordinal);
+        }
+
+        // One level less parses either way.
+        var shorter = query.Replace(sum, sum[4..], StringComparison.Ordinal);
+        _ = TqlParser.ParseAggregate(shorter, variables: Vars(("v", null)));
+        _ = TqlParser.ParseAggregate(shorter, variables: Vars(("v", ["1"])));
+    }
+
+    [Fact]
+    public void An_order_by_key_naming_other_variables_than_the_group_key_says_so()
+    {
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(
+            "select count(*) group by if @Service = {{v}} then 'a' else 'b' order by if @Service = {{w}} then 'a' else 'b'",
+            variables: Vars(("v", null), ("w", null))));
+        Assert.Equal(
+            "order by if (@Service = {{w}}) then 'a' else 'b' names other variables than the group key if (@Service = {{v}}) then 'a' else 'b'; order by the group key as written in group by, with the same variables.",
+            error.Message);
     }
 
     [Theory]

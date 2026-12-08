@@ -90,6 +90,33 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.False(result.TryGetProperty("query", out var echoed) && echoed.ValueKind != JsonValueKind.Null);
     }
 
+    // Two ifs whose conditions are partly on All, on different variables: two columns (or group keys), each the rest of
+    // its condition. Not echoed: as run, they are the same if twice.
+    [Theory]
+    [InlineData("select count(*), sum(if @Service = {{v}} and @Level = 'Error' then 1 else 0), sum(if @Level = 'Error' and @Service = {{w}} then 1 else 0)", "[[5,2,2]]")]
+    [InlineData("select count(*) group by if @Service = {{v}} and @Level = 'Error' then 'a' else 'b', if @Service = {{w}} or @Level = 'Error' then 'a' else 'b' order by count(*)", """[["a","a",2],["b","b",3]]""")]
+    public async Task All_keeps_partly_left_out_ifs_apart(string query, string rows)
+    {
+        var result = await VariableQueryAsync(new { query, variables = new Dictionary<string, string[]?> { ["v"] = null, ["w"] = null } });
+        Assert.Equal(rows, result.GetProperty("rows").GetRawText());
+        Assert.False(result.TryGetProperty("query", out var echoed) && echoed.ValueKind != JsonValueKind.Null);
+    }
+
+    // One if whose condition is partly on All: echoed as it runs (the rest of its condition), giving the same rows; its
+    // column is named as written, with the variable, so only the echo's column name differs.
+    [Fact]
+    public async Task A_partly_left_out_if_opens_as_it_runs()
+    {
+        const string Key = "if @Service = {{v}} and @Level = 'Error' then 'a' else 'b'";
+        var bound = await VariableQueryAsync(new { query = $"select count(*) group by {Key} order by {Key}", variables = new Dictionary<string, string[]?> { ["v"] = null } });
+        Assert.Equal("if ((@Service = {{v}}) and (@Level = 'Error')) then 'a' else 'b'", bound.GetProperty("columns")[0].GetProperty("name").GetString());
+        Assert.Equal("""[["a",2],["b",3]]""", bound.GetProperty("rows").GetRawText());
+
+        var text = bound.GetProperty("query").GetString();
+        Assert.Equal("select count(*) group by if (@Level = 'Error') then 'a' else 'b' order by if (@Level = 'Error') then 'a' else 'b'", text);
+        Assert.Equal(bound.GetProperty("rows").GetRawText(), (await VariableQueryAsync(new { query = text })).GetProperty("rows").GetRawText());
+    }
+
     [Theory]
     [InlineData("Status", "=", "500", "[[2]]")]
     [InlineData("Status", "!=", "500", "[[3]]")]
