@@ -559,6 +559,12 @@ export const aggregateQuery = ({
 export const maxVariableOptions = 100
 
 /**
+ * Longest value a query is given: a text variable's or an ad-hoc filter's (the server's `QueryVariables.MaxValueLength`;
+ * a variable's saved options and defaults are shorter, `DashboardVariable.MaxValueLength`).
+ */
+export const maxValueLength = 1000
+
+/**
  * The values a dashboard's query variable offers: its query's first column (text as is, other values as JSON), in row
  * order, without repeats or nulls, at most `maxVariableOptions`. `variables`: the values of the variables before it.
  */

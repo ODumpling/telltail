@@ -184,9 +184,10 @@ export type VariableState = {
 
 /**
  * Each variable's value: from the URL's `vars`, else its default. A query variable's values load in order, each query
- * run with the values of the variables before it that it names, so choosing one reloads those after it.
+ * run with the values of the variables before it that it names, so choosing one reloads those after it. With
+ * `refreshMs` (the dashboard's auto-refresh) they reload that often too, as the panels do, so new values show up.
  */
-export function useDashboardVariables(variables: DashboardVariable[], vars: VarsParam | undefined, range: TimeRange) {
+export function useDashboardVariables(variables: DashboardVariable[], vars: VarsParam | undefined, range: TimeRange, refreshMs?: number) {
   const queryClient = useQueryClient()
   const configs = []
   const states: VariableState[] = []
@@ -200,12 +201,14 @@ export function useDashboardVariables(variables: DashboardVariable[], vars: Vars
         // Only what it notifies on: this hook reads the cache below, not the results.
         const config = {
           ...variableOptionsQuery({ query: variable.query, range, variables: values }),
+          refetchInterval: refreshMs ?? (false as const),
           notifyOnChangeProps: ['data', 'error'] as ('data' | 'error')[],
         }
         configs.push(config)
         const state = queryClient.getQueryState(config.queryKey)
-        // A failed query offers nothing to pick: the default, else All, so the panels still run.
-        if (state?.status === 'error') {
+        // A failed query offers nothing to pick: the default, else All, so the panels still run. A failed reload (auto-refresh)
+        // keeps the values it had, so the panels don't switch values over a passing error.
+        if (state?.status === 'error' && state.data === undefined) {
           error = state.error
           options = []
         } else options = state?.data

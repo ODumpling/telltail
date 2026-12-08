@@ -10,6 +10,7 @@ import {
   filterOperators,
   filterText,
   maxFilters,
+  maxValueLength,
   maxVariables,
   type AdHocFilter,
   type FilterOperator,
@@ -95,6 +96,7 @@ function TextControl({ id, value, onCommit }: { id: string; value: string; onCom
       id={id}
       className="h-8 w-48"
       value={text}
+      maxLength={maxValueLength}
       placeholder="All"
       autoComplete="off"
       onChange={(e) => setText(e.target.value)}
@@ -301,7 +303,7 @@ function AddFilterForm({ onAdd }: { onAdd: (filter: AdHocFilter) => void }) {
         <Label htmlFor={`${id}-value`} className="text-xs">
           Value
         </Label>
-        <Input id={`${id}-value`} value={value} autoComplete="off" onChange={(e) => setValue(e.target.value)} />
+        <Input id={`${id}-value`} value={value} maxLength={maxValueLength} autoComplete="off" onChange={(e) => setValue(e.target.value)} />
         <p className="text-xs text-muted-foreground">Compared as written: numbers match numbers and text.</p>
       </div>
       <Button type="submit" size="sm" className="self-start">

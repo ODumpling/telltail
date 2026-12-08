@@ -28,7 +28,8 @@ public static class QueryEndpoints
     /// for, bound as literals (<see cref="QueryVariables"/>); without them a <c>{{name}}</c> is an error. <c>filters</c>
     /// (a dashboard's ad-hoc filters: property, operator, value) are ANDed with the query's <c>where</c>, the value bound
     /// as a variable's (<see cref="TqlParser.ParseFilterCondition"/>). With either, the result's <c>query</c> is the query
-    /// as run, printed back as TQL (without the signals).
+    /// as run, printed back as TQL (without the signals), to open it elsewhere: left out when that is longer than a query
+    /// can be (<see cref="TqlParser.MaxLength"/>), so it couldn't be opened, or (as a safety net) doesn't parse again.
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
@@ -75,7 +76,7 @@ public static class QueryEndpoints
         }
 
         // The query as run, for opening it elsewhere: only when something was bound into it.
-        var resolved = variables is not null || request.Filters is { Count: > 0 } ? query.ToString() : null;
+        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToString(), text => TqlParser.ParseAggregate(text, computed)) : null;
 
         if (limits.Value.CheckRange(request.From, request.To, time) is { } tooWide)
         {
@@ -105,6 +106,26 @@ public static class QueryEndpoints
             },
             cancellationToken);
         return TypedResults.Ok(result with { Query = resolved });
+    }
+
+    // The query as run, printed back, if it can be opened elsewhere (Events, the metrics explorer): no longer than a query
+    // can be, and parsing again (as it always should); else null, and the dashboard offers no link.
+    private static string? Openable(string text, Action<string> parse)
+    {
+        if (text.Length > TqlParser.MaxLength)
+        {
+            return null;
+        }
+
+        try
+        {
+            parse(text);
+            return text;
+        }
+        catch (TqlException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Most ad-hoc filters one query takes.</summary>
@@ -167,7 +188,7 @@ public static class QueryEndpoints
 
             var limit = limits.CapRows(request.Limit ?? MetricAggregation.DefaultLimit);
             var result = await metrics.RunAsync(query, request.From, request.To, time.GetUtcNow(), limit, cancellationToken);
-            return TypedResults.Ok(variables is null ? result : result with { Query = query.ToString() });
+            return TypedResults.Ok(variables is null ? result : result with { Query = Openable(query.ToString(), text => TqlParser.ParseMetric(text)) });
         }
         catch (TqlException ex)
         {

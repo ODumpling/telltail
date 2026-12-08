@@ -174,7 +174,7 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
   const signals = useMemo(() => selectSignals(selectedIds, signalList, { keepUnknown: true }), [selectedIds, signalList])
   const signalsReady = selectedIds.length === 0 || !signalsPending
   const variables = dashboard.variables ?? []
-  const { states: variableStates, resolved } = useDashboardVariables(variables, search.vars, range)
+  const { states: variableStates, resolved } = useDashboardVariables(variables, search.vars, range, refreshMs)
   const filters = useMemo(() => toFilters(search.filters), [search.filters])
 
   const applyRange = (next: TimeRange) =>
@@ -291,14 +291,26 @@ function PanelView({
   const height = panel.height * rowHeight + (panel.height - 1) * rowGap - chartChrome
   // A metric panel opens in the metrics explorer (signals don't apply to it), any other in Events.
   const metric = isMetricQuery(panel.query)
-  // As run: with variables or filters, the server prints the query back with their values written in.
-  const query = data?.query ?? panel.query
-  const events = metric
-    ? ({ to: '/metrics', search: { query, range: range.range, from: range.from, to: range.to } } as const)
-    : ({
-        to: '/events',
-        search: { filter: query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
-      } as const)
+  // As run: with variables or filters, the server prints the query back with their values written in. Until then (and
+  // when it couldn't: a failed query, or one too long to open with its values written in) there is nothing to open, as
+  // Events and the metrics explorer refuse {{name}}.
+  const bound = variables !== undefined || (!metric && filters.length > 0)
+  const query = bound ? data?.query : panel.query
+  const events =
+    query === undefined
+      ? undefined
+      : metric
+        ? ({ to: '/metrics', search: { query, range: range.range, from: range.from, to: range.to } } as const)
+        : ({
+            to: '/events',
+            search: { filter: query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
+          } as const)
+  const target = metric ? 'Metrics' : 'Events'
+  const unopenable = isPending
+    ? `Opens in ${target} once the query has run`
+    : error
+      ? `Can’t open in ${target}: the query failed`
+      : `Can’t open in ${target}: with the values written in, the query is too long`
   const navigate = useNavigate()
   const router = useRouter()
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.
@@ -309,7 +321,7 @@ function PanelView({
 
   // Enter on the focused result opens it too (the title link is the other keyboard route).
   function openFromKeyboard(event: KeyboardEvent) {
-    if (event.key !== 'Enter' || event.target !== event.currentTarget) return
+    if (!events || event.key !== 'Enter' || event.target !== event.currentTarget) return
     event.preventDefault()
     if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
     else void navigate(events)
@@ -317,6 +329,7 @@ function PanelView({
 
   function openEvents(event: MouseEvent) {
     const start = down.current
+    if (!events) return
     if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return
     // Not when selecting text to copy, or clicking something interactive of its own (the chart legend toggles a series).
     if (window.getSelection()?.type === 'Range' || (event.target as Element).closest('a, button, input, select, textarea, .u-legend')) return
@@ -328,14 +341,16 @@ function PanelView({
     <section aria-label={panel.title} style={panelStyle(panel)} className={`${panelClass} overflow-hidden`}>
       <div className="flex items-center justify-between gap-2">
         <h2 className="min-w-0 truncate text-sm font-medium">
-          <Link
-            {...events}
-            className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline"
-            title={`Open in ${metric ? 'Metrics' : 'Events'}: ${query}`}
-          >
-            <span className="truncate">{panel.title}</span>
-            <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
-          </Link>
+          {events ? (
+            <Link {...events} className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline" title={`Open in ${target}: ${query}`}>
+              <span className="truncate">{panel.title}</span>
+              <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
+            </Link>
+          ) : (
+            <span className="block truncate" title={unopenable}>
+              {panel.title}
+            </span>
+          )}
         </h2>
         {/* Only while the panel shows the result it would save (a failed refresh keeps the old data). */}
         {data && !error && data.rows.length > 0 && (
@@ -354,13 +369,13 @@ function PanelView({
         tabIndex={0}
         aria-label={`${panel.title} (${visualizationLabels[panel.visualization].toLowerCase()})`}
         aria-describedby={`${summaryId} ${hintId}`}
-        className="-m-1 flex min-h-0 flex-1 cursor-pointer flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        className={`-m-1 flex min-h-0 flex-1 ${events ? 'cursor-pointer ' : ''}flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50`}
         onMouseDown={(e) => (down.current = { x: e.clientX, y: e.clientY })}
         onClick={openEvents}
         onKeyDown={openFromKeyboard}
       >
         <span id={hintId} className="sr-only">
-          Press Enter to open in {metric ? 'Metrics' : 'Events'}.
+          {events ? `Press Enter to open in ${target}.` : `${unopenable}.`}
         </span>
         {isPending ? (
           <p id={summaryId} className="text-sm text-muted-foreground">

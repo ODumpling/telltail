@@ -48,15 +48,84 @@ public sealed class VariableTests
     [InlineData("@Service = {{service}}", null)]
     [InlineData("@Service in {{service}} and @Level = 'Error'", "(@Level = 'Error')")]
     [InlineData("@Level = 'Error' and @Service not in {{service}}", "(@Level = 'Error')")]
-    [InlineData("@Service = {{service}} or @Level = 'Error'", null)]
-    [InlineData("(@Service = {{service}} and Elapsed > {{service}}) or @Level = 'Error'", null)]
+    [InlineData("@Service = {{service}} or @Level = 'Error'", "(@Level = 'Error')")]
+    [InlineData("(@Service = {{service}} and Elapsed > {{service}}) or @Level = 'Error'", "(@Level = 'Error')")]
     [InlineData("not (@Service = {{service}}) or @Level = 'Error'", "(@Level = 'Error')")]
-    [InlineData("not (@Service = {{service}})", "(1 = 0)")]
+    [InlineData("not (@Service = {{service}})", null)]
+    [InlineData("not not (@Service = {{service}})", null)]
+    [InlineData("@Service != {{service}}", null)]
+    [InlineData("not (@Service = {{service}} or @Level = 'Error')", "(not (@Level = 'Error'))")]
+    [InlineData("@Service != {{service}} and not @Level = 'Error'", "(not (@Level = 'Error'))")]
+    [InlineData("not (@Service = {{service}} and @Level = 'Error')", "(not (@Level = 'Error'))")]
+    [InlineData("@Service != {{service}} or not @Level = 'Error'", "(not (@Level = 'Error'))")]
     [InlineData("@Message ci_contains {{service}} and has(Elapsed)", "has(Elapsed)")]
+    [InlineData("Tags[?] = {{service}} and Tags[?] in {{service}}", null)]
     public void All_leaves_the_comparison_out(string condition, string? expected)
     {
         Assert.Equal(expected, Where($"select count(*) where {condition}", Vars(("service", null))));
         Assert.Equal(expected, Where($"select count(*) where {condition}", Vars(("service", []))));
+    }
+
+    // Each shape with v set to All, printed back: it parses again without variables, to the same query.
+    [Theory]
+    [InlineData("select count(*) where not (@Service = {{v}})", "select count(*)")]
+    [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", "select sum(Elapsed + 0)")]
+    [InlineData("select sum(if @Service = {{v}} and @Level = 'Error' then 1 else 0)", "select sum(if (@Level = 'Error') then 1 else 0)")]
+    [InlineData("select sum(if not (@Service = {{v}}) then Elapsed else 0)", "select sum(Elapsed + 0)")]
+    [InlineData("select count(*) where (if @Service = {{v}} then Elapsed else 0) > 5", "select count(*) where ((Elapsed + 0) > 5)")]
+    [InlineData("select count(*) where (if @Service = {{v}} then @EventType else 0) > 5", "select count(*) where (@EventType > 5)")]
+    [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'other'", "select count(*) group by @Service")]
+    [InlineData("select count(*) group by if Name = {{v}} then Name else 'other'", "select count(*) group by substring(Name, 0)")]
+    [InlineData("select count(*) group by @Service order by sum(if @Service = {{v}} then Elapsed else 0) desc", "select count(*) group by @Service order by sum(Elapsed + 0) desc")]
+    [InlineData("select count(*) group by @Service having count(*) > 1 and not (@Service = {{v}})", "select count(*) group by @Service having (count(*) > 1)")]
+    [InlineData("select max(Elapsed * (if @Service = {{v}} then 2 else 1))", "select max(Elapsed * 2)")]
+    public void All_prints_a_query_that_parses_again(string query, string expected)
+    {
+        var printed = TqlParser.ParseAggregate(query, variables: Vars(("v", null))).ToString();
+        Assert.Equal(expected, printed);
+        Assert.Equal(expected, TqlParser.ParseAggregate(printed).ToString());
+    }
+
+    // An if left with no condition is its then value; where TQL doesn't take that value on its own, the error says why.
+    [Theory]
+    [InlineData("select sum(if @Service = {{v}} then 1 else 0)", "sum() takes a property or an expression")]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b'", "Group by time(...)")]
+    [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) > 5", "Compare a property with a value")]
+    public void All_refuses_an_if_that_leaves_a_lone_value(string query, string message)
+    {
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", null))));
+        Assert.StartsWith("{{v}} is All (no filter), so the comparison on it is left out and this if is always its then value: " + message, error.Message, StringComparison.Ordinal);
+
+        // With a value it runs.
+        _ = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"])));
+    }
+
+    [Fact]
+    public void Many_values_print_shallow()
+    {
+        string[] values = [.. Enumerable.Range(0, QueryVariables.MaxValues).Select(i => $"v{i}")];
+        var printed = TqlParser.ParseAggregate("select count(*) where @Message ci_contains {{v}}", variables: Vars(("v", values))).ToString();
+        Assert.Equal(printed, TqlParser.ParseAggregate(printed).ToString());
+    }
+
+    [Fact]
+    public void Variables_add_a_bounded_amount()
+    {
+        // 254 uses of a variable holding 100 values of 1000 characters, in a query of 4082: refused at once.
+        var query = "select count(*) where " + string.Join(" or ", Enumerable.Repeat("x like {{v}}", 254));
+        Assert.Equal(4082, query.Length);
+        string[] values = [.. Enumerable.Range(0, 100).Select(i => new string((char)('a' + (i % 26)), 1000))];
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", values))));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), watch.Elapsed.ToString());
+        Assert.StartsWith($"The variables' values make this query too large: they can add at most {QueryVariables.MaxBoundValues} values and {QueryVariables.MaxBoundLength} characters", error.Message, StringComparison.Ordinal);
+
+        // Values count each time they are used: 100 short values in five places fit, a 1000-value total doesn't.
+        string[] short100 = [.. Enumerable.Range(0, 100).Select(i => $"value-{i}")];
+        _ = TqlParser.ParseAggregate("select count(*) where " + string.Join(" or ", Enumerable.Repeat("@Service in {{v}}", 5)), variables: Vars(("v", short100)));
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(
+            "select count(*) where " + string.Join(" or ", Enumerable.Repeat("StatusCode in {{v}}", 6)),
+            variables: Vars(("v", [.. Enumerable.Range(0, 100).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture))]))));
     }
 
     [Fact]
@@ -104,6 +173,8 @@ public sealed class VariableTests
     [InlineData("select count(*) where @Service = {{1x}}", "Write a variable as {{name}}, such as {{service}}: letters, digits and _, not starting with a digit.", 33, 6)]
     [InlineData("select count(*) where @Service = {{a-b}}", "Write a variable as {{name}}, such as {{service}}: letters, digits and _, not starting with a digit.", 33, 7)]
     [InlineData("select count(*) where @Service = {{v", "Write a variable as {{name}}, such as {{service}}: letters, digits and _, not starting with a digit.", 33, 2)]
+    [InlineData("select count(*) where @Service = {{\tv}}", "Only spaces can pad a variable's name inside the braces, not tabs or line breaks", 33, 6)]
+    [InlineData("select count(*) where @Service = {{v\n}}", "Only spaces can pad", 33, 6)]
     public void Errors_say_what_and_where(string query, string message, int start, int length)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", ["a", "b"]))));
@@ -172,14 +243,6 @@ public sealed class VariableTests
             Assert.Equal(expected.Sql, actual.Sql);
             Assert.Equal(expected.Parameters.Select(p => p.Value), actual.Parameters.Select(p => p.Value));
         }
-    }
-
-    [Fact]
-    public void A_constant_translates_with_parameters()
-    {
-        var where = TqlParser.ParseAggregate("select count(*) where not (@Service = {{v}})", variables: Vars(("v", null))).Where!;
-        var result = SqlTranslator.Translate(where, DuckDbDialect.Instance);
-        Assert.Equal([1.0, 0.0], result.Parameters.Select(p => p.Value));
     }
 
     [Theory]

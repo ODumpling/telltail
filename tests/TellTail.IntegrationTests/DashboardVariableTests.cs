@@ -230,6 +230,50 @@ public sealed class DashboardVariableTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Large_bindings_are_refused_quickly_and_long_queries_are_not_echoed()
+    {
+        var client = await SeedAsync();
+
+        // 254 uses of a variable holding 100 values of 1000 characters: refused before it is built, not run.
+        var probe = "select count(*) where " + string.Join(" or ", Enumerable.Repeat("x like {{v}}", 254));
+        var values = Enumerable.Range(0, 100).Select(i => new string((char)('a' + (i % 26)), 1000)).ToArray();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var refused = await RunAsync(client, new { query = probe, variables = new Dictionary<string, string[]?> { ["v"] = values } }, HttpStatusCode.BadRequest);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), watch.Elapsed.ToString());
+        Assert.StartsWith("The variables' values make this query too large", refused.GetProperty("errors").GetProperty("query")[0].GetString(), StringComparison.Ordinal);
+        Assert.True(refused.GetRawText().Length < 10_000);
+
+        // Within the limit but longer than a query can be with the values written in: it runs, without the query echoed
+        // (the dashboard offers no link to it).
+        var long10 = Enumerable.Range(0, 10).Select(i => new string((char)('a' + i), 1000)).ToArray();
+        var result = await RunAsync(client, new { query = "select count(*) where app in {{app}}", variables = new Dictionary<string, string[]?> { ["app"] = long10 } });
+        Assert.Equal(0, Count(result));
+        Assert.False(result.TryGetProperty("query", out var echoed) && echoed.ValueKind != JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task A_panel_query_that_All_leaves_without_a_value_is_refused_when_saved()
+    {
+        var client = _server.CreateAuthenticatedClient();
+        var response = await client.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Counts",
+                timeRange = "1h",
+                variables = new[] { new { name = "app", kind = "text" } },
+                panels = new[] { Panel("Chosen", "select sum(if app = {{app}} then 1 else 0)") },
+            },
+            Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.StartsWith(
+            "{{app}} is All (no filter), so the comparison on it is left out and this if is always its then value",
+            problem.GetProperty("errors").GetProperty("panels[0].query")[0].GetString(),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Viewers_run_panel_queries_with_variables()
     {
         await SeedAsync();

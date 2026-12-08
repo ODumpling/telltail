@@ -20,8 +20,19 @@ namespace TellTail.Query;
 /// </para>
 /// <para>
 /// <b>All</b> (a variable with no value: null, or an empty list): every comparison on it is left out of the query, as
-/// if it were true, so <c>@Service = {{service}} and @Level = 'Error'</c> is <c>@Level = 'Error'</c>. Under <c>not</c> a
-/// left-out comparison is still true, so <c>not (@Service = {{service}})</c> matches nothing.
+/// if it weren't written, so <c>@Service = {{service}} and @Level = 'Error'</c> is <c>@Level = 'Error'</c>, and so is
+/// <c>@Service = {{service}} or @Level = 'Error'</c>. All is no filter whatever the operator, under <c>not</c> too:
+/// <c>not (@Service = {{service}})</c> and <c>@Service != {{service}}</c> are both left out (so <c>not (a or b)</c> and
+/// <c>not a and not b</c> stay the same). A <c>where</c> or <c>having</c> left with nothing has none. An
+/// <c>if ... then ... else</c> whose condition is left with nothing is its then value, read as the <c>if</c>'s type
+/// (<c>if @Service = {{service}} then Elapsed else 0</c> is <c>Elapsed + 0</c>, a number); where that is a value TQL
+/// doesn't take on its own (<c>sum(1)</c>, <c>group by 'a'</c>) the query is refused. So the query, printed back, never
+/// holds what TQL can't parse.
+/// </para>
+/// <para>
+/// Size: variables add at most <see cref="MaxBoundValues"/> values and <see cref="MaxBoundLength"/> characters to one
+/// query, counting each value every time the query uses its variable (and, where a value repeats the other side, as
+/// with <c>like</c>, <c>ci_contains</c> and <c>matches</c>, that side again for each value).
 /// </para>
 /// Variables are only for dashboard panel queries (and the queries that list a variable's values): elsewhere (searches,
 /// alerts, signals, live tail) a <c>{{name}}</c> is an error, so they never reach <c>EventPredicate</c>.
@@ -34,8 +45,25 @@ public sealed class QueryVariables
     /// <summary>Most values one variable holds when a query runs (twice this many literals at most, for number-like values).</summary>
     public const int MaxValues = 100;
 
-    /// <summary>Longest value.</summary>
+    /// <summary>
+    /// Longest value a query is given (as run; a dashboard's saved options and defaults are shorter, at most
+    /// <c>DashboardVariable.MaxValueLength</c>, while a text box takes this many).
+    /// </summary>
     public const int MaxValueLength = 1000;
+
+    /// <summary>
+    /// Most values (literals) variables add to one query: each value each time the query uses its variable, a value that
+    /// also compares as a number or boolean twice. Four times the longest <c>in</c> list.
+    /// </summary>
+    public const int MaxBoundValues = TqlParser.MaxListLength * 4;
+
+    /// <summary>
+    /// Most characters variables add to one query: each value's, each time the query uses its variable, and the other
+    /// side's again for each value where a value repeats it (<c>like</c>, <c>ci_contains</c>, <c>matches</c>). Eight times
+    /// the longest query: the parameters and SQL stay well within what a store takes (a ClickHouse request's URL and
+    /// <c>max_query_size</c>).
+    /// </summary>
+    public const int MaxBoundLength = TqlParser.MaxLength * 8;
 
     /// <summary>Most variables one query is given.</summary>
     public const int MaxVariables = 20;

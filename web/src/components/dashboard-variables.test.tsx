@@ -6,7 +6,7 @@ import { setEditorText } from '@/test/editor'
 import type { AggregateResult, Dashboard, DashboardVariable, Role } from '@/lib/api'
 import { parseFiltersParam, parseVarsParam } from '@/lib/dashboard-variables'
 
-type Handler = (init: RequestInit | undefined) => Response
+type Handler = (init: RequestInit | undefined) => Response | Promise<Response>
 
 type QueryBody = {
   query: string
@@ -136,6 +136,7 @@ describe('Dashboard variables', () => {
 
     // Typed text, however it reads, is a value.
     const code = within(controls).getByLabelText('Status code')
+    expect(code).toHaveAttribute('maxLength', '1000')
     await actor.type(code, "500' or 1=1 --{Enter}")
     await waitFor(() => expect(bodies(fetchMock, panelQuery).at(-1)?.variables).toMatchObject({ code: ["500' or 1=1 --"] }))
     expect(bodies(fetchMock, panelQuery).every((b) => b.query === panelQuery)).toBe(true)
@@ -155,6 +156,36 @@ describe('Dashboard variables', () => {
     await actor.click(screen.getByRole('link', { name: 'By service' }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toMatchObject({ filter: resolved(body), range: '1h' })
+  })
+
+  it('offers no Events link for a panel with variables until its query has run, nor when the server can’t print it back', async () => {
+    let release: (() => void) | undefined
+    const ran = new Promise<void>((resolve) => (release = resolve))
+    stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard()),
+      'POST /api/query': async (init) => {
+        const body = JSON.parse(String(init?.body)) as QueryBody
+        if (body.query !== panelQuery) return Response.json(body.query.includes('avg') || body.query.startsWith('metric') ? total : services)
+        await ran
+        // Too long to open with its values written in: the server leaves the query out.
+        return Response.json(services)
+      },
+    })
+
+    renderApp('/dashboards/7')
+    const title = await screen.findByText('By service', { selector: 'h2 span' })
+    expect(screen.queryByRole('link', { name: 'By service' })).not.toBeInTheDocument()
+    expect(title).toHaveAttribute('title', 'Opens in Events once the query has run')
+    // A panel without variables links to its own query at once.
+    expect(await screen.findByRole('link', { name: 'Latency' })).toBeInTheDocument()
+
+    release?.()
+    await screen.findByRole('table', { name: 'By service' })
+    expect(screen.queryByRole('link', { name: 'By service' })).not.toBeInTheDocument()
+    expect(screen.getByText('By service', { selector: 'h2 span' })).toHaveAttribute(
+      'title',
+      'Can’t open in Events: with the values written in, the query is too long',
+    )
   })
 
   it('narrows event panels by ad-hoc filters kept in the URL, not metric panels', async () => {

@@ -221,7 +221,14 @@ internal sealed class TqlLexer(string text)
         {
             // Up to the closing braces, if there are any, else the opening ones.
             var close = text.IndexOf("}}", start, StringComparison.Ordinal);
-            throw new TqlException(Hint, close < 0 ? new TextSpan(start, 2) : new TextSpan(start, close + 2 - start));
+            var span = close < 0 ? new TextSpan(start, 2) : new TextSpan(start, close + 2 - start);
+
+            // Only spaces pad the name: a tab or line break right inside the braces says so.
+            throw new TqlException(
+                Peek(0) is var next && char.IsWhiteSpace(next) && next != ' '
+                    ? "Only spaces can pad a variable's name inside the braces, not tabs or line breaks: write {{name}} or {{ name }}."
+                    : Hint,
+                span);
         }
 
         _position += 2;

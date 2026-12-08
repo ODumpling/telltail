@@ -1,0 +1,93 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Dashboard variables and ad-hoc filters through <c>POST /api/query</c>: a value that reads as a number matches the
+/// number and the text, and every query as run (All leaving comparisons out, an if folded) is printed back as a query
+/// that parses again without variables and gives the same result.
+/// </summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    // Status 500 as a number and as text; "slow" and "404x" are text where numbers are elsewhere.
+    private static readonly Batch[] VariableData =
+    [
+        """
+        [
+          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "a", "Elapsed": 100, "Status": 500 },
+          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "b", "Elapsed": 300, "Status": "500" },
+          { "timestamp": "2026-12-03T10:03:00Z", "service": "web", "message": "c", "Elapsed": "slow", "Status": 200 }
+        ]
+        """,
+        """
+        [
+          { "timestamp": "2026-12-03T11:00:00Z", "service": "web", "level": "Error", "message": "d", "Elapsed": 50, "Status": 404 },
+          { "timestamp": "2026-12-03T11:30:00Z", "message": "e", "Elapsed": 20, "Status": "404x" }
+        ]
+        """,
+    ];
+
+    [Theory]
+    // v set to All (null): the comparisons on it are left out, whatever the operator, under not too.
+    [InlineData("select count(*) where not (@Service = {{v}})", null, "select count(*)", "[[5]]")]
+    [InlineData("select count(*) where @Service != {{v}} and @Level = 'Error'", null, "select count(*) where (@Level = 'Error')", "[[2]]")]
+    [InlineData("select count(*) where not (@Service = {{v}} or @Level = 'Error')", null, "select count(*) where (not (@Level = 'Error'))", "[[3]]")]
+    [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", null, "select sum(Elapsed + 0)", "[[470]]")]
+    [InlineData("select count(*) where (if @Service = {{v}} then Elapsed else 0) > 60", null, "select count(*) where ((Elapsed + 0) > 60)", "[[2]]")]
+    [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'other'", null, "select count(*) group by @Service", null)]
+    [InlineData("select count(*) group by if @Service = {{v}} then Elapsed else 0", null, "select count(*) group by Elapsed + 0", null)]
+    // With a value.
+    [InlineData("select sum(if @Service = {{v}} then Elapsed else 0)", "api", "select sum(if (@Service = 'api') then Elapsed else 0)", "[[400]]")]
+    [InlineData("select count(*) where not (@Service = {{v}} or @Level = 'Error')", "api", null, "[[2]]")]
+    [InlineData("select count(*) where @Service != {{v}}", "api", null, "[[3]]")]
+    // A value that reads as a number matches the number and the text; a text one only text.
+    [InlineData("select count(*) where Status = {{v}}", "500", "select count(*) where (Status in [500, '500'])", "[[2]]")]
+    [InlineData("select count(*) where Status in {{v}}", "404x", "select count(*) where (Status in ['404x'])", "[[1]]")]
+    [InlineData("select count(*) where Status != {{v}}", "500", null, "[[3]]")]
+    [InlineData("select count(*) where Status >= {{v}}", "404", "select count(*) where (Status >= 404)", "[[2]]")]
+    public async Task Variables_run_as_their_printed_query(string query, string? value, string? printed, string? rows)
+    {
+        var variables = new Dictionary<string, string[]?> { ["v"] = value is null ? null : [value] };
+        var bound = await VariableQueryAsync(new { query, variables });
+        var text = bound.GetProperty("query").GetString()!;
+        if (printed is not null)
+        {
+            Assert.Equal(printed, text);
+        }
+
+        if (rows is not null)
+        {
+            Assert.Equal(rows, bound.GetProperty("rows").GetRawText());
+        }
+
+        // The query as run, without variables: the same result.
+        Assert.DoesNotContain("{{", text, StringComparison.Ordinal);
+        var written = await VariableQueryAsync(new { query = text });
+        Assert.Equal(bound.GetProperty("columns").GetRawText(), written.GetProperty("columns").GetRawText());
+        Assert.Equal(bound.GetProperty("rows").GetRawText(), written.GetProperty("rows").GetRawText());
+    }
+
+    [Theory]
+    [InlineData("Status", "=", "500", "[[2]]")]
+    [InlineData("Status", "!=", "500", "[[3]]")]
+    [InlineData("Status", ">", "300", "[[2]]")]
+    [InlineData("Elapsed", "=", "slow", "[[1]]")]
+    public async Task Ad_hoc_filters_match_numbers_and_text(string property, string op, string value, string rows)
+    {
+        var result = await VariableQueryAsync(new { query = "select count(*)", filters = new[] { new { property, @operator = op, value } } });
+        Assert.Equal(rows, result.GetProperty("rows").GetRawText());
+
+        var written = await VariableQueryAsync(new { query = result.GetProperty("query").GetString() });
+        Assert.Equal(rows, written.GetProperty("rows").GetRawText());
+    }
+
+    private async Task<JsonElement> VariableQueryAsync(object body)
+    {
+        var data = await Backend.DatasetAsync("variables", VariableData);
+        var response = await data.Client.PostAsJsonAsync("/api/query", body, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
+        return await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+    }
+}

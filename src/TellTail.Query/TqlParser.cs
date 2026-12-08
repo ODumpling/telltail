@@ -66,8 +66,11 @@ public static partial class TqlParser
     /// used (a <c>{{name}}</c> is then an error).
     /// </param>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static AggregateQuery ParseAggregate(string text, ComputedFields? computed = null, QueryVariables? variables = null) =>
-        new Parser(CheckLength(text), TqlTarget.Events, computed, variables: variables).ParseSelect();
+    public static AggregateQuery ParseAggregate(string text, ComputedFields? computed = null, QueryVariables? variables = null)
+    {
+        var parser = new Parser(CheckLength(text), TqlTarget.Events, computed, variables: variables);
+        return parser.Explained(parser.ParseSelect);
+    }
 
     /// <summary>
     /// Parses a metric query: <c>metric function(name[, percentile]) [where ...] [group by ...]</c>, its <c>where</c> a
@@ -75,8 +78,11 @@ public static partial class TqlParser
     /// </summary>
     /// <param name="variables">The dashboard variables the query can name (<c>{{name}}</c>); null where none can be used.</param>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static MetricQuery ParseMetric(string text, QueryVariables? variables = null) =>
-        new Parser(CheckLength(text), TqlTarget.Metrics, null, variables: variables).ParseMetric();
+    public static MetricQuery ParseMetric(string text, QueryVariables? variables = null)
+    {
+        var parser = new Parser(CheckLength(text), TqlTarget.Metrics, null, variables: variables);
+        return parser.Explained(parser.ParseMetric);
+    }
 
     /// <summary>The operators of an ad-hoc filter (<see cref="ParseFilterCondition"/>), as TQL writes them.</summary>
     public static readonly IReadOnlyList<string> FilterOperators = ["=", "!=", "<", "<=", ">", ">=", "like", "ci_contains", "matches"];
@@ -228,9 +234,18 @@ public static partial class TqlParser
     // definition, which can't name one; variables: the dashboard variables {{name}} can name (null: none can be used here).
     private sealed class Parser(string text, TqlTarget target, ComputedFields? computed, bool definition = false, QueryVariables? variables = null)
     {
-        // Comparisons on a variable set to All (true), and what folding them under not made false, by reference: 1 = 1
-        // and 1 = 0 (which can't be written in TQL), folded away by Fold where an and, or or not holds them.
-        private readonly Dictionary<Predicate, bool> _constants = new(ReferenceEqualityComparer.Instance);
+        // Comparisons on a variable set to All, left out of the query (by reference, with the variable's name): the and,
+        // or, not and if that hold one are built without it (Leave), and a where or having that is nothing else has none
+        // (Kept). Each is 1 = 1, which can't be written in TQL, so one that stayed would never parse again.
+        private readonly Dictionary<Predicate, string> _left = new(ReferenceEqualityComparer.Instance);
+
+        // Each if that leaving out its condition made its then branch: where it is, and the variable left out.
+        private readonly List<(TextSpan Span, string Name)> _foldedIfs = [];
+
+        // What variables have added to the query: values (literals) and characters (QueryVariables.MaxBoundValues and
+        // MaxBoundLength).
+        private int _boundValues;
+        private int _boundLength;
 
         private const int OrPrecedence = 1;
         private const int AndPrecedence = 2;
@@ -377,7 +392,7 @@ public static partial class TqlParser
                     throw new TqlException("Query ends too early; expected a condition after where.", _current.Span);
                 }
 
-                where = Fold(RequirePredicate(ParseExpression(0)));
+                where = Kept(RequirePredicate(ParseExpression(0)));
             }
 
             var groupBy = new List<GroupKey>();
@@ -439,7 +454,7 @@ public static partial class TqlParser
 
                 having = condition is Predicate or StringLiteral ? RequirePredicate(condition) : throw new TqlException(HavingHint, condition.Span);
                 RequireAggregates(having, "having");
-                having = Fold(having);
+                having = Kept(having);
                 next = ["and/or"];
             }
 
@@ -565,7 +580,7 @@ public static partial class TqlParser
                     throw new TqlException("Query ends too early; expected a condition after where.", _current.Span);
                 }
 
-                where = Fold(RequirePredicate(ParseExpression(0)));
+                where = Kept(RequirePredicate(ParseExpression(0)));
             }
 
             var groupBy = new List<GroupKey>();
@@ -743,7 +758,7 @@ public static partial class TqlParser
                 switch (n)
                 {
                     // A comparison on a variable set to All: it compared an aggregate, or would have been refused.
-                    case Predicate constant when _constants.ContainsKey(constant):
+                    case Predicate omitted when _left.ContainsKey(omitted):
                         found = true;
                         break;
                     case AggregateValue { Aggregate.Function: AggregateFunction.First or AggregateFunction.Last } value
@@ -1204,7 +1219,7 @@ public static partial class TqlParser
 
                     if (op.Kind == TokenKind.Not || IsWord(op, "in"))
                     {
-                        left = ParseInList(left, op) is var list && _constants.ContainsKey(list) ? list : Quantify(list);
+                        left = ParseInList(left, op) is var list && _left.ContainsKey(list) ? list : Quantify(list);
                         continue;
                     }
 
@@ -1224,8 +1239,11 @@ public static partial class TqlParser
                 var leftPredicate = RequirePredicate(left);
                 var right = RequirePredicate(ParseExpression(precedence));
                 var span = TextSpan.Between(leftPredicate.Span, right.Span);
-                left = op.Kind == TokenKind.And
-                    ? new AndPredicate(leftPredicate, right, span)
+
+                // A comparison left out (on a variable set to All) leaves the other side on its own.
+                left = _left.ContainsKey(leftPredicate) ? right
+                    : _left.ContainsKey(right) ? leftPredicate
+                    : op.Kind == TokenKind.And ? new AndPredicate(leftPredicate, right, span)
                     : new OrPredicate(leftPredicate, right, span);
             }
 
@@ -1246,7 +1264,9 @@ public static partial class TqlParser
                 case TokenKind.Not:
                     var operand = RequirePredicate(ParseExpression(NotPrecedence));
                     _depth--;
-                    return new NotPredicate(operand, TextSpan.Between(token.Span, operand.Span));
+
+                    // A comparison left out stays left out: All is no filter, under not too.
+                    return _left.ContainsKey(operand) ? operand : new NotPredicate(operand, TextSpan.Between(token.Span, operand.Span));
                 case TokenKind.LeftParen:
                     if (_current.Kind == TokenKind.RightParen)
                     {
@@ -1548,7 +1568,7 @@ public static partial class TqlParser
 
         // if condition then a else b; the caller has consumed if. Branches extend over arithmetic, so a comparison after
         // the else branch compares the whole if (if c then 1 else 2 > 1 is (if c then 1 else 2) > 1).
-        private Conditional ParseConditional(Token start)
+        private Operand ParseConditional(Token start)
         {
             var condition = RequirePredicate(ParseExpression(0));
             if (!IsWord(_current, "then"))
@@ -1577,7 +1597,24 @@ public static partial class TqlParser
                     TextSpan.Between(then.Span, otherwise.Span));
             }
 
-            return CheckDepth(new Conditional(condition, then, otherwise, TextSpan.Between(start.Span, otherwise.Span)));
+            var conditional = CheckDepth(new Conditional(condition, then, otherwise, TextSpan.Between(start.Span, otherwise.Span)));
+            return _left.TryGetValue(condition, out var name) ? Unconditional(conditional, name) : conditional;
+        }
+
+        // An if whose condition was only comparisons on a variable set to All (left out): it is always its then branch,
+        // read as the if's type (an attribute in if c then Elapsed else 0 as a number, Elapsed + 0), the whole if's span.
+        // Where that is a value TQL doesn't take (sum(1), group by 'a'), the error says why (Explained).
+        private Operand Unconditional(Conditional conditional, string name)
+        {
+            _foldedIfs.Add((conditional.Span, name));
+            var (type, span) = (conditional.Types(), conditional.Span);
+            var then = conditional.Then with { Span = span };
+            return then.Types() is not (ValueTypes.Any or ValueTypes.None) || type is ValueTypes.Any or ValueTypes.None ? then
+                : type == ValueTypes.Number ? new Arithmetic(then, ArithmeticOperator.Add, new NumberLiteral(0, span) { Integer = 0 }, span)
+                : type == ValueTypes.String ? new FunctionCall(TqlFunction.Substring, [then, new NumberLiteral(0, span) { Integer = 0 }], span)
+                : throw new TqlException(
+                    $"{Ref(name)} is All (no filter), so this if is always {conditional.Then.ToColumnText()}, which TQL can't read as {Describe(type)}; give the if a condition that doesn't depend on {Ref(name)}.",
+                    span);
         }
 
         private Operand ParseBranch()
@@ -1800,11 +1837,12 @@ public static partial class TqlParser
                 var span = TextSpan.Between(left.Span, variable.Span);
                 if (Values(variable) is not { } given)
                 {
-                    return Constant(true, span);
+                    return Leave(span, variable.Text);
                 }
 
                 RequireStandalone(variable);
                 var literals = given.SelectMany(v => Literals(v, property.Types(), variable.Span)).ToList();
+                Bound(literals, null, variable.Span);
                 return new InList(property, [.. literals.Select(l => ListValue(property, l))], negated, span);
             }
 
@@ -1887,15 +1925,15 @@ public static partial class TqlParser
             }
         }
 
-        // left op {{variable}}: a comparison or text match of left with each of the variable's values; a constant (true)
-        // when it is set to All.
+        // left op {{variable}}: a comparison or text match of left with each of the variable's values; left out of the
+        // query (Leave) when it is set to All.
         private Predicate BindVariable(TqlNode left, Token op, Token variable)
         {
             var values = Values(variable);
             RequireStandalone(variable);
             if (values is null)
             {
-                return Constant(true, TextSpan.Between(left.Span, variable.Span));
+                return Leave(TextSpan.Between(left.Span, variable.Span), variable.Text);
             }
 
             return BindValues(left, op, values, variable.Span, Ref(variable.Text));
@@ -1908,7 +1946,9 @@ public static partial class TqlParser
             var span = TextSpan.Between(left.Span, valueSpan);
             if (TextOperator(op) is { } textOperator)
             {
-                return Join(values.Select(v => Quantify(BindTextMatch(left, op, textOperator, new StringLiteral(v, valueSpan), _clause))), any: true, span);
+                var patterns = values.Select(v => new StringLiteral(v, valueSpan)).ToList();
+                Bound(patterns, left, valueSpan);
+                return Join([.. patterns.Select(p => Quantify(BindTextMatch(left, op, textOperator, p, _clause)))], any: true, span);
             }
 
             var comparison = Operator(op.Kind);
@@ -1924,21 +1964,25 @@ public static partial class TqlParser
 
                 // A number where it reads as one and the other side can hold one; else text.
                 Literal literal = (types & ValueTypes.Number) != 0 && Number(values[0], valueSpan) is { } number ? number : new StringLiteral(values[0], valueSpan);
+                Bound([literal], null, valueSpan);
                 return Quantify(BindComparison(left, op, literal));
             }
 
             var literals = values.SelectMany(v => Literals(v, types, valueSpan)).ToList();
+            var list = literals.Count > 1 && left is Property && _clause is null;
+            Bound(literals, list ? null : left, valueSpan);
             if (literals.Count == 1)
             {
                 return Quantify(BindComparison(left, op, literals[0]));
             }
 
-            if (left is Property property && _clause is null)
+            if (list)
             {
+                var property = (Property)left;
                 return Quantify(new InList(property, [.. literals.Select(l => ListValue(property, l))], comparison == ComparisonOperator.NotEqual, span));
             }
 
-            return Join(literals.Select(l => Quantify(BindComparison(left, op, l))), any: comparison == ComparisonOperator.Equal, span);
+            return Join([.. literals.Select(l => Quantify(BindComparison(left, op, l)))], any: comparison == ComparisonOperator.Equal, span);
         }
 
         // The literals a variable's value compares as with an operand of these types: a number where it reads as one
@@ -1991,73 +2035,74 @@ public static partial class TqlParser
             }
         }
 
-        // The conditions joined with or (any) or and (all), left to right.
-        private static Predicate Join(IEnumerable<Predicate> conditions, bool any, TextSpan span)
+        // The conditions (at least one) joined with or (any) or and (all), balanced: a list of n is log2(n) deep, as SQL
+        // and as printed TQL (which a long chain would nest past MaxDepth).
+        private static Predicate Join(IReadOnlyList<Predicate> conditions, bool any, TextSpan span)
         {
-            Predicate? joined = null;
-            foreach (var condition in conditions)
+            if (conditions.Count == 0)
             {
-                joined = joined is null ? condition : any ? new OrPredicate(joined, condition, span) : new AndPredicate(joined, condition, span);
+                throw new InvalidOperationException("No conditions to join.");
             }
 
-            return joined ?? throw new InvalidOperationException("No conditions to join.");
+            if (conditions.Count == 1)
+            {
+                return conditions[0];
+            }
+
+            var half = conditions.Count / 2;
+            var (left, right) = (Join([.. conditions.Take(half)], any, span), Join([.. conditions.Skip(half)], any, span));
+            return any ? new OrPredicate(left, right, span) : new AndPredicate(left, right, span);
         }
 
-        // 1 = 1 (true) or 1 = 0 (false), for a comparison on a variable set to All: kept by reference, so Fold can tell it
-        // from anything written in the query.
-        private Predicate Constant(bool value, TextSpan span)
+        // Counts what binding these literals adds to the query: each value, and the other side again for each one when
+        // the binding repeats it (repeated: like, or a comparison joined with or); refuses past QueryVariables'
+        // MaxBoundValues and MaxBoundLength, before building anything.
+        private void Bound(IReadOnlyCollection<Literal> literals, TqlNode? repeated, TextSpan span)
         {
-            var constant = new ValueComparison(
-                new NumberLiteral(1, span) { Integer = 1 }, ComparisonOperator.Equal, new NumberLiteral(value ? 1 : 0, span) { Integer = value ? 1 : 0 }, span);
-            _constants[constant] = value;
-            return constant;
+            _boundValues += literals.Count;
+            _boundLength += literals.Sum(l => l is StringLiteral s ? s.Value.Length : l.ToString()!.Length);
+            if (repeated is not null && literals.Count > 1)
+            {
+                _boundLength += literals.Count * repeated.ToString()!.Length;
+            }
+
+            if (_boundValues > QueryVariables.MaxBoundValues || _boundLength > QueryVariables.MaxBoundLength)
+            {
+                throw new TqlException(
+                    $"The variables' values make this query too large: they can add at most {QueryVariables.MaxBoundValues} values and {QueryVariables.MaxBoundLength} characters to one query, each value counted every time the query uses its variable. Choose fewer values, or use the variable fewer times.",
+                    span);
+            }
         }
 
-        private bool? ConstantValue(Predicate predicate) => _constants.TryGetValue(predicate, out var value) ? value : null;
-
-        // The condition with its constants folded into the and, or and not that hold them (true and x is x, true or x is
-        // true, not true is false, ...); null when it is true as a whole (no condition).
-        private Predicate? Fold(Predicate predicate)
+        // A comparison on a variable set to All, left out of the query (see _left): 1 = 1, known by reference.
+        private Predicate Leave(TextSpan span, string name)
         {
-            if (_constants.Count == 0)
+            var left = new ValueComparison(new NumberLiteral(1, span) { Integer = 1 }, ComparisonOperator.Equal, new NumberLiteral(1, span) { Integer = 1 }, span);
+            _left[left] = name;
+            return left;
+        }
+
+        // A where or having: none when it was only comparisons left out.
+        private Predicate? Kept(Predicate predicate) => _left.ContainsKey(predicate) ? null : predicate;
+
+        // Runs parse, saying why where an error is at an if that a variable set to All left without a condition
+        // (Unconditional): sum(if @Service = {{service}} then 1 else 0) is sum(1) then, which TQL doesn't take.
+        public T Explained<T>(Func<T> parse)
+        {
+            try
             {
-                return predicate;
+                return parse();
+            }
+            catch (TqlException ex) when (_foldedIfs.FindIndex(f => Contains(f.Span, ex.Span) || Contains(ex.Span, f.Span)) is var i and >= 0
+                && !ex.Message.Contains(Ref(_foldedIfs[i].Name), StringComparison.Ordinal))
+            {
+                var name = Ref(_foldedIfs[i].Name);
+                throw new TqlException(
+                    $"{name} is All (no filter), so the comparison on it is left out and this if is always its then value: {ex.Message} Give the if a condition that doesn't depend only on {name}, or filter with where instead.",
+                    ex.Span);
             }
 
-            var folded = FoldNode(predicate);
-            return ConstantValue(folded) == true ? null : folded;
-
-            Predicate FoldNode(Predicate node)
-            {
-                switch (node)
-                {
-                    case AndPredicate and:
-                        {
-                            var (l, r) = (FoldNode(and.Left), FoldNode(and.Right));
-                            return ConstantValue(l) is { } lv ? (lv ? r : l)
-                                : ConstantValue(r) is { } rv ? (rv ? l : r)
-                                : ReferenceEquals(l, and.Left) && ReferenceEquals(r, and.Right) ? and : new AndPredicate(l, r, and.Span);
-                        }
-
-                    case OrPredicate or:
-                        {
-                            var (l, r) = (FoldNode(or.Left), FoldNode(or.Right));
-                            return ConstantValue(l) is { } lv ? (lv ? l : r)
-                                : ConstantValue(r) is { } rv ? (rv ? r : l)
-                                : ReferenceEquals(l, or.Left) && ReferenceEquals(r, or.Right) ? or : new OrPredicate(l, r, or.Span);
-                        }
-
-                    case NotPredicate not:
-                        {
-                            var operand = FoldNode(not.Operand);
-                            return ConstantValue(operand) is { } value ? Constant(!value, not.Span)
-                                : ReferenceEquals(operand, not.Operand) ? not : new NotPredicate(operand, not.Span);
-                        }
-
-                    default:
-                        return node;
-                }
-            }
+            static bool Contains(TextSpan outer, TextSpan inner) => outer.Start <= inner.Start && inner.End <= outer.End;
         }
 
         // An ad-hoc filter: the text is one property; op and value as TqlParser.ParseFilterCondition takes them.
