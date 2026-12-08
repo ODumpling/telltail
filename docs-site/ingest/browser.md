@@ -36,6 +36,7 @@ Change them, and the rate limits, under **Settings › API keys** (**Browser set
 | An allowed origin | Handled as usual, with `Access-Control-Allow-Origin: <origin>` and `Vary: Origin` |
 | Over a rate limit | `429` + `Retry-After` (exposed to the page with `Access-Control-Expose-Headers`) |
 | A body over `Ingest:Browser:MaxBodyBytes` (1 MiB): sent, or decompressed (gzip), with or without a `Content-Length` | `413`, with the CORS headers |
+| More events or spans than `Ingest:QueueCapacity` | `413`, with the CORS headers |
 | A read endpoint or live tail | `403` |
 
 `Access-Control-Allow-Credentials` is never sent: cookies play no part in ingest. Secret keys, and requests without a key, never get CORS headers, so a page can't use them.

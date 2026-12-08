@@ -15,6 +15,7 @@ public sealed class IngestMetrics
     private readonly Counter<long> _committed;
     private readonly Counter<long> _failed;
     private readonly Counter<long> _rejected;
+    private readonly Counter<long> _tooManyRecords;
     private readonly Histogram<long> _batchSize;
     private readonly Histogram<double> _commitDuration;
     private readonly Counter<long> _gelfChunksDropped;
@@ -34,6 +35,8 @@ public sealed class IngestMetrics
         _committed = _meter.CreateCounter<long>("telltail.ingest.records.committed", "{record}", "Records (events or spans) durably stored.");
         _failed = _meter.CreateCounter<long>("telltail.ingest.records.failed", "{record}", "Records whose batch failed to store.");
         _rejected = _meter.CreateCounter<long>("telltail.ingest.requests.rejected", "{request}", "Requests refused because the queue was full.");
+        _tooManyRecords = _meter.CreateCounter<long>(
+            "telltail.ingest.requests.too_many_records", "{request}", "Requests refused (413, gRPC RESOURCE_EXHAUSTED) for more records than the ingest queue holds.");
         _batchSize = _meter.CreateHistogram<long>("telltail.ingest.batch.size", "{record}", "Records per committed batch.");
         _commitDuration = _meter.CreateHistogram<double>("telltail.ingest.commit.duration", "s", "Time to store one batch.");
         Syslog = new ListenerMetrics(_meter, "syslog", "Syslog", truncates: true);
@@ -165,6 +168,8 @@ public sealed class IngestMetrics
     internal void Failed(string signal, int records) => _failed.Add(records, new KeyValuePair<string, object?>("signal", signal));
 
     internal void Rejected() => _rejected.Add(1);
+
+    internal void TooManyRecords() => _tooManyRecords.Add(1);
 
     /// <param name="signal"><c>logs</c> or <c>traces</c>, recorded as the <c>signal</c> tag.</param>
     internal void FingerprintFailed(string signal) => _fingerprintFailed.Add(1, new KeyValuePair<string, object?>("signal", signal));

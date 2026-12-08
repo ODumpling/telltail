@@ -25,7 +25,11 @@ public static class OtlpLogNormalizer
     public const string OriginalFormatAttribute = "{OriginalFormat}";
     public const string MessageTemplateTextAttribute = "message_template.text";
 
-    public static OtlpLogBatch Normalize(ExportLogsServiceRequest request, DateTimeOffset ingestedAt)
+    /// <param name="request">The request.</param>
+    /// <param name="ingestedAt">When it was received.</param>
+    /// <param name="maxRows">Most events the request may build (the ingest queue's capacity): past it the whole request is refused.</param>
+    /// <exception cref="TooManyRowsException">The request builds more than <paramref name="maxRows"/> events.</exception>
+    public static OtlpLogBatch Normalize(ExportLogsServiceRequest request, DateTimeOffset ingestedAt, int maxRows = int.MaxValue)
     {
         var events = new List<LogEvent>();
         var rejected = 0;
@@ -57,7 +61,9 @@ public static class OtlpLogNormalizer
                             throw new InvalidEventException(resourceError);
                         }
 
-                        events.Add(Normalize(record, scopeLogs.Scope, resource, service, environment, ingestedAt));
+                        var normalized = Normalize(record, scopeLogs.Scope, resource, service, environment, ingestedAt);
+                        TooManyRowsException.ThrowIfFull(events.Count, maxRows, "events");
+                        events.Add(normalized);
                     }
                     catch (Exception ex) when (ex is InvalidEventException or ArgumentException)
                     {
