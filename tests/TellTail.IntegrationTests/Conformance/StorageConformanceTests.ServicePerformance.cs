@@ -99,6 +99,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             var spillBytes = clickHouse.ServicePerformanceSpillBytes;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServicePerformanceSpillBytes = 1;
+            clickHouse.TwoLevelAggregation = true;
             try
             {
                 Assert.Equal(
@@ -108,10 +109,14 @@ public abstract partial class StorageConformanceTests<TBackend>
             finally
             {
                 clickHouse.ServicePerformanceSpillBytes = spillBytes;
+                clickHouse.TwoLevelAggregation = false;
             }
 
-            // The rerun really asked to spill (it compares results only, so it would pass with the setting dropped).
-            Assert.True(await ClickHouseQueryLog.CountWithSettingAsync(data, spilling, "max_bytes_before_external_group_by", "1", Ct) > 0);
+            // The rerun spilled (it compares results only, so it would pass with nothing spilled): each of its queries
+            // wrote aggregation parts to disk.
+            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, Ct);
+            Assert.NotEmpty(spills);
+            Assert.All(spills, s => Assert.True(s.AggregationParts > 0, s.ToString()));
         }
     }
 
@@ -197,6 +202,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             var spillBytes = clickHouse.ServicePerformanceSpillBytes;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServicePerformanceSpillBytes = 1;
+            clickHouse.TwoLevelAggregation = true;
             try
             {
                 Assert.Equal(JsonSerializer.Serialize(cut), JsonSerializer.Serialize(await operations("GET /legacy", "limit=2&")));
@@ -204,10 +210,14 @@ public abstract partial class StorageConformanceTests<TBackend>
             finally
             {
                 clickHouse.ServicePerformanceSpillBytes = spillBytes;
+                clickHouse.TwoLevelAggregation = false;
             }
 
-            // The rerun really asked to spill (it compares results only, so it would pass with the setting dropped).
-            Assert.True(await ClickHouseQueryLog.CountWithSettingAsync(data, spilling, "max_bytes_before_external_group_by", "1", Ct) > 0);
+            // The rerun spilled (it compares results only, so it would pass with nothing spilled): each of its queries
+            // wrote aggregation parts to disk.
+            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, Ct);
+            Assert.NotEmpty(spills);
+            Assert.All(spills, s => Assert.True(s.AggregationParts > 0, s.ToString()));
         }
     }
 

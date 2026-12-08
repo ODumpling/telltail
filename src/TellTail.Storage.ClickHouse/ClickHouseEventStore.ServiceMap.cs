@@ -20,6 +20,22 @@ public sealed partial class ClickHouseEventStore
     /// </summary>
     internal long ServiceMapSpillBytes { get; set; } = 512L * 1024 * 1024;
 
+    /// <summary>
+    /// Tests: makes the service map's and service performance's aggregations two-level whatever their size. ClickHouse
+    /// spills only a two-level aggregation, which a few spans never become, so the spill settings alone don't spill them.
+    /// </summary>
+    internal bool TwoLevelAggregation { get; set; }
+
+    // The settings that make an aggregation two-level from its first key when TwoLevelAggregation is set.
+    private void AddTwoLevelAggregation(Dictionary<string, object> settings)
+    {
+        if (TwoLevelAggregation)
+        {
+            settings["group_by_two_level_threshold"] = 1;
+            settings["group_by_two_level_threshold_bytes"] = 1;
+        }
+    }
+
     /// <inheritdoc />
     /// <remarks>
     /// Each span once (the first copy, as <see cref="GetTraceAsync"/>: a GROUP BY rather than a sort). Instead of joining
@@ -175,12 +191,14 @@ public sealed partial class ClickHouseEventStore
             ["max_bytes_before_external_group_by"] = ServiceMapSpillBytes,
             ["max_bytes_before_external_sort"] = ServiceMapSpillBytes,
             // Its pipelines run in milliseconds: compiling their expressions, aggregates or sorts never pays off (it took
-            // up to 50 ms on CI, with compile_expressions alone off). With all three off, CI's map queries took 136–180 ms
-            // in all, the pipeline 1–6 ms of it: the rest is parsing, analysis and planning (ClickHouseQueryLog reports it).
+            // up to 50 ms on CI, with compile_expressions alone off). With all three off, the map queries took about
+            // 110–180 ms on CI, the pipeline 0–6 ms of it: the rest is parsing, analysis and planning (the conformance
+            // tests report it).
             ["compile_expressions"] = 0,
             ["compile_aggregate_expressions"] = 0,
             ["compile_sort_description"] = 0,
         };
+        AddTwoLevelAggregation(settings);
         return await ReadAsync(sql, parameters, async reader =>
         {
             var nodes = new List<ServiceMapNode>();

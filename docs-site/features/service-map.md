@@ -37,8 +37,10 @@ Services are laid out left to right by call depth: callers to the left of what t
 
 - a service: traces with a span in it, or a client span naming it in `peer.service` (`` @Service = 'checkout' or `peer.service` = 'checkout' ``);
 - a call between services: traces with a span of the called service, or a client span of the caller (or without a service) naming it in `peer.service` (trace search matches one span at a time, so it can't ask for a caller span and a callee span together);
-- a call to something that sends no spans: traces with the caller's client or producer spans naming it, or such spans without a service, which the map counts as the caller's; the search matches such spans without a service in any trace, not only under the caller, since it matches one span at a time (`` (@Service = 'checkout' or not has(@Service)) and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql') ``);
+- a call to something that sends no spans: traces with the caller's client or producer spans naming it, or such spans without a service, which the map counts as the caller's (`` (@Service = 'checkout' or not has(@Service)) and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql') ``);
 - with **View failed traces**, only traces where one of those spans failed (`... and @Status = 'Error'`).
+
+Where a link takes spans without a service (`not has(@Service)`), it finds them in any trace in the range, not only under the caller: the search can't check a span's parent.
 
 From the keyboard, Tab to the map and move between nodes with the arrow keys (Home and End for the first and last); Enter opens a node's details, which list its calls to open in turn (focus moves to the call's details), and Escape or **Close details** closes them, returning focus to the map. Each node's name, read out, includes its requests, error rate and p95 latency. Large maps scroll; there's no zoom yet.
 
