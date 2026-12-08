@@ -62,8 +62,8 @@ public static class RateChangeEndpoints
     /// are kept: ordinary turnover (jobs that came and went in both windows) changes as much as a value that ran away, and
     /// would otherwise take every place; it can change more, so a runaway is found behind up to this many ordinary
     /// values (jobs, sessions) in the same query, a few more rows of it. All of a property's values when it has no
-    /// more, so they are also how many it compares (<see cref="IsSignificant"/>); when it has more, the store counts them
-    /// (<see cref="FamilyAsync"/>).
+    /// more, so the ones of them that could be significant (<see cref="Eligible"/>) are how many it compares
+    /// (<see cref="IsSignificant"/>); when it has more, the store counts those (<see cref="FamilyAsync"/>).
     /// </summary>
     public const int ValuesFetched = 500;
 
@@ -76,7 +76,10 @@ public static class RateChangeEndpoints
     /// <summary>Most resource keys compared.</summary>
     public const int MaxResourceKeys = 4;
 
-    /// <summary>Time buckets (whole seconds wide) each window's events are counted in, to find where they are.</summary>
+    /// <summary>
+    /// Most time buckets (whole seconds wide) each window's events are counted in, to find where they are: fewer when
+    /// <c>Query:MaxRows</c> can't hold their rows (<see cref="HistogramWidth(Region, int)"/>).
+    /// </summary>
     public const int HistogramBuckets = 60;
 
     /// <summary>Equal slices of each window sampled to pick the attributes and resource keys.</summary>
@@ -306,8 +309,8 @@ public static class RateChangeEndpoints
         // Each window's time outside the other (all of it, unless they overlap): what changes are judged on.
         var overlap = Overlap.Of(spike, baseline);
         Region[] regions = [Region.Of(spike, overlap, 0), Region.Of(baseline, overlap, 1)];
-        var spikeHistogram = gate.RunAsync(() => HistogramAsync(events, filter, regions[0], now, cancellationToken), cancellationToken);
-        var baselineHistogram = gate.RunAsync(() => HistogramAsync(events, filter, regions[1], now, cancellationToken), cancellationToken);
+        var spikeHistogram = gate.RunAsync(() => HistogramAsync(events, filter, regions[0], limits.MaxRows, now, cancellationToken), cancellationToken);
+        var baselineHistogram = gate.RunAsync(() => HistogramAsync(events, filter, regions[1], limits.MaxRows, now, cancellationToken), cancellationToken);
         // Overlapping only in part, the overlap is in neither region: its events are counted on their own, for the windows' totals.
         var overlapEvents = overlap is { Partial: true }
             ? gate.RunAsync(() => CountAsync(events, filter, overlap.Window, now, cancellationToken), cancellationToken)
@@ -333,8 +336,8 @@ public static class RateChangeEndpoints
 
         // Both windows' parts worked out before either is sampled, so nothing can throw while queries run.
         var perSlice = limits.CapRows(SlicePerSample);
-        var spikeParts = new SampleParts(regions[0], spikeBuckets, Rate(judged.BaselineEvents, regions[1]), perSlice);
-        var baselineParts = new SampleParts(regions[1], baselineBuckets, Rate(judged.Events, regions[0]), perSlice);
+        var spikeParts = new SampleParts(regions[0], spikeBuckets, Rate(judged.BaselineEvents, regions[1]), perSlice, limits.MaxRows);
+        var baselineParts = new SampleParts(regions[1], baselineBuckets, Rate(judged.Events, regions[0]), perSlice, limits.MaxRows);
         var spikeSample = SampleAsync(events, gate, filter, spikeParts, now, cancellationToken);
         var baselineSample = SampleAsync(events, gate, filter, baselineParts, now, cancellationToken);
         await gate.WhenAll(spikeSample, baselineSample);
@@ -416,11 +419,19 @@ public static class RateChangeEndpoints
         // properties), so the count doesn't jump when a property passes the values fetched. At most as many as the
         // windows' events allow MinSignificantEvents each.
         var most = windowEvents / MinSignificantEvents;
-        var crowded = properties.Where(p => p.More).Select(p => p.Property).ToList();
-        var family = await FamilyAsync(events, gate, filter, regions, crowded, limits.CapRows(EventAggregation.MaxLimit), windowEvents, now, cancellationToken);
-        var compared = properties.Select(p => Math.Min(
-            p.More ? family.GetValueOrDefault(p.Property) : p.Rows.Count(r => Eligible(windows.JudgedOf(r))),
-            most)).ToList();
+        // The values fetched that could be significant: all of them for a property with no more values, and the fewest it
+        // can have otherwise. Such a property's count is needed only when one of its changes could be significant at that
+        // fewest (and the fewest properties compared that gives), or when none of those fetched could be, so that whether
+        // it is compared at all is known. Otherwise its count only raises its own cut, where none of its changes is
+        // significant anyway, and it is compared either way, so no other property's cut moves: the response is the same
+        // without the query, and a property of many values none of which changed much costs none more.
+        var fewest = properties.Select(p => Math.Min(p.Rows.Take(fetched).Count(r => Eligible(windows.JudgedOf(r))), most)).ToList();
+        var fewestPresent = Math.Max(fewest.Count(c => c > 0), 1);
+        var crowded = properties.Where((p, i) => p.More && (fewest[i] == 0 || (judgeable && p.Counted.Any(r =>
+                IsSignificant(r.Judged.Events, judged.Events, r.Judged.BaselineEvents, judged.BaselineEvents, r.Row.ZScore, fewestPresent * fewest[i])))))
+            .Select(p => p.Property).ToList();
+        var family = await FamilyAsync(events, gate, filter, regions, crowded, limits.CapRows(EventAggregation.MaxLimit), now, cancellationToken);
+        var compared = properties.Select((p, i) => crowded.Contains(p.Property) ? Math.Min(family.GetValueOrDefault(p.Property), most) : fewest[i]).ToList();
 
         // Significant against every value of the property that could be, reported or not, and its share of the chance:
         // the 5% is shared equally among the properties compared with such values (one with none, such as an
@@ -484,8 +495,9 @@ public static class RateChangeEndpoints
     /// <summary>
     /// Whether a value on <paramref name="value"/>'s events in the windows' regions could be significant: on
     /// <see cref="MinSignificantEvents"/> or more of them together, so some split of them between the windows could
-    /// (Tarone's rule). By its total, not how it split: a value on 3 events in each window is one of the tests its
-    /// property's changes are among, as 6 and 0 would have been; one on 4 events in all can't be.
+    /// (every value whose total could reach the 5-event floor). By its total, not how it split: a value on 3 events in
+    /// each window is one of the tests its property's changes are among, as 6 and 0 would have been; one on 4 events in
+    /// all can't be.
     /// </summary>
     private static bool Eligible(Judged value) => value.Events + value.BaselineEvents >= MinSignificantEvents;
 
@@ -499,14 +511,14 @@ public static class RateChangeEndpoints
     /// windows' regions together, <see cref="Region"/>, not the overlap's, which have no judged change), as for a
     /// property whose values were all fetched: a query per property grouped by it, the groups kept by <c>having</c>, at
     /// most <paramref name="rows"/> (<c>Query:MaxRows</c>) read. Past those, at most its distinct values there, of which
-    /// at most (<paramref name="windowEvents"/> − distinct) / 4 could be (each has an event, and each that could 4 more):
-    /// one query more for up to <see cref="TqlParser.MaxAggregates"/> such properties. Only after the per-value queries,
-    /// and only when one had more values than it fetched, so most analyses don't run it; each reads both regions once
-    /// more, as each property's query did.
+    /// at most (its events there − distinct) / 4 could be (each has an event, and each that could 4 more): one query more
+    /// for up to 8 such properties (<see cref="DistinctAsync"/>). Only after the per-value queries, and only for a
+    /// property that had more values than it fetched and whose count can change the response, so most analyses don't
+    /// run it; each reads both regions once more, as each property's query did.
     /// </summary>
     private static async Task<Dictionary<Property, long>> FamilyAsync(
         IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, Region[] regions, IReadOnlyList<Property> properties,
-        int rows, long windowEvents, DateTimeOffset now, CancellationToken cancellationToken)
+        int rows, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var pieces = regions.SelectMany(r => r.Pieces).Where(p => p.From < p.To).ToList();
         if (properties.Count == 0 || pieces.Count == 0)
@@ -546,19 +558,19 @@ public static class RateChangeEndpoints
             }
         }
 
-        foreach (var (property, distinct) in await DistinctAsync(events, gate, filter, pieces, past, now, cancellationToken))
+        foreach (var (property, (distinct, own)) in await DistinctAsync(events, gate, filter, pieces, past, now, cancellationToken))
         {
-            family[property] = Math.Max(rows + 1L, Math.Min(distinct, (windowEvents - distinct) / (MinSignificantEvents - 1)));
+            family[property] = Math.Max(rows + 1L, Math.Min(distinct, (own - distinct) / (MinSignificantEvents - 1)));
         }
 
         return family;
     }
 
     /// <summary>
-    /// For each of <paramref name="properties"/>, its distinct values in <paramref name="pieces"/>: one query for up to
-    /// <see cref="TqlParser.MaxAggregates"/> properties.
+    /// For each of <paramref name="properties"/>, its distinct values in <paramref name="pieces"/> and the events it is
+    /// on there: one query for up to half <see cref="TqlParser.MaxAggregates"/> properties (two aggregates each).
     /// </summary>
-    private static async Task<Dictionary<Property, long>> DistinctAsync(
+    private static async Task<Dictionary<Property, (long Distinct, long Events)>> DistinctAsync(
         IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, IReadOnlyList<TimeWindow> pieces, IReadOnlyList<Property> properties,
         DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -567,14 +579,16 @@ public static class RateChangeEndpoints
             return [];
         }
 
-        var chunks = properties.Chunk(TqlParser.MaxAggregates).ToList();
+        var chunks = properties.Chunk(TqlParser.MaxAggregates / 2).ToList();
         var counts = chunks.Select(chunk => gate.RunAsync(
             async () =>
             {
                 var result = await events.AggregateAsync(
                     new EventAggregation
                     {
-                        Query = new AggregateQuery([.. chunk.Select(p => new Aggregate(AggregateFunction.CountDistinct, p, null, default))], filter, [], default),
+                        Query = new AggregateQuery(
+                            [.. chunk.SelectMany(p => new[] { new Aggregate(AggregateFunction.CountDistinct, p, null, default), new Aggregate(AggregateFunction.Count, p, null, default) })],
+                            filter, [], default),
                         From = pieces.Min(p => p.From),
                         To = pieces.Max(p => p.To),
                         Ranges = pieces,
@@ -586,13 +600,13 @@ public static class RateChangeEndpoints
             },
             cancellationToken)).ToArray();
         await gate.WhenAll(counts);
-        var distinct = new Dictionary<Property, long>();
+        var distinct = new Dictionary<Property, (long Distinct, long Events)>();
         for (var c = 0; c < chunks.Count; c++)
         {
             var row = await counts[c];
             for (var i = 0; i < chunks[c].Length; i++)
             {
-                distinct[chunks[c][i]] = row.Length > i ? Count(row[i]) : 0;
+                distinct[chunks[c][i]] = row.Length > (2 * i) + 1 ? (Count(row[2 * i]), Count(row[(2 * i) + 1])) : (0, 0);
             }
         }
 
@@ -1039,43 +1053,55 @@ public static class RateChangeEndpoints
     }
 
     /// <summary>
-    /// <paramref name="region"/>'s events counted in <see cref="HistogramBuckets"/> buckets of its time
-    /// (<see cref="BucketWidth(long)"/>; one more for each of its pieces when they don't line up with it: they are whole
-    /// seconds wide, from the Unix epoch, so up to 4 more with a hole), each cut to the region (a bucket the hole is
-    /// inside is two, its events shared by their lengths); buckets without events aren't listed.
+    /// <paramref name="region"/>'s events counted in time buckets of it (<see cref="HistogramWidth(Region, int)"/>: up to
+    /// <see cref="HistogramBuckets"/>, fewer when <paramref name="maxRows"/>, <c>Query:MaxRows</c>, can't hold their
+    /// rows), each cut to the region (a bucket the hole is inside is two, its events shared by their lengths); buckets
+    /// without events aren't listed. When it can't hold the rows of even one bucket (under 4: each of the region's pieces
+    /// can start and end in buckets of their own), the region is counted whole, in one row, as one bucket of each piece,
+    /// its events shared by their lengths. So every event is counted, whatever <c>Query:MaxRows</c> is.
     /// </summary>
     private static async Task<IReadOnlyList<Bucket>> HistogramAsync(
-        IEventQuery events, Predicate? filter, Region region, DateTimeOffset now, CancellationToken cancellationToken)
+        IEventQuery events, Predicate? filter, Region region, int maxRows, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        var width = BucketWidth(region.Ticks);
+        var width = HistogramWidth(region, maxRows);
         var result = await events.AggregateAsync(
             new EventAggregation
             {
-                Query = CountQuery with { Where = filter, GroupBy = [new TimeBucket(width, default)] },
+                Query = CountQuery with { Where = filter, GroupBy = width is { } bucket ? [new TimeBucket(bucket, default)] : [] },
                 From = region.Window.From,
                 To = region.Window.To,
                 Ranges = region.Hole is null ? null : region.Pieces,
                 Now = now,
-                Limit = HistogramBuckets + 4,
+                Limit = width is null ? 1 : Math.Min(maxRows, HistogramBuckets + 4),
             },
             cancellationToken);
+        if (width is not { } size)
+        {
+            var all = result.Rows.Count > 0 ? Count(result.Rows[0][0]) : 0;
+            return all > 0 ? [.. Shared(region.Pieces, all)] : [];
+        }
+
         return
         [
             .. result.Rows.Where(r => r[0] is DateTimeOffset).SelectMany(r =>
             {
                 var start = (DateTimeOffset)r[0]!;
-                var to = DateTimeOffset.MaxValue - start < width ? region.Window.To : Min(start + width, region.Window.To);
-                var pieces = new Region(new TimeWindow(Max(start, region.Window.From), to), region.Hole).Pieces;
-                var events = Count(r[1]);
-                if (pieces.Count < 2)
-                {
-                    return pieces.Select(p => new Bucket(p, events));
-                }
-
-                var first = (long)((Int128)events * (pieces[0].To - pieces[0].From).Ticks / pieces.Sum(p => (p.To - p.From).Ticks));
-                return [new Bucket(pieces[0], first), new Bucket(pieces[1], events - first)];
+                var to = DateTimeOffset.MaxValue - start < size ? region.Window.To : Min(start + size, region.Window.To);
+                return Shared(new Region(new TimeWindow(Max(start, region.Window.From), to), region.Hole).Pieces, Count(r[1]));
             }),
         ];
+
+        // Events over one or two pieces of time, shared by their lengths.
+        static IEnumerable<Bucket> Shared(IReadOnlyList<TimeWindow> pieces, long events)
+        {
+            if (pieces.Count < 2)
+            {
+                return pieces.Select(p => new Bucket(p, events));
+            }
+
+            var first = (long)((Int128)events * (pieces[0].To - pieces[0].From).Ticks / pieces.Sum(p => (p.To - p.From).Ticks));
+            return [new Bucket(pieces[0], first), new Bucket(pieces[1], events - first)];
+        }
     }
 
     // The events in a window matching the filter.
@@ -1087,14 +1113,56 @@ public static class RateChangeEndpoints
         return result.Rows.Count > 0 ? Count(result.Rows[0][0]) : 0;
     }
 
-    /// <summary>The whole seconds (at least one) that split <paramref name="window"/> into at most <see cref="HistogramBuckets"/>.</summary>
-    internal static TimeSpan BucketWidth(TimeWindow window) => BucketWidth((window.To - window.From).Ticks);
+    /// <summary>
+    /// <see cref="HistogramWidth(Region, int)"/> of <paramref name="window"/> less <paramref name="hole"/>.
+    /// </summary>
+    internal static TimeSpan? HistogramWidth(TimeWindow window, TimeWindow? hole, int maxRows) => HistogramWidth(new Region(window, hole), maxRows);
 
-    /// <summary>The whole seconds (at least one) that split <paramref name="ticks"/> into at most <see cref="HistogramBuckets"/>.</summary>
-    private static TimeSpan BucketWidth(long ticks)
+    /// <summary>
+    /// The width of <paramref name="region"/>'s histogram buckets (<see cref="HistogramAsync"/>): the whole seconds (at
+    /// least one) that split its time into the most buckets, up to <see cref="HistogramBuckets"/>, whose rows
+    /// <paramref name="maxRows"/> (<c>Query:MaxRows</c>) holds. A store's buckets are whole seconds from the Unix epoch,
+    /// so a piece of the region that starts or ends inside one has a row more: they are counted exactly
+    /// (<see cref="AlignedBuckets"/>), so 60 buckets need at most 64 rows with a hole, 61 without. Null when not even one
+    /// bucket's rows fit (under 4).
+    /// </summary>
+    private static TimeSpan? HistogramWidth(Region region, int maxRows)
     {
-        var perBucket = HistogramBuckets * TimeSpan.TicksPerSecond;
-        return TimeSpan.FromSeconds(Math.Max(1, (ticks + perBucket - 1) / perBucket));
+        for (var buckets = Math.Min(HistogramBuckets, maxRows); buckets > 0; buckets--)
+        {
+            var perBucket = buckets * TimeSpan.TicksPerSecond;
+            var width = TimeSpan.FromSeconds(Math.Max(1, (region.Ticks + perBucket - 1) / perBucket));
+            if (AlignedBuckets(region.Pieces, width) <= maxRows)
+            {
+                return width;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The buckets <paramref name="width"/> wide from the Unix epoch that <paramref name="pieces"/> (in order, apart)
+    /// have time in: the most rows a store's count of their events in such buckets returns.
+    /// </summary>
+    internal static long AlignedBuckets(IReadOnlyList<TimeWindow> pieces, TimeSpan width)
+    {
+        var (buckets, last) = (0L, long.MinValue);
+        foreach (var piece in pieces.Where(p => p.From < p.To))
+        {
+            var (first, end) = (Math.Max(Index(piece.From.UtcTicks), last + 1), Index(piece.To.UtcTicks - 1));
+            buckets += Math.Max(0, end - first + 1);
+            last = Math.Max(last, end);
+        }
+
+        return buckets;
+
+        // The bucket holding a tick, rounded down before the epoch too.
+        long Index(long ticks)
+        {
+            var (index, remainder) = Math.DivRem(ticks - DateTimeOffset.UnixEpoch.UtcTicks, width.Ticks);
+            return remainder < 0 ? index - 1 : index;
+        }
     }
 
     // Events per tick of a region: the rate the other window's buckets are held to.
@@ -1178,8 +1246,8 @@ public static class RateChangeEndpoints
 
     /// <summary>
     /// The bucket to look into for a burst: the hottest (<see cref="Hottest"/>) when it has more events than its sample
-    /// takes; otherwise null. One that <see cref="Bucket.Splits"/> has its events counted again in finer buckets; one
-    /// that can't (a second) has its oldest events sampled instead.
+    /// takes; otherwise null. One wider than the finer buckets it can be counted in (<see cref="HistogramWidth(Region, int)"/>)
+    /// has its events counted again in them; one that can't be split (a second) has its oldest events sampled instead.
     /// </summary>
     internal static Bucket? ZoomBucket(IReadOnlyList<Bucket> buckets, double otherRate, int perRange) =>
         Hottest(buckets, otherRate).Take(1).Where(b => b.Events > perRange).Select(b => (Bucket?)b).FirstOrDefault();
@@ -1214,15 +1282,17 @@ public static class RateChangeEndpoints
         }
 
         // The newest events of a zoom bucket that can't be split (a second) are sampled already: it is the window's
-        // hottest bucket, under a minute, so sampled newest first.
+        // hottest bucket, under a minute, so sampled newest first. (Nor can one when Query:MaxRows, under 3, holds the
+        // rows of only one finer bucket of it; then only its oldest are sampled here.)
         async Task<IReadOnlyList<LogEvent>> ZoomAsync(Bucket bucket)
         {
-            if (!bucket.Splits)
+            var zoomed = new Region(bucket.Window, null);
+            if (HistogramWidth(zoomed, parts.MaxRows) is not { } finerWidth || finerWidth >= bucket.Window.To - bucket.Window.From)
             {
                 return await Search(bucket.Window, EventOrder.OldestFirst);
             }
 
-            var finer = await gate.RunAsync(() => HistogramAsync(events, inRegion, new Region(bucket.Window, null), now, cancellationToken), cancellationToken);
+            var finer = await gate.RunAsync(() => HistogramAsync(events, inRegion, zoomed, parts.MaxRows, now, cancellationToken), cancellationToken);
             if (Hottest(finer, parts.OtherRate).Select(b => (Bucket?)b).FirstOrDefault() is not { } hottest)
             {
                 return [];
@@ -1245,9 +1315,10 @@ public static class RateChangeEndpoints
 
     /// <summary>
     /// What to sample of <paramref name="Region"/>: <see cref="Ranges"/> (<see cref="SampleRanges(Region, IReadOnlyList{Bucket}, double)"/>)
-    /// and the <see cref="Zoom"/> bucket (<see cref="ZoomBucket"/>), <paramref name="PerRange"/> events of each.
+    /// and the <see cref="Zoom"/> bucket (<see cref="ZoomBucket"/>), <paramref name="PerRange"/> events of each, its
+    /// finer count within <paramref name="MaxRows"/> (<c>Query:MaxRows</c>) rows.
     /// </summary>
-    private sealed record SampleParts(Region Region, IReadOnlyList<Bucket> Buckets, double OtherRate, int PerRange)
+    private sealed record SampleParts(Region Region, IReadOnlyList<Bucket> Buckets, double OtherRate, int PerRange, int MaxRows)
     {
         public IReadOnlyList<SampleRange> Ranges { get; } = SampleRanges(Region, Buckets, OtherRate);
 
@@ -1255,11 +1326,7 @@ public static class RateChangeEndpoints
     }
 
     /// <summary>A time bucket of a window (cut to it) and its events.</summary>
-    internal readonly record struct Bucket(TimeWindow Window, long Events)
-    {
-        /// <summary>Whether it is wider than the buckets its events would be counted in again (<see cref="BucketWidth(TimeWindow)"/>).</summary>
-        public bool Splits => BucketWidth(Window) < Window.To - Window.From;
-    }
+    internal readonly record struct Bucket(TimeWindow Window, long Events);
 
     /// <summary>
     /// The properties to compare: <see cref="BuiltIns"/> (always: a sample can miss a change their queries find, and
@@ -1753,6 +1820,8 @@ public static class RateChangeEndpoints
     /// margin is the value's events (<c>k</c>), which leaves every split's chance as it was: then the factors between any
     /// two are at most <c>k</c>, a few when the test is used. Otherwise a window of 7 events against a value on half of
     /// 10^15 compares factorials 10^15 apart, whose logs differ by more digits than a double holds (0.057 for 0.0156).
+    /// Whether a split is as unlikely as the observed one is decided by those logs only when they are clearly apart;
+    /// nearly as likely, the two splits' chances are compared exactly (<see cref="FisherNearTie"/>).
     /// </remarks>
     internal static double FisherExact(long count, long total, long baselineCount, long baselineTotal)
     {
@@ -1795,11 +1864,40 @@ public static class RateChangeEndpoints
         // apart: k! / (k - mode)! / mode! * total! / (total - mode)! * baselineTotal! / (rest + mode)! / (n! / (n - k)!).
         var atMode = LogFactorialRatio(k, k - mode) - LogFactorialRatio(mode, 0) + LogFactorialRatio(total, total - mode)
             + LogFactorialRatio(baselineTotal, rest + mode) - LogFactorialRatio(n, n - k);
-        // Splits as likely, but for rounding, count too.
-        var observed = Relative(count) + 1e-7;
-        // Above the mode, the first split as unlikely as the observed one; below it, the last one.
-        var (up, down) = (First(mode, high, x => Relative(x) <= observed), Last(low, mode - 1, x => Relative(x) <= observed));
+        var observed = Relative(count);
+        // Above the mode, the first split as unlikely as the observed one (or less); below it, the last one.
+        var (up, down) = (First(mode, high, Unlikely), Last(low, mode - 1, Unlikely));
         return Math.Min(Sum(up, high, 1) + Sum(down, low, -1), 1);
+
+        // Whether split x is as unlikely as the observed one or less: by the logs of their chances when they are
+        // further apart than rounding could make them (FisherNearTie), otherwise exactly (as likely counts).
+        bool Unlikely(long x)
+        {
+            var difference = Relative(x) - observed;
+            return Math.Abs(difference) > FisherNearTie || Math.Abs(x - count) > FisherTerms ? difference <= 0 : NoMoreLikely(x);
+        }
+
+        // Exactly, in whole numbers: neighbouring splits' chances differ by the ratio above, so those of x and of the
+        // observed split by the product of the ratios between them, which is compared with 1. Splits far apart in a near
+        // symmetric table can be nearly as likely: 0 and 7 of 7 events against windows of 100,000,004 and 100,000,003
+        // differ by 7e-8 in their logs, which a rounding allowance of 1e-7 took for a tie, counting the more likely one
+        // too (0.0156 for 0.0078). At most FisherTerms ratios, multiplied in halves.
+        bool NoMoreLikely(long x)
+        {
+            var (from, to) = (Math.Min(x, count), Math.Max(x, count));
+            var rising = Product(from, to, j => (System.Numerics.BigInteger)(k - j) * (total - j));
+            var falling = Product(from, to, j => (System.Numerics.BigInteger)(j + 1) * (rest + j + 1));
+            // The later split's chance over the earlier one's is rising / falling.
+            return x >= count ? rising <= falling : falling <= rising;
+        }
+
+        static System.Numerics.BigInteger Product(long from, long to, Func<long, System.Numerics.BigInteger> factor) =>
+            (to - from) switch
+            {
+                0 => System.Numerics.BigInteger.One,
+                1 => factor(from),
+                var length => Product(from, from + (length / 2), factor) * Product(from + (length / 2), to, factor),
+            };
 
         // The chances of the splits from `from` to `to` (one way), until the rest can't change the sum.
         double Sum(long from, long to, int step)
@@ -1849,6 +1947,11 @@ public static class RateChangeEndpoints
     // series once past the mode's few standard deviations, which are few events when it is used (an expected cell under
     // MinExpectedEvents); the bound keeps any table inside the deadline without a cancellation check in the loop.
     private const int FisherTerms = 10_000;
+
+    // How far apart (ln) the chances of two splits FisherExact compares by their logs must be to be told apart that way:
+    // closer, they are compared exactly. The logs are good to about 1e-12 (the table turned, every factorial ratio is
+    // at most its smallest margin apart), so this is ample.
+    private const double FisherNearTie = 1e-7;
 
     /// <summary>
     /// ln(<paramref name="y"/>! / <paramref name="x"/>!), from the factors between them: past the small factorials, as

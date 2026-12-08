@@ -332,11 +332,76 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     public void Fishers_exact_test_of_a_few_events_in_huge_windows_is_exact(long events, long total, long baselineEvents, long baselineTotal, double p) =>
         Assert.Equal(p, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), p * 1e-6);
 
+    [Theory]
+    // 7 events against windows of 100,000,004 and 100,000,003 (as a table: 0 of 7 against 100,000,004 of 200,000,000): 7
+    // in the larger window is a little more likely than 0 (by 7e-8 in their logs), so only 0 counts; and the same table
+    // transposed, mirrored and with the windows swapped (before, 0.0156: a rounding allowance took 7 for a tie).
+    [InlineData(0, 7, 100_000_004, 200_000_000, 0.0078124989062500795)]
+    [InlineData(0, 100_000_004, 7, 100_000_003, 0.0078124989062500795)]
+    [InlineData(7, 7, 99_999_996, 200_000_000, 0.0078124989062500795)]
+    [InlineData(100_000_004, 200_000_000, 0, 7, 0.0078124989062500795)]
+    [InlineData(100_000_004, 100_000_004, 99_999_996, 100_000_003, 0.0078124989062500795)]
+    public void Fishers_exact_test_tells_nearly_as_likely_splits_apart(long events, long total, long baselineEvents, long baselineTotal, double p) =>
+        Assert.Equal(p, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), p * 1e-9);
+
+    [Fact]
+    public void Fishers_exact_test_matches_whole_number_sums_on_near_symmetric_huge_tables()
+    {
+        // A few events (k) against windows of about 10^6 to 10^15 a few events apart, where splits either side of the
+        // mode are nearly as likely, in every orientation (transposed, mirrored, windows swapped), against the exact sum
+        // of the splits as likely as the observed one or less, by whole numbers:
+        // C(k, x) total!/(total - x)! (n - total)!/(n - total - k + x)! of their sum, n!/(n - k)!.
+        foreach (var size in new[] { 1_000_000L, 100_000_000L, 1_000_000_000_000L, 1_000_000_000_000_000L })
+        {
+            for (var k = 1; k <= 9; k++)
+            {
+                foreach (var (more, baselineMore) in Enumerable.Range(0, 16).Select(i => (i / 4, i % 4)))
+                {
+                    var (total, baselineTotal) = (size + more, size + baselineMore);
+                    for (var events = 0; events <= k; events++)
+                    {
+                        var exact = Exact(events, total, k - events, baselineTotal);
+                        var (n, rest, baselineRest) = (total + baselineTotal, total - events, baselineTotal - (k - events));
+                        foreach (var (a, t, b, bt) in new[]
+                        {
+                            (events, total, k - events, baselineTotal),
+                            (k - events, baselineTotal, events, total),
+                            (events, (long)k, rest, n - k),
+                            (rest, total, baselineRest, baselineTotal),
+                        })
+                        {
+                            var fast = RateChangeEndpoints.FisherExact(a, t, b, bt);
+                            Assert.True(Math.Abs(fast - exact) <= exact * 1e-9, $"{a}/{t} against {b}/{bt}: {fast}, exactly {exact}");
+                        }
+                    }
+                }
+            }
+        }
+
+        static double Exact(long events, long total, long baselineEvents, long baselineTotal)
+        {
+            var (k, n) = (events + baselineEvents, total + baselineTotal);
+            var ways = Enumerable.Range(0, (int)k + 1)
+                .Select(x => Choose(k, x) * Falling(total, x) * Falling(n - total, k - x))
+                .ToList();
+            var observed = ways[(int)events];
+            var tails = ways.Where(w => w <= observed).Aggregate(System.Numerics.BigInteger.Zero, (sum, w) => sum + w);
+            return Math.Exp(System.Numerics.BigInteger.Log(tails) - System.Numerics.BigInteger.Log(Falling(n, k)));
+        }
+
+        static System.Numerics.BigInteger Falling(long n, long k) =>
+            Enumerable.Range(0, (int)k).Aggregate(System.Numerics.BigInteger.One, (c, i) => c * (n - i));
+
+        static System.Numerics.BigInteger Choose(long n, long k) =>
+            Enumerable.Range(1, (int)k).Aggregate(System.Numerics.BigInteger.One, (c, i) => c * (n - k + i) / i);
+    }
+
     [Fact]
     public void Fishers_exact_test_matches_a_sum_over_every_split_of_small_tables()
     {
         // Every table of windows up to 14 events, against exact sums of the splits as likely as the observed one or less
-        // (whole numbers: C(k, x) C(n - k, total - x) out of C(n, total)), the same 1e-7 allowed for rounding.
+        // (whole numbers: C(k, x) C(n - k, total - x) out of C(n, total)); as likely counts, exactly (before r18, within
+        // 1e-7 allowed for rounding).
         for (var total = 1; total <= 14; total++)
         {
             for (var baselineTotal = 1; baselineTotal <= 14; baselineTotal++)
@@ -349,7 +414,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
                         var splits = Enumerable.Range(Math.Max(0, k - baselineTotal), Math.Min(k, total) - Math.Max(0, k - baselineTotal) + 1)
                             .Select(x => (X: x, Ways: Choose(k, x) * Choose(n - k, total - x))).ToList();
                         var observed = Choose(k, events) * Choose(n - k, total - events);
-                        var tails = splits.Where(s => s.Ways * 10_000_000 <= observed * 10_000_001).Aggregate(System.Numerics.BigInteger.Zero, (sum, s) => sum + s.Ways);
+                        var tails = splits.Where(s => s.Ways <= observed).Aggregate(System.Numerics.BigInteger.Zero, (sum, s) => sum + s.Ways);
                         var exact = (double)tails / (double)Choose(n, total);
                         Assert.Equal(exact, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), 1e-12);
                     }
@@ -409,9 +474,11 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     {
         // Query:MaxRows 50, so 50 values fetched of 301 message templates: 300 steady on 10 events each hour, and target
         // from 10 to 35 (z 3.71), the only change listed. The store says there are more (the query has no limit of its
-        // own to stop it), so the family is the 301 templates on 5 events or more, as under the default limit, and target
-        // may be chance; the response is truncated by that alone, with one change listed (before, the store never read
-        // a row past the 50, so the family was the 50 fetched, target was significant, and nothing was truncated).
+        // own to stop it), and more than 50 on 5 events or more, so the family is the distinct templates, at most
+        // (events - distinct) / 4: 301, which every one of them being on 5 events or more makes the count under the
+        // default limit too. Target may be chance; the response is truncated by that alone, with one change listed (before
+        // r17, the store never read a row past the 50, so the family was the 50 fetched, target was significant, and
+        // nothing was truncated). With one-off values the family is smaller than the distinct values: the next test.
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" });
         var client = server.CreateAuthenticatedClient();
         foreach (var (hour, target) in new[] { (11, 10), (12, 35) })
@@ -429,6 +496,132 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         Assert.Equal(("target", 35L, 10L, 3.71, false), (change.GetProperty("label").GetString(), change.GetProperty("events").GetInt64(),
             change.GetProperty("baselineEvents").GetInt64(), Math.Round(change.GetProperty("zScore").GetDouble(), 2), change.GetProperty("significant").GetBoolean()));
         Assert.True(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Past_the_row_limit_the_values_compared_are_bounded_by_the_propertys_own_events()
+    {
+        // Query:MaxRows 50, and more than 50 services on 5 events or more (60 on 5 each hour, and target, from 9 to 37 of
+        // about 5300, z 4.12), so the family is bounded by the distinct services (2061: 1000 one-off services each hour)
+        // and by the events with a service: at most (2646 - 2061) / 4 = 146 could be on 5 or more, so target is
+        // significant (z 3.86 needed for 3 properties of 146 values). 4000 events each hour have no service (before, the
+        // bound was of every event in both windows, (10646 - 2061) / 4 = 2146, so the family was all 2061 services and
+        // target may be chance, needing z 4.46).
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" });
+        var client = server.CreateAuthenticatedClient();
+        foreach (var (hour, events) in new[] { (11, 9), (12, 37) })
+        {
+            var random = new Random(hour);
+            List<string?> services =
+            [
+                .. Enumerable.Range(0, 300).Select(i => $"steady{i / 5}"),
+                .. Enumerable.Repeat("target", events),
+                .. Enumerable.Range(0, 1000).Select(i => $"once{hour}-{i}"),
+                .. Enumerable.Repeat<string?>(null, 4000),
+            ];
+            var start = new DateTimeOffset(2026, 12, 3, hour, 0, 0, TimeSpan.Zero);
+            await IngestAsync(client, services.OrderBy(_ => random.Next()).Select((s, i) =>
+                At(start.AddTicks(TimeSpan.TicksPerHour * i / services.Count), s is null ? "\"Kind\": \"plain\"" : $"\"service\": \"{s}\"")));
+        }
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        var target = result.GetProperty("changes").EnumerateArray().Single(c => c.GetProperty("value").GetString() == "target");
+        Assert.Equal(("@Service", 37L, 9L, 4.12, true), (target.GetProperty("property").GetProperty("name").GetString(), target.GetProperty("events").GetInt64(),
+            target.GetProperty("baselineEvents").GetInt64(), Math.Round(target.GetProperty("zScore").GetDouble(), 2), target.GetProperty("significant").GetBoolean()));
+        Assert.True(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Histograms_stay_within_the_row_limit_and_count_every_event()
+    {
+        // A busy hour against the one before (and against both, which holds it, and against a baseline around it, with
+        // the spike a hole in it), at Query:MaxRows 50: every query's limit and rows within 50, the window histograms and
+        // the finer count of the hottest bucket included (before, 61 buckets of a minute, and 60 finer ones), with the
+        // same response as under the default limit. At Query:MaxRows 1, where not even one bucket of the baseline's
+        // two pieces fits, each window is counted whole: the same totals.
+        var start = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
+        var lines = Enumerable.Range(0, 150 * 80).Select(i => start.AddTicks(TimeSpan.TicksPerMinute * i / 80))
+            .Select((at, i) => At(at, $"\"Color\": \"{(i % (at.Hour == 12 ? 2 : 4) == 0 ? "blue" : "red")}\", \"Host\": \"h{i % 3}\""))
+            .Concat(Enumerable.Range(0, 120).Select(i => At(new DateTimeOffset(2026, 12, 3, 12, 30, 0, TimeSpan.Zero).AddMilliseconds(i * 400), "\"Color\": \"green\", \"Host\": \"h0\"")))
+            .ToList();
+        string[] queries = [Spike, Spike + "&baselineFrom=2026-12-03T11:00:00Z&baselineTo=2026-12-03T13:00:00Z", Spike + "&baselineFrom=2026-12-03T11:00:00Z&baselineTo=2026-12-03T13:30:00Z"];
+
+        async Task<string[]> AnalyseAsync(string maxRows, List<(int Limit, int Rows)>? calls)
+        {
+            await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = maxRows }, services =>
+            {
+                if (calls is not null)
+                {
+                    services.AddSingleton<IEventQuery>(sp => new RowRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), calls));
+                }
+            });
+            var client = server.CreateAuthenticatedClient();
+            foreach (var chunk in lines.Chunk(4000))
+            {
+                await IngestAsync(client, chunk);
+            }
+
+            return
+            [
+                .. await Task.WhenAll(queries.Select(async query =>
+                {
+                    var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + query, Ct);
+                    return $"{result.GetProperty("events").GetInt64()}/{result.GetProperty("baselineEvents").GetInt64()} "
+                        + $"{result.GetProperty("properties").GetInt32()} {result.GetProperty("truncated").GetBoolean()}: {string.Join(", ", Changes(result))}";
+                })),
+            ];
+        }
+
+        var calls = new List<(int Limit, int Rows)>();
+        var limited = await AnalyseAsync("50", calls);
+        var unlimited = await AnalyseAsync(EventAggregation.MaxLimit.ToString(CultureInfo.InvariantCulture), null);
+        var whole = await AnalyseAsync("1", null);
+
+        Assert.Equal(unlimited, limited);
+        Assert.All(calls, call => Assert.True(call.Limit <= 50 && call.Rows <= 50, $"{call.Limit} {call.Rows}"));
+        Assert.Contains(calls, call => call.Rows > 40);
+        Assert.Equal(unlimited.Select(r => r.Split(' ')[0]), whole.Select(r => r.Split(' ')[0]));
+        Assert.Equal(["4920/4800", "4920/9720", "4920/12120"], unlimited.Select(r => r.Split(' ')[0]));
+    }
+
+    [Fact]
+    public void Histogram_buckets_fit_the_row_limit()
+    {
+        // Windows of a second to a day at any tick, with and without a hole: the buckets the store can return (whole
+        // seconds from the epoch, counted a bucket at a time here) fit Query:MaxRows, and only under 4 can none fit. From
+        // 64 up, the width splits the region's time into 60, as before r18.
+        var random = new Random(18);
+        for (var i = 0; i < 300; i++)
+        {
+            var from = new DateTimeOffset(2026, 12, 3, 0, 0, 0, TimeSpan.Zero).AddTicks(random.NextInt64(TimeSpan.TicksPerDay));
+            var length = TimeSpan.FromTicks(random.NextInt64(TimeSpan.TicksPerSecond, i % 3 == 0 ? TimeSpan.TicksPerDay : TimeSpan.TicksPerHour / 4));
+            var window = new TimeWindow(from, from + length);
+            var holeFrom = from.AddTicks(random.NextInt64(length.Ticks));
+            TimeWindow? hole = i % 2 == 0 ? null : new TimeWindow(holeFrom, holeFrom.AddTicks(random.NextInt64(window.To.UtcTicks - holeFrom.UtcTicks)));
+            List<TimeWindow> pieces = hole is not { } h ? [window] : [.. new[] { new TimeWindow(window.From, h.From), new TimeWindow(h.To, window.To) }.Where(p => p.From < p.To)];
+            foreach (var maxRows in new[] { 1, 2, 3, 4, 5, 8, 50, 61, 63, 64, 100, 10_000 })
+            {
+                if (RateChangeEndpoints.HistogramWidth(window, hole, maxRows) is not { } width)
+                {
+                    Assert.True(maxRows < 4, $"{maxRows}");
+                    continue;
+                }
+
+                var seconds = (long)width.TotalSeconds;
+                var buckets = pieces.SelectMany(p => Enumerable.Range(0, (int)((p.To - p.From).Ticks / width.Ticks) + 2)
+                        .Select(s => Math.Min(p.From.UtcTicks + (s * width.Ticks), p.To.UtcTicks - 1)))
+                    .Select(t => (t - DateTimeOffset.UnixEpoch.UtcTicks) / width.Ticks)
+                    .Distinct().Count();
+                Assert.Equal(buckets, RateChangeEndpoints.AlignedBuckets(pieces, width));
+                Assert.True(buckets <= maxRows, $"{buckets} of {maxRows}");
+                if (maxRows >= 64)
+                {
+                    var ticks = pieces.Sum(p => (p.To - p.From).Ticks);
+                    Assert.Equal(Math.Max(1, (ticks + (60 * TimeSpan.TicksPerSecond) - 1) / (60 * TimeSpan.TicksPerSecond)), seconds);
+                }
+            }
+        }
     }
 
     [Fact]
@@ -506,6 +699,35 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
             }
 
             return await inner.AggregateAsync(aggregation, cancellationToken);
+        }
+    }
+
+    // Reads through the embedded store, recording each query's row limit and the rows it returned.
+    private sealed class RowRecordingQuery(IEventQuery inner, List<(int Limit, int Rows)> calls) : IEventQuery
+    {
+        public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
+        {
+            var found = await inner.SearchAsync(search, cancellationToken);
+            Record(search.Limit, found.Count);
+            return found;
+        }
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            inner.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
+        {
+            var result = await inner.AggregateAsync(aggregation, cancellationToken);
+            Record(Math.Max(aggregation.Limit, aggregation.Query.Limit ?? 0), result.Rows.Count);
+            return result;
+        }
+
+        private void Record(int limit, int rows)
+        {
+            lock (calls)
+            {
+                calls.Add((limit, rows));
+            }
         }
     }
 
