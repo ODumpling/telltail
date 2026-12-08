@@ -1,0 +1,135 @@
+using System.Diagnostics.CodeAnalysis;
+
+namespace TellTail.Query;
+
+/// <summary>
+/// The values of a dashboard's variables, for the queries that reference them as <c>{{name}}</c>. A variable stands
+/// for one or more text values after a comparison operator or <c>in</c>: <c>@Service = {{service}}</c>,
+/// <c>@Service in {{service}}</c>, <c>@Message ci_contains {{text}}</c>. The parser turns each value into a literal of the
+/// syntax tree, so values are bound parameters like any other literal and can never change the query's syntax.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A value that reads as a TQL number (<c>500</c>, <c>-1.5</c>) also compares as that number where the other side can
+/// hold one (an attribute, a number built-in, arithmetic): <c>StatusCode = {{status}}</c> with <c>500</c> matches the
+/// number 500 or the text '500'. Ordering (<c>&lt;</c>, <c>&gt;=</c>, ...) uses the number where it reads as one.
+/// </para>
+/// <para>
+/// Several values: <c>=</c> and <c>in</c> match any of them, <c>!=</c> and <c>not in</c> none of them, <c>like</c>,
+/// <c>ci_contains</c> and <c>matches</c> any of them; an ordering takes one value only.
+/// </para>
+/// <para>
+/// <b>All</b> (a variable with no value: null, or an empty list): every comparison on it is left out of the query, as
+/// if it were true, so <c>@Service = {{service}} and @Level = 'Error'</c> is <c>@Level = 'Error'</c>. Under <c>not</c> a
+/// left-out comparison is still true, so <c>not (@Service = {{service}})</c> matches nothing.
+/// </para>
+/// Variables are only for dashboard panel queries (and the queries that list a variable's values): elsewhere (searches,
+/// alerts, signals, live tail) a <c>{{name}}</c> is an error, so they never reach <c>EventPredicate</c>.
+/// </remarks>
+public sealed class QueryVariables
+{
+    /// <summary>Longest variable name.</summary>
+    public const int MaxNameLength = 64;
+
+    /// <summary>Most values one variable holds when a query runs (twice this many literals at most, for number-like values).</summary>
+    public const int MaxValues = 100;
+
+    /// <summary>Longest value.</summary>
+    public const int MaxValueLength = 1000;
+
+    /// <summary>Most variables one query is given.</summary>
+    public const int MaxVariables = 20;
+
+    private readonly Dictionary<string, IReadOnlyList<string>?> _values;
+
+    private QueryVariables(Dictionary<string, IReadOnlyList<string>?> values) => _values = values;
+
+    /// <summary>The names (as given).</summary>
+    public IReadOnlyCollection<string> Names => _values.Keys;
+
+    /// <summary>
+    /// Variables with these values: a list of values (empty: All), or null for All. Names compare ignoring case.
+    /// </summary>
+    /// <exception cref="ArgumentException">A name or value isn't valid (see <see cref="Problem"/>).</exception>
+    public static QueryVariables Of(IReadOnlyDictionary<string, IReadOnlyList<string>?> values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        if (Problem(values) is { } problem)
+        {
+            throw new ArgumentException(problem, nameof(values));
+        }
+
+        return new(values.ToDictionary(v => v.Key, v => v.Value is { Count: > 0 } list ? (IReadOnlyList<string>?)[.. list] : null, StringComparer.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Variables with these names, every one All: to check a saved query, whose values are only known when it runs.
+    /// A query that parses with them uses only these variables, each where a variable can stand.
+    /// </summary>
+    public static QueryVariables Named(IEnumerable<string> names)
+    {
+        ArgumentNullException.ThrowIfNull(names);
+        var values = new Dictionary<string, IReadOnlyList<string>?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names)
+        {
+            values.TryAdd(name, null);
+        }
+
+        return new(values);
+    }
+
+    /// <summary>
+    /// What is wrong with these variables' names and values, or null: at most <see cref="MaxVariables"/>, each name valid
+    /// (<see cref="IsValidName"/>) and different (ignoring case), at most <see cref="MaxValues"/> values of at most
+    /// <see cref="MaxValueLength"/> characters, none holding a NUL character.
+    /// </summary>
+    public static string? Problem(IReadOnlyDictionary<string, IReadOnlyList<string>?> values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        if (values.Count > MaxVariables)
+        {
+            return $"Give at most {MaxVariables} variables.";
+        }
+
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, list) in values)
+        {
+            if (!IsValidName(name))
+            {
+                return $"'{name}' isn't a variable name: use letters, digits and _ (not starting with a digit), at most {MaxNameLength} characters.";
+            }
+
+            if (!names.Add(name))
+            {
+                return $"{{{{{name}}}}} is given twice.";
+            }
+
+            if (list is null)
+            {
+                continue;
+            }
+
+            if (list.Count > MaxValues)
+            {
+                return $"{{{{{name}}}}} has over {MaxValues} values.";
+            }
+
+            if (list.Any(v => v is null || v.Length > MaxValueLength || v.Contains('\0')))
+            {
+                return $"{{{{{name}}}}} has a value that is missing, over {MaxValueLength} characters or holds a NUL character.";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A variable name: ASCII letters, digits and <c>_</c>, not starting with a digit, 1 to <see cref="MaxNameLength"/>
+    /// characters.
+    /// </summary>
+    public static bool IsValidName([NotNullWhen(true)] string? name) =>
+        name is { Length: > 0 and <= MaxNameLength } && (name[0] == '_' || char.IsAsciiLetter(name[0])) && name.All(c => c == '_' || char.IsAsciiLetterOrDigit(c));
+
+    /// <summary>The variable's values (null: All), or false if there is no such variable.</summary>
+    internal bool TryGet(string name, out IReadOnlyList<string>? values) => _values.TryGetValue(name, out values);
+}
