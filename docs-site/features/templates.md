@@ -75,7 +75,7 @@ The fields are those of the API (see the [API reference](/reference/api)), witho
 | Kind | Fields |
 | --- | --- |
 | Signal | `title`, `filter`, `group` |
-| Dashboard | `title`, `timeRange`, `refreshInterval`, `panels` (`title`, `query`, `visualization`, `width`, `height`, in order) |
+| Dashboard | `title`, `timeRange`, `refreshInterval`, `panels` (`title`, `query`, `visualization`, `width`, `height`, and `options` when any is set, in order; see [panel types](/features/dashboards-alerts#panel-types) and [colours and thresholds](/features/dashboards-alerts#colours-and-thresholds)) |
 | Channel | `name`, `kind`, `url`, `recipients`, `plugin` (the plugin instance's name), `severity`, `project`, `issueType`, `labels`, `username`, `titleTemplate`, `bodyTemplate`, `secrets` |
 | AlertRule | `title`, `query`, `operator`, `threshold`, `window`, `interval`, `suppressFor`, `muted`, `signals` and `channels` (by name); for a [new-or-regressed error group rule](/features/dashboards-alerts#new-or-regressed-error-groups), `kind: "errorGroups"` and its `service` and `environment` (its `query` is empty) |
 

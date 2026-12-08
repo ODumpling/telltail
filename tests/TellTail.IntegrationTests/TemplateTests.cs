@@ -95,6 +95,11 @@ public sealed class TemplateTests : IAsyncDisposable
 
         var dashboard = bundle["dashboards"]!.AsArray().Single()!;
         Assert.Equal(["Errors", "Slowest"], Names(dashboard["panels"], "title"));
+        // Options only where set, and only what is set.
+        Assert.False(dashboard["panels"]![0]!.AsObject().ContainsKey("options"));
+        Assert.Equal(
+            """{"max":5000,"unit":"ms","thresholds":[{"value":1000,"color":"yellow"},{"value":3000,"color":"#e04040"}]}""",
+            dashboard["panels"]![1]!["options"]!.ToJsonString());
 
         // One kind at a time; anything else is refused.
         var signalsOnly = JsonNode.Parse(await client.GetStringAsync("/api/templates/export?kinds=signals", Ct))!.AsObject();
@@ -152,6 +157,7 @@ public sealed class TemplateTests : IAsyncDisposable
         bundle["signals"]![0]!["filter"] = "@Level in ['Error', 'Fatal']";
         bundle["channels"]!.AsArray().Single(c => (string)c!["name"]! == "Pager")!["severity"] = "critical";
         bundle["dashboards"]![0]!["panels"]![1]!["width"] = 12;
+        bundle["dashboards"]![0]!["panels"]![1]!["options"]!["thresholds"]![1]!["color"] = "red";
         var result = await ImportAsync(client, bundle.ToJsonString());
 
         Assert.Equal(new TemplateSummary(0, 3, 6, 0, 0), result.Summary);
@@ -160,7 +166,9 @@ public sealed class TemplateTests : IAsyncDisposable
         Assert.Equal(
             [new TemplateChange("title", "Errors", "ERRORS"), new TemplateChange("filter", "@Level = 'Error'", "@Level in ['Error', 'Fatal']")],
             signal.Changes.OrderByDescending(c => c.Field));
-        Assert.Equal([new TemplateChange("panels[1].width", "6", "12")], Item(result, "dashboard", "Ops").Changes);
+        Assert.Equal(
+            [new TemplateChange("panels[1].width", "6", "12"), new TemplateChange("panels[1].options.thresholds[1].color", "#e04040", "red")],
+            Item(result, "dashboard", "Ops").Changes);
         Assert.Equal([new TemplateChange("severity", "warning", "critical")], Item(result, "channel", "Pager").Changes);
         Assert.Equal("unchanged", Item(result, "channel", "Ops hook").Action);
         Assert.Equal("unchanged", Item(result, "alert", "Error spike").Action);
@@ -244,6 +252,25 @@ public sealed class TemplateTests : IAsyncDisposable
 
         // All or nothing: the valid signal wasn't saved either.
         Assert.Empty((await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!);
+    }
+
+    /// <summary>A threshold with no value or colour is reported against it, never imported as 0 or no colour.</summary>
+    [Fact]
+    public async Task A_threshold_without_a_value_or_colour_is_reported()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        var response = await client.PostAsync(
+            "/api/templates/import",
+            Content("""
+                {"kind": "Dashboard", "version": 1, "spec": {"title": "Board", "panels": [
+                  {"title": "Gauge", "query": "select count(*)", "visualization": "gauge", "width": 3, "height": 1,
+                   "options": {"thresholds": [{"value": null, "color": "red"}, {"value": 5, "color": null}]}}]}}
+                """),
+            Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var errors = Item((await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!, "dashboard", "Board").Errors;
+        Assert.Equal(["panels[0].options.thresholds[0].value", "panels[0].options.thresholds[1].color"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.Empty((await client.GetFromJsonAsync<List<JsonElement>>("/api/dashboards", Ct))!);
     }
 
     [Fact]
@@ -951,6 +978,7 @@ public sealed class TemplateTests : IAsyncDisposable
         foreach (var (name, type) in new (string, Type)[]
         {
             ("signal", typeof(SignalTemplate)), ("dashboard", typeof(DashboardTemplate)), ("panel", typeof(PanelTemplate)),
+            ("panelOptions", typeof(PanelOptionsTemplate)), ("threshold", typeof(ThresholdTemplate)),
             ("channel", typeof(ChannelTemplate)), ("alertRule", typeof(AlertRuleTemplate)),
         })
         {
@@ -986,10 +1014,14 @@ public sealed class TemplateTests : IAsyncDisposable
                 title = "Ops",
                 timeRange = "1h",
                 refreshInterval = "1m",
-                panels = new[]
+                panels = new object[]
                 {
                     new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 6, height = 2 },
-                    new { title = "Slowest", query = "select max(Duration)", visualization = "value", width = 6, height = 1 },
+                    new
+                    {
+                        title = "Slowest", query = "select max(Duration)", visualization = "gauge", width = 6, height = 1,
+                        options = new { max = 5000.0, unit = "ms", thresholds = new[] { new { value = 1000.0, color = "yellow" }, new { value = 3000.0, color = "#e04040" } } },
+                    },
                 },
             },
             Ct)).EnsureSuccessStatusCode();
