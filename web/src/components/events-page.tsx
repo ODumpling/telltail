@@ -71,7 +71,9 @@ export function EventsPage() {
   const { refetch: refetchSignals } = signalList
   useEffect(() => {
     if (unknownIds && !checkedNow)
-      void refetchSignals().then((result) => mounted() && setChecked({ ids: signalsParam, ok: !result.isError }))
+      void refetchSignals().then((result) => {
+        if (mounted()) setChecked({ ids: signalsParam, ok: !result.isError })
+      })
   }, [unknownIds, checkedNow, signalsParam, refetchSignals, mounted])
   const trustedList = unknownIds && !(checkedNow && checked.ok) ? undefined : signalList.data
   const signals = useMemo(() => selectSignals(selectedIds, trustedList), [selectedIds, trustedList])

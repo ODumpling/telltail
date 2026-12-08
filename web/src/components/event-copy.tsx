@@ -26,8 +26,12 @@ export function useEventCopy(id: string, json: string | undefined) {
     // The clipboard API is missing on plain-HTTP origins other than localhost.
     if (!navigator.clipboard) return setState({ what, result: 'failed' })
     navigator.clipboard.writeText(text).then(
-      () => mounted() && setState({ what, result: 'copied' }),
-      () => mounted() && setState({ what, result: 'failed' }),
+      () => {
+        if (mounted()) setState({ what, result: 'copied' })
+      },
+      () => {
+        if (mounted()) setState({ what, result: 'failed' })
+      },
     )
   }
   const copied = (what: 'link' | 'json') => state?.what === what && state.result === 'copied'

@@ -102,17 +102,13 @@ function ImportSection() {
       ),
     onSuccess: (result) => {
       if (result.dryRun) {
-        if (mounted()) {
-          setPlan(result)
-          setOutcome(null)
-        }
+        setPlan(result)
+        setOutcome(null)
         return
       }
 
-      if (mounted()) {
-        setOutcome(result)
-        setPlan(result.applied ? null : result)
-      }
+      setOutcome(result)
+      setPlan(result.applied ? null : result)
       if (result.applied) {
         for (const key of [['signals'], ['dashboards'], ['alerts'], ['workspaces']]) void queryClient.invalidateQueries({ queryKey: key })
       }

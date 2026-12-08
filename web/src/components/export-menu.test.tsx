@@ -1,10 +1,10 @@
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { renderApp, signedIn } from '@/test/render-app'
-import { settleWithoutWindow } from '@/test/without-window'
 import { ExportMenu } from '@/components/export-menu'
 import type { AggregateResult, Dashboard, LogEvent } from '@/lib/api'
+import { renderApp, signedIn } from '@/test/render-app'
+import { settleWithoutWindow } from '@/test/without-window'
 
 // uPlot draws on a canvas jsdom doesn't have.
 vi.mock('uplot', () => ({

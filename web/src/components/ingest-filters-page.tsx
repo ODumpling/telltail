@@ -14,7 +14,6 @@ import {
   type IngestFilter,
   type IngestFilterMode,
 } from '@/lib/api'
-import { useMounted } from '@/lib/use-mounted'
 
 const globalScope = 'global'
 
@@ -89,7 +88,6 @@ export function IngestFiltersPage() {
 type Row = IngestFilter & { id: number }
 
 function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiKey?: ApiKey }) {
-  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const max = apiKey ? maxKeyFilters : maxGlobalFilters
@@ -110,12 +108,10 @@ function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiK
       }
     },
     onSuccess: () => {
-      if (!mounted()) return
       setRowErrors({})
       setFormError(undefined)
     },
     onError: (error, submitted) => {
-      if (!mounted()) return
       // The server keys errors by position in what was sent (`filters[i]`): moved onto those rows.
       const byRow: Record<number, string> = {}
       let rest: string | undefined

@@ -21,7 +21,6 @@ import {
   type Role,
   type User,
 } from '@/lib/api'
-import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -43,7 +42,8 @@ function errorsFrom(error: Error, fallback: string): Record<string, string> {
 export function UsersPage() {
   const { data, isPending, isError } = useQuery(usersQuery)
   const { data: auth } = useQuery(authStateQuery)
-  const [creating, setCreating] = useState(false)
+  // A token per opened add form, so an add that finishes late closes only its own form.
+  const [creating, setCreating] = useState<object | null>(null)
   const [resetting, setResetting] = useState<User | null>(null)
   const [tokensOf, setTokensOf] = useState<User | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -66,7 +66,7 @@ export function UsersPage() {
             onClick={() => {
               setNotice(null)
               setResetting(null)
-              setCreating(true)
+              setCreating({})
             }}
           >
             <Plus aria-hidden />
@@ -83,9 +83,9 @@ export function UsersPage() {
 
       {creating && (
         <CreateUserForm
-          onCancel={() => setCreating(false)}
+          onCancel={() => setCreating(null)}
           onCreated={(user) => {
-            setCreating(false)
+            setCreating((open) => (open === creating ? null : open))
             setNotice(`Added ${user.userName}. Share the password with them securely.`)
           }}
         />
@@ -96,9 +96,10 @@ export function UsersPage() {
           key={resetting.id}
           user={resetting}
           onCancel={() => setResetting(null)}
-          onDone={() => {
-            setResetting(null)
-            setNotice(`Password for ${resetting.userName} changed. They were signed out everywhere.`)
+          onDone={(done) => {
+            // Finished after another user's form opened (this one went away meanwhile): leave that form open.
+            setResetting((open) => (open?.id === done.id ? null : open))
+            setNotice(`Password for ${done.userName} changed. They were signed out everywhere.`)
           }}
         />
       )}
@@ -133,7 +134,7 @@ export function UsersPage() {
                 directoryPassword={Boolean(auth?.ldap && user.ldap)}
                 onResetPassword={() => {
                   setNotice(null)
-                  setCreating(false)
+                  setCreating(null)
                   setResetting(user)
                 }}
                 onShowTokens={() => setTokensOf(user)}
@@ -179,7 +180,6 @@ function UserTokens({ user, onClose }: { user: User; onClose: () => void }) {
 }
 
 function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (user: User) => void }) {
-  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [userName, setUserName] = useState('')
@@ -191,9 +191,9 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
     mutationFn: createUser,
     onSuccess: (user) => {
       void queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
-      if (mounted()) onCreated(user)
+      onCreated(user)
     },
-    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.')),
+    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.')),
   })
 
   function submit(event: FormEvent) {
@@ -287,15 +287,15 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
   )
 }
 
-function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: () => void; onDone: () => void }) {
-  const mounted = useMounted()
+function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: () => void; onDone: (user: User) => void }) {
   const id = useId()
   const [password, setPassword] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
   const reset = useMutation({
     mutationFn: () => resetPassword(user.id, password),
-    onSuccess: () => mounted() && onDone(),
-    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.')),
+    // Runs even if this form went away meanwhile (another user's opened): the page still says it's done.
+    onSuccess: () => onDone(user),
+    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.')),
   })
 
   function submit(event: FormEvent) {
@@ -360,27 +360,17 @@ function UserRow({
   onResetPassword: () => void
   onShowTokens: () => void
 }) {
-  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
-  const onError = (e: Error) => mounted() && setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
+  const onError = (e: Error) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
   const onSettled = () => queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
   const update = useMutation({
     mutationFn: (changes: { role?: Role; disabled?: boolean }) => updateUser(user.id, changes),
-    onMutate: () => {
-      if (mounted()) setError(null)
-    },
+    onMutate: () => setError(null),
     onError,
     onSettled,
   })
-  const remove = useMutation({
-    mutationFn: () => deleteUser(user.id),
-    onMutate: () => {
-      if (mounted()) setError(null)
-    },
-    onError,
-    onSettled,
-  })
+  const remove = useMutation({ mutationFn: () => deleteUser(user.id), onMutate: () => setError(null), onError, onSettled })
   const busy = update.isPending || remove.isPending
 
   return (

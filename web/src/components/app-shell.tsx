@@ -6,8 +6,8 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { authStateQuery, logout, versionQuery } from '@/lib/api'
 import { hasRole, signedOut } from '@/lib/auth'
-import { useWorkspace } from '@/lib/workspaces'
 import { useMounted } from '@/lib/use-mounted'
+import { useWorkspace } from '@/lib/workspaces'
 
 type NavItem = { to: string; label: string; icon: LucideIcon }
 

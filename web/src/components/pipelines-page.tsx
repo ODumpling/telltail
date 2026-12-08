@@ -25,7 +25,6 @@ import {
   type ProcessorType,
   type StepOutcome,
 } from '@/lib/api'
-import { useMounted } from '@/lib/use-mounted'
 
 const globalScope = 'global'
 
@@ -356,7 +355,6 @@ export function PipelinesPage() {
 }
 
 function PipelineEditor({ processors: saved, apiKey }: { processors: PipelineProcessor[]; apiKey?: ApiKey }) {
-  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const max = apiKey ? maxKeyProcessors : maxGlobalProcessors
@@ -379,13 +377,11 @@ function PipelineEditor({ processors: saved, apiKey }: { processors: PipelinePro
       return saved
     },
     onSuccess: (saved, { sent }) => {
-      if (!mounted()) return
       setRowErrors({})
       setRowWarnings(warningsByRow(saved.warnings, sent))
       setFormError(undefined)
     },
     onError: (error, { sent }) => {
-      if (!mounted()) return
       const { rows: byRow, rest } = errorsByRow(error, sent)
       setRowErrors(byRow)
       setFormError(rest)
@@ -892,7 +888,6 @@ const outcomeLabels: Record<StepOutcome, string> = {
 }
 
 function TestPane({ rows, keyId, onErrors }: { rows: Draft[]; keyId?: number; onErrors: (byRow: Record<number, RowErrors>) => void }) {
-  const mounted = useMounted()
   const id = useId()
   const asKey = keyId !== undefined
   const [kind, setKind] = useState<'line' | 'event'>('line')
@@ -903,12 +898,11 @@ function TestPane({ rows, keyId, onErrors }: { rows: Draft[]; keyId?: number; on
     mutationFn: async ({ processors, event }: { processors: PipelineProcessor[]; sent: Draft[]; event?: unknown }) =>
       testPipeline({ processors, scope: asKey ? 'key' : 'global', keyId, ...(kind === 'line' ? { line: sample } : { event }) }),
     onError: (error, { sent }) => {
-      if (!mounted()) return
       const { rows: byRow, rest } = errorsByRow(error, sent)
       onErrors(byRow)
       setLocalError(rest ?? (Object.keys(byRow).length > 0 ? 'Fix the processors marked above, then run the test again.' : undefined))
     },
-    onSuccess: () => mounted() && setLocalError(undefined),
+    onSuccess: () => setLocalError(undefined),
   })
 
   function submit(event: FormEvent) {

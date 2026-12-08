@@ -91,8 +91,8 @@ export function BrowserFields({
 
 /** The OpenTelemetry web SDK setup for a public key, with a copy button. */
 export function BrowserSnippet({ token }: { token: string | null }) {
-  const mounted = useMounted()
   const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const mounted = useMounted()
   const snippet = browserSnippet(window.location.origin, token)
   return (
     <div className="flex flex-col gap-2">
@@ -105,8 +105,12 @@ export function BrowserSnippet({ token }: { token: string | null }) {
           onClick={() => {
             if (!navigator.clipboard) return setCopy('failed')
             navigator.clipboard.writeText(snippet).then(
-              () => mounted() && setCopy('copied'),
-              () => mounted() && setCopy('failed'),
+              () => {
+                if (mounted()) setCopy('copied')
+              },
+              () => {
+                if (mounted()) setCopy('failed')
+              },
             )
           }}
         >
@@ -133,7 +137,6 @@ export function BrowserSnippet({ token }: { token: string | null }) {
 
 /** A public key's settings editor and snippet, shown under its row. */
 export function BrowserSettings({ apiKey, onClose }: { apiKey: ApiKey; onClose: () => void }) {
-  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState(() => draftOf(apiKey))
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -141,9 +144,9 @@ export function BrowserSettings({ apiKey, onClose }: { apiKey: ApiKey; onClose: 
     mutationFn: (access: BrowserAccess) => saveApiKeyBrowserAccess(apiKey.id, access),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey })
-      if (mounted()) onClose()
+      onClose()
     },
-    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
+    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
   })
 
   function submit(event: FormEvent) {

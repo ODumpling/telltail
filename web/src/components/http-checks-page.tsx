@@ -26,7 +26,6 @@ import {
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { formatDateTime, formatEvery } from '@/lib/format'
-import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -158,25 +157,20 @@ function runMessage(run: HttpCheckRun): string {
 }
 
 function CheckRow({ check, canEdit, editing, onEdit }: { check: HttpCheck; canEdit: boolean; editing: boolean; onEdit: () => void }) {
-  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
   const invalidate = () => queryClient.invalidateQueries({ queryKey: httpChecksQuery.queryKey })
   const remove = useMutation({
     mutationFn: () => deleteHttpCheck(check.id),
-    onMutate: () => {
-      if (mounted()) setMessage(null)
-    },
-    onError: (e) => mounted() && setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true }),
+    onMutate: () => setMessage(null),
+    onError: (e) => setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true }),
     onSettled: invalidate,
   })
   const run = useMutation({
     mutationFn: () => runHttpCheck(check.id),
-    onMutate: () => {
-      if (mounted()) setMessage(null)
-    },
-    onSuccess: (result) => mounted() && setMessage({ text: runMessage(result), error: !result.success }),
-    onError: () => mounted() && setMessage({ text: 'Couldn’t run the check. Try again.', error: true }),
+    onMutate: () => setMessage(null),
+    onSuccess: (result) => setMessage({ text: runMessage(result), error: !result.success }),
+    onError: () => setMessage({ text: 'Couldn’t run the check. Try again.', error: true }),
     onSettled: invalidate,
   })
   const busy = remove.isPending || run.isPending
@@ -276,7 +270,6 @@ function validate(form: FormState): Record<string, string> {
 }
 
 function CheckForm({ check, onDone }: { check: HttpCheck | null; onDone: () => void }) {
-  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [form, setForm] = useState<FormState>(() => ({
@@ -305,9 +298,9 @@ function CheckForm({ check, onDone }: { check: HttpCheck | null; onDone: () => v
     mutationFn: (input: HttpCheckInput) => (check ? updateHttpCheck(check.id, input) : createHttpCheck(input)),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: httpChecksQuery.queryKey })
-      if (mounted()) onDone()
+      onDone()
     },
-    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t save the check. Try again.')),
+    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the check. Try again.')),
   })
 
   function submit(event: FormEvent) {

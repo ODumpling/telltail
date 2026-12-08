@@ -7,7 +7,6 @@ import { Textarea } from '@/components/ui/textarea'
 import { authStateQuery, errorsFrom, pinEvent, pinQuery, pinsQuery, unpinEvent, type Pin as PinInfo } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { formatDateTime } from '@/lib/format'
-import { useMounted } from '@/lib/use-mounted'
 
 /** Server limit on a pin's note. */
 const maxNoteLength = 2000
@@ -47,7 +46,6 @@ function useRefreshPin(eventId: string) {
 
 /** `eventId` is the id the page loaded (its cache key), which `pin.eventId` should equal. */
 function PinnedNotice({ eventId, pin, canEdit }: { eventId: string; pin: PinInfo; canEdit: boolean }) {
-  const mounted = useMounted()
   const refresh = useRefreshPin(eventId)
   const [confirming, setConfirming] = useState(false)
   // Focus returns to Unpin after Cancel (the buttons swap, so focus would otherwise drop to the page).
@@ -55,7 +53,7 @@ function PinnedNotice({ eventId, pin, canEdit }: { eventId: string; pin: PinInfo
   const unpin = useMutation({
     mutationFn: () => unpinEvent(eventId),
     onSuccess: () => {
-      if (mounted()) setConfirming(false)
+      setConfirming(false)
       void refresh(null)
     },
     onError: () => void refresh(),
@@ -112,7 +110,6 @@ function PinnedNotice({ eventId, pin, canEdit }: { eventId: string; pin: PinInfo
 }
 
 function PinForm({ eventId }: { eventId: string }) {
-  const mounted = useMounted()
   const refresh = useRefreshPin(eventId)
   const [open, setOpen] = useState(false)
   const [cancelled, setCancelled] = useState(false)
@@ -122,10 +119,8 @@ function PinForm({ eventId }: { eventId: string }) {
   const pin = useMutation({
     mutationFn: () => pinEvent(eventId, note),
     onSuccess: (created) => {
-      if (mounted()) {
-        setOpen(false)
-        setNote('')
-      }
+      setOpen(false)
+      setNote('')
       void refresh(created)
     },
     // Already pinned by someone else, say: show the current pin.

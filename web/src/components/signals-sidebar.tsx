@@ -21,7 +21,6 @@ import {
 import { hasRole } from '@/lib/auth'
 import { arrangeSignals, describeSignals, groupNames, maxSelectedSignals } from '@/lib/signals'
 import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
-import { useMounted } from '@/lib/use-mounted'
 
 /**
  * Saved, shared filters beside the Events list, ungrouped ones first, then under each group's heading. Checking several
@@ -41,7 +40,6 @@ export function SignalsSidebar({
   onToggle: (id: number) => void
   currentFilter: string
 }) {
-  const mounted = useMounted()
   const { data: all, isPending, isError } = useQuery(signalsQuery)
   const { current: workspace, choose } = useWorkspace()
   const signals = workspace && all ? all.filter((s) => workspace.signalIds.includes(s.id) || selected.includes(s.id)) : all
@@ -56,10 +54,8 @@ export function SignalsSidebar({
   const remove = useMutation({
     mutationFn: (id: number) => deleteSignal(id),
     // A signal an alert rule uses is refused (409) with the rules' names.
-    onError: (e) => mounted() && setRemoveError(errorsFrom(e, 'Couldn’t delete the signal. Try again.').form ?? 'Couldn’t delete the signal. Try again.'),
-    onMutate: () => {
-      if (mounted()) setRemoveError(null)
-    },
+    onError: (e) => setRemoveError(errorsFrom(e, 'Couldn’t delete the signal. Try again.').form ?? 'Couldn’t delete the signal. Try again.'),
+    onMutate: () => setRemoveError(null),
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
       // Workspaces drop a deleted signal.
@@ -253,7 +249,6 @@ function SignalForm({
   groups: string[]
   onDone: () => void
 }) {
-  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const [title, setTitle] = useState(initial.title)
@@ -274,9 +269,9 @@ function SignalForm({
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
-      if (mounted()) onDone()
+      onDone()
     },
-    onError: (e) => mounted() && setErrors(errorsFrom(e, 'Couldn’t save the signal. Try again.')),
+    onError: (e) => setErrors(errorsFrom(e, 'Couldn’t save the signal. Try again.')),
   })
 
   return (

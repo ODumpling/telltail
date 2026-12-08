@@ -63,23 +63,19 @@ function AssistantForm({ settings, onReload }: { settings: AssistantSettings; on
   const [version, setVersion] = useState(settings.version)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [conflict, setConflict] = useState(false)
-  const mounted = useMounted()
   const anthropic = provider === 'anthropic'
 
   const save = useMutation({
     mutationFn: saveAssistantSettings,
     onSuccess: (saved) => {
-      if (mounted()) {
-        setErrors({})
-        setApiKey('')
-        setRemoveKey(false)
-        setVersion(saved.version)
-      }
+      setErrors({})
+      setApiKey('')
+      setRemoveKey(false)
+      setVersion(saved.version)
       queryClient.setQueryData(assistantSettingsQuery.queryKey, saved)
       void queryClient.invalidateQueries({ queryKey: assistantStatusQuery.queryKey, exact: true })
     },
     onError: (error) => {
-      if (!mounted()) return
       if (error instanceof ApiError && error.status === 409) {
         setErrors({})
         setConflict(true)

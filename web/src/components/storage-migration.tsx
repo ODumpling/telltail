@@ -15,7 +15,6 @@ import {
   type StorageMigration,
 } from '@/lib/api'
 import { formatCount, formatDuration } from '@/lib/format'
-import { useMounted } from '@/lib/use-mounted'
 
 const busyPhases = new Set(['copying', 'pausing', 'cuttingOver'])
 
@@ -134,7 +133,6 @@ const emptyConnection: ClickHouseConnection = {
 }
 
 function ConnectForm() {
-  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [connection, setConnection] = useState(emptyConnection)
@@ -143,19 +141,15 @@ function ConnectForm() {
 
   const test = useMutation({
     mutationFn: testClickHouseConnection,
-    onMutate: () => {
-      if (mounted()) setErrors({})
-    },
-    onSuccess: (result, sent) => mounted() && setTested({ ...result, for: sent }),
-    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t test the connection. Try again.')),
+    onMutate: () => setErrors({}),
+    onSuccess: (result, sent) => setTested({ ...result, for: sent }),
+    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t test the connection. Try again.')),
   })
   const start = useMutation({
     mutationFn: startStorageMigration,
-    onMutate: () => {
-      if (mounted()) setErrors({})
-    },
+    onMutate: () => setErrors({}),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: storageMigrationQuery.queryKey }),
-    onError: (error) => mounted() && setErrors(errorsFrom(error, 'Couldn’t start the migration. Try again.')),
+    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t start the migration. Try again.')),
   })
 
   const update = (change: Partial<ClickHouseConnection>) => {
@@ -349,14 +343,13 @@ function Stat({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function CutOver({ status }: { status: MigrationStatus }) {
-  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [confirmed, setConfirmed] = useState(false)
   const cutOver = useMutation({
     mutationFn: () => changeStorageMigration('cutover'),
     onSettled: () => {
-      if (mounted()) setConfirmed(false)
+      setConfirmed(false)
       return queryClient.invalidateQueries({ queryKey: storageMigrationQuery.queryKey })
     },
   })
