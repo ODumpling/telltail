@@ -13,7 +13,7 @@ using TellTail.Storage.Embedded;
 
 namespace TellTail.Server;
 
-public static class EventStorage
+public static partial class EventStorage
 {
     /// <summary>
     /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/> and <see cref="IEventQuery"/>,
@@ -47,6 +47,13 @@ public static class EventStorage
                     sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties,
                     sp.GetRequiredService<IOptions<StorageOptions>>().Value.Bloom);
                 SegmentArchiving.UseConfiguredArchive(store, sp);
+                var logger = sp.GetRequiredService<ILogger<DuckDbEventStore>>();
+                if (store.UpgradedHotProfileRows is { } upgraded)
+                {
+                    LogHotProfilesUpgraded(logger, upgraded);
+                }
+
+                store.UnknownFrames = (count, example) => LogUnknownFrames(logger, count, example);
                 return store;
             });
             builder.Services.AddSingleton(sp => new DualWriteStore(
@@ -102,6 +109,12 @@ public static class EventStorage
             !File.Exists(EventMigrationState.PathIn(dataPath)) || ReadMigration(dataPath) is { Phase: EventMigrationPhase.CutOver };
         return store;
     }
+
+    [LoggerMessage(LogLevel.Information, "Converted {Rows} hot profile samples to frame ids (stored before this version as frame names)")]
+    private static partial void LogHotProfilesUpgraded(ILogger logger, long rows);
+
+    [LoggerMessage(LogLevel.Warning, "A profile read found {Count} frame ids with no name in the hot table or the segments' frames files (one: {Example:x16}); they show as <unknown frame>. Was a frames file deleted or damaged?")]
+    private static partial void LogUnknownFrames(ILogger logger, int count, ulong example);
 
     // Unreadable: the server starts on the embedded store; StorageMigration logs why and the wizard shows it.
     private static EventMigrationState? ReadMigration(string dataPath)

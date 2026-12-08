@@ -346,9 +346,10 @@ public sealed partial class DuckDbEventStore
     /// Writes the rows of <paramref name="source"/> (a table or <c>read_parquet</c>) matching <paramref name="where"/> as a
     /// segment file: <c>&lt;folder&gt;/yyyy/MM/dd/seg-&lt;id&gt;.parquet</c>, zstd, sorted by the signal's sort key, flushed to
     /// disk before it gets its final name, with the attributes it shreds (DuckDbEventStore.Shredding.cs), then its token
-    /// bloom sidecar (DuckDbEventStore.Blooms.cs), or for profile samples its frame names file (<see cref="WriteFramesAsync"/>),
-    /// whose names come from <paramref name="frames"/>. Uncataloged: the caller registers them (or deletes them), with the
-    /// format written (<see cref="WriteFormat"/>). The only writer of segment files, for seals and rewrites alike.
+    /// bloom sidecar (DuckDbEventStore.Blooms.cs). A profile segment's frame names file (<see cref="WriteFramesAsync"/>),
+    /// whose names come from <paramref name="frames"/>, is published before the segment file. Uncataloged: the caller
+    /// registers them (or deletes them), with the format written (<see cref="WriteFormat"/>). The only writer of segment
+    /// files, for seals and rewrites alike.
     /// </summary>
     /// <param name="frames">
     /// Profile samples: a relation of <c>frame_id</c> and <c>name</c> holding at least the names of the frames the rows'
@@ -368,15 +369,17 @@ public sealed partial class DuckDbEventStore
         if (signal.FramesTable is not null)
         {
             ArgumentNullException.ThrowIfNull(frames);
-            if (framesPath is null)
-            {
-                // An older format (tests): its stacks hold the names themselves.
-                source = $"(SELECT * REPLACE ({StackNamesSql("src.stack", frames)} AS stack) FROM (SELECT * FROM {source}) AS src) AS s";
-            }
         }
 
         try
         {
+            if (signal.FramesTable is not null && framesPath is null)
+            {
+                // An older format (tests): its stacks hold the names themselves.
+                await SetFrameNamesAsync(connection, frames!, cancellationToken);
+                source = $"(SELECT * REPLACE ({StackNamesSql("src.stack", relativePath)} AS stack) FROM (SELECT * FROM {source}) AS src) AS s";
+            }
+
             var shredded = await ChooseShreddedAsync(connection, signal, source, where, parameters, cancellationToken);
 
             // DuckDB (1.5) marks every column OPTIONAL in the Parquet schema, NOT NULL ones too, and has no option to
@@ -406,13 +409,17 @@ public sealed partial class DuckDbEventStore
                 file.Flush(flushToDisk: true);
             }
 
-            File.Move(tempPath, path);
-            var bytes = new FileInfo(path).Length;
+            // The frames file first: a segment file is never published without its names, so a migration snapshotting
+            // segment files (or a crash) never finds one alone. A crash here leaves the temp file and an uncataloged
+            // frames file, both deleted on open (RemoveUncommittedSegmentFiles).
             if (framesPath is not null)
             {
-                await WriteFramesAsync(connection, relativePath, framesPath, frames!, cancellationToken);
+                await WriteFramesAsync(connection, tempPath, framesPath, frames!, cancellationToken);
+                SegmentWriteStep?.Invoke("frames");
             }
 
+            File.Move(tempPath, path);
+            var bytes = new FileInfo(path).Length;
             return new WrittenSegment(relativePath, bytes, shredded, await WriteBloomAsync(connection, signal, relativePath, cancellationToken), format, framesPath);
         }
         catch
@@ -427,16 +434,30 @@ public sealed partial class DuckDbEventStore
 
             throw;
         }
+        finally
+        {
+            if (signal.FramesTable is not null && framesPath is null)
+            {
+                await ResetFrameNamesAsync(connection);
+            }
+        }
     }
 
     /// <summary>
-    /// Writes the frame names file of the profile segment file at <paramref name="relativePath"/> (in place): one row of
+    /// For tests: called with each step's name as <see cref="WriteSegmentFileAsync"/> reaches it (<c>frames</c>: a
+    /// profile segment's frames file published, its segment file not yet); throwing stops the write there.
+    /// </summary>
+    internal Action<string>? SegmentWriteStep { get; set; }
+
+    /// <summary>
+    /// Writes the frame names file of the profile segment file at <paramref name="segmentFile"/> (a full path, the
+    /// unpublished temp file) as <paramref name="framesPath"/> (relative): one row of
     /// <c>frame_id</c> and <c>name</c> for each frame its stacks refer to, sorted by id, from <paramref name="frames"/>;
     /// zstd Parquet, flushed before it gets its final name. A read of the segment looks up only the names of the stacks
     /// it picks here, so it never holds a whole chunk of rows' frame names (#280).
     /// </summary>
     private async Task WriteFramesAsync(
-        DuckDBConnection connection, string relativePath, string framesPath, string frames, CancellationToken cancellationToken)
+        DuckDBConnection connection, string segmentFile, string framesPath, string frames, CancellationToken cancellationToken)
     {
         var path = FullPath(framesPath);
         var tempPath = path + TempSuffix;
@@ -446,7 +467,7 @@ public sealed partial class DuckDbEventStore
                 $"""
                 COPY (
                     SELECT frame_id, any_value(name) AS name FROM ({frames})
-                    WHERE frame_id IN (SELECT unnest(stack) FROM read_parquet({Literal(FullPath(relativePath))}))
+                    WHERE frame_id IN (SELECT unnest(stack) FROM read_parquet({Literal(segmentFile)}))
                     GROUP BY frame_id ORDER BY frame_id
                 ) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)
                 """;
@@ -493,24 +514,62 @@ public sealed partial class DuckDbEventStore
     /// </summary>
     internal static string FrameIdSql(string name) => $"('0x' || left(sha256({name}), 16))::UBIGINT";
 
+    /// <summary>The session variable <see cref="SetFrameNamesAsync"/> sets and <see cref="StackNamesSql"/> reads.</summary>
+    private const string FrameNamesVariable = "telltail_frame_names";
+
     /// <summary>
-    /// SQL for the stack <paramref name="stack"/> (frame ids) as its frame names, in order, looked up in
-    /// <paramref name="frames"/> (a relation of <c>frame_id</c> and <c>name</c>; rows may repeat).
+    /// Loads the names of <paramref name="frames"/> (a relation of <c>frame_id</c> and <c>name</c>; rows may repeat) into
+    /// a session variable of the connection for <see cref="StackNamesSql"/>: a list of maps from id to name, a frame in
+    /// the map at its id modulo the list's length (about 4 names a map). A map lookup is a linear search, so one map of
+    /// every name made a segment of many distinct names slow; a list index isn't. Its memory is the names, once each.
     /// </summary>
-    private static string StackNamesSql(string stack, string frames) =>
+    private static async Task SetFrameNamesAsync(DuckDBConnection connection, string frames, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT greatest(1, count(DISTINCT frame_id) // 4) FROM ({frames})";
+        var buckets = Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        command.CommandText =
+            $"""
+            SET VARIABLE {FrameNamesVariable} = (
+                SELECT list(coalesce(m.names, map()::MAP(UBIGINT, VARCHAR)) ORDER BY b.k)
+                FROM range({buckets}) AS b(k)
+                LEFT JOIN (
+                    SELECT k, map(list(frame_id), list(name)) AS names
+                    FROM (SELECT frame_id, any_value(name) AS name, frame_id % {buckets} AS k FROM ({frames}) GROUP BY frame_id)
+                    GROUP BY k
+                ) AS m ON m.k = b.k
+            )
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task ResetFrameNamesAsync(DuckDBConnection connection)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"RESET VARIABLE {FrameNamesVariable}";
+        await command.ExecuteNonQueryAsync(CancellationToken.None);
+    }
+
+    /// <summary>
+    /// SQL for the stack <paramref name="stack"/> (frame ids) as its frame names, in order, looked up row by row in the
+    /// names <see cref="SetFrameNamesAsync"/> loaded, so memory doesn't grow with the rows. A frame with no name there is an
+    /// error naming <paramref name="segment"/>: never a stack with frames left out.
+    /// </summary>
+    private static string StackNamesSql(string stack, string segment) =>
         $"""
-        coalesce((
-            SELECT list(f.name ORDER BY u.pos)
-            FROM (SELECT unnest({stack}) AS id, generate_subscripts({stack}, 1) AS pos) AS u
-            JOIN (SELECT frame_id, any_value(name) AS name FROM ({frames}) GROUP BY frame_id) AS f ON f.frame_id = u.id
-        ), [])
+        list_transform({stack}, lambda x: coalesce(
+            getvariable('{FrameNamesVariable}')[(x % len(getvariable('{FrameNamesVariable}')))::BIGINT + 1][x],
+            error({Literal($"The profile segment {segment} has a frame with no name in its frames file: ")} || printf('%016x', x))))
         """;
 
     /// <summary>
     /// For the event migration: writes the profile segment file <paramref name="segment"/> to <paramref name="output"/>
-    /// (Parquet) with its stacks as lists of frame names, as ClickHouse stores them, from its frames file beside it. Files
-    /// of a format before <see cref="SegmentInfo.FrameIdsFormat"/> already hold names: <c>false</c>, nothing written.
+    /// (Parquet) with its stacks as lists of frame names, as ClickHouse stores them, from its frames file beside it, row
+    /// by row (memory for the frames file's names, not the segment's rows). Files of a format before
+    /// <see cref="SegmentInfo.FrameIdsFormat"/> already hold names: <c>false</c>, nothing written.
     /// </summary>
+    /// <exception cref="FileNotFoundException">The segment holds frame ids but its frames file is gone (<see cref="FileNotFoundException.FileName"/>).</exception>
+    /// <exception cref="DuckDBException">A frame of the segment has no name in its frames file.</exception>
     public static async Task<bool> WriteProfileSegmentWithNamesAsync(
         DuckDBConnection connection, string segment, string output, CancellationToken cancellationToken = default)
     {
@@ -523,13 +582,25 @@ public sealed partial class DuckDbEventStore
             }
         }
 
-        var frames = $"SELECT frame_id, name FROM read_parquet({Literal(Path.ChangeExtension(segment, FramesExtension))})";
-        await using var copy = connection.CreateCommand();
-        copy.CommandText =
-            $"COPY (SELECT * REPLACE ({StackNamesSql("src.stack", frames)} AS stack) FROM read_parquet({Literal(segment)}) AS src) " +
-            $"TO {Literal(output)} (FORMAT parquet, COMPRESSION zstd)";
-        await copy.ExecuteNonQueryAsync(cancellationToken);
-        return true;
+        var framesFile = Path.ChangeExtension(segment, FramesExtension);
+        try
+        {
+            await SetFrameNamesAsync(connection, $"SELECT frame_id, name FROM read_parquet({Literal(framesFile)})", cancellationToken);
+            await using var copy = connection.CreateCommand();
+            copy.CommandText =
+                $"COPY (SELECT * REPLACE ({StackNamesSql("src.stack", segment)} AS stack) FROM read_parquet({Literal(segment)}) AS src) " +
+                $"TO {Literal(output)} (FORMAT parquet, COMPRESSION zstd)";
+            await copy.ExecuteNonQueryAsync(cancellationToken);
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException && !File.Exists(framesFile))
+        {
+            throw new FileNotFoundException($"The profile segment {segment} has no frames file.", framesFile, e);
+        }
+        finally
+        {
+            await ResetFrameNamesAsync(connection);
+        }
     }
 
     /// <summary>

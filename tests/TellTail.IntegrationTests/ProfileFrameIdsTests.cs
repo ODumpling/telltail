@@ -85,14 +85,8 @@ public sealed class ProfileFrameIdsTests : IDisposable
         {
             duck.Open();
             using var command = duck.CreateCommand();
-            command.CommandText =
+            command.CommandText = OldHotTable +
                 """
-                CREATE TABLE profile_samples (
-                    timestamp TIMESTAMPTZ NOT NULL, end_time TIMESTAMPTZ NOT NULL, service VARCHAR, environment VARCHAR,
-                    profile_type VARCHAR NOT NULL, unit VARCHAR NOT NULL, stack_id UBIGINT NOT NULL, stack VARCHAR[] NOT NULL,
-                    stack_size UINTEGER NOT NULL, value BIGINT NOT NULL, trace_id VARCHAR, span_id VARCHAR, labels VARCHAR NOT NULL,
-                    resource MAP(VARCHAR, VARCHAR) NOT NULL, profile_id VARCHAR NOT NULL, ingested_at TIMESTAMPTZ NOT NULL, api_key_id UINTEGER
-                );
                 INSERT INTO profile_samples VALUES
                     ($t, $t, 'checkout', 'prod', 'cpu', 'nanoseconds', $parse_id, ['main', 'parse'], 73, 5, NULL, NULL, '{}', MAP {'host.name': 'h'}, 'p', $t, NULL),
                     ($t, $t, 'checkout', 'prod', 'cpu', 'nanoseconds', $emoji_id, ['main', 'é😀'], 74, 7, NULL, NULL, '{}', MAP {}, 'p', $t, NULL);
@@ -105,6 +99,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
 
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
+            Assert.Equal(2L, store.UpgradedHotProfileRows);
             Assert.Equal((2L, 147L), (store.ProfileHotRowCount, store.ProfileHotStackBytes));
             Assert.Equal(["main;é\U0001F600 7", "main;parse 5"], await StacksAsync(store));
             await store.AppendAsync([Sample(Now.AddMinutes(-4), 1, "main;parse")], Ct);
@@ -114,10 +109,207 @@ public sealed class ProfileFrameIdsTests : IDisposable
         // Reopened (the upgrade is done once), then sealed: the names go with the rows.
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
+            Assert.Null(store.UpgradedHotProfileRows);
             var segment = (await store.SealProfilesAsync(Ct))!;
             Assert.Equal(["main", "parse", "é\U0001F600"], await FramesAsync(segment));
             Assert.Equal(["main;é\U0001F600 7", "main;parse 6"], await StacksAsync(store));
         }
+    }
+
+    // An empty hot table from before frame ids is converted too (no names to move).
+    [Fact]
+    public async Task An_empty_hot_table_from_before_frame_ids_is_upgraded_on_open()
+    {
+        using (var duck = new DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}"))
+        {
+            duck.Open();
+            using var command = duck.CreateCommand();
+            command.CommandText = OldHotTable;
+            command.ExecuteNonQuery();
+        }
+
+        using var store = DuckDbEventStore.Open(_dataPath);
+        Assert.Equal(0L, store.UpgradedHotProfileRows);
+        await store.AppendAsync([Sample(Now.AddMinutes(-4), 1, "main;parse")], Ct);
+        Assert.Equal(["main;parse 1"], await StacksAsync(store));
+        Assert.Equal(["main", "parse"], await FramesAsync((await store.SealProfilesAsync(Ct))!));
+    }
+
+    // #280 r1: a segment file is published only once its frames file is, so nothing that lists segment files (a migration's
+    // snapshot) or a crash finds one without its names. A crash between the two leaves the frames file and the segment's
+    // temp file, both deleted on open.
+    [Fact]
+    public async Task A_segment_file_is_published_after_its_frames_file()
+    {
+        var folder = Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder);
+        var kept = Directory.CreateTempSubdirectory("telltail-frames-crash-").FullName;
+        try
+        {
+            using (var store = DuckDbEventStore.Open(_dataPath))
+            {
+                await store.AppendAsync([Sample(Now.AddMinutes(-5), 3, "main;crash")], Ct);
+                string[] left = [];
+                store.SegmentWriteStep = step =>
+                {
+                    Assert.Equal("frames", step);
+                    left = [.. Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)];
+                    foreach (var file in left)
+                    {
+                        File.Copy(file, Path.Combine(kept, Path.GetFileName(file)));
+                    }
+
+                    throw new IOException("crash");
+                };
+
+                await Assert.ThrowsAsync<IOException>(() => store.SealProfilesAsync(Ct));
+                Assert.Equal([".frames", ".parquet.tmp"], left.Select(f => f.EndsWith(".parquet.tmp", StringComparison.Ordinal) ? ".parquet.tmp" : Path.GetExtension(f)).Order());
+                Assert.Empty(Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories));
+                Assert.Empty(await store.ListProfileSegmentsAsync(Ct));
+                Assert.Equal(1L, store.ProfileHotRowCount);
+
+                // As a crash would have left them.
+                foreach (var file in left)
+                {
+                    File.Copy(Path.Combine(kept, Path.GetFileName(file)), file);
+                }
+
+                store.SegmentWriteStep = null;
+            }
+
+            using (var store = DuckDbEventStore.Open(_dataPath))
+            {
+                Assert.Empty(Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories));
+                var segment = (await store.SealProfilesAsync(Ct))!;
+                Assert.Equal(["crash", "main"], await FramesAsync(segment));
+                Assert.Equal(["main;crash 3"], await StacksAsync(store));
+            }
+        }
+        finally
+        {
+            Directory.Delete(kept, recursive: true);
+        }
+    }
+
+    // A seal takes the hot rows and their names from one snapshot: appends of new frames racing it land whole in the segment
+    // or stay hot with their names, never a stack whose names went elsewhere.
+    [Fact]
+    public async Task Seals_racing_appends_of_new_frames_keep_every_name()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        const int Appends = 40;
+        var appends = Task.Run(async () =>
+        {
+            for (var i = 0; i < Appends; i++)
+            {
+                await store.AppendAsync([Sample(Now.AddMinutes(-5), i + 1, $"main;new{i};leaf{i % 3}"), Sample(Now.AddMinutes(-5), 1000, "main;shared")], Ct);
+            }
+        }, Ct);
+        while (!appends.IsCompleted)
+        {
+            await store.SealProfilesAsync(Ct);
+        }
+
+        await appends;
+        await store.SealProfilesAsync(Ct);
+
+        // Each segment's frames file names exactly the frames its stacks hold.
+        var segments = await store.ListProfileSegmentsAsync(Ct);
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        foreach (var segment in segments)
+        {
+            await using var command = duck.CreateCommand();
+            command.CommandText =
+                $"""
+                SELECT count(*) FROM (SELECT DISTINCT unnest(stack) AS frame_id FROM read_parquet('{Local(segment.Path)}'))
+                FULL JOIN read_parquet('{Local(segment.Frames!)}') USING (frame_id) WHERE name IS NULL OR frame_id IS NULL
+                """;
+            Assert.Equal(0L, Convert.ToInt64(await command.ExecuteScalarAsync(Ct), CultureInfo.InvariantCulture));
+            await FramesAsync(segment);
+        }
+
+        var stacks = await StacksAsync(store);
+        Assert.Equal(Appends + 1, stacks.Length);
+        Assert.Equal($"main;shared {Appends * 1000}", stacks[0]);
+        Assert.Equal(Enumerable.Range(0, Appends).Select(i => $"main;new{i};leaf{i % 3} {i + 1}").Order(), stacks.Skip(1).Order());
+    }
+
+    // Empty stacks and stacks that repeat a frame keep their shape hot, sealed in either format, compacted and migrated.
+    [Fact]
+    public async Task Empty_and_recursive_stacks_survive_every_path()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        ProfileSample[] Samples(DateTimeOffset at) =>
+            [Sample(at, 1, "main;f;f;leaf"), Sample(at, 2, []), Sample(at, 4, "f;f;f")];
+        string[] Expected(int times) => [$"f;f;f {4 * times}", $" {2 * times}", $"main;f;f;leaf {times}"];
+
+        await store.AppendAsync(Samples(Old), Ct);
+        Assert.Equal(Expected(1), await StacksAsync(store));
+        Assert.Equal(["f", "leaf", "main"], await FramesAsync((await store.SealProfilesAsync(Ct))!));
+        Assert.Equal(Expected(1), await StacksAsync(store));
+
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        await SealAsync(store, Samples(Old.AddMinutes(1)));
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        await store.AppendAsync(Samples(Old.AddMinutes(2)), Ct);
+        Assert.Equal(Expected(3), await StacksAsync(store));
+
+        await store.SealProfilesAsync(Ct);
+        await store.CompactAsync(RetentionPolicy.KeepForever, Now, 1_000_000, Ct);
+        var merged = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+        Assert.Equal(["f", "leaf", "main"], await FramesAsync(merged));
+        Assert.Equal(Expected(3), await StacksAsync(store));
+
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        var output = Path.Combine(_dataPath, "named.parquet");
+        Assert.True(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(merged.Path), output, Ct));
+        await using var command = duck.CreateCommand();
+        command.CommandText = $"SELECT array_to_string(stack, ';') || ' ' || sum(value) FROM read_parquet('{output}') GROUP BY stack ORDER BY sum(value) DESC";
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var rows = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add(reader.GetString(0));
+        }
+
+        Assert.Equal(Expected(3), rows);
+    }
+
+    // A frames file missing a name (damaged by hand): a read shows the frame as unknown and reports it once; the migration
+    // refuses the segment rather than send a stack with the frame left out. A frames file gone entirely is reported as such.
+    [Fact]
+    public async Task A_frame_with_no_name_is_reported_not_dropped()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var segment = (await SealAsync(store, Sample(Now.AddMinutes(-5), 3, "main;lost;leaf")))!;
+        var reports = new List<(int Count, ulong Example)>();
+        store.UnknownFrames = (count, example) => reports.Add((count, example));
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        var frames = Local(segment.Frames!);
+        await using (var command = duck.CreateCommand())
+        {
+            command.CommandText =
+                $"""
+                COPY (SELECT * FROM read_parquet('{frames}') WHERE name != 'lost') TO '{frames}.damaged' (FORMAT parquet);
+                """;
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        File.Move(frames + ".damaged", frames, overwrite: true);
+        var lost = ProfileSample.FrameId("lost");
+
+        Assert.Equal([$"main;<unknown frame {lost:x16}>;leaf 3"], await StacksAsync(store));
+        Assert.Equal([(1, lost)], reports);
+
+        var output = Path.Combine(_dataPath, "named.parquet");
+        var error = await Assert.ThrowsAsync<DuckDBException>(() => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, Ct));
+        Assert.Contains($"The profile segment {Local(segment.Path)} has a frame with no name in its frames file: {lost:x16}", error.Message, StringComparison.Ordinal);
+
+        File.Delete(frames);
+        var missing = await Assert.ThrowsAsync<FileNotFoundException>(() => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, Ct));
+        Assert.Equal(frames, missing.FileName);
     }
 
     // A frames file a seal wrote but never cataloged (a crash before the commit) is deleted on open, like its segment
@@ -135,15 +327,22 @@ public sealed class ProfileFrameIdsTests : IDisposable
             Assert.Equal(1, (await store.ArchiveAsync(Now.AddDays(-10), RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
             orphan = Path.ChangeExtension(Local(archived.Path), null) + "-orphan" + DuckDbEventStore.FramesExtension;
             File.WriteAllText(orphan, "left by a seal that never committed");
+            File.WriteAllText(Path.ChangeExtension(orphan, ".parquet.tmp"), "its segment file, never published");
         }
 
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
             store.UseArchive(archive, "p/", ArchiveOptions.DefaultCacheBytes);
             Assert.False(File.Exists(orphan));
+            Assert.False(File.Exists(Path.ChangeExtension(orphan, ".parquet.tmp")));
             Assert.False(File.Exists(Local(archived.Path)));
             Assert.True(File.Exists(Local(archived.Frames!)));
             Assert.Equal(["main;archived 3"], await StacksAsync(store));
+
+            // Retention deletes the archived segment, and its frames file here.
+            await store.ApplyRetentionAsync(new RetentionPolicy(null, null) { Profiles = TimeSpan.FromDays(15) }, Now, Ct);
+            Assert.Empty(await store.ListProfileSegmentsAsync(Ct));
+            Assert.False(File.Exists(Local(archived.Frames!)));
         }
     }
 
@@ -180,8 +379,11 @@ public sealed class ProfileFrameIdsTests : IDisposable
         Assert.Equal(SegmentInfo.FrameIdsFormat - 1, Assert.Single(await store.ListProfileSegmentsAsync(Ct)).Format);
         using (Limit(128))
         {
-            var error = await Assert.ThrowsAsync<DuckDBException>(() => store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct));
-            Assert.Contains("Out of Memory", error.Message, StringComparison.Ordinal);
+            var error = await Record.ExceptionAsync(() => store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct));
+            Assert.True(
+                error is DuckDBException && error.Message.Contains("Out of Memory", StringComparison.Ordinal),
+                "The same rows stored as names should not fit this limit: that is what makes the frame-id read above passing under it " +
+                $"mean something. If DuckDB now reads them in less, lower the limit or deepen the stacks. Got: {error?.Message ?? "no error"}");
         }
     }
 
@@ -211,6 +413,50 @@ public sealed class ProfileFrameIdsTests : IDisposable
 
         Assert.Equal(["main;é\U0001F600;leaf 1 110 VARCHAR[]", "main 2 36 VARCHAR[]"], rows);
         Assert.False(File.Exists(Path.Combine(_dataPath, "unused.parquet")));
+    }
+
+    // #280 r1: the migration puts the names back row by row, from one lookup built from the frames file, so its memory doesn't
+    // grow with the segment's rows. Before, it joined every row's ids to the names and gathered them back per row, which held
+    // the whole segment's names at once: out of memory under this limit (200,000 rows needed 3.4 GB).
+    [Fact]
+    public async Task The_migration_reads_a_segment_of_many_rows_back_as_names_in_little_memory()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var names = Enumerable.Range(0, 3000).Select(i => $"pkg/module{i % 97}.(*Type{i % 31}).Function{i}{new string('x', 20 + (i % 40))}").ToArray();
+        const int Rows = 20_000;
+        for (var batch = 0; batch < Rows / 5000; batch++)
+        {
+            await store.AppendAsync(
+                [.. Enumerable.Range(batch * 5000, 5000).Select(r => Sample(Now, r + 1, string.Join(';', Enumerable.Range(0, 20 + (r % 40)).Select(k => names[((r * 131) + (k * 7)) % 3000]))))],
+                Ct);
+        }
+
+        var segment = (await store.SealProfilesAsync(Ct))!;
+        Assert.Equal(Rows, segment.Rows);
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        await using (var limit = duck.CreateCommand())
+        {
+            limit.CommandText = "SET memory_limit = '64MB'; SET threads = 1";
+            await limit.ExecuteNonQueryAsync(Ct);
+        }
+
+        var output = Path.Combine(_dataPath, "named.parquet");
+        Assert.True(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, Ct));
+
+        // Every row's names, in order: their hash is the row's stack id.
+        await using var command = duck.CreateCommand();
+        command.CommandText = $"SELECT stack_id, stack FROM read_parquet('{output}')";
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var (rows, frames) = (0, 0L);
+        while (await reader.ReadAsync(Ct))
+        {
+            var stack = reader.GetFieldValue<List<string>>(1);
+            Assert.Equal(reader.GetFieldValue<ulong>(0), ProfileSample.HashStack(stack));
+            (rows, frames) = (rows + 1, frames + stack.Count);
+        }
+
+        Assert.Equal((Rows, Enumerable.Range(0, Rows).Sum(r => 20L + (r % 40))), (rows, frames));
     }
 
     [Fact]
@@ -296,14 +542,27 @@ public sealed class ProfileFrameIdsTests : IDisposable
 
     private string Local(string relativePath) => Path.Combine(_dataPath, relativePath);
 
-    private static ProfileSample Sample(DateTimeOffset at, long value, string stack) => new()
+    private const string OldHotTable =
+        """
+        CREATE TABLE profile_samples (
+            timestamp TIMESTAMPTZ NOT NULL, end_time TIMESTAMPTZ NOT NULL, service VARCHAR, environment VARCHAR,
+            profile_type VARCHAR NOT NULL, unit VARCHAR NOT NULL, stack_id UBIGINT NOT NULL, stack VARCHAR[] NOT NULL,
+            stack_size UINTEGER NOT NULL, value BIGINT NOT NULL, trace_id VARCHAR, span_id VARCHAR, labels VARCHAR NOT NULL,
+            resource MAP(VARCHAR, VARCHAR) NOT NULL, profile_id VARCHAR NOT NULL, ingested_at TIMESTAMPTZ NOT NULL, api_key_id UINTEGER
+        );
+
+        """;
+
+    private static ProfileSample Sample(DateTimeOffset at, long value, string stack) => Sample(at, value, stack.Split(';'));
+
+    private static ProfileSample Sample(DateTimeOffset at, long value, string[] stack) => new()
     {
         Timestamp = at,
         EndTime = at,
         Service = "checkout",
         Type = "cpu",
         Unit = "nanoseconds",
-        Stack = stack.Split(';'),
+        Stack = stack,
         Value = value,
         ProfileId = "p",
         IngestedAt = at,

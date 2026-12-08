@@ -6,6 +6,7 @@ using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Migration.Events;
 using TellTail.Server;
@@ -308,6 +309,52 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         }
     }
 
+    // #280: profile segments of both formats (stacks of names, and frame ids with a frames file beside them) reach ClickHouse
+    // as names, a stack that repeats a frame and an empty one included. While retention runs (a backfill), a profile segment
+    // whose frames file is gone counts as deleted, like one whose segment file is; at a cutover, retention paused, it fails.
+    [Fact]
+    public async Task Profile_segments_of_both_formats_migrate_as_names()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        SegmentInfo retired;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+            await store.AppendAsync([Profile(1, ["main", "f", "f", "leaf"]), Profile(2, [])], Ct);
+            await store.SealProfilesAsync(Ct);
+            store.WriteFormat = SegmentInfo.CurrentFormat;
+            await store.AppendAsync([Profile(4, ["main", "é\U0001F600", "é\U0001F600"]), Profile(8, [])], Ct);
+            await store.SealProfilesAsync(Ct);
+            await store.AppendAsync([Profile(16, ["main", "retired"])], Ct);
+            retired = (await store.SealProfilesAsync(Ct))!;
+        }
+
+        // Retention deleted its frames file; the delete of its segment file waits to be retried.
+        var frames = Path.Combine(_dataPath, retired.Frames!);
+        File.Delete(frames);
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            Assert.Equal(3, migration.State.Snapshot.Count);
+            Assert.Equal(2, await migration.BackfillAsync(cancellationToken: Ct));
+            Assert.False(migration.State.Copied.ContainsKey(retired.Path));
+
+            using var store = DuckDbEventStore.Open(_dataPath);
+            var error = await Assert.ThrowsAsync<FileNotFoundException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
+            Assert.Equal(frames, error.FileName);
+        }
+
+        using var reader = await ch.ExecuteReaderAsync("SELECT arrayStringConcat(stack, ';'), value FROM profile_samples ORDER BY value", null, null, Ct);
+        var rows = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add($"{reader.GetString(0)} {Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)}");
+        }
+
+        Assert.Equal(["main;f;f;leaf 1", " 2", "main;é\U0001F600;é\U0001F600 4", " 8"], rows);
+    }
+
     [Fact]
     public async Task Refuses_a_target_with_data_and_bad_arguments()
     {
@@ -343,6 +390,19 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         IngestedAt = start.AddSeconds(retry ? 2 : 0),
         Service = "checkout",
         Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonSerializer.SerializeToElement(1e300) },
+    };
+
+    private static ProfileSample Profile(long value, string[] stack) => new()
+    {
+        Timestamp = T0,
+        EndTime = T0,
+        Service = "checkout",
+        Type = "cpu",
+        Unit = "nanoseconds",
+        Stack = stack,
+        Value = value,
+        ProfileId = "p",
+        IngestedAt = T0,
     };
 
     private static string Describe(LogEvent e) =>

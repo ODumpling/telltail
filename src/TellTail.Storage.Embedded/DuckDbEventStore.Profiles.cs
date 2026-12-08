@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using DuckDB.NET.Data;
 using TellTail.Core.Events;
@@ -21,8 +22,9 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, stack_size, value, trace_id, span_id, labels, resource, " +
         "profile_id, ingested_at, api_key_id";
 
-    // What a flame graph's filter and stack picking read (ProfileConditions), stack aside.
-    private const string ProfileStackColumns = "timestamp, end_time, service, profile_type, unit, stack_id, stack, stack_size, value, trace_id, span_id";
+    // What a flame graph's filter and stack picking read (ProfileConditions), and its stacks.
+    private static readonly string[] ProfileStackColumns =
+        ["timestamp", "end_time", "service", "profile_type", "unit", "stack_id", "stack", "stack_size", "value", "trace_id", "span_id"];
 
     private static readonly string ProfileSchema = ProfileTableSql("profile_samples") +
         """
@@ -161,7 +163,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await ProfileSourceAsync(connection, "timestamp, service, profile_type, unit, value, profile_id", query.From, query.To, cancellationToken);
+        var source = await ProfileSourceAsync(connection, ["timestamp", "service", "profile_type", "unit", "value", "profile_id"], query.From, query.To, cancellationToken);
         var conditions = TimeConditions(query.From, query.To);
 
         await using var command = connection.CreateCommand();
@@ -258,12 +260,26 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
             }
         }
 
-        var byId = ids.Count == 0 ? [] : await ReadFrameNamesAsync(connection, source.Frames, ids, names, cancellationToken);
+        var byId = ids.Count == 0 ? [] : await ReadFrameNamesAsync(connection, source.Frames!, ids, names, cancellationToken);
+        if (ids.Count > byId.Count)
+        {
+            // Never expected (every append and rewrite writes the names of its frames): shown, and reported once per read.
+            var unknown = ids.Where(id => !byId.ContainsKey(id)).ToList();
+            UnknownFrames?.Invoke(unknown.Count, unknown[0]);
+        }
+
         var stacks = picked.Select(p => new StackValue(
             p.Names ?? [.. p.Ids!.Select(id => byId.TryGetValue(id, out var name) ? name : names.Share($"<unknown frame {id:x16}>"))],
             p.Value)).ToList();
         return new ProfileStacks(stacks, total, count);
     }
+
+    /// <summary>
+    /// Called once by a stacks read that found frame ids with no name in the hot table or the frames files it read (shown
+    /// as <c>&lt;unknown frame …&gt;</c>), with how many and one of them. Never expected: a frames file damaged or
+    /// deleted by hand. The server logs a warning.
+    /// </summary>
+    public Action<int, ulong>? UnknownFrames { get; set; }
 
     // The names of frames ids from frames (hot table and segments' frames files, in the read's snapshot), shared.
     private static async Task<Dictionary<ulong, string>> ReadFrameNamesAsync(
@@ -287,7 +303,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await ProfileSourceAsync(connection, "timestamp, end_time, service, profile_type, unit, value, trace_id, span_id", filter.From, filter.To, cancellationToken);
+        var source = await ProfileSourceAsync(connection, ["timestamp", "end_time", "service", "profile_type", "unit", "value", "trace_id", "span_id"], filter.From, filter.To, cancellationToken);
 
         await using var command = connection.CreateCommand();
         command.CommandText =
@@ -353,23 +369,27 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     /// to <c>profile_frames</c>, in one transaction (the table is copied, not altered: DuckDB replays an ALTER's expression
     /// from the WAL badly, see CatalogSchema), then checkpointed.
     /// </summary>
-    private static void UpgradeHotProfileStacks(DuckDBConnection connection)
+    /// <returns>The rows converted; <c>null</c> when the table already holds frame ids.</returns>
+    private static long? UpgradeHotProfileStacks(DuckDBConnection connection)
     {
         using var command = connection.CreateCommand();
         command.CommandText =
             "SELECT data_type FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = 'profile_samples' AND column_name = 'stack' AND database_name = current_database()";
         if (command.ExecuteScalar() is not "VARCHAR[]")
         {
-            return;
+            return null;
         }
+
+        command.CommandText = "SELECT count(*) FROM profile_samples";
+        var rows = Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
 
         command.CommandText =
             $"""
             BEGIN TRANSACTION;
-            INSERT INTO profile_frames SELECT DISTINCT {FrameIdSql("name")}, name FROM (SELECT unnest(stack) AS name FROM profile_samples);
+            INSERT INTO profile_frames (frame_id, name) SELECT DISTINCT {FrameIdSql("name")}, name FROM (SELECT unnest(stack) AS name FROM profile_samples);
             DROP TABLE IF EXISTS profile_samples_upgrade;
             {ProfileTableSql("profile_samples_upgrade")}
-            INSERT INTO profile_samples_upgrade
+            INSERT INTO profile_samples_upgrade BY NAME
             SELECT * REPLACE (list_transform(stack, lambda n: {FrameIdSql("n")}) AS stack) FROM profile_samples;
             DROP TABLE profile_samples;
             ALTER TABLE profile_samples_upgrade RENAME TO profile_samples;
@@ -377,39 +397,36 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
             CHECKPOINT;
             """;
         command.ExecuteNonQuery();
+        return rows;
     }
 
     /// <summary>
     /// The hot samples and every profile segment overlapping the range: their rows as one relation of
     /// <paramref name="columns"/> (with <c>stack</c>, also <c>stack_names</c>: segments written before frame ids give
-    /// their stacks there, names, and a NULL <c>stack</c>; the others the reverse), and the names of their frames
-    /// (<c>frame_id</c>, <c>name</c>; ids may repeat).
+    /// their stacks there, names, and a NULL <c>stack</c>; the others the reverse) and, with <c>stack</c>, the names of
+    /// their frames (<c>frame_id</c>, <c>name</c>; ids may repeat; <c>null</c> without).
     /// </summary>
-    private async Task<(string Rows, string Frames)> ProfileSourceAsync(
-        DuckDBConnection connection, string columns, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
+    private async Task<(string Rows, string? Frames)> ProfileSourceAsync(
+        DuckDBConnection connection, IReadOnlyList<string> columns, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
     {
         var segments = await FetchAsync(await ListSegmentsToSearchAsync(connection, new EventSearch { From = from, To = to }, cancellationToken, ProfileSignal.Catalog), cancellationToken);
-        var stacks = columns.Split(", ").Contains("stack");
-        var current = stacks ? columns + ", NULL::VARCHAR[] AS stack_names" : columns;
+        var stacks = columns.Contains("stack");
+        var plain = string.Join(", ", columns);
+        var current = stacks ? plain + ", NULL::VARCHAR[] AS stack_names" : plain;
+        var older = stacks ? string.Join(", ", columns.Select(c => c == "stack" ? "NULL::UBIGINT[] AS stack" : c)) + ", stack AS stack_names" : plain;
         var rows = new List<string> { $"SELECT {current} FROM profile_samples" };
         var frames = new List<string> { "SELECT frame_id, name FROM profile_frames" };
         foreach (var group in segments.GroupBy(s => s.Format >= SegmentInfo.FrameIdsFormat))
         {
             var files = string.Join(", ", group.Select(s => Literal(s.Path)));
-            if (group.Key)
+            rows.Add($"SELECT {(group.Key ? current : older)} FROM read_parquet([{files}])");
+            if (stacks && group.Key)
             {
-                rows.Add($"SELECT {current} FROM read_parquet([{files}])");
                 frames.Add($"SELECT frame_id, name FROM read_parquet([{string.Join(", ", group.Select(s => Literal(FullPath(s.Frames ?? throw new InvalidOperationException($"The profile segment {s.Path} has no frames file.")))))}])");
-            }
-            else
-            {
-                rows.Add(stacks
-                    ? $"SELECT {columns.Replace("stack, ", "NULL::UBIGINT[] AS stack, ", StringComparison.Ordinal)}, stack AS stack_names FROM read_parquet([{files}])"
-                    : $"SELECT {columns} FROM read_parquet([{files}])");
             }
         }
 
-        return (string.Join(" UNION ALL ", rows), string.Join(" UNION ALL ", frames));
+        return (string.Join(" UNION ALL ", rows), stacks ? string.Join(" UNION ALL ", frames) : null);
     }
 
     /// <summary>
