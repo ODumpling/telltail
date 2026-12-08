@@ -1,6 +1,9 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using DuckDB.NET.Data;
+using DuckDB.NET.Data.DataChunk.Reader;
+using DuckDB.NET.Data.DataChunk.Writer;
 using TellTail.Core.Storage;
 using TellTail.Query.Sql;
 
@@ -49,8 +52,8 @@ public sealed partial class DuckDbEventStore
     /// running), or the same finished UTC day, become one segment per group, holding at most <paramref name="maxRows"/>
     /// rows; segments with at least half that many are left alone. Profile segments likewise hold at most
     /// <paramref name="maxProfileStackBytes"/> of stacks (<see cref="SegmentInfo.StackBytes"/>), as a merge sorts all its
-    /// rows: one with at least half that is left alone, and so is one whose total can't be read from its file
-    /// (<see cref="CompactionResult.Unreadable"/>); at 0 or less, profile segments aren't merged. Rows
+    /// rows: one with at least half that is left alone, and so is one whose total can't be read from its file, or whose
+    /// frames file is missing (<see cref="CompactionResult.Unreadable"/>); at 0 or less, profile segments aren't merged. Rows
     /// <paramref name="policy"/> has expired as of <paramref name="now"/> are dropped on the way. Events, spans, metric
     /// data points and profile samples alike.
     /// </summary>
@@ -78,6 +81,18 @@ public sealed partial class DuckDbEventStore
                 if (maxStackBytes <= 0)
                 {
                     continue;
+                }
+
+                if (signal.FramesTable is not null)
+                {
+                    // A profile segment whose frames file is gone (deleted by hand) is left as it is, rather than fail
+                    // every pass or bake the loss into a merged segment: restoring the file makes it whole again.
+                    var lost = segments.Where(s => s.Frames is not null && Plannable(s, now, maxRows) && !File.Exists(FullPath(s.Frames))).ToList();
+                    if (lost.Count > 0)
+                    {
+                        segments = [.. segments.Except(lost)];
+                        result = result with { Unreadable = [.. result.Unreadable, .. lost.Select(s => new UnreadableSegment(s.Path, $"its frames file {s.Frames} is missing"))] };
+                    }
                 }
 
                 if (maxStackBytes != long.MaxValue)
@@ -203,7 +218,7 @@ public sealed partial class DuckDbEventStore
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                unreadable.Add(new UnreadableSegment(segment.Path, ex.Message));
+                unreadable.Add(new UnreadableSegment(segment.Path, $"its stacks' sizes couldn't be read from the file ({ex.Message})"));
                 filled.Add(segment);
             }
         }
@@ -376,8 +391,7 @@ public sealed partial class DuckDbEventStore
             if (signal.FramesTable is not null && framesPath is null)
             {
                 // An older format (tests): its stacks hold the names themselves.
-                await SetFrameNamesAsync(connection, frames!, cancellationToken);
-                source = $"(SELECT * REPLACE ({StackNamesSql("src.stack", relativePath)} AS stack) FROM (SELECT * FROM {source}) AS src) AS s";
+                source = $"(SELECT * REPLACE ({OlderStackSql("src.stack", frames!, relativePath)} AS stack) FROM (SELECT * FROM {source}) AS src) AS s";
             }
 
             var shredded = await ChooseShreddedAsync(connection, signal, source, where, parameters, cancellationToken);
@@ -434,13 +448,6 @@ public sealed partial class DuckDbEventStore
 
             throw;
         }
-        finally
-        {
-            if (signal.FramesTable is not null && framesPath is null)
-            {
-                await ResetFrameNamesAsync(connection);
-            }
-        }
     }
 
     /// <summary>
@@ -467,7 +474,7 @@ public sealed partial class DuckDbEventStore
                 $"""
                 COPY (
                     SELECT frame_id, any_value(name) AS name FROM ({frames})
-                    WHERE frame_id IN (SELECT unnest(stack) FROM read_parquet({Literal(segmentFile)}))
+                    WHERE frame_id IN (SELECT DISTINCT unnest(stack) FROM read_parquet({Literal(segmentFile)}))
                     GROUP BY frame_id ORDER BY frame_id
                 ) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)
                 """;
@@ -514,59 +521,28 @@ public sealed partial class DuckDbEventStore
     /// </summary>
     internal static string FrameIdSql(string name) => $"('0x' || left(sha256({name}), 16))::UBIGINT";
 
-    /// <summary>The session variable <see cref="SetFrameNamesAsync"/> sets and <see cref="StackNamesSql"/> reads.</summary>
-    private const string FrameNamesVariable = "telltail_frame_names";
-
     /// <summary>
-    /// Loads the names of <paramref name="frames"/> (a relation of <c>frame_id</c> and <c>name</c>; rows may repeat) into
-    /// a session variable of the connection for <see cref="StackNamesSql"/>: a list of maps from id to name, a frame in
-    /// the map at its id modulo the list's length (about 4 names a map). A map lookup is a linear search, so one map of
-    /// every name made a segment of many distinct names slow; a list index isn't. Its memory is the names, once each.
+    /// SQL for a row's stack <paramref name="stack"/> (frame ids) as its frame names, in order, from
+    /// <paramref name="frames"/> (a relation of <c>frame_id</c> and <c>name</c>; rows may repeat), for writing the format
+    /// from before frame ids (tests only: a join and a re-aggregation, its memory growing with the rows). A frame with no
+    /// name there is an error naming <paramref name="segment"/>.
     /// </summary>
-    private static async Task SetFrameNamesAsync(DuckDBConnection connection, string frames, CancellationToken cancellationToken)
-    {
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT greatest(1, count(DISTINCT frame_id) // 4) FROM ({frames})";
-        var buckets = Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-        command.CommandText =
-            $"""
-            SET VARIABLE {FrameNamesVariable} = (
-                SELECT list(coalesce(m.names, map()::MAP(UBIGINT, VARCHAR)) ORDER BY b.k)
-                FROM range({buckets}) AS b(k)
-                LEFT JOIN (
-                    SELECT k, map(list(frame_id), list(name)) AS names
-                    FROM (SELECT frame_id, any_value(name) AS name, frame_id % {buckets} AS k FROM ({frames}) GROUP BY frame_id)
-                    GROUP BY k
-                ) AS m ON m.k = b.k
-            )
-            """;
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    private static async Task ResetFrameNamesAsync(DuckDBConnection connection)
-    {
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"RESET VARIABLE {FrameNamesVariable}";
-        await command.ExecuteNonQueryAsync(CancellationToken.None);
-    }
-
-    /// <summary>
-    /// SQL for the stack <paramref name="stack"/> (frame ids) as its frame names, in order, looked up row by row in the
-    /// names <see cref="SetFrameNamesAsync"/> loaded, so memory doesn't grow with the rows. A frame with no name there is an
-    /// error naming <paramref name="segment"/>: never a stack with frames left out.
-    /// </summary>
-    private static string StackNamesSql(string stack, string segment) =>
+    private static string OlderStackSql(string stack, string frames, string segment) =>
         $"""
-        list_transform({stack}, lambda x: coalesce(
-            getvariable('{FrameNamesVariable}')[(x % len(getvariable('{FrameNamesVariable}')))::BIGINT + 1][x],
-            error({Literal($"The profile segment {segment} has a frame with no name in its frames file: ")} || printf('%016x', x))))
+        (SELECT coalesce(list(coalesce(n.name, error({Literal($"The profile segment {segment} has a frame with no name: ")} || coalesce(printf('%016x', u.id), 'NULL'))) ORDER BY u.i), [])
+         FROM (SELECT unnest({stack}) AS id, generate_subscripts({stack}, 1) AS i) AS u
+         LEFT JOIN (SELECT frame_id, any_value(name) AS name FROM ({frames}) GROUP BY frame_id) AS n ON n.frame_id = u.id)
         """;
 
     /// <summary>
     /// For the event migration: writes the profile segment file <paramref name="segment"/> to <paramref name="output"/>
-    /// (Parquet) with its stacks as lists of frame names, as ClickHouse stores them, from its frames file beside it, row
-    /// by row (memory for the frames file's names, not the segment's rows). Files of a format before
-    /// <see cref="SegmentInfo.FrameIdsFormat"/> already hold names: <c>false</c>, nothing written.
+    /// (Parquet) with its stacks as lists of frame names, as ClickHouse stores them, from its frames file beside it. The
+    /// names are loaded once into a dictionary, and each row's ids are looked up there as the copy streams
+    /// (<see cref="FrameNameLookup"/>): time linear in the frames file's names plus the segment's frames, memory for the
+    /// names and a row group per thread (<see cref="NamedRowGroupBytes"/>), not the rows (#280). Each stack keeps its
+    /// order; the rows don't (the database's <c>preserve_insertion_order</c> is off during the copy, then restored: pass a
+    /// connection to a database of its own). Files of a format before <see cref="SegmentInfo.FrameIdsFormat"/> already
+    /// hold names: <c>false</c>, nothing written.
     /// </summary>
     /// <exception cref="FileNotFoundException">The segment holds frame ids but its frames file is gone (<see cref="FileNotFoundException.FileName"/>).</exception>
     /// <exception cref="DuckDBException">A frame of the segment has no name in its frames file.</exception>
@@ -583,23 +559,121 @@ public sealed partial class DuckDbEventStore
         }
 
         var framesFile = Path.ChangeExtension(segment, FramesExtension);
+        var names = new Dictionary<ulong, string>();
         try
         {
-            await SetFrameNamesAsync(connection, $"SELECT frame_id, name FROM read_parquet({Literal(framesFile)})", cancellationToken);
-            await using var copy = connection.CreateCommand();
-            copy.CommandText =
-                $"COPY (SELECT * REPLACE ({StackNamesSql("src.stack", segment)} AS stack) FROM read_parquet({Literal(segment)}) AS src) " +
-                $"TO {Literal(output)} (FORMAT parquet, COMPRESSION zstd)";
-            await copy.ExecuteNonQueryAsync(cancellationToken);
-            return true;
+            if (!File.Exists(framesFile))
+            {
+                throw new FileNotFoundException($"The profile segment {segment} has no frames file.", framesFile);
+            }
+
+            await using var read = connection.CreateCommand();
+            read.CommandText = $"SELECT frame_id, name FROM read_parquet({Literal(framesFile)})";
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                names.TryAdd(reader.GetFieldValue<ulong>(0), reader.GetString(1));
+            }
         }
-        catch (Exception e) when (e is not OperationCanceledException && !File.Exists(framesFile))
+        catch (DuckDBException e) when (!File.Exists(framesFile))
         {
             throw new FileNotFoundException($"The profile segment {segment} has no frames file.", framesFile, e);
         }
+
+        var lookup = FrameNameLookup.For(connection);
+        lookup.Load(names, segment);
+        string? preserveOrder = null;
+        try
+        {
+            await using var copy = connection.CreateCommand();
+            copy.CommandText = "SELECT current_setting('preserve_insertion_order')::VARCHAR";
+            preserveOrder = (string?)await copy.ExecuteScalarAsync(cancellationToken);
+            copy.CommandText = "SET preserve_insertion_order = false";
+            await copy.ExecuteNonQueryAsync(cancellationToken);
+            copy.CommandText =
+                $"COPY (SELECT * REPLACE ({lookup.Function}(src.stack) AS stack) FROM read_parquet({Literal(segment)}) AS src) " +
+                $"TO {Literal(output)} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE_BYTES '{NamedRowGroupBytes}')";
+            await copy.ExecuteNonQueryAsync(cancellationToken);
+            return true;
+        }
         finally
         {
-            await ResetFrameNamesAsync(connection);
+            lookup.Load(null, "");
+            if (preserveOrder is not null)
+            {
+                try
+                {
+                    await using var restore = connection.CreateCommand();
+                    restore.CommandText = $"SET preserve_insertion_order = {(preserveOrder == "true" ? "true" : "false")}";
+                    await restore.ExecuteNonQueryAsync(CancellationToken.None);
+                }
+                catch (DuckDBException)
+                {
+                    // Unwinding from the copy's own failure (a connection that broke): that error is the one to see.
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The size a row group of <see cref="WriteProfileSegmentWithNamesAsync"/>'s output is cut at. The copy buffers a row
+    /// group per thread before writing it, and with names a default one (122,880 rows) of deep stacks holds gigabytes.
+    /// A byte limit needs the rows' order not kept, which ClickHouse doesn't need.
+    /// </summary>
+    private const string NamedRowGroupBytes = "8MB";
+
+    /// <summary>
+    /// A scalar function, registered once per connection (under a name of its own: a database's connections share their
+    /// functions), that turns a list of frame ids into their names from the dictionary <see cref="Load"/> set, and fails on
+    /// an id it doesn't hold. One dictionary lookup a frame. A lookup structure in SQL (a session variable of every name)
+    /// was rebuilt by DuckDB for each chunk of 2,048 frames, so the time grew with frames × names.
+    /// </summary>
+    private sealed class FrameNameLookup
+    {
+        private static readonly ConditionalWeakTable<DuckDBConnection, FrameNameLookup> Registered = [];
+
+        private volatile Dictionary<ulong, string>? _names;
+        private volatile string _segment = "";
+
+        /// <summary>The function's name.</summary>
+        public string Function { get; } = "telltail_frame_names_" + Guid.NewGuid().ToString("N");
+
+        public static FrameNameLookup For(DuckDBConnection connection) => Registered.GetValue(connection, c =>
+        {
+            var lookup = new FrameNameLookup();
+            c.RegisterScalarFunction<List<ulong>, List<string>>(lookup.Function, lookup.Convert, new ScalarFunctionOptions { IsPureFunction = false });
+            return lookup;
+        });
+
+        /// <summary>Sets the names the function looks up (<c>null</c>: none, so it fails) and the segment its errors name.</summary>
+        public void Load(Dictionary<ulong, string>? names, string segment)
+        {
+            _segment = segment;
+            _names = names;
+        }
+
+        private void Convert(IReadOnlyList<IDuckDBDataReader> readers, IDuckDBDataWriter writer, ulong count)
+        {
+            var names = _names ?? throw new InvalidOperationException("No frame names are loaded.");
+            for (ulong row = 0; row < count; row++)
+            {
+                if (!readers[0].IsValid(row))
+                {
+                    writer.WriteNull(row);
+                    continue;
+                }
+
+                var ids = readers[0].GetValue<List<ulong>>(row);
+                var stack = new List<string>(ids.Count);
+                foreach (var id in ids)
+                {
+                    stack.Add(names.TryGetValue(id, out var name)
+                        ? name
+                        : throw new InvalidOperationException($"The profile segment {_segment} has a frame with no name in its frames file: {id:x16}"));
+                }
+
+                writer.WriteValue(stack, row);
+            }
         }
     }
 
@@ -713,8 +787,8 @@ public sealed record CompactionResult(int SegmentsMerged, int SegmentsWritten, l
     public static readonly CompactionResult None = new(0, 0, 0, 0, 0);
 
     /// <summary>
-    /// Profile segments cataloged before the catalog recorded their stacks' sizes whose files couldn't be read for them:
-    /// left as they are, and tried again on the next pass.
+    /// Profile segments left as they are, tried again on the next pass: those cataloged before the catalog recorded their
+    /// stacks' sizes whose files couldn't be read for them, and those whose frames file is missing.
     /// </summary>
     public IReadOnlyList<UnreadableSegment> Unreadable { get; init; } = [];
 }

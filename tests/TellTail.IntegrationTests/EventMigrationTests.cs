@@ -310,8 +310,10 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
     }
 
     // #280: profile segments of both formats (stacks of names, and frame ids with a frames file beside them) reach ClickHouse
-    // as names, a stack that repeats a frame and an empty one included. While retention runs (a backfill), a profile segment
-    // whose frames file is gone counts as deleted, like one whose segment file is; at a cutover, retention paused, it fails.
+    // as names, a stack that repeats a frame and an empty one included. A frames file is deleted only after its segment file
+    // (SegmentFileReaper), so one gone beside its segment file is lost: a backfill and a cutover both fail on it, naming it
+    // (the wizard shows the message), rather than skip the segment and never finish. Once the segment file is gone too, the
+    // segment counts as deleted by retention.
     [Fact]
     public async Task Profile_segments_of_both_formats_migrate_as_names()
     {
@@ -331,18 +333,26 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             retired = (await store.SealProfilesAsync(Ct))!;
         }
 
-        // Retention deleted its frames file; the delete of its segment file waits to be retried.
         var frames = Path.Combine(_dataPath, retired.Frames!);
         File.Delete(frames);
         using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
         {
             Assert.Equal(3, migration.State.Snapshot.Count);
-            Assert.Equal(2, await migration.BackfillAsync(cancellationToken: Ct));
+            var error = await Assert.ThrowsAsync<FileNotFoundException>(() => migration.BackfillAsync(cancellationToken: Ct));
+            Assert.Equal(frames, error.FileName);
             Assert.False(migration.State.Copied.ContainsKey(retired.Path));
 
-            using var store = DuckDbEventStore.Open(_dataPath);
-            var error = await Assert.ThrowsAsync<FileNotFoundException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
-            Assert.Equal(frames, error.FileName);
+            using (var store = DuckDbEventStore.Open(_dataPath))
+            {
+                error = await Assert.ThrowsAsync<FileNotFoundException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
+                Assert.Equal(frames, error.FileName);
+            }
+
+            // Retention deleted the segment file too: skipped as deleted.
+            File.Delete(Path.Combine(_dataPath, retired.Path));
+            await migration.BackfillAsync(cancellationToken: Ct);
+            Assert.Equal(2, migration.State.Copied.Count);
+            Assert.False(migration.State.Copied.ContainsKey(retired.Path));
         }
 
         using var reader = await ch.ExecuteReaderAsync("SELECT arrayStringConcat(stack, ';'), value FROM profile_samples ORDER BY value", null, null, Ct);
@@ -401,7 +411,8 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         Unit = "nanoseconds",
         Stack = stack,
         Value = value,
-        ProfileId = "p",
+        // One profile each: two empty stacks of one profile would share ClickHouse's dedup key (the value isn't in it).
+        ProfileId = "p" + value.ToString(CultureInfo.InvariantCulture),
         IngestedAt = T0,
     };
 

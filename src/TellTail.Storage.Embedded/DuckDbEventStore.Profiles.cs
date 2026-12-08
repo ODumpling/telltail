@@ -275,9 +275,9 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     }
 
     /// <summary>
-    /// Called once by a stacks read that found frame ids with no name in the hot table or the frames files it read (shown
-    /// as <c>&lt;unknown frame …&gt;</c>), with how many and one of them. Never expected: a frames file damaged or
-    /// deleted by hand. The server logs a warning.
+    /// Called once by a stacks read that found frame ids with no name in the hot table or the segments' frames files
+    /// (shown as <c>&lt;unknown frame …&gt;</c>), with how many and one of them. Never expected: a segment's frames file
+    /// deleted, or rewritten without some names, by hand (one that can't be read fails the read). The server logs a warning.
     /// </summary>
     public Action<int, ulong>? UnknownFrames { get; set; }
 
@@ -420,9 +420,15 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         {
             var files = string.Join(", ", group.Select(s => Literal(s.Path)));
             rows.Add($"SELECT {(group.Key ? current : older)} FROM read_parquet([{files}])");
-            if (stacks && group.Key)
+            // A frames file gone (deleted by hand: the reaper deletes one only with its segment's catalog row, and not while
+            // this query, registered, may read it) is left out rather than fail the read (DuckDB fails on a missing file):
+            // its frames show as unknown, and are reported (UnknownFrames).
+            var framesFiles = stacks && group.Key
+                ? group.Select(s => FullPath(s.Frames ?? throw new InvalidOperationException($"The profile segment {s.Path} has no frames file."))).Where(File.Exists).ToList()
+                : [];
+            if (framesFiles.Count > 0)
             {
-                frames.Add($"SELECT frame_id, name FROM read_parquet([{string.Join(", ", group.Select(s => Literal(FullPath(s.Frames ?? throw new InvalidOperationException($"The profile segment {s.Path} has no frames file.")))))}])");
+                frames.Add($"SELECT frame_id, name FROM read_parquet([{string.Join(", ", framesFiles.Select(Literal))}])");
             }
         }
 

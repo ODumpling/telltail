@@ -31,6 +31,8 @@ Copies events and spans from the data folder into an empty ClickHouse database, 
 
 Only local segment files are copied: while any segment is in [object storage](/operations/tiered-storage), the migration refuses to start and to cut over.
 
+Profile segments store frame ids, with the names in a frames file beside each segment, and ClickHouse stores names. So the copy first writes each profile segment with its names put back to a temporary file in `migration/` in the data folder, one segment at a time, and deletes it once sent. Keep that much free space there: usually about the size of the segment and its frames file, but up to many times more for a segment of many distinct names that vary from stack to stack (at most about the total length of its stacks' frame names, before compression; a test segment of 2 million frames of 20,000 distinct names took 15 MB, against 0.7 MB for the segment and its frames file). A frames file missing beside its segment file, or lacking a name the segment uses, stops the copy with an error naming it, rather than leaving frames out.
+
 ### From the UI
 
 Admins: **Settings › Storage › Move to ClickHouse**.

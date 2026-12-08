@@ -459,6 +459,107 @@ public sealed class ProfileFrameIdsTests : IDisposable
         Assert.Equal((Rows, Enumerable.Range(0, Rows).Sum(r => 20L + (r % 40))), (rows, frames));
     }
 
+    // #280 r2: the names are looked up per frame in a dictionary built once from the frames file, so the time grows with names
+    // plus frames. Before, DuckDB rebuilt its lookup of every name for each 2,048 frames: this segment (100,000 names, 1 million
+    // frames) took about a minute; 200,000 names and 2 million frames took 232 s, now 1 s. Every row comes back in order: empty
+    // stacks, frames repeated in a stack, and ids with the high bit set (about half of them) included.
+    [Fact]
+    public async Task The_migration_reads_a_segment_of_many_distinct_names_in_time_linear_in_names_and_frames()
+    {
+        const int Names = 100_000;
+        const int Rows = 5_000;
+        const int Depth = 200;
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        var segment = Path.Combine(_dataPath, "seg.parquet");
+        static string Name(string i) => $"('pkg/module' || ({i}) % 97 || '.Function' || ({i}) || repeat('x', (20 + ({i}) % 40)::INT))";
+        await using (var command = duck.CreateCommand())
+        {
+            // Row r: empty when r % 7 = 0, else Depth frames, each named twice in a row.
+            command.CommandText =
+                $"""
+                COPY (SELECT {DuckDbEventStore.FrameIdSql("n")} AS frame_id, n AS name FROM (SELECT {Name("i")} AS n FROM range({Names}) AS t(i)) ORDER BY frame_id)
+                    TO '{Path.ChangeExtension(segment, DuckDbEventStore.FramesExtension)}' (FORMAT parquet);
+                COPY (SELECT r, CASE WHEN r % 7 = 0 THEN []::UBIGINT[]
+                                ELSE list_transform(range({Depth}), x -> {DuckDbEventStore.FrameIdSql(Name($"(r * 131 + (x // 2) * 7) % {Names}"))}) END AS stack
+                      FROM range({Rows}) AS t(r)) TO '{segment}' (FORMAT parquet);
+                """;
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        var output = Path.Combine(_dataPath, "named.parquet");
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        Assert.True(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, segment, output, Ct));
+        var elapsed = started.Elapsed;
+
+        await using (var command = duck.CreateCommand())
+        {
+            command.CommandText =
+                $"""
+                SELECT count(*), count(*) FILTER (WHERE list_transform(o.stack, n -> {DuckDbEventStore.FrameIdSql("n")}) = s.stack),
+                       count(*) FILTER (WHERE len(o.stack) = 0), count(*) FILTER (WHERE o.stack[1] = o.stack[2]),
+                       (SELECT count(*) FILTER (WHERE frame_id >= 9223372036854775808) FROM read_parquet('{Path.ChangeExtension(segment, DuckDbEventStore.FramesExtension)}'))
+                FROM read_parquet('{output}') AS o JOIN read_parquet('{segment}') AS s USING (r)
+                """;
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+            Assert.Equal((Rows, Rows, (Rows + 6) / 7, Rows - ((Rows + 6) / 7)), (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3)));
+            Assert.InRange(reader.GetInt64(4), Names / 3, Names * 2 / 3);
+        }
+
+        // A generous bound (about 0.5 s here), far under the minute this took before.
+        Assert.True(elapsed < TimeSpan.FromSeconds(20), $"Took {elapsed}: the lookup should be linear in names plus frames.");
+    }
+
+    // #280 r2: a frames file gone (deleted by hand) never fails a read or a compaction. The read shows its frames as unknown and
+    // reports them; compaction leaves the segment as it is and reports it, so restoring the file makes it whole, and then it
+    // merges. A frames file left by a seal that never committed waits, on open, for its segment file to be deleted first.
+    [Fact]
+    public async Task A_missing_frames_file_fails_neither_reads_nor_compaction()
+    {
+        string orphan;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var lost = (await SealAsync(store, Sample(Old, 3, "main;lost")))!;
+            await SealAsync(store, Sample(Old.AddMinutes(1), 2, "main;kept"));
+            var reports = new List<(int Count, ulong Example)>();
+            store.UnknownFrames = (count, example) => reports.Add((count, example));
+            var frames = Local(lost.Frames!);
+            var saved = frames + ".saved";
+            File.Move(frames, saved);
+
+            // "main" is named in the other segment's frames file too.
+            Assert.Equal([$"main;<unknown frame {ProfileSample.FrameId("lost"):x16}> 3", "main;kept 2"], await StacksAsync(store));
+            Assert.Equal([(1, ProfileSample.FrameId("lost"))], reports);
+
+            var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, 1_000_000, Ct);
+            Assert.Equal(0, result.SegmentsMerged);
+            var unreadable = Assert.Single(result.Unreadable);
+            Assert.Equal((lost.Path, $"its frames file {lost.Frames} is missing"), (unreadable.Path, unreadable.Error));
+
+            File.Move(saved, frames);
+            result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, 1_000_000, Ct);
+            Assert.Equal((2, 0), (result.SegmentsMerged, result.Unreadable.Count));
+            Assert.Equal(["main;lost 3", "main;kept 2"], await StacksAsync(store));
+
+            // Left by a seal that never committed, with a segment file that couldn't be deleted yet (a directory stands in).
+            orphan = Path.ChangeExtension(Local(lost.Path), null) + "-orphan";
+            Directory.CreateDirectory(orphan + ".parquet");
+            File.WriteAllText(orphan + DuckDbEventStore.FramesExtension, "names");
+        }
+
+        using (DuckDbEventStore.Open(_dataPath))
+        {
+            Assert.True(File.Exists(orphan + DuckDbEventStore.FramesExtension));
+        }
+
+        Directory.Delete(orphan + ".parquet");
+        using (DuckDbEventStore.Open(_dataPath))
+        {
+            Assert.False(File.Exists(orphan + DuckDbEventStore.FramesExtension));
+        }
+    }
+
     [Fact]
     public void A_frame_id_is_the_same_in_dotnet_and_sql()
     {

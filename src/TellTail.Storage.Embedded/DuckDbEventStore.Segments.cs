@@ -428,12 +428,14 @@ public sealed partial class DuckDbEventStore
             }
         }
 
-        foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+        // Frames files last, each only once its segment file is gone, as the reaper does (SegmentFileReaper): a segment
+        // file whose delete fails is never left without its names.
+        foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).OrderBy(f => f.EndsWith(FramesExtension, StringComparison.Ordinal)))
         {
             var relative = Path.GetRelativePath(dataPath, file).Replace('\\', '/');
             if (file.EndsWith(TempSuffix, StringComparison.Ordinal)
                 || ((file.EndsWith(".parquet", StringComparison.Ordinal) || file.EndsWith(BloomExtension, StringComparison.Ordinal)
-                        || file.EndsWith(FramesExtension, StringComparison.Ordinal))
+                        || (file.EndsWith(FramesExtension, StringComparison.Ordinal) && !Path.Exists(Path.ChangeExtension(file, ".parquet"))))
                     && !cataloged.Contains(relative)))
             {
                 // A file something else still holds open stays until a later open.

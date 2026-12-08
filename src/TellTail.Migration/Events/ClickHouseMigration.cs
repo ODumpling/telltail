@@ -255,7 +255,7 @@ public sealed class ClickHouseMigration : IDisposable
     public async Task<int> BackfillAsync(IProgress<EventMigrationProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         var pending = _state.Snapshot.Where(p => !_state.Copied.ContainsKey(p) && File.Exists(Path.Combine(_dataPath, p))).ToList();
-        return await CopyAsync(pending, progress, retentionRuns: true, cancellationToken);
+        return await CopyAsync(pending, progress, cancellationToken);
     }
 
     /// <summary>
@@ -267,11 +267,7 @@ public sealed class ClickHouseMigration : IDisposable
     /// <returns>The number of segments copied by this call.</returns>
     public Task<int> CatchUpAsync(
         IEnumerable<string> paths, IProgress<EventMigrationProgress>? progress = null, CancellationToken cancellationToken = default) =>
-        CatchUpAsync(paths, progress, retentionRuns: true, cancellationToken);
-
-    private Task<int> CatchUpAsync(
-        IEnumerable<string> paths, IProgress<EventMigrationProgress>? progress, bool retentionRuns, CancellationToken cancellationToken) =>
-        CopyAsync([.. paths.Where(p => !_state.Copied.ContainsKey(p) && File.Exists(Path.Combine(_dataPath, p)))], progress, retentionRuns, cancellationToken);
+        CopyAsync([.. paths.Where(p => !_state.Copied.ContainsKey(p) && File.Exists(Path.Combine(_dataPath, p)))], progress, cancellationToken);
 
     /// <summary>
     /// The part of a cutover that needn't hold ingest: copies <paramref name="paths"/> as <see cref="CatchUpAsync"/>
@@ -281,7 +277,7 @@ public sealed class ClickHouseMigration : IDisposable
     public async Task<CutOverBaseline> PrepareCutOverAsync(
         IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress = null, CancellationToken cancellationToken = default)
     {
-        await CatchUpAsync(paths, progress, retentionRuns: false, cancellationToken);
+        await CatchUpAsync(paths, progress, cancellationToken);
         var copied = new Dictionary<string, SegmentCheckpoint>(_state.Copied);
         foreach (var (path, checkpoint) in _state.Copied.Where(c => c.Value.Days is null && File.Exists(Path.Combine(_dataPath, c.Key))))
         {
@@ -336,7 +332,7 @@ public sealed class ClickHouseMigration : IDisposable
         }
 
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));
-        await CopyAsync([.. pending], progress, retentionRuns: false, cancellationToken);
+        await CopyAsync([.. pending], progress, cancellationToken);
 
         // Per segment: the catalog's count is what the copy found in the file and verified present in ClickHouse.
         foreach (var segment in catalog.Values.SelectMany(c => c))
@@ -400,14 +396,7 @@ public sealed class ClickHouseMigration : IDisposable
         _lock.Dispose();
     }
 
-    /// <param name="retentionRuns">
-    /// Whether retention may be deleting segments meanwhile (not paused, as a cutover pauses it): then a profile segment
-    /// whose frames file is gone counts as deleted too (a segment file's delete that fails, say while something
-    /// reads it on Windows, is retried later, after its frames file's), rather than failing the copy. Otherwise a missing
-    /// frames file fails it.
-    /// </param>
-    private async Task<int> CopyAsync(
-        IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress, bool retentionRuns, CancellationToken cancellationToken)
+    private async Task<int> CopyAsync(IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress, CancellationToken cancellationToken)
     {
         var copied = 0;
         for (var i = 0; i < paths.Count; i++)
@@ -419,13 +408,12 @@ public sealed class ClickHouseMigration : IDisposable
             {
                 checkpoint = await CopySegmentAsync(signal, path, cancellationToken);
             }
-            catch (Exception e) when (e is not OperationCanceledException
-                && (!File.Exists(Path.Combine(_dataPath, path))
-                    || (retentionRuns && e is FileNotFoundException { FileName: { } frames } && frames.EndsWith(DuckDbEventStore.FramesExtension, StringComparison.Ordinal))))
+            catch (Exception e) when (e is not OperationCanceledException && !File.Exists(Path.Combine(_dataPath, path)))
             {
                 // Deleted while listed (opening it, or DuckDB counting its rows, failed): by retention, or replaced by a rewrite the server committed just before the
-                // migration started (its rows are in the replacement, copied later); or, while retention runs, a profile segment
-                // whose frames file went first. Its staging table is dropped at cutover.
+                // migration started (its rows are in the replacement, copied later). Its staging table is dropped at cutover.
+                // A profile segment's frames file is deleted only after its segment file (SegmentFileReaper), so one missing
+                // beside its segment file is lost, and fails the copy.
                 continue;
             }
 

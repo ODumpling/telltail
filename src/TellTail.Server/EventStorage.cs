@@ -113,7 +113,7 @@ public static partial class EventStorage
     [LoggerMessage(LogLevel.Information, "Converted {Rows} hot profile samples to frame ids (stored before this version as frame names)")]
     private static partial void LogHotProfilesUpgraded(ILogger logger, long rows);
 
-    [LoggerMessage(LogLevel.Warning, "A profile read found {Count} frame ids with no name in the hot table or the segments' frames files (one: {Example:x16}); they show as <unknown frame>. Was a frames file deleted or damaged?")]
+    [LoggerMessage(LogLevel.Warning, "A profile read found {Count} frame ids with no name (one: {Example:x16}); they show as <unknown frame>. A profile segment's frames file (seg-<id>.frames) is missing, or lacks names its segment uses.")]
     private static partial void LogUnknownFrames(ILogger logger, int count, ulong example);
 
     // Unreadable: the server starts on the embedded store; StorageMigration logs why and the wizard shows it.
