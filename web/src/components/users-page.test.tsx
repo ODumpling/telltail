@@ -209,6 +209,37 @@ describe('Settings > Users', () => {
     expect(screen.getByRole('form', { name: 'Reset password for admin' })).toBeInTheDocument()
   })
 
+  it('a reset that finishes after the same user’s form was opened again leaves that form, and its own save, alone', async () => {
+    const actor = userEvent.setup()
+    const answers: ((response: Response) => void)[] = []
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), user({ id: 'u2', userName: 'bob', role: 'Viewer' })]),
+      'POST /api/users/u2/password': () => new Promise<Response>((resolve) => answers.push(resolve)),
+    })
+    const setPassword = async (password: string) => {
+      const form = await screen.findByRole('form', { name: 'Reset password for bob' })
+      await actor.type(within(form).getByLabelText('New password for bob'), password)
+      await actor.click(within(form).getByRole('button', { name: 'Set password' }))
+    }
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Reset password for bob' }))
+    await setPassword('a first long password')
+    await waitFor(() => expect(answers).toHaveLength(1))
+    // Away to admin's form and back to bob's, which starts a second save of its own.
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    await setPassword('a second long password')
+    await waitFor(() => expect(answers).toHaveLength(2))
+
+    answers[0](new Response(null, { status: 204 }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Password for bob changed')
+    const reopened = screen.getByRole('form', { name: 'Reset password for bob' })
+
+    answers[1](Response.json({ title: 'One or more validation errors occurred.', errors: { password: ['Too weak.'] } }, { status: 400 }))
+    expect(await within(reopened).findByText('Too weak.')).toBeInTheDocument()
+  })
+
   it('an add that finishes after its form closed says so and leaves a newly opened form open', async () => {
     const actor = userEvent.setup()
     let answer!: (response: Response) => void

@@ -97,8 +97,9 @@ export function UsersPage() {
           user={resetting}
           onCancel={() => setResetting(null)}
           onDone={(done) => {
-            // Finished after another user's form opened (this one went away meanwhile): leave that form open.
-            setResetting((open) => (open?.id === done.id ? null : open))
+            // Close only the form this save came from: a form opened since (another user's, or the same user's
+            // again, with its own save maybe in flight) stays open. Each opening is its own object.
+            setResetting((open) => (open === done ? null : open))
             setNotice(`Password for ${done.userName} changed. They were signed out everywhere.`)
           }}
         />
@@ -135,7 +136,7 @@ export function UsersPage() {
                 onResetPassword={() => {
                   setNotice(null)
                   setCreating(null)
-                  setResetting(user)
+                  setResetting({ ...user })
                 }}
                 onShowTokens={() => setTokensOf(user)}
               />
