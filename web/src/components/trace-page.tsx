@@ -44,18 +44,20 @@ export function TracePage({ traceId }: { traceId: string }) {
   const { data, error, isPending } = useQuery({ ...traceQuery(traceId), enabled: valid })
 
   if (!valid) return <Message title="Not a trace id" text="A trace id is 32 hexadecimal digits." />
-  if (error instanceof NotFoundError)
-    return (
-      <Message
-        title="Trace not found"
-        text="No spans of this trace are stored. It may not have been sent yet, or retention removed it."
-        traceId={traceId}
-        logsLink
-      />
-    )
+  const notFound = (
+    <Message
+      title="Trace not found"
+      text="No spans of this trace are stored. It may not have been sent yet, or retention removed it."
+      traceId={traceId}
+      logsLink
+    />
+  )
+  if (error instanceof NotFoundError) return notFound
   if (error)
     return <Message title="Couldn’t load the trace" text={queryErrorMessage(error, 'Check that the server is running, then reload.')} alert />
   if (isPending) return <p className="p-6 text-sm text-muted-foreground">Loading trace…</p>
+  // The server answers 404 rather than an empty list; treat one the same instead of failing to draw it.
+  if (data.spans.length === 0) return notFound
 
   return <TraceView spans={data.spans} traceId={data.traceId} truncated={data.truncated} />
 }
