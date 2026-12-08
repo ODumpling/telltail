@@ -663,6 +663,25 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Theory]
+    [InlineData("12:18:00Z", "12:40:00Z", 1500, "Job=runaway 400/400 +0.149")]
+    [InlineData("12:00:00Z", "12:40:00Z", 2400, "Job=runaway 400/400 +0.049")]
+    public async Task Rate_change_compares_jobs_when_the_spike_holds_the_runaway_and_the_baseline_is_the_whole_range(string from, string to, int events, string runaway)
+    {
+        // A spike dragged around the runaway's 18 minutes, or from the start of the hour shown past its end, and the
+        // baseline that hour: the runaway spans a fifth or more of both samples, but the baseline's spread is judged on its
+        // events outside the spike, which have none of it, so Job is compared and the runaway is significant (before, it
+        // was spread across both and Job was left out: no rows).
+        var data = await RateChangeBotsDatasetAsync();
+
+        var result = await RateChangeAsync(
+            data, $"from=2026-12-24T{from}&to=2026-12-24T{to}&baselineFrom=2026-12-24T12:00:00Z&baselineTo=2026-12-24T13:00:00Z");
+
+        Assert.Equal((events, 3400, 5), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        Assert.Equal(runaway, Changes(result)[0]);
+        Assert.True(result.GetProperty("changes")[0].GetProperty("significant").GetBoolean());
+    }
+
+    [Theory]
     [InlineData("from=2026-12-25T12:00:00Z&to=2026-12-25T13:00:00Z", 3360)]
     [InlineData("from=2026-12-25T12:00:00Z&to=2026-12-25T12:05:00Z", 280)]
     public async Task Rate_change_leaves_out_request_ids_beside_one_logged_all_along(string spike, int events)

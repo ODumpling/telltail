@@ -102,7 +102,10 @@ export function RateChangePanel({
       ) : data.events === 0 && data.baselineEvents === 0 ? (
         <p className="text-sm text-muted-foreground">No matching events in either window.</p>
       ) : data.changes.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No property value’s share changed by half a point or more.</p>
+        <p className="text-sm text-muted-foreground">
+          No value of the {data.properties} {data.properties === 1 ? 'property' : 'properties'} compared changed its share by half a
+          point or more.
+        </p>
       ) : (
         <div className="min-h-0 overflow-y-auto">
           <Table aria-label="Property values whose share changed most">

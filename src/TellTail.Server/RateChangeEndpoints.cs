@@ -847,6 +847,15 @@ public static class RateChangeEndpoints
         // When the events of each window's sample with the property were (spike, baseline).
         private readonly Stretch[] _stretches = new Stretch[2];
 
+        // Whether the baseline overlaps the spike and has time outside it (a baseline holding the spike): its sample
+        // then holds the spike's own events, so whether a value spread in the spike also spreads across the baseline is
+        // judged on the baseline's sampled events outside the spike (Spreads).
+        private readonly bool _outside =
+            layouts[1].From < layouts[0].To && layouts[0].From < layouts[1].To && (layouts[1].From < layouts[0].From || layouts[1].To > layouts[0].To);
+
+        // When the baseline's sampled events with the property outside the spike were (_outside).
+        private Stretch _outsideStretch;
+
         // The median events of its values in each window's sample, once counted (RepeatsIn).
         private double[]? _medianCounts;
 
@@ -890,6 +899,12 @@ public static class RateChangeEndpoints
             seen.Stretches[window] = seen.Stretches[window].With(at.At);
             seen.Ranks[window] = seen.Ranks[window].With(at.Rank);
             seen.Once += once;
+            if (window == 1 && (at.At < layouts[0].From || at.At >= layouts[0].To))
+            {
+                _outsideStretch = _outsideStretch.With(at.At);
+                seen.Outside++;
+                seen.OutsideStretch = seen.OutsideStretch.With(at.At);
+            }
         }
 
         /// <summary>
@@ -1030,15 +1045,38 @@ public static class RateChangeEndpoints
         /// <summary>
         /// Whether one of its values, on at least <see cref="RepeatEvents"/> events of a window's sample, spans
         /// <see cref="ConfinedSpan"/> or more of the time the property spans there (<see cref="Span"/>, so not a run),
-        /// and doesn't also spread across the other window's sample (on 2 or more events there, spanning as much of it): a
-        /// job running away for a stretch of the window among jobs that each run a few minutes, sampled about as often as
-        /// they are, whether or not the other window has some of its run (a baseline that holds the spike, a spike
-        /// dragged after it started, the same id run briefly before). A request's lines are each in a short stretch, or a
-        /// run; a value spread across both samples (a health check's id, a fallback id, a request retried all along) says
-        /// nothing of the others.
+        /// and doesn't also spread across the other window's sample (<see cref="SpreadsIn"/>): a job running away for a
+        /// stretch of the window among jobs that each run a few minutes, sampled about as often as they are, whether or
+        /// not the other window has some of its run (a baseline that holds the spike, a spike dragged after it started,
+        /// the same id run briefly before). A request's lines are each in a short stretch, or a run; a value spread
+        /// across both samples (a health check's id, a fallback id, a request retried all along) says nothing of the
+        /// others.
         /// </summary>
         private bool Spreads() => Enumerable.Range(0, 2).Any(w => _values.Values.Any(v =>
-            v.Counts[w] >= RepeatEvents && Span(v, w) >= ConfinedSpan && !(v.Counts[1 - w] >= 2 && Span(v, 1 - w) >= ConfinedSpan)));
+            v.Counts[w] >= RepeatEvents && Span(v, w) >= ConfinedSpan && !SpreadsIn(v, 1 - w)));
+
+        /// <summary>
+        /// Whether <paramref name="seen"/> spreads across a window's sample, the other's in <see cref="Spreads"/>: is on
+        /// 2 or more events there, spanning <see cref="ConfinedSpan"/> or more of the time the property spans there. In
+        /// a baseline holding the spike (<see cref="_outside"/>), only its events outside the spike count, and the time
+        /// the property spans there: the spike's own events in it aren't the baseline's say (a runaway job a fifth or
+        /// more of the whole range is still compared; a health check spreads outside the spike too).
+        /// </summary>
+        private bool SpreadsIn(Seen seen, int window)
+        {
+            if (window == 0 || !_outside)
+            {
+                return seen.Counts[window] >= 2 && Span(seen, window) >= ConfinedSpan;
+            }
+
+            if (seen.Outside < 2 || Run(seen, window))
+            {
+                return false;
+            }
+
+            var whole = _outsideStretch.Length;
+            return (whole > 0 ? (double)seen.OutsideStretch.Length / whole : 1) >= ConfinedSpan;
+        }
 
         /// <summary>
         /// Whether its values were seen across a window's sample: one is on 2 or more of its events, and they aren't
@@ -1075,6 +1113,11 @@ public static class RateChangeEndpoints
             public Stretch[] Ranks { get; } = new Stretch[2];
 
             public int Once { get; set; }
+
+            // Its events in the baseline's sample outside the spike, and when they were (Tally._outside).
+            public int Outside { get; set; }
+
+            public Stretch OutsideStretch { get; set; }
         }
     }
 
