@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace TellTail.Data.Alerts;
 
 /// <summary>
@@ -19,6 +21,12 @@ public interface IAlertSeriesState
 
     /// <summary>When a firing notification was last delivered to any channel.</summary>
     DateTimeOffset? LastNotifiedAt { get; set; }
+
+    /// <summary>
+    /// An anomaly rule: since when the series has had no band to judge it by (no ready baseline of the rule's current
+    /// basis, or nothing expected in its hour), while it has none; null while it has one.
+    /// </summary>
+    DateTimeOffset? BandlessSince { get; set; }
 }
 
 /// <summary>What one channel got of a series' current firing (<see cref="AlertRuleChannel"/>, <see cref="AlertGroupChannel"/>).</summary>
@@ -76,6 +84,12 @@ public sealed class AlertGroupState : IAlertSeriesState
 
     public double? LastValue { get; set; }
 
+    /// <summary>An anomaly rule: the value the group's baseline expected at the last evaluation; null while learning.</summary>
+    public double? LastExpected { get; set; }
+
+    /// <inheritdoc/>
+    public DateTimeOffset? BandlessSince { get; set; }
+
     /// <summary>The last evaluation that returned this group.</summary>
     public DateTimeOffset LastSeenAt { get; set; }
 
@@ -122,4 +136,12 @@ public sealed record AlertGroupChannel : IChannelDelivery
     /// evaluation.
     /// </summary>
     public DateTimeOffset? ResolveDueSince { get; set; }
+
+    /// <summary>
+    /// While this channel still has its resolve due (<see cref="FiringNotified"/> on an OK group): why the group resolved,
+    /// when the resolve said (an anomaly rule's series resolved without a baseline, or by its baseline learning a level
+    /// shift), so the resolve sent again says so too. Null otherwise.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ResolveReason { get; set; }
 }

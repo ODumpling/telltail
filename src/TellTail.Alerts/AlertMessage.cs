@@ -22,8 +22,17 @@ namespace TellTail.Alerts;
 /// null if none.
 /// </param>
 /// <param name="Group">The group of a grouped rule, in words (<c>@Service = checkout</c>); null for an ungrouped rule.</param>
+/// <param name="Expected">
+/// An anomaly rule: the value its baseline expected (<c>120</c>); null for a threshold rule, a test, or a series still learning.
+/// </param>
+/// <param name="Band">An anomaly rule: the usual range around <paramref name="Expected"/> (<c>95 to 145</c>); null with it.</param>
 /// <param name="ErrorGroups">
 /// An error-group rule's firing: the groups found, each with its page (null without <c>Alerts:PublicUrl</c>); null otherwise.
+/// </param>
+/// <param name="Reason">
+/// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it by,
+/// <c>No baseline to judge it by: learning it failed …</c>, or whose baseline learned a level shift as normal); null
+/// otherwise. The summary then says its lead, the text before its first colon (<c>no baseline to judge it by</c>).
 /// </param>
 public sealed record AlertMessage(
     AlertNotification Notification,
@@ -40,7 +49,10 @@ public sealed record AlertMessage(
     string? Link,
     string? Signals = null,
     string? Group = null,
-    IReadOnlyList<AlertMessageErrorGroup>? ErrorGroups = null)
+    string? Expected = null,
+    string? Band = null,
+    IReadOnlyList<AlertMessageErrorGroup>? ErrorGroups = null,
+    string? Reason = null)
 {
     public AlertNotificationKind Kind => Notification.Kind;
 
@@ -65,11 +77,15 @@ public sealed record AlertMessage(
         var valueName = ValueNameOf(rule.Query, n.Computed);
         var condition = AlertCondition.Describe(rule, valueName);
         var value = n.Kind == AlertNotificationKind.Test ? null : n.Value?.ToString(CultureInfo.InvariantCulture) ?? "no value";
+        var band = n.Kind == AlertNotificationKind.Test ? null : n.Band;
+        var expected = band is null ? null : AlertCondition.Number(band.Expected);
+        var reason = n.Kind == AlertNotificationKind.Resolved ? n.Reason : null;
+        var measured = expected is null ? $"{valueName} = {value} ({condition})" : $"{valueName} = {value}, expected {expected} ({condition})";
         var (status, summary) = n.Kind switch
         {
             AlertNotificationKind.Firing => (n.Reminder ? "Still firing" : "Firing",
-                $"[FIRING] {title}: {valueName} = {value} ({condition}){(n.Reminder ? ", still firing" : "")}"),
-            AlertNotificationKind.Resolved => ("Resolved", $"[RESOLVED] {title}: {valueName} = {value} ({condition})"),
+                $"[FIRING] {title}: {measured}{(n.Reminder ? ", still firing" : "")}"),
+            AlertNotificationKind.Resolved => ("Resolved", reason is null ? $"[RESOLVED] {title}: {measured}" : $"[RESOLVED] {title}: {Lead(reason)} ({measured})"),
             _ => ("Test", $"[TEST] {rule.Title}: test notification from TellTail"),
         };
         return new AlertMessage(
@@ -79,7 +95,10 @@ public sealed record AlertMessage(
                 ? MetricsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, n.Group)
                 : EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)], n.Group, n.Computed),
             SignalFilter.Describe(rule.Signals),
-            n.Group?.Name);
+            n.Group?.Name,
+            expected,
+            band is null ? null : $"{AlertCondition.Number(band.Lower)} to {AlertCondition.Number(band.Upper)}",
+            Reason: reason);
     }
 
     /// <summary>
@@ -122,6 +141,13 @@ public sealed record AlertMessage(
     /// <summary><c>2026-12-03 12:00:00 UTC</c>.</summary>
     public static string Time(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
 
+    // A resolve reason's lead, for the summary: the text before its first colon, starting lower-case.
+    private static string Lead(string reason)
+    {
+        var lead = reason.IndexOf(':', StringComparison.Ordinal) is > 0 and var colon ? reason[..colon] : reason.TrimEnd('.');
+        return char.ToLowerInvariant(lead[0]) + lead[1..];
+    }
+
     /// <summary>
     /// <c>{publicUrl}/events?filter=…&amp;signals=…&amp;from=…&amp;to=…</c>: the events the rule counts (a
     /// <c>select</c>'s <c>where</c>, else the filter itself, narrowed by <paramref name="signalIds"/>), and for a
@@ -140,7 +166,7 @@ public sealed record AlertMessage(
         }
 
         var filter = Filter(query, computed);
-        if (group is not null && GroupFilter(group, computed, TqlTarget.Events) is { } narrowed)
+        if (group is not null && group.Filter(computed, TqlTarget.Events) is { } narrowed)
         {
             var combined = filter is { Length: > 0 } ? $"({filter}) and {narrowed}" : narrowed;
             filter = Parses(combined, computed) ? combined : filter;
@@ -178,7 +204,7 @@ public sealed record AlertMessage(
         }
 
         var where = parsed.Where is { } w ? query.Substring(w.Span.Start, w.Span.Length) : null;
-        if (group is not null && GroupFilter(group, null, TqlTarget.Metrics) is { } narrowed)
+        if (group is not null && group.Filter(null, TqlTarget.Metrics) is { } narrowed)
         {
             where = where is { Length: > 0 } ? $"({where}) and {narrowed}" : narrowed;
         }
@@ -217,40 +243,6 @@ public sealed record AlertMessage(
             return AlertQuery.Parse(query, computed).Where is { } where ? query.Substring(where.Span.Start, where.Span.Length) : null;
         }
         catch (TqlException)
-        {
-            return null;
-        }
-    }
-
-    /// <summary><c>@Service = 'checkout' and Status = 500</c> for a group's key values; null if none can be written.</summary>
-    private static string? GroupFilter(AlertGroupKey group, ComputedFields? computed, TqlTarget target)
-    {
-        try
-        {
-            using var values = JsonDocument.Parse(group.Values);
-            var parts = new List<string>();
-            foreach (var key in values.RootElement.EnumerateObject())
-            {
-                // A shortened value would match nothing (or the wrong events): its key is left out.
-                var literal = group.IsShortened(key.Name) ? null : key.Value.ValueKind switch
-                {
-                    JsonValueKind.String => new StringLiteral(key.Value.GetString()!, default).ToString(),
-                    JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => key.Value.GetRawText(),
-                    JsonValueKind.Null => "null",
-                    _ => null,
-                };
-
-                // Each condition on its own, so one that doesn't parse (a type the property can't compare with) only
-                // leaves its key out.
-                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part, computed, target))
-                {
-                    parts.Add(part);
-                }
-            }
-
-            return parts.Count == 0 ? null : string.Join(" and ", parts);
-        }
-        catch (JsonException)
         {
             return null;
         }

@@ -137,7 +137,8 @@
     "condition": "avg(Elapsed) >= 250 in 5m",
     "signals": [],
     "service": null,
-    "environment": null
+    "environment": null,
+    "anomaly": null
   },
   "group": {
     "id": "00ecebf90e23c362166bcde38a0f4bd0",
@@ -149,6 +150,8 @@
     "shortened": []
   },
   "value": null,
+  "reason": null,
+  "expected": null,
   "operator": ">=",
   "threshold": 250,
   "window": "5m",

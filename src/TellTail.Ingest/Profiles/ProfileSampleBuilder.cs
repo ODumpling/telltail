@@ -399,7 +399,7 @@ public sealed class ProfileBudget(long maxDecompressedBytes, long requestBytes, 
     {
         if (++_rows > maxRows)
         {
-            throw new ProfileTooLargeException($"Too many profile samples in one request; send at most {maxRows} per request.") { WholeRequest = true };
+            throw new ProfileTooLargeException(TooManyRowsException.Describe("profile samples", maxRows)) { WholeRequest = true };
         }
     }
 

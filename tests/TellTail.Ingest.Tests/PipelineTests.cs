@@ -9,6 +9,9 @@ public sealed class PipelineTests
 {
     private static readonly DateTimeOffset Now = new(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
 
+    // A pattern's 100 ms limit can run out on a busy test machine, and the field is then left out (#292).
+    private static readonly PipelineServices Generous = new(matchTimeout: TimeSpan.FromSeconds(30));
+
     [Fact]
     public void Extract_with_named_patterns_sets_typed_attributes_and_built_ins()
     {
@@ -528,6 +531,23 @@ public sealed class PipelineTests
         Assert.Equal("global[0] extract: the pattern took too long", Attr(state.Event, Pipeline.ErrorAttribute).GetString());
     }
 
+    [Fact]
+    public void An_extract_pattern_runs_within_the_services_match_timeout()
+    {
+        // Checked on the compiled pattern, not by running it: a real run times out only if the limit's coarse clock ticks
+        // during it, which made this check slow and timing-dependent. How a timeout is reported is
+        // A_pattern_that_times_out_is_counted's.
+        var extract = new ExtractProcessor { Pattern = @"(?<word>\w+)" };
+
+        TimeSpan Limit(PipelineServices? services) =>
+            Assert.IsType<ExtractStep>(PipelineCompiler.Compile(extract, services: services)).MatchTimeout;
+
+        Assert.Equal(PipelineCompiler.MatchTimeout, Limit(null));
+        Assert.Equal(PipelineCompiler.MatchTimeout, Limit(PipelineServices.None));
+        Assert.Equal(TimeSpan.FromSeconds(30), Limit(new PipelineServices(matchTimeout: TimeSpan.FromSeconds(30))));
+        Assert.Equal(TimeSpan.FromTicks(1), Limit(new PipelineServices(matchTimeout: TimeSpan.FromTicks(1))));
+    }
+
     private sealed class ThrowingStep : ProcessorStep
     {
         public override string? Apply(PipelineEvent e, out bool applied) =>
@@ -541,7 +561,7 @@ public sealed class PipelineTests
 
     private static CompiledPipeline Compile(IReadOnlyList<PipelineProcessor> processors, Func<string, Func<LogEvent, bool>?>? condition = null) =>
         new("global", [.. processors.Select((p, i) => new CompiledProcessor(
-            i, p.Type, PipelineCompiler.Compile(p), p.Condition is null ? null : condition!(p.Condition), p.IgnoreFailure))]);
+            i, p.Type, PipelineCompiler.Compile(p, services: Generous), p.Condition is null ? null : condition!(p.Condition), p.IgnoreFailure))]);
 
     private static LogEvent Run(LogEvent e, params PipelineProcessor[] processors)
     {

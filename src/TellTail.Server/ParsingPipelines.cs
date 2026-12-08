@@ -137,7 +137,7 @@ public sealed partial class ParsingPipelines(
 
         var services = drafted.Count == 0
             ? enrichment
-            : new PipelineServices(enrichment.GeoIp, enrichment.UserAgents, new DraftTables(drafted, enrichment.LookupTables));
+            : new PipelineServices(enrichment.GeoIp, enrichment.UserAgents, new DraftTables(drafted, enrichment.LookupTables), enrichment.MatchTimeout);
         var processors = new List<CompiledProcessor>(draft.Count);
         for (var i = 0; i < draft.Count; i++)
         {

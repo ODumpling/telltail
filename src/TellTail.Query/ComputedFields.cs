@@ -59,6 +59,9 @@ public sealed partial class ComputedFields
     public static string RegexDefinition(string source, string pattern) =>
         $"extract({source}, {new StringLiteral(pattern, default)})";
 
+    /// <summary>The field's definition as written (TQL text); null if there's no field of that name.</summary>
+    public string? Text(string name) => _fields.TryGetValue(name, out var field) ? field.Text : null;
+
     /// <summary>The field's definition, parsed; null if there's no field of that name.</summary>
     /// <exception cref="TqlException">The stored definition no longer parses (its span is in the definition).</exception>
     public Operand? Definition(string name) => _fields.TryGetValue(name, out var field) ? field.Value : null;

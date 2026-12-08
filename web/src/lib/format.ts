@@ -55,3 +55,12 @@ export function timeAgo(iso: string, now = Date.now()) {
   if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ago`
   return `${Math.floor(seconds / 86_400)}d ago`
 }
+
+/** The span between two instants in whole days (`1 day`, `6 days`), or whole hours under a day (`5 h`); null without both. */
+export function formatSpan(fromIso: string | null, toIso: string | null): string | null {
+  if (!fromIso || !toIso) return null
+  const hours = Math.max(0, (Date.parse(toIso) - Date.parse(fromIso)) / 3_600_000)
+  if (hours < 24) return `${Math.max(1, Math.floor(hours))} h`
+  const days = Math.floor(hours / 24)
+  return days === 1 ? '1 day' : `${days} days`
+}

@@ -56,7 +56,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | --- | --- | --- |
 | `Ingest:RequireApiKey` | `true` | Ingest needs an API key with ingest permission. `false` accepts requests without a key (a key that is sent is still checked) |
 | `Ingest:OtlpGrpcUrl` | `http://*:4317` | OTLP/gRPC listener (HTTP/2 only, beside the HTTP URLs; read at startup). Empty turns gRPC ingest off. Its port must differ from the HTTP ports. With `Kestrel:Endpoints` configured, it is added to them as one more endpoint; a configured endpoint on its port serves gRPC instead when it can (same scheme; `Protocols` with HTTP/2 but not HTTP/1 over http, or with HTTP/2 over https), on that endpoint's address, else startup fails |
-| `Ingest:QueueCapacity` | `50000` | Most events and spans waiting to be stored. A request that would exceed it gets `429` + `Retry-After`; one with more records than this gets `413` |
+| `Ingest:QueueCapacity` | `50000` | Most records (events, spans, metric data points, profile samples) waiting to be stored. A request that would exceed it gets `429` + `Retry-After`; one with more records than this gets `413` (gRPC `RESOURCE_EXHAUSTED`), refused before the rest of its records are built (OTLP logs, traces and metrics: counted on its bytes, before it is parsed) |
 | `Ingest:BatchSize` | `5000` | The writer commits once it holds this many records (requests are never split) |
 | `Ingest:BatchDelay` | `00:00:00.05` | Longest the writer waits for more records before committing a smaller batch (at most 1 minute) |
 | `Ingest:RetryAfter` | `00:00:01` | `Retry-After` sent when the queue is full (whole seconds, at least 1) |
@@ -310,6 +310,11 @@ See [Dashboards and alerts](/features/dashboards-alerts).
 | `Alerts:TickInterval` | `00:00:05` | How often the scheduler looks for rules that are due |
 | `Alerts:MaxConcurrency` | `4` | Most rules evaluated at once |
 | `Alerts:MaxGroupsPerRule` | `100` | Most groups a [grouped rule](/features/dashboards-alerts#grouped-rules) evaluates (taken as 1 to 1000); with more, only the ones furthest past the threshold are. A rule keeps at most twice this many groups between evaluations |
+| `Alerts:Anomaly:Lookback` | `28.00:00:00` | How much history an [anomaly rule](/features/dashboards-alerts#anomaly-rules)'s baseline learns from (taken as 2 to 56 days; at most `Query:MaxRange`, and anomaly rules are refused when that is under 2 days) |
+| `Alerts:Anomaly:RefreshInterval` | `01:00:00` | How often the leader learns each anomaly rule's baselines again (at least a minute); a rule whose query, window or signals change is learned again within a minute |
+| `Alerts:Anomaly:MaxRows` | `50000` | Most history rows one refresh (or preview) of a rule reads per series, for up to `Alerts:MaxGroupsPerRule` series (at least 1000; the default covers 28 days of a 1m window); past that a series' oldest history is left out. A grouped rule's refresh may hold this many rows (8 bytes each) for each group it learns, up to `Alerts:Anomaly:MaxReadRows` |
+| `Alerts:Anomaly:MaxReadRows` | `5000000` | Most history rows one refresh reads in all, whatever its groups (at least `Alerts:Anomaly:MaxRows`; the default covers 100 groups of a 1m window over 28 days); a preview reads a fifth of it. A read also keeps at most twice `Alerts:MaxGroupsPerRule` groups |
+| `Alerts:Anomaly:RefreshTimeout` | `00:10:00` | Most time one rule's refresh takes (at least a second); past it the rule keeps the baselines it had and the error is shown on it. A refresh of 30 seconds or more is logged |
 | `Alerts:PublicUrl` | — | The address users reach TellTail at (`https://logs.example.com`); notifications then link to the matching events |
 | `Alerts:Webhook:Timeout` | `00:00:10` | Per attempt, for webhook, Slack, Teams, PagerDuty, Opsgenie, GitHub and Jira channels (they all follow the `Alerts:Webhook:*` settings) |
 | `Alerts:Webhook:MaxAttempts` | `3` | Attempts per notification (network errors, timeouts, `5xx` and `429` are retried) |

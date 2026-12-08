@@ -19,8 +19,9 @@ public sealed class IngestOptions
     public bool RequireApiKey { get; set; } = true;
 
     /// <summary>
-    /// Most events waiting to be stored; a request that would exceed it gets 429 + <c>Retry-After</c>,
-    /// and one with more events than this gets 413.
+    /// Most records (events, spans, metric data points, profile samples) waiting to be stored; a request that would exceed
+    /// it gets 429 + <c>Retry-After</c>, and one with more records than this gets 413, refused at the first record past it
+    /// as it is built (<see cref="IngestPipeline.MaxIngestRows"/>).
     /// </summary>
     public int QueueCapacity { get; set; } = 50_000;
 

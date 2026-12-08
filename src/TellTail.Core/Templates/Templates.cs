@@ -131,6 +131,7 @@ public sealed record ChannelTemplate(
 /// suppression are not used); null for a query rule.</param>
 /// <param name="Service">An error-group rule's service, if it has one.</param>
 /// <param name="Environment">An error-group rule's environment, if it has one.</param>
+/// <param name="Anomaly">An anomaly condition (the operator and threshold are then unused); null: the threshold.</param>
 public sealed record AlertRuleTemplate(
     string Title,
     string Query,
@@ -144,7 +145,13 @@ public sealed record AlertRuleTemplate(
     IReadOnlyList<string>? Channels = null,
     string? Kind = null,
     string? Service = null,
-    string? Environment = null);
+    string? Environment = null,
+    AnomalyTemplate? Anomaly = null);
+
+/// <summary>An alert rule's anomaly condition (see the alerts docs).</summary>
+/// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
+/// <param name="MinHistory">History needed before it fires (<c>7d</c>).</param>
+public sealed record AnomalyTemplate(double Sensitivity, string Direction, string MinHistory, double MinDeviation = 0);
 
 /// <summary>A problem with a template document: where (<c>Source</c>: a file or <c>document 2</c>; <c>Path</c> in it) and what.</summary>
 public sealed record TemplateError(string Source, string? Path, string Message)

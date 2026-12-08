@@ -2,7 +2,7 @@
 
 #nullable disable
 
-namespace TellTail.Data.Migrations.Sqlite
+namespace TellTail.Data.Migrations.Postgres
 {
     /// <inheritdoc />
     public partial class DashboardVariables : Migration
@@ -13,11 +13,8 @@ namespace TellTail.Data.Migrations.Sqlite
             migrationBuilder.AddColumn<string>(
                 name: "Variables",
                 table: "Dashboards",
-                type: "TEXT",
+                type: "jsonb",
                 nullable: true);
-
-            // Dashboards saved before variables have none (an empty list, as the model writes one).
-            migrationBuilder.Sql("UPDATE \"Dashboards\" SET \"Variables\" = '[]'");
         }
 
         /// <inheritdoc />

@@ -9,10 +9,13 @@ namespace TellTail.Ingest.Pipelines;
 
 /// <summary>
 /// What enrichment processors look things up in (the server's GeoIP databases, user agent parser and lookup tables), passed
-/// to <see cref="PipelineCompiler.Compile"/>. A missing service makes its processors do nothing. Each is called on the
-/// ingest path, once per event a processor runs on: it must be fast, thread-safe, and never throw.
+/// to <see cref="PipelineCompiler.Compile"/>, and how long an extraction pattern may run. A missing service makes its
+/// processors do nothing. Each is called on the ingest path, once per event a processor runs on: it must be fast,
+/// thread-safe, and never throw.
 /// </summary>
-public sealed class PipelineServices(IGeoIpLookup? geoIp = null, IUserAgentParser? userAgents = null, ILookupTableSource? lookupTables = null)
+/// <param name="matchTimeout">How long an <c>extract</c> pattern may run on one value: <see cref="PipelineCompiler.MatchTimeout"/> by default (tests give a busy machine longer).</param>
+public sealed class PipelineServices(
+    IGeoIpLookup? geoIp = null, IUserAgentParser? userAgents = null, ILookupTableSource? lookupTables = null, TimeSpan? matchTimeout = null)
 {
     /// <summary>No services: enrichment processors do nothing (they still compile, so they can be validated).</summary>
     public static PipelineServices None { get; } = new();
@@ -22,6 +25,9 @@ public sealed class PipelineServices(IGeoIpLookup? geoIp = null, IUserAgentParse
     public IUserAgentParser? UserAgents { get; } = userAgents;
 
     public ILookupTableSource? LookupTables { get; } = lookupTables;
+
+    /// <summary>How long an <c>extract</c> pattern may run on one value before the run fails (counted as a timeout).</summary>
+    public TimeSpan MatchTimeout { get; } = matchTimeout ?? PipelineCompiler.MatchTimeout;
 }
 
 /// <summary>Looks IP addresses up in the GeoIP databases loaded now.</summary>
