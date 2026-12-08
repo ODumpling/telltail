@@ -140,6 +140,49 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
         Assert.Equal(expected, response.StatusCode);
     }
 
+    // Its items are counted on the bytes before the document is built (JsonItems), reading the body as the serializer
+    // reads a stream: a UTF-8 byte order mark is skipped, another charset is transcoded, whitespace may surround the array,
+    // and anything after it, a trailing comma or a comment is malformed. A charset may be quoted.
+    [Theory]
+    [InlineData("﻿[{\"message\":\"bom\"}]", "utf-8", HttpStatusCode.OK)]
+    [InlineData("[{\"message\":\"utf-16\"}]", "utf-16", HttpStatusCode.OK)]
+    [InlineData("[{\"message\":\"quoted\"}]", "\"utf-8\"", HttpStatusCode.OK)]
+    [InlineData("[{\"message\":\"quoted utf-16\"}]", "\"utf-16\"", HttpStatusCode.OK)]
+    [InlineData(" \r\n [{\"message\":\"spaced\"}] \n", "utf-8", HttpStatusCode.OK)]
+    [InlineData("[{\"message\":\"x\"}] x", "utf-8", HttpStatusCode.BadRequest)]
+    [InlineData("[{\"message\":\"x\"}] []", "utf-8", HttpStatusCode.BadRequest)]
+    [InlineData("[{\"message\":\"x\"},]", "utf-8", HttpStatusCode.BadRequest)]
+    [InlineData("[{\"message\":\"x\"}] /* c */", "utf-8", HttpStatusCode.BadRequest)]
+    [InlineData("5", "utf-8", HttpStatusCode.BadRequest)]
+    public async Task Json_ingest_reads_the_body_as_the_serializer_did(string body, string charset, HttpStatusCode expected)
+    {
+        var encoding = Encoding.GetEncoding(charset.Trim('"'));
+        var content = new ByteArrayContent([.. charset.Trim('"') == "utf-8" ? Encoding.UTF8.GetBytes(body) : encoding.GetBytes(body)]);
+        content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse($"application/json; charset={charset}");
+
+        var response = await _client.PostAsync("/api/ingest/json", content, Ct);
+
+        Assert.Equal(expected, response.StatusCode);
+    }
+
+    // A charset that isn't a known encoding, empty included, is 415 naming it (it was a 500).
+    [Theory]
+    [InlineData("bogus")]
+    [InlineData("\"bogus\"")]
+    [InlineData("\"\"")]
+    [InlineData("")]
+    public async Task Json_ingest_refuses_an_unknown_charset(string charset)
+    {
+        var content = new ByteArrayContent("[{\"message\":\"x\"}]"u8.ToArray());
+        Assert.True(content.Headers.TryAddWithoutValidation("Content-Type", $"application/json; charset={charset}"));
+
+        var response = await _client.PostAsync("/api/ingest/json", content, Ct);
+
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Contains($"charset '{charset.Trim('"')}'", problem.GetProperty("title").GetString());
+    }
+
     private Task<HttpResponseMessage> PostJson(string json) =>
         _client.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
 

@@ -16,6 +16,7 @@ public sealed class IngestMetrics
     private readonly Counter<long> _failed;
     private readonly Counter<long> _rejected;
     private readonly Counter<long> _tooManyRecords;
+    private readonly Counter<long> _tooLargeToParse;
     private readonly Histogram<long> _batchSize;
     private readonly Histogram<double> _commitDuration;
     private readonly Counter<long> _gelfChunksDropped;
@@ -37,6 +38,8 @@ public sealed class IngestMetrics
         _rejected = _meter.CreateCounter<long>("telltail.ingest.requests.rejected", "{request}", "Requests refused because the queue was full.");
         _tooManyRecords = _meter.CreateCounter<long>(
             "telltail.ingest.requests.too_many_records", "{request}", "Requests refused (413, gRPC RESOURCE_EXHAUSTED) for more records than the ingest queue holds.");
+        _tooLargeToParse = _meter.CreateCounter<long>(
+            "telltail.ingest.requests.too_large_to_parse", "{request}", "OTLP requests refused (413, gRPC RESOURCE_EXHAUSTED) for taking more memory once parsed than Ingest:OtlpMaxExpansion allows.");
         _batchSize = _meter.CreateHistogram<long>("telltail.ingest.batch.size", "{record}", "Records per committed batch.");
         _commitDuration = _meter.CreateHistogram<double>("telltail.ingest.commit.duration", "s", "Time to store one batch.");
         Syslog = new ListenerMetrics(_meter, "syslog", "Syslog", truncates: true);
@@ -170,6 +173,9 @@ public sealed class IngestMetrics
     internal void Rejected() => _rejected.Add(1);
 
     internal void TooManyRecords() => _tooManyRecords.Add(1);
+
+    /// <param name="signal"><c>logs</c>, <c>traces</c>, <c>metrics</c> or <c>profiles</c>, recorded as the <c>signal</c> tag.</param>
+    internal void TooLargeToParse(string signal) => _tooLargeToParse.Add(1, new KeyValuePair<string, object?>("signal", signal));
 
     /// <param name="signal"><c>logs</c> or <c>traces</c>, recorded as the <c>signal</c> tag.</param>
     internal void FingerprintFailed(string signal) => _fingerprintFailed.Add(1, new KeyValuePair<string, object?>("signal", signal));

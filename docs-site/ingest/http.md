@@ -75,4 +75,4 @@ Recognized fields (case-insensitive):
 
 An event needs `message` or `messageTemplate`.
 
-**Response.** All or nothing: `200` with `{"ingested": n}`, or `400` naming the first invalid event (`errors["[3]"]`) and storing none. The body must be an array, even for one event.
+**Response.** All or nothing: `200` with `{"ingested": n}`, or `400` naming the first invalid event (`errors["[3]"]`) and storing none. The body must be an array, even for one event. A `Content-Type` that isn't JSON, or whose `charset` isn't a known encoding, is `415`.

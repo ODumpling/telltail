@@ -18,7 +18,8 @@ namespace TellTail.Server;
 /// <remarks>
 /// Responses follow the OTLP/HTTP spec, encoded like the request: 200 + <c>Export*ServiceResponse</c> (with
 /// <c>partial_success</c> when records were rejected); errors carry a <c>google.rpc.Status</c> body — 400 malformed,
-/// 415 unsupported content type or encoding, 413 too large (the body, or more records than the ingest queue holds),
+/// 415 unsupported content type or encoding, 413 too large (the body, more records than the ingest queue holds, or more
+/// than the request may take parsed),
 /// 429/503 + <c>Retry-After</c> when the ingest queue is full or shutting down.
 /// </remarks>
 public static class OtlpEndpoints
@@ -208,8 +209,9 @@ public static class OtlpEndpoints
 
     /// <summary>
     /// Decodes the request body, mapping transport failures to OTLP errors, then hands it to <paramref name="store"/>. A
-    /// request with more records than the ingest queue holds is refused (413) on its bytes, before it is parsed
-    /// (<see cref="OtlpRecords"/>).
+    /// request with more records than the ingest queue holds, or that would take more than its budget parsed
+    /// (<see cref="IngestOptions.OtlpMaxExpansion"/>), is refused (413) on its bytes, before it is parsed
+    /// (<see cref="OtlpRecords"/>, <see cref="OtlpParseCost"/>).
     /// </summary>
     private static async Task<IResult> IngestAsync<TRequest>(
         HttpContext http, CancellationToken cancellationToken, Func<TRequest, OtlpEncoding, Task<IResult>> store)
@@ -229,7 +231,7 @@ public static class OtlpEndpoints
                 return Error(encoding, StatusCodes.Status413PayloadTooLarge, "Request body is too large.");
             }
 
-            request = OtlpPayload.Parse<TRequest>(body, encoding, http.MaxIngestRows());
+            request = OtlpPayload.Parse<TRequest>(body, encoding, http.MaxIngestRows(), http.OtlpMaxExpansion());
         }
         catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
         {
@@ -239,6 +241,12 @@ public static class OtlpEndpoints
         {
             // Counted on the body before it is parsed: parsing builds every record.
             return Error(encoding, StatusCodes.Status413PayloadTooLarge, http.TooManyRows(ex.Message).Title);
+        }
+        catch (TooLargeToParseException ex)
+        {
+            // Worked out on the body before it is parsed: many tiny nested values take far more parsed than sent.
+            http.RequestServices.GetRequiredService<OtlpParseRefusals>().Refused(OtlpParseRefusals.Signal<TRequest>(), ex);
+            return Error(encoding, StatusCodes.Status413PayloadTooLarge, ex.Message);
         }
         catch (UnsupportedEncodingException ex)
         {
@@ -304,7 +312,7 @@ public static class OtlpEndpoints
         {
             httpContext.Response.StatusCode = statusCode;
             httpContext.Response.ContentType = OtlpPayload.ContentType(encoding);
-            return httpContext.Response.Body.WriteAsync(OtlpPayload.Encode(message, encoding)).AsTask();
+            return httpContext.Response.Body.WriteAsync(OtlpPayload.EncodeResponse(message, encoding)).AsTask();
         }
     }
 }
