@@ -100,7 +100,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
         var drilldown = result.GetProperty("drilldown");
         Assert.True(
-            JsonNode.DeepEquals(JsonNode.Parse("""{"where":"host != 'z'","keys":["host",null],"bucket":null,"metric":"metric max(cpu)","groupBy":"host"}"""), WithoutNow(drilldown)),
+            JsonNode.DeepEquals(JsonNode.Parse("""{"where":"host != 'z'","keys":["host",null],"bucket":null,"metric":"metric max(cpu)","groupBy":"host"}"""), WithoutRun(drilldown, bounds.from, bounds.to)),
             drilldown.GetRawText());
 
         var row = result.GetProperty("rows")[0];

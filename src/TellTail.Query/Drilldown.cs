@@ -45,6 +45,14 @@ public sealed record Drilldown
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string?>? Nulls { get; init; }
 
+    /// <summary>
+    /// For each result column, whether it is a group key left out of <see cref="Keys"/> because it has a computed field
+    /// defined with <c>now()</c>, which, printed as <c>$name</c>, would read <c>now()</c> again when opened (rather than
+    /// because no comparison stands for it); null (left out of the JSON) when no column is.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<bool>? ReadsNow { get; init; }
+
     /// <summary>The time bucket's width in milliseconds, when the query groups by <c>time()</c>; else null.</summary>
     public long? Bucket { get; init; }
 
@@ -60,11 +68,37 @@ public sealed record Drilldown
     public string? GroupBy { get; init; }
 
     /// <summary>
-    /// The instant the query ran at (its <c>now()</c>): the end of a range that has none (all time, or only a start), so
-    /// a row opened later doesn't take in events newer than it counted. Null when not given.
+    /// The instant the query ran at (its <c>now()</c>, <see cref="Instant"/>): the end of a range that has none (all
+    /// time, or only a start), so a row opened later doesn't take in events newer than it counted. Null when not given.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(UtcInstantConverter))]
     public DateTimeOffset? Now { get; init; }
+
+    /// <summary>The start of the range the result ran over (inclusive); null for none.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(UtcInstantConverter))]
+    public DateTimeOffset? From { get; init; }
+
+    /// <summary>
+    /// The end of the range the result ran over (exclusive): the one given, else <see cref="Now"/> (a query without an
+    /// end runs up to the instant it ran, so events stamped later aren't counted, and its rows open over what they
+    /// counted). Null when not given.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonConverter(typeof(UtcInstantConverter))]
+    public DateTimeOffset? To { get; init; }
+
+    /// <summary>
+    /// The instant a query runs at, from the clock: in UTC, rounded up to the millisecond, so a browser (which keeps
+    /// milliseconds) ends a range at it exactly, and drops no event in its last fraction of a millisecond.
+    /// </summary>
+    public static DateTimeOffset Instant(DateTimeOffset clock)
+    {
+        var ticks = clock.UtcTicks;
+        var past = ticks % TimeSpan.TicksPerMillisecond;
+        return new DateTimeOffset(past == 0 ? ticks : ticks - past + TimeSpan.TicksPerMillisecond, TimeSpan.Zero);
+    }
 
     /// <summary>
     /// Whether the selected signals are written into <see cref="Where"/> (as they ran, a signal's <c>now()</c> as
@@ -100,9 +134,11 @@ public sealed record Drilldown
 
         var keys = new List<string?>();
         var nulls = new List<string?>();
+        var readsNow = new List<bool>();
         foreach (var group in query.GroupBy)
         {
             var key = Key(group, TqlTarget.Events, computed, now);
+            readsNow.Add(KeyOperand(group) is { } operand && ComputedUsesNow(operand));
             var overflows = key is not null && Overflows(group);
             var nullFilter = overflows ? $"({key} = null or {key} > {MaxDouble} or {key} < -{MaxDouble})" : null;
 
@@ -112,11 +148,13 @@ public sealed record Drilldown
         }
 
         nulls.AddRange(query.Aggregates.Select(_ => (string?)null));
+        readsNow.AddRange(query.Aggregates.Select(_ => false));
         return new Drilldown
         {
             Where = where,
             Keys = [.. keys, .. query.Aggregates.Select(_ => (string?)null)],
             Nulls = nulls.Exists(n => n is not null) ? nulls : null,
+            ReadsNow = readsNow.Contains(true) ? readsNow : null,
             Bucket = Milliseconds(query.TimeBucket),
             Now = now,
             SignalsInWhere = signalsInWhere,
@@ -191,12 +229,7 @@ public sealed record Drilldown
     // computed field defined with now(): $name would read now() again when opened.
     private static string? Key(GroupKey key, TqlTarget target, ComputedFields? computed, DateTimeOffset? now)
     {
-        var operand = key switch
-        {
-            PropertyGroup p => p.Property,
-            ExpressionGroup e => (Operand)e.Expression,
-            _ => null,
-        };
+        var operand = KeyOperand(key);
         if (operand is null || ComputedUsesNow(operand))
         {
             return null;
@@ -222,21 +255,51 @@ public sealed record Drilldown
         return left is not null && Print(left, now) == text ? text : null;
     }
 
+    private static Operand? KeyOperand(GroupKey key) => key switch
+    {
+        PropertyGroup p => p.Property,
+        ExpressionGroup e => e.Expression,
+        _ => null,
+    };
+
     // Whether the node uses now(), directly or in a computed field's definition.
-    private static bool UsesNow(TqlNode node) => node is NowLiteral || Children(node).Any(UsesNow);
+    private static bool UsesNow(TqlNode node) => Nodes(node).Any(n => n is NowLiteral);
 
     // Whether the node has a computed field defined with now(): printed as $name, it reads now() again when opened.
     private static bool ComputedUsesNow(TqlNode node) =>
-        node is ComputedProperty c ? UsesNow(c.Value) : Children(node).Any(ComputedUsesNow);
+        Nodes(node).Any(n => n is ComputedProperty c && UsesNow(c.Value));
 
-    // The nodes a filter or expression is made of.
+    // The node and every node under it, each once (a computed field's definition is one object wherever it is used,
+    // so a walk that didn't skip what it has seen could visit it once per path to it).
+    private static IEnumerable<TqlNode> Nodes(TqlNode root)
+    {
+        var seen = new HashSet<TqlNode>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TqlNode>();
+        pending.Push(root);
+        while (pending.TryPop(out var node))
+        {
+            if (!seen.Add(node))
+            {
+                continue;
+            }
+
+            yield return node;
+            foreach (var child in Children(node))
+            {
+                pending.Push(child);
+            }
+        }
+    }
+
+    // The nodes a filter or expression is made of, as it runs: an if's condition partly on an All variable is its
+    // Rest (one of its sides, so walking both as well would visit each level twice, 2^n nodes for a run of n).
     private static IEnumerable<TqlNode> Children(TqlNode node) => node switch
     {
         AndPredicate a => [a.Left, a.Right],
         OrPredicate o => [o.Left, o.Right],
         NotPredicate n => [n.Operand],
-        AllVariableCondition v => [v.Shape],
-        AllVariablePart p => [p.Left, p.Right, p.Rest],
+        AllVariableCondition => [],
+        AllVariablePart p => [p.Rest],
         Comparison c => [c.Property, c.Value],
         TextMatch m => [m.Property],
         InList l => [l.Property, .. l.Values],
@@ -286,5 +349,15 @@ public sealed record Drilldown
         {
             return false;
         }
+    }
+
+    // An instant as ISO 8601 in UTC (2026-12-03T10:00:00.124Z), as the browser writes one.
+    private sealed class UtcInstantConverter : JsonConverter<DateTimeOffset>
+    {
+        public override DateTimeOffset Read(ref System.Text.Json.Utf8JsonReader reader, Type typeToConvert, System.Text.Json.JsonSerializerOptions options) =>
+            reader.GetDateTimeOffset();
+
+        public override void Write(System.Text.Json.Utf8JsonWriter writer, DateTimeOffset value, System.Text.Json.JsonSerializerOptions options) =>
+            writer.WriteStringValue(value.UtcDateTime);
     }
 }

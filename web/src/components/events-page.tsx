@@ -45,7 +45,7 @@ const eventExportOptions: ExportOption<EventExportFormat>[] = [
 ]
 
 export function EventsPage() {
-  const { filter = '', signals: signalsParam, event: openId, view, range: preset, from, to } = useSearch({ from: '/events/' })
+  const { filter = '', signals: signalsParam, event: openId, view, range: preset, from, to, signalsInFilter } = useSearch({ from: '/events/' })
   const range = useMemo<TimeRange>(
     () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
@@ -130,7 +130,7 @@ export function EventsPage() {
   const recordQuery = useRecordQuery()
   const applyFilter = (next: string) => {
     if (next.trim() === filter.trim()) reload()
-    else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
+    else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined, signalsInFilter: undefined }) })
   }
 
   const applyRange = (next: TimeRange) =>
@@ -140,6 +140,7 @@ export function EventsPage() {
         signals: prev.signals,
         event: prev.event,
         view: prev.view,
+        signalsInFilter: prev.signalsInFilter,
         range: next.range,
         from: next.from,
         to: next.to,
@@ -151,7 +152,16 @@ export function EventsPage() {
     const clause = level === undefined ? null : propertyFilter({ builtIn: 'Level' }, level, 'include')
     const narrowed = !clause || hasClause(filter, clause) ? filter.trim() : appendFilter(filter, clause)
     void navigate({
-      search: (prev) => ({ filter: narrowed || undefined, signals: prev.signals, event: undefined, view: prev.view, range: undefined, from: start, to: end }),
+      search: (prev) => ({
+        filter: narrowed || undefined,
+        signals: prev.signals,
+        event: undefined,
+        view: prev.view,
+        signalsInFilter: prev.signalsInFilter,
+        range: undefined,
+        from: start,
+        to: end,
+      }),
     })
   }
   // An aggregate result's groups open their events here, over the bounds it ran over, with the same signals.
@@ -308,6 +318,11 @@ export function EventsPage() {
           )}
         </div>
       </div>
+      {signalsInFilter && filter && (
+        <p className="-mt-2 text-xs text-muted-foreground">
+          The signals this group was counted with use now(), so they are written into the filter as they ran, not selected.
+        </p>
+      )}
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
       <FilterForm
         key={filter}

@@ -1,4 +1,4 @@
-import type { CSSProperties, MouseEvent, ReactNode } from 'react'
+import { useMemo, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import { consume, useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
 import type { PanelOptions } from '@/lib/api'
@@ -345,7 +345,7 @@ export function HeatmapChart({
   const every = Math.max(1, Math.ceil(rows.length / 6))
   // How each row's cells open wider than their group (values that may include adjacent ones), for their tooltips: the
   // same in every time bucket, so worked out once a row (a heatmap has thousands of cells).
-  const notes = drill ? rows.map((b) => drill(data.times[0], b)?.note) : []
+  const notes = useMemo(() => (drill ? [...data.buckets].reverse().map((b) => drill(data.times[0], b)?.note) : []), [drill, data])
   const middle = data.times[Math.floor((data.times.length - 1) / 2)]
   const last = data.times[data.times.length - 1]
   const summary = `${label}: ${data.aggregate} by ${data.bucket} over time, ${rows.length} buckets from ${data.buckets[0].label} to ${data.buckets[data.buckets.length - 1].label}, highest ${formatNumber(data.max)}`

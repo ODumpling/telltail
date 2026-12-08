@@ -325,6 +325,7 @@ describe('Dashboard drilldowns', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toEqual({
       filter: "@Timestamp >= '2026-12-03T09:36:00.0000000Z' and Status = 500",
+      signalsInFilter: true,
       from: '2026-12-03T10:00:00.000Z',
       to: '2026-12-03T10:06:00.000Z',
     })

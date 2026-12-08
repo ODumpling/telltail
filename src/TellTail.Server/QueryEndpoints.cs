@@ -105,19 +105,22 @@ public static class QueryEndpoints
             : query.Where is null ? signalFilter
             : new AndPredicate(signalFilter, query.Where, query.Where.Span);
 
-        // One now() for the query and its drilldown's where (written in as this instant).
-        var now = time.GetUtcNow();
+        // One now() for the query and its drilldown's where (written in as this instant), which also ends a range without
+        // an end: events stamped later aren't counted, so a row opened over the result's range lists what it counted.
+        var now = Drilldown.Instant(time.GetUtcNow());
+        var to = request.To ?? now;
         var result = await events.AggregateAsync(
             new EventAggregation
             {
                 Query = query with { Where = where },
                 From = request.From,
-                To = request.To,
+                To = to,
                 Now = now,
                 Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);
-        return TypedResults.Ok(result with { Query = resolved, Drilldown = Drilldown.Of(query, computed, now, signalFilter) });
+        var drilldown = Drilldown.Of(query, computed, now, signalFilter);
+        return TypedResults.Ok(result with { Query = resolved, Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to } });
     }
 
     // The query as run, printed back, if it can be opened elsewhere (Events, the metrics explorer): no longer than a query
@@ -199,12 +202,15 @@ public static class QueryEndpoints
             }
 
             var limit = limits.CapRows(request.Limit ?? MetricAggregation.DefaultLimit);
-            var now = time.GetUtcNow();
-            var result = await metrics.RunAsync(query, request.From, request.To, now, limit, cancellationToken);
+            // As an event query's: one now(), which also ends a range without an end.
+            var now = Drilldown.Instant(time.GetUtcNow());
+            var to = request.To ?? now;
+            var result = await metrics.RunAsync(query, request.From, to, now, limit, cancellationToken);
+            var drilldown = Drilldown.Of(query, now);
             return TypedResults.Ok(result with
             {
                 Query = variables is null ? null : Openable(query.ToQueryText(), text => TqlParser.ParseMetric(text)),
-                Drilldown = Drilldown.Of(query, now),
+                Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to },
             });
         }
         catch (TqlException ex)

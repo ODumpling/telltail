@@ -66,6 +66,23 @@ describe('drillDown', () => {
     expect(drillDown(open, [Date.parse('2026-12-03T10:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T10:00:00.000Z', to: now })
   })
 
+  it('says a key left out for reading now() again is why, not that no filter stands for it', () => {
+    const recent = { ...byService, drilldown: { ...byService.drilldown!, keys: [null, null, null], readsNow: [false, true, false] } }
+    const drill = drillDown(recent, [undefined, 'new'])!
+    expect(drill).toEqual({ kind: 'events', query: "@Level = 'Error'", dropped: [], approximate: [], readsNow: ['@Service'] })
+    expect(drillTitle(drill)).toBe('View events (not narrowed by @Service: it uses now(), which would be read again, not as the query ran)')
+  })
+
+  it('opens over the range the server ran, and never ends a bucket before it starts', () => {
+    const now = '2026-12-03T10:00:30.000Z'
+    const ran = { ...byService, drilldown: { ...byService.drilldown!, now, to: now } }
+    // The server's bounds win (all time ran up to now).
+    expect(ranAt(ran)).toEqual({ from: undefined, to: now })
+    expect(ranAt({ ...ran, drilldown: { ...ran.drilldown, from: '2026-12-03T09:00:00.000Z' } })).toEqual({ from: '2026-12-03T09:00:00.000Z', to: now })
+    // A bucket wholly past the end (which the server doesn't return) opens empty, not backwards.
+    expect(drillDown(ran, [Date.parse('2026-12-03T11:00:00Z'), 'api'])).toMatchObject({ from: '2026-12-03T11:00:00.000Z', to: '2026-12-03T11:00:00.000Z' })
+  })
+
   it('drops a key no comparison stands for, or a value no literal holds, and says so', () => {
     const drill = drillDown({ ...byService, drilldown: { ...byService.drilldown!, keys: [null, null, null] } }, [undefined, 'api'])!
     expect(drill).toEqual({ kind: 'events', query: "@Level = 'Error'", dropped: ['@Service'], approximate: [] })

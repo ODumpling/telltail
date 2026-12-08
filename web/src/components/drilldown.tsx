@@ -11,7 +11,7 @@ import type { TimeSeries } from '@/lib/time-series'
  * than the group (keys it can't narrow by, values that may include adjacent ones), for a mark's own tooltip.
  */
 export type DrillLink = (
-  | { to: '/events'; search: { filter?: string; signals?: string } & TimeRange }
+  | { to: '/events'; search: { filter?: string; signals?: string; signalsInFilter?: true } & TimeRange }
   | { to: '/metrics'; search: { query?: string } & TimeRange }
 ) & { title: string; note?: string }
 
@@ -40,7 +40,12 @@ export function drillFor(result: AggregateQueryResult, signals?: string): Drill 
     const note = drillNote(drill)
     return drill.kind === 'metrics'
       ? { to: '/metrics', search: { query: drill.query, ...bounds }, title, ...(note && { note }) }
-      : { to: '/events', search: { filter: drill.query, signals: opened, ...bounds }, title, ...(note && { note }) }
+      : {
+          to: '/events',
+          search: { filter: drill.query, signals: opened, ...(result.drilldown?.signalsInWhere && { signalsInFilter: true as const }), ...bounds },
+          title,
+          ...(note && { note }),
+        }
   }
 }
 

@@ -149,6 +149,26 @@ public sealed class DrilldownTests
         Assert.Equal(["(if (@Level = 'Error') then 'a' else 'b')", null], Drilldown.Of(query)!.Keys);
     }
 
+    // A long run in an if's condition, every other comparison on All (Opus r3: the now() checks walked both sides of
+    // each part as well as the side that runs, 2^130 visits for 65 parts, and hung the request): it is walked as it runs.
+    [Fact]
+    public void A_long_run_partly_on_all_is_walked_once()
+    {
+        var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = null });
+        var terms = string.Concat(Enumerable.Range(1000, 65).Select(i => $" and @Service = {{{{v}}}} and Status != {i}"));
+        var now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+        var signals = TqlParser.Parse("@Timestamp > now() - 1h");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var where = Drilldown.Of(TqlParser.ParseAggregate($"select count(*) where (if @Level = 'Error'{terms} then 1 else 0) = 1", variables: variables), now: now, signals: signals);
+        var key = Drilldown.Of(TqlParser.ParseAggregate($"select count(*) group by if @Level = 'Error'{terms} then 'a' else 'b'", variables: variables), now: now, signals: signals);
+
+        Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        Assert.NotNull(where);
+        Assert.StartsWith("(@Timestamp > '2026-12-03T09:00:00.0000000Z') and ((if ((@Level = 'Error') and (Status != 1000) and ", where.Where, StringComparison.Ordinal);
+        Assert.StartsWith("(if ((@Level = 'Error') and (Status != 1000) and ", key!.Keys[0], StringComparison.Ordinal);
+    }
+
     // A number expression's group of no value holds its NaN and ±infinity (results hold neither), which "= null" alone
     // misses for infinity; keys that can't overflow have none.
     [Fact]
@@ -223,7 +243,11 @@ public sealed class DrilldownTests
         var computed = new ComputedFields([("recent", "if @Timestamp > now() - 1h then 'new' else 'old'"), ("kb", "Bytes / 1024")]);
         var now = new DateTimeOffset(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
 
-        Assert.Equal([null, "$kb", null, null], Drilldown.Of(TqlParser.ParseAggregate("select count(*) group by $recent, $kb, if $recent = 'new' then 1 else 0", computed), computed, now)!.Keys);
+        var grouped = Drilldown.Of(TqlParser.ParseAggregate("select count(*) group by $recent, $kb, if $recent = 'new' then 1 else 0", computed), computed, now)!;
+        Assert.Equal([null, "$kb", null, null], grouped.Keys);
+        // Left out for reading now() again, which the web says (not that no filter stands for it).
+        Assert.Equal([true, false, true, false], grouped.ReadsNow);
+        Assert.Null(Drilldown.Of(TqlParser.ParseAggregate("select count(*) group by $kb, Tags", computed), computed, now)!.ReadsNow);
         Assert.Null(Drilldown.Of(TqlParser.ParseAggregate("select count(*) where $recent = 'new' group by @Service", computed), computed, now));
         Assert.Null(Drilldown.Of(TqlParser.ParseAggregate("select count(*) where @Level = 'Error' and (if $recent = 'new' then 1 else 0) > 0", computed), computed, now));
         Assert.Equal("$kb > 1", Drilldown.Of(TqlParser.ParseAggregate("select count(*) where $kb > 1", computed), computed, now)!.Where);

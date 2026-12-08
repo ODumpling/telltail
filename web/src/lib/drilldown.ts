@@ -11,7 +11,8 @@ export const maxQueryLength = 4096
  * result ran over; without them the result's own range applies. `dropped`: the group keys the filter leaves out, as
  * the result names them (a key no comparison stands for, or a value no TQL literal holds), so it is wider than the group.
  * `approximate`: the keys whose value is an integer too large to tell from its neighbours (see {@link isApproximate}),
- * so the filter may take in adjacent values' groups too.
+ * so the filter may take in adjacent values' groups too. `readsNow` (left out when none): the group keys left out because
+ * they use a computed field defined with now(), which would be read again when opened, so it is wider than the group too.
  */
 export type DrillDown = {
   kind: 'events' | 'metrics'
@@ -20,6 +21,7 @@ export type DrillDown = {
   to?: string
   dropped: string[]
   approximate: string[]
+  readsNow?: string[]
 }
 
 /** 2^53, 2^63 and 2^64: where doubles stop holding every integer, and the bounds of the integers stores keep exact. */
@@ -49,8 +51,8 @@ export function isApproximate(value: unknown): boolean {
  * and `key = value` for each group key given a value. `values` are in column order, like a row: `undefined` leaves a
  * column out (a chart click with no series picked, a time bucket not clicked), `null` is the group of no value
  * (`key = null`, or the server's `nulls` filter for it: a number expression's also holds its overflows). A time value
- * (ISO or ms) narrows an event query to its bucket, which ends by the instant the query ran (`drilldown.now`) when its
- * range has no end. Null when the result has no drilldown (a `where` that can't be written out) or the filter would
+ * (ISO or ms) narrows an event query to its bucket, which ends by the end the result ran over ({@link ranAt}: the
+ * instant the query ran when its range has no end). Null when the result has no drilldown (a `where` that can't be written out) or the filter would
  * be longer than a query can be.
  */
 export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilldown' | 'from' | 'to'>, values: readonly unknown[]): DrillDown | null {
@@ -60,6 +62,7 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
   const conditions = spec.where ? [spec.where] : []
   const dropped: string[] = []
   const approximate: string[] = []
+  const readsNow: string[] = []
   let bucket: { from: string; to: string } | undefined
   result.columns.forEach((column, i) => {
     const value = values[i]
@@ -72,7 +75,8 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
     const key = spec.keys[i]
     const nulls = value === null ? spec.nulls?.[i] : null
     const text = key == null ? null : literal(value)
-    if (key == null || text === null) dropped.push(column.name)
+    if (key == null && spec.readsNow?.[i]) readsNow.push(column.name)
+    else if (key == null || text === null) dropped.push(column.name)
     else if (nulls) conditions.push(nulls)
     else {
       conditions.push(`${key} = ${text}`)
@@ -82,23 +86,28 @@ export function drillDown(result: Pick<AggregateQueryResult, 'columns' | 'drilld
   const filter = conditions.join(' and ')
   const query = metric ? `${spec.metric}${filter ? ` where ${filter}` : ''}${spec.groupBy ? ` group by ${spec.groupBy}` : ''}` : filter || undefined
   if (query && query.length > maxQueryLength) return null
-  return { kind: metric ? 'metrics' : 'events', query, ...bucket, dropped, approximate }
+  return { kind: metric ? 'metrics' : 'events', query, ...bucket, dropped, approximate, ...(readsNow.length > 0 && { readsNow }) }
 }
 
 /**
- * The range a result ran over: its `from`/`to`, the end the instant it ran (the server's `drilldown.now`) when it
- * has none (all time, or only a start), so a group opened later doesn't take in events newer than it counted.
+ * The range a result ran over, as the server ran it (`drilldown.from`/`to`): a range without an end (all time, or
+ * only a start) ran up to the instant it ran, so a group opened later doesn't take in events newer than it counted,
+ * nor events stamped after that instant, which it didn't count either.
  */
 export function ranAt(result: Pick<AggregateQueryResult, 'drilldown' | 'from' | 'to'>): { from?: string; to?: string } {
-  return { from: result.from, to: result.to ?? result.drilldown?.now ?? undefined }
+  const spec = result.drilldown
+  return { from: spec?.from ?? result.from, to: spec?.to ?? result.to ?? spec?.now ?? undefined }
 }
 
-/** A bucket from its start for `width` ms, within the bounds the result ran over (the first and last buckets can stick out). */
+/**
+ * A bucket from its start for `width` ms, within the bounds the result ran over (the first and last buckets can stick
+ * out); never ending before it starts.
+ */
 function bucketBounds(start: unknown, width: number | null | undefined, { from, to }: { from?: string; to?: string }) {
   const begin = typeof start === 'number' ? start : Date.parse(String(start))
   if (!width || !Number.isFinite(begin)) return undefined
   const low = from ? Math.max(begin, Date.parse(from)) : begin
-  const high = to ? Math.min(begin + width, Date.parse(to)) : begin + width
+  const high = Math.max(low, to ? Math.min(begin + width, Date.parse(to)) : begin + width)
   return { from: new Date(low).toISOString(), to: new Date(high).toISOString() }
 }
 
@@ -110,6 +119,9 @@ export function drillNote(drill: DrillDown): string | undefined {
   const notes = [
     ...(drill.dropped.length > 0
       ? [`not narrowed by ${drill.dropped.join(', ')}: ${drill.dropped.length === 1 ? 'it' : 'they'} can’t be written as a filter`]
+      : []),
+    ...(drill.readsNow?.length
+      ? [`not narrowed by ${drill.readsNow.join(', ')}: ${drill.readsNow.length === 1 ? 'it uses' : 'they use'} now(), which would be read again, not as the query ran`]
       : []),
     ...(drill.approximate.length > 0 ? [`${drill.approximate.join(', ')} may include adjacent values: integers this large can’t be told apart`] : []),
   ]

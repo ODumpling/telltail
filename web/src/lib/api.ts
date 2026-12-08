@@ -476,11 +476,16 @@ export type Drilldown = {
   where: string | null
   keys: (string | null)[]
   nulls?: (string | null)[]
+  /** Per column, a key left out (`keys[i]` null) for using a computed field defined with now(), which would be read again. */
+  readsNow?: boolean[]
   bucket: number | null
   metric?: string
   groupBy?: string
-  /** The instant the query ran (ISO): the end of a range without one (all time, or only a start). */
+  /** The instant the query ran (ISO, UTC, whole milliseconds): the end of a range without one (all time, or only a start). */
   now?: string
+  /** The range the result ran over (ISO): `from` as given (left out for none), `to` as given or else `now`. */
+  from?: string
+  to?: string
   /** The selected signals are written into `where` (they use now()): the row opens without them. */
   signalsInWhere?: boolean
 }
