@@ -210,7 +210,7 @@ public sealed class DashboardVariableTests : IAsyncDisposable
             filters = new[] { new { property = "app", @operator = "=", value = "api" }, new { property = "status", @operator = ">=", value = "500" } },
         });
         Assert.Equal(1, Count(filtered));
-        Assert.Equal("select count(*) where (((@Message != 'z') and (app = 'api')) and (status >= 500))", filtered.GetProperty("query").GetString());
+        Assert.Equal("select count(*) where ((@Message != 'z') and (app = 'api') and (status >= 500))", filtered.GetProperty("query").GetString());
 
         Assert.Equal(1, Count(await RunAsync(client, new { query = "select count(*)", filters = new[] { new { property = "app", @operator = "ci_contains", value = "' OR 1=1" } } })));
 
@@ -251,26 +251,87 @@ public sealed class DashboardVariableTests : IAsyncDisposable
         Assert.False(result.TryGetProperty("query", out var echoed) && echoed.ValueKind != JsonValueKind.Null);
     }
 
-    [Fact]
-    public async Task A_panel_query_that_All_leaves_without_a_value_is_refused_when_saved()
-    {
-        var client = _server.CreateAuthenticatedClient();
-        var response = await client.PostAsJsonAsync(
+    private async Task<HttpResponseMessage> SaveAsync(HttpClient client, string query) =>
+        await client.PostAsJsonAsync(
             "/api/dashboards",
-            new
-            {
-                title = "Counts",
-                timeRange = "1h",
-                variables = new[] { new { name = "app", kind = "text" } },
-                panels = new[] { Panel("Chosen", "select sum(if app = {{app}} then 1 else 0)") },
-            },
+            new { title = "Counts", timeRange = "1h", variables = new[] { new { name = "app", kind = "text" } }, panels = new[] { Panel("Chosen", query) } },
             Ct);
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
-        Assert.StartsWith(
-            "{{app}} is All (no filter), so the comparison on it is left out and this if is always its then value",
-            problem.GetProperty("errors").GetProperty("panels[0].query")[0].GetString(),
-            StringComparison.Ordinal);
+
+    [Fact]
+    public async Task An_if_that_All_leaves_without_a_condition_saves_and_counts_everything()
+    {
+        var client = await SeedAsync();
+        const string Query = "select count(*), sum(if app = {{app}} then 1 else 0)";
+        Assert.Equal(HttpStatusCode.Created, (await SaveAsync(client, Query)).StatusCode);
+
+        // All: the if is always its then value, so the sum counts every event; the query isn't echoed (it prints with 1 = 1).
+        var all = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = null } });
+        Assert.Equal(4, all.GetProperty("rows")[0][1].GetDouble());
+        Assert.False(all.TryGetProperty("query", out var echoed) && echoed.ValueKind != JsonValueKind.Null);
+
+        var api = await RunAsync(client, new { query = Query, variables = new Dictionary<string, string[]?> { ["app"] = ["api"] } });
+        Assert.Equal(2, api.GetProperty("rows")[0][1].GetDouble());
+        Assert.Equal("select count(*), sum(if (app = 'api') then 1 else 0)", api.GetProperty("query").GetString());
+    }
+
+    // What fails with every value is refused when saved (checked with every variable All), as it is when run.
+    [Theory]
+    [InlineData("select count(*) where @Timestamp like {{app}}")]
+    [InlineData("select count(*) where @EventType ci_contains {{app}}")]
+    [InlineData("select count(*) where 'abc' = {{app}}")]
+    [InlineData("select count(*) where 1 = {{app}}")]
+    [InlineData("select count(*) where now() = {{app}}")]
+    [InlineData("select count(*) where 1h = {{app}}")]
+    [InlineData("select count(*) group by @Service having @Service = {{app}}")]
+    [InlineData("select count(*) group by @Service having count(*) like {{app}}")]
+    [InlineData("select count(*) where Tags[?] + Items[?] = {{app}}")]
+    [InlineData("select count(*) where (if @Service = {{app}} then Tags[?] else Items[?]) = 1")]
+    public async Task What_fails_with_every_value_is_refused_when_saved(string query)
+    {
+        var client = await SeedAsync();
+        Assert.Equal(HttpStatusCode.BadRequest, (await SaveAsync(client, query)).StatusCode);
+        foreach (var value in new[] { "api", "500", "2026-12-01T10:00:00Z" })
+        {
+            await RunAsync(client, new { query, variables = new Dictionary<string, string[]?> { ["app"] = [value] } }, HttpStatusCode.BadRequest);
+        }
+    }
+
+    // A query that saves runs, with any value, as a result or a 400: never a server error.
+    [Theory]
+    [InlineData("select count(if @Service = {{app}} then null else 'a')")]
+    [InlineData("select count(*) group by if @Service = {{app}} then null else 'a'")]
+    [InlineData("select count(*) where (if @Service = {{app}} then null else 'a') = 'a'")]
+    [InlineData("select sum(if @Service = {{app}} then null else 0)")]
+    [InlineData("select count(*) where (if @Level = 'Error' then true else false) = {{app}}")]
+    [InlineData("select count(*) group by if app = {{app}} then app else 'other'")]
+    [InlineData("select count(*) where (if app = {{app}} then status else 0) > 5")]
+    public async Task Variable_queries_never_fail_on_the_server(string query)
+    {
+        var client = await SeedAsync();
+        Assert.Equal(HttpStatusCode.Created, (await SaveAsync(client, query)).StatusCode);
+        foreach (var values in new string[]?[] { null, ["api"], ["500", "x"], ["true"], ["false"] })
+        {
+            var response = await client.PostAsJsonAsync("/api/query", new { query, variables = new Dictionary<string, string[]?> { ["app"] = values } }, Ct);
+            Assert.True(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.BadRequest, $"{query} with {(values is null ? "All" : string.Join(", ", values))}: {response.StatusCode}");
+            if (response.StatusCode == HttpStatusCode.OK && (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).TryGetProperty("query", out var echoed)
+                && echoed.GetString() is { } text)
+            {
+                // An echoed query runs on its own.
+                await RunAsync(client, new { query = text });
+            }
+        }
+
+        // With All, the if is its then value (null): everything counts as null.
+        var all = await RunAsync(client, new { query = "select count(if @Service = {{app}} then null else 'a')", variables = new Dictionary<string, string[]?> { ["app"] = null } });
+        Assert.Equal(0, Count(all));
+    }
+
+    [Fact]
+    public async Task A_variable_can_be_called_proto()
+    {
+        var client = await SeedAsync();
+        var result = await RunAsync(client, new { query = "select count(*) where app = {{__proto__}}", variables = new Dictionary<string, string[]?> { ["__proto__"] = ["api"] } });
+        Assert.Equal(2, Count(result));
     }
 
     [Fact]

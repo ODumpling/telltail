@@ -37,17 +37,23 @@ function VariableControl({ state, onChange }: { state: VariableState; onChange: 
   const id = useId()
   const { variable, value, options, error } = state
   const label = variableLabel(variable)
-  const errorNote = error && (
-    <p id={`${id}-error`} className="text-xs text-destructive" title={error.message}>
-      Couldn’t load values.
+  // A failed load (or reload, keeping the last values), or a query that gave nothing to pick.
+  const note = error ? (
+    <p id={`${id}-note`} className="text-xs text-destructive" title={error.message}>
+      {options && options.length > 0 ? 'Couldn’t refresh values.' : 'Couldn’t load values.'}
     </p>
-  )
-  const describedBy = error ? `${id}-error` : undefined
+  ) : variable.kind === 'query' && options?.length === 0 ? (
+    <p id={`${id}-note`} className="text-xs text-muted-foreground">
+      No values to pick.
+    </p>
+  ) : null
+  const describedBy = note ? `${id}-note` : undefined
 
   let control
   if (variable.kind === 'text') {
     // Keyed by the value, so a new URL value replaces what was typed.
-    control = <TextControl key={value?.[0] ?? ''} id={id} value={value?.[0] ?? ''} onCommit={(text) => onChange([text])} />
+    // An empty box is All: [] in the URL (so a default doesn't come back).
+    control = <TextControl key={value?.[0] ?? ''} id={id} value={value?.[0] ?? ''} onCommit={(text) => onChange(text === '' ? [] : [text])} />
   } else if (variable.multi) {
     control = <MultiControl id={id} label={label} state={state} onChange={onChange} describedBy={describedBy} />
   } else {
@@ -80,7 +86,7 @@ function VariableControl({ state, onChange }: { state: VariableState; onChange: 
         {label}
       </Label>
       {control}
-      {errorNote}
+      {note}
     </div>
   )
 }

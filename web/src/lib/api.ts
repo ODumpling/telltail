@@ -538,7 +538,13 @@ export const aggregateQuery = ({
   return queryOptions({
     queryKey: [
       'query',
-      { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }), ...(variables && { variables }), ...(filters.length > 0 && { filters }) },
+      {
+        query,
+        ...range,
+        ...(signals.ids.length > 0 && { signals: signals.key }),
+        ...(variables && { variables: variableKey(variables) }),
+        ...(filters.length > 0 && { filters }),
+      },
     ],
     queryFn: async (): Promise<AggregateQueryResult> => {
       const bounds = resolveTimeRange(range)
@@ -565,12 +571,19 @@ export const maxVariableOptions = 100
 export const maxValueLength = 1000
 
 /**
+ * Variables' values in a query key: as [name, values] pairs, since the key's hash copies objects key by key, and a
+ * variable called `__proto__` would be lost (two values would share one cache entry).
+ */
+const variableKey = (variables: VariableValues) => Object.entries(variables).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+
+/**
  * The values a dashboard's query variable offers: its query's first column (text as is, other values as JSON), in row
- * order, without repeats or nulls, at most `maxVariableOptions`. `variables`: the values of the variables before it.
+ * order, without repeats, nulls or values a query can't be given (over `maxValueLength` characters, or with a NUL), at
+ * most `maxVariableOptions`. `variables`: the values of the variables before it.
  */
 export const variableOptionsQuery = ({ query, range = {}, variables }: { query: string; range?: TimeRange; variables?: VariableValues }) =>
   queryOptions({
-    queryKey: ['variable-options', { query, ...range, ...(variables && { variables }) }],
+    queryKey: ['variable-options', { query, ...range, ...(variables && { variables: variableKey(variables) }) }],
     queryFn: async (): Promise<string[]> => {
       const result = await runAggregate(query, resolveTimeRange(range), [], { variables, limit: maxVariableOptions })
       const values: string[] = []
@@ -578,6 +591,8 @@ export const variableOptionsQuery = ({ query, range = {}, variables }: { query: 
         const value = row[0]
         if (value === null || value === undefined) continue
         const text = typeof value === 'string' ? value : isRawJson(value) ? value.rawJSON : typeof value === 'number' || typeof value === 'boolean' ? String(value) : JSON.stringify(value)
+        // A value the server wouldn't take: picking it (or having it picked as the first) would fail every panel.
+        if (text.length > maxValueLength || text.includes('\0')) continue
         if (!values.includes(text)) values.push(text)
       }
       return values.slice(0, maxVariableOptions)

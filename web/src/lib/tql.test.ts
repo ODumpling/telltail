@@ -48,6 +48,10 @@ describe('tokenize', () => {
     ['$ $1 $user.name', ['builtin:$', 'builtin:$', 'number:1', 'builtin:$user', 'error:.', 'name:name']],
     ['@Service = {{service}} and env in {{ env_2 }}', ['builtin:@Service', 'operator:=', 'variable:{{service}}', 'keyword:and', 'name:env', 'name:in', 'variable:{{ env_2 }}']],
     ['a = {{1x}} or {b}', ['name:a', 'operator:=', 'error:{{', 'number:1x', 'error:}', 'error:}', 'keyword:or', 'error:{', 'name:b', 'error:}']],
+    // As the server reads them: spaces only (not tabs or line breaks) inside the braces, names up to 64 characters.
+    ['a = {{\tv}}', ['name:a', 'operator:=', 'error:{{', 'name:v', 'error:}', 'error:}']],
+    [`a = {{${'v'.repeat(64)}}}`, ['name:a', 'operator:=', `variable:{{${'v'.repeat(64)}}}`]],
+    [`a = {{${'v'.repeat(65)}}}`, ['name:a', 'operator:=', 'error:{{', `name:${'v'.repeat(65)}`, 'error:}', 'error:}']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })

@@ -167,7 +167,7 @@ describe('Dashboard variables', () => {
         const body = JSON.parse(String(init?.body)) as QueryBody
         if (body.query !== panelQuery) return Response.json(body.query.includes('avg') || body.query.startsWith('metric') ? total : services)
         await ran
-        // Too long to open with its values written in: the server leaves the query out.
+        // Not one that can be opened with its values written in: the server leaves the query out.
         return Response.json(services)
       },
     })
@@ -184,7 +184,7 @@ describe('Dashboard variables', () => {
     expect(screen.queryByRole('link', { name: 'By service' })).not.toBeInTheDocument()
     expect(screen.getByText('By service', { selector: 'h2 span' })).toHaveAttribute(
       'title',
-      'Can’t open in Events: with the values written in, the query is too long',
+      'Can’t open in Events with these values written into the query',
     )
   })
 
@@ -214,6 +214,31 @@ describe('Dashboard variables', () => {
 
     await actor.click(within(bar).getByRole('button', { name: `Remove filter @Service != web' or 1=1` }))
     await waitFor(() => expect(inUrl(router).filters).toBeUndefined())
+  })
+
+  it('offers no filter bar on a dashboard of metric panels only, which filters wouldn’t narrow', async () => {
+    stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ variables: [], panels: dashboard().panels.slice(2) })),
+    })
+    renderApp('/dashboards/7')
+    await screen.findByRole('region', { name: 'Rate' })
+    expect(screen.queryByRole('group', { name: 'Ad-hoc filters' })).not.toBeInTheDocument()
+  })
+
+  it('clears a text variable to All, not back to its default', async () => {
+    const actor = userEvent.setup()
+    const text: DashboardVariable = { ...variables[2], default: ['500'] }
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ variables: [text], panels: [{ ...dashboard().panels[0], query: 'select count(*) where StatusCode = {{code}}' }] })),
+    })
+    const { router } = renderApp('/dashboards/7')
+    const box = await screen.findByLabelText('Status code')
+    expect(box).toHaveValue('500')
+    await actor.clear(box)
+    await actor.keyboard('{Enter}')
+    await waitFor(() => expect(inUrl(router)).toMatchObject({ vars: { code: [] } }))
+    await waitFor(() => expect(bodies(fetchMock, 'select count(*) where StatusCode = {{code}}').at(-1)?.variables).toEqual({ code: null }))
+    expect(screen.getByLabelText('Status code')).toHaveValue('')
   })
 
   it('shows an ad-hoc filter the server refuses on the panels it was sent to', async () => {

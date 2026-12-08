@@ -77,7 +77,7 @@ public sealed class VariableTests
     [InlineData("select count(*) group by if @Service = {{v}} then @Service else 'other'", "select count(*) group by @Service")]
     [InlineData("select count(*) group by if Name = {{v}} then Name else 'other'", "select count(*) group by substring(Name, 0)")]
     [InlineData("select count(*) group by @Service order by sum(if @Service = {{v}} then Elapsed else 0) desc", "select count(*) group by @Service order by sum(Elapsed + 0) desc")]
-    [InlineData("select count(*) group by @Service having count(*) > 1 and not (@Service = {{v}})", "select count(*) group by @Service having (count(*) > 1)")]
+    [InlineData("select count(*) group by @Service having count(*) > 1 and not (count(*) = {{v}})", "select count(*) group by @Service having (count(*) > 1)")]
     [InlineData("select max(Elapsed * (if @Service = {{v}} then 2 else 1))", "select max(Elapsed * 2)")]
     public void All_prints_a_query_that_parses_again(string query, string expected)
     {
@@ -86,18 +86,183 @@ public sealed class VariableTests
         Assert.Equal(expected, TqlParser.ParseAggregate(printed).ToString());
     }
 
-    // An if left with no condition is its then value; where TQL doesn't take that value on its own, the error says why.
+    // An if left with no condition is its then value; where TQL doesn't take that value on its own (sum(1)), or it is
+    // null, the if stays with a condition that is always true: it runs (true in SQL), but doesn't print as TQL.
     [Theory]
-    [InlineData("select sum(if @Service = {{v}} then 1 else 0)", "sum() takes a property or an expression")]
-    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b'", "Group by time(...)")]
-    [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) > 5", "Compare a property with a value")]
-    public void All_refuses_an_if_that_leaves_a_lone_value(string query, string message)
+    [InlineData("select sum(if @Service = {{v}} then 1 else 0)", "select sum(if (1 = 1) then 1 else 0)")]
+    [InlineData("select count(*), sum(if @Service = {{v}} then 1 else 0)", "select count(*), sum(if (1 = 1) then 1 else 0)")]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b'", "select count(*) group by if (1 = 1) then 'a' else 'b'")]
+    [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) > 5", "select count(*) where ((if (1 = 1) then 1 else 0) > 5)")]
+    [InlineData("select count(if @Service = {{v}} then null else 'a')", "select count(if (1 = 1) then null else 'a')")]
+    [InlineData("select count(*) group by if @Service = {{v}} then null else 'a'", "select count(*) group by if (1 = 1) then null else 'a'")]
+    [InlineData("select count(*) where (if @Service = {{v}} then null else 'a') = 'a'", "select count(*) where ((if (1 = 1) then null else 'a') = 'a')")]
+    [InlineData("select sum(if @Service = {{v}} then null else 0)", "select sum(if (1 = 1) then null else 0)")]
+    [InlineData("select count(*) where (if @Service = {{v}} then Tag else Items[?]) = 1", "select count(*) where ((if (1 = 1) then Tag else Items[?]) = 1)")]
+    public void All_keeps_an_if_that_folding_would_leave_a_lone_value(string query, string printed)
+    {
+        var parsed = TqlParser.ParseAggregate(query, variables: Vars(("v", null)));
+        Assert.Equal(printed, parsed.ToString());
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(parsed.ToString()));
+        foreach (var dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            var sql = SqlTranslator.TranslateAggregate(parsed, dialect, "events", [], "100");
+            Assert.Contains("WHEN true THEN", sql.Sql, StringComparison.Ordinal);
+        }
+
+        // With a value it runs too.
+        _ = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"])));
+    }
+
+    // A comparison on a variable set to All is left out once it is one that some value makes: with every value these
+    // fail, so they fail with All too (as the dashboard is saved).
+    [Theory]
+    [InlineData("select count(*) where @Timestamp like {{v}}", "@Timestamp isn't text")]
+    [InlineData("select count(*) where @EventType ci_contains {{v}}", "@EventType isn't text")]
+    [InlineData("select count(*) where 'abc' = {{v}}", "Compare a property with a value")]
+    [InlineData("select count(*) where 1 = {{v}}", "Compare a property with a value")]
+    [InlineData("select count(*) where now() = {{v}}", "Compare a property with a value")]
+    [InlineData("select count(*) where 1h = {{v}}", "A duration such as 1h goes after now()")]
+    [InlineData("select count(*) group by @Service having @Service = {{v}}", "having tests aggregates; @Service is a property of events")]
+    [InlineData("select count(*) group by @Service having count(*) > 1 and @Service != {{v}}", "having tests aggregates; @Service is a property of events")]
+    [InlineData("select count(*) group by @Service having count(*) like {{v}}", "like tests a property")]
+    [InlineData("select count(*) where Tags[?] + Items[?] = {{v}}", "A condition can name one array element")]
+    [InlineData("select count(*) where (if @Service = {{v}} then Tags[?] else Items[?]) = 1", "A condition can name one array element")]
+    [InlineData("select count(*) where @Service in {{v}} + 1", "{{v}} stands for its values on its own")]
+    [InlineData("metric rate(x) where service.name like {{v}} and 1 = {{v}}", "Compare a property with a value")]
+    public void All_checks_the_comparison_it_leaves_out(string query, string message)
+    {
+        foreach (var values in new string[]?[] { null, ["api"], ["0"], ["2026-01-01T00:00:00Z"], ["00000000-0000-0000-0000-000000000000"] })
+        {
+            var error = Assert.Throws<TqlException>(() => _ = TqlParser.IsMetric(query)
+                ? (object)TqlParser.ParseMetric(query, Vars(("v", values)))
+                : TqlParser.ParseAggregate(query, variables: Vars(("v", values))));
+            if (values is null)
+            {
+                Assert.StartsWith(message, error.Message, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    // Shapes that some value makes: left out with All.
+    [Theory]
+    [InlineData("@Timestamp > {{v}}")]
+    [InlineData("@Id = {{v}}")]
+    [InlineData("@Level >= {{v}}")]
+    [InlineData("@EventType = {{v}}")]
+    [InlineData("(if @Level = 'Error' then true else false) = {{v}}")]
+    [InlineData("Path matches {{v}}")]
+    [InlineData("@Timestamp in {{v}}")]
+    public void All_leaves_out_what_some_value_makes(string condition) =>
+        Assert.Null(Where($"select count(*) where {condition}", Vars(("v", null))));
+
+    [Fact]
+    public void A_boolean_compares_with_true_or_false_only()
+    {
+        Assert.Equal(
+            "((if (@Level = 'Error') then true else false) = true)",
+            Where("select count(*) where (if @Level = 'Error' then true else false) = {{v}}", Vars(("v", ["true"]))));
+        Assert.Equal(
+            "((if (@Level = 'Error') then true else false) != false)",
+            Where("select count(*) where (if @Level = 'Error' then true else false) != {{v}}", Vars(("v", ["false"]))));
+
+        // An attribute can hold either.
+        Assert.Equal("(Enabled in [true, 'true'])", Where("select count(*) where Enabled = {{v}}", Vars(("v", ["true"]))));
+    }
+
+    // Errors elsewhere in a query whose if is folded keep their own message.
+    [Theory]
+    [InlineData("select sum(if @Service = {{v}} then Elapsed else 0) where @Service = {{x}}", "Unknown variable {{x}}")]
+    [InlineData("select sum(if @Service = {{v}} then Elapsed else 0) where Elapsed > 'a' + 1", "+ works on numbers")]
+    [InlineData("select sum(if @Service = {{v}} then Elapsed else nope())", "Unknown function nope")]
+    public void Errors_near_a_folded_if_keep_their_message(string query, string message)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", null))));
-        Assert.StartsWith("{{v}} is All (no filter), so the comparison on it is left out and this if is always its then value: " + message, error.Message, StringComparison.Ordinal);
+        Assert.StartsWith(message, error.Message, StringComparison.Ordinal);
+    }
 
-        // With a value it runs.
-        _ = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"])));
+    // A folded if must be one that runs unfolded too: an ordering on @Level in the else branch fails with every value.
+    [Fact]
+    public void A_folded_if_is_checked_as_written()
+    {
+        const string Query = "select count(*) where (if @Service = {{v}} then Name else @Level) > 'Warning'";
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Query, variables: Vars(("v", ["api"]))));
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Query, variables: Vars(("v", null))));
+        Assert.StartsWith("@Level > compares severity", error.Message, StringComparison.Ordinal);
+    }
+
+    // Whatever parses translates on both dialects (a translator error would be a 500).
+    [Fact]
+    public void Every_query_that_parses_translates()
+    {
+        string[] shapes =
+        [
+            "select count(if @Service = {{v}} then null else 'a')",
+            "select count(*) group by if @Service = {{v}} then null else 'a'",
+            "select count(*) where (if @Service = {{v}} then null else 'a') = 'a'",
+            "select sum(if @Service = {{v}} then null else 0)",
+            "select sum(if @Service = {{v}} then Elapsed else 0)",
+            "select max(if @Service = {{v}} then Name else 'x')",
+            "select count(*) group by if Name = {{v}} then Name else 'other'",
+            "select count(*) group by if @Service = {{v}} then lower(Name) else null",
+            "select count(*) where (if @Service = {{v}} then true else false) = {{v}}",
+            "select count(*) where (if @Service = {{v}} then Enabled else false) = true",
+            "select count(*) where (if @Service = {{v}} then @Timestamp else @Timestamp) > '2026-01-01'",
+            "select avg(if @Service in {{v}} then Elapsed * 2 else null)",
+            "select count(*) where Elapsed > {{v}} and Path like {{v}} and Tags[?] in {{v}}",
+            "select count(*) group by @Service having sum(if @Service = {{v}} then 1 else 0) > {{v}}",
+            "select count(*) group by @Service order by sum(if @Service = {{v}} then null else Elapsed) desc",
+        ];
+        foreach (var shape in shapes)
+        {
+            foreach (var values in new string[]?[] { null, ["api"], ["1", "2"], ["true"], ["2026-01-01T00:00:00Z"] })
+            {
+                AggregateQuery query;
+                try
+                {
+                    query = TqlParser.ParseAggregate(shape, variables: Vars(("v", values)));
+                }
+                catch (TqlException)
+                {
+                    continue;
+                }
+
+                foreach (var dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+                {
+                    var exception = Record.Exception(() => SqlTranslator.TranslateAggregate(query, dialect, "events", [], "100"));
+                    Assert.True(exception is null, $"{shape} with {(values is null ? "All" : string.Join(", ", values))}: {exception}");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void A_computed_field_counts_each_time_it_is_written_out()
+    {
+        // An expression field in an in list is written out once for each value.
+        var definition = $"if a = '{new string('x', 880)}' then 1 else 2";
+        var computed = new ComputedFields([("big", definition)]);
+        string[] values = [.. Enumerable.Range(0, 100).Select(i => $"v{i}")];
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("select count(*) where $big in {{v}}", computed, Vars(("v", values))));
+        Assert.StartsWith("The variables' values make this query too large", error.Message, StringComparison.Ordinal);
+        Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("select count(*) where $big + 1 = {{v}}", computed, Vars(("v", values))));
+
+        // A few values fit.
+        _ = TqlParser.ParseAggregate("select count(*) where $big in {{v}}", computed, Vars(("v", ["1", "2"])));
+
+        // A field that is a property is named once.
+        var alias = new ComputedFields([("route", "Http.Route")]);
+        _ = TqlParser.ParseAggregate("select count(*) where $route in {{v}}", alias, Vars(("v", values)));
+    }
+
+    // A long run of conditions prints flat, so it parses again (each and was a level of parentheses).
+    [Fact]
+    public void A_long_run_of_conditions_prints_flat()
+    {
+        var query = "select count(*) where " + string.Join(" and ", Enumerable.Repeat("@Service = {{v}}", 100));
+        Assert.True(query.Length < TqlParser.MaxLength);
+        var printed = TqlParser.ParseAggregate(query, variables: Vars(("v", ["api"]))).ToString();
+        Assert.Equal(printed, TqlParser.ParseAggregate(printed).ToString());
+        Assert.StartsWith("select count(*) where ((@Service = 'api') and (@Service = 'api') and", printed, StringComparison.Ordinal);
     }
 
     [Fact]

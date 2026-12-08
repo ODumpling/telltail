@@ -11,7 +11,10 @@ public readonly record struct TextSpan(int Start, int Length)
     public static TextSpan Between(TextSpan first, TextSpan last) => new(first.Start, last.End - first.Start);
 }
 
-/// <summary>A node of the typed TQL syntax tree. <see cref="object.ToString"/> prints it back as fully parenthesized TQL.</summary>
+/// <summary>
+/// A node of the typed TQL syntax tree. <see cref="object.ToString"/> prints it back as fully parenthesized TQL (a run of
+/// and, or of or, in one pair: <c>(a and b and c)</c>, so a long run doesn't nest past <see cref="TqlParser.MaxDepth"/>).
+/// </summary>
 public abstract record TqlNode(TextSpan Span);
 
 /// <summary>A node that is true or false for an event; the root of every filter.</summary>
@@ -19,12 +22,38 @@ public abstract record Predicate(TextSpan Span) : TqlNode(Span);
 
 public sealed record AndPredicate(Predicate Left, Predicate Right, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"({Left} and {Right})";
+    public override string ToString() => Run(this, and: true);
+
+    // The run of and (or of or) from this one, its conditions in order in one pair of parentheses.
+    internal static string Run(Predicate predicate, bool and)
+    {
+        var terms = new List<Predicate>();
+        var pending = new Stack<Predicate>([predicate]);
+        while (pending.TryPop(out var next))
+        {
+            switch (next)
+            {
+                case AndPredicate a when and:
+                    pending.Push(a.Right);
+                    pending.Push(a.Left);
+                    break;
+                case OrPredicate o when !and:
+                    pending.Push(o.Right);
+                    pending.Push(o.Left);
+                    break;
+                default:
+                    terms.Add(next);
+                    break;
+            }
+        }
+
+        return "(" + string.Join(and ? " and " : " or ", terms) + ")";
+    }
 }
 
 public sealed record OrPredicate(Predicate Left, Predicate Right, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"({Left} or {Right})";
+    public override string ToString() => AndPredicate.Run(this, and: false);
 }
 
 public sealed record NotPredicate(Predicate Operand, TextSpan Span) : Predicate(Span)

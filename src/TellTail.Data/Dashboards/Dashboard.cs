@@ -52,7 +52,7 @@ public sealed class DashboardVariable
     /// <summary>Most options a list holds, and most values a query's options are cut to.</summary>
     public const int MaxOptions = 100;
 
-    /// <summary>Longest option or default value (as long as a value a query may be given).</summary>
+    /// <summary>Longest option or default value (a query may be given longer ones, up to <c>QueryVariables.MaxValueLength</c>, typed into a text box).</summary>
     public const int MaxValueLength = 200;
 
     /// <summary>ASCII letters, digits and <c>_</c>, not starting with a digit; different from the others' ignoring case.</summary>

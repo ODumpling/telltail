@@ -41,7 +41,16 @@ function decoded(raw: unknown): unknown {
   }
 }
 
-const isText = (value: unknown): value is string => typeof value === 'string' && value.length <= maxValueLength && !value.includes('\0')
+/** A value the server takes (`QueryVariables.Problem`): at most `maxValueLength` characters, no NUL. */
+export const isText = (value: unknown): value is string => typeof value === 'string' && value.length <= maxValueLength && !value.includes('\0')
+
+/**
+ * Sets `key` as an own property, so a variable called `__proto__` is a key like any other (assigning it would set
+ * the object's prototype, and the value would vanish).
+ */
+export function setOwn<T>(target: Record<string, T>, key: string, value: T) {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+}
 
 /** `vars` from the URL: names that could be variables, each with a list of values; anything else dropped (undefined when none is left). */
 export function parseVarsParam(param: unknown): VarsParam | undefined {
@@ -53,7 +62,7 @@ export function parseVarsParam(param: unknown): VarsParam | undefined {
     // One value may be given bare (`{"env":"prod"}`), as someone writing a link by hand might.
     const list = typeof values === 'string' ? [values] : values
     if (!Array.isArray(list)) continue
-    vars[name] = list.filter(isText).slice(0, maxValues)
+    setOwn(vars, name, list.filter(isText).slice(0, maxValues))
   }
   return Object.keys(vars).length > 0 ? vars : undefined
 }
@@ -100,7 +109,8 @@ function chosenFor(variable: DashboardVariable, vars: VarsParam | undefined): st
 export function resolveVariable(variable: DashboardVariable, vars: VarsParam | undefined, options: string[] | undefined): string[] | null | undefined {
   const chosen = chosenFor(variable, vars)
   if (variable.kind === 'text') {
-    const text = chosen?.[0] ?? variable.default[0] ?? ''
+    // `[]` (or an empty value) is All, as for the others; only a value left out takes the default.
+    const text = chosen ? (chosen[0] ?? '') : (variable.default[0] ?? '')
     return text === '' ? null : [text]
   }
 
@@ -127,7 +137,7 @@ export function resolveVariable(variable: DashboardVariable, vars: VarsParam | u
 export function withVariable(vars: VarsParam | undefined, name: string, values: string[]): VarsParam {
   const next = { ...vars }
   for (const key of Object.keys(next)) if (key.toLowerCase() === name.toLowerCase()) delete next[key]
-  next[name] = values
+  setOwn(next, name, values)
   return next
 }
 
@@ -168,7 +178,7 @@ export function valuesFor(
     if (index < 0) continue
     const value = resolved[index]
     if (value === undefined) waiting = true
-    else values[variables[index].name] = value
+    else setOwn(values, variables[index].name, value)
   }
   return { values, waiting }
 }
@@ -177,8 +187,9 @@ export function valuesFor(
 export type VariableState = {
   variable: DashboardVariable
   value: string[] | null | undefined
-  /** A list's options, a query's values once loaded (none when its query failed). */
+  /** A list's options, a query's values once loaded (none when its query failed before it ever loaded). */
   options: string[] | undefined
+  /** Why a query's values didn't load (or reload: `options` are then the last ones it had). */
   error: Error | null
 }
 
@@ -202,15 +213,17 @@ export function useDashboardVariables(variables: DashboardVariable[], vars: Vars
         const config = {
           ...variableOptionsQuery({ query: variable.query, range, variables: values }),
           refetchInterval: refreshMs ?? (false as const),
-          notifyOnChangeProps: ['data', 'error'] as ('data' | 'error')[],
+          notifyOnChangeProps: ['data', 'error', 'failureCount'] as ('data' | 'error' | 'failureCount')[],
         }
         configs.push(config)
         const state = queryClient.getQueryState(config.queryKey)
-        // A failed query offers nothing to pick: the default, else All, so the panels still run. A failed reload (auto-refresh)
-        // keeps the values it had, so the panels don't switch values over a passing error.
-        if (state?.status === 'error' && state.data === undefined) {
-          error = state.error
-          options = []
+        // A failed query offers nothing to pick: the default, else All, so the panels still run, from its first failure
+        // (retries go on behind, and their values show when one succeeds). A failed reload (auto-refresh, Refresh) keeps the
+        // values it had, so the panels don't switch values over a passing error, but the control still says it failed.
+        const failure = state?.status === 'error' ? state.error : state && state.fetchFailureCount > 0 ? state.fetchFailureReason : null
+        if (failure) {
+          error = failure
+          options = state?.data ?? []
         } else options = state?.data
       }
     }

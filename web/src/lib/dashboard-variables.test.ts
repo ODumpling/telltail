@@ -82,6 +82,8 @@ describe('resolveVariable', () => {
     expect(resolveVariable(variable({ kind: 'text', options: [] }), undefined, undefined)).toBeNull()
     expect(resolveVariable(variable({ kind: 'text', options: [], default: ['x'] }), undefined, undefined)).toEqual(['x'])
     expect(resolveVariable(variable({ kind: 'text', options: [], default: ['x'] }), { env: [''] }, undefined)).toBeNull()
+    // [] is All for text too, not the default.
+    expect(resolveVariable(variable({ kind: 'text', options: [], default: ['x'] }), { env: [] }, undefined)).toBeNull()
     expect(resolveVariable(variable({ kind: 'text', options: [] }), { env: ["' or 1=1 --"] }, undefined)).toEqual(["' or 1=1 --"])
   })
 
@@ -112,6 +114,26 @@ describe('valuesFor', () => {
 describe('withVariable', () => {
   it('replaces the variable’s values whatever the case of its key, keeping the others', () => {
     expect(withVariable({ ENV: ['a'], svc: ['b'] }, 'env', [])).toEqual({ svc: ['b'], env: [] })
+  })
+})
+
+describe('a variable called __proto__', () => {
+  const proto = variable({ name: '__proto__', kind: 'text', options: [] })
+
+  it('round-trips through the URL and into the request like any other', () => {
+    const vars = withVariable({ env: ['prod'] }, '__proto__', ['api'])
+    expect(Object.getPrototypeOf(vars)).toBe(Object.prototype)
+    expect(Object.keys(vars)).toEqual(['env', '__proto__'])
+    const url = JSON.stringify(vars)
+    expect(url).toBe('{"env":["prod"],"__proto__":["api"]}')
+
+    const parsed = parseVarsParam(url)!
+    expect(Object.keys(parsed)).toEqual(['env', '__proto__'])
+    expect(resolveVariable(proto, parsed, undefined)).toEqual(['api'])
+    expect(resolveVariable(proto, withVariable(parsed, '__PROTO__', ['web']), undefined)).toEqual(['web'])
+
+    const { values } = valuesFor('select count(*) where s = {{__proto__}}', [proto], [['api']])
+    expect(JSON.stringify(values)).toBe('{"__proto__":["api"]}')
   })
 })
 

@@ -69,6 +69,20 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(bound.GetProperty("rows").GetRawText(), written.GetProperty("rows").GetRawText());
     }
 
+    // v set to All where folding would leave a value TQL doesn't take on its own: the if stays, always its then value.
+    // It runs (not echoed: it prints with 1 = 1).
+    [Theory]
+    [InlineData("select count(*), sum(if @Service = {{v}} then 1 else 0)", "[[5,5]]")]
+    [InlineData("select count(*) where (if @Service = {{v}} then 1 else 0) > 0", "[[5]]")]
+    [InlineData("select count(if @Service = {{v}} then null else 'a')", "[[0]]")]
+    [InlineData("select count(*) group by if @Service = {{v}} then 'a' else 'b'", """[["a",5]]""")]
+    public async Task All_keeps_an_if_that_would_leave_a_lone_value(string query, string rows)
+    {
+        var result = await VariableQueryAsync(new { query, variables = new Dictionary<string, string[]?> { ["v"] = null } });
+        Assert.Equal(rows, result.GetProperty("rows").GetRawText());
+        Assert.False(result.TryGetProperty("query", out var echoed) && echoed.ValueKind != JsonValueKind.Null);
+    }
+
     [Theory]
     [InlineData("Status", "=", "500", "[[2]]")]
     [InlineData("Status", "!=", "500", "[[3]]")]

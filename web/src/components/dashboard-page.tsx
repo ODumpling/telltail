@@ -176,6 +176,8 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
   const variables = dashboard.variables ?? []
   const { states: variableStates, resolved } = useDashboardVariables(variables, search.vars, range, refreshMs)
   const filters = useMemo(() => toFilters(search.filters), [search.filters])
+  // Ad-hoc filters narrow event panels; metric panels ignore them, so a dashboard of only those offers none.
+  const filtersApply = dashboard.panels.some((p) => !isMetricQuery(p.query))
 
   const applyRange = (next: TimeRange) =>
     void navigate({
@@ -218,10 +220,10 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
         </div>
       </div>
 
-      {(variableStates.length > 0 || dashboard.panels.length > 0) && (
+      {(variableStates.length > 0 || filtersApply) && (
         <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
           <VariableControls states={variableStates} onChange={applyVariable} />
-          <FilterBar filters={filters} onChange={applyFilters} />
+          {filtersApply && <FilterBar filters={filters} onChange={applyFilters} />}
         </div>
       )}
 
@@ -292,8 +294,8 @@ function PanelView({
   // A metric panel opens in the metrics explorer (signals don't apply to it), any other in Events.
   const metric = isMetricQuery(panel.query)
   // As run: with variables or filters, the server prints the query back with their values written in. Until then (and
-  // when it couldn't: a failed query, or one too long to open with its values written in) there is nothing to open, as
-  // Events and the metrics explorer refuse {{name}}.
+  // when it couldn't: a failed query, or one that can't be written out as TQL, such as one too long with its values
+  // written in) there is nothing to open, as Events and the metrics explorer refuse {{name}}.
   const bound = variables !== undefined || (!metric && filters.length > 0)
   const query = bound ? data?.query : panel.query
   const events =
@@ -310,7 +312,7 @@ function PanelView({
     ? `Opens in ${target} once the query has run`
     : error
       ? `Can’t open in ${target}: the query failed`
-      : `Can’t open in ${target}: with the values written in, the query is too long`
+      : `Can’t open in ${target} with these values written into the query`
   const navigate = useNavigate()
   const router = useRouter()
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.

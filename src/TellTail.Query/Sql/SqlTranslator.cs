@@ -330,6 +330,13 @@ public static partial class SqlTranslator
                 return $"(NOT {ValueComparison(c with { Operator = ComparisonOperator.Equal })})";
             }
 
+            // Two numbers: only the parser writes these, as 1 = 1 for a comparison on a dashboard variable set to All
+            // where it stays (the condition of an if; see QueryVariables).
+            if (c is { Left: NumberLiteral left, Right: NumberLiteral right })
+            {
+                return left.Value == right.Value ? "true" : "false";
+            }
+
             if (c.Left is NullLiteral || c.Right is NullLiteral)
             {
                 var other = c.Left is NullLiteral ? c.Right : c.Left;

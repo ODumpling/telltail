@@ -26,8 +26,10 @@ namespace TellTail.Query;
 /// <c>not a and not b</c> stay the same). A <c>where</c> or <c>having</c> left with nothing has none. An
 /// <c>if ... then ... else</c> whose condition is left with nothing is its then value, read as the <c>if</c>'s type
 /// (<c>if @Service = {{service}} then Elapsed else 0</c> is <c>Elapsed + 0</c>, a number); where that is a value TQL
-/// doesn't take on its own (<c>sum(1)</c>, <c>group by 'a'</c>) the query is refused. So the query, printed back, never
-/// holds what TQL can't parse.
+/// doesn't take on its own (<c>sum(1)</c>, <c>group by 'a'</c>, <c>null</c>) the <c>if</c> stays, its condition always
+/// true (<c>1 = 1</c>, <c>true</c> in SQL), and the query printed back doesn't parse (so it isn't offered to open
+/// elsewhere). A comparison is left out only once some value makes it one TQL takes (as checked with a few values
+/// standing for any), so a query that fails with every value fails with All too.
 /// </para>
 /// <para>
 /// Size: variables add at most <see cref="MaxBoundValues"/> values and <see cref="MaxBoundLength"/> characters to one

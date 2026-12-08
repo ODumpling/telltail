@@ -93,9 +93,10 @@ function readToken(text: string, pos: number): { type: TokenType; end: number } 
   if (c === '@') return { type: 'builtin', end: isSegmentStart(text[pos + 1]) ? pathEnd(text, pos + 1) : pos + 1 }
   // A computed field: $ and a plain ASCII name, as the server's lexer reads it (no keys or elements).
   if (c === '$') return { type: 'builtin', end: pos + 1 + (/^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(pos + 1))?.[0].length ?? 0) }
-  // A dashboard variable: {{name}}, spaces allowed inside the braces, as the server's lexer reads it.
+  // A dashboard variable: {{name}}, spaces (not tabs or line breaks) allowed inside the braces, a name of at most 64
+  // characters, as the server's lexer reads it.
   if (two === '{{') {
-    const match = /^\{\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}\}/.exec(text.slice(pos))
+    const match = /^\{\{ *[A-Za-z_][A-Za-z0-9_]{0,63} *\}\}/.exec(text.slice(pos))
     return match ? { type: 'variable', end: pos + match[0].length } : { type: 'error', end: pos + 2 }
   }
   if (/\d/.test(c) || (c === '.' && /\d/.test(text[pos + 1] ?? ''))) {
