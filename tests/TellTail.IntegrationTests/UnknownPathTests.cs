@@ -101,15 +101,15 @@ public sealed class UnknownPathTests : IAsyncDisposable
         Assert.Equal("POST", Header(response, "Access-Control-Allow-Methods"));
     }
 
-
-
-    public static TheoryData<string> WebAppPaths => ["/", "/events", "/foo/bar", "/a/b/c", "/missing.js"];
+    public static TheoryData<string> WebAppPaths => ["/", "/events", "/foo/bar", "/nope.Service/Method", "/a/b/c", "/missing.js"];
 
     [Theory]
     [MemberData(nameof(WebAppPaths))]
     public async Task Web_app_paths_answer_anonymous_clients_as_signed_in_ones(string path)
     {
         // No endpoint takes these (the web app serves GET and HEAD), so they fell to the sign-in policy: 401.
+        // With CORS on (a public key allows the page), so a preflight answered here could carry its headers.
+        await CreateKey(_admin, new { title = "web shop", @public = true, allowedOrigins = new[] { Page } });
         var anonymous = _server.CreateClient();
         foreach (var (kind, method, preflight) in new[]
         {
@@ -133,8 +133,8 @@ public sealed class UnknownPathTests : IAsyncDisposable
             {
                 ("GET" or "HEAD", "/missing.js") => HttpStatusCode.NotFound,
                 ("GET" or "HEAD", _) => HttpStatusCode.OK,
-                // Two segments: gRPC's catch-all for unknown methods is a candidate, so routing finds no endpoint.
-                (_, "/foo/bar") => HttpStatusCode.NotFound,
+                // Two segments: gRPC's global catch-all for unknown services is a candidate, so routing finds no endpoint.
+                (_, "/foo/bar" or "/nope.Service/Method") => HttpStatusCode.NotFound,
                 _ => HttpStatusCode.MethodNotAllowed,
             };
             Assert.True(response.StatusCode == expected, $"{kind} {path}: {(int)response.StatusCode}, expected {(int)expected}");
@@ -146,11 +146,27 @@ public sealed class UnknownPathTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Api_endpoints_still_need_a_sign_in()
+    public async Task Endpoints_still_need_a_sign_in_or_a_key()
     {
         var anonymous = _server.CreateClient();
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/dashboards", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsJsonAsync("/api/dashboards", new { title = "x" }, Ct)).StatusCode);
+
+        // gRPC's routes are the only ones at the root besides the web app's: they match gRPC endpoints with the ingest
+        // policy (keys required here), whatever the method or content type, not routing's 405 or no endpoint.
+        var export = "/" + OtlpGrpc.ExportLogs.FullName.TrimStart('/');
+        foreach (var (method, path, contentType) in new[]
+        {
+            (HttpMethod.Post, export, "application/json"),
+            (HttpMethod.Put, export, "application/grpc"),
+            (HttpMethod.Post, "/foo/bar", "application/grpc"),
+        })
+        {
+            var request = new HttpRequestMessage(method, path) { Content = new ByteArrayContent([]) };
+            request.Content.Headers.ContentType = new(contentType);
+            var response = await anonymous.SendAsync(request, Ct);
+            Assert.True(response.StatusCode == HttpStatusCode.Unauthorized, $"{method} {path} {contentType}: {(int)response.StatusCode}");
+        }
     }
 
     private static async Task AssertNotFound(TellTailFactory server, HttpClient admin, string path, string token)

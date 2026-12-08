@@ -4,7 +4,7 @@ Everything the UI does goes through this JSON API, so scripts can do the same. A
 
 ## Conventions
 
-- **Base URL**: the server's address, e.g. `http://localhost:5341`. Unknown paths under `/api`, `/health`, `/hubs`, `/ingest` and `/v1` are `404`.
+- **Base URL**: the server's address, e.g. `http://localhost:5341`. Unknown paths under `/api`, `/health`, `/hubs`, `/ingest` and `/v1` are `404`. Other paths belong to the web app, which answers `GET` and `HEAD`: other methods get `405` with `Allow: GET, HEAD` (`404` for two-segment paths while OTLP/gRPC is on, and for gRPC calls), and `GET` of a missing file such as `/app.js` is `404`, signed in or not.
 - **Who can call it** (the Access column):
 
 | Access | Meaning |

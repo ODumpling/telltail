@@ -22,8 +22,8 @@ public static class SpaHosting
     /// <summary>
     /// Answers requests no endpoint serves the same for everyone, before authorization: 404 when nothing matched (a
     /// missing file such as <c>/app.js</c>), and routing's 405 for a method the web app doesn't take (it serves
-    /// <c>GET</c> and <c>HEAD</c>), <c>OPTIONS</c> and CORS preflights included. Without an endpoint policy they fell to
-    /// the sign-in fallback policy, and anonymous clients got 401.
+    /// <c>GET</c> and <c>HEAD</c>), <c>OPTIONS</c> and CORS preflights included (a gRPC call: 404, so Unimplemented).
+    /// Without an endpoint policy they fell to the sign-in fallback policy, and anonymous clients got 401.
     /// </summary>
     /// <remarks>
     /// Unknown <c>/api</c>, <c>/health</c>, <c>/hubs</c>, <c>/ingest</c> and OTLP paths never get here: their 404
@@ -40,7 +40,19 @@ public static class SpaHosting
                 return Task.CompletedTask;
             }
 
-            return IsMethodNotAllowed(endpoint) ? endpoint.RequestDelegate!(context) : next(context);
+            if (!IsMethodNotAllowed(endpoint))
+            {
+                return next(context);
+            }
+
+            // A gRPC call (OTLP/gRPC turned off) gets 404, which gRPC clients read as Unimplemented; 405 reads as Unknown.
+            if (context.Request.ContentType?.StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return Task.CompletedTask;
+            }
+
+            return endpoint.RequestDelegate!(context);
         });
         return app;
     }
