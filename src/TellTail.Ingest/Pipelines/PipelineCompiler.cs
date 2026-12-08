@@ -19,7 +19,10 @@ public sealed class PipelineConfigException(string field, string message) : Exce
 /// </summary>
 public static class PipelineCompiler
 {
-    /// <summary>How long an extraction pattern may run on one value before it counts as failing.</summary>
+    /// <summary>
+    /// How long an extraction pattern may run on one value before the run fails (the event is tagged, as for any failure,
+    /// and the run counted in <see cref="PipelineCounters.Timeouts"/>); <see cref="PipelineServices.MatchTimeout"/> sets it.
+    /// </summary>
     public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(100);
 
     /// <summary>
@@ -78,7 +81,7 @@ public static class PipelineCompiler
     /// <exception cref="PipelineConfigException">It isn't valid.</exception>
     public static ProcessorStep Compile(PipelineProcessor processor, TimeProvider? time = null, PipelineServices? services = null) => processor switch
     {
-        ExtractProcessor p => CompileExtract(p),
+        ExtractProcessor p => CompileExtract(p, (services ?? PipelineServices.None).MatchTimeout),
         SplitProcessor p => CompileSplit(p),
         JsonParseProcessor p => new JsonStep(Source(p.Field), p.Target is null ? null : Target(p.Target, "target")),
         KeyValueProcessor p => CompileKeyValue(p),
@@ -95,7 +98,7 @@ public static class PipelineCompiler
         _ => throw new PipelineConfigException("type", $"Unknown processor type {processor.Type}."),
     };
 
-    private static ExtractStep CompileExtract(ExtractProcessor p)
+    private static ExtractStep CompileExtract(ExtractProcessor p, TimeSpan matchTimeout)
     {
         var field = Source(p.Field);
         if (string.IsNullOrEmpty(p.Pattern) || p.Pattern.Length > Pipeline.MaxPatternLength || p.Pattern.Contains('\0'))
@@ -124,7 +127,7 @@ public static class PipelineCompiler
         try
         {
             // The linear-time engine: no pattern can take more than time proportional to the text.
-            regex = new Regex(expanded, RegexOptions.NonBacktracking | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, MatchTimeout);
+            regex = new Regex(expanded, RegexOptions.NonBacktracking | RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeout);
         }
         catch (NotSupportedException)
         {
@@ -491,6 +494,9 @@ public abstract class ProcessorStep
 
 internal sealed class ExtractStep(string field, Regex regex, (string Group, string Field, bool Number)[] captures) : ProcessorStep
 {
+    /// <summary>The pattern's time limit (<see cref="PipelineServices.MatchTimeout"/>).</summary>
+    internal TimeSpan MatchTimeout => regex.MatchTimeout;
+
     public override string? Apply(PipelineEvent e, out bool applied)
     {
         applied = false;
