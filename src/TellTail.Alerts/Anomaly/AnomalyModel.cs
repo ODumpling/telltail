@@ -219,11 +219,11 @@ public static class AnomalyModel
     }
 
     /// <summary>
-    /// <paramref name="slots"/> with where the count stopped, when it is stopped at the end of <paramref name="all"/>: the
-    /// start of its values at the end each at most <see cref="OutageShare"/> of what its hour of the day (on weekdays, or
-    /// on weekends) usually has (as <see cref="WithoutOutages"/> finds it, from all its values), at least
-    /// <see cref="MinOutage"/> and <see cref="MinOutageWindows"/> long and with values in hours that usually have at least
-    /// <see cref="OutageLevel"/>. <see cref="BaselineSlots.StoppedAt"/> when its outage is learned as normal (one of those
+    /// <paramref name="slots"/> with where the count stopped, when it is stopped at the end of <paramref name="all"/>: its
+    /// values at the end each at most <see cref="OutageShare"/> of what its hour of the day (on weekdays, or on weekends)
+    /// usually has (as <see cref="WithoutOutages"/> finds it, from all its values), with at least
+    /// <see cref="MinOutage"/> and <see cref="MinOutageWindows"/> of them in hours that usually have at least
+    /// <see cref="OutageLevel"/>, from the first of those. <see cref="BaselineSlots.StoppedAt"/> when its outage is learned as normal (one of those
     /// hours now expects at most that share of its usual count) and is at least half the values: it has stopped for most of
     /// the lookback; else <see cref="BaselineSlots.OutageSince"/> (still an outage: it fires in the hours that usually have
     /// traffic, and hours that usually have few can't tell it from their usual). Each hour is judged by its own usual count,
@@ -244,25 +244,17 @@ public static class AnomalyModel
             from--;
         }
 
-        if (all.Count - from < MinOutageWindows || all[^1].Start + window - all[from].Start < MinOutage)
+        // As the hours that usually have traffic see it: long enough in those alone (a chance 0 next to an idle night isn't
+        // an outage), and from the first of them (not the idle hours before it, at 0 at any level).
+        var busy = Enumerable.Range(from, all.Count - from).Where(i => Level(i) >= OutageLevel).ToList();
+        if (busy.Count < MinOutageWindows || window * busy.Count < MinOutage)
         {
             return slots;
         }
 
-        var (busy, learned) = (false, false);
-        for (var i = from; i < all.Count && !learned; i++)
-        {
-            if (Level(i) is >= OutageLevel and var level)
-            {
-                busy = true;
-                learned = slots.Expected[SlotOf(all[i].Start + window, window)] is { } expected && expected <= OutageShare * level;
-            }
-        }
-
-        var at = all[from].Start;
-        return !busy ? slots
-            : learned && all.Count - from >= all.Count / 2 ? slots with { StoppedAt = at }
-            : slots with { OutageSince = at };
+        var learned = busy.Any(i => slots.Expected[SlotOf(all[i].Start + window, window)] is { } expected && expected <= OutageShare * Level(i));
+        var at = all[busy[0]].Start;
+        return learned && all.Count - from >= all.Count / 2 ? slots with { StoppedAt = at } : slots with { OutageSince = at };
     }
 
     /// <summary>
@@ -270,7 +262,9 @@ public static class AnomalyModel
     /// <see cref="ShiftSpans"/> (the longest first): when more than <see cref="ShiftShare"/> of a span's values are outside
     /// (on the same side) the bands (N = 3) learned from the history before the span, and its last day at least half as
     /// often, the start of the stretch of them most often outside on that side (each value outside counting 1 −
-    /// <see cref="ShiftShare"/>, each other one −<see cref="ShiftShare"/>); and then where it last settled, if it shifted
+    /// <see cref="ShiftShare"/>, each other one −<see cref="ShiftShare"/>), once that is at least <see cref="ShiftShare"/>
+    /// of the span ago (a count's windows that expect 0 and have 0 aren't judged, so one with traffic in few hours needs as
+    /// much calendar time as one with traffic in all); and then where it last settled, if it shifted
     /// again since (a second step: the latest level at least <see cref="MinLevel"/> long, see <see cref="Level"/>). Null if in
     /// none, or with too little history to tell (a span is looked at only with over a day before it). Each span is judged
     /// by the history before it, so a shift is found while that history is all (the longest span over it) or mostly (a
@@ -340,6 +334,13 @@ public static class AnomalyModel
             while (at > first && sides[at - first - 1] is null && !idle[at - first - 1])
             {
                 at--;
+            }
+
+            // And it has lasted that share of the span in calendar time too: a count with traffic in few hours (weekdays 9
+            // to 17 only) has its share judged by those hours, so it would otherwise learn an incident of two of its days.
+            if (end - values[at].Start < span * ShiftShare)
+            {
+                continue;
             }
 
             if (Level(values, at, before, window, counts, side) is { } level)
@@ -983,21 +984,22 @@ public static class AnomalyModel
     /// Where a count stopped, when that is why a series firing since <paramref name="firingSince"/> no longer deviates
     /// from <paramref name="band"/> (learned from <paramref name="slots"/>) with <paramref name="value"/>: it stopped before the
     /// firing started (or within <see cref="StopFiring"/> after), and its baseline either learned the outage as normal
-    /// (<see cref="BaselineSlots.StoppedAt"/>; Learned) or still finds it stopped (<see cref="BaselineSlots.OutageSince"/>)
-    /// with the value at most <see cref="OutageShare"/> of what this hour expects: an hour whose range takes in 0 (it
-    /// usually has few, or varies widely). As the count stayed at or near 0 from the stop up to the refresh, a firing that
-    /// started since was on the outage however long after the stop: a refresh learns the outage hour by hour, so a firing
-    /// can start and resolve again on the day it does. Null otherwise.
+    /// (<see cref="BaselineSlots.StoppedAt"/>; Learned) or still finds it stopped (<see cref="BaselineSlots.OutageSince"/>:
+    /// an hour whose range takes in 0, as it usually has few or varies widely), with the value at most
+    /// <see cref="OutageShare"/> of what this hour expects either way (still stopped: a count that has started again since
+    /// the refresh resolves on its own traffic, not on the stop). As the count stayed at or near 0 from the stop up to the
+    /// refresh, a firing that started since was on the outage however long after the stop: a refresh learns the outage hour
+    /// by hour, so a firing can start and resolve again on the day it does. Null otherwise.
     /// </summary>
     public static (DateTimeOffset At, bool Learned)? Stop(BaselineSlots slots, AnomalyBand band, DateTimeOffset firingSince, double? value)
     {
-        if (slots.StoppedAt is { } stopped && stopped <= firingSince + StopFiring)
+        if ((value ?? 0) > OutageShare * Math.Max(band.Expected, 0))
         {
-            return (stopped, true);
+            return null;
         }
 
-        return slots.OutageSince is { } outage && outage <= firingSince + StopFiring && (value ?? 0) <= OutageShare * Math.Max(band.Expected, 0)
-            ? (outage, false)
+        return slots.StoppedAt is { } stopped && stopped <= firingSince + StopFiring ? (stopped, true)
+            : slots.OutageSince is { } outage && outage <= firingSince + StopFiring ? (outage, false)
             : null;
     }
 

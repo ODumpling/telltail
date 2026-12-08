@@ -731,21 +731,101 @@ public sealed class AnomalyModelTests
         // Events only on weekdays from 9:00 to 17:00 UTC (20 a minute, a quarter of the hours), `factor` times as many from
         // a Sunday on. The hours without traffic, 0 at either level, counted as windows that hadn't moved, so under a third
         // were outside: the step was never learned, fired on every busy window and caught nothing more. A count's window
-        // that expects 0 and has 0 isn't judged for a shift now.
+        // that expects 0 and has 0 isn't judged for a shift now (and a step is learned once it is as old as a count with
+        // traffic in all hours needs, below).
         var window = TimeSpan.FromMinutes(windowMinutes);
         var random = new Random(windowMinutes + (int)factor);
         var step = Sunday.AddDays(28).AddHours(13);
-        static bool Busy(DateTimeOffset at) => !Weekend(at, 0) && at.Hour is >= 9 and < 17;
-        double Rate(DateTimeOffset at) => Busy(at) ? 20 * window.TotalMinutes * (at >= step ? factor : 1) : 0;
+        double Rate(DateTimeOffset at) => WeekdayHours(at) ? 20 * window.TotalMinutes * (at >= step ? factor : 1) : 0;
         var (fired, caught, judged) = Rolling(
             window, step, 14, TimeSpan.FromHours(windowMinutes == 1 ? 24 : 6), counts: true,
-            at => Poisson(random, Rate(at)), Rate, counted: Busy);
+            at => Poisson(random, Rate(at)), Rate, counted: WeekdayHours);
 
         // Busy windows only: a weekend has none. Twice as many on top is caught once the step is learned (day 3).
         var days = Days(fired, caught, from: 0);
-        var busy = Enumerable.Range(3, 11).Where(d => judged[d] > 0).ToList();
-        Assert.True(fired[1] > 0.5, $"fired by day: {days}");
+        var busy = Enumerable.Range(4, 10).Where(d => judged[d] > 0).ToList();
+        Assert.True(fired[1] > 0.5 && fired[2] > 0.5, $"fired by day: {days}");
         Assert.True(busy.All(d => fired[d] <= 0.02) && busy.All(d => caught[d] > 0.9), $"fired by day: {days}");
+    }
+
+    [Theory]
+    [InlineData(10, 20, 3.0)]
+    [InlineData(10, 20, 0.05)]
+    [InlineData(60, 20, 0.3)]
+    [InlineData(60, 3, 3.0)]
+    public void A_two_day_incident_in_a_count_with_traffic_on_weekdays_only_isnt_learned(int windowMinutes, double rate, double factor)
+    {
+        // Events on weekdays from 9:00 to 17:00 UTC only, `factor` times as many on a Monday and Tuesday: as only the busy
+        // windows were judged for a shift, the incident's 16 hours were over a third of the last 7 days', so it was learned
+        // as a new level on Tuesday, and Wednesday, back to normal, fired on 88% of windows. A shift now needs to be a third
+        // of the span old in calendar time too (2⅓ days for the last 7), as a count with traffic in all hours does.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + (int)(factor * 100) + 2 + (int)rate);
+        var start = Sunday.AddDays(29).AddHours(9);
+        var end = start.AddDays(2);
+        var (fired, _, _) = Rolling(
+            window, start, 4, Hour, counts: true,
+            at => WeekdayHours(at) ? Poisson(random, rate * window.TotalMinutes * (at >= start && at < end ? factor : 1)) : 0, _ => 0, counted: WeekdayHours);
+
+        var days = Days(fired, fired, from: 0);
+        Assert.True(fired[0] > 0.9 && fired[1] > 0.9, $"fired by day: {days}");
+        Assert.True(fired[2] <= 0.05 && fired[3] <= 0.05, $"fired by day: {days}");
+    }
+
+    [Fact]
+    public void A_count_with_traffic_on_weekdays_only_is_stopped_from_its_first_busy_window()
+    {
+        // 20 a minute on weekdays from 9:00 to 17:00 UTC, in 10m windows. Stopped from a Tuesday at 9:00, it was said to be
+        // at or near 0 since Monday at 17:00 (the idle evening and night before were at 0 too); and one window at 0 by chance,
+        // the first of the day after an idle night or the last before an idle evening, was an outage, the idle hours making
+        // it an hour long. The outage starts at its first window in an hour that usually has traffic now, and needs an hour
+        // (and 3 windows) of those.
+        var window = TimeSpan.FromMinutes(10);
+        var tuesday = Sunday.AddDays(23).AddHours(9);
+        BaselineSlots Learn(DateTimeOffset end, Func<DateTimeOffset, bool> zero)
+        {
+            var random = new Random(5);
+            var values = new List<(DateTimeOffset Start, double Value)>();
+            for (var at = Sunday; at < end; at += window)
+            {
+                values.Add((at, WeekdayHours(at) && !zero(at) ? Poisson(random, 200) : 0));
+            }
+
+            return AnomalyModel.Learn(values, window, counts: true);
+        }
+
+        var stopped = Learn(tuesday.AddHours(3), at => at >= tuesday);
+        Assert.Equal(tuesday, stopped.OutageSince);
+        Assert.Null(stopped.StoppedAt);
+
+        var first = Learn(tuesday + window, at => at >= tuesday);
+        Assert.Null(first.OutageSince);
+        Assert.Null(first.StoppedAt);
+
+        var last = Learn(tuesday.AddHours(11), at => at == tuesday.AddHours(8) - window);
+        Assert.Null(last.OutageSince);
+        Assert.Null(last.StoppedAt);
+    }
+
+    [Theory]
+    [InlineData(1, 10.0, 72)]
+    [InlineData(10, 0.5, 82)]
+    public void A_count_that_starts_again_and_resolves_before_the_next_refresh_isnt_said_to_be_stopped(int windowMinutes, double rate, int seed)
+    {
+        // 10 a minute, stopped for 27 days (its outage learned as normal), then back at `rate` a minute: it fired on the
+        // traffic, and a resolve on a low window (3 events, or 2 at 10m, where 0 is expected) before the next refresh found
+        // it going again said the baseline learned the outage as normal. A resolve is the stop's only with the value at most
+        // 1% of what the hour expects, as while the count is still stopped.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(seed);
+        var stop = Sunday.AddDays(1).AddHours(13);
+        var restart = Sunday.AddDays(28).AddHours(13);
+        var (_, resolves) = Alerting(window, restart.AddDays(-1), 4, at => Poisson(random, (at < stop ? 10 : at < restart ? 0 : rate) * windowMinutes));
+
+        Assert.Contains(resolves, r => r.Since < restart && r.Stop is { Learned: true });
+        var after = resolves.Where(r => r.Since >= restart).ToList();
+        Assert.NotEmpty(after);
+        Assert.All(after, r => Assert.True(r.Stop is null, $"resolve at {r.At:u} (firing since {r.Since:u}) said the count stopped"));
     }
 
     [Theory]
@@ -891,6 +971,9 @@ public sealed class AnomalyModelTests
     }
 
     private static bool Weekend(DateTimeOffset at, int utcOffset) => at.AddHours(utcOffset).DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
+
+    // Weekdays from 9:00 to 17:00 UTC.
+    private static bool WeekdayHours(DateTimeOffset at) => !Weekend(at, 0) && at.Hour is >= 9 and < 17;
 
     private static double Business(DateTimeOffset at, int utcOffset) =>
         Weekend(at, utcOffset) ? 100 : at.AddHours(utcOffset).Hour is >= 9 and < 17 ? 1000 : 200;

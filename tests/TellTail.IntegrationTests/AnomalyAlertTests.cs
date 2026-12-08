@@ -283,37 +283,34 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_resolve_because_the_baseline_learned_a_stopped_count_says_so()
+    public async Task A_resolve_because_the_baseline_learned_a_stopped_count_says_so_and_one_with_traffic_doesnt()
     {
         await Seasonal();
         var id = await Create(Rule());
         await Learn(id, Day);
+        static BaselineSlots Stopped(BaselineSlots s, DateTimeOffset at) =>
+            s with { Expected = [.. s.Expected.Select(_ => (double?)4)], Spread = [.. s.Spread.Select(_ => (double?)3)], StoppedAt = at };
+
+        // A refresh after the firing started learned an outage that began then as normal (as one that has gone on for nine
+        // tenths of the lookback is; the slots here are made up, so the next window is within them), but the count has
+        // traffic again (about 4 an hour) by the next evaluation: it started again since that refresh, so it resolves on
+        // its own traffic, and it once said the baseline learned the outage.
         await Spike("api", 50, Day.AddHours(3).AddMinutes(10));
         await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
         Assert.Equal(["firing -"], Deliveries());
-
-        // A refresh after the firing started learned an outage that began then as normal (as one that has gone on for nine
-        // tenths of the lookback is; the slots here are made up, so the next window is within them): the next evaluation
-        // resolves, but not as a recovery.
-        using (var scope = _server.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-            var baseline = await db.AlertBaselines.SingleAsync(b => b.RuleId == id, Ct);
-            baseline.Slots = baseline.Slots with
-            {
-                Expected = [.. baseline.Slots.Expected.Select(_ => (double?)4)],
-                Spread = [.. baseline.Slots.Spread.Select(_ => (double?)3)],
-                StoppedAt = Day.AddHours(3).AddMinutes(30),
-            };
-            baseline.ComputedAt = Day.AddHours(4).AddMinutes(30);
-            await db.SaveChangesAsync(Ct);
-        }
-
+        await Slots(id, s => Stopped(s, Day.AddHours(3).AddMinutes(30)), computedAt: Day.AddHours(4).AddMinutes(30));
         await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
         Assert.Equal(["firing -", "resolved -"], Deliveries());
-        var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
-            .First(h => h.GetProperty("kind").GetString() == "resolved");
-        Assert.Contains("The baseline learned the outage as normal", resolved.GetProperty("detail").GetString());
+        Assert.Null(await ResolveDetail(id));
+
+        // Still at 0 (no events after the second day): the next evaluation resolves, but not as a recovery.
+        var after = Day.AddDays(2);
+        await Slots(id, s => s with { Expected = [.. s.Expected.Select(_ => (double?)400)], Spread = [.. s.Spread.Select(_ => (double?)1)], StoppedAt = null });
+        await Runner.EvaluateAsync(id, after.AddHours(4), Ct);
+        await Slots(id, s => Stopped(s, after.AddHours(3).AddMinutes(30)), computedAt: after.AddHours(4).AddMinutes(30));
+        await Runner.EvaluateAsync(id, after.AddHours(5), Ct);
+        Assert.Equal(["firing -", "resolved -", "firing -", "resolved -"], Deliveries());
+        Assert.Contains("The baseline learned the outage as normal", await ResolveDetail(id));
         Assert.Contains("The baseline learned the outage as normal", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
     }
 
