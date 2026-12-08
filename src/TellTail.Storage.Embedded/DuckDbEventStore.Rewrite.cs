@@ -93,7 +93,7 @@ public sealed partial class DuckDbEventStore
     internal static IEnumerable<IReadOnlyList<SegmentInfo>> PlanCompaction(IEnumerable<SegmentInfo> segments, DateTimeOffset now, long maxRows)
     {
         var buckets = segments
-            .Where(s => s.Rows * 2 < maxRows)
+            .Where(s => s.ArchiveKey is null && s.Rows * 2 < maxRows)
             .Select(s => (Segment: s, Bucket: Bucket(s.MaxTimestamp, now)))
             .Where(s => s.Bucket is not null)
             .GroupBy(s => s.Bucket!.Value)
@@ -151,10 +151,13 @@ public sealed partial class DuckDbEventStore
             return null;
         }
 
+        // Archived inputs (per-filter retention, which bounds what it downloads) are downloaded to be read; the output is local.
+        using var query = EnterMaintenance();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         var writtenAt = DateTimeOffset.UtcNow;
         var id = Guid.CreateVersion7(writtenAt);
-        var source = SegmentRows(signal, inputs.Select(s => (s.Path, s.Format))) + " AS s";
+        var paths = await ReadPathsAsync([.. inputs.Select(s => s.Path)], cancellationToken);
+        var source = SegmentRows(signal, inputs.Select((s, i) => (paths[i], s.Format))) + " AS s";
         var (relativePath, bytes, shredded, bloom, format) = await WriteSegmentFileAsync(
             connection, signal, source, expiry is null ? null : $"NOT ({expiry.Sql})", expiry?.Parameters ?? [], id, writtenAt, cancellationToken);
         var output = $"read_parquet({Literal(FullPath(relativePath))})";
@@ -194,6 +197,8 @@ public sealed partial class DuckDbEventStore
                     }
                 }
 
+                await RecordArchiveDeletesAsync(connection, inputs.Where(s => s.ArchiveKey is not null).Select(s => s.ArchiveKey!), writtenAt, cancellationToken);
+
                 if (rows > 0)
                 {
                     await using var register = connection.CreateCommand();
@@ -210,7 +215,7 @@ public sealed partial class DuckDbEventStore
                 _sealLock.Release();
             }
 
-            _reaper.Retire(inputs.SelectMany(SegmentFiles));
+            RetireSegments(inputs.SelectMany(SegmentFiles), inputs.Where(s => s.ArchiveKey is not null).Select(s => s.Path));
             return rows == 0
                 ? new Rewrite(inputs, null)
                 : new Rewrite(inputs, (await ReadSegmentsAsync(connection, signal, id, CancellationToken.None)).Single());
@@ -317,9 +322,9 @@ public sealed partial class DuckDbEventStore
         command.Parameters.Add(new DuckDBParameter("sealed_at", sealedAt));
     }
 
-    /// <summary>A cataloged segment's files: the Parquet file and its sidecar, if any.</summary>
+    /// <summary>A cataloged segment's local files: the Parquet file (unless archived) and its sidecar, if any.</summary>
     private static IEnumerable<string> SegmentFiles(SegmentInfo segment) =>
-        segment.Bloom is null ? [segment.Path] : [segment.Path, segment.Bloom];
+        (segment.ArchiveKey is null ? [segment.Path] : Array.Empty<string>()).Concat(segment.Bloom is null ? [] : [segment.Bloom]);
 
     /// <summary>One committed rewrite: the segments replaced and the one replacing them (<c>null</c> if no row was kept).</summary>
     private sealed record Rewrite(IReadOnlyList<SegmentInfo> Inputs, SegmentInfo? Output)

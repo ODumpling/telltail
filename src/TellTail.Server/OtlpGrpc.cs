@@ -5,8 +5,11 @@ using Grpc.AspNetCore.Server;
 using Grpc.AspNetCore.Server.Model;
 using Grpc.Core;
 using Grpc.Net.Compression;
+using Microsoft.AspNetCore.Routing.Matching;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Profiles.V1Development;
@@ -41,6 +44,7 @@ public static class OtlpGrpc
     {
         builder.Services.AddGrpc();
         builder.Services.AddSingleton<IServiceMethodProvider<OtlpGrpcService>, OtlpGrpcService.Methods>();
+        builder.Services.TryAddEnumerable(Microsoft.Extensions.DependencyInjection.ServiceDescriptor.Singleton<MatcherPolicy, UnimplementedPreflightPolicy>());
         // gRPC lifts the request body limit for its calls; apply the same limit as OTLP/HTTP to each message. gRPC checks it
         // on the wire only, so gzip output is bounded too: a small message can't expand without limit.
         builder.Services.AddOptions<GrpcServiceOptions>().Configure<IOptions<KestrelServerOptions>>((grpc, kestrel) =>
@@ -83,8 +87,66 @@ public static class OtlpGrpc
             return app;
         }
 
-        app.MapGrpcService<OtlpGrpcService>().RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        app.MapGrpcService<OtlpGrpcService>()
+            .RequireAuthorization(ApiKeyAuthentication.IngestPolicy)
+            .Add(endpoint =>
+            {
+                // gRPC's catch-alls for unknown services and methods; see UnimplementedPreflightPolicy. gRPC adds the
+                // global {unimplementedService}/{unimplementedMethod} catch-all with the first MapGrpcService call only,
+                // so it gets this convention (and the ingest policy) only while OtlpGrpcService is mapped first: map any
+                // other gRPC service (health, reflection) after this one. UnknownPathTests checks the marker.
+                if (!endpoint.Metadata.OfType<GrpcMethodMetadata>().Any())
+                {
+                    endpoint.Metadata.Add(UnimplementedPreflightPolicy.Unimplemented.Instance);
+                }
+            });
         return app;
+    }
+
+    /// <summary>Keeps CORS preflights off gRPC's catch-all endpoints for unknown services and methods.</summary>
+    /// <remarks>
+    /// gRPC maps <c>{unimplementedService}/{unimplementedMethod}</c> (and <c>{service}/{unimplementedMethod}</c> per
+    /// service) to answer UNIMPLEMENTED, and its route constraint takes any CORS preflight (<c>OPTIONS</c> with
+    /// <c>Access-Control-Request-Method</c>, with or without <c>Origin</c>). Those endpoints carry the ingest policy, so
+    /// a preflight to any two-segment path (<c>/api/nope</c>, <c>/v1/unknown</c>, <c>/hubs/nope</c>) beat the 404
+    /// fallbacks (<see cref="SpaHosting.MapSpa"/>) and was challenged with 401 when keys are required and it carried no
+    /// valid key (none, or a cookie), or in either mode when it carried an invalid key; a valid key got 404. No gRPC
+    /// call preflights (gRPC-Web isn't served), so without them a preflight routes like any other request.
+    /// </remarks>
+    internal sealed class UnimplementedPreflightPolicy : MatcherPolicy, IEndpointSelectorPolicy
+    {
+        public override int Order => 0;
+
+        public bool AppliesToEndpoints(IReadOnlyList<Endpoint> endpoints) => endpoints.Any(IsUnimplemented);
+
+        public Task ApplyAsync(HttpContext httpContext, CandidateSet candidates)
+        {
+            var request = httpContext.Request;
+            // No Origin needed: gRPC's catch-all takes OPTIONS with Access-Control-Request-Method
+            // as a preflight without one.
+            if (!HttpMethods.IsOptions(request.Method) || !request.Headers.ContainsKey(HeaderNames.AccessControlRequestMethod))
+            {
+                return Task.CompletedTask;
+            }
+
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                if (IsUnimplemented(candidates[i].Endpoint))
+                {
+                    candidates.SetValidity(i, false);
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private static bool IsUnimplemented(Endpoint endpoint) => endpoint.Metadata.GetMetadata<Unimplemented>() is not null;
+
+        /// <summary>Marks gRPC's endpoints for unknown services and methods.</summary>
+        internal sealed class Unimplemented
+        {
+            public static readonly Unimplemented Instance = new();
+        }
     }
 
     private const string KestrelEndpoints = "Kestrel:Endpoints";

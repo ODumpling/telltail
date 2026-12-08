@@ -21,7 +21,8 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Pauses retention until the result is disposed: passes return <see cref="RetentionResult.PausedResult"/> without
-    /// deleting or rewriting anything. Returns once a pass already running has finished. For a ClickHouse cutover,
+    /// deleting or rewriting anything. Returns once a pass already running has finished, or (one working through archived
+    /// segments in batches) has stopped after its current batch. For a ClickHouse cutover,
     /// which copies and verifies the cataloged segments: retention deleting one midway would fail it.
     /// </summary>
     public async Task<IDisposable> PauseRetentionAsync(CancellationToken cancellationToken = default)
@@ -65,6 +66,7 @@ public sealed partial class DuckDbEventStore
         }
 
         await _maintenanceLock.WaitAsync(cancellationToken);
+        var hold = new MaintenanceHold(this);
         try
         {
             if (Volatile.Read(ref _retentionPauses) > 0)
@@ -87,7 +89,8 @@ public sealed partial class DuckDbEventStore
                 return result;
             }
 
-            foreach (var rewrite in await RemoveExpiredEventsAsync(policy, now, cancellationToken))
+            var (rewrites, paused) = await RemoveExpiredEventsAsync(policy, now, hold, cancellationToken);
+            foreach (var rewrite in rewrites)
             {
                 result = result with
                 {
@@ -98,11 +101,12 @@ public sealed partial class DuckDbEventStore
                 };
             }
 
-            return result;
+            // Stopped part-way by a pause: what it did is counted, and the next pass picks up the rest.
+            return result with { Paused = paused };
         }
         finally
         {
-            _maintenanceLock.Release();
+            hold.Release();
         }
     }
 
@@ -112,6 +116,7 @@ public sealed partial class DuckDbEventStore
     {
         var expired = new List<(Signal Signal, long Rows, long Bytes)>();
         var files = new List<string>();
+        var archived = new List<(string Path, string Key)>();
 
         // Serialized with seals so the catalog has one writer at a time.
         await _sealLock.WaitAsync(cancellationToken);
@@ -127,13 +132,21 @@ public sealed partial class DuckDbEventStore
                 }
 
                 await using var delete = connection.CreateCommand();
-                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes, bloom";
+                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes, bloom, archive_key";
                 delete.Parameters.Add(new DuckDBParameter("cutoff", cutoff.Value));
                 await using var reader = await delete.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     expired.Add((signal, reader.GetInt64(1), reader.GetInt64(2)));
-                    files.Add(reader.GetString(0));
+                    if (GetNullableString(reader, 4) is { } key)
+                    {
+                        archived.Add((reader.GetString(0), key));
+                    }
+                    else
+                    {
+                        files.Add(reader.GetString(0));
+                    }
+
                     if (!reader.IsDBNull(3))
                     {
                         files.Add(reader.GetString(3));
@@ -146,6 +159,9 @@ public sealed partial class DuckDbEventStore
                 return expired;
             }
 
+            // Archived ones' objects: deleted by the archive job once no query can be reading them.
+            await RecordArchiveDeletesAsync(connection, archived.Select(a => a.Key), DateTimeOffset.UtcNow, cancellationToken);
+
             await transaction.CommitAsync(CancellationToken.None);
         }
         finally
@@ -153,38 +169,120 @@ public sealed partial class DuckDbEventStore
             _sealLock.Release();
         }
 
-        _reaper.Retire(files);
+        RetireSegments(files, archived.Select(a => a.Path));
         return expired;
     }
 
     /// <summary>
     /// Rewrites each event segment holding expired events (by the rules, else the events age) without them. Only
-    /// segments older than the shortest age are read; one scan counts the expired rows of all of them.
+    /// segments older than the shortest age are read, and archived ones only where rows may have expired since they were
+    /// last checked. One scan finds the local segments holding expired rows. Archived ones are downloaded and checked in
+    /// batches that fit in the cache (<see cref="ArchiveBatches"/>), each released before the next is downloaded, so a
+    /// rules change that makes every archived segment a candidate needs at most about the cache's size of disk at once.
+    /// Between batches the maintenance lock is let go (<see cref="MaintenanceHold"/>): an archive or compaction pass, or
+    /// a cutover's <see cref="PauseRetentionAsync"/>, waits for one batch, not the whole sweep (a pause stops it there:
+    /// <c>Paused</c>). The whole sweep applies <paramref name="policy"/> as the pass read it: rules saved meanwhile apply
+    /// from the next pass.
     /// </summary>
-    private async Task<List<Rewrite>> RemoveExpiredEventsAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task<(List<Rewrite> Rewrites, bool Paused)> RemoveExpiredEventsAsync(
+        RetentionPolicy policy, DateTimeOffset now, MaintenanceHold hold, CancellationToken cancellationToken)
     {
         var rewrites = new List<Rewrite>();
         if (!RewritesAllowed())
         {
-            return rewrites;
+            return (rewrites, false);
         }
 
-        var shortest = policy.EventRules.Select(r => r.Age).Concat(policy.Events is { } age ? [age] : []).Min();
+        var ages = policy.EventRules.Select(r => r.Age).Concat(policy.Events is { } age ? [age] : []).ToList();
+        var shortest = ages.Min();
         var expiry = Expiry.For(EventSignal, policy, now)!;
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        var candidates = (await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken))
-            .Where(s => s.MinTimestamp < now - shortest)
-            .ToDictionary(s => FullPath(s.Path));
-        if (candidates.Count == 0)
+        var fingerprint = ExpiryFingerprint(policy);
+
+        List<SegmentInfo> listed;
+        await using (var connection = await OpenConnectionAsync(cancellationToken))
         {
-            return rewrites;
+            listed = [.. (await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken))
+                .Where(s => s.MinTimestamp < now - shortest && (s.ArchiveKey is null || MayHoldNewlyExpired(s, fingerprint, ages, now)))];
         }
 
+        var local = listed.Where(s => s.ArchiveKey is null).ToList();
+        if (local.Count > 0 && !await RemoveExpiredFromAsync(local, expiry, fingerprint, now, rewrites, cancellationToken))
+        {
+            return (rewrites, false);
+        }
+
+        var budget = _archiveCache?.Capacity ?? long.MaxValue;
+        foreach (var batch in ArchiveBatches(listed.Where(s => s.ArchiveKey is not null).OrderBy(s => s.MaxTimestamp).ThenBy(s => s.Id), budget))
+        {
+            if (!await hold.YieldAsync(cancellationToken))
+            {
+                return (rewrites, true);
+            }
+
+            if (!await RemoveExpiredFromAsync(batch, expiry, fingerprint, now, rewrites, cancellationToken))
+            {
+                break;
+            }
+        }
+
+        return (rewrites, false);
+    }
+
+    /// <summary>
+    /// Archived segments in batches of at most <paramref name="budget"/> bytes, in order; one bigger than that goes alone.
+    /// </summary>
+    internal static IEnumerable<IReadOnlyList<SegmentInfo>> ArchiveBatches(IEnumerable<SegmentInfo> segments, long budget)
+    {
+        var batch = new List<SegmentInfo>();
+        long bytes = 0;
+        foreach (var segment in segments)
+        {
+            if (batch.Count > 0 && bytes + segment.Bytes > budget)
+            {
+                yield return batch;
+                (batch, bytes) = ([], 0);
+            }
+
+            batch.Add(segment);
+            bytes += segment.Bytes;
+        }
+
+        if (batch.Count > 0)
+        {
+            yield return batch;
+        }
+    }
+
+    /// <summary>
+    /// Finds which of <paramref name="segments"/> (those still cataloged) hold events <paramref name="expiry"/> matches in
+    /// one scan, records the archived ones holding none as checked, and rewrites the others, adding to
+    /// <paramref name="rewrites"/>. Archived segments stay downloaded (pinned) until it returns, so their rewrites read
+    /// them from the cache. <c>false</c> when a rewrite was skipped (rewrites no longer allowed): the pass stops.
+    /// </summary>
+    private async Task<bool> RemoveExpiredFromAsync(
+        IReadOnlyList<SegmentInfo> segments, Expiry expiry, string fingerprint, DateTimeOffset now, List<Rewrite> rewrites,
+        CancellationToken cancellationToken)
+    {
+        using var lease = EnterMaintenance();
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+
+        // Read again under the lease: with the maintenance lock let go between batches, another pass may have replaced one.
+        var listed = segments.ToDictionary(s => s.Id);
+        var current = (await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken))
+            .Where(s => listed.TryGetValue(s.Id, out var l) && l.ArchiveKey == s.ArchiveKey)
+            .ToList();
+        if (current.Count == 0)
+        {
+            return true;
+        }
+
+        var paths = await ReadPathsAsync([.. current.Select(s => s.Path)], cancellationToken);
+        var candidates = current.Select((s, i) => (Path: FullPath(paths[i]), Segment: s)).ToDictionary(c => c.Path, c => c.Segment);
         var holdingExpired = new List<SegmentInfo>();
         await using (var count = connection.CreateCommand())
         {
             count.CommandText =
-                $"SELECT DISTINCT filename FROM {SegmentRows(EventSignal, candidates.Values.Select(s => (s.Path, s.Format)), filename: true)} WHERE {expiry.Sql}";
+                $"SELECT DISTINCT filename FROM {SegmentRows(EventSignal, candidates.Select(c => (c.Key, c.Value.Format)), filename: true)} WHERE {expiry.Sql}";
             foreach (var parameter in expiry.Parameters)
             {
                 count.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
@@ -197,17 +295,46 @@ public sealed partial class DuckDbEventStore
             }
         }
 
+        await MarkExpiryCheckedAsync(connection, current.Where(s => s.ArchiveKey is not null).Except(holdingExpired), fingerprint, now, cancellationToken);
+
         foreach (var segment in holdingExpired.OrderBy(s => s.MaxTimestamp))
         {
             if (await RewriteAsync(EventSignal, [segment], expiry, cancellationToken) is not { } rewrite)
             {
-                break;
+                return false;
             }
 
             rewrites.Add(rewrite);
         }
 
-        return rewrites;
+        return true;
+    }
+
+    /// <summary>
+    /// The maintenance lock as a retention pass holds it: <see cref="YieldAsync"/> lets it go and takes it back, so
+    /// passes waiting for it (archiving, compaction, a pause's barrier) run in between.
+    /// </summary>
+    private sealed class MaintenanceHold(DuckDbEventStore store)
+    {
+        private bool _held = true;
+
+        /// <summary>Lets the lock go and takes it back; <c>false</c> if retention was paused meanwhile (stop the pass).</summary>
+        public async Task<bool> YieldAsync(CancellationToken cancellationToken)
+        {
+            Release();
+            await store._maintenanceLock.WaitAsync(cancellationToken);
+            _held = true;
+            return Volatile.Read(ref store._retentionPauses) == 0;
+        }
+
+        public void Release()
+        {
+            if (_held)
+            {
+                _held = false;
+                store._maintenanceLock.Release();
+            }
+        }
     }
 
     private sealed class RetentionPause(DuckDbEventStore store) : IDisposable

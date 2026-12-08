@@ -25,6 +25,11 @@ Not included:
 - **Events and spans.** They live in the event store (embedded storage or ClickHouse), not the metadata. Back up the data
   folder (`Storage:DataPath`) while the server is stopped, or use ClickHouse's own backups; to move events between stores
   see [Migration](/operations/migration).
+  With [tiered storage](/operations/tiered-storage), the data folder's catalog points at segments in the bucket, which
+  a data folder backup doesn't hold. Restoring a copy taken before retention (or a per-filter rewrite) deleted some of
+  those objects leaves catalog entries for objects that are gone, and queries over their time range fail. Turn on the
+  bucket's versioning (and keep old versions as long as you keep data folder backups), so a deleted object can be
+  restored to its key.
 - **GeoIP databases.** The `.mmdb` files [`Enrichment:GeoIp`](/ingest/enrichment#databases) points at are files on
   each node, not metadata: download them again, or back up the data folder.
 - **The audit log.** It is the record of what happened on this server, so a restore never rewrites it: the restore itself
