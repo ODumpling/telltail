@@ -321,8 +321,16 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     [InlineData(4, 1_000_000_000, 5, 1_000_000_001, 1)]
     [InlineData(5, 1_000_000_001, 4, 1_000_000_000, 1)]
     [InlineData(1, 1_000_000_000_000, 7, 1_000_000_000_000, 0.0703125)]
+    // A window of 7 events against a value on half of 10^15 events (each split 7 in or 0 in 1/128 likely), and its
+    // mirrors: windows swapped, the value and the rest swapped (before, 0.057); then on 0.74 of them, 0.26^7.
+    [InlineData(0, 7, 500_000_000_000_000, 1_000_000_000_000_000, 0.015625)]
+    [InlineData(500_000_000_000_000, 1_000_000_000_000_000, 0, 7, 0.015625)]
+    [InlineData(7, 7, 500_000_000_000_000, 1_000_000_000_000_000, 0.015625)]
+    [InlineData(500_000_000_000_000, 1_000_000_000_000_000, 7, 7, 0.015625)]
+    [InlineData(0, 7, 740_000_000_000_000, 1_000_000_000_000_000, 0.0000803181)]
+    [InlineData(7, 7, 260_000_000_000_000, 1_000_000_000_000_000, 0.0000803181)]
     public void Fishers_exact_test_of_a_few_events_in_huge_windows_is_exact(long events, long total, long baselineEvents, long baselineTotal, double p) =>
-        Assert.Equal(p, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), 6);
+        Assert.Equal(p, RateChangeEndpoints.FisherExact(events, total, baselineEvents, baselineTotal), p * 1e-6);
 
     [Fact]
     public void Fishers_exact_test_matches_a_sum_over_every_split_of_small_tables()
@@ -377,7 +385,8 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     public async Task Values_fetched_per_property_stay_within_the_row_limit()
     {
         // Query:MaxRows 50: each per-value query asks for at most 50 rows, the one past the values fetched included
-        // (before, 51); 60 shards that each rose from nothing, more than it fetches, still truncate.
+        // (before r16, 51), with no limit of its own (the store reads one past, as for any aggregate, to say there are
+        // more); 60 shards that each rose from nothing, more than it fetches, still truncate.
         var limits = new List<int>();
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" }, services =>
         {
@@ -396,12 +405,39 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     }
 
     [Fact]
+    public async Task Values_compared_are_counted_past_those_fetched_under_a_small_row_limit()
+    {
+        // Query:MaxRows 50, so 50 values fetched of 301 message templates: 300 steady on 10 events each hour, and target
+        // from 10 to 35 (z 3.71), the only change listed. The store says there are more (the query has no limit of its
+        // own to stop it), so the family is the 301 templates on 5 events or more, as under the default limit, and target
+        // may be chance; the response is truncated by that alone, with one change listed (before, the store never read
+        // a row past the 50, so the family was the 50 fetched, target was significant, and nothing was truncated).
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" });
+        var client = server.CreateAuthenticatedClient();
+        foreach (var (hour, target) in new[] { (11, 10), (12, 35) })
+        {
+            var random = new Random(hour);
+            List<string> templates = [.. Enumerable.Range(0, 3000).Select(i => $"steady{i / 10}"), .. Enumerable.Repeat("target", target)];
+            var start = new DateTimeOffset(2026, 12, 3, hour, 0, 0, TimeSpan.Zero);
+            await IngestAsync(client, templates.OrderBy(_ => random.Next()).Select((t, i) =>
+                At(start.AddTicks(TimeSpan.TicksPerHour * i / templates.Count), $"\"messageTemplate\": \"{t}\"")));
+        }
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        var change = Assert.Single(result.GetProperty("changes").EnumerateArray());
+        Assert.Equal(("target", 35L, 10L, 3.71, false), (change.GetProperty("label").GetString(), change.GetProperty("events").GetInt64(),
+            change.GetProperty("baselineEvents").GetInt64(), Math.Round(change.GetProperty("zScore").GetDouble(), 2), change.GetProperty("significant").GetBoolean()));
+        Assert.True(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
     public async Task Values_compared_are_counted_past_those_fetched_and_sampled()
     {
         // 702 message templates, 350 only before and 352 only after at 20 events each, beside target, from 300 to 408 of
-        // 20000 (z 4.1, p 0.000041), with samples that see only the common template: compared against all 702 (counted
-        // in both windows, whatever was fetched or sampled), over the 0.05 / (2 x 702) each has, it may be chance (before,
-        // against the 500 fetched, significant).
+        // 20000 (z 4.1, p 0.000041), with samples that see only the common template: compared against all 702 (each on 5
+        // events or more, counted by the store past the 500 fetched, whatever was sampled), over the 0.05 / (2 x 702) each
+        // has, it may be chance (before r16, against the 500 fetched, significant).
         await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
             services.AddSingleton<IEventQuery>(sp => new CommonSampleQuery(sp.GetRequiredService<DuckDbEventStore>())));
         var client = server.CreateAuthenticatedClient();

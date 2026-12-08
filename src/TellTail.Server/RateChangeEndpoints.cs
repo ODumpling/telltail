@@ -34,8 +34,9 @@ namespace TellTail.Server;
 /// property being there at all; a few places kept for ones with a value only one sample has), leaving out the ones whose
 /// sampled values didn't shift at all and the ones whose values are each seen only in a short stretch of each sample,
 /// none repeating (request ids). A change's significance allows for every property compared (with a value that could be
-/// significant) and every value of its own that could be, counted, or estimated when it has more than are fetched; a value that is one of
-/// many coming and going in both windows, by its own counts (<see cref="Ordinary"/>), isn't significant. When the windows
+/// significant) and every value of its own that could be (<see cref="Eligible"/>), counted past those fetched too
+/// (<see cref="FamilyAsync"/>); a value that is one of many coming and going in both windows, by its own counts
+/// (<see cref="Ordinary"/>), isn't significant. When the windows
 /// overlap (a baseline holding the spike), everything but the listed counts and shares is worked out on each window's
 /// time outside the other (<see cref="Region"/>), so each event counts once. At most
 /// <see cref="RateChangeGate.Analyses"/> analyses run at once across requests, each at most
@@ -61,7 +62,8 @@ public static class RateChangeEndpoints
     /// are kept: ordinary turnover (jobs that came and went in both windows) changes as much as a value that ran away, and
     /// would otherwise take every place; it can change more, so a runaway is found behind up to this many ordinary
     /// values (jobs, sessions) in the same query, a few more rows of it. All of a property's values when it has no
-    /// more, so they are also how many it compares (<see cref="IsSignificant"/>).
+    /// more, so they are also how many it compares (<see cref="IsSignificant"/>); when it has more, the store counts them
+    /// (<see cref="FamilyAsync"/>).
     /// </summary>
     public const int ValuesFetched = 500;
 
@@ -203,8 +205,9 @@ public static class RateChangeEndpoints
     /// <c>GET /api/events</c> takes them) changed most from the baseline window (<c>baselineFrom</c> to
     /// <c>baselineTo</c>; default the window as long just before <c>from</c>) to the spike window (<c>from</c> to
     /// <c>to</c>, both required): at most <c>limit</c> (default <see cref="DefaultLimit"/>, max <see cref="MaxLimit"/>
-    /// and <c>Query:MaxRows</c>), <c>truncated</c> when more changed (also an object or array value, which a filter
-    /// can't name and isn't returned). Changes under <see cref="MinChange"/> are left out; significant ones
+    /// and <c>Query:MaxRows</c>), <c>truncated</c> when more changed, or may have (values past the fetched ones, when
+    /// <c>Query:MaxRows</c> leaves no room for the one after them; also an object or array value, which a filter can't
+    /// name and isn't returned). Changes under <see cref="MinChange"/> are left out; significant ones
     /// (<see cref="IsSignificant"/>) come first, then the largest change; at most <see cref="ValuesShown"/> per property
     /// unless the limit leaves room. Windows include their start and exclude their end; they may overlap (each change is
     /// then judged on the windows' time outside each other: <see cref="Region"/>) but not be the same.
@@ -338,13 +341,14 @@ public static class RateChangeEndpoints
 
         var sampled = Candidates(await spikeSample, await baselineSample);
         var candidates = sampled.Properties;
-        // The windows' events as judged and the share of them sampled: how many values the samples missed.
+        // The windows' events as judged: at most a fifth of them are values that could be significant.
         var windowEvents = judged.Events + judged.BaselineEvents;
-        var fraction = windowEvents > 0 ? Math.Min(1, (double)sampled.Events / windowEvents) : 1;
         var perProperty = limits.CapRows(ValuesPerProperty);
         var fetched = limits.CapRows(ValuesFetched);
         // One row past the values fetched, whether a value past them changed enough to report, when Query:MaxRows leaves
-        // room for it; otherwise the store's own truncation says there are more (and they may have).
+        // room for it; otherwise only that there are more (and they may have). Either way the query has no limit of its
+        // own, so the store reads one row past the rows it returns, as for any aggregate, and says when there are more
+        // (AggregateResult.Truncated); a query limit of the rows returned would hide that (EventAggregation.RowsToRead).
         var sentinel = limits.CapRows(fetched + 1) > fetched;
         // Changes are judged on each window's time outside the other (Judged), none when a window's events are all in the
         // overlap: there is nothing outside it to judge by.
@@ -367,7 +371,7 @@ public static class RateChangeEndpoints
             var result = await events.AggregateAsync(
                 new EventAggregation
                 {
-                    Query = windows.PerValue(property, total, totalBaseline, ranking, sentinel ? fetched + 1 : fetched, labelled) with
+                    Query = windows.PerValue(property, total, totalBaseline, ranking, labelled) with
                     {
                         Where = And(filter, new HasPredicate(property, default)),
                     },
@@ -379,7 +383,7 @@ public static class RateChangeEndpoints
                 },
                 cancellationToken);
             // More values than fetched: the row past them, or the store's word when there's no room for it.
-            return (result.Rows, More: sentinel ? result.Rows.Count > fetched : result.Truncated);
+            return (result.Rows, More: result.Rows.Count > fetched || result.Truncated);
         }, cancellationToken)));
         // Both awaited before either is read: a query that fails cancels the others (RateChangeGate.Analysis), and
         // none may run once the analysis ends.
@@ -399,31 +403,24 @@ public static class RateChangeEndpoints
             if (ranking is not null)
             {
                 // Fetched by the larger of the two changes; in the order of the listed change from here, as without an
-                // overlap (ties as the query had them).
+                // overlap (ties on it and on spike events as the query had them: by that larger change, then value).
                 counted = [.. counted.OrderByDescending(c => Math.Abs(c.Row.Change)).ThenByDescending(c => c.Row.Events)];
             }
 
             return (Property: property, Rows: result.Rows, result.More, Counted: counted, Reference: references.GetValueOrDefault(property));
         }).ToList();
 
-        // How many of each property's values could be significant (each a test the 5% is shared among). All of its
-        // values were fetched, unless it has more: then those that have events in either window's region and could have
-        // MinSignificantEvents, exactly. With more: the most of the ones fetched that could, the samples' estimate
-        // (Tally.Estimate: those they saw and those they missed), the values counted in either window's region
-        // (Reference), and the values in both regions together (FamilyAsync: a query more, only for such properties).
-        // All at most as many as the windows' events allow MinSignificantEvents each.
+        // How many of each property's values could be significant (each a test the 5% is shared among): those on
+        // MinSignificantEvents or more in the windows' regions together (Eligible). Counted from the rows when all its
+        // values were fetched; when it has more, by the store the same way (FamilyAsync: a query more, only for such
+        // properties), so the count doesn't jump when a property passes the values fetched. At most as many as the
+        // windows' events allow MinSignificantEvents each.
         var most = windowEvents / MinSignificantEvents;
         var crowded = properties.Where(p => p.More).Select(p => p.Property).ToList();
-        var family = await FamilyAsync(events, gate, filter, regions, crowded, now, cancellationToken);
-        var compared = properties.Select((p, i) =>
-        {
-            long exact = p.Counted.Count(c => Math.Max(c.Judged.Events, c.Judged.BaselineEvents) >= MinSignificantEvents);
-            return Math.Min(
-                !p.More ? exact : Math.Max(
-                    Math.Max(exact, sampled.Values[i].Estimate(fraction, windowEvents)),
-                    Math.Max(p.Reference is null ? 0 : Math.Max(p.Reference.Values[0], p.Reference.Values[1]), family.GetValueOrDefault(p.Property))),
-                most);
-        }).ToList();
+        var family = await FamilyAsync(events, gate, filter, regions, crowded, limits.CapRows(EventAggregation.MaxLimit), windowEvents, now, cancellationToken);
+        var compared = properties.Select(p => Math.Min(
+            p.More ? family.GetValueOrDefault(p.Property) : p.Rows.Count(r => Eligible(windows.JudgedOf(r))),
+            most)).ToList();
 
         // Significant against every value of the property that could be, reported or not, and its share of the chance:
         // the 5% is shared equally among the properties compared with such values (one with none, such as an
@@ -454,8 +451,9 @@ public static class RateChangeEndpoints
                 })
                 .Where(r => r.Significant || Reportable(r.Events, r.BaselineEvents, total, totalBaseline))
                 .ToList();
-            // Kept: the significant ones first, then in the order of the listed change (ties by spike events, then
-            // value, as every store orders them).
+            // Kept: the significant ones first, then in the order of the listed change (ties by spike events, then as
+            // the query ordered them, which every store does alike: by value, or, when the windows overlap, by the larger
+            // of the listed and judged change first).
             var kept = reported.Where(r => r.Significant).Concat(reported.Where(r => !r.Significant)).Take(perProperty).ToList();
             // A value past the fetched ones that changed enough either way it is listed by (the one after them; without
             // room for it, any), or one a filter can't name (an object or array) that did: more changed than is shown.
@@ -484,18 +482,87 @@ public static class RateChangeEndpoints
     }
 
     /// <summary>
-    /// For each of <paramref name="properties"/> (ones with more values than the per-value query fetches), its distinct
-    /// values in the two windows' regions together (<see cref="Region"/>: not the overlap's, which have no judged
-    /// change): how many its changes are among when the fetched rows aren't all of them. One query for up to
-    /// <see cref="TqlParser.MaxAggregates"/> properties, after the per-value queries and only when one had more values
-    /// than it fetched, so most analyses don't run it; it reads both regions once more, as each property's query did.
+    /// Whether a value on <paramref name="value"/>'s events in the windows' regions could be significant: on
+    /// <see cref="MinSignificantEvents"/> or more of them together, so some split of them between the windows could
+    /// (Tarone's rule). By its total, not how it split: a value on 3 events in each window is one of the tests its
+    /// property's changes are among, as 6 and 0 would have been; one on 4 events in all can't be.
+    /// </summary>
+    private static bool Eligible(Judged value) => value.Events + value.BaselineEvents >= MinSignificantEvents;
+
+    // Values on MinSignificantEvents or more (Eligible), one row each; group by and filter are set per property.
+    private static readonly AggregateQuery EligibleQuery =
+        TqlParser.ParseAggregate($"select count(*) having count(*) >= {MinSignificantEvents.ToString(CultureInfo.InvariantCulture)}");
+
+    /// <summary>
+    /// For each of <paramref name="properties"/> (ones with more values than the per-value query fetches), how many of
+    /// its values could be significant (<see cref="Eligible"/>: on <see cref="MinSignificantEvents"/> in the two
+    /// windows' regions together, <see cref="Region"/>, not the overlap's, which have no judged change), as for a
+    /// property whose values were all fetched: a query per property grouped by it, the groups kept by <c>having</c>, at
+    /// most <paramref name="rows"/> (<c>Query:MaxRows</c>) read. Past those, at most its distinct values there, of which
+    /// at most (<paramref name="windowEvents"/> − distinct) / 4 could be (each has an event, and each that could 4 more):
+    /// one query more for up to <see cref="TqlParser.MaxAggregates"/> such properties. Only after the per-value queries,
+    /// and only when one had more values than it fetched, so most analyses don't run it; each reads both regions once
+    /// more, as each property's query did.
     /// </summary>
     private static async Task<Dictionary<Property, long>> FamilyAsync(
         IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, Region[] regions, IReadOnlyList<Property> properties,
-        DateTimeOffset now, CancellationToken cancellationToken)
+        int rows, long windowEvents, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var pieces = regions.SelectMany(r => r.Pieces).Where(p => p.From < p.To).ToList();
         if (properties.Count == 0 || pieces.Count == 0)
+        {
+            return [];
+        }
+
+        var eligible = properties.Select(property => gate.RunAsync(
+            async () =>
+            {
+                var result = await events.AggregateAsync(
+                    new EventAggregation
+                    {
+                        Query = EligibleQuery with { Where = And(filter, new HasPredicate(property, default)), GroupBy = [new PropertyGroup(property, default)] },
+                        From = pieces.Min(p => p.From),
+                        To = pieces.Max(p => p.To),
+                        Ranges = pieces,
+                        Now = now,
+                        Limit = rows,
+                    },
+                    cancellationToken);
+                return result.Truncated ? (long?)null : result.Rows.Count;
+            },
+            cancellationToken)).ToArray();
+        await gate.WhenAll(eligible);
+        var family = new Dictionary<Property, long>();
+        var past = new List<Property>();
+        for (var i = 0; i < properties.Count; i++)
+        {
+            if (await eligible[i] is { } count)
+            {
+                family[properties[i]] = count;
+            }
+            else
+            {
+                past.Add(properties[i]);
+            }
+        }
+
+        foreach (var (property, distinct) in await DistinctAsync(events, gate, filter, pieces, past, now, cancellationToken))
+        {
+            family[property] = Math.Max(rows + 1L, Math.Min(distinct, (windowEvents - distinct) / (MinSignificantEvents - 1)));
+        }
+
+        return family;
+    }
+
+    /// <summary>
+    /// For each of <paramref name="properties"/>, its distinct values in <paramref name="pieces"/>: one query for up to
+    /// <see cref="TqlParser.MaxAggregates"/> properties.
+    /// </summary>
+    private static async Task<Dictionary<Property, long>> DistinctAsync(
+        IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, IReadOnlyList<TimeWindow> pieces, IReadOnlyList<Property> properties,
+        DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        if (properties.Count == 0)
         {
             return [];
         }
@@ -519,17 +586,17 @@ public static class RateChangeEndpoints
             },
             cancellationToken)).ToArray();
         await gate.WhenAll(counts);
-        var family = new Dictionary<Property, long>();
+        var distinct = new Dictionary<Property, long>();
         for (var c = 0; c < chunks.Count; c++)
         {
             var row = await counts[c];
             for (var i = 0; i < chunks[c].Length; i++)
             {
-                family[chunks[c][i]] = row.Length > i ? Count(row[i]) : 0;
+                distinct[chunks[c][i]] = row.Length > i ? Count(row[i]) : 0;
             }
         }
 
-        return family;
+        return distinct;
     }
 
     /// <summary>
@@ -1205,7 +1272,7 @@ public static class RateChangeEndpoints
     /// applies <see cref="MinChange"/>: a sample sees a small change a few times, if at all), and request ids: ones whose
     /// values are each confined to a short stretch of a sample and none of which repeats (<see cref="Tally.NearlyUnique"/>),
     /// once sampled <see cref="RepeatEvents"/> times. The samples are of the windows' regions (<see cref="Region"/>), which
-    /// don't overlap. With each property, its sampled values (<see cref="Tally.Estimate"/>).
+    /// don't overlap. With each property, its sampled values (<see cref="Tally"/>).
     /// </summary>
     private static SampledProperties Candidates(Sample spike, Sample baseline)
     {
@@ -1255,11 +1322,11 @@ public static class RateChangeEndpoints
             .. Top(attributes.Values, MaxAttributes, OneWindowAttributes, sizes).Select(t => ((Property)new AttributeProperty(t.Path, default), t)),
             .. Top(resource.Values, MaxResourceKeys, OneWindowResourceKeys, sizes).Select(t => ((Property)new ResourceProperty(t.Path[0], default), t)),
         ];
-        return new SampledProperties([.. picked.Select(p => p.Item1)], [.. picked.Select(p => p.Item2)], spike.Events.Count + baseline.Events.Count);
+        return new SampledProperties([.. picked.Select(p => p.Item1)], [.. picked.Select(p => p.Item2)]);
     }
 
-    /// <summary>The properties to compare, each one's sampled values (in the same order), and the events sampled.</summary>
-    private sealed record SampledProperties(IReadOnlyList<Property> Properties, IReadOnlyList<Tally> Values, int Events);
+    /// <summary>The properties to compare and each one's sampled values (in the same order).</summary>
+    private sealed record SampledProperties(IReadOnlyList<Property> Properties, IReadOnlyList<Tally> Values);
 
     private static void Walk(string[] path, JsonElement value, bool inSpike, Place at, Dictionary<string, Tally> attributes, HashSet<string> seen, Layout[] layouts)
     {
@@ -1426,24 +1493,6 @@ public static class RateChangeEndpoints
             seen.Stretches[window] = seen.Stretches[window].With(at.At);
             seen.Ranks[window] = seen.Ranks[window].With(at.Rank);
             _events[window].Add((at.Rank, seen));
-        }
-
-        /// <summary>
-        /// About how many values it has in windows of <paramref name="windowEvents"/> events that the samples were
-        /// <paramref name="fraction"/> of: those the samples saw, and an estimate of those they missed from how many they
-        /// saw once and twice (Chao and Lin's, for a sample drawn without replacement: none when the samples are the
-        /// windows, about as many again as were seen once for each event not sampled per one sampled when none was seen
-        /// twice). The samples are runs of up to 50 consecutive events, not drawn at random, so a value whose events are
-        /// close together is seen more times than its share would be, and the values missed are underestimated. At most
-        /// as many as could have <see cref="MinSignificantEvents"/> events in a window, as fewer can't be significant.
-        /// </summary>
-        public long Estimate(double fraction, long windowEvents)
-        {
-            var once = _values.Values.Count(v => v.Total == 1);
-            var twice = _values.Values.Count(v => v.Total == 2);
-            var below = (Events > 1 ? 2.0 * twice * Events / (Events - 1) : 0) + (fraction < 1 ? once * fraction / (1 - fraction) : double.PositiveInfinity);
-            var missed = once > 0 && below > 0 ? (double)once * once / below : 0;
-            return (long)Math.Min(_values.Count + missed, windowEvents / MinSignificantEvents);
         }
 
         /// <summary>
@@ -1700,11 +1749,28 @@ public static class RateChangeEndpoints
     /// split. Each split's chance is worked out against the mode's, from the factors between them
     /// (<see cref="LogFactorialRatio"/>), never as a difference of log-factorials of the windows' totals: at 10^8 events
     /// those are 10^9 or more, where one rounding step is larger than the differences between the chances compared, so a
-    /// tail could be left out, or the mode itself counted as unlikely.
+    /// tail could be left out, or the mode itself counted as unlikely. The table is first turned so that its smallest
+    /// margin is the value's events (<c>k</c>), which leaves every split's chance as it was: then the factors between any
+    /// two are at most <c>k</c>, a few when the test is used. Otherwise a window of 7 events against a value on half of
+    /// 10^15 compares factorials 10^15 apart, whose logs differ by more digits than a double holds (0.057 for 0.0156).
     /// </remarks>
     internal static double FisherExact(long count, long total, long baselineCount, long baselineTotal)
     {
         var (k, n) = (count + baselineCount, total + baselineTotal);
+        if (Math.Min(total, baselineTotal) < Math.Min(k, n - k))
+        {
+            // Transposed: the value's events and the others are the windows, the windows the value's columns.
+            (total, baselineCount, baselineTotal) = (k, total - count, n - k);
+            k = count + baselineCount;
+        }
+
+        if (n - k < k)
+        {
+            // The others as the value: the same splits, mirrored.
+            (count, baselineCount) = (total - count, baselineTotal - baselineCount);
+            k = n - k;
+        }
+
         var (low, high) = (Math.Max(0, k - baselineTotal), Math.Min(k, total));
         // The split's cells: x of the value's events in the spike, k - x in the baseline, and the others: total - x in
         // the spike, rest + x in the baseline.
@@ -1931,20 +1997,21 @@ public static class RateChangeEndpoints
         /// <c>select</c> the events in the spike window, then in the baseline window (when they overlap, then in each
         /// one's region; then <c>first(@MessageTemplate)</c> when <paramref name="labelled"/>; for an attribute or
         /// resource key, then the first and last of <see cref="SpanParts"/> parts of each window's region its events are in)
-        /// <c>group by</c> <paramref name="property"/>, the <paramref name="limit"/> groups whose share changed most
-        /// first: by the square of the change, which orders as its size does, or, with <paramref name="judged"/> (the
-        /// regions' events, when the windows overlap), by the larger of that and the square of its change as judged
-        /// (each region's events), so a value whose judged change is large is fetched however little its listed shares
-        /// moved; ties by events in the spike window, then by value, so every store keeps the same ones.
+        /// <c>group by</c> <paramref name="property"/>, the groups whose share changed most first: by the square of the
+        /// change, which orders as its size does, or, with <paramref name="judged"/> (the regions' events, when the windows
+        /// overlap), by the larger of that and the square of its change as judged (each region's events), so a value whose
+        /// judged change is large is fetched however little its listed shares moved; ties by events in the spike window,
+        /// then by value, so every store keeps the same ones. No <c>limit</c> of its own: the rows read are the
+        /// aggregation's <see cref="EventAggregation.Limit"/>, one past which the store reads to tell whether there are more.
         /// </summary>
-        public AggregateQuery PerValue(Property property, long events, long baselineEvents, Judged? judged, int limit, bool labelled)
+        public AggregateQuery PerValue(Property property, long events, long baselineEvents, Judged? judged, bool labelled)
         {
             var spikeCount = $"sum(if {_inSpike} then 1 else 0)";
             var baselineCount = $"sum(if {_inBaseline} then 1 else 0)";
             var change = $"({spikeCount} / {Number(events)} - {baselineCount} / {Number(baselineEvents)})";
             var label = labelled ? ", first(@MessageTemplate)" : "";
             var query = TqlParser.ParseAggregate(
-                $"select {spikeCount}, {baselineCount}{_judged}{label} order by {change} * {change} desc limit {limit.ToString(CultureInfo.InvariantCulture)}");
+                $"select {spikeCount}, {baselineCount}{_judged}{label} order by {change} * {change} desc");
             var order = query.OrderBy[0];
             if (judged is { } totals)
             {

@@ -1369,7 +1369,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     // with Code 503 and s0-s2. 4 January: 20 events over 12:00-12:05, 9 with Code 503 and the rest ok; 500 over 12:05-12:55,
     // each with its own Code; 20 over 12:55-13:00 with Code ok. 5 January (11:00-13:00): three lanes of jobs of 100 lines
     // over 3 minutes, one after another, a line every 3 s, and two runaways of 250 lines over 3 minutes cut 50/200 at
-    // 12:20 and 200/50 at 12:35.
+    // 12:20 and 200/50 at 12:35. 6 and 7 January (11:00-13:00, each hour's events in its first 59 minutes): 20000 events each
+    // hour, target on 300 then 400, and 498 (6 January) or 499 (7 January) templates on one event each in 12:00-13:00.
+    // 8 and 9 January (likewise, no service): 30 templates on 100 events each hour, target on 100 then 155, and 200
+    // (8 January) or 240 (9 January) templates on one event each, in each hour.
     private Task<Dataset> RateChangeFamilyDatasetAsync()
     {
         static string Event(DateTimeOffset at, string template, string extra = "", bool service = true) =>
@@ -1418,6 +1421,31 @@ public abstract partial class StorageConformanceTests<TBackend>
         lines.AddRange(Spread(Day(5, 12).AddMinutes(35).AddSeconds(-144), TimeSpan.FromMinutes(3), 250).Select(at => Event(at, "step", """, "Job": "runaway2" """)));
         lines.AddRange(Spread(Day(5, 11), TimeSpan.FromHours(2), 2400).Select(at => Event(at, "tick")));
 
+        foreach (var (day, singles) in new[] { (6, 498), (7, 499) })
+        {
+            foreach (var (hour, target) in new[] { (11, 300), (12, 400) })
+            {
+                var templates = Shuffled(Enumerable.Repeat("target", target).Concat(Enumerable.Range(0, hour == 12 ? singles : 0).Select(i => $"single{i}")), 20000, day + hour);
+                lines.AddRange(Spread(Day(day, hour), TimeSpan.FromMinutes(59), 20000).Select((at, i) => Event(at, templates[i])));
+            }
+        }
+
+        foreach (var (day, singles) in new[] { (8, 200), (9, 240) })
+        {
+            foreach (var (hour, target) in new[] { (11, 100), (12, 155) })
+            {
+                var random = new Random(day + hour);
+                List<string> templates =
+                [
+                    .. Enumerable.Range(0, 30 * 100).Select(i => $"steady{i / 100}"),
+                    .. Enumerable.Repeat("target", target),
+                    .. Enumerable.Range(0, singles).Select(i => $"once{hour}-{i}"),
+                ];
+                templates = [.. templates.Select(t => (Key: random.Next(), Template: t)).OrderBy(t => t.Key).Select(t => t.Template)];
+                lines.AddRange(Spread(Day(day, hour), TimeSpan.FromMinutes(59), templates.Count).Select((at, i) => Event(at, templates[i], service: false)));
+            }
+        }
+
         return Backend.DatasetAsync("rate-change-family", [.. lines.Chunk(15000).Select(chunk => (Batch)("[" + string.Join(",", chunk) + "]"))]);
     }
 
@@ -1441,8 +1469,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     public async Task Rate_change_counts_values_past_those_it_fetches_among_those_compared()
     {
         // 702 message templates: target from 300 to 408 of 20000 (z 4.09, p 0.000042), over the 0.05 / (2 x 702) each of
-        // them has: may be chance, 702 counted in both windows on every store (the samples' estimate finds about as many
-        // here; RateChangeTests has samples that miss them).
+        // them has: may be chance, the 704 templates on 5 events or more counted by the store past the 500 fetched
+        // (RateChangeTests has samples that miss them).
         var data = await RateChangeFamilyDatasetAsync();
 
         var result = await RateChangeAsync(data, "from=2029-01-02T12:00:00Z&to=2029-01-02T13:00:00Z");
@@ -1465,6 +1493,25 @@ public abstract partial class StorageConformanceTests<TBackend>
         var result = await RateChangeAsync(data, windows);
 
         Assert.True(result.GetProperty("changes")[Array.IndexOf(Changes(result), value)].GetProperty("significant").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("2029-01-06", "@EventType=target 400/300 +0.005", 3.81)]
+    [InlineData("2029-01-07", "@EventType=target 400/300 +0.005", 3.81)]
+    [InlineData("2029-01-08", "@EventType=target 155/100 +0.016", 3.38)]
+    [InlineData("2029-01-09", "@EventType=target 155/100 +0.016", 3.38)]
+    public async Task Rate_change_counts_values_that_could_be_significant_the_same_past_those_it_fetches(string day, string value, double z)
+    {
+        // 500 or 501 message templates (target, the common one and 498 or 499 on one event each), and 431 or 511 (30
+        // steady, target, and 400 or 480 on one event each): a template on one event can't be significant, fetched or
+        // not, so target is one of the same 2 or 31 either way and significant (before, past the 500 fetched, one of
+        // every template: 501 or 511, and may be chance).
+        var data = await RateChangeFamilyDatasetAsync();
+
+        var result = await RateChangeAsync(data, $"from={day}T12:00:00Z&to={day}T13:00:00Z");
+
+        var target = result.GetProperty("changes")[Array.IndexOf(Changes(result), value)];
+        Assert.Equal((z, true), (Math.Round(target.GetProperty("zScore").GetDouble(), 2), target.GetProperty("significant").GetBoolean()));
     }
 
     [Fact]
