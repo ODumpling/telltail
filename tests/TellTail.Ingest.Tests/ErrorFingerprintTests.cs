@@ -588,6 +588,7 @@ public sealed class ErrorFingerprintTests
 
         // Nothing is cut off before it's read (else the larger text would grow less than 16 times and hide superlinear work).
         var large = input(16);
+        Assert.True(large.Length <= ErrorFingerprints.MaxTextLength, "the text is cut");
         Assert.True(large.Split('\n').Max(l => l.Length) <= ErrorFingerprints.MaxLineLength, "a line is cut");
         Assert.True(large.Split('\n').Length <= ErrorFingerprints.MaxLines, "lines are cut");
 
@@ -596,6 +597,17 @@ public sealed class ErrorFingerprintTests
         // 4 on, where superlinear work in a short part ("aliases") is more of the time than at 1.
         Growth.AssertLinear(name, text => ErrorFingerprints.Of(Event(text)), input, 1, 16);
         Growth.AssertLinear(name + " (from 4)", text => ErrorFingerprints.Of(Event(text)), input, 4, 16);
+    }
+
+    [Fact]
+    public void Aliases_are_stripped_in_linear_time()
+    {
+        // Timed on its own: a JavaScript function is cut to MaxFramePartLength first, so in a whole fingerprint the rest
+        // of the work hides most of a superlinear cost here.
+        static string Aliases(int count) => "f " + Repeat("[as ", count);
+        Assert.Equal("f ", ErrorFingerprints.WithoutJsAliases("f [as g]"));
+        Assert.True(Aliases(96).Length <= ErrorFingerprints.MaxFramePartLength);
+        Growth.AssertLinear("aliases (alone)", text => ErrorFingerprints.WithoutJsAliases(text), Aliases, 6, 96);
     }
 
     [Theory]

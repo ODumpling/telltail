@@ -690,8 +690,7 @@ public static partial class ErrorFingerprints
         var module = JsModule(location);
         if (fn is not null)
         {
-            fn = JsAliasPattern().Replace(fn, "");
-            fn = JsKeywordPattern().Replace(fn, "").Trim();
+            fn = JsKeywordPattern().Replace(WithoutJsAliases(fn), "").Trim();
         }
 
         var name = string.IsNullOrEmpty(fn) ? "<anonymous>" : fn;
@@ -701,6 +700,9 @@ public static partial class ErrorFingerprints
             && !location.Contains(@"\node_modules\", StringComparison.Ordinal);
         return Clean(module is null ? name : $"{module}:{name}") is { } clean ? new Frame(clean, inApp) : null;
     }
+
+    // A JavaScript function without its `[as alias]` parts (internal for the tests, which time it on its own).
+    internal static string WithoutJsAliases(string fn) => JsAliasPattern().Replace(fn, "");
 
     // A script's module: its file name without directories, query, line, column, extension or bundler hashes.
     private static string? JsModule(string location)

@@ -652,7 +652,7 @@ public sealed class EnrichmentTests : IDisposable
 
     // ua-parser gives up on a pattern past its time limit without saying so: that part comes back unknown (as Other). A
     // parse that took at least half the limit and left a part unknown may have run out of time: what it recognized is
-    // used for that event, but isn't kept, and the string is tried again soon.
+    // used (also until the string is tried again), but isn't kept, and the string is tried again soon.
     [Fact]
     public void A_slow_user_agent_parse_that_left_a_part_unrecognized_is_used_but_not_kept()
     {
@@ -684,15 +684,18 @@ public sealed class EnrichmentTests : IDisposable
         Assert.Null(first.Os);
         Assert.Empty(logs.Messages); // once can be a pause
 
-        // Not kept: nothing until it is tried again.
-        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        // Not kept, but what it recognized is given until it is tried again.
+        clock.Offset += UserAgents.FirstRetryAfter - TimeSpan.FromSeconds(1);
+        Assert.Same(first, parser.Parse("curl/8.5.0"));
         Assert.Equal(1, calls);
 
         // Slow and partial again: now it's worth a warning (once).
-        clock.Offset += UserAgents.FirstRetryAfter;
+        clock.Offset += TimeSpan.FromSeconds(1);
         Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
         Assert.Equal(2, calls);
         Assert.Contains("may have run out of time", Assert.Single(logs.Messages).Text, StringComparison.Ordinal);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls);
 
         slow = false;
         clock.Offset += UserAgents.RetryAfter(2);
@@ -702,8 +705,101 @@ public sealed class EnrichmentTests : IDisposable
         Assert.Single(logs.Messages);
     }
 
-    // A slow parse that recognized the browser, system and device lost nothing (a pause, the patterns' background
-    // compilation): it is kept, and not warned about.
+    // A desktop browser's device is Other, so a slow parse of one is never kept: its fields stay on later events while
+    // it waits to be tried again, and a quick parse then keeps it.
+    [Fact]
+    public void A_slow_desktop_browser_keeps_its_fields_until_it_is_tried_again()
+    {
+        const string Desktop = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var limit = TimeSpan.FromMinutes(10);
+        var calls = 0;
+        var slow = true;
+        var parser = new UserAgents(
+            NullLogger<UserAgents>.Instance,
+            clock,
+            ua =>
+            {
+                calls++;
+                if (slow)
+                {
+                    clock.Offset += limit;
+                }
+
+                return real.Parse(ua);
+            },
+            limit);
+
+        var first = parser.Parse(Desktop)!;
+        Assert.Equal(("Chrome", "Windows", "desktop"), (first.Browser, first.Os, first.DeviceType));
+        for (var i = 0; i < 3; i++)
+        {
+            clock.Offset += TimeSpan.FromSeconds(1);
+            Assert.Same(first, parser.Parse(Desktop));
+        }
+
+        Assert.Equal(1, calls);
+
+        slow = false;
+        clock.Offset += UserAgents.FirstRetryAfter;
+        var kept = parser.Parse(Desktop)!;
+        Assert.Equal(("Chrome", "Windows", "desktop"), (kept.Browser, kept.Os, kept.DeviceType));
+        Assert.Same(kept, parser.Parse(Desktop));
+        Assert.Equal(2, calls);
+    }
+
+    // Telling the device type runs a pattern with a time limit of its own: if that throws, it is a failure like the
+    // parse's own (nothing, tried again later), never an exception for the processor.
+    [Fact]
+    public void A_user_agent_whose_classification_throws_parses_as_nothing_and_is_tried_again()
+    {
+        var clock = new SteppedTime();
+        var real = UAParser.Parser.GetDefault();
+        var describes = 0;
+        var failing = true;
+        var logs = new ListLoggerProvider();
+        using var loggers = new LoggerFactory([logs]);
+        var parser = new UserAgents(
+            loggers.CreateLogger<UserAgents>(),
+            clock,
+            ua => real.Parse(ua),
+            TimeSpan.FromMinutes(10),
+            (client, ua) =>
+            {
+                describes++;
+                return failing
+                    ? throw new RegexMatchTimeoutException(ua, "pattern", TimeSpan.FromMilliseconds(100))
+                    : new UserAgentInfo(browser: client.Browser.Family);
+            });
+
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Contains("RegexMatchTimeoutException", Assert.Single(logs.Messages).Text, StringComparison.Ordinal);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(1, describes); // waits to be tried again
+
+        clock.Offset += UserAgents.FirstRetryAfter - TimeSpan.FromSeconds(1);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(1, describes);
+
+        clock.Offset += TimeSpan.FromSeconds(1);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(2, describes); // tried again, failed again: twice as long now
+
+        failing = false;
+        clock.Offset += UserAgents.RetryAfter(2) - TimeSpan.FromSeconds(1);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(2, describes);
+
+        clock.Offset += TimeSpan.FromSeconds(1);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(3, describes);
+        Assert.Single(logs.Messages);
+    }
+
+    // A slow parse that recognized the browser, system and device is kept, because every part was recognized (a pause,
+    // the patterns' background compilation): it isn't warned about.
     [Fact]
     public void A_slow_user_agent_parse_that_recognized_everything_is_kept()
     {
