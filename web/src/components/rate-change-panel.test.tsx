@@ -126,7 +126,7 @@ const result: RateChangeResult = {
 // The week before: past the server's Query:MaxRange, as a server keeping 7 days refuses it.
 const tooWide = { title: 'Time range too large', detail: 'Queries can cover at most 7 days. Pick a shorter time range.', code: 'range_too_large' }
 
-function stubApi({ refuseWeek = false, busy = false, unchanged = false } = {}) {
+function stubApi({ refuseWeek = false, busy = false, unchanged = false, unlisted = false } = {}) {
   const analyses: URLSearchParams[] = []
   vi.stubGlobal(
     'fetch',
@@ -150,7 +150,7 @@ function stubApi({ refuseWeek = false, busy = false, unchanged = false } = {}) {
         analyses.push(params)
         if (refuseWeek && params.get('baselineFrom')?.startsWith('2026-11-26')) return Response.json(tooWide, { status: 400 })
         if (busy) return Response.json({ title: 'Rate change analysis busy', detail: 'Other rate change analyses are running. Try again in a moment.', code: 'busy' }, { status: 503 })
-        return Response.json(unchanged ? { ...result, changes: [], truncated: false } : result)
+        return Response.json(unchanged || unlisted ? { ...result, changes: [], truncated: unlisted } : result)
       }
       if (url.startsWith('/api/events')) return Response.json({ events: [event], next: null })
       return new Response(null, { status: 404 })
@@ -367,6 +367,18 @@ describe('Rate change', () => {
 
     expect(await screen.findByText('No value of the 5 properties compared changed its share by half a point or more.')).toBeInTheDocument()
     expect(screen.queryByRole('table', { name: 'Property values whose share changed most' })).not.toBeInTheDocument()
+  })
+
+  it('says when only values it can’t list changed enough', async () => {
+    stubApi({ unlisted: true })
+    renderApp(`/events?${range}`)
+    await waitFor(() => expect(plots).toHaveLength(1))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    drag()
+
+    expect(await screen.findByText('Only values that can’t be listed (objects or arrays) changed their share by half a point or more.')).toBeInTheDocument()
+    expect(screen.queryByText(/No value of the/)).not.toBeInTheDocument()
   })
 
   it('drops the comparison when the time range changes', async () => {

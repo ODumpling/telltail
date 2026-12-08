@@ -32,7 +32,9 @@ namespace TellTail.Server;
 /// didn't shift at all and the ones whose values are each seen only in a short stretch of each sample, none repeating
 /// (request ids). A change's significance allows for every property compared (that the windows have) and every value
 /// of its own, the samples' estimate of those the per-property query didn't keep; a value only one window has that is
-/// one of many coming and going in both windows, by its own counts (<see cref="Ordinary"/>), isn't significant. At most
+/// one of many coming and going in both windows, by its own counts (<see cref="Ordinary"/>), isn't significant. When
+/// the windows overlap (a baseline holding the spike), both are judged against the baseline's events outside the spike
+/// (<see cref="Judged"/>), each event counted once. At most
 /// <see cref="RateChangeGate.Analyses"/> analyses run at once across requests, each at most
 /// <see cref="RateChangeGate.QueriesPerAnalysis"/> store queries at a time.
 /// </remarks>
@@ -160,11 +162,12 @@ public static class RateChangeEndpoints
     /// <c>GET /api/events</c> takes them) changed most from the baseline window (<c>baselineFrom</c> to
     /// <c>baselineTo</c>; default the window as long just before <c>from</c>) to the spike window (<c>from</c> to
     /// <c>to</c>, both required): at most <c>limit</c> (default <see cref="DefaultLimit"/>, max <see cref="MaxLimit"/>
-    /// and <c>Query:MaxRows</c>), <c>truncated</c> when more changed. Changes under <see cref="MinChange"/> are left
-    /// out; significant ones (<see cref="IsSignificant"/>) come first, then the largest change; at most
-    /// <see cref="ValuesShown"/> per property unless the limit leaves room. Windows include their start and exclude their
-    /// end; they may overlap but not be the same. <c>Query:MaxRange</c> applies to the span from the earlier start to the
-    /// later end.
+    /// and <c>Query:MaxRows</c>), <c>truncated</c> when more changed (also an object or array value, which a filter
+    /// can't name and isn't returned). Changes under <see cref="MinChange"/> are left out; significant ones
+    /// (<see cref="IsSignificant"/>) come first, then the largest change; at most <see cref="ValuesShown"/> per property
+    /// unless the limit leaves room. Windows include their start and exclude their end; they may overlap (each change is
+    /// then judged against the baseline outside the spike: <see cref="Judged"/>) but not be the same.
+    /// <c>Query:MaxRange</c> applies to the span from the earlier start to the later end.
     /// </summary>
     private static async Task<IResult> Analyze(
         IEventQuery events, DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset? baselineFrom, DateTimeOffset? baselineTo,
@@ -253,14 +256,19 @@ public static class RateChangeEndpoints
         IEventQuery events, TimeWindow spike, TimeWindow baseline, Predicate? filter, int count, QueryLimitOptions limits,
         RateChangeGate.Analysis gate, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        var spikeHistogram = gate.RunAsync(() => HistogramAsync(events, filter, spike, now, cancellationToken), cancellationToken);
-        var baselineHistogram = gate.RunAsync(() => HistogramAsync(events, filter, baseline, now, cancellationToken), cancellationToken);
+        // Overlapping windows share the overlap's events (a baseline holding the spike): when it is only part of each, the
+        // spike's histogram counts them too.
+        var overlap = Overlap.Of(spike, baseline);
+        var spikeHistogram = gate.RunAsync(() => HistogramAsync(events, filter, spike, overlap is { Partial: true } ? overlap.Window : null, now, cancellationToken), cancellationToken);
+        var baselineHistogram = gate.RunAsync(() => HistogramAsync(events, filter, baseline, null, now, cancellationToken), cancellationToken);
         await Task.WhenAll(spikeHistogram, baselineHistogram);
 
-        var spikeBuckets = await spikeHistogram;
-        var baselineBuckets = await baselineHistogram;
+        var spikeBuckets = (await spikeHistogram).Buckets;
+        var baselineBuckets = (await baselineHistogram).Buckets;
         var total = spikeBuckets.Sum(b => b.Events);
         var totalBaseline = baselineBuckets.Sum(b => b.Events);
+        // The windows' events a change is judged by: the outer window's less the overlap's (Judged).
+        var judged = Judged.Of(overlap, total, totalBaseline, (await spikeHistogram).Within);
         if (total == 0 && totalBaseline == 0)
         {
             return TypedResults.Ok(new RateChangeDto(spike.From, spike.To, baseline.From, baseline.To, 0, 0, 0, [], false));
@@ -281,7 +289,7 @@ public static class RateChangeEndpoints
         var windowEvents = total + totalBaseline;
         var fraction = Math.Min(1, (double)sampled.Events / windowEvents);
         var perProperty = limits.CapRows(ValuesPerProperty);
-        var windows = new Windows(spike, baseline);
+        var windows = new Windows(spike, baseline, overlap);
         var ranges = new[] { spike, baseline };
         var start = Min(spike.From, baseline.From);
         var end = Max(spike.To, baseline.To);
@@ -308,20 +316,25 @@ public static class RateChangeEndpoints
             // whatever its value (one a filter can't name isn't returned, but those after it may be). (The query's own
             // limit is the aggregation's, so the result is never truncated.)
             var more = rows.Count > perProperty && Math.Abs(Change(rows[perProperty], total, totalBaseline)) >= MinChange;
+            // A kept value a filter can't name (an object or array) isn't returned: when it changed enough to report, more
+            // changed than is shown.
+            var unnamed = rows.Take(perProperty).Any(r =>
+                r[0] is JsonElement { ValueKind: JsonValueKind.Object or JsonValueKind.Array } && Math.Abs(Change(r, total, totalBaseline)) >= MinChange);
             // The kept values were picked from all the property's values by how much they changed, so all of them count:
             // as many as the samples saw and the estimate of those they missed (Tally.Estimate).
             var compared = Math.Max(Math.Min(rows.Count, perProperty), sampled.Values[i].Estimate(fraction, windowEvents));
             var kept = rows.Take(perProperty)
-                .Select(r => (Row: Row(property, r, total, totalBaseline, labelled), Parts: property is BuiltInProperty ? null : Parts(r)))
+                .Select(r => (Row: Row(property, r, total, totalBaseline, labelled), Parts: property is BuiltInProperty ? null : Parts(r), Judged: windows.JudgedOf(r)))
                 .Where(r => r.Row is not null)
-                .Select(r => new Counted(r.Row!, r.Parts))
+                .Select(r => new Counted(
+                    r.Row! with { ZScore = ZScore(r.Judged.Events, judged.Events, r.Judged.BaselineEvents, judged.BaselineEvents) }, r.Parts, r.Judged))
                 .ToList();
             return (
                 Rows: kept.Where(r => Reported(r.Row)).ToList(),
                 Kept: kept,
                 Compared: compared,
                 Present: rows.Count > 0,
-                More: more);
+                More: more || unnamed);
         }, cancellationToken)));
 
         // Significant against every value of the property, reported or not, and its share of the chance: the 5% is
@@ -329,14 +342,15 @@ public static class RateChangeEndpoints
         // @Environment nothing sets, compares nothing), then among each one's values, so a property with many values
         // (a client address) needs a larger z-score for its own changes and not for others'. A value only one window
         // has that is ordinary for its property (Ordinary: one more session of the many that start and end in both
-        // windows) isn't significant, however large its change.
+        // windows) isn't significant, however large its change. Both by the counts a change is judged by (Judged: with a
+        // baseline holding the spike, its events outside the spike).
         var present = Math.Max(found.Count(f => f.Present), 1);
         var significant = found.Select((f, i) =>
         {
             var cut = SignificantZ(present * Math.Max(f.Compared, 1));
             return f.Rows.Select(r => r.Row with
             {
-                Significant = IsSignificant(r.Row.Events, r.Row.BaselineEvents, r.Row.ZScore, cut) && !Ordinary(sampled.Values[i], r, f.Kept),
+                Significant = IsSignificant(r.Judged.Events, r.Judged.BaselineEvents, r.Row.ZScore, cut) && !Ordinary(sampled.Values[i], r, f.Kept),
             });
         });
 
@@ -371,7 +385,9 @@ public static class RateChangeEndpoints
     /// compared whatever the samples show, so their values are never ordinary (they have no parts). So a bad hotfix
     /// logging up to <see cref="RepeatMultiple"/> times as much as its peers, among hotfixes coming and going in both
     /// windows, is ordinary (its errors show in <c>@Level</c>); a smaller multiple makes the jobs a runaway replaced, and
-    /// sessions of heavy-tailed sizes, significant.
+    /// sessions of heavy-tailed sizes, significant. Which window a value is only in, and its count there, are as its change
+    /// is judged (<see cref="Counted.Judged"/>): against a baseline holding the spike, a job only the spike has is in the
+    /// spike only, though the baseline's count includes it.
     /// </summary>
     private static bool Ordinary(Tally tally, Counted value, IReadOnlyList<Counted> kept) =>
         value.Window is { } window
@@ -414,16 +430,65 @@ public static class RateChangeEndpoints
     private static long[] Parts(object?[] row) => [.. Enumerable.Range(3, SpanParts).Select(i => Count(row[i]))];
 
     /// <summary>
-    /// A kept value of a property and, for an attribute or resource key, its events in each of <see cref="SpanParts"/>
-    /// parts of its window (one only one window has; of both windows' parts when in both).
+    /// A kept value of a property, for an attribute or resource key its events in each of <see cref="SpanParts"/>
+    /// parts of its window (one only one window has; of both windows' parts when in both), and its events as its change
+    /// is judged (<see cref="Judged"/>: with a baseline holding the spike, a value only the spike has is one the
+    /// baseline has nowhere else).
     /// </summary>
-    private sealed record Counted(RateChangeRowDto Row, long[]? Parts)
+    private sealed record Counted(RateChangeRowDto Row, long[]? Parts, Judged Judged)
     {
         /// <summary>The window (0: spike, 1: baseline) a value only one window has is in; null when in both.</summary>
-        public int? Window => (Row.Events == 0) == (Row.BaselineEvents == 0) ? null : Row.Events > 0 ? 0 : 1;
+        public int? Window => (Judged.Events == 0) == (Judged.BaselineEvents == 0) ? null : Judged.Events > 0 ? 0 : 1;
 
         /// <summary>Its events in its <see cref="Window"/>.</summary>
-        public long Count => Window == 1 ? Row.BaselineEvents : Row.Events;
+        public long Count => Window == 1 ? Judged.BaselineEvents : Judged.Events;
+    }
+
+    /// <summary>
+    /// Where two windows overlap (<paramref name="Window"/>) and the one with time outside the other
+    /// (<paramref name="Outer"/>: 1, the baseline, unless it lies inside the spike, then 0). They share the overlap's
+    /// events, which a z-score would count as two independent samples: a value whose events are all in the spike would
+    /// look as common in a baseline holding the spike as anywhere, so ordinary churn (a job, a session) would read as
+    /// a significant rise. So a change is judged against the outer window's events outside the other (<see cref="Judged"/>).
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="Partial"/>: the overlap is only part of each window, so its events are counted on their own
+    /// (a column of their own); otherwise it is the inner window, and its events are that window's.
+    /// </remarks>
+    private sealed record Overlap(TimeWindow Window, int Outer, bool Partial)
+    {
+        public static Overlap? Of(TimeWindow spike, TimeWindow baseline)
+        {
+            var from = Max(spike.From, baseline.From);
+            var to = Min(spike.To, baseline.To);
+            if (from >= to)
+            {
+                return null;
+            }
+
+            var window = new TimeWindow(from, to);
+            return new(window, baseline.From < spike.From || baseline.To > spike.To ? 1 : 0, window != spike && window != baseline);
+        }
+    }
+
+    /// <summary>
+    /// Events in the spike and the baseline as a change is judged (its z-score, <see cref="IsSignificant"/> and
+    /// <see cref="Ordinary"/>): when the windows overlap, the outer window's (<see cref="Overlap.Outer"/>) less those
+    /// in the overlap, so each event counts once. Reported counts and shares are the windows' own.
+    /// </summary>
+    private readonly record struct Judged(long Events, long BaselineEvents)
+    {
+        /// <summary>
+        /// <paramref name="events"/> and <paramref name="baselineEvents"/>, less those in the overlap from the outer
+        /// window's (none below 0: events ingested between two counts): <paramref name="inPart"/> when it is
+        /// <see cref="Overlap.Partial"/>, otherwise the inner window's.
+        /// </summary>
+        public static Judged Of(Overlap? overlap, long events, long baselineEvents, long inPart) => overlap switch
+        {
+            null => new(events, baselineEvents),
+            { Outer: 1 } => new(events, Math.Max(baselineEvents - (overlap.Partial ? inPart : events), 0)),
+            _ => new(Math.Max(events - baselineEvents, 0), baselineEvents),
+        };
     }
 
     private static double Median(List<double> values)
@@ -477,32 +542,39 @@ public static class RateChangeEndpoints
     /// <summary>
     /// <paramref name="window"/>'s events counted in <see cref="HistogramBuckets"/> buckets (<see cref="BucketWidth"/>;
     /// one more when they don't line up with it: they are whole seconds wide, from the Unix epoch), each cut to the
-    /// window; buckets without events aren't listed.
+    /// window; buckets without events aren't listed. With <paramref name="within"/> (a part of the window), also its
+    /// events in that part, in the same query.
     /// </summary>
-    private static async Task<IReadOnlyList<Bucket>> HistogramAsync(
-        IEventQuery events, Predicate? filter, TimeWindow window, DateTimeOffset now, CancellationToken cancellationToken)
+    private static async Task<Histogram> HistogramAsync(
+        IEventQuery events, Predicate? filter, TimeWindow window, TimeWindow? within, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var width = BucketWidth(window);
+        var query = within is { } part ? TqlParser.ParseAggregate($"select count(*), sum(if {Windows.In(part.From, part.To)} then 1 else 0)") : CountQuery;
         var result = await events.AggregateAsync(
             new EventAggregation
             {
-                Query = CountQuery with { Where = filter, GroupBy = [new TimeBucket(width, default)] },
+                Query = query with { Where = filter, GroupBy = [new TimeBucket(width, default)] },
                 From = window.From,
                 To = window.To,
                 Now = now,
                 Limit = HistogramBuckets + 1,
             },
             cancellationToken);
-        return
-        [
-            .. result.Rows.Where(r => r[0] is DateTimeOffset).Select(r =>
-            {
-                var start = (DateTimeOffset)r[0]!;
-                var to = DateTimeOffset.MaxValue - start < width ? window.To : Min(start + width, window.To);
-                return new Bucket(new TimeWindow(Max(start, window.From), to), Count(r[1]));
-            }),
-        ];
+        var rows = result.Rows.Where(r => r[0] is DateTimeOffset).ToList();
+        return new Histogram(
+            [
+                .. rows.Select(r =>
+                {
+                    var start = (DateTimeOffset)r[0]!;
+                    var to = DateTimeOffset.MaxValue - start < width ? window.To : Min(start + width, window.To);
+                    return new Bucket(new TimeWindow(Max(start, window.From), to), Count(r[1]));
+                }),
+            ],
+            within is null ? 0 : rows.Sum(r => Count(r[2])));
     }
+
+    /// <summary>A window's buckets (<see cref="HistogramAsync"/>) and its events in a part of it, when asked.</summary>
+    private sealed record Histogram(IReadOnlyList<Bucket> Buckets, long Within);
 
     /// <summary>The whole seconds (at least one) that split <paramref name="window"/> into at most <see cref="HistogramBuckets"/>.</summary>
     internal static TimeSpan BucketWidth(TimeWindow window)
@@ -621,8 +693,8 @@ public static class RateChangeEndpoints
                 return await Search(bucket.Window, EventOrder.OldestFirst);
             }
 
-            var finer = await gate.RunAsync(() => HistogramAsync(events, filter, bucket.Window, now, cancellationToken), cancellationToken);
-            if (Hottest(finer, parts.OtherRate).Select(b => (Bucket?)b).FirstOrDefault() is not { } hottest)
+            var finer = await gate.RunAsync(() => HistogramAsync(events, filter, bucket.Window, null, now, cancellationToken), cancellationToken);
+            if (Hottest(finer.Buckets, parts.OtherRate).Select(b => (Bucket?)b).FirstOrDefault() is not { } hottest)
             {
                 return [];
             }
@@ -790,12 +862,17 @@ public static class RateChangeEndpoints
 
     /// <summary>
     /// A window's sample as the tallies see it: the time its searches covered, its events' times (UTC ticks) in order (an
-    /// event's place in it is its rank) and the window's start and end (UTC ticks).
+    /// event's place in it is its rank) and the window.
     /// </summary>
-    private sealed record Layout(Coverage Covered, long[] Times, long From, long To)
+    private sealed record Layout(Coverage Covered, long[] Times, TimeWindow Window)
     {
-        public static Layout Of(Sample sample) => new(
-            sample.Covered, [.. sample.Events.Select(e => e.Timestamp.UtcTicks).Order()], sample.Window.From.UtcTicks, sample.Window.To.UtcTicks);
+        /// <summary>The window's start (UTC ticks).</summary>
+        public long From => Window.From.UtcTicks;
+
+        /// <summary>The window's end (UTC ticks, excluded).</summary>
+        public long To => Window.To.UtcTicks;
+
+        public static Layout Of(Sample sample) => new(sample.Covered, [.. sample.Events.Select(e => e.Timestamp.UtcTicks).Order()], sample.Window);
     }
 
     /// <summary>
@@ -839,27 +916,27 @@ public static class RateChangeEndpoints
     private readonly record struct Place(long At, int Rank);
 
     // A property's sampled values: how many events of each window's sample had each (and of both, each event once) and
-    // when, and how many events had it.
+    // when, and how many events had it. Windows are indexed 0 (spike) and 1 (baseline); when they overlap, Outside is
+    // the outer window's sampled events outside the other (Overlap.Outer).
     private sealed class Tally(string[] path, Layout[] layouts)
     {
+        // The index of the outer window's sampled events outside the other, when the windows overlap.
+        private const int Outside = 2;
+
         private readonly Dictionary<string, Seen> _values = new(StringComparer.Ordinal);
 
-        // When the events of each window's sample with the property were (spike, baseline).
-        private readonly Stretch[] _stretches = new Stretch[2];
+        // When the events of each window's sample with the property were (spike, baseline, Outside).
+        private readonly Stretch[] _stretches = new Stretch[3];
 
-        // Whether the baseline overlaps the spike and has time outside it (a baseline holding the spike): its sample
-        // then holds the spike's own events, so whether a value spread in the spike also spreads across the baseline is
-        // judged on the baseline's sampled events outside the spike (Spreads).
-        private readonly bool _outside =
-            layouts[1].From < layouts[0].To && layouts[0].From < layouts[1].To && (layouts[1].From < layouts[0].From || layouts[1].To > layouts[0].To);
-
-        // When the baseline's sampled events with the property outside the spike were (_outside).
-        private Stretch _outsideStretch;
+        // When the windows overlap, the one with time outside the other (Overlap.Outer: the baseline unless it lies
+        // inside the spike): its sample then holds the other's own events, so the other window is judged against its
+        // sampled events outside the other (Steady, Spreads).
+        private readonly int? _outer = Overlap.Of(layouts[0].Window, layouts[1].Window)?.Outer;
 
         // The median events of its values in each window's sample, once counted (RepeatsIn).
         private double[]? _medianCounts;
 
-        // How many of its values each window's sample has, once counted (ValuesIn).
+        // How many of its values each window's sample (and Outside) has, once counted (ValuesIn).
         private int[]? _valuesIn;
 
         // How many of its values are on 2 or more sampled events, once counted (ValuesTwice).
@@ -899,11 +976,12 @@ public static class RateChangeEndpoints
             seen.Stretches[window] = seen.Stretches[window].With(at.At);
             seen.Ranks[window] = seen.Ranks[window].With(at.Rank);
             seen.Once += once;
-            if (window == 1 && (at.At < layouts[0].From || at.At >= layouts[0].To))
+            if (window == _outer && (at.At < layouts[1 - window].From || at.At >= layouts[1 - window].To))
             {
-                _outsideStretch = _outsideStretch.With(at.At);
-                seen.Outside++;
-                seen.OutsideStretch = seen.OutsideStretch.With(at.At);
+                _stretches[Outside] = _stretches[Outside].With(at.At);
+                seen.Counts[Outside]++;
+                seen.Stretches[Outside] = seen.Stretches[Outside].With(at.At);
+                seen.Ranks[Outside] = seen.Ranks[Outside].With(at.Rank);
             }
         }
 
@@ -955,7 +1033,8 @@ public static class RateChangeEndpoints
         /// (<see cref="Ordinary"/>): that window's sample has <see cref="OrdinaryValues"/> or more of them, confined
         /// (<see cref="ConfinedIn"/>). A value seen across both windows among them (a stuck session, a health check's
         /// id) doesn't stop the others coming and going; whether a version or pods ran through the other window is
-        /// <see cref="Steady"/>'s to say.
+        /// <see cref="Steady"/>'s to say. The whole window's sample, also when it holds the other: how its values come
+        /// and go there is the property's, and the part outside the other can be too small to tell.
         /// </summary>
         public bool Churns(int window) => ValuesIn(window) >= OrdinaryValues && ConfinedIn(window);
 
@@ -987,7 +1066,9 @@ public static class RateChangeEndpoints
 
         /// <summary>
         /// The share of the time the property spans in a window's sample that <paramref name="seen"/> spans there (1 when
-        /// the property spans none); none when its events there are a run (<see cref="Run"/>).
+        /// the property spans none); none when its events there are a run (<see cref="Run"/>). For <see cref="Outside"/>,
+        /// the share of the outer window's time outside the other: when the other is most of it, the searches outside it
+        /// can be a minute or two apart, and a 3-minute job would span most of the time they cover.
         /// </summary>
         private double Span(Seen seen, int window)
         {
@@ -996,9 +1077,34 @@ public static class RateChangeEndpoints
                 return 0;
             }
 
-            var whole = _stretches[window].Length;
-            return whole > 0 ? (double)seen.Stretches[window].Length / whole : 1;
+            var whole = window == Outside ? OutsideTime() : _stretches[window].Length;
+            return whole > 0 ? (double)Length(seen.Stretches[window], window) / whole : 1;
         }
+
+        // The outer window's time outside the other (UTC ticks).
+        private long OutsideTime()
+        {
+            var (outer, other) = (layouts[_outer!.Value], layouts[1 - _outer.Value]);
+            return outer.To - outer.From - Math.Max(0, Math.Min(outer.To, other.To) - Math.Max(outer.From, other.From));
+        }
+
+        /// <summary>
+        /// The time <paramref name="stretch"/> of a window's sample spans: for <see cref="Outside"/>, less the other
+        /// window's time in it (outside events either side of it span the time between them, less the other's).
+        /// </summary>
+        private long Length(Stretch stretch, int window)
+        {
+            if (window != Outside || _outer is not { } outer)
+            {
+                return stretch.Length;
+            }
+
+            var other = layouts[1 - outer];
+            return stretch.Length - Math.Max(0, Math.Min(stretch.Last, other.To) - Math.Max(stretch.First, other.From));
+        }
+
+        // The layout of a window's sample (Outside: the outer window's).
+        private Layout LayoutOf(int window) => layouts[window == Outside ? _outer!.Value : window];
 
         /// <summary>
         /// Whether <paramref name="seen"/>'s events in a window's sample are a run: next to each other in the sample,
@@ -1017,7 +1123,7 @@ public static class RateChangeEndpoints
             }
 
             // Every event between the sampled ones either side (or the window's start, included, and end) was sampled.
-            var layout = layouts[window];
+            var layout = LayoutOf(window);
             var (first, last) = (seen.Ranks[window].First, seen.Ranks[window].Last);
             var before = first > 0 ? layout.Times[first - 1] : layout.From - 1;
             var after = last < layout.Times.Length - 1 ? layout.Times[last + 1] : layout.To;
@@ -1038,7 +1144,7 @@ public static class RateChangeEndpoints
         // How many of its values a window's sample has. Asked once the samples are counted.
         private int ValuesIn(int window)
         {
-            _valuesIn ??= [.. Enumerable.Range(0, 2).Select(w => _values.Values.Count(v => v.Counts[w] > 0))];
+            _valuesIn ??= [.. Enumerable.Range(0, 3).Select(w => _values.Values.Count(v => v.Counts[w] > 0))];
             return _valuesIn[window];
         }
 
@@ -1058,31 +1164,39 @@ public static class RateChangeEndpoints
         /// <summary>
         /// Whether <paramref name="seen"/> spreads across a window's sample, the other's in <see cref="Spreads"/>: is on
         /// 2 or more events there, spanning <see cref="ConfinedSpan"/> or more of the time the property spans there. In
-        /// a baseline holding the spike (<see cref="_outside"/>), only its events outside the spike count, and the time
-        /// the property spans there: the spike's own events in it aren't the baseline's say (a runaway job a fifth or
-        /// more of the whole range is still compared; a health check spreads outside the spike too).
+        /// a window that overlaps the other and has time outside it (<see cref="_outer"/>: a baseline holding the spike),
+        /// only its events outside the other count, and the time the property spans there, less the other's
+        /// (<see cref="Length"/>): the other's own events in it aren't its say (a runaway job a fifth or more of the whole
+        /// range is still compared; a health check spreads outside the spike too).
         /// </summary>
         private bool SpreadsIn(Seen seen, int window)
         {
-            if (window == 0 || !_outside)
+            if (window != _outer)
             {
                 return seen.Counts[window] >= 2 && Span(seen, window) >= ConfinedSpan;
             }
 
-            if (seen.Outside < 2 || Run(seen, window))
+            if (seen.Counts[Outside] < 2 || Run(seen, window))
             {
                 return false;
             }
 
-            var whole = _outsideStretch.Length;
-            return (whole > 0 ? (double)seen.OutsideStretch.Length / whole : 1) >= ConfinedSpan;
+            var whole = Length(_stretches[Outside], Outside);
+            return (whole > 0 ? (double)Length(seen.Stretches[Outside], Outside) / whole : 1) >= ConfinedSpan;
         }
 
         /// <summary>
         /// Whether its values were seen across a window's sample: one is on 2 or more of its events, and they aren't
-        /// each in a short stretch of it (<see cref="ConfinedIn"/>), as a version or pods running throughout.
+        /// each in a short stretch of it (<see cref="ConfinedIn"/>), as a version or pods running throughout. For a
+        /// window that holds the other (<see cref="_outer"/>), its sampled events outside the other, as its counts are
+        /// judged (<see cref="Judged"/>): hotfixes in the spike don't make a version that ran through the rest of a
+        /// whole-range baseline look like churn.
         /// </summary>
-        public bool Steady(int window) => _values.Values.Any(v => v.Counts[window] >= 2) && !ConfinedIn(window);
+        public bool Steady(int window)
+        {
+            var view = window == _outer ? Outside : window;
+            return _values.Values.Any(v => v.Counts[view] >= 2) && !ConfinedIn(view);
+        }
 
         /// <summary>
         /// Whether one of its values repeats: is on at least <see cref="RepeatEvents"/> events of a window's sample and
@@ -1102,22 +1216,17 @@ public static class RateChangeEndpoints
             return count >= Math.Max(RepeatEvents, RepeatMultiple * _medianCounts[window]);
         }
 
-        // A value's events in each window's sample (spike, baseline), when they were and their places in the sample, and
-        // its events in both, each once.
+        // A value's events in each window's sample (spike, baseline, and the outer window's outside the other: Outside),
+        // when they were and their places in the sample, and its events in both, each once.
         private sealed class Seen
         {
-            public int[] Counts { get; } = new int[2];
+            public int[] Counts { get; } = new int[3];
 
-            public Stretch[] Stretches { get; } = new Stretch[2];
+            public Stretch[] Stretches { get; } = new Stretch[3];
 
-            public Stretch[] Ranks { get; } = new Stretch[2];
+            public Stretch[] Ranks { get; } = new Stretch[3];
 
             public int Once { get; set; }
-
-            // Its events in the baseline's sample outside the spike, and when they were (Tally._outside).
-            public int Outside { get; set; }
-
-            public Stretch OutsideStretch { get; set; }
         }
     }
 
@@ -1222,22 +1331,27 @@ public static class RateChangeEndpoints
     /// The two windows as TQL: conditions on <c>@Timestamp</c> (written by the server, so always valid). The windows
     /// differ (the endpoint refuses the same one twice), so their two counts are different columns.
     /// </summary>
-    private sealed class Windows(TimeWindow spike, TimeWindow baseline)
+    private sealed class Windows(TimeWindow spike, TimeWindow baseline, Overlap? overlap)
     {
         private readonly string _inSpike = In(spike.From, spike.To);
         private readonly string _inBaseline = In(baseline.From, baseline.To);
 
         // The events in the k-th of SpanParts equal parts of either window, for each k: a value only one window has is
-        // counted in that window's parts.
+        // counted in that window's parts. When they overlap, the outer window's parts count only its events outside the
+        // other, so a value only one window has (Judged) is counted in that window's parts alone.
         private readonly string _parts = string.Concat(Enumerable.Range(0, SpanParts).Select(k =>
-            $", sum(if ({In(Part(spike, k), Part(spike, k + 1))}) or ({In(Part(baseline, k), Part(baseline, k + 1))}) then 1 else 0)"));
+            $", sum(if ({In(Part(spike, k), Part(spike, k + 1))}{Outside(overlap, 0, baseline)}) or ({In(Part(baseline, k), Part(baseline, k + 1))}{Outside(overlap, 1, spike)}) then 1 else 0)"));
+
+        // When the windows overlap partly (Overlap.Partial), the events in the overlap: the last column.
+        private readonly string _overlap = overlap is { Partial: true } o ? $", sum(if {In(o.Window.From, o.Window.To)} then 1 else 0)" : "";
 
         /// <summary>
         /// <c>select</c> the events in the spike window, then in the baseline window (and <c>first(@MessageTemplate)</c>
         /// when <paramref name="labelled"/>; for an attribute or resource key, then its events in each of
-        /// <see cref="SpanParts"/> parts of the windows) <c>group by</c> <paramref name="property"/>, the
-        /// <paramref name="limit"/> groups whose share changed most first: by the square of the change, which orders as
-        /// its size does; ties by events in the spike window, then by value, so every store keeps the same ones.
+        /// <see cref="SpanParts"/> parts of the windows; when they overlap partly, last, its events in the overlap)
+        /// <c>group by</c> <paramref name="property"/>, the <paramref name="limit"/> groups whose share changed most
+        /// first: by the square of the change, which orders as its size does; ties by events in the spike window, then
+        /// by value, so every store keeps the same ones.
         /// </summary>
         public AggregateQuery PerValue(Property property, long events, long baselineEvents, int limit, bool labelled)
         {
@@ -1246,7 +1360,7 @@ public static class RateChangeEndpoints
             var change = $"({spikeCount} / {Number(events)} - {baselineCount} / {Number(baselineEvents)})";
             var extra = labelled ? ", first(@MessageTemplate)" : property is BuiltInProperty ? "" : _parts;
             var query = TqlParser.ParseAggregate(
-                $"select {spikeCount}, {baselineCount}{extra} order by {change} * {change} desc limit {limit.ToString(CultureInfo.InvariantCulture)}");
+                $"select {spikeCount}, {baselineCount}{extra}{_overlap} order by {change} * {change} desc limit {limit.ToString(CultureInfo.InvariantCulture)}");
             var group = new PropertyGroup(property, default);
             return query with
             {
@@ -1255,10 +1369,17 @@ public static class RateChangeEndpoints
             };
         }
 
-        // A window with no events has no shares: dividing by 1 keeps its counts (all 0) at 0.
+        /// <summary>A row's events (<see cref="PerValue"/>) as its change is judged (<see cref="RateChangeEndpoints.Judged"/>).</summary>
+        public Judged JudgedOf(object?[] row) => Judged.Of(overlap, Count(row[1]), Count(row[2]), overlap is { Partial: true } ? Count(row[^1]) : 0);
+
+        // A window may have no events: dividing by 1 keeps its counts (all 0) at 0.
         private static string Number(long count) => Math.Max(count, 1).ToString(CultureInfo.InvariantCulture);
 
-        private static string In(DateTimeOffset from, DateTimeOffset to) => $"@Timestamp >= '{Text(from)}' and @Timestamp < '{Text(to)}'";
+        // For the outer window (Overlap.Outer) when the windows overlap, the condition that leaves out the other's events.
+        private static string Outside(Overlap? overlap, int window, TimeWindow other) => overlap?.Outer == window ? $" and not ({In(other.From, other.To)})" : "";
+
+        /// <summary>A condition on <c>@Timestamp</c>: from <paramref name="from"/> (included) to <paramref name="to"/>.</summary>
+        public static string In(DateTimeOffset from, DateTimeOffset to) => $"@Timestamp >= '{Text(from)}' and @Timestamp < '{Text(to)}'";
 
         // The start of the k-th of SpanParts equal parts of a window (its end for the last one's end).
         private static DateTimeOffset Part(TimeWindow window, int k) =>
@@ -1279,7 +1400,9 @@ public static class RateChangeEndpoints
     /// <summary>
     /// A property value: its events and share in each window (a share at most 1), <paramref name="Change"/> (share
     /// minus baseline share), <paramref name="Ratio"/> (share over baseline share; null when it had no baseline events),
-    /// <paramref name="ZScore"/> (the two-proportion z-score of the change; null when a window had no events) and
+    /// <paramref name="ZScore"/> (the two-proportion z-score of the change; against a baseline that overlaps the spike,
+    /// of the spike against the baseline's events outside it, each event counted once; null when a window, or the
+    /// baseline outside the spike, had no events) and
     /// <paramref name="Significant"/> (<see cref="IsSignificant"/>, against <see cref="SignificantZ"/> of the properties
     /// compared times its property's values, compared and the ones they were picked from). <paramref name="Value"/> is text for a text built-in or resource key, a number for <c>@EventType</c>,
     /// and the JSON value for an attribute; <paramref name="Label"/> is an <c>@EventType</c>'s message template.

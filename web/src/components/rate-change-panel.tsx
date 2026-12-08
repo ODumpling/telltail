@@ -101,6 +101,10 @@ export function RateChangePanel({
         </p>
       ) : data.events === 0 && data.baselineEvents === 0 ? (
         <p className="text-sm text-muted-foreground">No matching events in either window.</p>
+      ) : data.changes.length === 0 && data.truncated ? (
+        <p className="text-sm text-muted-foreground">
+          Only values that can’t be listed (objects or arrays) changed their share by half a point or more.
+        </p>
       ) : data.changes.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           No value of the {data.properties} {data.properties === 1 ? 'property' : 'properties'} compared changed its share by half a
