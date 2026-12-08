@@ -28,6 +28,13 @@ public sealed record SegmentInfo(
     /// <summary>The format segment files are written in: 2, with <c>error_group</c> and the event's <c>pattern</c>.</summary>
     public const int CurrentFormat = 2;
 
+    /// <summary>
+    /// Profile segments: their stacks' sizes summed (<c>stack_size</c>: frame names' UTF-8 bytes plus 32 a frame), which
+    /// bounds what compacting them sorts. <c>null</c> for other signals, and for a profile segment cataloged before the
+    /// column existed until a compaction pass reads it from its file.
+    /// </summary>
+    public long? StackBytes { get; init; }
+
     /// <summary>Archived event segments: when per-filter retention last found no expired event in it.</summary>
     internal DateTimeOffset? ExpiryCheckedAt { get; init; }
 

@@ -314,7 +314,8 @@ public sealed class CompactedEmbeddedBackend : EmbeddedBackend
         var store = dataset.Server.Services.GetRequiredService<DuckDbEventStore>();
         var before = await store.ListSegmentsAsync(TestContext.Current.CancellationToken);
         var result = await store.CompactAsync(
-            Core.Storage.RetentionPolicy.KeepForever, DateTimeOffset.UtcNow.AddYears(50), long.MaxValue, TestContext.Current.CancellationToken);
+            Core.Storage.RetentionPolicy.KeepForever, DateTimeOffset.UtcNow.AddYears(50), long.MaxValue,
+            new Core.Storage.CompactionOptions().MaxProfileStackBytes, TestContext.Current.CancellationToken);
         Assert.Equal(0, result.RowsDropped);
         Assert.True(before.Count < 2 || result.SegmentsMerged > 0, "Nothing was compacted.");
     }

@@ -110,6 +110,95 @@ public sealed class CompactionTests : IDisposable
         Assert.Equal([[30L, 40L, 30L], [10L, 5L]], groups);
     }
 
+    // #281: a merge sorts all its rows, as a seal does, so profile segments are also grouped by their stacks' sizes.
+    [Fact]
+    public void Plans_profile_groups_of_at_most_max_stack_bytes_and_leaves_big_segments_alone()
+    {
+        var day = Now.AddDays(-1);
+        SegmentInfo Segment(long stackBytes, int minute) =>
+            new(Guid.CreateVersion7(), $"s{minute}", day.AddMinutes(minute), day.AddMinutes(minute + 1), 1, 1, [], [], day, []) { StackBytes = stackBytes };
+
+        var segments = new[] { Segment(300, 0), Segment(300, 1), Segment(300, 2), Segment(500, 3), Segment(5000, 4), Segment(200, 5), Segment(100, 6) };
+
+        var groups = DuckDbEventStore.PlanCompaction(segments, Now, maxRows: 100, maxStackBytes: 1000)
+            .Select(g => g.Select(s => s.StackBytes!.Value).ToArray()).ToArray();
+
+        // 500 is half of 1000 and 5000 is past it: both left alone, the others still merged. 300 × 3 fills one (another
+        // 200 would pass 1000); 200 + 100 another. Rows alone (3 of 100) would have made one group of five.
+        Assert.Equal([[300L, 300L, 300L], [200L, 100L]], groups);
+    }
+
+    [Fact]
+    public async Task Profile_segments_merge_up_to_the_stack_byte_limit_and_other_signals_ignore_it()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var sealedProfiles = new List<SegmentInfo>();
+        for (var i = 0; i < 5; i++)
+        {
+            sealedProfiles.Add(await SealProfiles(store, Day(-1).AddHours(i), 3));
+        }
+
+        await Seal(store, Day(-1).AddHours(1), 5);
+        await Seal(store, Day(-1).AddHours(2), 5);
+
+        // The catalog records each segment's stacks' sizes summed.
+        var size = sealedProfiles[0].StackBytes!.Value;
+        Assert.Equal(3 * (long)Sample(Now, 0).StackSize, size);
+        Assert.All(sealedProfiles, s => Assert.Equal(size, s.StackBytes));
+        Assert.All(await store.ListSegmentsAsync(Ct), s => Assert.Null(s.StackBytes));
+
+        // Room for two segments' stacks (each under half the limit) but not three: rows alone would merge all five.
+        var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, 2 * size + size / 2, Ct);
+
+        // Profiles 2 + 2 (the fifth alone), events 2.
+        Assert.Equal((6, 3, 0L), (result.SegmentsMerged, result.SegmentsWritten, result.RowsDropped));
+        var profiles = await store.ListProfileSegmentsAsync(Ct);
+        Assert.Equal([3L, 6L, 6L], profiles.Select(s => s.Rows).Order());
+        Assert.Equal([size, 2 * size, 2 * size], profiles.Select(s => s.StackBytes!.Value).Order());
+        Assert.Equal(10, Assert.Single(await store.ListSegmentsAsync(Ct)).Rows);
+    }
+
+    // Catalogs written before stack_bytes existed: the column is added empty on open, and the next compaction pass reads
+    // each local segment's total from its file once, records it, and plans with it.
+    [Fact]
+    public async Task Profile_segments_cataloged_without_stack_bytes_get_it_from_their_files_and_still_merge()
+    {
+        long size;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                await SealProfiles(store, Day(-1).AddHours(i), 3);
+            }
+
+            await SealProfiles(store, Day(-2), 12); // big: left alone, but its total is still recorded
+            size = (await store.ListProfileSegmentsAsync(Ct))[0].StackBytes!.Value;
+        }
+
+        using (var duck = new DuckDB.NET.Data.DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}"))
+        {
+            duck.Open();
+            using var drop = duck.CreateCommand();
+            drop.CommandText = "ALTER TABLE profile_segments DROP COLUMN stack_bytes";
+            drop.ExecuteNonQuery();
+        }
+
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            Assert.All(await store.ListProfileSegmentsAsync(Ct), s => Assert.Null(s.StackBytes));
+
+            var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, 2 * size + size / 2, Ct);
+
+            Assert.Equal((4, 2, 0L), (result.SegmentsMerged, result.SegmentsWritten, result.RowsDropped));
+        }
+
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var profiles = await store.ListProfileSegmentsAsync(Ct);
+            Assert.Equal([(6L, 2 * size), (6L, 2 * size), (12L, 4 * size)], profiles.Select(s => (s.Rows, s.StackBytes!.Value)).Order());
+        }
+    }
+
     [Fact]
     public async Task Queries_and_paging_stay_correct_while_compaction_swaps_segments()
     {
@@ -376,6 +465,26 @@ public sealed class CompactionTests : IDisposable
         await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Event(start.AddSeconds(i), i % 5 == 4 ? LogLevels.Error : LogLevels.Information))], Ct);
         return (await store.SealAsync(Ct))!;
     }
+
+    /// <summary>Seals <paramref name="count"/> profile samples a second apart from <paramref name="start"/>, stacks of one size.</summary>
+    private static async Task<SegmentInfo> SealProfiles(DuckDbEventStore store, DateTimeOffset start, int count)
+    {
+        await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Sample(start.AddSeconds(i), i))], Ct);
+        return (await store.SealProfilesAsync(Ct))!;
+    }
+
+    private static Core.Profiles.ProfileSample Sample(DateTimeOffset at, int leaf) => new()
+    {
+        Timestamp = at,
+        EndTime = at,
+        Service = "checkout",
+        Type = "cpu",
+        Unit = "nanoseconds",
+        Stack = ["main", "work", $"leaf{leaf % 10}"],
+        Value = 1,
+        ProfileId = "p",
+        IngestedAt = Now,
+    };
 
     private static async Task SealGroup(DuckDbEventStore store, string group, DateTimeOffset start, int count)
     {

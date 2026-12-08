@@ -37,14 +37,25 @@ public sealed partial class DuckDbEventStore
     internal int WriteFormat { get; set; } = SegmentInfo.CurrentFormat;
 
     /// <summary>
+    /// <see cref="CompactAsync(RetentionPolicy, DateTimeOffset, long, long, CancellationToken)"/> with no limit on profile
+    /// segments' stack bytes.
+    /// </summary>
+    public Task<CompactionResult> CompactAsync(
+        RetentionPolicy policy, DateTimeOffset now, long maxRows, CancellationToken cancellationToken = default) =>
+        CompactAsync(policy, now, maxRows, long.MaxValue, cancellationToken);
+
+    /// <summary>
     /// Merges small segments: those whose newest row falls in the same finished UTC hour (while its day is still
     /// running), or the same finished UTC day, become one segment per group, holding at most <paramref name="maxRows"/>
-    /// rows; segments with at least half that many are left alone. Rows <paramref name="policy"/> has expired as of
+    /// rows; segments with at least half that many are left alone. Profile segments likewise hold at most
+    /// <paramref name="maxProfileStackBytes"/> of stacks (<see cref="SegmentInfo.StackBytes"/>; at least 1), as a merge
+    /// sorts all its rows: one with at least half that is left alone. Rows <paramref name="policy"/> has expired as of
     /// <paramref name="now"/> are dropped on the way. Events, spans, metric data points and profile samples alike.
     /// </summary>
     public async Task<CompactionResult> CompactAsync(
-        RetentionPolicy policy, DateTimeOffset now, long maxRows, CancellationToken cancellationToken = default)
+        RetentionPolicy policy, DateTimeOffset now, long maxRows, long maxProfileStackBytes, CancellationToken cancellationToken = default)
     {
+        maxProfileStackBytes = Math.Max(1, maxProfileStackBytes);
         await _maintenanceLock.WaitAsync(cancellationToken);
         try
         {
@@ -62,8 +73,10 @@ public sealed partial class DuckDbEventStore
                     segments = await ReadSegmentsAsync(connection, signal, id: null, cancellationToken);
                 }
 
+                segments = await BackfillStackBytesAsync(signal, segments, cancellationToken);
                 var expiry = Expiry.For(signal, policy, now);
-                foreach (var group in PlanCompaction(segments, now, maxRows))
+                var maxStackBytes = signal.StackBytes is null ? long.MaxValue : maxProfileStackBytes;
+                foreach (var group in PlanCompaction(segments, now, maxRows, maxStackBytes))
                 {
                     if (await RewriteAsync(signal, group, expiry, cancellationToken) is not { } rewrite)
                     {
@@ -89,11 +102,17 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    /// <summary>The groups <see cref="CompactAsync"/> merges, oldest first; each has at least two segments.</summary>
-    internal static IEnumerable<IReadOnlyList<SegmentInfo>> PlanCompaction(IEnumerable<SegmentInfo> segments, DateTimeOffset now, long maxRows)
+    /// <summary>
+    /// The groups <see cref="CompactAsync(RetentionPolicy, DateTimeOffset, long, long, CancellationToken)"/> merges, oldest
+    /// first; each has at least two segments, at most <paramref name="maxRows"/> rows and at most
+    /// <paramref name="maxStackBytes"/> stack bytes (an unknown <see cref="SegmentInfo.StackBytes"/> counting as 0). A
+    /// segment with half either limit or more is left alone, so one past a limit never stops other groups.
+    /// </summary>
+    internal static IEnumerable<IReadOnlyList<SegmentInfo>> PlanCompaction(
+        IEnumerable<SegmentInfo> segments, DateTimeOffset now, long maxRows, long maxStackBytes = long.MaxValue)
     {
         var buckets = segments
-            .Where(s => s.ArchiveKey is null && s.Rows * 2 < maxRows)
+            .Where(s => s.ArchiveKey is null && s.Rows * 2 < maxRows && (s.StackBytes ?? 0) < maxStackBytes - maxStackBytes / 2)
             .Select(s => (Segment: s, Bucket: Bucket(s.MaxTimestamp, now)))
             .Where(s => s.Bucket is not null)
             .GroupBy(s => s.Bucket!.Value)
@@ -102,21 +121,23 @@ public sealed partial class DuckDbEventStore
         foreach (var bucket in buckets)
         {
             var group = new List<SegmentInfo>();
-            long rows = 0;
+            long rows = 0, stackBytes = 0;
             foreach (var segment in bucket.Select(s => s.Segment).OrderBy(s => s.MinTimestamp).ThenBy(s => s.Id))
             {
-                if (rows + segment.Rows > maxRows)
+                var segmentStackBytes = segment.StackBytes ?? 0;
+                if (rows + segment.Rows > maxRows || segmentStackBytes > maxStackBytes - stackBytes)
                 {
                     if (group.Count > 1)
                     {
                         yield return group;
                     }
 
-                    (group, rows) = ([], 0);
+                    (group, rows, stackBytes) = ([], 0, 0);
                 }
 
                 group.Add(segment);
                 rows += segment.Rows;
+                stackBytes += segmentStackBytes;
             }
 
             if (group.Count > 1)
@@ -124,6 +145,57 @@ public sealed partial class DuckDbEventStore
                 yield return group;
             }
         }
+    }
+
+    /// <summary>
+    /// <paramref name="segments"/> with the <see cref="SegmentInfo.StackBytes"/> of local ones cataloged before the
+    /// catalog recorded it read from their files (one column) and recorded, so each is read once. Archived ones, which
+    /// compaction leaves alone, stay unknown. Runs under the maintenance lock, as archiving (the other catalog update) does.
+    /// </summary>
+    private async Task<IReadOnlyList<SegmentInfo>> BackfillStackBytesAsync(
+        Signal signal, IReadOnlyList<SegmentInfo> segments, CancellationToken cancellationToken)
+    {
+        if (signal.StackBytes is null || !segments.Any(s => s.StackBytes is null && s.ArchiveKey is null))
+        {
+            return segments;
+        }
+
+        using var query = EnterMaintenance();
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var filled = new List<SegmentInfo>(segments.Count);
+        foreach (var segment in segments)
+        {
+            if (segment.StackBytes is not null || segment.ArchiveKey is not null)
+            {
+                filled.Add(segment);
+                continue;
+            }
+
+            long stackBytes;
+            await using (var sum = connection.CreateCommand())
+            {
+                sum.CommandText = $"SELECT {signal.StackBytes} FROM {SegmentRows(signal, [(segment.Path, segment.Format)])}";
+                stackBytes = Convert.ToInt64(await sum.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+            }
+
+            await _sealLock.WaitAsync(cancellationToken);
+            try
+            {
+                await using var update = connection.CreateCommand();
+                update.CommandText = $"UPDATE {signal.Catalog} SET stack_bytes = $stack_bytes WHERE id = $id AND stack_bytes IS NULL";
+                update.Parameters.Add(new DuckDBParameter("stack_bytes", stackBytes));
+                update.Parameters.Add(new DuckDBParameter("id", segment.Id));
+                await update.ExecuteNonQueryAsync(cancellationToken);
+            }
+            finally
+            {
+                _sealLock.Release();
+            }
+
+            filled.Add(segment with { StackBytes = stackBytes });
+        }
+
+        return filled;
     }
 
     /// <summary>The finished day (or, within today, finished hour) a segment's newest row falls in; <c>null</c> while open.</summary>
@@ -294,17 +366,20 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    /// <summary>Catalogs the segment file whose rows <paramref name="source"/> reads (parameters: <see cref="AddRegisterParameters"/>).</summary>
+    /// <summary>
+    /// Catalogs the segment file whose rows <paramref name="source"/> reads (parameters: <see cref="AddRegisterParameters"/>),
+    /// with its <see cref="Signal.StackBytes"/> when the signal has one.
+    /// </summary>
     private static string RegisterSegmentSql(Signal signal, string source) =>
         $"""
-        INSERT INTO {signal.Catalog} ({SegmentColumns})
+        INSERT INTO {signal.Catalog} ({SegmentColumns}{(signal.StackBytes is null ? "" : ", stack_bytes")})
         SELECT $id, $path, min({signal.Time}), max({signal.Time}), count(*), $bytes,
                coalesce(list(DISTINCT service ORDER BY service) FILTER (WHERE service IS NOT NULL), []),
                {signal.Levels},
                $sealed_at,
                map($shredded_names, $shredded_types),
                $bloom,
-               $format
+               $format{(signal.StackBytes is null ? "" : ",\n       " + signal.StackBytes)}
         FROM {source}
         """;
 

@@ -26,7 +26,9 @@ public sealed partial class SegmentCompactor(
             settings = await scope.ServiceProvider.GetRequiredService<RetentionSettingsService>().GetAsync(cancellationToken);
         }
 
-        var result = await store.CompactAsync(RetentionRunner.ToPolicy(settings), time.GetUtcNow(), options.Value.Compaction.MaxRows, cancellationToken);
+        var compaction = options.Value.Compaction;
+        var result = await store.CompactAsync(
+            RetentionRunner.ToPolicy(settings), time.GetUtcNow(), compaction.MaxRows, compaction.MaxProfileStackBytes, cancellationToken);
         if (result.SegmentsMerged > 0)
         {
             LogCompacted(result.SegmentsMerged, result.SegmentsWritten, result.BytesBefore, result.BytesAfter, result.RowsDropped);

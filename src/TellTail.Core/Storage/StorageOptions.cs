@@ -131,6 +131,14 @@ public sealed class CompactionOptions
 
     /// <summary>A merged segment holds at most this many rows; segments with half as many are left as they are.</summary>
     public long MaxRows { get; set; } = 10_000_000;
+
+    /// <summary>
+    /// A merged profile segment's stacks' sizes (frame names' UTF-8 bytes plus 32 a frame) sum to at most this; profile
+    /// segments with half as much are left as they are. A merge sorts all its rows, as a seal does
+    /// (<see cref="SealOptions.MaxProfileStackBytes"/>), and <see cref="MaxRows"/> rows of large stacks could take many GB.
+    /// 1 GiB; at least 1.
+    /// </summary>
+    public long MaxProfileStackBytes { get; set; } = 1L << 30;
 }
 
 /// <summary>
