@@ -10,8 +10,9 @@ using TellTail.Storage.ClickHouse;
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// The service map's sort setting (<see cref="ClickHouseEventStore.SortRatioSetting"/>, #296) on a server that rejects
-/// it: an older one, or one whose settings profile forbids it. A local listener stands in for ClickHouse.
+/// The sort setting (<see cref="ClickHouseEventStore.SortRatioSetting"/>, #296) of the service map and the service
+/// operations (#317) on a server that rejects it: an older one, or one whose settings profile forbids it. A local
+/// listener stands in for ClickHouse.
 /// </summary>
 public sealed class ClickHouseServiceMapSettingsTests
 {
@@ -97,6 +98,35 @@ public sealed class ClickHouseServiceMapSettingsTests
         // And the next map still sends the setting.
         await Assert.ThrowsAsync<ClickHouseServerException>(() => store.GetServiceMapAsync(Query, Ct));
         Assert.Equal(["0", "0"], server.MapQueries);
+    }
+
+    [Fact]
+    public async Task Service_operations_and_trace_search_send_the_setting_too_and_share_the_maps_retry_time()
+    {
+        // The operations' ranking sort and the trace search's first-copy sort spill at their limit the same way (#317).
+        var accepts = false;
+        await using var server = await FakeClickHouse.StartAsync(sortRatio => sortRatio is not null && !accepts
+            ? (115, "Setting max_bytes_ratio_before_external_sort is neither a builtin setting nor started with the prefix 'custom_' registered for user-defined settings. (UNKNOWN_SETTING)")
+            : null);
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+        var operations = new ServicePerformanceQuery { Service = "api", From = Query.From, To = Query.To };
+
+        // Rejected, then run again without it.
+        Assert.Empty((await store.GetOperationsAsync(operations, Ct)).Operations);
+        Assert.Equal(["0", null], server.MapQueries);
+
+        // A rejection is the server's, whichever query met it: the map and the trace search leave the setting out too,
+        // until the retry time.
+        await store.GetServiceMapAsync(Query, Ct);
+        Assert.Empty(await store.ListTracesAsync(new TraceSearch(), Ct));
+        Assert.Equal(["0", null, null, null], server.MapQueries);
+        accepts = true;
+        time.Advance(ClickHouseEventStore.SortRatioRetryAfter);
+        await store.ListTracesAsync(new TraceSearch(), Ct);
+        await store.GetOperationsAsync(operations, Ct);
+        await store.GetServiceMapAsync(Query, Ct);
+        Assert.Equal(["0", null, null, null, "0", "0", "0"], server.MapQueries);
     }
 
     /// <summary>A clock moved by hand: its monotonic timestamps only forward, its wall clock either way.</summary>

@@ -154,7 +154,9 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             ORDER BY is_total, position
             """;
 
-        return await ReadAsync(sql, parameters, async reader =>
+        // The ranking sorts one row per name: few for most services, but one per request when names carry URLs or ids. Its
+        // sort spills past ServicePerformanceSpillBytes, whatever the server's free memory (ReadSpillingSortAsync).
+        return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var rows = new List<RequestStatsRow>();
             RequestStatsRow? total = null, chosen = null;
@@ -179,16 +181,18 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
-        }, cancellationToken, settings: PerformanceSettings(groupingSets: true));
+        }, PerformanceSettings(ranked: true), cancellationToken);
     }
 
     // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to
-    // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause).
-    private Dictionary<string, object> PerformanceSettings(bool groupingSets = false)
+    // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause), and so
+    // does a ranked read's sort.
+    private Dictionary<string, object> PerformanceSettings(bool ranked = false)
     {
         var settings = new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = ServicePerformanceSpillBytes };
-        if (groupingSets)
+        if (ranked)
         {
+            settings["max_bytes_before_external_sort"] = ServicePerformanceSpillBytes;
             settings["force_grouping_standard_compatibility"] = 1;
         }
 

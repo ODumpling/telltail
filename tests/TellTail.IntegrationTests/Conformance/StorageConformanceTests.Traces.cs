@@ -321,13 +321,17 @@ public abstract partial class StorageConformanceTests<TBackend>
         // Whose leaf starts in the range: [T0 + 500 ms, T0 + 1500 ms) less its 2 ms after the trace.
         Assert.Equal(Enumerable.Range(498, 1000).Reverse().Take(TraceSearch.DefaultLimit).Select(Summary), lists[2].Traces.Select(Summarized));
 
-        // ClickHouse: the same lists when the search's aggregations spill to disk.
+        // ClickHouse: the same lists when the search's first-copy sort and its aggregation by trace spill to disk. The
+        // sort's limit is divided across the query's streams (one per thread), so at 64 KiB each stream still has a limit
+        // (1 byte would be 0, which is off), and every search's candidate spans (over 3,000 rows of a dozen columns, well
+        // over 64 KiB) pass it in every stream that has them.
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
+            const long sortSpillBytes = 64 * 1024;
             var spillBytes = clickHouse.TraceSearchSpillBytes;
             var twoLevel = clickHouse.ForceTwoLevelAggregation;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
-            clickHouse.TraceSearchSpillBytes = 1;
+            clickHouse.TraceSearchSpillBytes = sortSpillBytes;
             clickHouse.ForceTwoLevelAggregation = true;
             try
             {
@@ -343,11 +347,14 @@ public abstract partial class StorageConformanceTests<TBackend>
             }
 
             // The reruns spilled (they compare results only, so they would pass with nothing spilled): each query wrote
-            // aggregation parts to disk.
-            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: searches.Length, Ct);
+            // sort and aggregation parts to disk, though it used nowhere near the server's memory: it set the sort's limit
+            // and turned off the wait for a ratio of the server's memory (max_bytes_ratio_before_external_sort; a server
+            // without that setting, before ClickHouse 24.12, spills at the limit alone).
+            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: searches.Length, Ct);
             Assert.Equal(searches.Length, spills.Count);
-            Assert.All(spills, spill => Assert.True(spill.AggregationParts > 0, spill.ToString()));
-            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace search, spilling", string.Join("; ", spills));
+            Assert.All(spills, spill => Assert.True(
+                spill.SortParts > 0 && spill.AggregationParts > 0 && spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone, spill.ToString()));
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace search, sort spilling", string.Join("; ", spills));
         }
     }
 

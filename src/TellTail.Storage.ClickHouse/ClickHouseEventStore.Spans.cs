@@ -22,8 +22,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     private static readonly JsonSerializerOptions SpanJson = new(JsonSerializerDefaults.Web);
 
     /// <summary>
-    /// Past this many bytes, a trace search's aggregations spill to disk rather than hold every span of its candidate
-    /// traces in memory. Settable so tests run the spilling paths on a few spans.
+    /// Past this many bytes, a trace search's sort (every span of its candidate traces, to keep each span's first copy)
+    /// and its aggregation by trace spill to disk rather than hold those spans in memory (the sort's limit is shared
+    /// across its streams, and it spills whatever the server's free memory). Settable so tests run the spilling paths on
+    /// a few spans.
     /// </summary>
     internal long TraceSearchSpillBytes { get; set; } = 512L * 1024 * 1024;
 
@@ -119,7 +121,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <remarks>
     /// The ids of traces with a matching span in range, then every span of those traces (any start), so a trace that
     /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once, as the
-    /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range.
+    /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range. That copy is kept by
+    /// a sort of every span of the candidate traces (every span in range without a filter), which, with the aggregation
+    /// by trace, spills to disk past <see cref="TraceSearchSpillBytes"/>. (A GROUP BY with argMin, as the service map
+    /// keeps its copies, measured slower and about three times the memory, #317.) The query is killed on cancel.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
@@ -166,7 +171,15 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        return await ReadAsync(sql, parameters, async reader =>
+        // The first-copy sort spills once one of its streams holds more than its share of TraceSearchSpillBytes, whatever
+        // the server's free memory (ReadSpillingSortAsync); the outer ORDER BY keeps only the LIMIT's rows.
+        var settings = new Dictionary<string, object>
+        {
+            ["max_bytes_before_external_group_by"] = TraceSearchSpillBytes,
+            ["max_bytes_before_external_sort"] = TraceSearchSpillBytes,
+        };
+        AddTwoLevelAggregation(settings);
+        return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var traces = new List<TraceSummary>();
             while (await reader.ReadAsync(cancellationToken))
@@ -184,6 +197,6 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             }
 
             return traces;
-        }, cancellationToken);
+        }, settings, cancellationToken);
     }
 }

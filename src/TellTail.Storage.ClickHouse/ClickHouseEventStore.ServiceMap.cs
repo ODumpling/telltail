@@ -1,7 +1,5 @@
 using System.Data.Common;
 using System.Globalization;
-using System.Text.RegularExpressions;
-using ClickHouse.Driver;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Traces;
@@ -25,59 +23,10 @@ public sealed partial class ClickHouseEventStore
     internal long ServiceMapSpillBytes { get; set; } = 512L * 1024 * 1024;
 
     /// <summary>
-    /// Tests: makes the service map's and service performance's aggregations two-level whatever their size. ClickHouse
+    /// Tests: makes the service map's, service performance's and trace search's aggregations two-level whatever their size. ClickHouse
     /// spills only a two-level aggregation, which a few spans never become, so the spill settings alone don't spill them.
     /// </summary>
     internal bool ForceTwoLevelAggregation { get; set; }
-
-    /// <summary>
-    /// The setting that makes the service map's window sort spill at its byte limit alone (see
-    /// <see cref="GetServiceMapAsync"/>). A server before ClickHouse 24.12 doesn't know it, and a settings profile may
-    /// forbid changing it: such a server rejects the query, which then runs again without it.
-    /// </summary>
-    internal const string SortRatioSetting = "max_bytes_ratio_before_external_sort";
-
-    /// <summary>
-    /// How long the service map leaves out <see cref="SortRatioSetting"/> after the server rejected it, before sending it
-    /// again: an upgrade, a changed profile or another replica may take it by then. (Behind a load balancer over servers
-    /// of mixed versions, one rejection leaves it out on every replica for that long.)
-    /// </summary>
-    internal static readonly TimeSpan SortRatioRetryAfter = TimeSpan.FromMinutes(5);
-
-    // The server errors that reject a query's setting, when they name it: UNKNOWN_SETTING (a server before 24.12),
-    // SETTING_CONSTRAINT_VIOLATION (a profile's const or readonly, min, max or disallowed values) and READONLY (a readonly
-    // user, or a profile that doesn't let this source set it; a readonly user whose profile makes the map's other settings
-    // changeable in readonly mode is rejected for this one alone, and the map runs without it).
-    private static readonly int[] SettingRejections = [115, 452, 164];
-
-    // An UNKNOWN_SETTING error ends with the settings its name is close to ("Maybe you meant [...]"), which may name this
-    // one when the unknown setting is another.
-    private const string SettingHint = "Maybe you meant";
-
-    // When (Time's timestamp) the server last rejected SortRatioSetting, or NeverRejected. A monotonic timestamp: a wall
-    // clock set back would leave the setting out for as much longer.
-    private const long NeverRejected = long.MinValue;
-    private long _sortRatioRejectedAt = NeverRejected;
-
-    /// <summary>Tests: the clock (its monotonic timestamps) that times <see cref="SortRatioRetryAfter"/>.</summary>
-    internal TimeProvider Time { get; set; } = TimeProvider.System;
-
-    private bool SendsSortRatio()
-    {
-        var rejectedAt = Interlocked.Read(ref _sortRatioRejectedAt);
-        return rejectedAt == NeverRejected || Time.GetElapsedTime(rejectedAt) >= SortRatioRetryAfter;
-    }
-
-    // Whether a rejection names SortRatioSetting itself, not a setting whose name starts with it, before any hint.
-    private static bool RejectsSortRatio(ClickHouseServerException e)
-    {
-        var message = e.Message;
-        var hint = message.IndexOf(SettingHint, StringComparison.Ordinal);
-        return SettingRejections.Contains(e.ErrorCode) && SortRatioName().IsMatch(hint < 0 ? message : message[..hint]);
-    }
-
-    [GeneratedRegex($"(?<![A-Za-z0-9_]){SortRatioSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
-    private static partial Regex SortRatioName();
 
     // The settings that make an aggregation two-level from its first key when ForceTwoLevelAggregation is set.
     private void AddTwoLevelAggregation(Dictionary<string, object> settings)
@@ -239,13 +188,8 @@ public sealed partial class ClickHouseEventStore
             LIMIT {{query.Limit + 1}} BY is_edge
             """;
 
-        // The window's sort spills once one of its streams holds more than its share of ServiceMapSpillBytes (the limit is
-        // divided across them). From ClickHouse 24.12 a sort also waits until the query uses a share of the memory free when
-        // it starts (max_bytes_ratio_before_external_sort: 0 in 24.12, half from 25.1), which on a large server can come
-        // after max_memory_usage: 0 (SortRatioSetting) turns that wait off, so the byte limit alone decides, as before 24.12. It
-        // applies to the query's every sort, the outer ORDER BY's too, which sorts few rows. A server that rejects it
-        // (SortRatioRetryAfter) runs the map without it. (An aggregation spills at the lower of its byte limit and that
-        // ratio's, so it needs no such setting.)
+        // The window's sort spills once one of its streams holds more than its share of ServiceMapSpillBytes, whatever the
+        // server's free memory (ReadSpillingSortAsync); so does the outer ORDER BY's, which sorts few rows.
         var settings = new Dictionary<string, object>
         {
             ["max_bytes_before_external_group_by"] = ServiceMapSpillBytes,
@@ -259,25 +203,7 @@ public sealed partial class ClickHouseEventStore
             ["compile_sort_description"] = 0,
         };
         AddTwoLevelAggregation(settings);
-        if (SendsSortRatio())
-        {
-            try
-            {
-                return await ReadAsync(sql, parameters, Read, cancellationToken,
-                    settings: new Dictionary<string, object>(settings) { [SortRatioSetting] = 0 });
-            }
-            catch (ClickHouseServerException e) when (RejectsSortRatio(e))
-            {
-                // Without it the sort spills only once the query also uses that share of the memory free when it starts
-                // (or, before 24.12, at its byte limit alone). The rejected query sent no rows.
-                Interlocked.Exchange(ref _sortRatioRejectedAt, Time.GetTimestamp());
-            }
-
-            // Not run again once cancelled (nor a kill sent for a query that never started).
-            cancellationToken.ThrowIfCancellationRequested();
-        }
-
-        return await ReadAsync(sql, parameters, Read, cancellationToken, settings: settings);
+        return await ReadSpillingSortAsync(sql, parameters, Read, settings, cancellationToken);
 
         async Task<ServiceMap> Read(DbDataReader reader)
         {
