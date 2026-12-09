@@ -21,6 +21,7 @@ import {
   type Role,
   type User,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -39,6 +40,11 @@ function errorsFrom(error: Error, fallback: string): Record<string, string> {
     : { form: (error instanceof ApiError && error.title) || fallback }
 }
 
+/** Why a request failed, in one line, for the page to show once the request's form is gone. */
+function reasonFrom(error: Error): string {
+  return Object.values(errorsFrom(error, 'Try again.')).join(' ')
+}
+
 export function UsersPage() {
   const { data, isPending, isError } = useQuery(usersQuery)
   const { data: auth } = useQuery(authStateQuery)
@@ -47,6 +53,13 @@ export function UsersPage() {
   const [resetting, setResetting] = useState<User | null>(null)
   const [tokensOf, setTokensOf] = useState<User | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // Requests that failed after their form closed: the form can't say why any more, so the page does.
+  const [failures, setFailures] = useState<string[]>([])
+  const failed = (message: string) => setFailures((shown) => [...shown, message])
+  const clearMessages = () => {
+    setNotice(null)
+    setFailures([])
+  }
 
   return (
     <section aria-labelledby="users-heading" className="flex flex-col gap-4">
@@ -64,7 +77,7 @@ export function UsersPage() {
           <Button
             size="sm"
             onClick={() => {
-              setNotice(null)
+              clearMessages()
               setResetting(null)
               setCreating({})
             }}
@@ -81,6 +94,12 @@ export function UsersPage() {
         </p>
       )}
 
+      {failures.map((failure, index) => (
+        <p key={index} role="alert" className="text-sm text-destructive">
+          {failure}
+        </p>
+      ))}
+
       {creating && (
         <CreateUserForm
           onCancel={() => setCreating(null)}
@@ -88,6 +107,7 @@ export function UsersPage() {
             setCreating((open) => (open === creating ? null : open))
             setNotice(`Added ${user.userName}. Share the password with them securely.`)
           }}
+          onFailedLate={(userName, reason) => failed(`Couldn’t add ${userName}. ${reason}`)}
         />
       )}
 
@@ -102,6 +122,7 @@ export function UsersPage() {
             setResetting((open) => (open === done ? null : open))
             setNotice(`Password for ${done.userName} changed. They were signed out everywhere.`)
           }}
+          onFailedLate={(failedFor, reason) => failed(`Couldn’t change the password for ${failedFor.userName}. ${reason}`)}
         />
       )}
 
@@ -134,7 +155,7 @@ export function UsersPage() {
                 // The directory checks a linked user's password while LDAP sign-in is on: TellTail can't set one.
                 directoryPassword={Boolean(auth?.ldap && user.ldap)}
                 onResetPassword={() => {
-                  setNotice(null)
+                  clearMessages()
                   setCreating(null)
                   setResetting({ ...user })
                 }}
@@ -180,9 +201,19 @@ function UserTokens({ user, onClose }: { user: User; onClose: () => void }) {
   )
 }
 
-function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (user: User) => void }) {
+function CreateUserForm({
+  onCancel,
+  onCreated,
+  onFailedLate,
+}: {
+  onCancel: () => void
+  onCreated: (user: User) => void
+  /** The add failed after this form closed (another form opened meanwhile), so the page says why. */
+  onFailedLate: (userName: string, reason: string) => void
+}) {
   const queryClient = useQueryClient()
   const id = useId()
+  const mounted = useMounted()
   const [userName, setUserName] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState<Role>('Viewer')
@@ -194,7 +225,11 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
       void queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
       onCreated(user)
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.')),
+    // An open form shows why in its fields. A closed one can't, and a form opened since must be left alone.
+    onError: (error, request) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.'))
+      else onFailedLate(request.userName, reasonFrom(error))
+    },
   })
 
   function submit(event: FormEvent) {
@@ -288,15 +323,31 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
   )
 }
 
-function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: () => void; onDone: (user: User) => void }) {
+function ResetPasswordForm({
+  user,
+  onCancel,
+  onDone,
+  onFailedLate,
+}: {
+  user: User
+  onCancel: () => void
+  onDone: (user: User) => void
+  /** The reset failed after this form closed (another form opened meanwhile), so the page says why. */
+  onFailedLate: (user: User, reason: string) => void
+}) {
   const id = useId()
+  const mounted = useMounted()
   const [password, setPassword] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
   const reset = useMutation({
     mutationFn: () => resetPassword(user.id, password),
     // Runs even if this form went away meanwhile (another user's opened): the page still says it's done.
     onSuccess: () => onDone(user),
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.')),
+    // An open form shows why under its field. A closed one can't, and a form opened since must be left alone.
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.'))
+      else onFailedLate(user, reasonFrom(error))
+    },
   })
 
   function submit(event: FormEvent) {
