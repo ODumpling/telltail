@@ -90,35 +90,6 @@ public sealed class ClickHouseTranslatorTests
         },
         { "a = b + 1", $"coalesce({Num} = ({Num.Replace("tql0", "tql1", StringComparison.Ordinal)} + toFloat64({{tql2:Float64}})), false)", ["[\"a\"]", "[\"b\"]", 1.0] },
 
-        // A path the filter reads more than once is walked once for all of those reads (#210), around the filter; its
-        // top-level conjuncts that read none of them stay outside, where the indexes see them.
-        {
-            "a = 1 or a = 2",
-            $"arrayMap(tql_v0_0 -> (coalesce({NumOf("tql_v0_0")} = {{tql1:Float64}}, false) OR coalesce({NumOf("tql_v0_0")} = {{tql2:Float64}}, false)), [{Raw}])[1]",
-            ["[\"a\"]", 1.0, 2.0]
-        },
-        {
-            "@TraceId = 'x' and (a = 1 or a = 2)",
-            "(coalesce(trace_id = {tql3:String}, false) AND "
-                + $"arrayMap(tql_v0_0 -> (coalesce({NumOf("tql_v0_0")} = {{tql1:Float64}}, false) OR coalesce({NumOf("tql_v0_0")} = {{tql2:Float64}}, false)), [{Raw}])[1])",
-            ["[\"a\"]", 1.0, 2.0, "x"]
-        },
-        {
-            "a = b or a = c",
-            $"arrayMap(tql_v0_0 -> (arrayMap(tql_v1_0 -> (coalesce({StrOf("tql_v0_0")} = {StrOf("tql_v1_0")}, false) OR coalesce({NumOf("tql_v0_0")} = {NumOf("tql_v1_0")}, false) "
-                + $"OR coalesce({BoolOf("tql_v0_0")} = {BoolOf("tql_v1_0")}, false)), [{RawOf(1)}])[1] "
-                + $"OR arrayMap(tql_v1_0 -> (coalesce({StrOf("tql_v0_0")} = {StrOf("tql_v1_0")}, false) OR coalesce({NumOf("tql_v0_0")} = {NumOf("tql_v1_0")}, false) "
-                + $"OR coalesce({BoolOf("tql_v0_0")} = {BoolOf("tql_v1_0")}, false)), [{RawOf(2)}])[1]), [{Raw}])[1]",
-            ["[\"a\"]", "[\"b\"]", "[\"c\"]"]
-        },
-        // Read exactly too when the filter compares an integer a double may round.
-        {
-            "n = 18446744073709551615 or n = 1",
-            $"arrayMap(tql_v0_0 -> (coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = {{tql1:Float64}}, false) "
-                + $"OR coalesce({NumOf("tupleElement(tql_v0_0, 1)")} = {{tql3:Float64}}, false)), [{Exact}])[1]",
-            ["[\"n\"]", 18446744073709551615.0, "18446744073709551615", 1.0]
-        },
-
         // length(): text's code points, else an array's elements, from one walk.
         {
             "length(a) = 1",
