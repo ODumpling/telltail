@@ -84,14 +84,17 @@ internal static class CapShapes
 
     /// <summary>
     /// Both caps reached at once, for the most URL selected signals and a search's filter can take together as
-    /// ClickHouse's driver sends them: the filter a <c>like</c> of backslashes at the length limit (not, so it matches),
-    /// and signals in one group (ORed): <c>@Level = 'Error'</c>, comparisons dense in terms up to 1,000 short of the
+    /// ClickHouse's driver sends them: the filter a <c>like</c> of backslashes at the length limit (not, so it matches)
+    /// beside a computed field whose definition is another (<see cref="PackedFields"/>), referenced as often as the
+    /// expansion limit lets (four times), and signals in one group (ORed): <c>@Level = 'Error'</c>, comparisons dense in terms up to 1,000 short of the
     /// term cap, then as many of each of <see cref="LongValues"/> in turn as the caps let run, up to
     /// <see cref="Signal.MaxSelected"/>. The search matches the error events.
     /// </summary>
     public static (IReadOnlyList<Signal> Signals, Predicate Filter) Packed()
     {
-        var own = TqlParser.Parse($"not ({Backslashes(TqlParser.MaxLength - "not ()".Length)})");
+        const string start = "$bs + $bs + $bs + $bs = 0 and not ()";
+        var own = TqlParser.Parse(
+            $"$bs + $bs + $bs + $bs = 0 and not ({Backslashes(TqlParser.MaxLength - start.Length)})", computed: PackedFields);
         var signals = new List<Signal> { Grouped(1, "@Level = 'Error'") };
         var dense = SignalFilterTests.UpToTheLimit(i => $"a{i} = {i}", Signal.MaxFilterLength);
         while (SignalFilter.Combine([.. signals, Grouped(signals.Count + 1, dense)], own) is { TooLarge: false, Filter: { } next }
@@ -112,6 +115,15 @@ internal static class CapShapes
 
         return (signals, own);
     }
+
+    /// <summary>
+    /// The computed field <see cref="Packed"/>'s filter uses: 1 for a message like a pattern of backslashes, else 0, its
+    /// definition at the length limit (<see cref="ComputedFields.MaxDefinitionLength"/>; four references to it are as many
+    /// as a query may expand, <see cref="ComputedFields.MaxExpansion"/>).
+    /// </summary>
+    public static readonly ComputedFields PackedFields = new([
+        ("bs", $"if {Backslashes(ComputedFields.MaxDefinitionLength - "if  then 1 else 0".Length)} then 1 else 0"),
+    ]);
 
     private static Signal Grouped(int id, string filter) => new() { Id = id, Title = $"Packed {id}", Filter = filter, Group = "Packed" };
 

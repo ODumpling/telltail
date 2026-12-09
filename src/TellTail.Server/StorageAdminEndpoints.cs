@@ -126,7 +126,8 @@ public static class StorageAdminEndpoints
             // on their filters' text with the computed field definitions they use written out, and on their terms, as for
             // signals selected together: SignalFilter.MaxCombinedSize), which keep the query within the size a store takes,
             // are skipped, and past what their values take as sent to a store (SignalFilter.MaxSignalValues, as for signals
-            // selected together; the text cap leaves it unreached by every shape measured, SignalFilterTests).
+            // selected together; the text cap leaves it unreached by every shape measured, SignalFilterTests). That is
+            // measured last, by a walk's bound, translating a filter only when the bound passes what is left.
             var computed = await signals.ComputedFieldsAsync(cancellationToken);
             var counted = new List<Signal>();
             var filters = new List<Predicate>();
@@ -146,9 +147,15 @@ public static class StorageAdminEndpoints
 
                 var length = signal.Filter.Length + computed.Expansion(signal.Filter);
                 var size = filter.Size();
-                var sent = SignalFilter.ValuesLength(filter);
                 if (filters.Count == EventUsageQuery.MaxFilters || text + length > EventUsageQuery.MaxFilterText
-                    || terms + size > SignalFilter.MaxCombinedSize || values + sent > SignalFilter.MaxSignalValues)
+                    || terms + size > SignalFilter.MaxCombinedSize)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var sent = SignalFilter.ValuesLength(filter, SignalFilter.MaxSignalValues - values);
+                if (values + sent > SignalFilter.MaxSignalValues)
                 {
                     skipped++;
                     continue;

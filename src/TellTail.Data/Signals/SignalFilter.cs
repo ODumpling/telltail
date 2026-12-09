@@ -34,17 +34,18 @@ public static class SignalFilter
     /// to a store (<see cref="ValuesLength"/>); more is refused (<see cref="Combine"/>) like <see cref="MaxCombinedSize"/>.
     /// ClickHouse's driver sends them in the request URL, which ClickHouse refuses over 1 MiB (<c>http_max_uri_size</c>);
     /// see <see cref="ClickHouseDialect.UrlLength"/>. Measured as sent, the term cap adds nothing to it, and a search's
-    /// filter at the length limit adds at most about 50,000 more, so the most a search sends is about 570,000 characters
-    /// (SignalFilterTests): under three quarters of the limit. It fits fourteen signals at the length limit written in
-    /// three-byte characters, and any 50 of mostly ASCII text.
+    /// filter at the length limit, with computed field references that write out as much more as a query may expand
+    /// (<see cref="ComputedFields.MaxExpansion"/>), adds about 95,000 more, so the most a search sends is about 615,000
+    /// characters (SignalFilterTests, <c>CapShapes.Packed</c>): under three quarters of the limit. It fits fourteen signals at the length limit written in three-byte characters, and any 50
+    /// of mostly ASCII text.
     /// </summary>
     public const int MaxSignalValues = 512 * 1024;
 
     /// <summary>
-    /// Most characters signals and the filter or query they narrow may take as sent together (<see cref="ValuesLength"/>),
-    /// when the filter or query alone fits: an aggregate query's variables and ad-hoc filters can make it large on its own
-    /// (it then runs, or not, as it would without signals). Refused past it as signals that push it over, naming both
-    /// shares; under the 1 MiB ClickHouse takes, with room for the rest of the URL.
+    /// Most characters signals and the filter or query they narrow may take as sent together (<see cref="ValuesLength"/>):
+    /// an aggregate query's variables and ad-hoc filters can make it large on its own (its own values don't count toward
+    /// <see cref="MaxSignalValues"/>). Refused past it, naming the signals' share; under the 1 MiB ClickHouse takes, with
+    /// room for the rest of the URL.
     /// </summary>
     public const int MaxValues = 960 * 1024;
 
@@ -74,7 +75,7 @@ public static class SignalFilter
     /// The signals' combined filter with <paramref name="filter"/> ANDed on the end (just <paramref name="filter"/>
     /// if there are none, never refused for its size). Error = a stored filter no longer parses, or (<c>TooLarge</c>) the
     /// signals and <paramref name="filter"/> together are past <see cref="MaxCombinedSize"/>, the signals' values past
-    /// <see cref="MaxSignalValues"/>, or the signals take a filter that fits <see cref="MaxValues"/> past it. <paramref name="computed"/>:
+    /// <see cref="MaxSignalValues"/>, or theirs and <paramref name="filter"/>'s together past <see cref="MaxValues"/>. <paramref name="computed"/>:
     /// the computed fields the filters may use (none if null). <paramref name="query"/>: the aggregate query they narrow
     /// (ANDed before its own <c>where</c>), measured whole with them.
     /// </summary>
@@ -116,10 +117,17 @@ public static class SignalFilter
     /// <summary>
     /// How many characters <paramref name="node"/>'s bound values take as sent to a store: its parameters as translated for
     /// ClickHouse, in its request URL (<see cref="ClickHouseDialect.UrlLength"/>), which every value kind counts toward at
-    /// its written length. 0 if it doesn't translate (running it fails the same way).
+    /// its written length. 0 if it doesn't translate (running it fails the same way). With <paramref name="within"/>: at
+    /// least that, from a walk of its nodes (<see cref="ClickHouseDialect.UrlLengthBound"/>) while the walk's bound is
+    /// within it, translated only past it (a translation at the term cap takes tens of milliseconds and hundreds of MB).
     /// </summary>
-    public static long ValuesLength(TqlNode node)
+    public static long ValuesLength(TqlNode node, long? within = null)
     {
+        if (within is { } limit && ClickHouseDialect.UrlLengthBound(node) is var bound && bound <= limit)
+        {
+            return bound;
+        }
+
         try
         {
             return ClickHouseDialect.UrlLength(node switch
@@ -163,8 +171,8 @@ public static class SignalFilter
     /// <summary>
     /// Why the selected signals (<paramref name="signals"/>, their combined filter) and the filter or query they run in
     /// (<paramref name="what"/>), <paramref name="whole"/> together, can't run: more than <see cref="MaxCombinedSize"/>
-    /// nodes, the signals' values past <see cref="MaxSignalValues"/>, or the signals take a filter or query whose values
-    /// fit <see cref="MaxValues"/> past it. Null if they can.
+    /// nodes, the signals' values past <see cref="MaxSignalValues"/>, or all values past <see cref="MaxValues"/>. Null if
+    /// they can. The values are translated only when a walk's bound is past a cap (<see cref="ValuesLength"/>).
     /// </summary>
     private static string? TooLarge(TqlNode whole, Predicate signals, string what)
     {
@@ -176,7 +184,7 @@ public static class SignalFilter
                 $"The selected signals and the {what} are too large to run together: {size:N0} terms, at most {MaxCombinedSize:N0}. Select fewer signals, or shorten their filters or the {what}.");
         }
 
-        var theirs = ValuesLength(signals);
+        var theirs = ValuesLength(signals, MaxSignalValues);
         if (theirs > MaxSignalValues)
         {
             return string.Create(
@@ -184,13 +192,12 @@ public static class SignalFilter
                 $"The selected signals are too large to run together: their values take {Kilobytes(theirs):N0} KB as sent to the store, at most {MaxSignalValues / 1024:N0} KB. Select fewer signals, or shorten their filters.");
         }
 
-        // The filter or query alone: what the whole takes beyond the signals' share (their parameter names numbered on
-        // from its, a little longer).
-        var all = ValuesLength(whole);
-        return all > MaxValues && all - theirs <= MaxValues
+        // The signals' share in the message as sent (theirs may be the walk's bound).
+        var all = ValuesLength(whole, MaxValues);
+        return all > MaxValues
             ? string.Create(
                 CultureInfo.InvariantCulture,
-                $"The selected signals and the {what} are too large to run together: their values take {Kilobytes(all):N0} KB as sent to the store ({Kilobytes(theirs):N0} KB of it the signals'), at most {MaxValues / 1024:N0} KB. Select fewer signals, or shorten their filters or the {what}.")
+                $"The selected signals and the {what} are too large to run together: their values take {Kilobytes(all):N0} KB as sent to the store ({Kilobytes(ValuesLength(signals)):N0} KB of it the signals'), at most {MaxValues / 1024:N0} KB. Select fewer signals, or shorten their filters or the {what}.")
             : null;
     }
 

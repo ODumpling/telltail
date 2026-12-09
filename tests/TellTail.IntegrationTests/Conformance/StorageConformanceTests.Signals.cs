@@ -243,8 +243,10 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>
     /// The caps packed the worst way for a ClickHouse URL (<see cref="CapShapes.Packed"/>: a filter at the length limit
-    /// of backslashes in a <c>like</c>, and signals of lists of times, ids and numbers and of long text up to both caps)
-    /// run on the store, ClickHouse's real server included, and match what live tail matches: the error events at least (#206).
+    /// of backslashes in a <c>like</c> with computed field references that expand to as much more, and signals of lists
+    /// of times, ids and numbers and of long text up to both caps) run on the store, ClickHouse's real server included,
+    /// and match what live tail matches: the error events at least (#206). It runs on every backend, though at the term
+    /// cap: its terms are mostly values, cheap to run (unlike the heavy shapes, which only ClickHouse parses).
     /// </summary>
     [Fact]
     public async Task Signals_packed_to_both_caps_run_on_the_store()

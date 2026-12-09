@@ -372,20 +372,23 @@ public sealed class SignalTests : IAsyncDisposable
     }
 
     /// <summary>
-    /// A query whose variables bind long values (20 uses of 1,000 three-byte characters: about 180,000 characters as
-    /// sent) runs with a small signal as it runs alone: the query's own values don't count toward the signals' (#206).
+    /// A query whose variables and ad-hoc filters bind long values (32 uses of 1,000 backslashes in a LIKE pattern and 20
+    /// filters of 1,000 more: about 620,000 characters as sent, past the signals' own 512 KB) runs with a small signal as
+    /// it runs alone: the query's own values don't count toward the signals' cap, only toward the whole's (#206).
     /// </summary>
     [Fact]
     public async Task A_query_with_long_variables_runs_with_a_small_signal()
     {
         var editor = _server.CreateAuthenticatedClient();
         var errors = await CreateAsync(editor, "Errors", "@Level = 'Error'");
-        var query = "select count(*) where " + string.Join(" or ", Enumerable.Range(0, 20).Select(i => $"k{i} = {{{{v}}}}"));
-        var variables = new Dictionary<string, string[]> { ["v"] = [new string('界', 1000)] };
+        var query = "select count(*) where " + string.Join(" or ", Enumerable.Range(0, 32).Select(i => $"k{i} like {{{{v}}}}"));
+        var variables = new Dictionary<string, string[]> { ["v"] = [new string('\\', 1000)] };
+        var filters = Enumerable.Range(0, Server.QueryEndpoints.MaxFilters)
+            .Select(i => new { property = $"f{i}", @operator = "like", value = new string('\\', 1000) }).ToArray();
 
         foreach (var signals in new[] { Array.Empty<int>(), [errors.Id] })
         {
-            var response = await editor.PostAsJsonAsync("/api/query", new { query, variables, signals }, Ct);
+            var response = await editor.PostAsJsonAsync("/api/query", new { query, variables, filters, signals }, Ct);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal("[[0]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
         }

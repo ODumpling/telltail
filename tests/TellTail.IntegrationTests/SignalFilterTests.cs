@@ -221,7 +221,8 @@ public sealed class SignalFilterTests
     /// <summary>
     /// Each shape heaviest in values or terms, as the filter with as many signals of itself as the caps let run, takes at
     /// most three quarters of ClickHouse's 1 MiB URL as the store sends it (the driver's own request, caught before it
-    /// leaves), and <see cref="ClickHouseDialect.UrlLength"/> counts at least what that request carries. The text cap of
+    /// leaves), <see cref="ClickHouseDialect.UrlLength"/> counts at least what that request carries, and the walk's bound
+    /// (<see cref="ClickHouseDialect.UrlLengthBound"/>) at least what that counts. The text cap of
     /// a usage breakdown by signal (<see cref="EventUsageQuery.MaxFilterText"/> characters) keeps it under
     /// <see cref="SignalFilter.MaxSignalValues"/> at each shape's rate.
     /// </summary>
@@ -233,10 +234,12 @@ public sealed class SignalFilterTests
     {
         var (combined, signals) = CapShapes.AtTheCap(shape);
         var (url, sent, counted) = await ClickHouseRequestAsync(combined);
+        var bound = ClickHouseDialect.UrlLengthBound(combined);
         TestContext.Current.TestOutputHelper?.WriteLine(
-            $"{signals} signals, {combined.Size():N0} terms: URL {url:N0} characters, {sent:N0} of them values ({counted:N0} counted)");
+            $"{signals} signals, {combined.Size():N0} terms: URL {url:N0} characters, {sent:N0} of them values ({counted:N0} counted, {bound:N0} bound)");
         Assert.True(url <= HttpMaxUriSize * 3 / 4, $"{signals} signals and the filter: URL {url:N0} characters");
         Assert.InRange(counted, sent, sent * 5 / 4 + 1000);
+        Assert.True(bound >= counted, $"bound {bound:N0}, counted {counted:N0}");
 
         var rate = (double)SignalFilter.ValuesLength(TqlParser.Parse(shape, computed: CapShapes.Fields)) / shape.Length;
         Assert.True(rate * EventUsageQuery.MaxFilterText <= SignalFilter.MaxSignalValues, $"{rate:F1} characters sent a character of TQL");
@@ -244,8 +247,9 @@ public sealed class SignalFilterTests
 
     /// <summary>
     /// The caps packed the worst way for a ClickHouse URL (<see cref="CapShapes.Packed"/>: a search's filter at the
-    /// length limit of backslashes in a <c>like</c>, then signals of lists of times, ids and numbers and of long text up to
-    /// both caps) take at most three quarters of the 1 MiB URL ClickHouse takes.
+    /// length limit of backslashes in a <c>like</c> and a computed field's definition of more, then signals of lists of
+    /// times, ids and numbers and of long text up to both caps) take at most three quarters of the 1 MiB URL ClickHouse
+    /// takes, and the walk's bound counts at least what is sent.
     /// </summary>
     [Fact]
     public async Task Both_caps_reached_at_once_fit_in_a_ClickHouse_request_url()
@@ -261,6 +265,84 @@ public sealed class SignalFilterTests
             $"{signals.Count} signals, {combined.Size():N0} terms, signals' values {theirs:N0}: URL {url:N0} characters, {sent:N0} of them values ({counted:N0} counted)");
         Assert.True(url <= HttpMaxUriSize * 3 / 4, $"URL {url:N0} characters");
         Assert.True(counted >= sent, $"{counted:N0} counted, {sent:N0} sent");
+        Assert.True(ClickHouseDialect.UrlLengthBound(combined) >= counted, $"bound {ClickHouseDialect.UrlLengthBound(combined):N0}, counted {counted:N0}");
+        Assert.True(ClickHouseDialect.UrlLengthBound(own) >= SignalFilter.ValuesLength(own));
+        Assert.InRange(SignalFilter.ValuesLength(own), 90_000, 100_000);
+    }
+
+    /// <summary>
+    /// The walk's bound (<see cref="ClickHouseDialect.UrlLengthBound"/>) is at least <see cref="ClickHouseDialect.UrlLength"/>
+    /// of what the translation binds, and that at least what the driver sends, for each kind of value at its longest as
+    /// sent: text of each character class (quotes, newline, tab, underscore, backslash, CJK, emoji) as a value, a LIKE
+    /// pattern, a regular expression and a contains; paths and resource keys of such characters; integers beyond a double,
+    /// times, ids, booleans, levels, substrings; and an aggregate query's percentile and time bucket.
+    /// </summary>
+    [Theory]
+    [InlineData("@Message = 'it''s a\n\t_\\ 界 😀 %&+=#?'")]
+    [InlineData("@Message like '%_\\''%界😀'")]
+    [InlineData("@Message matches '^a.\\d+界😀[''_]'")]
+    [InlineData("'_\\''界😀'")]
+    [InlineData("@Message in ['a''b', '_\\', '界', '😀', null]")]
+    [InlineData("界.`it's`.`a\\\\b`.`<&>` = 'x'")]
+    [InlineData("@Resource.`界_'\\\\` = 'x' and @Resource.k in ['a', 'b']")]
+    [InlineData("a.b = 123456789012345678901234567890123456789 and c <= -9007199254740993")]
+    [InlineData("a > 1.5e300 and b = true and c != false and d = null")]
+    [InlineData("@Timestamp > '2026-12-03T10:11:12.1234567+05:00' and @Timestamp < now() - 1d")]
+    [InlineData("@Level >= 'Warning' and @Id = '3fa85f64-5717-4562-b3fc-2c963f66afa6' and @Id in ['3fa85f64-5717-4562-b3fc-2c963f66afa6']")]
+    [InlineData("substring(@Message, 3, 4) = 'ab' and length(a) > 2")]
+    [InlineData("a = b and a.b[*][?].c = 1 and has(界)")]
+    public async Task The_walks_bound_is_at_least_what_is_sent_for_each_kind_of_value(string filter)
+    {
+        var predicate = TqlParser.Parse(filter);
+        var (_, sent, counted) = await ClickHouseRequestAsync(predicate);
+        var bound = ClickHouseDialect.UrlLengthBound(predicate);
+        TestContext.Current.TestOutputHelper?.WriteLine($"sent {sent:N0}, counted {counted:N0}, bound {bound:N0}");
+        Assert.True(counted >= sent, $"{counted:N0} counted, {sent:N0} sent");
+        Assert.True(bound >= counted, $"bound {bound:N0}, counted {counted:N0}");
+    }
+
+    /// <summary>An aggregate query's own bound values, its percentile and time bucket among them, are within the bound.</summary>
+    [Fact]
+    public void The_walks_bound_counts_an_aggregate_querys_values()
+    {
+        var query = TqlParser.ParseAggregate(
+            "select percentile(Bytes, 99.9), count(*) where @Message like '_界\\' group by time(5m), 界.k having count(*) > 2 order by count(*) desc");
+        var counted = ClickHouseDialect.UrlLength(SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Parameters);
+        Assert.True(ClickHouseDialect.UrlLengthBound(query) >= counted, $"bound {ClickHouseDialect.UrlLengthBound(query):N0}, counted {counted:N0}");
+    }
+
+    /// <summary>
+    /// <see cref="ClickHouseDialect.UrlLength"/> counts an array as the driver writes it (each string quoted and escaped,
+    /// the brackets and commas percent-encoded), and refuses a type the translator never binds rather than guess.
+    /// </summary>
+    [Fact]
+    public async Task UrlLength_counts_arrays_as_sent_and_refuses_unknown_types()
+    {
+        string[] values = ["a'b", "_\\", "界", "😀 x"];
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("p0", values);
+        var url = await ClickHouseUrlAsync("SELECT {p0:Array(String)}", parameters);
+        var bare = await ClickHouseUrlAsync("SELECT 1", null);
+        Assert.Equal(url.Length - bare.Length, ClickHouseDialect.UrlLength([new SqlParameter("p0", values)]));
+
+        var numbers = new ClickHouseParameterCollection();
+        numbers.AddParameter("p0", new[] { 1.5, -2.0 });
+        var numbered = await ClickHouseUrlAsync("SELECT {p0:Array(Float64)}", numbers);
+        Assert.Equal(numbered.Length - bare.Length, ClickHouseDialect.UrlLength([new SqlParameter("p0", new[] { 1.5, -2.0 })]));
+
+        Assert.Throws<ArgumentException>(() => ClickHouseDialect.UrlLength([new SqlParameter("p0", new Uri("http://x"))]));
+    }
+
+    /// <summary>
+    /// A typical selection (the signals and a short filter, well under both caps) is measured by the walk alone: the
+    /// bound is what <see cref="SignalFilter.ValuesLength"/> returns within a cap, the translation never run.
+    /// </summary>
+    [Fact]
+    public void A_typical_selection_is_measured_without_translating()
+    {
+        var combined = SignalFilter.Combine([Api, Web, Error, Warning, Keep], TqlParser.Parse("@Message like '%timeout%'")).Filter!;
+        Assert.Equal(ClickHouseDialect.UrlLengthBound(combined), SignalFilter.ValuesLength(combined, SignalFilter.MaxSignalValues));
+        Assert.True(ClickHouseDialect.UrlLengthBound(combined) < SignalFilter.MaxSignalValues / 100);
     }
 
     /// <summary>
