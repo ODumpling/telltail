@@ -1,7 +1,9 @@
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
+import { detachRenderedRouters } from '@/test/rendered-routers'
+import { settleWithoutWindow } from '@/test/without-window'
 import type { Role, User } from '@/lib/api'
 
 type Handler = (init: RequestInit | undefined) => Response | Promise<Response>
@@ -43,6 +45,7 @@ const bob = user({ id: 'u2', userName: 'bob', role: 'Viewer' })
 const dave = user({ id: 'u4', userName: 'dave', role: 'Viewer' })
 
 type Actor = ReturnType<typeof userEvent.setup>
+type Settle = { resolve: (response: Response) => void; reject: (error: Error) => void }
 
 /** Opens `name`'s reset form unless it's open, and submits a new password. */
 async function setPassword(actor: Actor, name: string, password = 'another long password') {
@@ -370,18 +373,185 @@ describe('Settings > Users', () => {
     expect(within(reopened).getByRole('button', { name: 'Set password' })).toBeEnabled()
   })
 
-  it('clicking the open user’s reset button again keeps the form, what is typed and its save', async () => {
+  it('clicking the open user’s reset button again keeps the form, what is typed and its save in flight', async () => {
     const actor = userEvent.setup()
-    stubApi('Admin', { 'GET /api/users': () => Response.json([user({}), bob]) })
+    const answers: ((response: Response) => void)[] = []
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users/u2/password': () => new Promise<Response>((resolve) => answers.push(resolve)),
+    })
 
     renderApp('/settings/users')
     await actor.click(await screen.findByRole('button', { name: 'Reset password for bob' }))
     const form = screen.getByRole('form', { name: 'Reset password for bob' })
-    await actor.type(within(form).getByLabelText('New password for bob'), 'half typed')
+    await actor.type(within(form).getByLabelText('New password for bob'), 'a long enough password')
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    expect(screen.getByRole('form', { name: 'Reset password for bob' })).toBe(form)
+    expect(within(form).getByLabelText('New password for bob')).toHaveValue('a long enough password')
+
+    await actor.click(within(form).getByRole('button', { name: 'Set password' }))
+    await waitFor(() => expect(answers).toHaveLength(1))
+    // Submitting again (Enter can't: the button is disabled) sends nothing while the save runs.
+    fireEvent.submit(form)
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    expect(screen.getByRole('form', { name: 'Reset password for bob' })).toBe(form)
+    expect(within(form).getByRole('button', { name: 'Saving…' })).toBeDisabled()
+    expect(answers).toHaveLength(1)
+
+    answers[0](new Response(null, { status: 204 }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Password for bob changed')
+    expect(screen.queryByRole('form', { name: 'Reset password for bob' })).not.toBeInTheDocument()
+  })
+
+  it('moves focus from a dismissed alert to the next one, else the previous one, else the heading', async () => {
+    const actor = userEvent.setup()
+    const answers: Record<string, (response: Response) => void> = {}
+    const hold = (key: string) => () => new Promise<Response>((resolve) => (answers[key] = resolve))
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob, dave]),
+      'POST /api/users/u2/password': hold('bob'),
+      'POST /api/users/u4/password': hold('dave'),
+      'POST /api/users': hold('carol'),
+    })
+    const refused = () => Response.json({ title: 'Refused' }, { status: 409 })
+
+    renderApp('/settings/users')
+    await setPassword(actor, 'bob')
+    await waitFor(() => expect(answers.bob).toBeDefined())
+    await setPassword(actor, 'dave')
+    await waitFor(() => expect(answers.dave).toBeDefined())
+    await addUser(actor, 'carol')
+    await waitFor(() => expect(answers.carol).toBeDefined())
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    answers.bob(refused())
+    expect(await screen.findByRole('alert')).toHaveTextContent('bob')
+    answers.dave(refused())
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2))
+    answers.carol(refused())
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(3))
+    const dismiss = (who: RegExp) => screen.getByRole('button', { name: 'Dismiss', description: who })
+
+    await actor.click(dismiss(/for dave/))
+    expect(dismiss(/add carol/)).toHaveFocus()
+    await actor.click(dismiss(/add carol/))
+    expect(dismiss(/for bob/)).toHaveFocus()
+    await actor.click(dismiss(/for bob/))
+    expect(screen.getByRole('heading', { name: 'Users' })).toHaveFocus()
+  })
+
+  it.each([
+    ['password reset', 'bob'],
+    ['add', 'carol'],
+  ] as const)('a later %s attempt that fails stays shown when an earlier attempt succeeds after it', async (kind, who) => {
+    const actor = userEvent.setup()
+    const answers: ((response: Response) => void)[] = []
+    const hold = () => new Promise<Response>((resolve) => answers.push(resolve))
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users/u2/password': hold,
+      'POST /api/users': hold,
+    })
+    const attempt = () => (kind === 'add' ? addUser(actor, 'carol') : setPassword(actor, 'bob'))
+
+    renderApp('/settings/users')
+    await attempt()
+    await waitFor(() => expect(answers).toHaveLength(1))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    await attempt()
+    await waitFor(() => expect(answers).toHaveLength(2))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+
+    answers[1](Response.json({ title: 'Refused' }, { status: 409 }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(who)
+    answers[0](kind === 'add' ? Response.json(user({ id: 'u3', userName: 'carol' }), { status: 201 }) : new Response(null, { status: 204 }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent(kind === 'add' ? 'Added carol' : 'Password for bob changed')
+    expect(screen.getByRole('alert')).toHaveTextContent(`${who}. Refused.`)
+  })
+
+  it.each([
+    ['carol', 'gone'],
+    ['dave', 'shown'],
+  ] as const)('an earlier failed add of Carol is moot once an add of %s succeeds: %s', async (second, outcome) => {
+    const actor = userEvent.setup()
+    const answers: ((response: Response) => void)[] = []
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users': () => new Promise<Response>((resolve) => answers.push(resolve)),
+    })
+
+    renderApp('/settings/users')
+    await addUser(actor, 'Carol')
+    await waitFor(() => expect(answers).toHaveLength(1))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    await addUser(actor, second)
+    await waitFor(() => expect(answers).toHaveLength(2))
     await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
 
-    expect(screen.getByRole('form', { name: 'Reset password for bob' })).toBe(form)
-    expect(within(form).getByLabelText('New password for bob')).toHaveValue('half typed')
+    answers[0](Response.json({ title: 'Refused' }, { status: 409 }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t add Carol. Refused.')
+    answers[1](Response.json(user({ id: 'u3', userName: second }), { status: 201 }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent(`Added ${second}`)
+    expect(screen.queryAllByRole('alert')).toHaveLength(outcome === 'gone' ? 0 : 1)
+  })
+
+  it.each([
+    ['reset', 'switches to another form', 'Couldn’t change the password for bob. Too weak.'],
+    ['add', 'switches to another form', 'Couldn’t add carol. Too weak.'],
+    ['reset', 'cancels', null],
+    ['reset', 'submits again, then switches', null],
+  ] as const)('an error shown in the %s form when the admin %s', async (kind, then, message) => {
+    const actor = userEvent.setup()
+    let calls = 0
+    // The first request is refused; a second one stays in flight.
+    const respond = () =>
+      ++calls === 1
+        ? Response.json({ title: 'One or more validation errors occurred.', errors: { password: ['Too weak.'] } }, { status: 400 })
+        : new Promise<Response>(() => {})
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users/u2/password': respond,
+      'POST /api/users': respond,
+    })
+    const name = kind === 'add' ? 'Add user' : 'Reset password for bob'
+
+    renderApp('/settings/users')
+    await (kind === 'add' ? addUser(actor, 'carol') : setPassword(actor, 'bob'))
+    const form = screen.getByRole('form', { name })
+    expect(await within(form).findByText('Too weak.')).toBeInTheDocument()
+    if (then === 'cancels') await actor.click(within(form).getByRole('button', { name: 'Cancel' }))
+    if (then === 'submits again, then switches') await actor.click(within(form).getByRole('button', { name: 'Set password' }))
+    if (then !== 'cancels') await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+
+    expect(screen.queryByRole('form', { name })).not.toBeInTheDocument()
+    expect(screen.queryAllByRole('alert').map((alert) => alert.textContent)).toEqual(message ? [message] : [])
+  })
+
+  it.each([
+    ['a password reset that succeeds', 'reset', (answer: Settle) => answer.resolve(new Response(null, { status: 204 })), 'success'],
+    ['a password reset that fails', 'reset', (answer: Settle) => answer.reject(new TypeError('Failed to fetch')), 'error'],
+    ['an add that fails', 'add', (answer: Settle) => answer.reject(new TypeError('Failed to fetch')), 'error'],
+  ] as const)('%s after the page is gone changes nothing on it', async (_, kind, settle, status) => {
+    const actor = userEvent.setup()
+    let answer!: Settle
+    const hold = () => new Promise<Response>((resolve, reject) => (answer = { resolve, reject }))
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users/u2/password': hold,
+      'POST /api/users': hold,
+    })
+
+    const { unmount, queryClient } = renderApp('/settings/users')
+    await (kind === 'add' ? addUser(actor, 'carol') : setPassword(actor, 'bob'))
+    await waitFor(() => expect(answer).toBeDefined())
+    // Away from the page, then the request settles after the test's teardown (no `window`).
+    unmount()
+    detachRenderedRouters()
+
+    expect(await settleWithoutWindow(() => settle(answer))).toEqual([])
+    // A success whose callback threw would have run onError and ended as an error.
+    expect(queryClient.getMutationCache().getAll().at(-1)?.state.status).toBe(status)
   })
 
   it('shows each late failure with a late success between, keeps them when a form opens and dismisses each alone', async () => {
@@ -445,7 +615,7 @@ describe('Settings > Users', () => {
       () => new Response(null, { status: 204 }),
     ]
 
-    renderApp('/settings/users')
+    const { queryClient } = renderApp('/settings/users')
     await setPassword(actor, 'bob', 'a first long password')
     await waitFor(() => expect(answers).toHaveLength(1))
     await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
@@ -454,15 +624,16 @@ describe('Settings > Users', () => {
 
     answers[order[0]](outcomes[order[0]]())
     expect(await screen.findByRole(firstRole)).toHaveTextContent(firstText)
-    const last = outcomes[order[1]]()
-    answers[order[1]](last)
-    // Let the last request settle fully: a moot failure shows nothing to wait for.
-    await waitFor(() => expect(last.bodyUsed || order[1] === 1).toBe(true))
-    await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+    // The earlier failure's Dismiss button has focus when the later success removes it: focus goes to the heading.
+    screen.queryByRole('button', { name: 'Dismiss' })?.focus()
+    answers[order[1]](outcomes[order[1]]())
+    // Both saves settled: a moot failure shows nothing to wait for.
+    expect(await screen.findByRole('status')).toHaveTextContent('Password for bob changed')
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0))
 
-    expect(screen.getByRole('status')).toHaveTextContent('Password for bob changed')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByRole('form', { name: 'Reset password for bob' })).not.toBeInTheDocument()
+    expect(firstRole === 'alert' ? screen.getByRole('heading', { name: 'Users' }) : document.body).toHaveFocus()
   })
 
   it.each([

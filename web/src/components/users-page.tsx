@@ -49,51 +49,96 @@ function reasonFrom(error: Error): string {
  */
 type Opening = { id: number; kind: 'add' } | { id: number; kind: 'reset'; user: User }
 
-/** A request that failed after its form closed. `subject` is what it tried to change; `opening` orders attempts. */
-type Failure = { id: number; subject: string; opening: number; message: string }
+/** What a failed request tried to change (`subject`, the same for every attempt at it) and what the page says. */
+type Report = { subject: string; message: string }
+
+/** A request that failed after its form closed. `opening` orders attempts at the same subject. */
+type Failure = Report & { id: number; opening: number }
+
+const resetFailed = (user: User, reason: string): Report => ({
+  subject: `reset:${user.id}`,
+  message: `Couldn’t change the password for ${user.userName}. ${reason}`,
+})
+// The server compares user names case-insensitively (upper-invariant normalisation).
+const addSubject = (requested: string) => `add:${requested.toUpperCase()}`
+const addFailed = (requested: string, reason: string): Report => ({
+  subject: addSubject(requested),
+  message: `Couldn’t add ${requested}. ${reason}`,
+})
 
 export function UsersPage() {
   const { data, isPending, isError } = useQuery(usersQuery)
   const { data: auth } = useQuery(authStateQuery)
   const id = useId()
   const mounted = useMounted()
-  const ids = useRef(0)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const openingIds = useRef(0)
+  const failureIds = useRef(0)
   const [opening, setOpening] = useState<Opening | null>(null)
   // The opening shown, set with the state but synchronously: a request settling before the re-render still sees it.
   const current = useRef<Opening | null>(null)
+  // The server error the open form shows: if another form replaces it unseen, the page keeps saying it.
+  const shownError = useRef<(Report & { from: Opening }) | null>(null)
   const [tokensOf, setTokensOf] = useState<User | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [failures, setFailures] = useState<Failure[]>([])
+  // The failures shown, set with the state but synchronously, like `current`.
+  const failuresNow = useRef<Failure[]>([])
   // Per subject, the latest opening whose request succeeded: an earlier attempt failing after it is moot.
-  const succeeded = useRef(new Map<string, number>())
+  const [succeeded] = useState(() => new Map<string, number>())
 
   const show = (next: Opening | null) => {
     current.current = next
+    shownError.current = null
     setOpening(next)
   }
-  const open = (next: { kind: 'add' } | { kind: 'reset'; user: User }) => {
-    setNotice(null)
-    show({ ...next, id: ++ids.current })
+  const dismissId = (failure: Failure) => `${id}-dismiss-${failure.id}`
+  const showFailures = (next: Failure[]) => {
+    const before = failuresNow.current
+    failuresNow.current = next
+    setFailures(next)
+    // A removed alert whose Dismiss button had focus hands it on: to the next alert's, else the previous one's, else
+    // the heading. They stay mounted, so they can take focus now.
+    const index = before.findIndex((failure) => document.getElementById(dismissId(failure)) === document.activeElement)
+    if (index < 0 || next.includes(before[index])) return
+    const target =
+      before.slice(index + 1).find((failure) => next.includes(failure)) ??
+      before
+        .slice(0, index)
+        .reverse()
+        .find((failure) => next.includes(failure))
+    ;(target ? document.getElementById(dismissId(target)) : heading.current)?.focus()
   }
   // Request callbacks can run after this page is gone (navigation away): they then change nothing.
   const stillOpen = (from: Opening) => mounted() && current.current === from
+  const fail = (from: Opening, { subject, message }: Report) => {
+    if (!mounted() || (succeeded.get(subject) ?? 0) > from.id) return
+    const failure = { id: ++failureIds.current, subject, opening: from.id, message }
+    showFailures([...failuresNow.current, failure])
+  }
   const succeed = (from: Opening, subject: string, message: string) => {
     if (!mounted()) return
-    succeeded.current.set(subject, Math.max(from.id, succeeded.current.get(subject) ?? 0))
+    succeeded.set(subject, Math.max(from.id, succeeded.get(subject) ?? 0))
     if (current.current === from) show(null)
-    setFailures((shown) => shown.filter((failure) => failure.subject !== subject || failure.opening > from.id))
+    // A later attempt's failure still stands.
+    showFailures(failuresNow.current.filter((failure) => failure.subject !== subject || failure.opening > from.id))
     setNotice(message)
   }
-  const fail = (from: Opening, subject: string, message: string) => {
-    if (!mounted() || (succeeded.current.get(subject) ?? 0) > from.id) return
-    setFailures((shown) => [...shown, { id: ++ids.current, subject, opening: from.id, message }])
+  const open = (next: { kind: 'add' } | { kind: 'reset'; user: User }) => {
+    const left = shownError.current
+    if (left && left.from === current.current) fail(left.from, left)
+    setNotice(null)
+    show({ ...next, id: ++openingIds.current })
+  }
+  const errorShown = (from: Opening, report: Report | null) => {
+    if (stillOpen(from)) shownError.current = report && { ...report, from }
   }
 
   return (
     <section aria-labelledby="users-heading" className="flex flex-col gap-4">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 id="users-heading" className="text-lg font-semibold tracking-tight">
+          <h2 id="users-heading" ref={heading} tabIndex={-1} className="text-lg font-semibold tracking-tight outline-none">
             Users
           </h2>
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">
@@ -121,10 +166,12 @@ export function UsersPage() {
             {failure.message}
           </p>
           <Button
+            id={dismissId(failure)}
+            type="button"
             variant="ghost"
             size="xs"
             aria-describedby={`${id}-failure-${failure.id}`}
-            onClick={() => setFailures((shown) => shown.filter((other) => other !== failure))}
+            onClick={() => showFailures(failuresNow.current.filter((other) => other.id !== failure.id))}
           >
             Dismiss
           </Button>
@@ -137,9 +184,10 @@ export function UsersPage() {
           stillOpen={() => stillOpen(opening)}
           onCancel={() => show(null)}
           onCreated={(user, requested) =>
-            succeed(opening, `add:${requested}`, `Added ${user.userName}. Share the password with them securely.`)
+            succeed(opening, addSubject(requested), `Added ${user.userName}. Share the password with them securely.`)
           }
-          onFailedLate={(requested, reason) => fail(opening, `add:${requested}`, `Couldn’t add ${requested}. ${reason}`)}
+          onFailedLate={(requested, reason) => fail(opening, addFailed(requested, reason))}
+          onErrorShown={(requested, reason) => errorShown(opening, reason === null ? null : addFailed(requested, reason))}
         />
       )}
 
@@ -156,9 +204,8 @@ export function UsersPage() {
               `Password for ${opening.user.userName} changed. They were signed out everywhere.`,
             )
           }
-          onFailedLate={(reason) =>
-            fail(opening, `reset:${opening.user.id}`, `Couldn’t change the password for ${opening.user.userName}. ${reason}`)
-          }
+          onFailedLate={(reason) => fail(opening, resetFailed(opening.user, reason))}
+          onErrorShown={(reason) => errorShown(opening, reason === null ? null : resetFailed(opening.user, reason))}
         />
       )}
 
@@ -242,6 +289,7 @@ function CreateUserForm({
   onCancel,
   onCreated,
   onFailedLate,
+  onErrorShown,
 }: {
   /** Whether this form's opening is still the one shown (another form may have opened while a request ran). */
   stillOpen: () => boolean
@@ -250,6 +298,8 @@ function CreateUserForm({
   onCreated: (user: User, requested: string) => void
   /** The add failed after this form closed, so the page says why. */
   onFailedLate: (requested: string, reason: string) => void
+  /** The server error this form now shows (`null`: none), which the page keeps saying if another form replaces it. */
+  onErrorShown: (requested: string, reason: string | null) => void
 }) {
   const queryClient = useQueryClient()
   const id = useId()
@@ -266,13 +316,16 @@ function CreateUserForm({
     },
     // An open form shows why in its fields. A closed one can't, and a form opened since must be left alone.
     onError: (error, request) => {
-      if (stillOpen()) setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.'))
-      else onFailedLate(request.userName, reasonFrom(error))
+      if (!stillOpen()) return onFailedLate(request.userName, reasonFrom(error))
+      setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.'))
+      onErrorShown(request.userName, reasonFrom(error))
     },
   })
 
   function submit(event: FormEvent) {
     event.preventDefault()
+    if (create.isPending) return
+    onErrorShown(userName.trim(), null)
     const next: Record<string, string> = {}
     if (!userName.trim()) next.userName = 'Enter a user name.'
     if (password.length < 12) next.password = 'Use at least 12 characters.'
@@ -368,6 +421,7 @@ function ResetPasswordForm({
   onCancel,
   onDone,
   onFailedLate,
+  onErrorShown,
 }: {
   user: User
   /** Whether this form's opening is still the one shown (another form may have opened while the save ran). */
@@ -377,6 +431,8 @@ function ResetPasswordForm({
   onDone: () => void
   /** The reset failed after this form closed, so the page says why. */
   onFailedLate: (reason: string) => void
+  /** The server error this form now shows (`null`: none), which the page keeps saying if another form replaces it. */
+  onErrorShown: (reason: string | null) => void
 }) {
   const id = useId()
   const [password, setPassword] = useState('')
@@ -386,13 +442,16 @@ function ResetPasswordForm({
     onSuccess: () => onDone(),
     // An open form shows why under its field. A closed one can't, and a form opened since must be left alone.
     onError: (error) => {
-      if (stillOpen()) setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.'))
-      else onFailedLate(reasonFrom(error))
+      if (!stillOpen()) return onFailedLate(reasonFrom(error))
+      setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.'))
+      onErrorShown(reasonFrom(error))
     },
   })
 
   function submit(event: FormEvent) {
     event.preventDefault()
+    if (reset.isPending) return
+    onErrorShown(null)
     if (password.length < 12) return setErrors({ password: 'Use at least 12 characters.' })
     setErrors({})
     reset.mutate()
