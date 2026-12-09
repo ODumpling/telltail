@@ -31,6 +31,8 @@ Requests and errors are counts in the range (an error is a span with status `Err
 
 Calls that start just before the range are still attributed to their caller, and a call at the end of the range is still matched with a child that starts just after it: parents and children are looked up 5 minutes either side of the range. A span sent more than once counts once, as its first stored copy among the copies starting in that lookup window. A span that names itself as its parent counts as one without a parent.
 
+On ClickHouse, the map is read in one pass over the lookup window's spans, without a join. Its aggregations and the sort under its window spill to disk past 512 MiB, whatever memory the server has free, rather than holding every span of a large window in memory. The sort's 512 MiB is shared among the query's threads, so each thread's part of the sort spills at its share.
+
 ## The map
 
 Services are laid out left to right by call depth: callers to the left of what they call. Hover a node or edge to highlight it; click it to see its requests, rate, errors and latency, with links to the matching traces in the same time range:

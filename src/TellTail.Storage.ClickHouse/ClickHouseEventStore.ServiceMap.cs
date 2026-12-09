@@ -16,7 +16,8 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// Past this many bytes, the service map's aggregations and its window's sort spill to disk rather than
-    /// hold every span of the window in memory. Settable so tests run the spilling paths on a few spans.
+    /// hold every span of the window in memory (the sort's limit is shared across its streams, and it spills whatever
+    /// the server's free memory). Settable so tests run the spilling paths on a few spans.
     /// </summary>
     internal long ServiceMapSpillBytes { get; set; } = 512L * 1024 * 1024;
 
@@ -25,6 +26,26 @@ public sealed partial class ClickHouseEventStore
     /// spills only a two-level aggregation, which a few spans never become, so the spill settings alone don't spill them.
     /// </summary>
     internal bool ForceTwoLevelAggregation { get; set; }
+
+    // Whether the server has max_bytes_ratio_before_external_sort (ClickHouse 24.12 and later; an older one rejects a
+    // setting it doesn't know): 0 not read yet, 1 it has, 2 it hasn't. Read once; two first reads at once both read it.
+    private int _sortRatioSetting;
+
+    private async Task<bool> HasSortRatioSettingAsync(CancellationToken cancellationToken)
+    {
+        var known = Volatile.Read(ref _sortRatioSetting);
+        if (known == 0)
+        {
+            var found = await ReadAsync(
+                "SELECT count() FROM system.settings WHERE name = 'max_bytes_ratio_before_external_sort'", null,
+                async reader => await reader.ReadAsync(cancellationToken) && Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture) > 0,
+                cancellationToken);
+            known = found ? 1 : 2;
+            Volatile.Write(ref _sortRatioSetting, known);
+        }
+
+        return known == 1;
+    }
 
     // The settings that make an aggregation two-level from its first key when ForceTwoLevelAggregation is set.
     private void AddTwoLevelAggregation(Dictionary<string, object> settings)
@@ -186,6 +207,11 @@ public sealed partial class ClickHouseEventStore
             LIMIT {{query.Limit + 1}} BY is_edge
             """;
 
+        // The window's sort spills once one of its streams holds more than its share of ServiceMapSpillBytes (the limit is
+        // divided across them). From ClickHouse 24.12 a sort also waits until the query uses a ratio of the server's
+        // memory (max_bytes_ratio_before_external_sort, 0.5 from 25.1), which on a large server can come after
+        // max_memory_usage: 0 turns that wait off, so the byte limit alone decides, as before 24.12. (An aggregation
+        // spills at the lower of its byte limit and that ratio's, so it needs no such setting.)
         var settings = new Dictionary<string, object>
         {
             ["max_bytes_before_external_group_by"] = ServiceMapSpillBytes,
@@ -198,6 +224,11 @@ public sealed partial class ClickHouseEventStore
             ["compile_aggregate_expressions"] = 0,
             ["compile_sort_description"] = 0,
         };
+        if (await HasSortRatioSettingAsync(cancellationToken))
+        {
+            settings["max_bytes_ratio_before_external_sort"] = 0;
+        }
+
         AddTwoLevelAggregation(settings);
         return await ReadAsync(sql, parameters, async reader =>
         {
