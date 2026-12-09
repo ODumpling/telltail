@@ -523,15 +523,14 @@ describe('Settings > Users', () => {
     const form = screen.getByRole('form', { name })
     expect(await within(form).findByText('Too weak.')).toBeInTheDocument()
     if (then === 'cancels, then opens another form') await actor.click(within(form).getByRole('button', { name: 'Cancel' }))
-    if (then === 'submits again, then switches') {
-      await actor.click(within(form).getByRole('button', { name: kind === 'add' ? 'Add user' : 'Set password' }))
-      await waitFor(() => expect(calls).toBe(2))
-      // Submitting while that request runs (Enter can't: the button is disabled) sends nothing.
-      fireEvent.submit(form)
-    }
+    const again = then === 'submits again, then switches'
+    if (again) await actor.click(within(form).getByRole('button', { name: kind === 'add' ? 'Add user' : 'Set password' }))
+    await waitFor(() => expect(calls).toBe(again ? 2 : 1))
+    // Submitting while that request runs (Enter can't: the button is disabled) sends nothing.
+    if (again) fireEvent.submit(form)
     await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
 
-    expect(calls).toBe(then === 'submits again, then switches' ? 2 : 1)
+    expect(calls).toBe(again ? 2 : 1)
     expect(screen.queryByRole('form', { name })).not.toBeInTheDocument()
     expect(screen.queryAllByRole('alert').map((alert) => alert.textContent)).toEqual(message ? [message] : [])
   })
