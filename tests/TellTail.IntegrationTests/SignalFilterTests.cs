@@ -97,7 +97,7 @@ public sealed class SignalFilterTests
             .Select(n => Signal(n, $"Signal {n}", UpToTheLimit(i => $"s{n}_{i} = {i}", SignalLimits.MaxFilterLength), null))
             .ToList();
         var fit = 0;
-        while (SignalFilter.Combine(atTheLimit.Take(fit + 1), null) is { TooLarge: false, Error: null })
+        while (fit < atTheLimit.Count && SignalFilter.Combine(atTheLimit.Take(fit + 1), null) is { TooLarge: false, Error: null })
         {
             fit++;
         }
@@ -156,7 +156,8 @@ public sealed class SignalFilterTests
         var atTheLimit = UpToTheLimit(i => $"s{i} = {i}", SignalLimits.MaxFilterLength);
         var signals = new List<Signal>();
         AggregateQuery narrowed = query;
-        while (SignalFilter.Narrow([.. signals, Signal(signals.Count + 1, "Large", atTheLimit, null)], query, CapShapes.Fields) is { Query: { } next })
+        while (signals.Count < SignalLimits.MaxSelected
+            && SignalFilter.Narrow([.. signals, Signal(signals.Count + 1, "Large", atTheLimit, null)], query, CapShapes.Fields) is { Query: { } next })
         {
             signals.Add(Signal(signals.Count + 1, "Large", atTheLimit, null));
             narrowed = next;
@@ -192,21 +193,24 @@ public sealed class SignalFilterTests
     [Fact]
     public async Task Signals_whose_values_are_past_the_cap_are_refused_saying_what_to_do()
     {
-        var text = CapShapes.LongValues(SignalLimits.MaxFilterLength).First();
-        var signals = Enumerable.Range(1, SignalLimits.MaxSelected).Select(n => Signal(n, $"Signal {n}", text, null)).ToList();
+        // Each its own text (a value two signals share is sent once, #210): a number, then three-byte characters.
+        var signals = Enumerable.Range(1, SignalLimits.MaxSelected)
+            .Select(n => Signal(n, $"Signal {n}", $"@Message = '{n:D2}{new string('界', SignalLimits.MaxFilterLength - "@Message = '00'".Length)}'", null))
+            .ToList();
+        var text = signals[0].Filter;
         var fit = 0;
-        while (SignalFilter.Combine(signals.Take(fit + 1), null) is { TooLarge: false, Error: null })
+        while (fit < signals.Count && SignalFilter.Combine(signals.Take(fit + 1), null) is { TooLarge: false, Error: null })
         {
             fit++;
         }
 
-        // Each is about 36,000 characters as sent (nine a character): fourteen fit.
+        // Each is about 36,700 characters as sent (nine a character): fourteen fit.
         Assert.Equal(14, fit);
         var (filter, error, tooLarge) = SignalFilter.Combine(signals.Take(fit + 1), null);
         Assert.Null(filter);
         Assert.True(tooLarge);
         var fits = SignalFilter.Combine(signals.Take(fit), null).Filter!;
-        var sent = SignalFilter.ValuesLength(new AndPredicate(fits, TqlParser.Parse(text), default));
+        var sent = SignalFilter.ValuesLength(new AndPredicate(fits, TqlParser.Parse(signals[fit].Filter), default));
         Assert.Equal(
             $"The selected signals are too large to run together: their values take {(sent + 1023) / 1024} KB as sent to the store, at most 512 KB. "
             + "Select fewer signals, or shorten their filters.",
@@ -256,7 +260,7 @@ public sealed class SignalFilterTests
     {
         var (signals, own) = CapShapes.Packed();
         var combined = SignalFilter.Combine(signals, own).Filter!;
-        Assert.InRange(combined.Size(), SignalFilter.MaxCombinedSize * 9 / 10, SignalFilter.MaxCombinedSize);
+        Assert.True(combined.Size() >= SignalFilter.MaxCombinedSize * 9 / 10 && combined.Size() <= SignalFilter.MaxCombinedSize, $"{signals.Count} signals, {combined.Size():N0} terms");
         var theirs = SignalFilter.ValuesLength(SignalFilter.Combine(signals, null).Filter!);
         Assert.InRange(theirs, SignalFilter.MaxSignalValues * 9 / 10, SignalFilter.MaxSignalValues);
 
@@ -267,7 +271,8 @@ public sealed class SignalFilterTests
         Assert.True(counted >= sent, $"{counted:N0} counted, {sent:N0} sent");
         Assert.True(ClickHouseDialect.UrlLengthBound(combined) >= counted, $"bound {ClickHouseDialect.UrlLengthBound(combined):N0}, counted {counted:N0}");
         Assert.True(ClickHouseDialect.UrlLengthBound(own) >= SignalFilter.ValuesLength(own));
-        Assert.InRange(SignalFilter.ValuesLength(own), 90_000, 100_000);
+        // The field's pattern, bound once for its four references (#210), and the filter's own.
+        Assert.InRange(SignalFilter.ValuesLength(own), 55_000, 65_000);
     }
 
     /// <summary>
@@ -353,13 +358,14 @@ public sealed class SignalFilterTests
     [Fact]
     public void A_query_large_on_its_own_is_refused_with_signals_only_when_they_push_it_over()
     {
-        // 32 uses of 1,000 backslashes and 20 ad-hoc filters of 1,000 more, in like patterns: about 630,000 characters.
-        var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = [new string('\\', QueryVariables.MaxValueLength)] });
-        var query = TqlParser.ParseAggregate(
-            "select count(*) where " + string.Join(" or ", Enumerable.Range(0, 32).Select(i => $"k{i} like {{{{v}}}}")), variables: variables);
+        // A variable of 32 values of 1,000 backslashes and 20 ad-hoc filters of 1,000 more, in like patterns: about 630,000
+        // characters. Each its own (after its number): a value that recurs is sent once (#210).
+        static string Pattern(int n) => n + new string('\\', QueryVariables.MaxValueLength - n.ToString(CultureInfo.InvariantCulture).Length);
+        var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = [.. Enumerable.Range(0, 32).Select(Pattern)] });
+        var query = TqlParser.ParseAggregate("select count(*) where k like {{v}}", variables: variables);
         foreach (var i in Enumerable.Range(0, Server.QueryEndpoints.MaxFilters))
         {
-            var condition = TqlParser.ParseFilterCondition($"f{i}", "like", new string('\\', QueryVariables.MaxValueLength));
+            var condition = TqlParser.ParseFilterCondition($"f{i}", "like", Pattern(100 + i));
             query = query with { Where = new AndPredicate(query.Where!, condition, default) };
         }
 
@@ -370,7 +376,7 @@ public sealed class SignalFilterTests
         Assert.NotNull(SignalFilter.Narrow([small], query).Query);
 
         // Signals within their own cap that take it past the whole's: refused, naming their share.
-        var large = Enumerable.Range(2, 10).Select(n => Signal(n, $"Long {n}", CapShapes.Backslashes(SignalLimits.MaxFilterLength), null)).ToList();
+        var large = Enumerable.Range(2, 10).Select(n => Signal(n, $"Long {n}", CapShapes.Backslashes(SignalLimits.MaxFilterLength, n), null)).ToList();
         var theirs = SignalFilter.ValuesLength(SignalFilter.Combine(large, null).Filter!);
         Assert.True(theirs <= SignalFilter.MaxSignalValues && own + theirs > SignalFilter.MaxValues, $"{own:N0} and {theirs:N0}");
         var (refused, error, tooLarge) = SignalFilter.Narrow(large, query);

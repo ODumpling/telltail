@@ -188,14 +188,14 @@ public sealed class AggregateTests
         {
             "select sum(a), avg(a), min(a), max(a)",
             "SELECT sum(N0) AS a0, avg(N1) AS a1, min(N2) AS a2, max(N3) AS a3 FROM events LIMIT $limit"
-                .Replace("N0", Num).Replace("N1", Num.Replace("tql0", "tql1")).Replace("N2", Num.Replace("tql0", "tql2")).Replace("N3", Num.Replace("tql0", "tql3")),
-            ["/a", "/a", "/a", "/a"]
+                .Replace("N0", Num).Replace("N1", Num).Replace("N2", Num).Replace("N3", Num),
+            ["/a"]
         },
         {
             "select count(UserId), count(distinct UserId), count(@Exception), count(distinct @Level)",
             $"SELECT count({JsonText("$tql0")}) AS a0, "
-            + $"count(DISTINCT {JsonText("$tql1")}) AS a1, count(exception) AS a2, count(DISTINCT level) AS a3 FROM events LIMIT $limit",
-            ["/UserId", "/UserId"]
+            + $"count(DISTINCT {JsonText("$tql0")}) AS a1, count(exception) AS a2, count(DISTINCT level) AS a3 FROM events LIMIT $limit",
+            ["/UserId"]
         },
         {
             "select count(*) group by @Level, @EventType",

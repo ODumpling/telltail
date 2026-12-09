@@ -965,12 +965,41 @@ public static partial class SqlTranslator
         /// <summary>Binds a value the caller supplies (not query text), returning its placeholder.</summary>
         public string BindValue(object value, SqlType type) => Bind(value, type);
 
+        // The placeholders of the values bound so far, by type and value (see SameValue).
+        private readonly Dictionary<(SqlType Type, object Value), string> _bound = [];
+
+        // A value is bound once and its placeholder placed wherever it recurs: a filter at the length limit repeats its
+        // values and paths hundreds of times (a = b or a = b or ...), and current ClickHouse releases (26.11, measured)
+        // refuse a request with 1000 query parameters or more (http_max_fields, read before the query's own settings,
+        // #210). A filter of 1000 different values or more still meets that limit (#327).
         private string Bind(object value, SqlType type)
         {
+            var same = SameValue(value);
+            if (same is not null && _bound.TryGetValue((type, same), out var bound))
+            {
+                return bound;
+            }
+
             var name = prefix + Parameters.Count;
             Parameters.Add(new SqlParameter(name, value));
-            return dialect.Parameter(name, type);
+            bound = dialect.Parameter(name, type);
+            if (same is not null)
+            {
+                _bound[(type, same)] = bound;
+            }
+
+            return bound;
         }
+
+        // What makes two values of a type the same value to bind: equal text, integers, booleans or ids; a double's
+        // bits (0 and -0 differ); a time's instant and offset. Null for any other value, which is never shared.
+        private static object? SameValue(object value) => value switch
+        {
+            string or bool or long or int or Guid => value,
+            double d => (typeof(double), BitConverter.DoubleToInt64Bits(d)),
+            DateTimeOffset t => (typeof(DateTimeOffset), t.UtcTicks, t.Offset),
+            _ => null,
+        };
 
         private static (object Value, SqlType Type) Value(Literal literal) => literal switch
         {

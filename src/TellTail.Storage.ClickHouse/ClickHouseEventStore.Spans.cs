@@ -3,6 +3,7 @@ using System.Text.Json;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
+using TellTail.Core.Events;
 using TellTail.Core.Traces;
 using TellTail.Query;
 using TellTail.Query.Sql;
@@ -28,6 +29,79 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// Settable so tests run the spilling paths on a few spans.
     /// </summary>
     internal long TraceSpillBytes { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>
+    /// From this many characters of filter SQL, a trace search's filter is heavy (#210): the query writes it once, for
+    /// each first copy, rather than also to pick the candidate traces (which are then every trace with a span in range),
+    /// and the search runs one at a time on each TellTail node. Analysing a filter that reads attributes hundreds of
+    /// times up to the length limit is most of such a search's time and memory, whatever the spans: written twice, the
+    /// heaviest (a % a % ... = b chains, 1.7 MB of SQL each) took up to 14.2 s and 1.8 GiB on ClickHouse 26.11, and over
+    /// the 30 s timeout on 25.8; once, 5.7 s and 0.9 GiB on 26.11. Filters up to the limit that read each path once
+    /// (aN = N, 257 KiB) are lighter, and keep the candidates' pruning; aN &gt; aN+1 (515.8 KiB) is past it. A filter
+    /// that reads its paths over and over (<see cref="RepeatedPathReads"/>) is heavy from
+    /// <see cref="HeavyRepeatedTraceFilterSql"/>.
+    /// </summary>
+    internal const int HeavyTraceFilterSql = 512 * 1024;
+
+    /// <summary>
+    /// From this many characters of SQL, a filter that reads its paths over and over (<see cref="RepeatedPathReads"/>)
+    /// is heavy: ClickHouse 25.8's new analyzer took several times as long per character of SQL on those as on the
+    /// others. Written twice on 25.8, 9 copies of a % a % ... = b (1,175 characters, 499 KiB) took 18.7 s, 5 copies
+    /// (277 KiB) 10.3 s, and a = N up to the limit (318 KiB) 5.1 s. Smaller ones, such as `http.route` = @Name up to
+    /// the limit (133 KiB, 1.7 s), keep the candidates' pruning.
+    /// </summary>
+    internal const int HeavyRepeatedTraceFilterSql = 256 * 1024;
+
+    /// <summary>
+    /// How many times, on average, a filter reads each of its paths (<see cref="TqlTree.PathReads"/>) for its searches to
+    /// count as reading them over and over (and so to be heavy from <see cref="HeavyRepeatedTraceFilterSql"/>).
+    /// </summary>
+    internal const int RepeatedPathReads = 8;
+
+    /// <summary>
+    /// A heavy filter that reads its paths over and over (<see cref="RepeatedPathReads"/>), and reads at most this many
+    /// different paths, also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>; before 26.9). On 25.8,
+    /// with the filter written once, the old analyzer was 3.7, 7.5 and over 4.4 times as fast as the new one on a = b,
+    /// a[*][?].b[*][?] = 1 and a % a % ... = b (2 to 5 paths, 585 to 992 reads a path), and turned the shapes this gate
+    /// made heavy from 5.1 to 18.7 s into 0.6 to 2.3 s. But its time grows with the different expressions a filter
+    /// repeats: a modulo chain over 17 paths (18 different chains) ran past 100 s on it, against 22.6 s on the new one,
+    /// and it was slower on filters that read most paths once or twice (a0 &gt; a1, a0 = 0, a0[?] = b0). Hence the
+    /// bound: the most paths of the shapes it was measured faster on (a[*][?].b[*][?]). The translator's SQL keeps to what
+    /// the old analyzer binds right (no lambda reuses the name of one it sits inside).
+    /// </summary>
+    internal const int OldAnalyzerPaths = 5;
+
+    /// <summary>
+    /// Whether a trace filter (<paramref name="filter"/>, <paramref name="sqlLength"/> characters of SQL) is heavy
+    /// (<see cref="HeavyTraceFilterSql"/>, <see cref="HeavyRepeatedTraceFilterSql"/>) and, if so, whether its search
+    /// asks for the old analyzer (<see cref="OldAnalyzerPaths"/>).
+    /// </summary>
+    internal static (bool Heavy, bool OldAnalyzer) TraceFilterWeight(TqlNode filter, int sqlLength)
+    {
+        var (reads, paths) = filter.PathReads();
+        var repeated = paths > 0 && reads >= RepeatedPathReads * paths;
+        var heavy = sqlLength >= HeavyTraceFilterSql || (sqlLength >= HeavyRepeatedTraceFilterSql && repeated);
+        return (heavy, heavy && repeated && paths <= OldAnalyzerPaths);
+    }
+
+    // MEMORY_LIMIT_EXCEEDED.
+    private const int MemoryLimitExceeded = 241;
+
+    // One heavy trace search at a time on this node (see HeavyTraceFilterSql). A search waits for its turn within its own
+    // timeout (Query:Timeout counts the wait), and one cancelled or timed out while it waits takes no turn. A search
+    // cancelled while it runs gives its turn up at once, though its query may run on in ClickHouse for a while: the kill
+    // is asynchronous, and ClickHouse checks for it between stages (analysing the filter is one), so the next heavy
+    // search can overlap the end of it.
+    private readonly SemaphoreSlim _heavyTraceSearches = new(1, 1);
+
+    /// <summary>Tests: 1 while no heavy trace search runs on this node, 0 while one does.</summary>
+    internal int HeavyTraceSearchesFree => _heavyTraceSearches.CurrentCount;
+
+    /// <summary>
+    /// Tests: called with each trace search query's id and settings as it is sent (more than one per search when the
+    /// server refuses a setting), to find it in system.query_log. Internal, and unset outside tests.
+    /// </summary>
+    internal Action<string, IReadOnlyDictionary<string, object>>? TraceSearchSent { get; set; }
 
     public async Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
     {
@@ -128,17 +202,33 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// a sort of every span of the candidate traces (every span in range without a filter), which, with the aggregation
     /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
     /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
-    /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The query is
-    /// killed on cancel.
+    /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The filter
+    /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="TraceFilterWeight"/>)
+    /// only for each first copy, the candidates being every trace with a span in range, and it waits for the node's
+    /// heavy search before it to end (#210). Over a range dense with spans, a heavy filter that finds few traces then
+    /// sorts and summarizes every trace in range, as a search without a filter does, and tests the filter on each first
+    /// copy, as the candidates' query of a light one tests it on each span in range: a = b up to the length limit took
+    /// 12.4 s over 20,002 spans on ClickHouse 25.8, 9.8 s of it testing them, against 1.8 s over two spans and 34 ms for
+    /// the same range without a filter. The query is killed on cancel.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(search.From, search.To, parameters, "start");
+        // The candidates' conditions: the filter's too, unless it is heavy (then the range's alone).
+        var candidates = conditions.ToList();
+        var heavy = false;
+        var oldAnalyzer = false;
         if (search.Filter is not null)
         {
             var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans, now: search.Now);
             conditions.Add(tql.Sql);
+            (heavy, oldAnalyzer) = TraceFilterWeight(search.Filter, tql.Sql.Length);
+            if (!heavy)
+            {
+                candidates.Add(tql.Sql);
+            }
+
             AddParameters(parameters, tql.Parameters);
         }
 
@@ -165,7 +255,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                 FROM spans
                 WHERE trace_id IN (
                     SELECT DISTINCT trace_id FROM spans
-                    {{(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}}
+                    {{(candidates.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidates))}}
                 )
                 ORDER BY trace_id, span_id, {{FirstCopyOrder}}
                 LIMIT 1 BY trace_id, span_id
@@ -184,24 +274,47 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             ["max_bytes_before_external_sort"] = TraceSpillBytes,
         };
         AddTwoLevelAggregation(settings);
-        return await ReadSpillingSortAsync(sql, parameters, async reader =>
+        if (heavy)
         {
-            var traces = new List<TraceSummary>();
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);
-                traces.Add(new TraceSummary(
-                    reader.GetString(0),
-                    Utc(reader.GetValue(1)),
-                    Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
-                    (string)root[0]!,
-                    root[1] as string,
-                    Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
-                    Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
-                    Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture)));
-            }
+            await _heavyTraceSearches.WaitAsync(cancellationToken);
+        }
 
-            return traces;
-        }, settings, smallSortBlocks: true, cancellationToken);
+        try
+        {
+            return await ReadSpillingSortAsync(sql, parameters, async reader =>
+            {
+                var traces = new List<TraceSummary>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);
+                    traces.Add(new TraceSummary(
+                        reader.GetString(0),
+                        Utc(reader.GetValue(1)),
+                        Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
+                        (string)root[0]!,
+                        root[1] as string,
+                        Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
+                        Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
+                        Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture)));
+                }
+
+                return traces;
+            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent);
+        }
+        catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
+        {
+            // Analysing the filter alone can take most of a GiB (HeavyTraceFilterSql), and the candidates are every trace
+            // with a span in range, whose ids ClickHouse holds in memory: a server with less to give a query refuses it,
+            // which a 400 says rather than a server error.
+            throw new QueryTooLargeException(
+                "The filter is too large for ClickHouse to run over this time range within the memory it gives one query. Shorten the filter or narrow the time range, then try again.");
+        }
+        finally
+        {
+            if (heavy)
+            {
+                _heavyTraceSearches.Release();
+            }
+        }
     }
 }

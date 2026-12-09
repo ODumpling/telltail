@@ -61,32 +61,44 @@ internal static class CapShapes
     /// Filters at the length limit (<paramref name="max"/> characters) whose bound values take the most URL as ClickHouse's
     /// driver sends them (<see cref="ClickHouseDialect.UrlLength"/>), the value kinds each: three-byte characters (nine
     /// characters a character), backslashes in a <c>like</c> pattern (escaped twice, then percent-encoded: twelve),
-    /// alone and in lists or among many terms, and lists of times, ids and long numbers.
+    /// alone and in lists or among many terms, and lists of times, ids and long numbers. Each value is its own, and
+    /// those of another <paramref name="seed"/> are others again: a value that recurs is sent once (#210), so only
+    /// distinct values take that much URL.
     /// </summary>
-    public static IEnumerable<string> LongValues(int max) =>
+    public static IEnumerable<string> LongValues(int max, int seed = 0) =>
     [
-        $"@Message = '{new string('界', max - "@Message = ''".Length)}'",
-        Backslashes(max),
-        "@Message in [" + string.Join(", ", Enumerable.Repeat($"'{new string('界', 11)}'", TqlParser.MaxListLength)) + "]",
-        SignalFilterTests.UpToTheLimit(i => $"a{i} like '\\\\\\\\'", max),
-        SignalFilterTests.UpToTheLimit(i => $"界{i} = '界界界'", max),
-        Times(max),
-        Listed("@Id", max, i => $"'{new Guid(i, 0x1234, 0x5678, [1, 2, 3, 4, 5, 6, 7, 8])}'"),
-        Listed("a", max, i => (-1.2345678901234567e-300 * (i + 1)).ToString("R", CultureInfo.InvariantCulture)),
+        $"@Message = '{Mark(seed, 0)}{new string('界', max - "@Message = ''".Length - 2)}'",
+        Backslashes(max, seed),
+        "@Message in [" + string.Join(", ", Enumerable.Range(0, TqlParser.MaxListLength).Select(j => $"'{Mark(seed, j)}{new string('界', 9)}'")) + "]",
+        SignalFilterTests.UpToTheLimit(i => $"a{i} like '{seed}{i}\\\\\\\\'", max),
+        SignalFilterTests.UpToTheLimit(i => $"界{i} = '{Mark(seed, i)}界'", max),
+        Times(max, seed),
+        Listed("@Id", max, i => $"'{new Guid(i, (short)(0x1234 + seed), 0x5678, [1, 2, 3, 4, 5, 6, 7, 8])}'"),
+        Listed("a", max, i => (-1.2345678901234567e-300 * (i + 1) * (1 + (seed / 1000.0))).ToString("R", CultureInfo.InvariantCulture)),
     ];
 
-    /// <summary><c>@Message like</c> a pattern of backslashes, <paramref name="max"/> characters in all.</summary>
-    public static string Backslashes(int max) => $"@Message like '{new string('\\', max - "@Message like ''".Length)}'";
+    // Two three-byte characters, a pair of its own for each seed and index (under 20,000).
+    private static string Mark(int seed, int index) => $"{(char)(0x4E00 + seed)}{(char)(0x4E00 + index)}";
 
-    /// <summary><c>@Timestamp in</c> a list of days, as long as fits in <paramref name="max"/> characters.</summary>
-    public static string Times(int max) =>
-        Listed("@Timestamp", max, i => $"'{new DateOnly(2026, 1, 1).AddDays(i):yyyy-MM-dd}'");
+    /// <summary>
+    /// <c>@Message like</c> a pattern of backslashes, <paramref name="max"/> characters in all (after the seed's number, if
+    /// one is given, so each seed's pattern is its own).
+    /// </summary>
+    public static string Backslashes(int max, int seed = 0)
+    {
+        var start = seed == 0 ? "" : seed.ToString(CultureInfo.InvariantCulture);
+        return $"@Message like '{start}{new string('\\', max - "@Message like ''".Length - start.Length)}'";
+    }
+
+    /// <summary><c>@Timestamp in</c> a list of days, as long as fits in <paramref name="max"/> characters (each seed's days its own).</summary>
+    public static string Times(int max, int seed = 0) =>
+        Listed("@Timestamp", max, i => $"'{new DateOnly(2026, 1, 1).AddDays(i + (400 * seed)):yyyy-MM-dd}'");
 
     /// <summary>
     /// Both caps reached at once, for the most URL selected signals and a search's filter can take together as
     /// ClickHouse's driver sends them: the filter a <c>like</c> of backslashes at the length limit (not, so it matches)
     /// beside a computed field whose definition is another (<see cref="PackedFields"/>), referenced as often as the
-    /// expansion limit lets (four times), and signals in one group (ORed): <c>@Level = 'Error'</c>, comparisons dense in terms up to 1,000 short of the
+    /// expansion limit lets (four times), and signals in one group (ORed): <c>@Level = 'Error'</c>, comparisons dense in terms up to 300 short of the
     /// term cap, then as many of each of <see cref="LongValues"/> in turn as the caps let run, up to
     /// <see cref="Signal.MaxSelected"/>. The search matches the error events.
     /// </summary>
@@ -98,14 +110,16 @@ internal static class CapShapes
         var signals = new List<Signal> { Grouped(1, "@Level = 'Error'") };
         var dense = SignalFilterTests.UpToTheLimit(i => $"a{i} = {i}", Signal.MaxFilterLength);
         while (SignalFilter.Combine([.. signals, Grouped(signals.Count + 1, dense)], own) is { TooLarge: false, Filter: { } next }
-            && next.Size() <= SignalFilter.MaxCombinedSize - 1_000)
+            && next.Size() <= SignalFilter.MaxCombinedSize - 300)
         {
             signals.Add(Grouped(signals.Count + 1, dense));
         }
 
-        foreach (var shape in LongValues(Signal.MaxFilterLength))
+        // Each signal's values its own (its id the seed): a value two signals share is sent once.
+        for (var kind = 0; kind < LongValues(Signal.MaxFilterLength).Count(); kind++)
         {
             while (signals.Count < Signal.MaxSelected
+                && LongValues(Signal.MaxFilterLength, signals.Count + 1).ElementAt(kind) is var shape
                 && SignalFilter.Combine([.. signals, Grouped(signals.Count + 1, shape)], own) is { TooLarge: false } next)
             {
                 Assert.Null(next.Error);
