@@ -63,6 +63,27 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Empty((await Get(client)).Profiles.MissingFramesFiles);
     }
 
+    // #303: profile segments' frames files count on their own, in the profiles' total and the store's.
+    [Fact]
+    public async Task Counts_profile_segments_frames_files_beside_them()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        foreach (var name in new[] { "a", "b" })
+        {
+            await store.AppendAsync([Profile(DateTimeOffset.UtcNow.AddMinutes(-5), name)], Ct);
+            await store.SealProfilesAsync(Ct);
+        }
+
+        var storage = await Get(server.CreateAuthenticatedClient());
+
+        Assert.Equal(FileBytes(DuckDbEventStore.ProfileSegmentsFolder, ".parquet"), storage.Profiles.SegmentBytes);
+        Assert.True(storage.Profiles.SidecarBytes > 0);
+        Assert.Equal(FileBytes(DuckDbEventStore.ProfileSegmentsFolder, DuckDbEventStore.FramesExtension), storage.Profiles.SidecarBytes);
+        Assert.Equal(storage.Profiles.SegmentBytes + storage.Profiles.SidecarBytes, storage.Profiles.TotalBytes);
+        Assert.Equal(storage.HotBytes + storage.Profiles.TotalBytes, storage.TotalBytes);
+    }
+
     [Fact]
     public async Task Reports_span_segments_and_hot_spans_apart_from_events()
     {
@@ -82,7 +103,7 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Equal((4L, 1L, 1, 3L), (storage.Spans.TotalRows, storage.Spans.HotRows, storage.Spans.SegmentCount, storage.Spans.SegmentRows));
         Assert.Equal([spanSegment.Id], storage.Spans.Segments.Select(s => s.Id));
         Assert.Equal(new FileInfo(Path.Combine(_dataPath, spanSegment.Path)).Length, storage.Spans.SegmentBytes);
-        Assert.Equal(storage.HotBytes + storage.SegmentBytes + storage.Spans.SegmentBytes, storage.TotalBytes);
+        Assert.Equal(storage.HotBytes + storage.SegmentBytes + storage.SidecarBytes + storage.Spans.SegmentBytes, storage.TotalBytes);
     }
 
     [Fact]
@@ -117,10 +138,13 @@ public sealed class StorageAdminTests : IDisposable
             Assert.Equal(new FileInfo(Path.Combine(_dataPath, segment.Path)).Length, segment.Bytes);
         }
 
-        var segmentFiles = Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*.parquet", SearchOption.AllDirectories);
-        Assert.Equal(segmentFiles.Sum(f => new FileInfo(f).Length), storage.SegmentBytes);
+        Assert.Equal(FileBytes(DuckDbEventStore.SegmentsFolder, ".parquet"), storage.SegmentBytes);
+
+        // #303: their token filters on their own, in the total too.
+        Assert.True(storage.SidecarBytes > 0);
+        Assert.Equal(FileBytes(DuckDbEventStore.SegmentsFolder, DuckDbEventStore.BloomExtension), storage.SidecarBytes);
         Assert.Equal(HotFileBytes(), storage.HotBytes);
-        Assert.Equal(storage.HotBytes + storage.SegmentBytes, storage.TotalBytes);
+        Assert.Equal(storage.HotBytes + storage.SegmentBytes + storage.SidecarBytes, storage.TotalBytes);
     }
 
     private static Span Span(string spanId) => new()
@@ -153,6 +177,10 @@ public sealed class StorageAdminTests : IDisposable
         new[] { DuckDbEventStore.FileName, DuckDbEventStore.FileName + ".wal" }
             .Select(name => new FileInfo(Path.Combine(_dataPath, name)))
             .Sum(file => file.Exists ? file.Length : 0);
+
+    /// <summary>The bytes of the files ending in <paramref name="extension"/> under <paramref name="folder"/> (relative).</summary>
+    private long FileBytes(string folder, string extension) =>
+        Directory.EnumerateFiles(Path.Combine(_dataPath, folder), "*" + extension, SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
 
     private static async Task<StorageDto> Get(HttpClient client) =>
         (await client.GetFromJsonAsync<StorageDto>("/api/admin/storage", Ct))!;
