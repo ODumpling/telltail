@@ -228,7 +228,7 @@ public sealed class ArrayTests
         Assert.Equal(["/Tags", 2.0], result.Parameters.Select(p => p.Value));
 
         // A typed (shredded) column for the text is read first; the JSON only when it has no text.
-        var shredded = SqlTranslator.Translate(TqlParser.Parse("length(Tags) = 2"), DuckDbDialect.Instance, columns: (key, type) => type == SqlType.String ? "__shred0" : null);
+        var shredded = SqlTranslator.Translate(TqlParser.Parse("length(Tags) = 2"), DuckDbDialect.Instance, columns: (path, type) => type == SqlType.String ? "__shred0" : null);
         Assert.StartsWith("coalesce(coalesce(CAST(length(__shred0) AS DOUBLE), ", shredded.Sql, StringComparison.Ordinal);
     }
 }

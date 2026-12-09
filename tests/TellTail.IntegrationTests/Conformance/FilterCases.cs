@@ -982,6 +982,89 @@ public static class FilterCases
         "index_of(upper(@Message), 'Σ') >= 0",
     };
 
+    /// <summary>
+    /// Nested attribute paths beside top-level keys that contain a dot (<c>"Client.Ip"</c>), in five batches (embedded:
+    /// segments that shred some of these paths, others none; ShreddedEmbedded varies how many each one shreds), with
+    /// values of other types and paths deeper than the embedded store shreds (#213).
+    /// </summary>
+    public static readonly LogEvent[][] NestedPathBatches = NestedPaths(
+    [
+        [
+            """{"Client":{"Ip":"10.0.0.1","Port":443,"Geo":{"City":"Oslo","Zone":{"Id":7,"Deep":{"Level":"x"}}}},"Client.Ip":"dotted-a","Elapsed":10}""",
+            """{"Client":{"Ip":"10.0.0.2","Port":80,"Geo":{"City":"Bergen"}},"Elapsed":20}""",
+            """{"Client":{"Ip":"10.0.0.1","Port":"443"},"Elapsed":30}""",
+        ],
+        [
+            // The top-level key "Client.Ip" holding the value the nested path has elsewhere.
+            """{"Client.Ip":"10.0.0.1","Elapsed":40}""",
+            """{"Client.Ip":"dotted-b","Client":{"Ip":"10.0.0.3"},"Elapsed":50}""",
+            """{"Client.Ip":"10.0.0.2","Client":"not-an-object"}""",
+        ],
+        [
+            """{"Client":{"Ip":42,"Port":8080,"Geo":{"City":"Oslo","Zone":{"Id":"7"}}},"Elapsed":"slow"}""",
+            """{"Client":{"Ip":null,"Port":443.0}}""",
+            """{"Client":{"Ip":["10.0.0.1"]},"Elapsed":70}""",
+        ],
+        [
+            """{"Client":{"Ip":"10.0.0.1","Port":443,"Geo":{"City":"Oslo","Zone":{"Id":7,"Deep":{"Level":"y"}}}},"Elapsed":80}""",
+            """{"Client":{"Ip":"10.0.0.4","Geo":{"Zone":{"Id":8}}}}""",
+            """{"a/b":{"c~d":"esc"},"Client":{"Ip":"10.0.0.2"}}""",
+        ],
+        [
+            """{"Client":{"Ip":"10.0.0.5","Port":443},"Client.Ip":"dotted-c"}""",
+            """{"Client.Ip":"dotted-c","Client":{"Ip":"10.0.0.1","Geo":{"Zone":{"Id":7}}}}""",
+            // Client an array of objects, in a segment where the other rows have it an object: Client.Ip is missing here.
+            """{"Client":[{"Ip":"10.0.0.1","Port":443}],"Elapsed":90}""",
+        ],
+    ]);
+
+    /// <summary>Every event of <see cref="NestedPathBatches"/>, in order (n1 = the first).</summary>
+    public static LogEvent[] NestedPathEvents => [.. NestedPathBatches.SelectMany(b => b)];
+
+    /// <summary>Over <see cref="NestedPathEvents"/>: the labels (n1 = the first event, ...) of the matches.</summary>
+    public static TheoryData<string, string[]> NestedPathFilters => new()
+    {
+        // Client.Ip is key Ip of object Client; `Client.Ip` is the top-level key with a dot. Never the other.
+        { "Client.Ip = '10.0.0.1'", ["n1", "n3", "n10", "n14"] },
+        { "`Client.Ip` = '10.0.0.1'", ["n4"] },
+        { "`Client.Ip` like 'dotted-%'", ["n1", "n5", "n13", "n14"] },
+        { "Client.Ip like '10.0.0.%'", ["n1", "n2", "n3", "n5", "n10", "n11", "n12", "n13", "n14"] },
+        { "Client.Ip != '10.0.0.1'", ["n2", "n4", "n5", "n6", "n7", "n8", "n9", "n11", "n12", "n13", "n15"] },
+        { "Client.Ip = `Client.Ip`", [] },
+        { "Client.Ip in ['10.0.0.2', 42]", ["n2", "n7", "n12"] },
+        // Other types than the one a segment shreds, missing (Client not an object, or an array), null, an array.
+        { "Client.Ip = 42", ["n7"] },
+        { "Client.Ip = null", ["n4", "n6", "n8", "n15"] },
+        { "Client[0].Ip = '10.0.0.1'", ["n15"] },
+        { "Client.`0`.Ip = '10.0.0.1' and Client[0].Port = 443", ["n15"] },
+        { "Client[?].Ip = '10.0.0.1' or Client.Ip = '10.0.0.1'", ["n1", "n3", "n10", "n14", "n15"] },
+        { "has(Client.Ip)", ["n1", "n2", "n3", "n5", "n7", "n9", "n10", "n11", "n12", "n13", "n14"] },
+        { "Client.Port = 443", ["n1", "n8", "n10", "n13"] },
+        { "Client.Port = '443'", ["n3"] },
+        { "Client.Port >= 443 and Client.Ip like '10.%'", ["n1", "n10", "n13"] },
+        { "Client = 'not-an-object'", ["n6"] },
+        // Deeper: four keys (the most the embedded store shreds), then five (always read from the JSON).
+        { "Client.Geo.City = 'Oslo'", ["n1", "n7", "n10"] },
+        { "Client.Geo.Zone.Id = 7", ["n1", "n10", "n14"] },
+        { "Client.Geo.Zone.Id > 7.5", ["n11"] },
+        { "Client.Geo.Zone.Deep.Level in ['x', 'y']", ["n1", "n10"] },
+        // Keys that JSON Pointers escape.
+        { "`a/b`.`c~d` = 'esc'", ["n12"] },
+    };
+
+    private static LogEvent[][] NestedPaths(string[][] batches)
+    {
+        var n = 0;
+        return
+        [
+            .. batches.Select(batch => batch.Select(json =>
+            {
+                n++;
+                return Event($"5e000000-0000-0000-0000-{n:D12}", T0.AddSeconds(n), LogLevels.Information, "", (uint)n, json);
+            }).ToArray()),
+        ];
+    }
+
     private static LogEvent Event(
         string id, DateTimeOffset timestamp, string level, string message, uint templateHash, string attributes,
         string? template = null, string? exception = null, string? service = null, string? environment = null,
