@@ -201,16 +201,6 @@ public sealed class ClickHouseDialect : ISqlDialect
         return $"arrayMap({lambda} -> {body(read)}, {string.Join(", ", arrays.Select(a => $"[{a}]"))})[1]";
     }
 
-    // Each value is walked once into a column (name_0, name_1, ...), as ReadEach walks it into a lambda parameter: a
-    // column, unlike one lambda around a whole filter, adds nothing to the analysis of each read (#210).
-    public IReadOnlyList<(JsonRead Read, SqlBinding? Column)> ReadColumns(IReadOnlyList<JsonRead> values, string name) =>
-        [.. values.Select((v, i) =>
-        {
-            var column = $"{name}_{i}";
-            var expression = v.Keys is null ? Raw(v.Column, v.Path) : Exact(v.Column, v.Path, v.Keys, integer => $"(tupleElement(t, 1), {integer})");
-            return (new JsonRead(column, v.Keys is null ? ReadText : ReadExact, v.Keys), (SqlBinding?)new SqlBinding(column, expression));
-        })];
-
     public string Let(string value, string name, Func<string, string> body) =>
         SqlText.IsSimple(value) ? body(value) : $"arrayMap({name} -> {body(name)}, [{value}])[1]";
 

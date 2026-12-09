@@ -166,10 +166,6 @@ public sealed class DuckDbDialect : ISqlDialect
     // json_type and the other JSON functions read a path where it is used.
     public string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body) => body(values);
 
-    // DuckDB reads a value where it is used (its JSON functions take the path): nothing to compute apart.
-    public IReadOnlyList<(JsonRead Read, SqlBinding? Column)> ReadColumns(IReadOnlyList<JsonRead> values, string name) =>
-        [.. values.Select(v => (v, (SqlBinding?)null))];
-
     // list_bool_or/and of an empty list is NULL; so is the list of a value that isn't an array.
     public string AnyElement(string column, string path, string element, string condition) =>
         $"coalesce(list_bool_or(list_transform({Elements(column, path)}, lambda {element}: {condition})), false)";
