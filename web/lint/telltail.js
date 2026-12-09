@@ -6,7 +6,7 @@
 // only once the component's own `mounted()` (or a `stillOpen()` its parent hands it) said it's still there, with no
 // `await` in between.
 //
-// Followed: inline callbacks, method shorthand, string keys, a callback held in a local (also via `useCallback`, `as`,
+// Followed: inline callbacks, method shorthand, string and template keys, a callback held in a local (also via `useCallback`, `as`,
 // `!`, `?:`, `&&`/`||`), options held in a local, spread from one or built by `mutationOptions(...)`, and local
 // helper functions the callback calls or passes on (whatever their name), with the guard at the call site.
 // A setter passed as a value (`onError: setError`, `.then(setError)`) is reported: it can be called at any time.
@@ -17,19 +17,29 @@
 // - a guard held in a variable (`const alive = mounted()`), or a `switch` case's early return;
 // - an `await` in a branch that returns before the setter, or in an `if`'s other branch, still breaks the guard;
 // - a setter in a synchronous nested callback (`rows.forEach((r) => setX(r))`) needs its own guard;
-// - an `await` later in a loop body that comes round again before the setter.
+// - an `await` later in a loop body that comes round again before the setter;
+// - a setter as a default parameter (`(f = setX) => …`) is reported as passed on, the parameter's calls aren't followed.
 
 const GUARD = /^(?:mounted|stillOpen)$/
 const LATE_CALLBACKS = new Set(['onError', 'onSettled'])
 const FUNCTION = new Set(['ArrowFunctionExpression', 'FunctionExpression', 'FunctionDeclaration'])
 const STATE_HOOKS = new Set(['useState', 'useReducer'])
-const WRAPPERS = new Set(['TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSTypeAssertion', 'ParenthesizedExpression'])
+// Wrappers that don't change what runs: type assertions, `show<T>`, parentheses and optional chains (`mounted?.()`).
+const WRAPPERS = new Set([
+  'TSAsExpression',
+  'TSSatisfiesExpression',
+  'TSNonNullExpression',
+  'TSTypeAssertion',
+  'TSInstantiationExpression',
+  'ParenthesizedExpression',
+  'ChainExpression',
+])
 
 const unwrap = (node) => {
   while (node && WRAPPERS.has(node.type)) node = node.expression
   return node
 }
-/** The nearest ancestor that isn't a type assertion or parentheses. */
+/** The nearest ancestor that isn't a wrapper. */
 const outer = (node) => {
   let parent = node.parent
   while (parent && WRAPPERS.has(parent.type)) parent = parent.parent
@@ -37,38 +47,49 @@ const outer = (node) => {
 }
 const calleeName = (callee) =>
   callee.type === 'Identifier' ? callee.name : callee.type === 'MemberExpression' && !callee.computed ? callee.property.name : undefined
-const keyName = (property) =>
-  property.key.type === 'Identifier' && !property.computed ? property.key.name : typeof property.key.value === 'string' ? property.key.value : undefined
+const keyName = ({ key, computed }) => {
+  if (key.type === 'Identifier' && !computed) return key.name
+  if (key.type === 'TemplateLiteral' && key.expressions.length === 0) return key.quasis[0].value.cooked
+  return typeof key.value === 'string' ? key.value : undefined
+}
 
 const start = (node) => node.range?.[0] ?? node.start
 const end = (node) => node.range?.[1] ?? node.end
 
 const isGuardCall = (node) => node?.type === 'CallExpression' && node.callee.type === 'Identifier' && GUARD.test(node.callee.name)
-/** True only while the component is mounted: `mounted()`, `mounted() && …`. */
-const assertsMounted = (test) => {
-  test = unwrap(test)
-  return isGuardCall(test) || (test?.type === 'LogicalExpression' && test.operator === '&&' && (assertsMounted(test.left) || assertsMounted(test.right)))
-}
-/** True whenever the component is gone: `!mounted()`, `!mounted() || …`. */
-const deniesMounted = (test) => {
-  test = unwrap(test)
-  return (
-    (test?.type === 'UnaryExpression' && test.operator === '!' && isGuardCall(unwrap(test.argument))) ||
-    (test?.type === 'LogicalExpression' && test.operator === '||' && (deniesMounted(test.left) || deniesMounted(test.right)))
-  )
-}
-/** Where the test's last guard call ends: the component is known mounted from there, not from the test's end. */
-const guardEnd = (test) => {
+const NONE = -1
+/**
+ * If `test` is true only while the component is mounted (`mounted()`, `mounted() && …`), where the guard call that
+ * establishes it ends: from there on the component is known mounted. Otherwise `NONE`.
+ */
+function assertsMounted(test) {
   test = unwrap(test)
   if (isGuardCall(test)) return end(test)
-  if (test?.type === 'UnaryExpression') return guardEnd(test.argument)
-  if (test?.type === 'LogicalExpression') return Math.max(guardEnd(test.left), guardEnd(test.right))
-  return -1
+  if (test?.type === 'UnaryExpression' && test.operator === '!') return deniesMounted(test.argument)
+  if (test?.type !== 'LogicalExpression') return NONE
+  const left = assertsMounted(test.left)
+  const right = assertsMounted(test.right)
+  // `a && b`: the later guard holds once both ran; `a || b`: either side may be the one that ran, so both must assert.
+  if (test.operator === '&&') return right !== NONE ? right : left
+  if (test.operator === '||') return left !== NONE && right !== NONE ? Math.min(left, right) : NONE
+  return NONE
+}
+/** If `test` is true whenever the component is gone (`!mounted()`, `!mounted() || …`): the mirror of `assertsMounted`. */
+function deniesMounted(test) {
+  test = unwrap(test)
+  if (test?.type === 'UnaryExpression' && test.operator === '!') return assertsMounted(test.argument)
+  if (test?.type !== 'LogicalExpression') return NONE
+  const left = deniesMounted(test.left)
+  const right = deniesMounted(test.right)
+  if (test.operator === '||') return right !== NONE ? right : left
+  if (test.operator === '&&') return left !== NONE && right !== NONE ? Math.min(left, right) : NONE
+  return NONE
 }
 const exits = (statement) =>
   statement.type === 'ReturnStatement' || statement.type === 'ThrowStatement' || (statement.type === 'BlockStatement' && statement.body.length > 0 && exits(statement.body.at(-1)))
 /** `if (!mounted()) return` (or `throw`, or a block ending in either), with no `else`. */
-const exitsUnlessMounted = (statement) => statement.type === 'IfStatement' && !statement.alternate && deniesMounted(statement.test) && exits(statement.consequent)
+const exitsUnlessMounted = (statement) =>
+  statement.type === 'IfStatement' && !statement.alternate && deniesMounted(statement.test) !== NONE && exits(statement.consequent)
 
 function nearestFunction(node) {
   for (let parent = node.parent; parent; parent = parent.parent) if (FUNCTION.has(parent.type)) return parent
@@ -83,14 +104,16 @@ function guardBefore(node, fn) {
   for (let child = node, parent = node.parent; parent && child !== fn; child = parent, parent = parent.parent) {
     const { type } = parent
     if ((type === 'IfStatement' || type === 'ConditionalExpression') && parent.test !== child) {
-      if (parent.consequent === child ? assertsMounted(parent.test) : deniesMounted(parent.test)) return guardEnd(parent.test)
+      const at = parent.consequent === child ? assertsMounted(parent.test) : deniesMounted(parent.test)
+      if (at !== NONE) return at
     }
     if (type === 'LogicalExpression' && parent.right === child) {
-      if (parent.operator === '&&' ? assertsMounted(parent.left) : parent.operator === '||' && deniesMounted(parent.left)) return guardEnd(parent.left)
+      const at = parent.operator === '&&' ? assertsMounted(parent.left) : parent.operator === '||' ? deniesMounted(parent.left) : NONE
+      if (at !== NONE) return at
     }
     if (type === 'BlockStatement') {
       const guard = parent.body.slice(0, parent.body.indexOf(child)).findLast(exitsUnlessMounted)
-      if (guard) return guardEnd(guard.test)
+      if (guard) return deniesMounted(guard.test)
     }
   }
   return undefined
@@ -129,8 +152,8 @@ const mutationCallbackSetters = {
       awaits = []
       const visit = (node) => {
         if (FUNCTION.has(node.type)) return
-        if (node.type === 'AwaitExpression') awaits.push(start(node))
-        if (node.type === 'ForOfStatement' && node.await) awaits.push(start(node.body))
+        if (node.type === 'AwaitExpression') awaits.push({ at: start(node), node })
+        if (node.type === 'ForOfStatement' && node.await) awaits.push({ at: start(node.body) })
         children(node, visit)
       }
       visit(fn.body)
@@ -144,7 +167,9 @@ const mutationCallbackSetters = {
       if (!fn) return false
       let from = guardBefore(node, fn)
       if (from === undefined && guardedAtEntry && fn === entry) from = start(fn.body)
-      return from !== undefined && !awaitsIn(fn).some((at) => at >= from && at < end(node))
+      // `await show(e)` runs `show(e)` before it waits: only an await that doesn't contain the call comes first.
+      const contains = (wait) => wait.node && start(wait.node) <= start(node) && end(node) <= end(wait.node)
+      return from !== undefined && !awaitsIn(fn).some((wait) => wait.at >= from && wait.at < end(node) && !contains(wait))
     }
 
     const variableOf = (identifier) => {
@@ -157,8 +182,9 @@ const mutationCallbackSetters = {
 
     /** `[, setX] = useState(…)` or `[, dispatch] = useReducer(…)` (also `React.useState`). */
     function isSetter(variable) {
-      const definition = variable?.defs[0]
-      if (definition?.type !== 'Variable') return false
+      // A same-named type or interface can be the first definition.
+      const definition = variable?.defs.find((d) => d.type === 'Variable')
+      if (!definition) return false
       const { id, init } = definition.node
       const call = unwrap(init)
       if (id.type !== 'ArrayPattern' || call?.type !== 'CallExpression' || !STATE_HOOKS.has(calleeName(call.callee))) return false
@@ -181,8 +207,8 @@ const mutationCallbackSetters = {
       // An overloaded or declared function's first definition is a signature with no body.
       const declared = variable?.defs.find((d) => d.type === 'FunctionName' && d.node.body)
       if (declared) return [{ fn: declared.node }]
-      const definition = variable?.defs[0]
-      if (definition?.type === 'Variable' && definition.node.id.type === 'Identifier') return callbacksOf(definition.node.init, seen)
+      const definition = variable?.defs.find((d) => d.type === 'Variable')
+      if (definition?.node.id.type === 'Identifier') return callbacksOf(definition.node.init, seen)
       return []
     }
 
@@ -194,8 +220,8 @@ const mutationCallbackSetters = {
       if (value.type === 'ObjectExpression')
         return [value, ...value.properties.filter((p) => p.type === 'SpreadElement').flatMap((p) => optionsOf(p.argument, seen))]
       if (value.type === 'CallExpression' && calleeName(value.callee) === 'mutationOptions') return optionsOf(value.arguments[0], seen)
-      const definition = value.type === 'Identifier' ? variableOf(value)?.defs[0] : undefined
-      return definition?.type === 'Variable' && definition.node.id.type === 'Identifier' ? optionsOf(definition.node.init, seen) : []
+      const definition = value.type === 'Identifier' ? variableOf(value)?.defs.find((d) => d.type === 'Variable') : undefined
+      return definition?.node.id.type === 'Identifier' ? optionsOf(definition.node.init, seen) : []
     }
 
     const report = (node, messageId, setter, callback) => {
@@ -216,16 +242,16 @@ const mutationCallbackSetters = {
         // A named function is checked where it's called or passed on, with the guard there; an inline one is a
         // callback that runs later, so only its own guards count.
         if (node !== fn.body && (node.type === 'FunctionDeclaration' || (FUNCTION.has(node.type) && outer(node).type === 'VariableDeclarator'))) return
-        // Only reads of a variable: not keys, member names, labels, or a declaration's own name.
-        if (node.type === 'Identifier' && variableOf(node)?.references.some((r) => r.identifier === node && r.isRead())) {
-          const called = node.parent.type === 'CallExpression' && node.parent.callee === node ? node.parent : undefined
-          // `const s = setX` only names it: where `s` goes is what's reported.
-          const aliased = outer(node).type === 'VariableDeclarator' && outer(node).id.type === 'Identifier'
+        // Only reads of a variable that run: not keys, member names, labels, a declaration's own name or `typeof`.
+        const read = node.type === 'Identifier' && variableOf(node)?.references.some((r) => r.identifier === node && r.isRead())
+        const around = read && outer(node)
+        // `const s = setX` (or `= show`) only names it: where `s` goes is what's checked.
+        const named = around && around.type === 'VariableDeclarator' && around.id.type === 'Identifier'
+        if (read && !named && !(around.type === 'UnaryExpression' && around.operator === 'typeof')) {
+          const called = around.type === 'CallExpression' && unwrap(around.callee) === node ? around : undefined
           for (const target of callbacksOf(node)) {
             if (target.fn) check(target.fn, callback, called ? isGuarded(called, fn, guardedAtEntry) : false, seen)
-            else if (!called) {
-              if (!aliased) report(node, 'passed', target.setter.name, callback)
-            }
+            else if (!called) report(node, 'passed', target.setter.name, callback)
             else if (!isGuarded(called, fn, guardedAtEntry)) report(called, 'unguarded', target.setter.name, callback)
           }
         }

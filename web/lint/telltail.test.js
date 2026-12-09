@@ -60,6 +60,21 @@ ${component(`useMutation({ mutationFn, onError: (e) => report(e) })`)}`,
     component(`useMutation({ mutationFn, onError: (e) => { type T = typeof setError; const o = { setError: 1 }; x.setError(); setError: for (;;) break setError } })`),
     // A helper behind a type assertion is still checked where it's called.
     component(`useMutation({ mutationFn, onError: (e) => { const fn = ((x) => setError(x)) as Handler; if (mounted()) fn(e) } })`),
+    // `await show(e)` runs show(e) before it waits: the guard still holds for show's first part.
+    component(`async function show(e) { setError(e); await reload() }
+  useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; await show(e) } })`),
+    component(`async function show(e) { setError(e); await reload() }
+  useMutation({ mutationFn, onError: async (e) => { if (mounted()) return await show(e) } })`),
+    component(`async function show(e) { setError(e); await reload() }
+  useMutation({ mutationFn, onError: async (e) => { if (mounted()) await Promise.all([show(e)]) } })`),
+    // Wrappers that don't change what runs: optional calls, instantiation and non-null assertions.
+    component(`function show<T>(e: T) { setError(e) }
+  useMutation({ mutationFn, onError: (e) => { if (mounted?.()) { show<Error>(e); show!(e) } } })`),
+    // An alias of a local helper is checked where the alias is called.
+    component(`function show(e) { setError(e) }
+  useMutation({ mutationFn, onError: (e) => { const run = show; if (mounted()) run(e) } })`),
+    // `typeof` reads no value.
+    component(`useMutation({ mutationFn, onError: (e) => { if (typeof setError === 'function') log(e) } })`),
     // onSuccess (and onMutate): a throw there runs onError, and mutate() swallows the rest.
     component(`useMutation({ mutationFn, onSuccess: setError, onMutate: () => setError(null) })`),
     // Callbacks passed to mutate() run only while the component is subscribed, so only while it's mounted.
@@ -106,6 +121,22 @@ ${component(`useMutation({ mutationFn, onError: (e) => report(e) })`)}`,
     invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted() || (await check(e))) return; setError(e) } })`),
     invalid(`useMutation({ mutationFn, onError: async (e) => mounted() && (await check(e)) && setError(e) })`),
     invalid(`useMutation({ mutationFn, onError: async (e) => (mounted() && (await check(e)) ? setError(e) : undefined) })`),
+    // A guard counts only where its test's operators and polarity make it hold.
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (mounted() && ((await check(e)) || !mounted())) setError(e) } })`),
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (mounted() && ((await check(e)) || mounted())) setError(e) } })`),
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted() || ((await check(e)) && mounted())) return; setError(e) } })`),
+    // A wrapped call is still a call, and a template key is still the callback.
+    invalid(`useMutation({ mutationFn, onError: (e) => (setError as any)(e) })`),
+    invalid('useMutation({ mutationFn, [`onError`]: (e) => setError(e) })'),
+    // A same-named type declared first doesn't hide the setter.
+    {
+      code: `function Form() {
+  type setError = string
+  const [error, setError] = useState(null)
+  useMutation({ mutationFn, onError: (e) => setError(e) })
+}`,
+      errors: [unguarded()],
+    },
     // Any await between the guard and the setter breaks it, also one in a branch that returns (not covered).
     invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; try { await reload(); return } catch { setError(e) } } })`),
     invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; try { return await reload() } catch { setError(e) } } })`),
