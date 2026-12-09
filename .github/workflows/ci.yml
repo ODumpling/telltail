@@ -52,17 +52,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [clickhouse, clickhouse-current, migrated, embedded-a, embedded-b, browser, other]
+        shard: [clickhouse, clickhouse-current, migrated, migrated-current, embedded-a, embedded-b, browser, other]
     env:
       # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release, and on 26.9, which refuses the old
-      # analyzer: #210, #327) and migrated each start their own ClickHouse containers. Each conformance class runs its
-      # tests one after another (one xUnit collection), so the six embedded ones are split over two shards to keep the
-      # longest chain short.
+      # analyzer: #210, #327), migrated and migrated-current (the migrated suite on that current release, #327) each start
+      # their own ClickHouse containers. Each conformance class runs its tests one after another (one xUnit collection), so
+      # the six embedded ones are split over two shards to keep the longest chain short.
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
+        migrated-current: CurrentMigratedConformanceTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
         browser: BrowserIngestTests MinioSnapshotTests

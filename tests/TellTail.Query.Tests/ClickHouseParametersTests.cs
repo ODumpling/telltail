@@ -6,7 +6,7 @@ namespace TellTail.Query.Tests;
 
 /// <summary>
 /// Packing a ClickHouse statement's values into arrays past the fields ClickHouse 26.1+ takes (#327); run for real by
-/// the conformance suite on 26.x (<c>Values_past_the_field_limit_match_as_they_do_alone</c>).
+/// the conformance suite on 26.x (<c>Filters_with_their_values_packed_match_as_they_do_alone</c>).
 /// </summary>
 public sealed partial class ClickHouseParametersTests
 {

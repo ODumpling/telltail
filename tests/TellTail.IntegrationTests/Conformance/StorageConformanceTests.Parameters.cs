@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Json;
@@ -66,6 +68,8 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var page = await data.Client.GetFromJsonAsync<JsonElement>($"/api/events?limit=1000&filter={Uri.EscapeDataString(filter)}", Ct);
         Assert.Equal(expected, page.GetProperty("events").EnumerateArray().Select(e => e.GetProperty("message").GetString()!).Order(StringComparer.Ordinal));
+        var export = await data.Client.GetStringAsync($"/api/events/export?format=json&limit=1000&filter={Uri.EscapeDataString(filter)}", Ct);
+        Assert.Equal(expected, JsonDocument.Parse(export).RootElement.EnumerateArray().Select(e => e.GetProperty("message").GetString()!).Order(StringComparer.Ordinal));
 
         // Not in the lists: everything else, including the events without n.
         var negated = $"not ({filter})";
@@ -212,6 +216,86 @@ public abstract partial class StorageConformanceTests<TBackend>
             ClickHouseEventStore.PackAllParameters();
             return await read();
         });
+    }
+
+    /// <summary>
+    /// A read of exactly as many parameters as the store's budget sends them as they are, and one more packs: on a
+    /// connection that sets settings of its own (one of them also a read setting) and a role, each a field the driver
+    /// sends too, so the budget leaves room for them (#327). Every request stays within
+    /// <see cref="ClickHouseParameters.MaxFields"/> and finds what live tail finds.
+    /// </summary>
+    [Fact]
+    public async Task Reads_at_the_field_budget_send_values_as_they_are_and_one_past_it_packs()
+    {
+        var data = await Backend.DatasetAsync("fields", FieldData);
+        if (data.Query is not ClickHouseEventStore)
+        {
+            Assert.Skip("ClickHouse only: the other stores take any number of values.");
+        }
+
+        var admin = ClickHouseQueryLog.ConnectionString(data);
+        var database = new ClickHouseClientSettings(admin).Database;
+        var name = "u327_" + Guid.NewGuid().ToString("N")[..12];
+        var password = Guid.NewGuid().ToString("N");
+        using var client = new ClickHouseClient(admin);
+        await client.ExecuteNonQueryAsync($"CREATE ROLE {name}_reader", null, null, Ct);
+        try
+        {
+            await client.ExecuteNonQueryAsync($"GRANT SELECT ON `{database}`.* TO {name}_reader", null, null, Ct);
+            await client.ExecuteNonQueryAsync($"CREATE USER {name} IDENTIFIED BY '{password}' DEFAULT ROLE NONE", null, null, Ct);
+            await client.ExecuteNonQueryAsync($"GRANT {name}_reader TO {name}", null, null, Ct);
+
+            // Five settings of the connection's own, one it shares with the reads, and the role the user reads with.
+            var connection = new DbConnectionStringBuilder { ConnectionString = admin };
+            connection["Username"] = name;
+            connection["Password"] = password;
+            connection["Roles"] = $"{name}_reader";
+            connection["set_log_comment"] = "telltail-327";
+            connection["set_max_threads"] = "4";
+            connection["set_use_query_cache"] = "0";
+            connection["set_max_result_rows"] = "0";
+            connection["set_max_bytes_to_read"] = "0";
+            connection["set_max_query_size"] = ClickHouseEventStore.MaxReadQuerySize.ToString(CultureInfo.InvariantCulture);
+
+            var sent = new ConcurrentQueue<string>();
+            using var store = ClickHouseEventStore.Connect(connection.ConnectionString, request => sent.Enqueue(request.RequestUri!.Query));
+            var budget = store.ParameterBudget();
+            Assert.Equal(ClickHouseParameters.MaxFields - ClickHouseParameters.DriverFields - 9 - 1, budget);
+
+            // The fields of the search of n in 0 to count - 1 (lists of 250 on the one path): all, and the parameters.
+            async Task<(string[] Fields, string[] Parameters)> SearchAsync(int count)
+            {
+                var filter = TqlParser.Parse(string.Join(" or ", Enumerable.Range(0, count).Chunk(250).Select(l => $"n in [{string.Join(',', l)}]")));
+                sent.Clear();
+                var stored = await store.SearchAsync(new EventSearch { Filter = filter, Limit = EventSearch.MaxLimit }, Ct);
+                var live = data.Committed.ToArray().Where(EventPredicate.Compile(filter, await data.Query.CaseMappingAsync(Ct)));
+                Assert.Equal(live.Select(e => e.Message).Order(StringComparer.Ordinal), stored.Select(e => e.Message).Order(StringComparer.Ordinal));
+                var fields = sent.Select(q => q.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)).MaxBy(f => f.Length)!;
+                Assert.InRange(fields.Length, 1, ClickHouseParameters.MaxFields);
+                Assert.Contains($"role={name}_reader", fields);
+                Assert.Contains("log_comment=telltail-327", fields);
+                return (fields, [.. fields.Where(f => f.StartsWith("param_", StringComparison.Ordinal))]);
+            }
+
+            // The parameters besides the values: the path, and the store's own.
+            var others = (await SearchAsync(1)).Parameters.Length - 1;
+            var at = await SearchAsync(budget - others);
+            Assert.Equal(budget, at.Parameters.Length);
+            Assert.DoesNotContain(at.Parameters, p => p.StartsWith("param_" + ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal));
+
+            var past = await SearchAsync(budget - others + 1);
+            Assert.Contains(past.Parameters, p => p.StartsWith("param_" + ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal));
+            Assert.True(past.Parameters.Length <= budget, $"{past.Parameters.Length} parameters");
+
+            ClickHouseQueryLog.Note(
+                $"Request fields at the parameter budget on ClickHouse {await ClickHouseQueryLog.VersionAsync(data, Ct)} (#327)",
+                $"budget {budget}: {at.Fields.Length} fields at it ({at.Parameters.Length} parameters), {past.Fields.Length} one past it ({past.Parameters.Length} parameters, packed)");
+        }
+        finally
+        {
+            await client.ExecuteNonQueryAsync($"DROP USER IF EXISTS {name}", null, null, CancellationToken.None);
+            await client.ExecuteNonQueryAsync($"DROP ROLE IF EXISTS {name}_reader", null, null, CancellationToken.None);
+        }
     }
 
     /// <summary>

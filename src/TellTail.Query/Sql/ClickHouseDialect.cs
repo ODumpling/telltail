@@ -422,11 +422,12 @@ public sealed class ClickHouseDialect : ISqlDialect
     // through it finds nothing (#218); from 26.x it reads, but the number reads as a string ("100000000000000000000"
     // once extracted again, #327). Such a number in an object or array gets a fraction (100000000000000000000.0), which
     // reads as the same double on both; strings (from a quote to the next unescaped quote, as ClickHouse writes them) and
-    // every other number are kept. Only an object or array with 19 digits in a row is split up: every one holding such
-    // a number, and few others (digits in a string, a 64-bit integer of 19 or 20 digits), which come out as they went in.
-    // A bare number is left as it is, for Overflowed.
+    // every other number are kept. Only an object or array where a value starts (after ':', ',' or '[', as the text is
+    // compact) with 20 digits, or '-' and 19, is split up: every one holding such a number, and few others (a UInt64 of
+    // 20 digits or an Int64 of -19, such text inside a string), which come out as they went in. Ids of 19 digits, as
+    // strings, keys or 64-bit integers, aren't. A bare number is left as it is, for Overflowed.
     private static string Repair(string json) =>
-        $$"""if(match({{json}}, '^[\\[{]') AND match({{json}}, '[0-9]{19}'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
+        $$"""if(match({{json}}, '^[\\[{]') AND match({{json}}, '[:,\\[](?:-[0-9]{19}|[0-9]{20})'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
 
     // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
     // functions take an index as a 32-bit int (no array has that many elements).

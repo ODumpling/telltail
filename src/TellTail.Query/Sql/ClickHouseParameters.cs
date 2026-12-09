@@ -27,8 +27,9 @@ public static partial class ClickHouseParameters
     public const int MaxFields = 1000;
 
     /// <summary>
-    /// Fields the driver may send besides parameters and settings: compression, format, database, query id, JSON mode,
-    /// session, execution time and a role (6 as the store sends a read), rounded up.
+    /// Fields the driver may send besides parameters, settings and roles: compression, format, database, query id, JSON
+    /// modes, session and execution time (6 as the store sends a read), rounded up. Settings and roles are counted as the
+    /// connection and the read set them (<c>ClickHouseEventStore.ParameterBudget</c>).
     /// </summary>
     public const int DriverFields = 10;
 
@@ -38,8 +39,11 @@ public static partial class ClickHouseParameters
     // Arrays hold at most this many values: past it each placeholder of the array writes out more than it saves.
     private const int MaxChunk = 1024;
 
-    // Names of the array parameters: the prefix, then a counter (the translator's are its prefix and a counter only).
-    private const string ArrayPrefix = "tql_a";
+    /// <summary>
+    /// The start of the names of the array parameters <see cref="Pack"/> adds, then a counter (the translator's are its
+    /// prefix and a counter only).
+    /// </summary>
+    public const string ArrayPrefix = "tql_a";
 
     // The types the translator binds (ISqlDialect.Parameter): the only ones packed.
     private static readonly HashSet<string> Packable = [.. Enum.GetValues<SqlType>().Select(Type)];

@@ -47,10 +47,10 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 
 ### Supported ClickHouse versions
 
-ClickHouse 24.3 or later. For every change, CI runs the storage conformance suite (every kind of query the store answers, checked against the embedded store and live tail) on ClickHouse 25.8, 26.9 and 26.11.
+ClickHouse 24.3 or later. For every change, CI runs the storage conformance suite (every kind of query the store answers, checked against the embedded store and live tail) on ClickHouse 25.8, 26.9 and 26.11, and on data migrated from the embedded store to 25.8 and 26.11.
 
-- **26.1 and later** refuse a request of more than 1,000 fields (`http_max_fields`, a server setting). Each value a filter compares with, and each property path it reads, is a field of its own, so past about 980 of them TellTail sends the values the filter reads least in arrays, a few to each, still bound (never written into the query text). A filter and [selected signals](/features/live-tail-signals#size-limit) of the most different values the term cap allows (about 10,000) take arrays of 16.
-- **26.9 and later** refuse to turn off the analyzer (and 26.10 removed the old one). Heavy [trace searches](/features/traces#trace-list) that ask for it are run again without it.
+- **26.1 and later** refuse a request of more than 1,000 fields (`http_max_fields`, a server setting). Each value a filter compares with, and each property path it reads, is a field of its own, as is each setting (`set_...`) and role the connection string adds, so past about 980 of them (one fewer for each such setting or role) TellTail sends the values the filter reads least in arrays, a few to each, still bound (never written into the query text). A filter and [selected signals](/features/live-tail-signals#size-limit) of the most different values the term cap allows (about 10,000) take arrays of 16.
+- **The old analyzer:** heavy [trace searches](/features/traces#trace-list) ask for it (`allow_experimental_analyzer = 0`). 26.9 refuses that setting (code 452, `SETTING_CONSTRAINT_VIOLATION`), and TellTail runs the search again without it. 26.10 removed the old analyzer: 26.11 takes the setting and runs the search on the new analyzer all the same. A server or settings profile that refuses it on any version is handled as 26.9 is.
 - A whole number of 2^64 to 1e21 in size in an attribute (such as `1e20`) is a number on every version: ClickHouse writes it back as plain digits, which up to 25.x it can't parse and from 26.x reads as a string, and TellTail reads both as the number, in nested objects and arrays too.
 
 ## Metadata

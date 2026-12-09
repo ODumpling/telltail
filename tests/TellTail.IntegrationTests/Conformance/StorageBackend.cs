@@ -363,6 +363,8 @@ public class ClickHouseBackend : StorageBackend
             _container = new ClickHouseBuilder(Image)
                 .WithUsername(Username)
                 .WithPassword(Password)
+                // SQL access management, for tests that read as a user of their own (with a role).
+                .WithEnvironment("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
                 .Build();
             await _container.StartAsync(TestContext.Current.CancellationToken);
         }
