@@ -430,7 +430,7 @@ public sealed class ClickHouseMigration : IDisposable
         // Left by interrupted copies (of segments since deleted by retention; others were recopied).
         var ours = _state.Snapshot.Concat(_state.Copied.Keys)
             .Select(p => StagingTable(Signals.Single(s => p.StartsWith(s.Folder + "/", StringComparison.Ordinal)), p))
-            .SelectMany(t => new[] { t, EarlierTable(t), EarlierTable(t) + "_new" }).ToHashSet();
+            .SelectMany(t => new[] { t, FixedTable(t), EarlierTable(t), EarlierTable(t) + "_new" }).ToHashSet();
         foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(ours.Contains))
         {
             await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
@@ -562,16 +562,13 @@ public sealed class ClickHouseMigration : IDisposable
         // the key's heavy columns (attributes, events...) only for those (PREWHERE on the light key's columns).
         var range = $"{signal.Time} BETWEEN (SELECT min({signal.Time}) FROM {staging}) AND (SELECT max({signal.Time}) FROM {staging})";
         var candidates = signal.Rest.Count == 0 ? range : $"{range} AND {signal.LightKey} IN (SELECT {signal.LightKey} FROM {staging})";
-        // A staged row's key is of its attributes as written (StagedKey), as the table's rows are.
-        var parameters = new ClickHouseParameterCollection();
+        // Attributes ClickHouse can't parse are rewritten in the staging table, as ClickHouse stores them on ingest, so a
+        // staged row's key is that of the row the table holds (dual-written, or copied before), and the queries below
+        // need no parameter (one inside a window's partition or a joined subquery wasn't set, #320).
         var fixes = await AttributeFixesAsync(signal, staging, cancellationToken);
-        parameters.AddParameter("fixes", fixes);
-        // The rewrites go back keyed by the text read: one ClickHouse didn't find (a text the parameter didn't carry as it
-        // is) would be stored empty, so the copy stops instead.
-        var unmatched = $"SELECT count() FROM {staging} WHERE NOT isValidJSON(attributes) AND NOT mapContains({{fixes:Map(String, String)}}, attributes)";
-        if (fixes.Count > 0 && await CountAsync(_client, unmatched, cancellationToken, parameters) is > 0 and var count)
+        if (fixes.Count > 0)
         {
-            throw new EventMigrationException($"Segment {path}: {count} rows' attributes ClickHouse can't parse as JSON weren't matched to their rewrite.");
+            await FixAttributesAsync(signal, path, staging, fixes, queryId, cancellationToken);
         }
 
         // Every copy of a row is copied, so ClickHouse ends with as many copies of each as the segments hold (#320). Of a
@@ -580,33 +577,32 @@ public sealed class ClickHouseMigration : IDisposable
         // what an interrupted move didn't. A later segment's rows (and events, whose ids are their own) may have been
         // dual-written: the table's copies count as the segment's own, and one alike in every column to an earlier
         // segment's is taken as copied (the cutover then finds it missing).
-        var earlier = signal.HashRest && _state.Snapshot.Contains(path) ? await EarlierCopiesAsync(signal, staging, candidates, parameters, queryId, cancellationToken) : null;
-        var present = $"SELECT count() FROM {signal.Table} WHERE {candidates} AND {signal.Key} IN (SELECT {signal.StagedKey} FROM {staging})";
-        var before = await CountAsync(_client, present, cancellationToken, parameters);
+        var earlier = signal.HashRest && _state.Snapshot.Contains(path) ? await EarlierCopiesAsync(signal, staging, candidates, queryId, cancellationToken) : null;
+        var present = $"SELECT count() FROM {signal.Table} WHERE {candidates} AND {signal.Key} IN (SELECT {signal.Key} FROM {staging})";
+        var before = await CountAsync(_client, present, cancellationToken);
 
         // A row of the segment whose key it holds once and the table held none of before (most of them): copied unless
         // the table has it. One it holds more than once, or that an earlier segment holds too: as many of its copies as
         // the table is short of, numbered within the segment.
-        var repeated = $"SELECT {signal.StagedKey} FROM {staging} GROUP BY {signal.StagedKey} HAVING count() > 1";
+        var repeated = $"SELECT {signal.Key} FROM {staging} GROUP BY {signal.Key} HAVING count() > 1";
         var several = earlier is null ? repeated : $"{repeated} UNION ALL SELECT e_key FROM {earlier}";
-        var copies = await CountAsync(_client, $"SELECT count() FROM ({several})", cancellationToken, parameters) > 0;
-        var columns = signal.Columns.Replace("attributes", Signal.FixedAttributes + " AS attributes", StringComparison.Ordinal);
+        var copies = await CountAsync(_client, $"SELECT count() FROM ({several})", cancellationToken) > 0;
         var move =
             $"""
             INSERT INTO {signal.Table} ({signal.Columns})
-            SELECT {columns} FROM {staging}
-            WHERE {signal.StagedKey} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {candidates}){(copies ? $" AND {signal.StagedKey} NOT IN ({several})" : "")}
+            SELECT {signal.Columns} FROM {staging}
+            WHERE {signal.Key} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {candidates}){(copies ? $" AND {signal.Key} NOT IN ({several})" : "")}
             SETTINGS max_partitions_per_insert_block = 0
             """;
-        await _client.ExecuteNonQueryAsync(move, parameters, new QueryOptions { QueryId = queryId + "move" }, cancellationToken);
+        await _client.ExecuteNonQueryAsync(move, null, new QueryOptions { QueryId = queryId + "move" }, cancellationToken);
         if (copies)
         {
             var moveCopies =
                 $"""
                 INSERT INTO {signal.Table} ({signal.Columns})
-                SELECT {columns} FROM (
-                    SELECT *, sipHash128({signal.StagedKey}) AS m_key, row_number() OVER (PARTITION BY {signal.StagedKey}) AS m_copy
-                    FROM {staging} WHERE {signal.StagedKey} IN ({several})
+                SELECT {signal.Columns} FROM (
+                    SELECT *, sipHash128({signal.Key}) AS m_key, row_number() OVER (PARTITION BY {signal.Key}) AS m_copy
+                    FROM {staging} WHERE {signal.Key} IN ({several})
                 ) AS m
                 LEFT JOIN (
                     SELECT sipHash128({signal.Key}) AS t_key, count() AS t_count FROM {signal.Table}
@@ -616,13 +612,13 @@ public sealed class ClickHouseMigration : IDisposable
                 WHERE m.m_copy + {(earlier is null ? "0" : "e.e_count")} > t.t_count
                 SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
                 """;
-            await _client.ExecuteNonQueryAsync(moveCopies, parameters, new QueryOptions { QueryId = queryId + "copies" }, cancellationToken);
+            await _client.ExecuteNonQueryAsync(moveCopies, null, new QueryOptions { QueryId = queryId + "copies" }, cancellationToken);
         }
 
         Moved?.Invoke(path);
 
         var expected = staged + (earlier is null ? 0 : await CountAsync(_client, $"SELECT sum(e_count) FROM {earlier}", cancellationToken));
-        var after = await CountAsync(_client, present, cancellationToken, parameters);
+        var after = await CountAsync(_client, present, cancellationToken);
         if (after != expected)
         {
             throw new EventMigrationException($"Segment {path}: {staged} rows staged, {expected - staged} copies of them already in ClickHouse from other segments, but {after} found in ClickHouse after the copy.");
@@ -633,7 +629,7 @@ public sealed class ClickHouseMigration : IDisposable
         var days = new Dictionary<DateOnly, (long Rows, long Unique)>();
         var day = $"toString(toDate({signal.Time}))";
         using (var reader = await _client.ExecuteReaderAsync(
-            $"SELECT {day} AS d, count(), uniqExact({signal.StagedKey}) FROM {staging} GROUP BY d", parameters, null, cancellationToken))
+            $"SELECT {day} AS d, count(), uniqExact({signal.Key}) FROM {staging} GROUP BY d", null, null, cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
             {
@@ -660,12 +656,39 @@ public sealed class ClickHouseMigration : IDisposable
     }
 
     /// <summary>
+    /// Rewrites the staged rows' attributes ClickHouse can't parse as JSON (<see cref="AttributeFixesAsync"/>, keyed by
+    /// the text read): into a table beside the staging table, which then takes its place. A text the parameter didn't
+    /// carry as it is would be stored empty, so the copy stops instead.
+    /// </summary>
+    private async Task FixAttributesAsync(
+        Signal signal, string path, string staging, Dictionary<string, string> fixes, string queryId, CancellationToken cancellationToken)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("fixes", fixes);
+        var unmatched = $"SELECT count() FROM {staging} WHERE NOT isValidJSON(attributes) AND NOT mapContains({{fixes:Map(String, String)}}, attributes)";
+        if (await CountAsync(_client, unmatched, cancellationToken, parameters) is > 0 and var count)
+        {
+            throw new EventMigrationException($"Segment {path}: {count} rows' attributes ClickHouse can't parse as JSON weren't matched to their rewrite.");
+        }
+
+        var fixedTable = FixedTable(staging);
+        await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {fixedTable}", null, null, cancellationToken);
+        await _client.ExecuteNonQueryAsync($"CREATE TABLE {fixedTable} AS {signal.Table}", null, null, cancellationToken);
+        var columns = signal.Columns.Replace("attributes", Signal.FixedAttributes + " AS attributes", StringComparison.Ordinal);
+        await _client.ExecuteNonQueryAsync(
+            $"INSERT INTO {fixedTable} ({signal.Columns}) SELECT {columns} FROM {staging} SETTINGS max_partitions_per_insert_block = 0",
+            parameters, new QueryOptions { QueryId = queryId + "fix" }, cancellationToken);
+        await _client.ExecuteNonQueryAsync($"DROP TABLE {staging}", null, null, cancellationToken);
+        await _client.ExecuteNonQueryAsync($"RENAME TABLE {fixedTable} TO {staging}", null, null, cancellationToken);
+    }
+
+    /// <summary>
     /// The table's copies of a snapshot segment's rows before its first move (<see cref="EarlierTable"/>: key, count and
     /// day of each), made once: a redo reuses it, so the rows an interrupted move added aren't taken for another
     /// segment's. Filled under another name and renamed, so it is whole or missing.
     /// </summary>
     private async Task<string> EarlierCopiesAsync(
-        Signal signal, string staging, string candidates, ClickHouseParameterCollection parameters, string queryId, CancellationToken cancellationToken)
+        Signal signal, string staging, string candidates, string queryId, CancellationToken cancellationToken)
     {
         var earlier = EarlierTable(staging);
         if (await CountAsync(_client, $"EXISTS TABLE {earlier}", cancellationToken) == 1)
@@ -681,9 +704,9 @@ public sealed class ClickHouseMigration : IDisposable
             $"""
             INSERT INTO {earlier}_new
             SELECT {signal.Key} AS e_key, count() AS e_count, toString(toDate(any({signal.Time}))) AS e_day FROM {signal.Table}
-            WHERE {candidates} AND {signal.Key} IN (SELECT {signal.StagedKey} FROM {staging}) GROUP BY e_key
+            WHERE {candidates} AND {signal.Key} IN (SELECT {signal.Key} FROM {staging}) GROUP BY e_key
             """,
-            parameters, new QueryOptions { QueryId = queryId + "earlier" }, cancellationToken);
+            null, new QueryOptions { QueryId = queryId + "earlier" }, cancellationToken);
         await _client.ExecuteNonQueryAsync($"RENAME TABLE {earlier}_new TO {earlier}", null, null, cancellationToken);
         return earlier;
     }
@@ -943,6 +966,9 @@ public sealed class ClickHouseMigration : IDisposable
     // The table of a snapshot segment's rows' copies already in ClickHouse before its first move (EarlierCopiesAsync).
     private static string EarlierTable(string staging) => staging + "_earlier";
 
+    // The staging table with its attributes rewritten, before it takes the staging table's place (FixAttributesAsync).
+    private static string FixedTable(string staging) => staging + "_fixed";
+
     private static bool SameTarget(string a, string b)
     {
         var x = new ClickHouseClientSettings(a);
@@ -989,9 +1015,6 @@ public sealed class ClickHouseMigration : IDisposable
         public string Key => Rest.Count == 0
             ? LightKey
             : $"({Light}, cityHash64(toString(tuple({string.Join(", ", Rest.Select(c => c == "resource" ? "toString(resource)" : c))}))))";
-
-        /// <summary>The key of a staged row: of its attributes as the copy writes them.</summary>
-        public string StagedKey => Regex.Replace(Key, @"\battributes\b", FixedAttributes, RegexOptions.CultureInvariant);
 
         /// <summary>
         /// The key as DuckDB counts a segment file's distinct rows: a hash of the light key and the rest (a hash table of
