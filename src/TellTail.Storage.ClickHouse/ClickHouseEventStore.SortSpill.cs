@@ -24,6 +24,14 @@ public sealed partial class ClickHouseEventStore
     internal const string SortBlockSetting = "prefer_external_sort_block_bytes";
 
     /// <summary>
+    /// The setting that runs a trace search with a heavy filter that reads a few paths over and over on ClickHouse's old
+    /// analyzer (0; see <see cref="OldAnalyzerPaths"/>). ClickHouse 26.9 refuses to turn the analyzer off (SETTING_CONSTRAINT_VIOLATION,
+    /// naming it or its alias <c>enable_analyzer</c>), and so may a settings profile: such a server gets the query again
+    /// without it, as for the spill settings. From 26.10 the old analyzer is gone and the setting is taken but ignored.
+    /// </summary>
+    internal const string OldAnalyzerSetting = "allow_experimental_analyzer";
+
+    /// <summary>
     /// How long the queries leave out <see cref="SortRatioSetting"/> or <see cref="SortBlockSetting"/> after the server
     /// rejected it, before one query sends it again: an upgrade, a changed profile or another replica may take it by then.
     /// Each setting has its own: a server from 24.5 to 24.11 takes the block size but not the ratio. (Behind a load
@@ -59,6 +67,7 @@ public sealed partial class ClickHouseEventStore
     // its profile, not on the query.
     private readonly SpillSetting _sortRatio = new(SortRatioSetting, SortRatioName());
     private readonly SpillSetting _sortBlocks = new(SortBlockSetting, SortBlockName());
+    private readonly SpillSetting _oldAnalyzer = new(OldAnalyzerSetting, OldAnalyzerName());
 
     /// <summary>Tests: the clock (its monotonic timestamps) that times <see cref="SpillSettingsRetryAfter"/>.</summary>
     internal TimeProvider Time { get; set; } = TimeProvider.System;
@@ -89,28 +98,36 @@ public sealed partial class ClickHouseEventStore
     /// <paramref name="smallSortBlocks"/>, do blocks of <see cref="SpilledSortBlockBytes"/>
     /// (<see cref="SortBlockSetting"/>) for a sort that spills. A server that rejects either setting gets the query
     /// again without that one, and the queries leave it out for <see cref="SpillSettingsRetryAfter"/>; then one query tries
-    /// it again. (An aggregation spills at the lower of its byte limit and that ratio's, so it needs no such setting.)
+    /// it again. (An aggregation spills at the lower of its byte limit and that ratio's, so it needs no such setting.) With
+    /// <paramref name="oldAnalyzer"/>, the query also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>),
+    /// with the same fallback. Each query sent is announced to <paramref name="sending"/> (its id and settings) first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
-        Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken)
+        Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken,
+        bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null)
     {
         // The settings this query sends, each with the state it saw (see SpillSetting.ToSend).
-        var sending = new List<(SpillSetting Setting, object Value, long Seen)>(2);
+        var optional = new List<(SpillSetting Setting, object Value, long Seen)>(3);
         if (_sortRatio.ToSend(Time) is { } ratio)
         {
-            sending.Add((_sortRatio, 0, ratio));
+            optional.Add((_sortRatio, 0, ratio));
         }
 
         if (smallSortBlocks && _sortBlocks.ToSend(Time) is { } blocks)
         {
-            sending.Add((_sortBlocks, SpilledSortBlockBytes, blocks));
+            optional.Add((_sortBlocks, SpilledSortBlockBytes, blocks));
+        }
+
+        if (oldAnalyzer && _oldAnalyzer.ToSend(Time) is { } analyzer)
+        {
+            optional.Add((_oldAnalyzer, 0, analyzer));
         }
 
         while (true)
         {
             var sent = new Dictionary<string, object>(settings);
-            foreach (var (setting, value, _) in sending)
+            foreach (var (setting, value, _) in optional)
             {
                 sent[setting.Name] = value;
             }
@@ -119,16 +136,18 @@ public sealed partial class ClickHouseEventStore
             var rejected = -1;
             try
             {
-                var result = await ReadAsync(sql, parameters, read, cancellationToken, settings: sent);
+                var id = Guid.NewGuid().ToString();
+                sending?.Invoke(id, sent);
+                var result = await ReadAsync(sql, parameters, read, cancellationToken, id, sent);
                 settled = true;
-                foreach (var (setting, _, seen) in sending)
+                foreach (var (setting, _, seen) in optional)
                 {
                     setting.Taken(seen);
                 }
 
                 return result;
             }
-            catch (ClickHouseServerException e) when ((rejected = Rejected(e, sending)) >= 0)
+            catch (ClickHouseServerException e) when ((rejected = Rejected(e, optional)) >= 0)
             {
                 // Without the ratio a sort spills only once the query also uses that share of the memory free when it
                 // starts (or, before 24.12, at its byte limit alone); without the block size it merges its files back in
@@ -140,7 +159,7 @@ public sealed partial class ClickHouseEventStore
                 // A probe that failed otherwise (or was cancelled) tells nothing: the next query tries again.
                 if (!settled)
                 {
-                    foreach (var (setting, _, seen) in sending)
+                    foreach (var (setting, _, seen) in optional)
                     {
                         setting.Unsettled(seen, Time);
                     }
@@ -148,8 +167,8 @@ public sealed partial class ClickHouseEventStore
             }
 
             // Run again without it (any other still sent, and still a probe if it was one).
-            sending[rejected].Setting.Rejected(Time);
-            sending.RemoveAt(rejected);
+            optional[rejected].Setting.Rejected(Time);
+            optional.RemoveAt(rejected);
 
             // Not run again once cancelled (nor a kill sent for a query that never started).
             cancellationToken.ThrowIfCancellationRequested();
@@ -158,17 +177,26 @@ public sealed partial class ClickHouseEventStore
 
     // Which of the settings sent a rejection names (itself, not a setting whose name starts with it, before any hint), or
     // -1 for none.
-    private static int Rejected(ClickHouseServerException e, List<(SpillSetting Setting, object Value, long Seen)> sending)
+    private static int Rejected(ClickHouseServerException e, List<(SpillSetting Setting, object Value, long Seen)> sending) =>
+        sending.FindIndex(s => Rejects(e, s.Setting.Pattern));
+
+    /// <summary>
+    /// Tests: whether <paramref name="e"/> is a server's refusal of <see cref="OldAnalyzerSetting"/>, which the trace search
+    /// then runs again without (checked against a real server's answer).
+    /// </summary>
+    internal static bool RejectsOldAnalyzer(ClickHouseServerException e) => Rejects(e, OldAnalyzerName());
+
+    // Whether e is a rejection of the setting named by pattern (itself, before any hint).
+    private static bool Rejects(ClickHouseServerException e, Regex pattern)
     {
         if (!SettingRejections.Contains(e.ErrorCode))
         {
-            return -1;
+            return false;
         }
 
         var message = e.Message;
         var hint = message.IndexOf(SettingHint, StringComparison.Ordinal);
-        var named = hint < 0 ? message : message[..hint];
-        return sending.FindIndex(s => s.Setting.Pattern.IsMatch(named));
+        return pattern.IsMatch(hint < 0 ? message : message[..hint]);
     }
 
     [GeneratedRegex($"(?<![A-Za-z0-9_]){SortRatioSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
@@ -176,6 +204,10 @@ public sealed partial class ClickHouseEventStore
 
     [GeneratedRegex($"(?<![A-Za-z0-9_]){SortBlockSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex SortBlockName();
+
+    // The old analyzer's setting under either of its names (enable_analyzer from ClickHouse 24.7).
+    [GeneratedRegex($"(?<![A-Za-z0-9_])(?:{OldAnalyzerSetting}|enable_analyzer)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex OldAnalyzerName();
 
     /// <summary>
     /// Whether the server takes a setting the queries send: <see cref="NeverRejected"/> while it does (every query sends

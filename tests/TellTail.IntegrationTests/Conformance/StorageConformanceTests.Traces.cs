@@ -4,8 +4,10 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
+using TellTail.Core.Events;
 using TellTail.Core.Traces;
 using TellTail.Query;
+using TellTail.Query.Sql;
 using TellTail.Server;
 using TellTail.Storage.ClickHouse;
 
@@ -185,24 +187,363 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Theory]
-    [InlineData("a{i} = {i}", "")]
-    [InlineData("a{i} in [0, 1, null]", "fast,slow")] // null matches the missing attributes
-    [InlineData("`http.route`=@Name", "")]
-    [InlineData("`http.route`!=@Name", "fast,slow")]
-    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string term, string expected)
+    [MemberData(nameof(TraceFiltersAtTheLimit))]
+    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string filter, string expected, bool heavy, bool oldAnalyzer)
     {
-        // The trace list writes the filter twice in its SQL (#197): the issue's shapes, filled up to the length limit. The
-        // heaviest shapes (a=b, modulo chains) run on events only (Expressions_at_the_limits): twice over, ClickHouse
-        // takes longer than the query timeout to analyse them (#210).
-        var data = await Backend.DatasetAsync("trace-limit",
-            new[] { Span(TraceA, "0000000000000001", T0, 400) },
-            new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, route: "/health") });
+        // The issue's shapes (#197), filled up to the length limit, and the heaviest ones (#210): a=b, which reads both
+        // attributes as every type, modulo chains, the most syntax tree per character, and nested array matches; and others
+        // on either side of ClickHouse's heavy filters (TraceFilterWeight). On ClickHouse, the test output (and a GitHub
+        // Actions job summary) reports the time each took on the server.
+        Assert.True(filter.Length <= TqlParser.MaxLength);
+        Assert.Equal((heavy, oldAnalyzer), TraceFilterWeight(filter));
+        var data = await TraceLimitDatasetAsync();
         var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
 
-        var list = await ListTracesAsync(data, UpToTheLimit(i => term.Replace("{i}", i.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)));
+        var (list, sent) = await ListTracesSentAsync(data, filter);
 
         Assert.Equal(expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).Order(), list.Traces.Select(t => t.TraceId).Order());
+        await AssertTraceSearchSentAsync(data, filter, sent, report: true);
     }
+
+    // Each filter, what it finds, and whether it is heavy and asks for the old analyzer.
+    public static TheoryData<string, string, bool, bool> TraceFiltersAtTheLimit() => new()
+    {
+        // Each path read once: light up to 257 KiB of SQL.
+        { UpToTheLimit(i => $"a{i} = {i}"), "", false, false },
+        { UpToTheLimit(i => $"a{i} in [0, 1, null]"), "fast,slow", false, false }, // null matches the missing attributes
+        // One path read hundreds of times: light under 256 KiB (133 KiB) ...
+        { UpToTheLimit(_ => "`http.route`=@Name"), "", false, false },
+        { UpToTheLimit(_ => "`http.route`!=@Name"), "fast,slow", false, false },
+        // ... heavy from it (318 KiB).
+        { UpToTheLimit(i => $"a = {i}"), "fast,slow", true, true },
+        // Heavy at 515.8 KiB, reading most paths twice.
+        { UpToTheLimit(i => $"a{i} > a{i + 1}"), "", true, false },
+        { UpToTheLimit(_ => "a=b"), "slow", true, true },
+        { ModuloChains, "fast", true, true }, // every a % a % ... is 0
+        { UpToTheLimit(_ => "a[*][?].b[*][?]=1"), "", true, true }, // a is no array
+        // Shorter modulo chains, 9 copies (1,175 characters, 499 KiB of SQL) and 5 (277 KiB).
+        { ModuloChainCopies(9), "fast", true, true },
+        { ModuloChainCopies(5), "fast", true, true },
+        // Chains up to the limit over paths the spans lack, cycling so that copies differ: over 4 (5 paths with b, the most
+        // that asks for the old analyzer) and over 17 (past 100 s on the old analyzer on 25.8).
+        { ModuloChainsOver(4), "", true, true },
+        { ModuloChainsOver(17), "", true, false },
+    };
+
+    // copies of a % a % ... % a = b (63 reads each, as ModuloChains repeats up to the length limit).
+    private static string ModuloChainCopies(int copies) =>
+        string.Join(" or ", Enumerable.Repeat(string.Join("%", Enumerable.Repeat("a", 63)) + "=b", copies));
+
+    // a0 % a1 % ... = b chains (63 reads each) up to the length limit, cycling through paths a0 to a{paths - 1}.
+    private static string ModuloChainsOver(int paths) =>
+        UpToTheLimit(c => string.Join("%", Enumerable.Range(0, 63).Select(i => $"a{((c * 63) + i) % paths}")) + "=b");
+
+    /// <summary>
+    /// The server takes the old analyzer's setting, or refuses it in a way the trace search recognizes, and then runs the
+    /// search again without it (#210; ClickHouse 26.9 refuses it): any other answer would fail every heavy search of few
+    /// paths there. The answer is reported.
+    /// </summary>
+    [Fact]
+    public async Task The_server_takes_the_old_analyzer_or_refuses_it_as_trace_searches_expect()
+    {
+        var data = await TraceLimitDatasetAsync();
+        Assert.SkipUnless(data.Traces is ClickHouseEventStore, "The old analyzer is ClickHouse's.");
+
+        var refusal = await ClickHouseQueryLog.OldAnalyzerRefusalAsync(data, Ct);
+
+        ClickHouseQueryLog.Note(
+            $"ClickHouse {await ClickHouseQueryLog.VersionAsync(data, Ct)} asked for the old analyzer",
+            refusal is null ? "taken" : $"refused: code {refusal.ErrorCode}: {refusal.Message}");
+        Assert.True(refusal is null || ClickHouseEventStore.RejectsOldAnalyzer(refusal), refusal?.Message);
+    }
+
+    /// <summary>
+    /// What a heavy filter's candidates cost (every trace with a span in range, #210), reported: heavy filters that find
+    /// one trace of <see cref="DenseTraces"/> in range, against the range without a filter and light filters as
+    /// selective. Each finds its trace.
+    /// </summary>
+    [Fact]
+    public async Task Selective_heavy_trace_filters_over_a_range_dense_with_traces_find_their_trace()
+    {
+        Assert.SkipUnless(Backend is ClickHouseBackend, "Heavy trace filters are ClickHouse's.");
+        const string target = "f0000000000000000000000000000001";
+        var spans = new List<Span>();
+        for (var i = 1; i <= DenseTraces; i++)
+        {
+            var trace = i.ToString("x32", CultureInfo.InvariantCulture);
+            var root = Span(trace, "0000000000000001", T0.AddMilliseconds(i), 10) with { Attributes = Attributes(("a", i), ("b", i + 1)) };
+            spans.AddRange([root, Span(trace, "0000000000000002", root.Start.AddMilliseconds(1), 5, parent: root.SpanId, name: "child")]);
+        }
+
+        spans.Add(Span(target, "0000000000000001", T0.AddSeconds(5), 10) with { Attributes = Attributes(("a", 7), ("b", 7), ("a0", 2), ("a1", 1)) });
+        var data = await Backend.DatasetAsync("trace-dense", TraceLimitSettings, spans.ToArray());
+        var range = $"&from={Uri.EscapeDataString(T0.AddMinutes(-1).ToString("O"))}&to={Uri.EscapeDataString(T0.AddHours(1).ToString("O"))}";
+        var over = $"over {DenseTraces + 1:N0} traces";
+
+        var (all, allSent) = await ListTracesSentAsync(data, "", range);
+        Assert.True(all.Truncated);
+        await ClickHouseQueryLog.ReportTraceSearchAsync(data, allSent[^1].Id, "(no filter)", Ct, over);
+        foreach (var (filter, heavy) in new[]
+        {
+            ("a = b", false), (UpToTheLimit(_ => "a=b"), true),
+            ("a0 > a1", false), (UpToTheLimit(i => $"a{i} > a{i + 1}"), true),
+        })
+        {
+            Assert.Equal(heavy, IsHeavyTraceFilter(filter));
+            var (list, sent) = await ListTracesSentAsync(data, filter, range);
+            Assert.Equal([target], list.Traces.Select(t => t.TraceId));
+            await AssertTraceSearchSentAsync(data, filter, sent);
+            await ClickHouseQueryLog.ReportTraceSearchAsync(data, sent[^1].Id, filter, Ct, over);
+        }
+    }
+
+    // The traces in range of the dense trace search (a root and a child each), besides the one its filters find.
+    private const int DenseTraces = 10_000;
+
+    // A query timeout for the trace filters at the limits: they assert results, and report how long they took (on a
+    // runner that varies about two-fold, the heaviest have taken over half of the default 30 seconds on ClickHouse 25.8).
+    // Under the 100 s timeouts of the test's HTTP client and of the ClickHouse driver, so a search that runs too long is
+    // the server's 503.
+    private static readonly Dictionary<string, string> TraceLimitSettings = new() { ["Query:Timeout"] = "00:01:30" };
+
+    /// <summary>
+    /// A heavy trace filter (#210: on ClickHouse, written once, one at a time, and, if it reads its paths over and over, before 26.9 on the old
+    /// analyzer) finds what it finds alone: each filter here, alone and padded past
+    /// <see cref="ClickHouseEventStore.HeavyTraceFilterSql"/> characters of SQL with terms that match nothing, gives the
+    /// same summaries, all of them and the first (with its truncation). Over
+    /// traces of several spans, one with a span resent with other values (its first copy counts) and one that starts
+    /// before the range (a span in range finds it, and it is summarized whole). Values as each type, in arithmetic
+    /// (NaN and infinity too), as null, exactly, in arrays (lambdas, which the old analyzer binds wrongly when nested under
+    /// one name), built-ins and resource attributes, times relative to now, <c>if</c>, patterns and extracts.
+    /// </summary>
+    [Theory]
+    [InlineData("a = b or b = a", "S")]
+    [InlineData("a = 1 or a = 2", "F,S")]
+    [InlineData("a = 2 or a = 'x' or a = true", "F")]
+    [InlineData("a = 7", "")] // the resent copy only
+    [InlineData("a = 9 or a = 8", "W")] // the root before the range, the child in it
+    [InlineData("@Duration < 100 and (a = 2 or a = 3)", "F")]
+    [InlineData("a % a = 0 and a % 2 = 0", "F,W")]
+    [InlineData("typeof(a) = 'number' and a > 1 and a < 3", "F")]
+    [InlineData("a = 9007199254740993 or a = 1", "S")]
+    [InlineData("has(b) and b = 0 and b != a", "F")]
+    [InlineData("items[?] = a or a = 5", "D,S")]
+    [InlineData("items[*] = b and b != null", "F")]
+    [InlineData("items[*] > 0 and items[?] > 2", "S")]
+    [InlineData("m[*][?].b[*][?] = 1", "S")]
+    [InlineData("m[?][?].b[?][?] = 2 or m[?][?].b[?][?] = 3", "F")]
+    [InlineData("c = null and c in [1, null]", "D,F,S,W")]
+    [InlineData("not (a = 1 or a = 2)", "D,S,W")]
+    [InlineData("@Service not in ['api', 'web']", "S")]
+    [InlineData("@Kind = 'Client' or @Status = 'Error'", "S")]
+    [InlineData("not has(@Environment)", "D,F,W")]
+    [InlineData("@Resource.host = 'b'", "F")]
+    [InlineData("@Resource.host = ''", "D")]
+    [InlineData("not has(@Resource.host)", "W")]
+    [InlineData("@Timestamp < now() - 1d and @Duration > 100", "S")]
+    [InlineData("(if a > 1 then 'big' else 'small') = 'small'", "S")]
+    [InlineData("if a > 1 then a * 2 else 0 > 9", "D,W")]
+    [InlineData("big * 10 > 1e308", "S")]
+    [InlineData("big * 10 - big * 10 = null and has(big)", "S")]
+    [InlineData("a / 0 = null and a = 2", "F")]
+    [InlineData("`http.route` like '/ord%' or `http.route` ci_contains 'HEALTH'", "F,S")]
+    [InlineData("extract(`http.route`, '/([a-z]+)') = 'health'", "F")]
+    [InlineData("extract(extract(`http.route`, '/([a-z]+)'), '^(h)') = 'h'", "F")]
+    [InlineData("extract(`http.route`, '/(o)(r)') = 'o'", "S")]
+    public async Task Heavy_trace_filters_find_what_they_find_alone(string filter, string expected)
+    {
+        var data = await TraceHeavyDatasetAsync();
+        var ids = new Dictionary<string, string> { ["S"] = TraceA, ["F"] = TraceB, ["D"] = TraceDup, ["W"] = TraceWide };
+        var padded = $"({filter}) or (z=y";
+        while (!IsHeavyTraceFilter(padded + ")"))
+        {
+            padded += " or z=y";
+        }
+
+        padded += ")";
+        Assert.False(IsHeavyTraceFilter(filter));
+        Assert.True(padded.Length <= TqlParser.MaxLength);
+        var range = $"&from={Uri.EscapeDataString(T0.AddMinutes(-1).ToString("O"))}";
+        var traces = expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).ToList();
+
+        foreach (var limit in new[] { "", "&limit=1" })
+        {
+            var (alone, aloneSent) = await ListTracesSentAsync(data, filter, range + limit);
+            Assert.All(alone.Traces, t => Assert.Equal(HeavySummaries[t.TraceId], t));
+            await AssertTraceSearchSentAsync(data, filter, aloneSent);
+
+            // Heavy filters are ClickHouse's (the embedded store runs them as any other, and the padded ones take most of
+            // the query timeout on it).
+            if (data.Traces is ClickHouseEventStore)
+            {
+                var (heavy, heavySent) = await ListTracesSentAsync(data, padded, range + limit);
+                Assert.Equal(alone.Traces, heavy.Traces);
+                Assert.Equal(alone.Truncated, heavy.Truncated);
+                await AssertTraceSearchSentAsync(data, padded, heavySent);
+            }
+
+            if (limit == "")
+            {
+                Assert.Equal(traces.Order(), alone.Traces.Select(t => t.TraceId).Order());
+                Assert.False(alone.Truncated);
+            }
+            else
+            {
+                Assert.Equal(Math.Min(traces.Count, 1), alone.Traces.Count);
+                Assert.Equal(traces.Count > 1, alone.Truncated);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The filters of <see cref="Expressions_at_the_limits_run_on_the_store"/> that are heavy as trace filters (on attributes
+    /// alone), over a trace for each of its events with a span of its attributes: the traces found are those whose event
+    /// live tail matches.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(HeavyTraceExpressions))]
+    public async Task Heavy_expressions_at_the_limits_find_the_traces_of_the_events_they_match(string filter)
+    {
+        var events = FilterCases.LiveEvents;
+        var data = await Backend.DatasetAsync("trace-live", TraceLimitSettings,
+            events.Select((e, i) => Span($"{i + 1:x32}", "0000000000000001", T0.AddSeconds(i), 1) with { Attributes = e.Attributes }).ToArray());
+        var matches = EventPredicate.Compile(TqlParser.Parse(filter), await data.Query.CaseMappingAsync(Ct));
+
+        var (list, sent) = await ListTracesSentAsync(data, filter);
+
+        Assert.Equal(events.Select((e, i) => (e, i)).Where(x => matches(x.e)).Select(x => $"{x.i + 1:x32}").Order(), list.Traces.Select(t => t.TraceId).Order());
+        await AssertTraceSearchSentAsync(data, filter, sent, report: true);
+    }
+
+    public static TheoryData<string> HeavyTraceExpressions() =>
+        new(ExtremeExpressions().Select(row => row.Data).Where(f => !f.Contains('@') && IsHeavyTraceFilter(f)));
+
+    // Whether ClickHouse runs a trace filter as heavy (#210).
+    private static bool IsHeavyTraceFilter(string filter) => TraceFilterWeight(filter).Heavy;
+
+    // How ClickHouse runs a trace filter (#210): whether it is heavy, and whether its search asks for the old analyzer.
+    private static (bool Heavy, bool OldAnalyzer) TraceFilterWeight(string filter)
+    {
+        var tql = TqlParser.Parse(filter, TqlTarget.Spans);
+        return ClickHouseEventStore.TraceFilterWeight(tql, SqlTranslator.Translate(tql, ClickHouseDialect.Instance, target: TqlTarget.Spans).Sql.Length);
+    }
+
+    /// <summary>
+    /// Lists traces as <see cref="ListTracesAsync"/> does; on ClickHouse, also gives the id and settings of each trace
+    /// search query the store sent for it (more than one when the server refused a setting).
+    /// </summary>
+    private static async Task<(TraceEndpoints.TraceListDto List, IReadOnlyList<(string Id, IReadOnlyDictionary<string, object> Settings)> Sent)> ListTracesSentAsync(
+        Dataset data, string filter, string extra = "")
+    {
+        var sent = new List<(string, IReadOnlyDictionary<string, object>)>();
+        if (data.Traces is not ClickHouseEventStore clickHouse)
+        {
+            return (await ListTracesAsync(data, filter, extra), sent);
+        }
+
+        clickHouse.TraceSearchSent = (id, settings) =>
+        {
+            lock (sent)
+            {
+                sent.Add((id, settings));
+            }
+        };
+        try
+        {
+            return (await ListTracesAsync(data, filter, extra), sent);
+        }
+        finally
+        {
+            clickHouse.TraceSearchSent = null;
+        }
+    }
+
+    /// <summary>
+    /// On ClickHouse: the trace search asked for the old analyzer exactly when its filter is heavy and reads its paths
+    /// over and over (<see cref="ClickHouseEventStore.TraceFilterWeight"/>), and its query (the last one sent, which
+    /// finished) ran on it exactly when the server still has it (before 26.9). A server that refuses the setting (26.9)
+    /// gets the search again without it, and later searches leave it out (for 5 minutes, which
+    /// <c>ClickHouseSpillSettingsTests</c> covers). With <paramref name="report"/>, reports the time it took on the server.
+    /// </summary>
+    private async Task AssertTraceSearchSentAsync(
+        Dataset data, string filter, IReadOnlyList<(string Id, IReadOnlyDictionary<string, object> Settings)> sent, bool report = false)
+    {
+        if (data.Traces is not ClickHouseEventStore)
+        {
+            return;
+        }
+
+        var asks = TraceFilterWeight(filter).OldAnalyzer;
+        var refused = await ClickHouseQueryLog.OldAnalyzerRefusalAsync(data, Ct) is not null;
+        Assert.NotEmpty(sent);
+        var askedFirst = sent[0].Settings.ContainsKey(ClickHouseEventStore.OldAnalyzerSetting);
+        Assert.True(asks ? askedFirst || refused : !askedFirst, $"Asked for the old analyzer: {askedFirst}; expected: {asks}; refused: {refused}.");
+        Assert.Equal(askedFirst && refused ? 2 : 1, sent.Count);
+        var (id, _) = sent[^1];
+        if (report && Backend is ClickHouseBackend)
+        {
+            await ClickHouseQueryLog.ReportTraceSearchAsync(data, id, filter, Ct);
+        }
+
+        var oldAnalyzer = asks && !refused && await ClickHouseQueryLog.VersionAsync(data, Ct) < new Version(26, 10);
+        Assert.Equal(oldAnalyzer, await ClickHouseQueryLog.RanOnTheOldAnalyzerAsync(data, id, Ct));
+    }
+
+    // a = b = 1 and items [1, 3] in the slow trace; a = 2, b = 0 and items [0] in the fast one.
+    private Task<Dataset> TraceLimitDatasetAsync() => Backend.DatasetAsync("trace-limit", TraceLimitSettings,
+        new[] { Span(TraceA, "0000000000000001", T0, 400) with { Attributes = Attributes(("http.route", "/orders"), ("a", 1), ("b", 1), ("items", new[] { 1, 3 })) } },
+        new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2) with { Attributes = Attributes(("http.route", "/health"), ("a", 2), ("b", 0), ("items", new[] { 0 })) } });
+
+    private const string TraceDup = "d0000000000000000000000000000001";
+    private const string TraceWide = "e0000000000000000000000000000001";
+
+    // S (TraceA): a = b = 1, items [1, 3], m [[{b: [[1]]}]], big 1e308, environment prod, and a failed db client child.
+    // F (TraceB): a = 2, b = 0, items [0], m [[{b: [[2]]}]], host b. D: a = 5 and host '', resent later with a = 7 and
+    // failed. W: a root before the range (a = 9) and a child in it (a = 8), without a host. The range starts at T0 - 1m.
+    private static readonly Span HeavyD = Span(TraceDup, "0000000000000005", T0.AddSeconds(20), 50, name: "GET /d", route: "/d", host: "") with
+    {
+        Attributes = Attributes(("http.route", "/d"), ("a", 5)),
+    };
+
+    private Task<Dataset> TraceHeavyDatasetAsync() => Backend.DatasetAsync("trace-heavy", TraceLimitSettings,
+        new[]
+        {
+            Span(TraceA, "0000000000000001", T0, 400) with
+            {
+                Environment = "prod",
+                Attributes = Attributes(("http.route", "/orders"), ("a", 1), ("b", 1), ("items", new[] { 1, 3 }), ("m", NestedArray(1)), ("big", 1e308)),
+            },
+            Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 5, parent: "0000000000000001", name: "SELECT orders", service: "db",
+                status: SpanStatuses.Error, kind: SpanKinds.Client) with { Environment = "prod" },
+            Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, name: "GET /health", route: "/health", host: "b") with
+            {
+                Attributes = Attributes(("http.route", "/health"), ("a", 2), ("b", 0), ("items", new[] { 0 }), ("m", NestedArray(2))),
+            },
+            HeavyD,
+            Span(TraceWide, "0000000000000007", T0.AddMinutes(-10), 1000, name: "GET /w", route: "/w") with
+            {
+                Attributes = Attributes(("http.route", "/w"), ("a", 9)),
+                Resource = new Dictionary<string, string>(),
+            },
+            Span(TraceWide, "0000000000000008", T0.AddSeconds(30), 20, parent: "0000000000000007", name: "GET /w/child", route: "/w") with
+            {
+                Attributes = Attributes(("http.route", "/w"), ("a", 8)),
+                Resource = new Dictionary<string, string>(),
+            },
+        },
+        new[] { HeavyD with { IngestedAt = T0.AddMinutes(1), Status = SpanStatuses.Error, Attributes = Attributes(("http.route", "/d"), ("a", 7)) } });
+
+    // [[{"b": [[n]]}]]
+    private static object NestedArray(int n) => new[] { new[] { new { b = new[] { new[] { n } } } } };
+
+    // The trace-heavy dataset's summaries, whichever span finds them: D's from its first copy, W's from both its spans.
+    private static readonly Dictionary<string, TraceSummary> HeavySummaries = new()
+    {
+        [TraceA] = new(TraceA, T0, 400_000_000, "GET /orders", "api", 2, 1, true),
+        [TraceB] = new(TraceB, T0.AddSeconds(5), 2_000_000, "GET /health", "api", 1, 0, true),
+        [TraceDup] = new(TraceDup, T0.AddSeconds(20), 50_000_000, "GET /d", "api", 1, 0, true),
+        [TraceWide] = new(TraceWide, T0.AddMinutes(-10), 630_020_000_000, "GET /w", "api", 2, 0, true),
+    };
 
     [Fact]
     public async Task Trace_list_sorts_by_duration_and_honors_the_time_range_and_limit()

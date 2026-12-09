@@ -188,4 +188,125 @@ public sealed class ClickHouseTranslatorTests
             statement.Sql);
         Assert.Equal([300_000L, "[\"Elapsed\"]", 0.95], statement.Parameters.Select(p => p.Value));
     }
+
+    /// <summary>
+    /// A value that recurs is bound once, its placeholder placed at each use: current ClickHouse releases (measured on
+    /// 26.11) refuse a request with 1000 query parameters or more, and a=b up to the length limit had 1170 (#210).
+    /// Values of different types stay apart.
+    /// </summary>
+    [Fact]
+    public void A_value_that_recurs_is_bound_once()
+    {
+        var filter = SqlTranslator.Translate(TqlParser.Parse("a = b or b = a or a = 1 or a = '1' or b = 1"), ClickHouseDialect.Instance);
+
+        Assert.Equal(["[\"a\"]", "[\"b\"]", 1.0, "1"], filter.Parameters.Select(p => p.Value));
+        Assert.Equal(4, filter.Sql.Split("{tql0:String}").Length - 1);
+        Assert.Equal(2, filter.Sql.Split("{tql2:Float64}").Length - 1);
+
+        var limit = string.Join(" or ", Enumerable.Repeat("a=b", 585));
+        Assert.Equal(2, SqlTranslator.Translate(TqlParser.Parse(limit), ClickHouseDialect.Instance).Parameters.Count);
+    }
+
+    /// <summary>
+    /// No lambda in a filter's SQL reuses the name of a lambda it sits inside: ClickHouse's old analyzer, which heavy
+    /// trace searches ask for (#210), binds such a name to the wrong lambda. Filters with a lambda of every kind, each
+    /// nested in itself and in the others.
+    /// </summary>
+    [Theory]
+    [InlineData("a % a % a = b and a / 0 = null")]
+    [InlineData("a = b and a != 1 and a in [1, 'x', true, null]")]
+    [InlineData("a[*][?].b[*][?] = 1 and m[?][?].b[?][?] = a")]
+    [InlineData("items[*] = b and items[?] > a % 2 and items[*].c[?].d = a")]
+    [InlineData("x[*].y[*].z[*] = 1 and x[?].y[?].z[?] = x.y")]
+    [InlineData("big * 10 - big * 10 = null and a.b[0].c = 1 and a.`0` = 2")]
+    [InlineData("(if a > 1 then a * 2 else b % 3) > 9 and (if a[?] > 1 then 'big' else 'small') = 'small'")]
+    [InlineData("extract(extract(`http.route`, '/([a-z]+)'), '^(h)') = 'h' and `http.route` ci_contains 'x'")]
+    [InlineData("typeof(a) = 'number' and has(a.b) and not has(c[*].d) and a like '%x%'")]
+    [InlineData("@Duration > a and @Timestamp < now() - 1d and @Resource.host = a")]
+    public void No_lambda_reuses_the_name_of_one_it_sits_inside(string filter)
+    {
+        var sql = SqlTranslator.Translate(TqlParser.Parse(filter, TqlTarget.Spans), ClickHouseDialect.Instance, target: TqlTarget.Spans).Sql;
+
+        Assert.Contains("->", sql);
+        Assert.Null(ShadowedLambda(sql));
+    }
+
+    [Fact]
+    public void A_lambda_that_reuses_the_name_of_one_it_sits_inside_is_found()
+    {
+        Assert.Equal("x", ShadowedLambda("arrayMap(x -> arrayExists(x -> x > 1, [x]), [1])"));
+        Assert.Equal("k", ShadowedLambda("arrayFold((acc, k) -> arrayMap(k -> k, acc), [1], [])"));
+        Assert.Null(ShadowedLambda("arrayMap(x -> x, [arrayMap(x -> x, [1])])")); // in the array, not the body
+        Assert.Null(ShadowedLambda("arrayMap(x -> x, [1]) + arrayMap(x -> '(x -> x', [1])[1]"));
+    }
+
+    // The first lambda parameter that reuses the name of one of the lambdas it sits inside, or null. A lambda's body runs
+    // from its arrow to the comma or closing bracket that ends its argument; strings are skipped.
+    private static string? ShadowedLambda(string sql)
+    {
+        var open = new List<(int Depth, string[] Names)>();
+        var depth = 0;
+        for (var i = 0; i < sql.Length; i++)
+        {
+            switch (sql[i])
+            {
+                case '\'':
+                    for (i++; i < sql.Length && sql[i] != '\''; i++)
+                    {
+                        if (sql[i] == '\\')
+                        {
+                            i++;
+                        }
+                    }
+
+                    break;
+                case '(' or '[':
+                    depth++;
+                    break;
+                case ')' or ']':
+                    depth--;
+                    open.RemoveAll(l => l.Depth > depth);
+                    break;
+                case ',':
+                    open.RemoveAll(l => l.Depth == depth);
+                    break;
+                case '-' when i + 1 < sql.Length && sql[i + 1] == '>':
+                    var names = LambdaParameters(sql, i);
+                    if (names.FirstOrDefault(n => open.Any(l => l.Names.Contains(n))) is { } shadowed)
+                    {
+                        return shadowed;
+                    }
+
+                    open.Add((depth, names));
+                    i++;
+                    break;
+            }
+        }
+
+        return null;
+    }
+
+    // The parameters before the arrow at arrow: one name, or a parenthesized list.
+    private static string[] LambdaParameters(string sql, int arrow)
+    {
+        var end = arrow - 1;
+        while (sql[end] == ' ')
+        {
+            end--;
+        }
+
+        if (sql[end] == ')')
+        {
+            var start = sql.LastIndexOf('(', end);
+            return sql[(start + 1)..end].Split(',', StringSplitOptions.TrimEntries);
+        }
+
+        var first = end;
+        while (first > 0 && (char.IsLetterOrDigit(sql[first - 1]) || sql[first - 1] == '_'))
+        {
+            first--;
+        }
+
+        return [sql[first..(end + 1)]];
+    }
 }

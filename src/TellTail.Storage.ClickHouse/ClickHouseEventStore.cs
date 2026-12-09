@@ -505,11 +505,25 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
     }
 
-    /// <summary><see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?, IReadOnlyDictionary{string, object}?)"/> with this store's clients.</summary>
-    internal Task<T> ReadAsync<T>(
+    /// <summary>
+    /// <see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?, IReadOnlyDictionary{string, object}?)"/>
+    /// with this store's clients. A read the connection string's own <c>Timeout</c> cuts off (when it is shorter than
+    /// <c>Query:Timeout</c>; the driver's default is 100 s) is killed like any other, and is a
+    /// <see cref="QueryTimeoutException"/> (a 503 at the query endpoints), not the HTTP client's cancellation.
+    /// </summary>
+    internal async Task<T> ReadAsync<T>(
         string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null,
-        IReadOnlyDictionary<string, object>? settings = null) =>
-        ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId, settings);
+        IReadOnlyDictionary<string, object>? settings = null)
+    {
+        try
+        {
+            return await ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId, settings);
+        }
+        catch (TaskCanceledException e) when (e.InnerException is TimeoutException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new QueryTimeoutException(_http.Timeout, e);
+        }
+    }
 
     // A filter at the length limit can name attributes hundreds of times (a = b or a = b or ..., a + a + ...), and
     // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b), twice

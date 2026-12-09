@@ -85,7 +85,7 @@ public sealed class DuckDbTranslatorTests
         { "StatusCode in [200, -0]", $"coalesce(({Num} + 0) IN ($tql1, $tql2), false)", ["/StatusCode", 200.0, 0.0] },
         { "@EventType in [1, -0]", "(template_hash IN ($tql0, $tql1))", [1.0, 0.0] },
         { "a in ['x', 'y', null, null]", $"(coalesce({Str} IN ($tql1, $tql2), false) OR (coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL'))", ["/a", "x", "y"] },
-        { "@Resource.x in ['a', null] and @Resource.x = 'b'", "((coalesce(map_extract_value(resource, $tql0) = $tql1, false) OR (map_extract_value(resource, $tql0) IS NULL)) AND coalesce(map_extract_value(resource, $tql2) = $tql3, false))", ["x", "a", "x", "b"] },
+        { "@Resource.x in ['a', null] and @Resource.x = 'b'", "((coalesce(map_extract_value(resource, $tql0) = $tql1, false) OR (map_extract_value(resource, $tql0) IS NULL)) AND coalesce(map_extract_value(resource, $tql0) = $tql2, false))", ["x", "a", "b"] },
         {
             "Code not in [1, 'x', 2, null, true]",
             "(NOT (coalesce((" + Num + " + 0) IN ($tql1, $tql2), false)"
@@ -96,7 +96,7 @@ public sealed class DuckDbTranslatorTests
         { "@Resource.x in ['a', 'b', 1, 2]", "coalesce(map_extract_value(resource, $tql0) IN ($tql1, $tql2), false)", ["x", "a", "b"] },
         { "@Resource.x not in [1, true]", "(NOT false)", [] },
         { "@Resource.x in [1, null]", "(map_extract_value(resource, $tql0) IS NULL)", ["x"] },
-        { "Elapsed in [1, 'x'] or Elapsed = 3", $"((coalesce({Num} = $tql1, false) OR coalesce({Str} = $tql2, false)) OR coalesce({Num.Replace("$tql0", "$tql3")} = $tql4, false))", ["/Elapsed", 1.0, "x", "/Elapsed", 3.0] },
+        { "Elapsed in [1, 'x'] or Elapsed = 3", $"((coalesce({Num} = $tql1, false) OR coalesce({Str} = $tql2, false)) OR coalesce({Num} = $tql3, false))", ["/Elapsed", 1.0, "x", 3.0] },
         {
             "@Id in ['0193a5c2-7d1e-7c3a-8f00-123456789abc', '0193a5c2-7d1e-7c3a-8f00-123456789abd']", "(id IN ($tql0, $tql1))",
             [Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abc"), Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abd")]
@@ -196,8 +196,8 @@ public sealed class DuckDbTranslatorTests
         Assert.Equal(
             "(coalesce(p_str LIKE $tql0 ESCAPE '\\', false) AND coalesce(e_num > $tql1, false) AND " +
             $"coalesce({Num.Replace("$tql0", "$tql2", StringComparison.Ordinal)} = $tql3, false) AND " +
-            "(NOT (coalesce(json_type(attributes, $tql4), 'NULL') = 'NULL')) AND " +
-            $"coalesce({Str.Replace("$tql0", "$tql5", StringComparison.Ordinal)} = $tql6, false))",
+            "(NOT (coalesce(json_type(attributes, $tql2), 'NULL') = 'NULL')) AND " +
+            $"coalesce({Str.Replace("$tql0", "$tql4", StringComparison.Ordinal)} = $tql5, false))",
             filter.Sql);
         Assert.Equal(
             $"SELECT quantile_cont(e_num, $tql0) AS a0, count({AggregateTests.JsonText("$tql1")}) AS a1 FROM events LIMIT 10",

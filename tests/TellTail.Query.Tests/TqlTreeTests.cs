@@ -1,6 +1,6 @@
 namespace TellTail.Query.Tests;
 
-/// <summary><see cref="TqlTree.Size"/>: the nodes a filter or aggregate query is made of as it runs.</summary>
+/// <summary><see cref="TqlTree.Size"/>: the nodes a filter or aggregate query is made of as it runs; <see cref="TqlTree.DistinctPaths"/>: the paths it reads.</summary>
 public sealed class TqlTreeTests
 {
     private static readonly ComputedFields Fields = new([("kb", "Bytes / 1024")]);
@@ -17,6 +17,42 @@ public sealed class TqlTreeTests
     [InlineData("a[*].b.c = 1", 8)] // the match, its array, and the comparison of the element's path (and the array again)
     public void Size_counts_every_node_and_a_computed_fields_definition_at_each_use(string filter, int size) =>
         Assert.Equal(size, TqlParser.Parse(filter, computed: Fields).Size());
+
+    [Theory]
+    [InlineData("@Level = 'Error'", 0)]
+    [InlineData("a = b", 2)]
+    [InlineData("a = b or b = a or a = b", 2)] // each path once, however often it is read
+    [InlineData("a % a % a = b", 2)]
+    [InlineData("a0 > a1 or a1 > a2", 3)]
+    [InlineData("a.b = 1 or `a.b` = 1", 2)] // key b of a, and the attribute a.b
+    [InlineData("$kb > 10 and $kb < 20", 1)] // a computed field's paths
+    public void DistinctPaths_counts_each_attribute_path_once(string filter, int paths) =>
+        Assert.Equal(paths, TqlParser.Parse(filter, computed: Fields).DistinctPaths());
+
+    [Fact]
+    public void DistinctPaths_counts_the_paths_in_array_elements_once_each()
+    {
+        var once = TqlParser.Parse("a[*][?].b[*][?] = 1").DistinctPaths();
+        Assert.Equal(once, TqlParser.Parse("a[*][?].b[*][?] = 1 or a[*][?].b[*][?] = 2").DistinctPaths());
+        Assert.True(TqlParser.Parse("a[*][?].b[*][?] = 1 or a[*][?].c[*][?] = 2").DistinctPaths() > once);
+    }
+
+    [Fact]
+    public void DistinctPaths_counts_a_path_once_whichever_quantifier_reads_it()
+    {
+        var once = TqlParser.Parse("a[?].b = 1").DistinctPaths();
+        Assert.Equal(once, TqlParser.Parse("a[?].b = 1 or a[*].b = 2").DistinctPaths());
+        Assert.Equal(once + 1, TqlParser.Parse("a[?].b = 1 or a.b = 2").DistinctPaths()); // key b of a itself
+    }
+
+    [Theory]
+    [InlineData("@Level = 'Error'", 0, 0)]
+    [InlineData("a = b or b = a or a = b", 6, 2)]
+    [InlineData("a % a % a = b", 4, 2)]
+    [InlineData("a0 > a1 or a1 > a2", 4, 3)]
+    [InlineData("$kb > 10 and $kb < 20", 2, 1)] // the definition at each use
+    public void PathReads_counts_every_read_and_the_paths_they_read(string filter, int reads, int paths) =>
+        Assert.Equal((reads, paths), TqlParser.Parse(filter, computed: Fields).PathReads());
 
     [Theory]
     [InlineData("select count(*)", 2)]

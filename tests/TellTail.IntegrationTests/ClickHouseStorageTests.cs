@@ -314,7 +314,8 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var failure = await Assert.ThrowsAnyAsync<Exception>(() => store.ReadAsync(
             "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(Ct), Ct, queryId));
 
-        Assert.IsNotType<ClickHouseServerException>(failure);
+        // A query timeout (a 503 at the query endpoints), not the HTTP client's cancellation.
+        Assert.Equal(TimeSpan.FromSeconds(1), Assert.IsType<QueryTimeoutException>(failure).Timeout);
         await AssertStoppedAsync(queryId);
         using var ch = fixture.Client("default");
         await ch.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);

@@ -221,8 +221,8 @@ public sealed class ExpressionTests
         },
         {
             "if a > 0 then a else null > 1",
-            $"coalesce(CASE WHEN coalesce({N(0)} > $tql1, false) THEN {N(2)} ELSE NULL END > {D(3)}, false)",
-            ["/a", 0.0, "/a", 1.0]
+            $"coalesce(CASE WHEN coalesce({N(0)} > $tql1, false) THEN {N(0)} ELSE NULL END > {D(2)}, false)",
+            ["/a", 0.0, 1.0]
         },
     };
 
