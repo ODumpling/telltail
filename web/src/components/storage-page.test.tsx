@@ -40,6 +40,7 @@ const usage: StorageUsage = {
   segmentCount: 2,
   segmentRows: 1_000_000,
   segmentBytes: 2 * 1024 * 1024,
+  sidecarBytes: 0,
   segments: [
     segment({ id: 'b', rows: 600_000, bytes: 1536 * 1024, services: ['orders', 'payments'] }),
     segment({ id: 'a', rows: 400_000, bytes: 512 * 1024, services: [] }),
@@ -51,6 +52,7 @@ const usage: StorageUsage = {
     segmentCount: 1,
     segmentRows: 5_000,
     segmentBytes: 512 * 1024,
+    sidecarBytes: 0,
     segments: [
       segment({
         id: 's',
@@ -68,6 +70,7 @@ const usage: StorageUsage = {
     segmentCount: 1,
     segmentRows: 30_000,
     segmentBytes: 128 * 1024,
+    sidecarBytes: 0,
     segments: [
       segment({
         id: 'm',
@@ -85,6 +88,7 @@ const usage: StorageUsage = {
     segmentCount: 1,
     segmentRows: 8_000,
     segmentBytes: 64 * 1024,
+    sidecarBytes: 0,
     missingFramesFiles: [],
     segments: [
       segment({
@@ -161,8 +165,26 @@ describe('Settings > Storage', () => {
     expect(screen.queryByText(/missing their frames file/)).not.toBeInTheDocument()
   })
 
+  it('shows the files beside segments, token filters and frames files, apart from the segments', async () => {
+    stubStorage({
+      ...usage,
+      sidecarBytes: 32 * 1024,
+      profiles: { ...usage.profiles, totalBytes: 80 * 1024, sidecarBytes: 16 * 1024 },
+    })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('On disk')).toHaveTextContent('Hot database, segment files and the files beside them')
+    expect(stat('Event segments')).toHaveTextContent(`${(1_000_000).toLocaleString()} events · 2.0 MB + 32 KB token filters`)
+    expect(stat('Span segments')).toHaveTextContent(`${(5_000).toLocaleString()} spans · 512 KB`)
+    expect(stat('Span segments')).not.toHaveTextContent('filters')
+    expect(stat('Profile samples')).toHaveTextContent('Hot table and segments · 80 KB')
+    expect(stat('Profile segments')).toHaveTextContent(`${(8_000).toLocaleString()} samples · 64 KB + 16 KB frames files`)
+  })
+
   it('shows zero metric data points and profile samples when there are none, like spans', async () => {
-    const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
+    const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, sidecarBytes: 0, segments: [] }
     stubStorage({ ...usage, metrics: none, profiles: { ...none, missingFramesFiles: [] } })
 
     renderApp('/settings/storage')
@@ -291,10 +313,11 @@ describe('Settings > Storage', () => {
       segmentCount: 0,
       segmentRows: 0,
       segmentBytes: 0,
+      sidecarBytes: 0,
       segments: [],
-      spans: { ...usage.spans, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
-      metrics: { ...usage.metrics, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
-      profiles: { ...usage.profiles, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+      spans: { ...usage.spans, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, sidecarBytes: 0, segments: [] },
+      metrics: { ...usage.metrics, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, sidecarBytes: 0, segments: [] },
+      profiles: { ...usage.profiles, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, sidecarBytes: 0, segments: [] },
     }
     const fetchMock = stubStorage(empty, usage)
 
