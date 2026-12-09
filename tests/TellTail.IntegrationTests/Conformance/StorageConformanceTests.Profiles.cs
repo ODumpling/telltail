@@ -6,6 +6,7 @@ using TellTail.Core.Events;
 using TellTail.Core.Profiles;
 using TellTail.Core.Storage;
 using TellTail.Server;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -389,6 +390,49 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((max, 3L), (stacks.Total, stacks.StackCount));
         // Ordered by the unclamped sums, then stack id: big (3 × Int64.MaxValue) before other (2^53).
         Assert.Equal([$"main;big {max}", $"main;other {max}", "main;small 5"], stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+    }
+
+    [Fact]
+    public async Task A_flame_graph_of_thousands_of_stacks_is_the_same_when_it_spills()
+    {
+        // 3,000 stacks, stack n sampled twice (in two batches) for n in all, the top 100 read: the total and the stack
+        // count are every stack's, also when the aggregations by stack spill to disk (#320).
+        const int count = 3000;
+        ProfileSample[] Samples(string profile) =>
+            [.. Enumerable.Range(1, count).Select(n => Sample(profile, Pr0, n, $"main;f{n:D4}"))];
+        var data = Backend.New();
+        await Backend.SeedAsync(data, Samples("a"), Samples("b"));
+        var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+
+        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+
+        Assert.Equal(((long)count * (count + 1), (long)count), (stacks.Total, stacks.StackCount));
+        Assert.Equal(Enumerable.Range(count - 99, 100).Reverse().Select(n => $"main;f{n:D4} {2 * n}"),
+            stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+
+        // ClickHouse: the same stacks when every aggregation by stack spills (two-level from its first key, so a few
+        // thousand stacks spill at 1 byte).
+        if (data.Profiles is ClickHouseEventStore clickHouse)
+        {
+            var spillBytes = clickHouse.ProfileSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+            clickHouse.ProfileSpillBytes = 1;
+            clickHouse.ForceTwoLevelAggregation = true;
+            try
+            {
+                Assert.Equal(JsonSerializer.Serialize(stacks), JsonSerializer.Serialize(await data.Profiles.ReadStacksAsync(filter, maxStacks: 100, FlameGraph.MaxStackSize, Ct)));
+            }
+            finally
+            {
+                clickHouse.ProfileSpillBytes = spillBytes;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
+            Assert.True(spill.AggregationParts > 0, spill.ToString());
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} flame graph, aggregations spilling", spill.ToString());
+        }
     }
 
     private static string Q(DateTimeOffset time) => Uri.EscapeDataString(time.ToString("O", CultureInfo.InvariantCulture));

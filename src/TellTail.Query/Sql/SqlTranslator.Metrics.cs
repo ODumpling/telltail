@@ -129,6 +129,12 @@ public static partial class SqlTranslator
         return new MetricStatement(statement.ToString(), context.Parameters, shape);
     }
 
+    /// <summary>
+    /// The frame of a metric query's windows over a series' points (<see cref="ISqlDialect.Previous"/> on ClickHouse, and
+    /// the row numbers beside it): the previous row and this one, so a window holds no more of a series in memory.
+    /// </summary>
+    internal const string PreviousFrame = "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
+
     private static string GroupBy(IReadOnlyList<string> groups, params string[] more) =>
         groups.Count + more.Length == 0 ? "" : " GROUP BY " + string.Join(", ", groups.Concat(more));
 
@@ -151,6 +157,8 @@ public static partial class SqlTranslator
     // (aliases m_*, which no column of the source has), the outer one adds up what the function needs. With inRange,
     // the inner query also reads the points before the range (baselines), which the outer one leaves out. A series'
     // first point read counts in full when started (a condition) says the series started after reading starts.
+    // row_number() ignores its frame: it takes PreviousFrame so that, on ClickHouse, it is one window with the previous
+    // values' (one pass over the sorted points), whose frame lets it release the rows before it.
     private static (string Sql, MetricRawShape Shape) Windowed(
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
         IReadOnlyList<string> where, string? inRange, string? started)
@@ -160,7 +168,7 @@ public static partial class SqlTranslator
         string Previous(string column) => dialect.Previous(column, Partition, Order);
         var columns = new List<string>(keys)
         {
-            $"row_number() OVER (PARTITION BY {Partition} ORDER BY {Order}) AS m_rn",
+            $"row_number() OVER (PARTITION BY {Partition} ORDER BY {Order} {PreviousFrame}) AS m_rn",
             "temporality AS m_temp",
             "timestamp AS m_ts",
             "start_time AS m_st",

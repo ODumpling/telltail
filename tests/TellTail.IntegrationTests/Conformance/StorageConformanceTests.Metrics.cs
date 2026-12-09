@@ -8,6 +8,7 @@ using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
 using TellTail.Query;
 using TellTail.Server;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -565,6 +566,84 @@ public abstract partial class StorageConformanceTests<TBackend>
                 BucketCounts = [i + 3, 0],
                 IngestedAt = at,
             };
+        }
+    }
+
+    [Fact]
+    public async Task Metric_queries_over_thousands_of_points_are_the_same_when_they_spill()
+    {
+        // Three cumulative series of 3,000 points a second (route /a counting by 1, /b by 2, /c by 3), each started before
+        // the range (its first point a baseline), in two batches: increases sort every point by series and time, last()
+        // aggregates by series. The same results when those sorts and aggregations spill to disk (#320).
+        const int points = 3000;
+        MetricPoint Point(int i, string route, int step) => new()
+        {
+            Name = "spill.requests",
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            Timestamp = M0.AddSeconds(i),
+            StartTime = M0.AddHours(-2),
+            Value = i * step,
+            Attributes = Attributes(("route", route)),
+            IngestedAt = M0,
+        };
+        var series = new[] { ("/a", 1), ("/b", 2), ("/c", 3) };
+        var all = series.SelectMany(s => Enumerable.Range(0, points).Select(i => Point(i, s.Item1, s.Item2))).ToList();
+        var data = Backend.New();
+        await Backend.SeedAsync(data, all.Where((_, k) => k % 2 == 0).ToArray(), all.Where((_, k) => k % 2 == 1).ToArray());
+        var queries = new (string Query, string Expected)[]
+        {
+            ("metric increase(spill.requests)", "17994"),
+            ("metric increase(spill.requests) group by route", "/a 2999; /b 5998; /c 8997"),
+            ("metric last(spill.requests) group by route", "/a 2999; /b 5998; /c 8997"),
+            ("metric count(spill.requests) group by time(10m)", "12:00:00 1800; 12:10:00 1800; 12:20:00 1800; 12:30:00 1800; 12:40:00 1800"),
+        };
+
+        async Task<string> RunAsync(string query)
+        {
+            var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from = M0.AddHours(-1), to = M0.AddHours(1) }, Ct);
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+            var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            return string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell))));
+        }
+
+        foreach (var (query, expected) in queries)
+        {
+            Assert.Equal(expected, await RunAsync(query));
+        }
+
+        // ClickHouse: the same with the sorts and aggregations spilling at 64 KiB (the sort's limit is divided across the
+        // query's streams, so each still has one), the aggregations two-level from their first key.
+        if (data.Metrics is ClickHouseEventStore clickHouse)
+        {
+            const long spillBytes = 64 * 1024;
+            var limit = clickHouse.MetricSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            clickHouse.MetricSpillBytes = spillBytes;
+            clickHouse.ForceTwoLevelAggregation = true;
+            var spills = new List<ClickHouseQueryLog.Spill>();
+            try
+            {
+                foreach (var (query, expected) in queries)
+                {
+                    var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+                    Assert.Equal(expected, await RunAsync(query));
+                    var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes, expected: 1, Ct));
+                    // Sent with the sort's limit, spilling at it whatever the server's memory, in small blocks. (The parts
+                    // written are reported: ClickHouse may read the points in the order of the table's key, by name,
+                    // series and time, and then has little left to sort.)
+                    Assert.True(spill.SortBytes == spillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
+                    spills.Add(spill);
+                }
+            }
+            finally
+            {
+                clickHouse.MetricSpillBytes = limit;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} metric queries, spilling", string.Join("; ", spills));
         }
     }
 

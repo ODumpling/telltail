@@ -20,6 +20,14 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
 
     private static readonly string[] MetricColumnNames = MetricColumns.Split(", ");
 
+    /// <summary>
+    /// Past this many bytes, a metric query's sort of the points it reads (a query of increases) and its aggregations
+    /// spill to disk rather than hold those points, series or groups in memory (#320; the sort's limit is shared across
+    /// its streams, and it spills whatever the server's free memory). Settable so tests run the spilling paths on a few
+    /// points.
+    /// </summary>
+    internal long MetricSpillBytes { get; set; } = 512L * 1024 * 1024;
+
     public async Task AppendAsync(IReadOnlyList<MetricPoint> points, CancellationToken cancellationToken = default)
     {
         if (points.Count == 0)
@@ -144,8 +152,18 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.RowsToRead);
 
+        // A query of increases sorts every point it reads by series and time for its windows (which hold a point and the
+        // one before it, SqlTranslator.PreviousFrame), and a last() aggregates by series: both grow with the points or
+        // series in range, and spill past MetricSpillBytes, a sort whatever the server's free memory
+        // (ReadSpillingSortAsync). So do the aggregations by group, the rows the query returns being at most its limit.
+        var settings = new Dictionary<string, object>
+        {
+            ["max_bytes_before_external_group_by"] = MetricSpillBytes,
+            ["max_bytes_before_external_sort"] = MetricSpillBytes,
+        };
+        AddTwoLevelAggregation(settings);
         var groups = aggregation.Query.GroupBy;
-        var raw = await ReadAsync(statement.Sql, parameters, async reader =>
+        var raw = await ReadSpillingSortAsync(statement.Sql, parameters, async reader =>
         {
             var rows = new List<MetricRawRow>();
             while (await reader.ReadAsync(cancellationToken))
@@ -169,7 +187,7 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
             }
 
             return rows;
-        }, cancellationToken);
+        }, settings, smallSortBlocks: true, cancellationToken);
 
         return MetricResults.Build(aggregation, statement.Shape, raw);
     }

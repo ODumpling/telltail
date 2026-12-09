@@ -1,6 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
+using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
+using TellTail.Query;
 using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
@@ -94,6 +97,134 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
 
         AssertSpilled("service operations, 1 MiB blocks", free, spill);
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes / 3, $"without spilling: {free.Spill}; with: {spill.Spill}");
+    }
+
+    [Fact]
+    public async Task A_flame_graph_of_a_million_stacks_that_spills_peaks_below_the_same_flame_graph_without_spilling()
+    {
+        // A million stacks, one sample each: the aggregations by stack (the top's, twice, and the totals') hold a row per
+        // stack. Reported beside them: the query as it was before #320, whose total and stack count were windows over every
+        // stack (OVER (), one partition), which hold a row per stack after the aggregation, spilled or not.
+        const int stacks = 1_000_000;
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        foreach (var batch in Enumerable.Range(1, stacks).Chunk(25_000))
+        {
+            await store.AppendAsync(batch.Select(n => new ProfileSample
+            {
+                Timestamp = T0,
+                EndTime = T0,
+                Service = "api",
+                Type = "cpu",
+                Unit = "nanoseconds",
+                Stack = ["main", $"f{n:D7}"],
+                Value = n,
+                ProfileId = "p",
+                IngestedAt = T0,
+            }).ToList(), Ct);
+        }
+
+        var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = T0.AddHours(-1), To = T0.AddHours(1) };
+        Task<ProfileStacks> Read() => store.ReadStacksAsync(filter, FlameGraph.MaxStacks, FlameGraph.MaxStackSize, Ct);
+
+        store.ProfileSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, Read);
+        Assert.Equal(0, free.Spill.SortParts + free.Spill.AggregationParts);
+        store.ProfileSpillBytes = SpillBytes;
+        var spill = await RunAsync(connectionString, SpillBytes, Read);
+        var windows = await RunAsync(connectionString, SpillBytes, () => ScalarAsync(connectionString, WindowedTotals,
+            new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = SpillBytes }));
+
+        ClickHouseQueryLog.Note($"ClickHouse flame graph, peak memory without and with a {SpillBytes / (1024 * 1024)} MiB limit, and with the windows before #320",
+            $"{free.Spill} | {spill.Spill} | {windows.Spill}");
+        Assert.Equal(free.Result, spill.Result);
+        Assert.True(spill.Spill.AggregationParts > 0, spill.Spill.ToString());
+        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes, $"without spilling: {free.Spill}; with: {spill.Spill}");
+    }
+
+    // The total and stack count of the flame graph before #320: windows over every stack of the aggregation by stack.
+    private const string WindowedTotals =
+        """
+        SELECT sum(p_sum), max(p_all), max(p_stacks) FROM (
+            SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, sum(p_sum) OVER () AS p_all, count() OVER () AS p_stacks
+            FROM profile_samples WHERE profile_type = 'cpu' AND unit = 'nanoseconds' GROUP BY stack_id
+            ORDER BY p_sum DESC, stack_id LIMIT 50000
+        )
+        """;
+
+    [Fact]
+    public async Task A_metric_increase_over_two_million_points_peaks_below_the_same_query_with_windows_from_the_series_start()
+    {
+        // Two cumulative series of a million points each. A query of increases sorts the points by series and time, then
+        // reads each with the one before it: in windows whose frame is that point and the one before (#320). Measured
+        // beside it, the same windows with the frame from the series' start, as before #320, which hold every point of the
+        // series in memory until its end; and the store's query without and with a spill limit.
+        const int points = 1_000_000;
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        foreach (var route in new[] { "/a", "/b" })
+        {
+            foreach (var batch in Enumerable.Range(0, points).Chunk(25_000))
+            {
+                await store.AppendAsync(batch.Select(i => new MetricPoint
+                {
+                    Name = "requests",
+                    Type = MetricType.Sum,
+                    Temporality = MetricTemporalities.Cumulative,
+                    Monotonic = true,
+                    Timestamp = T0.AddSeconds(i),
+                    StartTime = T0.AddDays(-1),
+                    Value = i,
+                    Attributes = new Dictionary<string, JsonElement> { ["route"] = JsonSerializer.SerializeToElement(route) },
+                    IngestedAt = T0,
+                }).ToList(), Ct);
+            }
+        }
+
+        var aggregation = new MetricAggregation
+        {
+            Query = TqlParser.ParseMetric("metric increase(requests) group by route"),
+            Type = MetricType.Sum,
+            From = T0.AddHours(-1),
+            To = T0.AddDays(30),
+        };
+
+        store.MetricSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, () => store.QueryMetricAsync(aggregation, Ct));
+        store.MetricSpillBytes = SpillBytes;
+        var spill = await RunAsync(connectionString, SpillBytes, () => store.QueryMetricAsync(aggregation, Ct));
+        var settings = new Dictionary<string, object>
+        {
+            ["max_bytes_before_external_sort"] = SpillBytes,
+            [ClickHouseEventStore.SortRatioSetting] = 0,
+            [ClickHouseEventStore.SortBlockSetting] = 1024 * 1024,
+        };
+        var row = await RunAsync(connectionString, SpillBytes, () => ScalarAsync(connectionString, Increases("ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"), settings));
+        var start = await RunAsync(connectionString, SpillBytes, () => ScalarAsync(connectionString, Increases("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"), settings));
+
+        ClickHouseQueryLog.Note($"ClickHouse metric increases, peak memory without and with a {SpillBytes / (1024 * 1024)} MiB limit", $"{free.Spill} | {spill.Spill}");
+        ClickHouseQueryLog.Note("ClickHouse metric increases' windows, peak memory with the frame from the previous point and from the series' start", $"{row.Spill} | {start.Spill}");
+        Assert.Equal(free.Result, spill.Result);
+        Assert.Equal(row.Result, start.Result);
+        Assert.True(row.Spill.MemoryBytes < start.Spill.MemoryBytes, $"from the previous point: {row.Spill}; from the series' start: {start.Spill}");
+    }
+
+    // A sum of increases as the metric queries read them: each point less the one before it in its series (none for its
+    // first point), in windows with frame.
+    private static string Increases(string frame) =>
+        $"""
+        SELECT sum(if(m_rn = 1, 0, m_v - m_pv)) FROM (
+            SELECT row_number() OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at {frame}) AS m_rn, value AS m_v,
+                   lagInFrame(value, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at {frame}) AS m_pv
+            FROM metric_points WHERE name = 'requests' AND type = 'Sum'
+        )
+        """;
+
+    // Runs sql with settings and returns its first value, as text.
+    private static async Task<string> ScalarAsync(string connectionString, string sql, Dictionary<string, object> settings)
+    {
+        using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
+        return Convert.ToString(await client.ExecuteScalarAsync(sql, null, new ClickHouse.Driver.QueryOptions { CustomSettings = settings }, Ct), CultureInfo.InvariantCulture)!;
     }
 
     // The runs without and with the limit returned the same, and the one with it wrote sort parts to disk.

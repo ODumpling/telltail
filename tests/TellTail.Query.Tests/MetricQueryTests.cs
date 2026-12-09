@@ -116,7 +116,12 @@ public sealed class MetricQueryTests
             + "min(m_min) AS tql_min, max(m_max) AS tql_max FROM (SELECT ",
             result.Sql);
         Assert.Contains(
-            "lagInFrame(bucket_counts, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m_pbc",
+            "lagInFrame(bucket_counts, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_pbc",
+            result.Sql,
+            StringComparison.Ordinal);
+        // The row numbers in the same window (the same frame), which holds a series' previous point and no more (#320).
+        Assert.Contains(
+            "row_number() OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_rn",
             result.Sql,
             StringComparison.Ordinal);
         Assert.EndsWith(" GROUP BY g0, m_b) ORDER BY g0 ASC NULLS LAST, r1 ASC LIMIT {limit:UInt32}", result.Sql);

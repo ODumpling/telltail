@@ -16,6 +16,20 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
 
     private static readonly string[] ProfileColumnNames = ProfileColumns.Split(", ");
 
+    /// <summary>
+    /// Past this many bytes, a flame graph's aggregations by stack spill to disk rather than hold a row per stack in
+    /// memory (#320). Settable so tests run the spilling paths on a few stacks.
+    /// </summary>
+    internal long ProfileSpillBytes { get; set; } = 512L * 1024 * 1024;
+
+    // The query settings of a flame graph: its aggregations by stack spill past ProfileSpillBytes.
+    private Dictionary<string, object> ProfileSettings()
+    {
+        var settings = new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = ProfileSpillBytes };
+        AddTwoLevelAggregation(settings);
+        return settings;
+    }
+
     public async Task AppendAsync(IReadOnlyList<ProfileSample> samples, CancellationToken cancellationToken = default)
     {
         if (samples.Count == 0)
@@ -83,27 +97,38 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
 
         parameters.AddParameter("limit", Math.Max(1, maxStacks));
         parameters.AddParameter("max_size", Math.Max(0, maxSize));
-        // One aggregation of the light columns gives the top stacks with their stored sizes, the total and the stack
-        // count; p_read is the size read up to and including each top stack (ties break on stack_id, as in DuckDB, so the
-        // cut is the same stack). Only the stacks within max_size have their frames read: the same top again picks their
-        // rows. The first stack past it comes back without frames (for the total and count when no stack fits) and ends
-        // the read. The top is aggregated twice: rows inserted in between can change it, so a stack within the budget may
-        // find no frames. The LEFT JOIN keeps it (p_found 0, or null with join_use_nulls): it is left out, its value counts
-        // in the root's self and, as fewer stacks come back than matched, the flame graph says it was truncated.
+        // An aggregation of the light columns by stack gives the top stacks with their stored sizes; p_read is the size
+        // read up to and including each top stack (ties break on stack_id, as in DuckDB, so the cut is the same stack).
+        // Only the stacks within max_size have their frames read: the same top again picks their rows. The first stack
+        // past it comes back without frames (for the total and count when no stack fits) and ends the read. The top is
+        // aggregated twice: rows inserted in between can change it, so a stack within the budget may find no frames. The
+        // LEFT JOIN keeps it (p_found 0, or null with join_use_nulls): it is left out, its value counts in the root's self
+        // and, as fewer stacks come back than matched, the flame graph says it was truncated.
+        // What grows with the stacks in range is the aggregations by stack, which spill to disk past ProfileSpillBytes
+        // (#320). The top is at most limit rows (FlameGraph.MaxStacks), so its sort (a top-N) and the running sum over it
+        // hold no more. The total and the stack count come from an aggregation of their own, joined to each row, rather
+        // than windows over every stack (OVER (), one partition), which held a row per stack in memory, spilled or not.
+        // Rows inserted between the two can make them disagree a little with the top: a total below the top's sum leaves
+        // the root no self (FlameGraph).
         var top =
             $$"""
-            SELECT p_id, p_sum, p_all, p_stacks, p_size,
+            SELECT p_id, p_sum, p_size,
                    sum(p_size) OVER (ORDER BY p_sum DESC, p_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS p_read
             FROM (
-                SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, toUInt64(max(stack_size)) AS p_size,
-                       sum(p_sum) OVER () AS p_all, count() OVER () AS p_stacks
+                SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, toUInt64(max(stack_size)) AS p_size
                 FROM profile_samples WHERE {{where}} GROUP BY stack_id ORDER BY p_sum DESC, stack_id LIMIT {limit:UInt32}
             )
+            """;
+        var totals =
+            $$"""
+            SELECT sum(p_part) AS p_all, count() AS p_stacks
+            FROM (SELECT sum(toInt128(value)) AS p_part FROM profile_samples WHERE {{where}} GROUP BY stack_id)
             """;
         var sql =
             $$"""
             SELECT {{ClampedSum("p_sum")}} AS p_value, {{ClampedSum("p_all")}} AS p_total, p_stacks, p_stack, toInt64(p_read) AS p_read_size, p_found
             FROM ({{top}}) AS p_top
+            CROSS JOIN ({{totals}}) AS p_totals
             LEFT JOIN (
                 SELECT stack_id AS p_frames_id, any(stack) AS p_stack, toUInt8(1) AS p_found FROM profile_samples
                 WHERE {{where}} AND stack_id IN (SELECT p_id FROM ({{top}}) WHERE p_read <= {max_size:UInt64}) GROUP BY stack_id
@@ -135,7 +160,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             }
 
             return (result, all, distinct);
-        }, cancellationToken);
+        }, cancellationToken, settings: ProfileSettings());
 
         return new ProfileStacks(stacks, total, count);
     }

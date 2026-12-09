@@ -34,6 +34,8 @@ metric avg(process.memory.usage) where @Resource.host.name = 'web-1' group by ti
 
 Anyone who can sign in can use the explorer; a [read API key](/ingest/#api-keys) can call `GET /api/metrics` and `POST /api/query` too.
 
+On ClickHouse, a query of increases (`rate`, `increase`, and a histogram's `count`, `sum`, `avg` and `percentile`) reads each series' points in time order, each with the point before it, and holds no more of a series than those two at a time, however many points it has in the range. Its sort of the points by series and time, a `last` query's aggregation by series and every query's aggregation by group spill to disk past 512 MiB, the sort at that limit whatever memory the server has free, as [trace search](/features/traces#trace-list)'s does. ClickHouse can often read the points already in that order (the table is sorted by metric name, series and time), and then has little to sort.
+
 ## On dashboards and in alerts
 
 A metric query is a [dashboard panel](/features/dashboards-alerts#dashboards) query and an [alert rule](/features/dashboards-alerts#alerts) query like any aggregate query. Signals don't apply to metrics: a dashboard's signals leave its metric panels alone, and a metric panel opens in the explorer rather than in Events. An alert on a metric query fires with a link to the explorer over the alert's window.

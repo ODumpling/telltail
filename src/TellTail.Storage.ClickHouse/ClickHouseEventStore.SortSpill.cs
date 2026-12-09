@@ -42,7 +42,7 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// The size of the blocks a spilled sort writes (prefer_external_sort_block_bytes; 16 MiB by default, and at least
     /// 128 rows a block either way) in the queries that ask for small ones (trace search and waterfall, the ranked service
-    /// performance lists). Its merge of the files back holds one block per file, which is the whole file when its share of
+    /// performance lists, metric queries). Its merge of the files back holds one block per file, which is the whole file when its share of
     /// the limit (the limit divided among the query's threads) is under the block size: at 16 MiB, a trace search spilling
     /// at 32 MiB on four threads peaked above the same search without spilling (444 against 361 MiB; 287 MiB in 1 MiB
     /// blocks, #317). Smaller blocks make the query slower when it spills (2.8 times as long as in 16 MiB blocks, measured
@@ -73,9 +73,9 @@ public sealed partial class ClickHouseEventStore
     internal TimeProvider Time { get; set; } = TimeProvider.System;
 
     /// <summary>
-    /// Tests: makes the service map's, service performance's and the trace reads' aggregations two-level whatever their
-    /// size. ClickHouse spills only a two-level aggregation, which a few spans never become, so the spill settings alone
-    /// don't spill them.
+    /// Tests: makes the service map's, service performance's, the trace reads', the metric queries' and the flame graphs'
+    /// aggregations two-level whatever their size. ClickHouse spills only a two-level aggregation, which a few rows never
+    /// become, so the spill settings alone don't spill them.
     /// </summary>
     internal bool ForceTwoLevelAggregation { get; set; }
 
