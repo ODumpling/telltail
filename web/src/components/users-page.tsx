@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react'
+import { useId, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
@@ -12,6 +12,7 @@ import {
   authStateQuery,
   createUser,
   deleteUser,
+  errorsFrom,
   resetPassword,
   revokeUserAccessToken,
   roles,
@@ -32,33 +33,60 @@ const roleDescriptions: Record<Role, string> = {
   Viewer: 'Read events and storage usage.',
 }
 
-/** Field errors from a failed request, or `form` with a fallback message. */
-function errorsFrom(error: Error, fallback: string): Record<string, string> {
-  const fieldErrors = error instanceof ApiError ? error.errors : {}
-  return Object.keys(fieldErrors).length > 0
-    ? Object.fromEntries(Object.entries(fieldErrors).map(([field, messages]) => [field, messages.join(' ')]))
-    : { form: (error instanceof ApiError && error.title) || fallback }
-}
+const sentence = (text: string) => (/[.!?…]$/.test(text) ? text : `${text}.`)
 
 /** Why a request failed, in one line, for the page to show once the request's form is gone. */
 function reasonFrom(error: Error): string {
-  return Object.values(errorsFrom(error, 'Try again.')).join(' ')
+  const fields = error instanceof ApiError ? Object.values(error.errors).flat() : []
+  const messages = fields.map((message) => message.trim()).filter(Boolean)
+  const title = error instanceof ApiError ? error.title?.trim() : undefined
+  return messages.length > 0 ? messages.map(sentence).join(' ') : sentence(title || 'Try again.')
 }
+
+/**
+ * One opened add or reset form. Each opening is its own object with its own id (the form's `key`), so a request that
+ * finishes after its form closed (another form opened, or the same user's again) knows it and leaves that form alone.
+ */
+type Opening = { id: number; kind: 'add' } | { id: number; kind: 'reset'; user: User }
+
+/** A request that failed after its form closed. `subject` is what it tried to change; `opening` orders attempts. */
+type Failure = { id: number; subject: string; opening: number; message: string }
 
 export function UsersPage() {
   const { data, isPending, isError } = useQuery(usersQuery)
   const { data: auth } = useQuery(authStateQuery)
-  // A token per opened add form, so an add that finishes late closes only its own form.
-  const [creating, setCreating] = useState<object | null>(null)
-  const [resetting, setResetting] = useState<User | null>(null)
+  const id = useId()
+  const mounted = useMounted()
+  const ids = useRef(0)
+  const [opening, setOpening] = useState<Opening | null>(null)
+  // The opening shown, set with the state but synchronously: a request settling before the re-render still sees it.
+  const current = useRef<Opening | null>(null)
   const [tokensOf, setTokensOf] = useState<User | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  // Requests that failed after their form closed: the form can't say why any more, so the page does.
-  const [failures, setFailures] = useState<string[]>([])
-  const failed = (message: string) => setFailures((shown) => [...shown, message])
-  const clearMessages = () => {
+  const [failures, setFailures] = useState<Failure[]>([])
+  // Per subject, the latest opening whose request succeeded: an earlier attempt failing after it is moot.
+  const succeeded = useRef(new Map<string, number>())
+
+  const show = (next: Opening | null) => {
+    current.current = next
+    setOpening(next)
+  }
+  const open = (next: { kind: 'add' } | { kind: 'reset'; user: User }) => {
     setNotice(null)
-    setFailures([])
+    show({ ...next, id: ++ids.current })
+  }
+  // Request callbacks can run after this page is gone (navigation away): they then change nothing.
+  const stillOpen = (from: Opening) => mounted() && current.current === from
+  const succeed = (from: Opening, subject: string, message: string) => {
+    if (!mounted()) return
+    succeeded.current.set(subject, Math.max(from.id, succeeded.current.get(subject) ?? 0))
+    if (current.current === from) show(null)
+    setFailures((shown) => shown.filter((failure) => failure.subject !== subject || failure.opening > from.id))
+    setNotice(message)
+  }
+  const fail = (from: Opening, subject: string, message: string) => {
+    if (!mounted() || (succeeded.current.get(subject) ?? 0) > from.id) return
+    setFailures((shown) => [...shown, { id: ++ids.current, subject, opening: from.id, message }])
   }
 
   return (
@@ -73,15 +101,8 @@ export function UsersPage() {
             and settings.
           </p>
         </div>
-        {!creating && (
-          <Button
-            size="sm"
-            onClick={() => {
-              clearMessages()
-              setResetting(null)
-              setCreating({})
-            }}
-          >
+        {opening?.kind !== 'add' && (
+          <Button size="sm" onClick={() => open({ kind: 'add' })}>
             <Plus aria-hidden />
             Add user
           </Button>
@@ -94,35 +115,50 @@ export function UsersPage() {
         </p>
       )}
 
-      {failures.map((failure, index) => (
-        <p key={index} role="alert" className="text-sm text-destructive">
-          {failure}
-        </p>
+      {failures.map((failure) => (
+        <div key={failure.id} className="flex items-start justify-between gap-4">
+          <p id={`${id}-failure-${failure.id}`} role="alert" className="text-sm text-destructive">
+            {failure.message}
+          </p>
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-describedby={`${id}-failure-${failure.id}`}
+            onClick={() => setFailures((shown) => shown.filter((other) => other !== failure))}
+          >
+            Dismiss
+          </Button>
+        </div>
       ))}
 
-      {creating && (
+      {opening?.kind === 'add' && (
         <CreateUserForm
-          onCancel={() => setCreating(null)}
-          onCreated={(user) => {
-            setCreating((open) => (open === creating ? null : open))
-            setNotice(`Added ${user.userName}. Share the password with them securely.`)
-          }}
-          onFailedLate={(userName, reason) => failed(`Couldn’t add ${userName}. ${reason}`)}
+          key={opening.id}
+          stillOpen={() => stillOpen(opening)}
+          onCancel={() => show(null)}
+          onCreated={(user, requested) =>
+            succeed(opening, `add:${requested}`, `Added ${user.userName}. Share the password with them securely.`)
+          }
+          onFailedLate={(requested, reason) => fail(opening, `add:${requested}`, `Couldn’t add ${requested}. ${reason}`)}
         />
       )}
 
-      {resetting && (
+      {opening?.kind === 'reset' && (
         <ResetPasswordForm
-          key={resetting.id}
-          user={resetting}
-          onCancel={() => setResetting(null)}
-          onDone={(done) => {
-            // Close only the form this save came from: a form opened since (another user's, or the same user's
-            // again, with its own save maybe in flight) stays open. Each opening is its own object.
-            setResetting((open) => (open === done ? null : open))
-            setNotice(`Password for ${done.userName} changed. They were signed out everywhere.`)
-          }}
-          onFailedLate={(failedFor, reason) => failed(`Couldn’t change the password for ${failedFor.userName}. ${reason}`)}
+          key={opening.id}
+          user={opening.user}
+          stillOpen={() => stillOpen(opening)}
+          onCancel={() => show(null)}
+          onDone={() =>
+            succeed(
+              opening,
+              `reset:${opening.user.id}`,
+              `Password for ${opening.user.userName} changed. They were signed out everywhere.`,
+            )
+          }
+          onFailedLate={(reason) =>
+            fail(opening, `reset:${opening.user.id}`, `Couldn’t change the password for ${opening.user.userName}. ${reason}`)
+          }
         />
       )}
 
@@ -155,9 +191,9 @@ export function UsersPage() {
                 // The directory checks a linked user's password while LDAP sign-in is on: TellTail can't set one.
                 directoryPassword={Boolean(auth?.ldap && user.ldap)}
                 onResetPassword={() => {
-                  clearMessages()
-                  setCreating(null)
-                  setResetting({ ...user })
+                  // The user's form is already open: keep it, with what's typed and any save in flight.
+                  if (current.current?.kind === 'reset' && current.current.user.id === user.id) return
+                  open({ kind: 'reset', user })
                 }}
                 onShowTokens={() => setTokensOf(user)}
               />
@@ -202,18 +238,21 @@ function UserTokens({ user, onClose }: { user: User; onClose: () => void }) {
 }
 
 function CreateUserForm({
+  stillOpen,
   onCancel,
   onCreated,
   onFailedLate,
 }: {
+  /** Whether this form's opening is still the one shown (another form may have opened while a request ran). */
+  stillOpen: () => boolean
   onCancel: () => void
-  onCreated: (user: User) => void
-  /** The add failed after this form closed (another form opened meanwhile), so the page says why. */
-  onFailedLate: (userName: string, reason: string) => void
+  /** Runs even if the form closed meanwhile: the page still says it's done. `requested` is the name sent. */
+  onCreated: (user: User, requested: string) => void
+  /** The add failed after this form closed, so the page says why. */
+  onFailedLate: (requested: string, reason: string) => void
 }) {
   const queryClient = useQueryClient()
   const id = useId()
-  const mounted = useMounted()
   const [userName, setUserName] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState<Role>('Viewer')
@@ -221,13 +260,13 @@ function CreateUserForm({
 
   const create = useMutation({
     mutationFn: createUser,
-    onSuccess: (user) => {
+    onSuccess: (user, request) => {
       void queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
-      onCreated(user)
+      onCreated(user, request.userName)
     },
     // An open form shows why in its fields. A closed one can't, and a form opened since must be left alone.
     onError: (error, request) => {
-      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.'))
+      if (stillOpen()) setErrors(errorsFrom(error, 'Couldn’t add the user. Try again.'))
       else onFailedLate(request.userName, reasonFrom(error))
     },
   })
@@ -325,28 +364,30 @@ function CreateUserForm({
 
 function ResetPasswordForm({
   user,
+  stillOpen,
   onCancel,
   onDone,
   onFailedLate,
 }: {
   user: User
+  /** Whether this form's opening is still the one shown (another form may have opened while the save ran). */
+  stillOpen: () => boolean
   onCancel: () => void
-  onDone: (user: User) => void
-  /** The reset failed after this form closed (another form opened meanwhile), so the page says why. */
-  onFailedLate: (user: User, reason: string) => void
+  /** Runs even if the form closed meanwhile: the page still says it's done. */
+  onDone: () => void
+  /** The reset failed after this form closed, so the page says why. */
+  onFailedLate: (reason: string) => void
 }) {
   const id = useId()
-  const mounted = useMounted()
   const [password, setPassword] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
   const reset = useMutation({
     mutationFn: () => resetPassword(user.id, password),
-    // Runs even if this form went away meanwhile (another user's opened): the page still says it's done.
-    onSuccess: () => onDone(user),
+    onSuccess: () => onDone(),
     // An open form shows why under its field. A closed one can't, and a form opened since must be left alone.
     onError: (error) => {
-      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.'))
-      else onFailedLate(user, reasonFrom(error))
+      if (stillOpen()) setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.'))
+      else onFailedLate(reasonFrom(error))
     },
   })
 

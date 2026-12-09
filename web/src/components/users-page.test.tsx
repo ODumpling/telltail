@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
@@ -38,6 +38,29 @@ function stubApi(role: Role, routes: Record<string, Handler> = {}) {
 }
 
 const user = (overrides: Partial<User>): User => ({ id: 'u1', userName: 'admin', role: 'Admin', disabled: false, ...overrides })
+
+const bob = user({ id: 'u2', userName: 'bob', role: 'Viewer' })
+const dave = user({ id: 'u4', userName: 'dave', role: 'Viewer' })
+
+type Actor = ReturnType<typeof userEvent.setup>
+
+/** Opens `name`'s reset form unless it's open, and submits a new password. */
+async function setPassword(actor: Actor, name: string, password = 'another long password') {
+  if (!screen.queryByRole('form', { name: `Reset password for ${name}` }))
+    await actor.click(await screen.findByRole('button', { name: `Reset password for ${name}` }))
+  const form = screen.getByRole('form', { name: `Reset password for ${name}` })
+  await actor.type(within(form).getByLabelText(`New password for ${name}`), password)
+  await actor.click(within(form).getByRole('button', { name: 'Set password' }))
+}
+
+/** Opens the add form and submits `name`. */
+async function addUser(actor: Actor, name: string) {
+  await actor.click(await screen.findByRole('button', { name: 'Add user' }))
+  const form = screen.getByRole('form', { name: 'Add user' })
+  await actor.type(within(form).getByLabelText('User name'), name)
+  await actor.type(within(form).getByLabelText('Initial password'), 'a long enough password')
+  await actor.click(within(form).getByRole('button', { name: 'Add user' }))
+}
 
 const body = (fetchMock: ReturnType<typeof stubApi>, method: string, url: string) =>
   JSON.parse(String(fetchMock.mock.calls.find(([u, init]) => String(u) === url && init?.method === method)?.[1]?.body)) as unknown
@@ -321,6 +344,155 @@ describe('Settings > Users', () => {
     expect(within(reopened).getByLabelText('User name')).not.toHaveAttribute('aria-invalid', 'true')
     expect(within(reopened).queryByText("Username 'carol' is already taken.")).not.toBeInTheDocument()
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('a reset of bob that fails after his form was closed and opened again says why and leaves the new form alone', async () => {
+    const actor = userEvent.setup()
+    const answers: ((response: Response) => void)[] = []
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users/u2/password': () => new Promise<Response>((resolve) => answers.push(resolve)),
+    })
+
+    renderApp('/settings/users')
+    await setPassword(actor, 'bob')
+    await waitFor(() => expect(answers).toHaveLength(1))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    const reopened = screen.getByRole('form', { name: 'Reset password for bob' })
+    await actor.type(within(reopened).getByLabelText('New password for bob'), 'half typed')
+    answers[0](Response.json({ title: 'One or more validation errors occurred.', errors: { password: ['Too weak.'] } }, { status: 400 }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t change the password for bob. Too weak.')
+    expect(screen.getByRole('form', { name: 'Reset password for bob' })).toBe(reopened)
+    expect(within(reopened).getByLabelText('New password for bob')).toHaveValue('half typed')
+    expect(within(reopened).getByLabelText('New password for bob')).not.toHaveAttribute('aria-invalid', 'true')
+    expect(within(reopened).getByRole('button', { name: 'Set password' })).toBeEnabled()
+  })
+
+  it('clicking the open user’s reset button again keeps the form, what is typed and its save', async () => {
+    const actor = userEvent.setup()
+    stubApi('Admin', { 'GET /api/users': () => Response.json([user({}), bob]) })
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Reset password for bob' }))
+    const form = screen.getByRole('form', { name: 'Reset password for bob' })
+    await actor.type(within(form).getByLabelText('New password for bob'), 'half typed')
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+
+    expect(screen.getByRole('form', { name: 'Reset password for bob' })).toBe(form)
+    expect(within(form).getByLabelText('New password for bob')).toHaveValue('half typed')
+  })
+
+  it('shows each late failure with a late success between, keeps them when a form opens and dismisses each alone', async () => {
+    const actor = userEvent.setup()
+    const answers: Record<string, (response: Response) => void> = {}
+    const hold = (key: string) => () => new Promise<Response>((resolve) => (answers[key] = resolve))
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob, dave]),
+      'POST /api/users/u2/password': hold('bob'),
+      'POST /api/users/u4/password': hold('dave'),
+      'POST /api/users': hold('carol'),
+    })
+    const weak = () => Response.json({ title: 'One or more validation errors occurred.', errors: { password: ['Too weak.'] } }, { status: 400 })
+
+    renderApp('/settings/users')
+    // bob's save, then dave's, then carol's add, each closing the form before it.
+    await setPassword(actor, 'bob')
+    await waitFor(() => expect(answers.bob).toBeDefined())
+    await setPassword(actor, 'dave')
+    await waitFor(() => expect(answers.dave).toBeDefined())
+    await addUser(actor, 'carol')
+    await waitFor(() => expect(answers.carol).toBeDefined())
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+
+    answers.bob(weak())
+    expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t change the password for bob. Too weak.')
+    answers.carol(Response.json(user({ id: 'u3', userName: 'carol', role: 'Viewer' }), { status: 201 }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Added carol')
+    answers.dave(weak())
+    await waitFor(() =>
+      expect(screen.getAllByRole('alert').map((alert) => alert.textContent)).toEqual([
+        'Couldn’t change the password for bob. Too weak.',
+        'Couldn’t change the password for dave. Too weak.',
+      ]),
+    )
+    expect(screen.getByRole('form', { name: 'Reset password for admin' })).toBeInTheDocument()
+
+    // Opening bob's form to retry clears the success notice, not the failures.
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.getAllByRole('alert')).toHaveLength(2)
+
+    await actor.click(screen.getByRole('button', { name: 'Dismiss', description: /for bob/ }))
+    expect(screen.getAllByRole('alert').map((alert) => alert.textContent)).toEqual(['Couldn’t change the password for dave. Too weak.'])
+    await actor.click(screen.getByRole('button', { name: 'Dismiss', description: /for dave/ }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['fails, then the later save succeeds', [0, 1], 'alert', 'Couldn’t change the password for bob. Too weak.'],
+    ['the later save succeeds, then the earlier one fails', [1, 0], 'status', 'Password for bob changed'],
+  ] as const)('an earlier reset of bob that fails is moot once a later one succeeds: %s', async (_, order, firstRole, firstText) => {
+    const actor = userEvent.setup()
+    const answers: ((response: Response) => void)[] = []
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users/u2/password': () => new Promise<Response>((resolve) => answers.push(resolve)),
+    })
+    const outcomes = [
+      () => Response.json({ title: 'One or more validation errors occurred.', errors: { password: ['Too weak.'] } }, { status: 400 }),
+      () => new Response(null, { status: 204 }),
+    ]
+
+    renderApp('/settings/users')
+    await setPassword(actor, 'bob', 'a first long password')
+    await waitFor(() => expect(answers).toHaveLength(1))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    await setPassword(actor, 'bob', 'a second long password')
+    await waitFor(() => expect(answers).toHaveLength(2))
+
+    answers[order[0]](outcomes[order[0]]())
+    expect(await screen.findByRole(firstRole)).toHaveTextContent(firstText)
+    const last = outcomes[order[1]]()
+    answers[order[1]](last)
+    // Let the last request settle fully: a moot failure shows nothing to wait for.
+    await waitFor(() => expect(last.bodyUsed || order[1] === 1).toBe(true))
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+
+    expect(screen.getByRole('status')).toHaveTextContent('Password for bob changed')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByRole('form', { name: 'Reset password for bob' })).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['a refusal without field errors', () => Response.json({ title: 'User limit reached' }, { status: 409 }), 'Couldn’t add carol. User limit reached.'],
+    ['a network error', () => Promise.reject(new TypeError('Failed to fetch')), 'Couldn’t add carol. Try again.'],
+    [
+      'empty field messages',
+      () => Response.json({ title: 'One or more validation errors occurred.', errors: { userName: [], password: [' '] } }, { status: 400 }),
+      'Couldn’t add carol. One or more validation errors occurred.',
+    ],
+    [
+      'field messages without a full stop',
+      () => Response.json({ title: 'Invalid', errors: { userName: ['Name taken'], role: ['Unknown role!'] } }, { status: 400 }),
+      'Couldn’t add carol. Name taken. Unknown role!',
+    ],
+  ])('a late add failure says why after %s', async (_, respond, message) => {
+    const actor = userEvent.setup()
+    let answer!: () => void
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob]),
+      'POST /api/users': () => new Promise<Response>((resolve, reject) => (answer = () => Promise.resolve().then(respond).then(resolve, reject))),
+    })
+
+    renderApp('/settings/users')
+    await addUser(actor, 'carol')
+    await waitFor(() => expect(answer).toBeDefined())
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    answer()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
   })
 
   it('a password reset that fails while its form is open shows why in the form only', async () => {
