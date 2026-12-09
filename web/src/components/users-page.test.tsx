@@ -499,8 +499,10 @@ describe('Settings > Users', () => {
   it.each([
     ['reset', 'switches to another form', 'Couldn’t change the password for bob. Too weak.'],
     ['add', 'switches to another form', 'Couldn’t add carol. Too weak.'],
-    ['reset', 'cancels', null],
+    ['reset', 'cancels, then opens another form', null],
+    ['add', 'cancels, then opens another form', null],
     ['reset', 'submits again, then switches', null],
+    ['add', 'submits again, then switches', null],
   ] as const)('an error shown in the %s form when the admin %s', async (kind, then, message) => {
     const actor = userEvent.setup()
     let calls = 0
@@ -520,10 +522,16 @@ describe('Settings > Users', () => {
     await (kind === 'add' ? addUser(actor, 'carol') : setPassword(actor, 'bob'))
     const form = screen.getByRole('form', { name })
     expect(await within(form).findByText('Too weak.')).toBeInTheDocument()
-    if (then === 'cancels') await actor.click(within(form).getByRole('button', { name: 'Cancel' }))
-    if (then === 'submits again, then switches') await actor.click(within(form).getByRole('button', { name: 'Set password' }))
-    if (then !== 'cancels') await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    if (then === 'cancels, then opens another form') await actor.click(within(form).getByRole('button', { name: 'Cancel' }))
+    if (then === 'submits again, then switches') {
+      await actor.click(within(form).getByRole('button', { name: kind === 'add' ? 'Add user' : 'Set password' }))
+      await waitFor(() => expect(calls).toBe(2))
+      // Submitting while that request runs (Enter can't: the button is disabled) sends nothing.
+      fireEvent.submit(form)
+    }
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
 
+    expect(calls).toBe(then === 'submits again, then switches' ? 2 : 1)
     expect(screen.queryByRole('form', { name })).not.toBeInTheDocument()
     expect(screen.queryAllByRole('alert').map((alert) => alert.textContent)).toEqual(message ? [message] : [])
   })
