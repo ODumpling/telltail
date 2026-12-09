@@ -21,6 +21,7 @@ import {
   type Role,
   type User,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -361,9 +362,12 @@ function UserRow({
   onResetPassword: () => void
   onShowTokens: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
-  const onError = (e: Error) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
+  const onError = (e: Error) => {
+    if (mounted()) setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
+  }
   const onSettled = () => queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
   const update = useMutation({
     mutationFn: (changes: { role?: Role; disabled?: boolean }) => updateUser(user.id, changes),

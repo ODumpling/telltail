@@ -10,6 +10,7 @@ import { addToWorkspace, ApiError, authStateQuery, createDashboard, dashboardsQu
 import { hasRole } from '@/lib/auth'
 import { describeTimeRange } from '@/lib/time-range'
 import { useWorkspace } from '@/lib/workspaces'
+import { useMounted } from '@/lib/use-mounted'
 
 /**
  * Every dashboard, or the current workspace's; Editors create new ones here (then add panels on the dashboard itself).
@@ -97,6 +98,7 @@ export function DashboardsPage() {
 }
 
 function NewDashboardForm({ onCancel }: { onCancel: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const { current: workspace } = useWorkspace()
   const navigate = useNavigate()
@@ -117,7 +119,9 @@ function NewDashboardForm({ onCancel }: { onCancel: () => void }) {
       void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey })
       void navigate({ to: '/dashboards/$dashboardId', params: { dashboardId: String(dashboard.id) }, search: {} })
     },
-    onError: (e) => setError((e instanceof ApiError && (e.errors.title?.[0] ?? e.title)) || 'Couldn’t create the dashboard. Try again.'),
+    onError: (e) => {
+      if (mounted()) setError((e instanceof ApiError && (e.errors.title?.[0] ?? e.title)) || 'Couldn’t create the dashboard. Try again.')
+    },
   })
 
   return (

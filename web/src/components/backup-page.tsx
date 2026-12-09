@@ -15,6 +15,7 @@ import {
 } from '@/lib/api'
 import { saveFile } from '@/lib/export'
 import { formatBytes, formatCount, formatDateTime, formatEvery } from '@/lib/format'
+import { useMounted } from '@/lib/use-mounted'
 
 /** The server refuses shorter ones (`MetadataBackups.MinPassphraseLength`). */
 const minPassphraseLength = 12
@@ -43,6 +44,7 @@ export function BackupPage() {
 }
 
 function CreateBackup() {
+  const mounted = useMounted()
   const id = useId()
   const [passphrase, setPassphrase] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -54,7 +56,9 @@ function CreateBackup() {
       setPassphrase('')
       setConfirm('')
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t create the backup. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t create the backup. Try again.'))
+    },
   })
 
   function submit(event: FormEvent) {
@@ -121,6 +125,7 @@ function CreateBackup() {
 }
 
 function RestoreBackup() {
+  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const fileInput = useRef<HTMLInputElement>(null)
@@ -136,7 +141,9 @@ function RestoreBackup() {
       // Everything may have changed, the signed-in user included: re-read it all (a 401 sends us to sign in).
       void queryClient.invalidateQueries()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t restore the backup. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t restore the backup. Try again.'))
+    },
   })
 
   function submit(event: FormEvent) {

@@ -15,6 +15,7 @@ import {
   type StorageMigration,
 } from '@/lib/api'
 import { formatCount, formatDuration } from '@/lib/format'
+import { useMounted } from '@/lib/use-mounted'
 
 const busyPhases = new Set(['copying', 'pausing', 'cuttingOver'])
 
@@ -133,6 +134,7 @@ const emptyConnection: ClickHouseConnection = {
 }
 
 function ConnectForm() {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [connection, setConnection] = useState(emptyConnection)
@@ -143,13 +145,17 @@ function ConnectForm() {
     mutationFn: testClickHouseConnection,
     onMutate: () => setErrors({}),
     onSuccess: (result, sent) => setTested({ ...result, for: sent }),
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t test the connection. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t test the connection. Try again.'))
+    },
   })
   const start = useMutation({
     mutationFn: startStorageMigration,
     onMutate: () => setErrors({}),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: storageMigrationQuery.queryKey }),
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t start the migration. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t start the migration. Try again.'))
+    },
   })
 
   const update = (change: Partial<ClickHouseConnection>) => {
@@ -355,13 +361,14 @@ function Stat({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function CutOver({ status }: { status: MigrationStatus }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [confirmed, setConfirmed] = useState(false)
   const cutOver = useMutation({
     mutationFn: () => changeStorageMigration('cutover'),
     onSettled: () => {
-      setConfirmed(false)
+      if (mounted()) setConfirmed(false)
       return queryClient.invalidateQueries({ queryKey: storageMigrationQuery.queryKey })
     },
   })

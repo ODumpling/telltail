@@ -24,6 +24,7 @@ import {
   type ChannelInput,
   type ChannelKind,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 export const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -187,12 +188,15 @@ function ChannelRow({
   canEdit: boolean
   onEdit: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
   const remove = useMutation({
     mutationFn: () => deleteChannel(channel.id),
     onMutate: () => setMessage(null),
-    onError: (e) => setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true }),
+    onError: (e) => {
+      if (mounted()) setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true })
+    },
     onSettled: () => queryClient.invalidateQueries({ queryKey: channelsQuery.queryKey }),
   })
   const test = useMutation({
@@ -200,7 +204,9 @@ function ChannelRow({
     onMutate: () => setMessage(null),
     onSuccess: (result) =>
       setMessage(result.delivered ? { text: 'Test notification sent.', error: false } : { text: `Test failed: ${result.error}`, error: true }),
-    onError: () => setMessage({ text: 'Couldn’t send a test. Try again.', error: true }),
+    onError: () => {
+      if (mounted()) setMessage({ text: 'Couldn’t send a test. Try again.', error: true })
+    },
   })
   const busy = remove.isPending || test.isPending
   const used = channel.ruleIds.length
@@ -368,6 +374,7 @@ function ChannelForm({
   notifiers: Notifier[] | undefined
   onDone: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [form, setForm] = useState<FormState>(() => ({
@@ -403,7 +410,9 @@ function ChannelForm({
       void queryClient.invalidateQueries({ queryKey: channelsQuery.queryKey })
       onDone()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the channel. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t save the channel. Try again.'))
+    },
   })
 
   function submit(event: FormEvent) {

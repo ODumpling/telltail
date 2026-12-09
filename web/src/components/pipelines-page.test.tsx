@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn, signedInAs } from '@/test/render-app'
 import { editorText, setEditorText } from '@/test/editor'
+import { settleWithoutWindow } from '@/test/without-window'
 import type { ApiKey, LogEvent, PipelineProcessor, PipelineTestResult } from '@/lib/api'
 
 const key: ApiKey = {
@@ -43,7 +44,7 @@ const event = (message: string, attributes: Record<string, unknown> = {}): LogEv
 
 function stub(
   initial: PipelineProcessor[],
-  routes: Record<string, (body: unknown) => Response> = {},
+  routes: Record<string, (body: unknown) => Response | Promise<Response>> = {},
   auth = signedIn,
 ) {
   let current = initial
@@ -265,6 +266,22 @@ describe('Settings > Pipelines', () => {
         event: { message: 'a=1' },
       },
     ])
+  })
+
+  it('a test that fails after the page is gone reaches neither the test pane nor the editor (#311)', async () => {
+    const user = userEvent.setup()
+    let fail!: (error: Error) => void
+    const testing = new Promise<Response>((_, reject) => (fail = reject))
+    const fetchMock = stub([{ type: 'kv' }], { 'POST /api/pipelines/test': () => testing })
+
+    const { unmount } = renderApp('/settings/pipelines')
+    await screen.findByLabelText('Type 1')
+    await user.type(screen.getByLabelText('Sample'), 'user=ada')
+    await user.click(screen.getByRole('button', { name: 'Run test' }))
+    await waitFor(() => expect(bodies(fetchMock, '/api/pipelines/test', 'POST')).toHaveLength(1))
+    unmount()
+
+    expect(await settleWithoutWindow(() => fail(new TypeError('Failed to fetch')))).toEqual([])
   })
 
   it('edits one API key’s pipeline', async () => {

@@ -50,6 +50,7 @@ export function AssistantSettingsPage() {
 }
 
 function AssistantForm({ settings, onReload }: { settings: AssistantSettings; onReload: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [provider, setProvider] = useState<AssistantProvider>(settings.provider)
@@ -76,6 +77,7 @@ function AssistantForm({ settings, onReload }: { settings: AssistantSettings; on
       void queryClient.invalidateQueries({ queryKey: assistantStatusQuery.queryKey, exact: true })
     },
     onError: (error) => {
+      if (!mounted()) return
       if (error instanceof ApiError && error.status === 409) {
         setErrors({})
         setConflict(true)

@@ -7,6 +7,7 @@ import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { addToWorkspace, errorsFrom, maxSavedQueries, maxSavedQueryTitle, workspacesQuery, type SavedQueryKind } from '@/lib/api'
 import { useWorkspace } from '@/lib/workspaces'
+import { useMounted } from '@/lib/use-mounted'
 
 /**
  * Saves the applied query (with the selected `signalIds`, on the Events page) to the current workspace under a title.
@@ -14,6 +15,7 @@ import { useWorkspace } from '@/lib/workspaces'
  * so it never undoes someone else's change to it.
  */
 export function SaveQueryButton({ query, kind, signalIds = [] }: { query: string; kind: SavedQueryKind; signalIds?: number[] }) {
+  const mounted = useMounted()
   const id = useId()
   const { current: workspace } = useWorkspace()
   const queryClient = useQueryClient()
@@ -29,7 +31,9 @@ export function SaveQueryButton({ query, kind, signalIds = [] }: { query: string
       setOpen(false)
       setTitle('')
     },
-    onError: (e) => setError(Object.values(errorsFrom(e, 'Couldn’t save the query. Try again.')).join(' ')),
+    onError: (e) => {
+      if (mounted()) setError(Object.values(errorsFrom(e, 'Couldn’t save the query. Try again.')).join(' '))
+    },
     onSettled: () => void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey }),
   })
   if (!workspace?.canEdit || !query.trim()) return null

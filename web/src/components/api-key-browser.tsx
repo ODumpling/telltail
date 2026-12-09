@@ -137,6 +137,7 @@ export function BrowserSnippet({ token }: { token: string | null }) {
 
 /** A public key's settings editor and snippet, shown under its row. */
 export function BrowserSettings({ apiKey, onClose }: { apiKey: ApiKey; onClose: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState(() => draftOf(apiKey))
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -146,7 +147,9 @@ export function BrowserSettings({ apiKey, onClose }: { apiKey: ApiKey; onClose: 
       void queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey })
       onClose()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t save. Try again.'))
+    },
   })
 
   function submit(event: FormEvent) {

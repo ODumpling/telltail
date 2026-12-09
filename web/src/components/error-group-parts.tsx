@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { setErrorGroupStatus, type ErrorGroup, type ErrorGroupStatus } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
+import { useMounted } from '@/lib/use-mounted'
 
 /** Occurrences per bucket as bars, scaled to the busiest; the label says the total. */
 export function Sparkline({ trend, label, className }: { trend: readonly number[]; label: string; className?: string }) {
@@ -54,13 +55,16 @@ const ignoreFor = [
  * again; an ignored one stays out of the unresolved list until its end.
  */
 export function StatusActions({ group, size = 'sm' }: { group: Pick<ErrorGroup, 'fingerprint' | 'status'>; size?: 'sm' | 'xs' }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [failed, setFailed] = useState(false)
   const change = useMutation({
     mutationFn: ({ status, ignoredUntil }: { status: ErrorGroupStatus; ignoredUntil?: string }) =>
       setErrorGroupStatus(group.fingerprint, status, ignoredUntil),
     onMutate: () => setFailed(false),
-    onError: () => setFailed(true),
+    onError: () => {
+      if (mounted()) setFailed(true)
+    },
     onSettled: () => queryClient.invalidateQueries({ queryKey: ['errors'] }),
   })
   const set = (status: ErrorGroupStatus, ignoredUntil?: string) => change.mutate({ status, ignoredUntil })

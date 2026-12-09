@@ -25,6 +25,7 @@ import {
   type ProcessorType,
   type StepOutcome,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 const globalScope = 'global'
 
@@ -355,6 +356,7 @@ export function PipelinesPage() {
 }
 
 function PipelineEditor({ processors: saved, apiKey }: { processors: PipelineProcessor[]; apiKey?: ApiKey }) {
+  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const max = apiKey ? maxKeyProcessors : maxGlobalProcessors
@@ -382,6 +384,7 @@ function PipelineEditor({ processors: saved, apiKey }: { processors: PipelinePro
       setFormError(undefined)
     },
     onError: (error, { sent }) => {
+      if (!mounted()) return
       const { rows: byRow, rest } = errorsByRow(error, sent)
       setRowErrors(byRow)
       setFormError(rest)
@@ -511,6 +514,8 @@ function PipelineEditor({ processors: saved, apiKey }: { processors: PipelinePro
         rows={rows}
         keyId={apiKey?.id}
         onErrors={(byRow) => {
+          // A failed test's request calls this, maybe after this editor is gone.
+          if (!mounted()) return
           setRowErrors(byRow)
           save.reset()
         }}
@@ -888,6 +893,7 @@ const outcomeLabels: Record<StepOutcome, string> = {
 }
 
 function TestPane({ rows, keyId, onErrors }: { rows: Draft[]; keyId?: number; onErrors: (byRow: Record<number, RowErrors>) => void }) {
+  const mounted = useMounted()
   const id = useId()
   const asKey = keyId !== undefined
   const [kind, setKind] = useState<'line' | 'event'>('line')
@@ -900,7 +906,7 @@ function TestPane({ rows, keyId, onErrors }: { rows: Draft[]; keyId?: number; on
     onError: (error, { sent }) => {
       const { rows: byRow, rest } = errorsByRow(error, sent)
       onErrors(byRow)
-      setLocalError(rest ?? (Object.keys(byRow).length > 0 ? 'Fix the processors marked above, then run the test again.' : undefined))
+      if (mounted()) setLocalError(rest ?? (Object.keys(byRow).length > 0 ? 'Fix the processors marked above, then run the test again.' : undefined))
     },
     onSuccess: () => setLocalError(undefined),
   })

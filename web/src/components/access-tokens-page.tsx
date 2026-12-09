@@ -136,6 +136,7 @@ function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; o
 }
 
 function CreateTokenForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (created: CreatedAccessToken) => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [name, setName] = useState('')
@@ -148,7 +149,9 @@ function CreateTokenForm({ onCancel, onCreated }: { onCancel: () => void; onCrea
       void queryClient.invalidateQueries({ queryKey: accessTokensQuery.queryKey })
       onCreated(result)
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t create the token. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t create the token. Try again.'))
+    },
   })
 
   function submit(event: FormEvent) {
