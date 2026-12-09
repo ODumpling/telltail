@@ -284,7 +284,7 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal("ok", state.GetProperty("status").GetString());
         var lastError = state.GetProperty("lastError").GetString();
         Assert.StartsWith("The selected signals and the query are too large to run together: ", lastError, StringComparison.Ordinal);
-        Assert.EndsWith("Select fewer signals, or shorten their filters or your query.", lastError, StringComparison.Ordinal);
+        Assert.EndsWith("Select fewer signals, or shorten their filters or the query.", lastError, StringComparison.Ordinal);
         var history = await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct);
         var entry = Assert.Single(history.EnumerateArray());
         Assert.Equal(("error", lastError), (entry.GetProperty("kind").GetString(), entry.GetProperty("detail").GetString()));

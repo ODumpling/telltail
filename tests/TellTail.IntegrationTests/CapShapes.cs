@@ -1,5 +1,7 @@
+using System.Globalization;
 using TellTail.Data.Signals;
 using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.IntegrationTests;
 
@@ -53,6 +55,77 @@ internal static class CapShapes
         }
 
         return (combined, signals.Count);
+    }
+
+    /// <summary>
+    /// Filters at the length limit (<paramref name="max"/> characters) whose bound values take the most URL as ClickHouse's
+    /// driver sends them (<see cref="ClickHouseDialect.UrlLength"/>), the value kinds each: three-byte characters (nine
+    /// characters a character), backslashes in a <c>like</c> pattern (escaped twice, then percent-encoded: twelve),
+    /// alone and in lists or among many terms, and lists of times, ids and long numbers.
+    /// </summary>
+    public static IEnumerable<string> LongValues(int max) =>
+    [
+        $"@Message = '{new string('界', max - "@Message = ''".Length)}'",
+        Backslashes(max),
+        "@Message in [" + string.Join(", ", Enumerable.Repeat($"'{new string('界', 11)}'", TqlParser.MaxListLength)) + "]",
+        SignalFilterTests.UpToTheLimit(i => $"a{i} like '\\\\\\\\'", max),
+        SignalFilterTests.UpToTheLimit(i => $"界{i} = '界界界'", max),
+        Times(max),
+        Listed("@Id", max, i => $"'{new Guid(i, 0x1234, 0x5678, [1, 2, 3, 4, 5, 6, 7, 8])}'"),
+        Listed("a", max, i => (-1.2345678901234567e-300 * (i + 1)).ToString("R", CultureInfo.InvariantCulture)),
+    ];
+
+    /// <summary><c>@Message like</c> a pattern of backslashes, <paramref name="max"/> characters in all.</summary>
+    public static string Backslashes(int max) => $"@Message like '{new string('\\', max - "@Message like ''".Length)}'";
+
+    /// <summary><c>@Timestamp in</c> a list of days, as long as fits in <paramref name="max"/> characters.</summary>
+    public static string Times(int max) =>
+        Listed("@Timestamp", max, i => $"'{new DateOnly(2026, 1, 1).AddDays(i):yyyy-MM-dd}'");
+
+    /// <summary>
+    /// Both caps reached at once, for the most URL selected signals and a search's filter can take together as
+    /// ClickHouse's driver sends them: the filter a <c>like</c> of backslashes at the length limit (not, so it matches),
+    /// and signals in one group (ORed): <c>@Level = 'Error'</c>, comparisons dense in terms up to 1,000 short of the
+    /// term cap, then as many of each of <see cref="LongValues"/> in turn as the caps let run, up to
+    /// <see cref="Signal.MaxSelected"/>. The search matches the error events.
+    /// </summary>
+    public static (IReadOnlyList<Signal> Signals, Predicate Filter) Packed()
+    {
+        var own = TqlParser.Parse($"not ({Backslashes(TqlParser.MaxLength - "not ()".Length)})");
+        var signals = new List<Signal> { Grouped(1, "@Level = 'Error'") };
+        var dense = SignalFilterTests.UpToTheLimit(i => $"a{i} = {i}", Signal.MaxFilterLength);
+        while (SignalFilter.Combine([.. signals, Grouped(signals.Count + 1, dense)], own) is { TooLarge: false, Filter: { } next }
+            && next.Size() <= SignalFilter.MaxCombinedSize - 1_000)
+        {
+            signals.Add(Grouped(signals.Count + 1, dense));
+        }
+
+        foreach (var shape in LongValues(Signal.MaxFilterLength))
+        {
+            while (signals.Count < Signal.MaxSelected
+                && SignalFilter.Combine([.. signals, Grouped(signals.Count + 1, shape)], own) is { TooLarge: false } next)
+            {
+                Assert.Null(next.Error);
+                signals.Add(Grouped(signals.Count + 1, shape));
+            }
+        }
+
+        return (signals, own);
+    }
+
+    private static Signal Grouped(int id, string filter) => new() { Id = id, Title = $"Packed {id}", Filter = filter, Group = "Packed" };
+
+    // property in [value(0), value(1), ...], as many values as fit in max characters (at most an in list's).
+    private static string Listed(string property, int max, Func<int, string> value)
+    {
+        var values = new List<string>();
+        while (values.Count < TqlParser.MaxListLength
+            && $"{property} in [{string.Join(", ", values.Append(value(values.Count)))}]".Length <= max)
+        {
+            values.Add(value(values.Count));
+        }
+
+        return $"{property} in [{string.Join(", ", values)}]";
     }
 
     private static Signal Shape(int id, string filter) => new() { Id = id, Title = $"Shape {id}", Filter = filter };

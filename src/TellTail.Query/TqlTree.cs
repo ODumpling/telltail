@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace TellTail.Query;
 
 /// <summary>Walks the nodes a filter, expression or aggregate query is made of.</summary>
@@ -34,37 +32,6 @@ public static class TqlTree
         }
 
         return size;
-    }
-
-    /// <summary>
-    /// How many bytes (UTF-8) of text <paramref name="node"/> sends with its SQL as bound parameters as it runs: each
-    /// string literal (pattern, value or list item) and each attribute path key and resource key, a computed field's at
-    /// each use. A store may send these apart from the SQL (ClickHouse: in the request URL, percent-encoded), where the
-    /// room is smaller than for the SQL itself.
-    /// </summary>
-    public static int TextBytes(this TqlNode node)
-    {
-        ArgumentNullException.ThrowIfNull(node);
-        var bytes = 0;
-        var pending = new Stack<TqlNode>();
-        pending.Push(node);
-        while (pending.TryPop(out var next))
-        {
-            bytes += next switch
-            {
-                StringLiteral s => Encoding.UTF8.GetByteCount(s.Value),
-                AttributeProperty a => a.Path.Sum(Encoding.UTF8.GetByteCount),
-                ElementProperty e => e.Path.Sum(Encoding.UTF8.GetByteCount),
-                ResourceProperty r => Encoding.UTF8.GetByteCount(r.Key),
-                _ => 0,
-            };
-            foreach (var child in Children(next))
-            {
-                pending.Push(child);
-            }
-        }
-
-        return bytes;
     }
 
     /// <summary>

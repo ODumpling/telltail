@@ -1,5 +1,6 @@
 using System.Globalization;
 using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.Data.Signals;
 
@@ -29,17 +30,23 @@ public static class SignalFilter
     public const int MaxCombinedSize = 10_000;
 
     /// <summary>
-    /// Most bytes of text (<see cref="TqlTree.TextBytes"/>: quoted values and attribute names, UTF-8) selected signals and
-    /// the filter or query with them may bind together; more is refused (<see cref="Combine"/>) like
-    /// <see cref="MaxCombinedSize"/>. ClickHouse's driver sends bound values in the request URL, escaped and
-    /// percent-encoded, and ClickHouse refuses a URL over 1 MiB (<c>http_max_uri_size</c>); sending them as form data
-    /// instead would cap the SQL itself at 128 KiB (<c>http_max_field_value_size</c>, set only in a server profile). A
-    /// byte of text takes at most 12 characters there (a backslash in a <c>like</c> pattern: escaped for the pattern, again
-    /// by the driver, then percent-encoded; three for most bytes) and a term about 20: the two caps reached at once, the
-    /// worst way, come to about 570,000 characters (SignalFilterTests). It fits four signals at the length limit written in
-    /// three-byte characters, a dozen in ASCII, beside everyday ones.
+    /// Most characters the selected signals' bound values (text, times, ids, numbers and property paths) may take as sent
+    /// to a store (<see cref="ValuesLength"/>); more is refused (<see cref="Combine"/>) like <see cref="MaxCombinedSize"/>.
+    /// ClickHouse's driver sends them in the request URL, which ClickHouse refuses over 1 MiB (<c>http_max_uri_size</c>);
+    /// see <see cref="ClickHouseDialect.UrlLength"/>. Measured as sent, the term cap adds nothing to it, and a search's
+    /// filter at the length limit adds at most about 50,000 more, so the most a search sends is about 570,000 characters
+    /// (SignalFilterTests): under three quarters of the limit. It fits fourteen signals at the length limit written in
+    /// three-byte characters, and any 50 of mostly ASCII text.
     /// </summary>
-    public const int MaxCombinedText = 48 * 1024;
+    public const int MaxSignalValues = 512 * 1024;
+
+    /// <summary>
+    /// Most characters signals and the filter or query they narrow may take as sent together (<see cref="ValuesLength"/>),
+    /// when the filter or query alone fits: an aggregate query's variables and ad-hoc filters can make it large on its own
+    /// (it then runs, or not, as it would without signals). Refused past it as signals that push it over, naming both
+    /// shares; under the 1 MiB ClickHouse takes, with room for the rest of the URL.
+    /// </summary>
+    public const int MaxValues = 960 * 1024;
 
     /// <summary>
     /// A group's name, wherever its signals' spellings could differ (saving re-spells them alike, but a race can leave
@@ -66,7 +73,8 @@ public static class SignalFilter
     /// <summary>
     /// The signals' combined filter with <paramref name="filter"/> ANDed on the end (just <paramref name="filter"/>
     /// if there are none, never refused for its size). Error = a stored filter no longer parses, or (<c>TooLarge</c>) the
-    /// signals and <paramref name="filter"/> together are past <see cref="MaxCombinedSize"/> or <see cref="MaxCombinedText"/>. <paramref name="computed"/>:
+    /// signals and <paramref name="filter"/> together are past <see cref="MaxCombinedSize"/>, the signals' values past
+    /// <see cref="MaxSignalValues"/>, or the signals take a filter that fits <see cref="MaxValues"/> past it. <paramref name="computed"/>:
     /// the computed fields the filters may use (none if null). <paramref name="query"/>: the aggregate query they narrow
     /// (ANDed before its own <c>where</c>), measured whole with them.
     /// </summary>
@@ -102,7 +110,29 @@ public static class SignalFilter
         }
 
         TqlNode measured = query is null ? result! : query with { Where = And(result, query.Where) };
-        return TooLarge(measured, query is null ? "filter" : "query") is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
+        return TooLarge(measured, combined, query is null ? "filter" : "query") is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
+    }
+
+    /// <summary>
+    /// How many characters <paramref name="node"/>'s bound values take as sent to a store: its parameters as translated for
+    /// ClickHouse, in its request URL (<see cref="ClickHouseDialect.UrlLength"/>), which every value kind counts toward at
+    /// its written length. 0 if it doesn't translate (running it fails the same way).
+    /// </summary>
+    public static long ValuesLength(TqlNode node)
+    {
+        try
+        {
+            return ClickHouseDialect.UrlLength(node switch
+            {
+                AggregateQuery query => SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Parameters,
+                Predicate filter => SqlTranslator.Translate(filter, ClickHouseDialect.Instance).Parameters,
+                _ => throw new ArgumentException("A filter or an aggregate query.", nameof(node)),
+            });
+        }
+        catch (TqlException)
+        {
+            return 0;
+        }
     }
 
     /// <summary>
@@ -131,22 +161,41 @@ public static class SignalFilter
         };
 
     /// <summary>
-    /// Why selected signals and the filter or query they run in (<paramref name="what"/>), <paramref name="combined"/>
-    /// together, can't run: more than <see cref="MaxCombinedSize"/> nodes or <see cref="MaxCombinedText"/> bytes of text.
-    /// Null if they can.
+    /// Why the selected signals (<paramref name="signals"/>, their combined filter) and the filter or query they run in
+    /// (<paramref name="what"/>), <paramref name="whole"/> together, can't run: more than <see cref="MaxCombinedSize"/>
+    /// nodes, the signals' values past <see cref="MaxSignalValues"/>, or the signals take a filter or query whose values
+    /// fit <see cref="MaxValues"/> past it. Null if they can.
     /// </summary>
-    private static string? TooLarge(TqlNode combined, string what)
+    private static string? TooLarge(TqlNode whole, Predicate signals, string what)
     {
-        var size = combined.Size();
-        var text = combined.TextBytes();
-        var over = size > MaxCombinedSize ? string.Create(CultureInfo.InvariantCulture, $"{size:N0} terms, at most {MaxCombinedSize:N0}")
-            : text > MaxCombinedText ? string.Create(CultureInfo.InvariantCulture, $"{Kilobytes(text):N0} KB of quoted text and names, at most {MaxCombinedText / 1024:N0} KB")
+        var size = whole.Size();
+        if (size > MaxCombinedSize)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"The selected signals and the {what} are too large to run together: {size:N0} terms, at most {MaxCombinedSize:N0}. Select fewer signals, or shorten their filters or the {what}.");
+        }
+
+        var theirs = ValuesLength(signals);
+        if (theirs > MaxSignalValues)
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"The selected signals are too large to run together: their values take {Kilobytes(theirs):N0} KB as sent to the store, at most {MaxSignalValues / 1024:N0} KB. Select fewer signals, or shorten their filters.");
+        }
+
+        // The filter or query alone: what the whole takes beyond the signals' share (their parameter names numbered on
+        // from its, a little longer).
+        var all = ValuesLength(whole);
+        return all > MaxValues && all - theirs <= MaxValues
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"The selected signals and the {what} are too large to run together: their values take {Kilobytes(all):N0} KB as sent to the store ({Kilobytes(theirs):N0} KB of it the signals'), at most {MaxValues / 1024:N0} KB. Select fewer signals, or shorten their filters or the {what}.")
             : null;
-        return over is null ? null : $"The selected signals and the {what} are too large to run together: {over}. Select fewer signals, or shorten their filters or your {what}.";
     }
 
     // Rounded up, so just over the cap never reads as at it.
-    private static int Kilobytes(int bytes) => (bytes + 1023) / 1024;
+    private static long Kilobytes(long characters) => (characters + 1023) / 1024;
 
     /// <summary>
     /// The combination in words, for status lines and alert messages: <c>Errors · Level: Error or Warning · Service: api</c>

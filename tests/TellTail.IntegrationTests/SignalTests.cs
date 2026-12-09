@@ -367,7 +367,27 @@ public sealed class SignalTests : IAsyncDisposable
         var size = (2 * TqlParser.Parse(dense).Size()) + 1 + TqlParser.ParseAggregate(heavy).Size();
         Assert.Equal(
             $"The selected signals and the query are too large to run together: {size.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} terms, at most 10,000. "
-            + "Select fewer signals, or shorten their filters or your query.",
+            + "Select fewer signals, or shorten their filters or the query.",
             (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("detail").GetString());
+    }
+
+    /// <summary>
+    /// A query whose variables bind long values (20 uses of 1,000 three-byte characters: about 180,000 characters as
+    /// sent) runs with a small signal as it runs alone: the query's own values don't count toward the signals' (#206).
+    /// </summary>
+    [Fact]
+    public async Task A_query_with_long_variables_runs_with_a_small_signal()
+    {
+        var editor = _server.CreateAuthenticatedClient();
+        var errors = await CreateAsync(editor, "Errors", "@Level = 'Error'");
+        var query = "select count(*) where " + string.Join(" or ", Enumerable.Range(0, 20).Select(i => $"k{i} = {{{{v}}}}"));
+        var variables = new Dictionary<string, string[]> { ["v"] = [new string('界', 1000)] };
+
+        foreach (var signals in new[] { Array.Empty<int>(), [errors.Id] })
+        {
+            var response = await editor.PostAsJsonAsync("/api/query", new { query, variables, signals }, Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("[[0]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+        }
     }
 }

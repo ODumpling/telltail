@@ -176,11 +176,12 @@ internal static class ClickHouseQueryLog
         """;
 
     // Of each query matching like that finished or failed since since: query_duration_ms, the SQL's length (the log keeps
-    // at most log_queries_cut_to_length of it, said when cut: it cuts a little short of that), memory, the ProfileEvents
-    // above and, from system.processors_profile_log (log_processors_profiles is on by default), how long the pipeline
-    // ran (its longest-lived processor, so what is left of the duration went to parsing, analysis and planning), the
-    // processors' summed busy time and the three busiest; or why they couldn't be read. Read again for up to 10 seconds while there
-    // are none, since ClickHouse may answer a query before it queues its log row.
+    // at most log_queries_cut_to_length of it, said cut when within 1 KiB of that, as it cuts a little short: a whole
+    // query that close is said cut too), memory, the ProfileEvents above and, from system.processors_profile_log
+    // (log_processors_profiles is on by default), how long the pipeline ran (its longest-lived processor, so what is left
+    // of the duration went to parsing, analysis and planning), the processors' summed busy time and the three busiest; or
+    // why they couldn't be read. Read again for up to 10 seconds while there are none, since ClickHouse may answer a
+    // query before it queues its log row.
     private static async Task<string> ReadAsync(Dataset data, long since, string like, CancellationToken cancellationToken)
     {
         try

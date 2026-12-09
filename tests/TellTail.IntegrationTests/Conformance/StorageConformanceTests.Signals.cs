@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using ClickHouse.Driver;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Events;
@@ -191,12 +192,12 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>
     /// Signals at the length limit of long text (three-byte characters, and backslashes in <c>like</c> patterns, which
-    /// the ClickHouse driver sends escaped twice), as many as <see cref="SignalFilter.MaxCombinedText"/> allows, run together
-    /// through the API with a filter; one more is the 400 saying so (#206). On ClickHouse, all of them run on the store
-    /// without the cap fail: bound values go in the request URL, and that is past the 1 MiB ClickHouse takes.
+    /// the ClickHouse driver sends escaped twice), as many as <see cref="SignalFilter.MaxSignalValues"/> allows, run
+    /// together through the API with a filter; one more is the 400 saying so (#206). On ClickHouse, all 50 run on the
+    /// store without the cap are refused by ClickHouse itself: bound values go in the request URL, past the 1 MiB it takes.
     /// </summary>
     [Fact]
-    public async Task Signals_of_long_text_run_together_up_to_the_text_cap()
+    public async Task Signals_of_long_text_run_together_up_to_the_values_cap()
     {
         var data = await Backend.DatasetAsync("aggregate", AggregateData);
         const string filter = "@Level = 'Error'";
@@ -215,7 +216,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
 
         var fit = signals[..^1];
-        Assert.InRange(fit.Count, 4, 10);
+        Assert.InRange(fit.Count, 8, 20);
         var page = await data.Client.GetFromJsonAsync<JsonElement>(
             $"/api/events?limit=1000&signals={string.Join(',', fit.Select(s => s.Id))}&filter={Uri.EscapeDataString(filter)}", Ct);
         Assert.Equal(["b", "e"], page.GetProperty("events").EnumerateArray().Select(e => e.GetProperty("message").GetString()!).Order(StringComparer.Ordinal));
@@ -224,17 +225,49 @@ public abstract partial class StorageConformanceTests<TBackend>
             $"/api/events?signals={string.Join(',', signals.Select(s => s.Id))}&filter={Uri.EscapeDataString(filter)}", Ct);
         Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
         var detail = (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("detail").GetString();
-        Assert.Contains("KB of quoted text and names, at most 48 KB", detail, StringComparison.Ordinal);
+        Assert.StartsWith("The selected signals are too large to run together: their values take ", detail, StringComparison.Ordinal);
+        Assert.Contains("KB as sent to the store, at most 512 KB.", detail, StringComparison.Ordinal);
 
         if (Backend is ClickHouseBackend)
         {
-            // As many more as could be selected, run without the cap: the URL is past ClickHouse's limit.
+            // As many as could be selected, run without the cap: ClickHouse refuses the URL (an empty 400).
             var all = Enumerable.Range(0, Signal.MaxSelected).Select(i => TqlParser.Parse(signals[i % signals.Count].Filter))
                 .Aggregate(own, (left, right) => new AndPredicate(left, right, default));
-            var error = await Assert.ThrowsAnyAsync<Exception>(() => data.Query.SearchAsync(new EventSearch { Filter = all, Limit = 10 }, Ct));
+            var error = await Assert.ThrowsAsync<ClickHouseServerException>(() => data.Query.SearchAsync(new EventSearch { Filter = all, Limit = 10 }, Ct));
             ClickHouseQueryLog.Note(
                 "Long text past the cap on ClickHouse (#206)",
-                $"{Signal.MaxSelected} signals, {all.TextBytes():N0} bytes of text: {error.GetType().Name}: {error.Message.Split('\n')[0]}");
+                $"{Signal.MaxSelected} signals, values {SignalFilter.ValuesLength(all):N0} characters as sent: {error.Message.Split('\n')[0]}");
+            Assert.Contains("HTTP 400", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// The caps packed the worst way for a ClickHouse URL (<see cref="CapShapes.Packed"/>: a filter at the length limit
+    /// of backslashes in a <c>like</c>, and signals of lists of times, ids and numbers and of long text up to both caps)
+    /// run on the store, ClickHouse's real server included, and match what live tail matches: the error events at least (#206).
+    /// </summary>
+    [Fact]
+    public async Task Signals_packed_to_both_caps_run_on_the_store()
+    {
+        var data = await Backend.DatasetAsync("aggregate", AggregateData);
+        var (signals, own) = CapShapes.Packed();
+        var (combined, error, _) = SignalFilter.Combine(signals, own);
+        Assert.Null(error);
+
+        var since = Backend is ClickHouseBackend ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+        using var generous = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        generous.CancelAfter(TimeSpan.FromMinutes(5));
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = combined, Limit = EventSearch.MaxLimit }, generous.Token);
+        var live = data.Committed.ToArray().Where(EventPredicate.Compile(combined!, await data.Query.CaseMappingAsync(Ct)));
+        Assert.Equal(live.Select(e => e.Id).Order(), stored.Select(e => e.Id).Order());
+        Assert.Contains("b", stored.Select(e => e.Message));
+        Assert.Contains("e", stored.Select(e => e.Message));
+
+        if (Backend is ClickHouseBackend)
+        {
+            await ClickHouseQueryLog.ReportAsync(
+                data, since,
+                $"packed: {signals.Count} signals, {combined!.Size():N0} terms, values {SignalFilter.ValuesLength(combined!):N0} characters as sent", Ct);
         }
     }
 

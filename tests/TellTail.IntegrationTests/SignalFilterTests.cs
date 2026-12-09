@@ -171,7 +171,7 @@ public sealed class SignalFilterTests
         var size = query.Size() + oneMore.Sum(s => TqlParser.Parse(s.Filter).Size()) + oneMore.Count - 1;
         Assert.Equal(
             $"The selected signals and the query are too large to run together: {size.ToString("N0", CultureInfo.InvariantCulture)} terms, at most 10,000. "
-            + "Select fewer signals, or shorten their filters or your query.",
+            + "Select fewer signals, or shorten their filters or the query.",
             error);
 
         var sql = SqlTranslator.TranslateAggregate(narrowed, ClickHouseDialect.Instance, "events", [], "100").Sql;
@@ -179,27 +179,20 @@ public sealed class SignalFilterTests
     }
 
     /// <summary>
-    /// Filters at the length limit whose bound text is longest once ClickHouse's driver sends it: three-byte characters,
-    /// and backslashes in <c>like</c> patterns (escaped for the pattern, again for the driver, then percent-encoded: twelve
-    /// characters each), alone and in lists or among many terms. ClickHouse takes bound values in the request URL.
+    /// The filters at the length limit whose bound values take the most URL (<see cref="CapShapes.LongValues"/>), as a
+    /// signal's filter.
     /// </summary>
-    public static TheoryData<string> LongText() => new()
-    {
-        LongCharacters,
-        $"@Message like '{new string('\\', SignalLimits.MaxFilterLength - "@Message like ''".Length)}'",
-        "@Message in [" + string.Join(", ", Enumerable.Repeat($"'{new string('界', 11)}'", 256)) + "]",
-        UpToTheLimit(i => $"a{i} like '\\\\\\\\'", SignalLimits.MaxFilterLength),
-        UpToTheLimit(i => $"界{i} = '界界界'", SignalLimits.MaxFilterLength),
-    };
+    public static TheoryData<string> LongValues() => [.. CapShapes.LongValues(SignalLimits.MaxFilterLength)];
 
     /// <summary>
-    /// Selected signals of long text past <see cref="SignalFilter.MaxCombinedText"/> are refused saying so, though far
-    /// under the term cap (#206): together they would be past the 1 MiB URL ClickHouse takes (<c>http_max_uri_size</c>).
+    /// Selected signals whose values, as sent to the store, are past <see cref="SignalFilter.MaxSignalValues"/> are
+    /// refused saying so, though far under the term cap (#206): all 50 of them would be past the 1 MiB URL ClickHouse
+    /// takes (<c>http_max_uri_size</c>).
     /// </summary>
     [Fact]
-    public async Task Signals_of_long_text_past_the_text_cap_are_refused_saying_what_to_do()
+    public async Task Signals_whose_values_are_past_the_cap_are_refused_saying_what_to_do()
     {
-        var text = LongCharacters;
+        var text = CapShapes.LongValues(SignalLimits.MaxFilterLength).First();
         var signals = Enumerable.Range(1, SignalLimits.MaxSelected).Select(n => Signal(n, $"Signal {n}", text, null)).ToList();
         var fit = 0;
         while (SignalFilter.Combine(signals.Take(fit + 1), null) is { TooLarge: false, Error: null })
@@ -207,94 +200,135 @@ public sealed class SignalFilterTests
             fit++;
         }
 
-        // Each is about 12 KB (three bytes a character): four fit.
-        Assert.Equal(SignalFilter.MaxCombinedText / (3 * (SignalLimits.MaxFilterLength - 13)), fit);
+        // Each is about 36,000 characters as sent (nine a character): fourteen fit.
+        Assert.Equal(14, fit);
         var (filter, error, tooLarge) = SignalFilter.Combine(signals.Take(fit + 1), null);
         Assert.Null(filter);
         Assert.True(tooLarge);
-        var kilobytes = ((fit + 1) * 3 * (SignalLimits.MaxFilterLength - 13) + 1023) / 1024;
+        var fits = SignalFilter.Combine(signals.Take(fit), null).Filter!;
+        var sent = SignalFilter.ValuesLength(new AndPredicate(fits, TqlParser.Parse(text), default));
         Assert.Equal(
-            $"The selected signals and the filter are too large to run together: {kilobytes} KB of quoted text and names, at most 48 KB. "
-            + "Select fewer signals, or shorten their filters or your filter.",
+            $"The selected signals are too large to run together: their values take {(sent + 1023) / 1024} KB as sent to the store, at most 512 KB. "
+            + "Select fewer signals, or shorten their filters.",
             error);
         Assert.True(TqlParser.Parse(text).Size() * (fit + 1) < SignalFilter.MaxCombinedSize);
 
         // All of them, were they not refused, would be past ClickHouse's URL limit.
-        var all = signals.Select(s => TqlParser.Parse(s.Filter)).Aggregate((Predicate)null!, (left, right) => left is null ? right : new AndPredicate(left, right, default));
+        var all = signals.Select(s => TqlParser.Parse(s.Filter)).Aggregate((left, right) => new AndPredicate(left, right, default));
         Assert.True(await ClickHouseUrlLengthAsync(all) > HttpMaxUriSize);
-
-        // A usage breakdown by signal binds at most its text cap's characters, each at most 12 in the URL.
-        Assert.True(EventUsageQuery.MaxFilterText * 12 < HttpMaxUriSize / 2);
     }
 
     /// <summary>
-    /// Both caps reached at once, the worst way for a ClickHouse URL: signals of the shape with the most URL per term (nested
-    /// extracts), then <c>like</c> patterns of backslashes (12 URL characters a byte) up to the text cap.
-    /// </summary>
-    [Fact]
-    public async Task Both_caps_reached_at_once_fit_in_a_ClickHouse_request_url()
-    {
-        var extracts = CapShapes.Heavy().Select(s => s.Data).Single(s => s.StartsWith("extract(", StringComparison.Ordinal));
-        var backslashes = $"@Message like '{new string('\\', SignalLimits.MaxFilterLength - "@Message like ''".Length)}'";
-        var signals = new List<Signal>();
-        foreach (var filter in Enumerable.Repeat(extracts, SignalLimits.MaxSelected).Concat(Enumerable.Repeat(backslashes, SignalLimits.MaxSelected)))
-        {
-            var next = Signal(signals.Count + 1, "Mixed", filter, null);
-            if (signals.Count < SignalLimits.MaxSelected && SignalFilter.Combine([.. signals, next], null) is { TooLarge: false })
-            {
-                signals.Add(next);
-            }
-        }
-
-        var combined = SignalFilter.Combine(signals, null).Filter!;
-        Assert.InRange(combined.Size(), SignalFilter.MaxCombinedSize * 9 / 10, SignalFilter.MaxCombinedSize);
-        Assert.InRange(combined.TextBytes(), SignalFilter.MaxCombinedText * 9 / 10, SignalFilter.MaxCombinedText);
-        var url = await ClickHouseUrlLengthAsync(combined);
-        TestContext.Current.TestOutputHelper?.WriteLine(
-            $"{signals.Count} signals, {combined.Size():N0} terms, {combined.TextBytes():N0} bytes of text: URL {url:N0} characters");
-        Assert.True(url <= HttpMaxUriSize * 7 / 8, $"URL {url:N0} characters");
-    }
-
-    /// <summary>
-    /// Each long-text shape (<see cref="LongText"/>) and each shape heaviest in terms, as the filter with as many signals
-    /// of itself as the caps let run, binds its values in a request URL well under ClickHouse's 1 MiB
-    /// (<c>http_max_uri_size</c>), as the store sends it (the driver's own request, caught before it leaves).
+    /// Each shape heaviest in values or terms, as the filter with as many signals of itself as the caps let run, takes at
+    /// most three quarters of ClickHouse's 1 MiB URL as the store sends it (the driver's own request, caught before it
+    /// leaves), and <see cref="ClickHouseDialect.UrlLength"/> counts at least what that request carries. The text cap of
+    /// a usage breakdown by signal (<see cref="EventUsageQuery.MaxFilterText"/> characters) keeps it under
+    /// <see cref="SignalFilter.MaxSignalValues"/> at each shape's rate.
     /// </summary>
     [Theory]
-    [MemberData(nameof(LongText))]
+    [MemberData(nameof(LongValues))]
     [MemberData(nameof(StorageConformanceTests<EmbeddedBackend>.ExtremeExpressions), MemberType = typeof(StorageConformanceTests<EmbeddedBackend>))]
     [MemberData(nameof(CapShapes.Heavy), MemberType = typeof(CapShapes))]
     public async Task What_the_caps_let_run_fits_in_a_ClickHouse_request_url(string shape)
     {
         var (combined, signals) = CapShapes.AtTheCap(shape);
-        var url = await ClickHouseUrlLengthAsync(combined);
+        var (url, sent, counted) = await ClickHouseRequestAsync(combined);
         TestContext.Current.TestOutputHelper?.WriteLine(
-            $"{signals} signals, {combined.Size():N0} terms, {combined.TextBytes():N0} bytes of text: URL {url:N0} characters");
+            $"{signals} signals, {combined.Size():N0} terms: URL {url:N0} characters, {sent:N0} of them values ({counted:N0} counted)");
         Assert.True(url <= HttpMaxUriSize * 3 / 4, $"{signals} signals and the filter: URL {url:N0} characters");
+        Assert.InRange(counted, sent, sent * 5 / 4 + 1000);
+
+        var rate = (double)SignalFilter.ValuesLength(TqlParser.Parse(shape, computed: CapShapes.Fields)) / shape.Length;
+        Assert.True(rate * EventUsageQuery.MaxFilterText <= SignalFilter.MaxSignalValues, $"{rate:F1} characters sent a character of TQL");
     }
 
-    // A signal at the length limit comparing with three-byte characters.
-    private static readonly string LongCharacters = $"@Message = '{new string('界', SignalLimits.MaxFilterLength - "@Message = ''".Length)}'";
+    /// <summary>
+    /// The caps packed the worst way for a ClickHouse URL (<see cref="CapShapes.Packed"/>: a search's filter at the
+    /// length limit of backslashes in a <c>like</c>, then signals of lists of times, ids and numbers and of long text up to
+    /// both caps) take at most three quarters of the 1 MiB URL ClickHouse takes.
+    /// </summary>
+    [Fact]
+    public async Task Both_caps_reached_at_once_fit_in_a_ClickHouse_request_url()
+    {
+        var (signals, own) = CapShapes.Packed();
+        var combined = SignalFilter.Combine(signals, own).Filter!;
+        Assert.InRange(combined.Size(), SignalFilter.MaxCombinedSize * 9 / 10, SignalFilter.MaxCombinedSize);
+        var theirs = SignalFilter.ValuesLength(SignalFilter.Combine(signals, null).Filter!);
+        Assert.InRange(theirs, SignalFilter.MaxSignalValues * 9 / 10, SignalFilter.MaxSignalValues);
+
+        var (url, sent, counted) = await ClickHouseRequestAsync(combined);
+        TestContext.Current.TestOutputHelper?.WriteLine(
+            $"{signals.Count} signals, {combined.Size():N0} terms, signals' values {theirs:N0}: URL {url:N0} characters, {sent:N0} of them values ({counted:N0} counted)");
+        Assert.True(url <= HttpMaxUriSize * 3 / 4, $"URL {url:N0} characters");
+        Assert.True(counted >= sent, $"{counted:N0} counted, {sent:N0} sent");
+    }
+
+    /// <summary>
+    /// An aggregate query whose own values are large (variables and ad-hoc filters bound into it, #206 council r3) runs
+    /// with a small signal as it runs alone, and is refused only when the signals take it past
+    /// <see cref="SignalFilter.MaxValues"/>, the message naming the signals' share.
+    /// </summary>
+    [Fact]
+    public void A_query_large_on_its_own_is_refused_with_signals_only_when_they_push_it_over()
+    {
+        // 32 uses of 1,000 backslashes and 20 ad-hoc filters of 1,000 more, in like patterns: about 630,000 characters.
+        var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = [new string('\\', QueryVariables.MaxValueLength)] });
+        var query = TqlParser.ParseAggregate(
+            "select count(*) where " + string.Join(" or ", Enumerable.Range(0, 32).Select(i => $"k{i} like {{{{v}}}}")), variables: variables);
+        foreach (var i in Enumerable.Range(0, Server.QueryEndpoints.MaxFilters))
+        {
+            var condition = TqlParser.ParseFilterCondition($"f{i}", "like", new string('\\', QueryVariables.MaxValueLength));
+            query = query with { Where = new AndPredicate(query.Where!, condition, default) };
+        }
+
+        var own = SignalFilter.ValuesLength(query);
+        Assert.InRange(own, SignalFilter.MaxValues / 2, SignalFilter.MaxValues);
+
+        var small = Signal(1, "Errors", "@Level = 'Error'", null);
+        Assert.NotNull(SignalFilter.Narrow([small], query).Query);
+
+        // Signals within their own cap that take it past the whole's: refused, naming their share.
+        var large = Enumerable.Range(2, 10).Select(n => Signal(n, $"Long {n}", CapShapes.Backslashes(SignalLimits.MaxFilterLength), null)).ToList();
+        var theirs = SignalFilter.ValuesLength(SignalFilter.Combine(large, null).Filter!);
+        Assert.True(theirs <= SignalFilter.MaxSignalValues && own + theirs > SignalFilter.MaxValues, $"{own:N0} and {theirs:N0}");
+        var (refused, error, tooLarge) = SignalFilter.Narrow(large, query);
+        Assert.Null(refused);
+        Assert.True(tooLarge);
+        Assert.Matches(
+            @"^The selected signals and the query are too large to run together: their values take [\d,]+ KB as sent to the store "
+            + $@"\({(theirs + 1023) / 1024:N0} KB of it the signals'\), at most 960 KB\. Select fewer signals, or shorten their filters or the query\.$",
+            error);
+    }
 
     /// <summary>ClickHouse's default <c>http_max_uri_size</c>: the longest request URL it takes.</summary>
     private const int HttpMaxUriSize = 1024 * 1024;
 
-    // The URL of the store's read of filter, as the driver builds it (the request is answered here, never sent).
-    private static async Task<int> ClickHouseUrlLengthAsync(Predicate filter)
+    // The store's read of filter as the driver sends it (answered here, never sent): the URL's length, how much of it the
+    // parameters are (beside the same read without them), and what ClickHouseDialect.UrlLength counts for them.
+    private static async Task<(int Url, int Sent, long Counted)> ClickHouseRequestAsync(Predicate filter)
     {
         var tql = SqlTranslator.Translate(filter, ClickHouseDialect.Instance);
         var parameters = new ClickHouseParameterCollection();
         foreach (var parameter in tql.Parameters)
         {
-            parameters.AddParameter(parameter.Name, parameter.Value);
+            parameters.AddParameter(parameter.Name, parameter.Value is DateTimeOffset t ? t.UtcDateTime : parameter.Value);
         }
 
+        var url = await ClickHouseUrlAsync($"SELECT id FROM events WHERE {tql.Sql}", parameters);
+        var bare = await ClickHouseUrlAsync("SELECT 1", null);
+        return (url.Length, url.Length - bare.Length, ClickHouseDialect.UrlLength(tql.Parameters));
+    }
+
+    private static async Task<int> ClickHouseUrlLengthAsync(Predicate filter) => (await ClickHouseRequestAsync(filter)).Url;
+
+    private static async Task<string> ClickHouseUrlAsync(string sql, ClickHouseParameterCollection? parameters)
+    {
         var sent = new Unsent();
         using var client = new ClickHouseClient(new ClickHouseClientSettings("Host=localhost") { HttpClient = new HttpClient(sent) });
         using var killer = new ClickHouseClient(new ClickHouseClientSettings("Host=localhost") { HttpClient = new HttpClient(new Unsent()) });
         await Assert.ThrowsAnyAsync<Exception>(() => ClickHouseEventStore.ReadAsync(
-            client, killer, $"SELECT id FROM events WHERE {tql.Sql}", parameters, _ => Task.FromResult(0), TestContext.Current.CancellationToken));
-        return sent.First!.OriginalString.Length;
+            client, killer, sql, parameters, _ => Task.FromResult(0), TestContext.Current.CancellationToken, queryId: "00000000-0000-0000-0000-000000000000"));
+        return sent.First!.OriginalString;
     }
 
     private sealed class Unsent : HttpMessageHandler

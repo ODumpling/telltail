@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Text.Json;
+using System.Web;
 
 namespace TellTail.Query.Sql;
 
@@ -17,6 +19,43 @@ public sealed class ClickHouseDialect : ISqlDialect
     private const string TimestampType = "DateTime64(9, 'UTC')";
 
     public string Parameter(string name, SqlType type) => $"{{{name}:{ParameterType(type)}}}";
+
+    /// <summary>
+    /// How many characters <paramref name="parameters"/> take in a ClickHouse HTTP request's URL, where the .NET driver
+    /// sends them by default (as form data the SQL itself would be capped at <c>http_max_field_value_size</c>, 128 KiB):
+    /// <c>&amp;param_name=value</c>, text escaped (backslash, quote, newline, tab) then form-URL-encoded, so a byte of text
+    /// takes up to 12 characters (a backslash in a <c>LIKE</c> pattern, escaped there first) and most non-ASCII bytes 3.
+    /// At least what is sent: a time counts the most a DateTime64 takes. ClickHouse refuses a URL over 1 MiB
+    /// (<c>http_max_uri_size</c>).
+    /// </summary>
+    public static long UrlLength(IEnumerable<SqlParameter> parameters)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        long length = 0;
+        foreach (var parameter in parameters)
+        {
+            length += "&param_=".Length + parameter.Name.Length + parameter.Value switch
+            {
+                string text => Encoded(Escaped(text)),
+                DateTimeOffset or DateTime => MaxTimeLength,
+                Guid => 36,
+                bool => "false".Length,
+                IFormattable number => Encoded(number.ToString(null, CultureInfo.InvariantCulture)),
+                var other => Encoded(Escaped(Convert.ToString(other, CultureInfo.InvariantCulture) ?? "")),
+            };
+        }
+
+        return length;
+    }
+
+    // 2026-12-03 00:00:00.0000000 with its space and colons encoded, rounded up.
+    private const int MaxTimeLength = 40;
+
+    private static string Escaped(string text) =>
+        text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal).Replace("\t", "\\t", StringComparison.Ordinal);
+
+    private static int Encoded(string text) => HttpUtility.UrlEncode(text).Length;
 
     public string TimeBound(string placeholder, DateTimeOffset value) => Bound(placeholder, value);
 

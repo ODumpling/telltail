@@ -21,7 +21,7 @@ On disk, embedded storage (compressed Parquet segments, after a while in the hot
 
 ## Signals overlap
 
-An event can match several [signals](/features/live-tail-signals), and many events match none, so the signal breakdown lists each signal on its own: the events matching its filter and their size. Added up, signals can come to more than the whole range, or less. At most 50 signals are counted (in title order), and only while their filters add up to 32,000 characters or less and to 10,000 terms or less (the [size limit](/features/live-tail-signals#size-limit) of signals selected together); a signal whose filter no longer parses is skipped too, and the page says how many were. Without signals to count, nothing is read.
+An event can match several [signals](/features/live-tail-signals), and many events match none, so the signal breakdown lists each signal on its own: the events matching its filter and their size. Added up, signals can come to more than the whole range, or less. At most 50 signals are counted (in title order), and only while their filters add up to 32,000 characters or less, to 10,000 terms or less and to 512 KB of values or less as sent to the store (the [size limits](/features/live-tail-signals#size-limit) of signals selected together); a signal whose filter no longer parses is skipped too, and the page says how many were. Without signals to count, nothing is read.
 
 ## Cost
 

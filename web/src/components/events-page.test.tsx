@@ -101,7 +101,7 @@ describe('Events page', () => {
 
   it('shows the server’s reason when the selected signals are too large to run together', async () => {
     const detail =
-      'The selected signals and the filter are too large to run together: 12,034 terms, at most 10,000. Select fewer signals, or shorten their filters or your filter.'
+      'The selected signals and the filter are too large to run together: 12,034 terms, at most 10,000. Select fewer signals, or shorten their filters or the filter.'
     stubApi({
       '/api/version': version,
       '/api/signals': () => Response.json([]),

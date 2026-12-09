@@ -125,12 +125,12 @@ public static class StorageAdminEndpoints
             // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals,
             // on their filters' text with the computed field definitions they use written out, and on their terms, as for
             // signals selected together: SignalFilter.MaxCombinedSize), which keep the query within the size a store takes,
-            // are skipped. The text cap also keeps what they bind under SignalFilter.MaxCombinedText: each is written
-            // once, at most three bytes (UTF-8) a character.
+            // are skipped, and past what their values take as sent to a store (SignalFilter.MaxSignalValues, as for signals
+            // selected together; the text cap leaves it unreached by every shape measured, SignalFilterTests).
             var computed = await signals.ComputedFieldsAsync(cancellationToken);
             var counted = new List<Signal>();
             var filters = new List<Predicate>();
-            var (skipped, text, terms) = (0, 0, 0);
+            var (skipped, text, terms, values) = (0, 0, 0, 0L);
             foreach (var signal in await signals.ListAsync(cancellationToken))
             {
                 Predicate filter;
@@ -146,8 +146,9 @@ public static class StorageAdminEndpoints
 
                 var length = signal.Filter.Length + computed.Expansion(signal.Filter);
                 var size = filter.Size();
+                var sent = SignalFilter.ValuesLength(filter);
                 if (filters.Count == EventUsageQuery.MaxFilters || text + length > EventUsageQuery.MaxFilterText
-                    || terms + size > SignalFilter.MaxCombinedSize)
+                    || terms + size > SignalFilter.MaxCombinedSize || values + sent > SignalFilter.MaxSignalValues)
                 {
                     skipped++;
                     continue;
@@ -157,6 +158,7 @@ public static class StorageAdminEndpoints
                 filters.Add(filter);
                 text += length;
                 terms += size;
+                values += sent;
             }
 
             // Nothing to count: no scan (the total stays 0).
