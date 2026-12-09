@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using DuckDB.NET.Data;
@@ -284,7 +285,11 @@ public sealed partial class DuckDbEventStore
         var source = SegmentRows(signal, inputs.Select((s, i) => (paths[i], s.Format))) + " AS s";
         var written = await WriteSegmentFileAsync(
             connection, signal, source, expiry is null ? null : $"NOT ({expiry.Sql})", expiry?.Parameters ?? [], id, writtenAt, cancellationToken,
-            signal.FramesTable is null ? null : SegmentFrames(inputs.Select((s, i) => (paths[i], s.Format, s.Frames))));
+            signal.FramesTable is null ? null : SegmentFrames(inputs.Select((s, i) => (paths[i], s.Format, s.Frames))),
+            signal.FramesTable is null
+                ? null
+                : (SegmentFrameCounts(signal, inputs.Select((s, i) => (paths[i], s.Format))),
+                    await SegmentDistinctFramesAsync(connection, [.. inputs.Select((s, i) => (paths[i], s.Format, s.Frames))], cancellationToken)));
         var output = $"read_parquet({Literal(FullPath(written.RelativePath))})";
 
         var commitStarted = false;
@@ -371,9 +376,16 @@ public sealed partial class DuckDbEventStore
     /// Profile samples: a relation of <c>frame_id</c> and <c>name</c> holding at least the names of the frames the rows'
     /// stacks refer to (rows may repeat).
     /// </param>
+    /// <param name="frameCounts">
+    /// Profile samples, for the row group size (<see cref="ProfileRowGroupRowsAsync"/>): the rows of <paramref name="source"/>
+    /// as a relation of the sort key's columns and <c>p_frames</c> (each stack's length), which <paramref name="where"/> can
+    /// filter, read without converting the stacks (<see cref="SegmentFrameCounts"/>), and at most how many distinct frame ids
+    /// they hold (<c>null</c>: unknown). <c>null</c> (a seal): both counted from <paramref name="source"/> and
+    /// <paramref name="frames"/>, cheap in the hot tables.
+    /// </param>
     private async Task<WrittenSegment> WriteSegmentFileAsync(
         DuckDBConnection connection, Signal signal, string source, string? where, IReadOnlyList<SqlParameter> parameters,
-        Guid id, DateTimeOffset writtenAt, CancellationToken cancellationToken, string? frames = null)
+        Guid id, DateTimeOffset writtenAt, CancellationToken cancellationToken, string? frames = null, (string Rows, long? Distinct)? frameCounts = null)
     {
         var relativePath = string.Create(
             CultureInfo.InvariantCulture, $"{signal.Folder}/{writtenAt:yyyy}/{writtenAt:MM}/{writtenAt:dd}/seg-{id}.parquet");
@@ -389,6 +401,13 @@ public sealed partial class DuckDbEventStore
 
         try
         {
+            int? rowGroupRows = null;
+            if (signal.FramesTable is not null)
+            {
+                var (counts, distinct) = frameCounts ?? ($"(SELECT {signal.SortKey}, len(stack) AS p_frames FROM {source})", await CountDistinctFramesAsync(connection, frames!, cancellationToken));
+                rowGroupRows = await ProfileRowGroupRowsAsync(connection, signal, counts, distinct, where, parameters, cancellationToken);
+            }
+
             if (signal.FramesTable is not null && framesPath is null)
             {
                 // An older format (tests): its stacks hold the names themselves.
@@ -404,7 +423,7 @@ public sealed partial class DuckDbEventStore
                 var shredColumns = ShredColumns(shredded);
                 copy.CommandText =
                     $"COPY (SELECT {signal.FileColumns(format)}{shredColumns.Sql} FROM {source}{(where is null ? "" : " WHERE " + where)} ORDER BY {signal.SortKey}) " +
-                    $"TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)";
+                    $"TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd{(rowGroupRows is { } rowGroup ? $", ROW_GROUP_SIZE {rowGroup}" : "")}{(signal.FramesTable is null ? "" : $", DICTIONARY_SIZE_LIMIT {ProfileDictionaryLimit}")})";
                 foreach (var parameter in parameters)
                 {
                     copy.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
@@ -514,6 +533,103 @@ public sealed partial class DuckDbEventStore
         }
 
         return string.Join(" UNION ALL ", parts);
+    }
+
+    /// <summary>
+    /// About the most bytes of frame ids one row group of a profile segment file holds (#303). DuckDB writes a column
+    /// chunk's values as one page, which a reader decompresses whole into a buffer rounded up to a power of two, beside
+    /// the 2,048 rows' lists it decodes them into: 8,192 rows of 1,024-frame stacks, written plain, took a 128 MiB buffer
+    /// per reading thread, too much for a 64 MB <c>memory_limit</c>. Under 16 MiB, a page takes a 16 MiB buffer.
+    /// </summary>
+    internal const long MaxRowGroupIdBytes = 16_000_000;
+
+    /// <summary>
+    /// Profile segments' <c>DICTIONARY_SIZE_LIMIT</c>: a column chunk with at most this many distinct values is written
+    /// as a dictionary and indices of a few bits each, not plain 8-byte values. DuckDB's default (a fraction of the rows
+    /// per row group) wrote plain the ids of a segment of a few thousand distinct deep frames. The writer's memory grows
+    /// with it (a million took gigabytes), so it stays small.
+    /// </summary>
+    internal const int ProfileDictionaryLimit = 16_384;
+
+    // DuckDB's default rows per row group, kept while a segment's row groups stay under MaxRowGroupIdBytes.
+    private const int DefaultRowGroupRows = 122_880;
+
+    // DuckDB writes row groups in whole vectors of 2,048 rows (a smaller ROW_GROUP_SIZE is rounded up).
+    private const int RowGroupGranularity = 2_048;
+
+    /// <summary>
+    /// The rows of profile segment files (full paths, each with its format) as a relation of the sort key's columns and
+    /// <c>p_frames</c>, each stack's length, for <see cref="ProfileRowGroupRowsAsync"/>: files of an older format are read
+    /// apart, their stacks (names) counted as they are, not converted to ids.
+    /// </summary>
+    private static string SegmentFrameCounts(Signal signal, IEnumerable<(string Path, int Format)> files) =>
+        "(" + string.Join(" UNION ALL ", files
+            .GroupBy(f => f.Format >= SegmentInfo.FrameIdsFormat)
+            .Select(g => $"SELECT {signal.SortKey}, len(stack) AS p_frames FROM read_parquet([{string.Join(", ", g.Select(f => Literal(f.Path)))}])")) + ")";
+
+    /// <summary>
+    /// At most how many distinct frame ids profile segment files (full paths, each with its format and frames file) hold
+    /// together, read from their frames files' metadata; <c>null</c> (unknown) when one is of an older format.
+    /// </summary>
+    private async Task<long?> SegmentDistinctFramesAsync(
+        DuckDBConnection connection, IReadOnlyList<(string Path, int Format, string? Frames)> files, CancellationToken cancellationToken)
+    {
+        if (files.Any(f => f.Format < SegmentInfo.FrameIdsFormat || f.Frames is null))
+        {
+            return null;
+        }
+
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            $"SELECT coalesce(sum(num_rows), 0)::BIGINT FROM parquet_file_metadata([{string.Join(", ", files.Select(f => Literal(FullPath(f.Frames!))))}])";
+        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>The distinct frame ids of <paramref name="frames"/> (a relation of <c>frame_id</c> and <c>name</c>).</summary>
+    private static async Task<long?> CountDistinctFramesAsync(DuckDBConnection connection, string frames, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT count(DISTINCT frame_id) FROM ({frames})";
+        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// The rows per row group a profile segment of the rows of <paramref name="frameCounts"/> (see
+    /// <see cref="WriteSegmentFileAsync"/>) matching <paramref name="where"/> is written with, so that none holds more than
+    /// about <see cref="MaxRowGroupIdBytes"/> of frame ids: <c>null</c> (DuckDB's default) when the whole segment holds no
+    /// more, as most do. Ids take 8 bytes, or, with at most <see cref="ProfileDictionaryLimit"/>
+    /// <paramref name="distinctFrames"/> (written as a dictionary), the bits of an index into it. Else a multiple of
+    /// 2,048 rows that fits that many times the densest run of 2,048 rows in the file's order: exact, ties in that order
+    /// having the same stack (<see cref="ProfileSignal"/>'s sort key). Deep stacks gathered in one part of a segment (one
+    /// service's, say) set the size for the whole file. Runs of 2,048 rows over the limit (stacks over about 1,000 frames
+    /// deep on average, written plain) get 2,048-row groups, DuckDB's least, over the limit.
+    /// </summary>
+    private static async Task<int?> ProfileRowGroupRowsAsync(
+        DuckDBConnection connection, Signal signal, string frameCounts, long? distinctFrames, string? where, IReadOnlyList<SqlParameter> parameters,
+        CancellationToken cancellationToken)
+    {
+        var bitsPerId = distinctFrames is { } distinct && distinct <= ProfileDictionaryLimit
+            ? Math.Max(1, 64 - BitOperations.LeadingZeroCount((ulong)Math.Max(1, distinct - 1)))
+            : 64;
+        var maxFrames = MaxRowGroupIdBytes * 8 / bitsPerId;
+        var rows = $"{frameCounts} AS c{(where is null ? "" : " WHERE " + where)}";
+        await using var command = connection.CreateCommand();
+        foreach (var parameter in parameters)
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
+        command.CommandText = $"SELECT coalesce(sum(p_frames), 0)::BIGINT FROM {rows}";
+        if (Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) <= maxFrames)
+        {
+            return null;
+        }
+
+        command.CommandText =
+            $"SELECT coalesce(max(p_run), 0)::BIGINT FROM (SELECT sum(p_frames) OVER (ORDER BY {signal.SortKey} ROWS BETWEEN {RowGroupGranularity - 1} PRECEDING AND CURRENT ROW) AS p_run FROM {rows})";
+        var densest = Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        var size = Math.Max(1, maxFrames / Math.Max(1, densest)) * RowGroupGranularity;
+        return size >= DefaultRowGroupRows ? null : (int)size;
     }
 
     /// <summary>

@@ -167,8 +167,10 @@ public sealed partial class DuckDbEventStore
     private static readonly Signal MetricSignal =
         new("metric_points", MetricSegmentsFolder, "metric_segments", MetricColumns, "timestamp", "name, series_id, timestamp", "[]::VARCHAR[]");
 
+    // Profile segments end their sort key with stack_id: rows tied on it have the same stack, so the frames a run of rows
+    // holds is the same in every order DuckDB may give ties (ProfileRowGroupRowsAsync counts them before the copy).
     private static readonly Signal ProfileSignal =
-        new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp", "[]::VARCHAR[]")
+        new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp, stack_id", "[]::VARCHAR[]")
         {
             StackBytes = "coalesce(sum(stack_size), 0)::BIGINT",
             Changed = [("stack", $"list_transform(stack, lambda n: {FrameIdSql("n")})", SegmentInfo.FrameIdsFormat)],

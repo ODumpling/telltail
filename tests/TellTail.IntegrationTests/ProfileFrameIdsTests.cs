@@ -445,45 +445,102 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
     }
 
-    // The probe for #280: 2,048 distinct stacks of 1,024 frames of 92-character names (one DuckDB vector). Stored as names,
-    // reading their stacks makes DuckDB hold every name of the vector at once (a 256 MiB block): under a 128 MB limit the read
-    // fails. As frame ids it reads a list of 8-byte ids per row, then only the picked stacks' names.
+    // The probe for #280 and #303: 8,192 distinct stacks of 1,024 frames of 92-character names. Stored as names, reading their
+    // stacks makes DuckDB hold every name of a 2,048-row vector at once (a 256 MiB block): under a 64 MB limit the read fails,
+    // even of 2,048 of them. As frame ids it reads a list of ids per row, then only the picked stacks' names. #303: written
+    // plain, those ids were one 64 MiB page, read into a 128 MiB buffer; a dictionary of the 9,215 distinct ids makes them a
+    // 15 MB page.
     [Fact]
     public async Task A_read_of_deep_stacks_of_long_names_fits_in_a_small_memory_limit()
     {
-        using var store = DuckDbEventStore.Open(_dataPath);
         var names = Enumerable.Range(0, 1023).Select(i => $"{i:D4}{new string('n', 88)}").ToArray();
-        for (var batch = 0; batch < 4; batch++)
+        async Task AppendAsync(DuckDbEventStore store, int rows)
         {
-            await store.AppendAsync(
-                [.. Enumerable.Range(batch * 512, 512).Select(i => Sample(Now.AddMinutes(-5), 10_000 - i, string.Join(';', [$"{i:D8}{new string('r', 84)}", .. names])))],
-                Ct);
+            for (var batch = 0; batch < rows / 512; batch++)
+            {
+                await store.AppendAsync(
+                    [.. Enumerable.Range(batch * 512, 512).Select(i => Sample(Now.AddMinutes(-5), 10_000 - i, string.Join(';', [$"{i:D8}{new string('r', 84)}", .. names])))],
+                    Ct);
+            }
         }
 
         Assert.Equal(126_976u, ProfileSample.SizeOf([.. names, names[0]]));
-        await store.SealProfilesAsync(Ct);
-
-        using (Limit(128))
+        using (var store = DuckDbEventStore.Open(_dataPath))
         {
-            var stacks = await store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct);
+            await AppendAsync(store, 8192);
+            Assert.Equal(8192, (await store.SealProfilesAsync(Ct))!.Rows);
 
-            Assert.Equal((33, 2048L), (stacks.Stacks.Count, stacks.StackCount));
-            Assert.Equal(names, stacks.Stacks[32].Stack.Skip(1));
+            using (Limit(_dataPath, 64))
+            {
+                var stacks = await store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct);
+
+                Assert.Equal((33, 8192L), (stacks.Stacks.Count, stacks.StackCount));
+                Assert.Equal(names, stacks.Stacks[32].Stack.Skip(1));
+            }
         }
 
-        // The same rows rewritten as names (merged with one more segment, so compaction rewrites them): the read can't fit.
-        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
-        await SealAsync(store, Sample(Now.AddMinutes(-4), 1, "x"));
-        await store.CompactAsync(RetentionPolicy.KeepForever, Now.AddDays(2), 1_000_000, Ct);
-        Assert.Equal(SegmentInfo.FrameIdsFormat - 1, Assert.Single(await store.ListProfileSegmentsAsync(Ct)).Format);
-        using (Limit(128))
+        // The first 2,048 of those rows written as names, in a store of their own (writing all of them so takes a minute): the
+        // read can't fit.
+        var older = Path.Combine(_dataPath, "older");
+        using (var store = DuckDbEventStore.Open(older))
         {
-            var error = await Record.ExceptionAsync(() => store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct));
-            Assert.True(
-                error is DuckDBException && error.Message.Contains("Out of Memory", StringComparison.Ordinal),
-                "The same rows stored as names should not fit this limit: that is what makes the frame-id read above passing under it " +
-                $"mean something. If DuckDB now reads them in less, lower the limit or deepen the stacks. Got: {error?.Message ?? "no error"}");
+            store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+            await AppendAsync(store, 2048);
+            Assert.Equal(SegmentInfo.FrameIdsFormat - 1, (await store.SealProfilesAsync(Ct))!.Format);
+            using (Limit(older, 64))
+            {
+                var error = await Record.ExceptionAsync(() => store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct));
+                Assert.True(
+                    error is DuckDBException && error.Message.Contains("Out of Memory", StringComparison.Ordinal),
+                    "The same rows stored as names should not fit this limit: that is what makes the frame-id read above passing under it " +
+                    $"mean something. If DuckDB now reads them in less, lower the limit or deepen the stacks. Got: {error?.Message ?? "no error"}");
+            }
         }
+    }
+
+    // #303: a profile segment's row groups are cut so that none holds more than about MaxRowGroupIdBytes of frame ids, sized by
+    // the densest part of the file (here one service's deep stacks, sorted together), and only when the segment needs it. With
+    // more distinct frames than a dictionary takes, ids are 8 bytes; with fewer, a few bits each, so the same rows fit one group.
+    [Fact]
+    public async Task A_profile_segment_s_row_groups_each_hold_a_bounded_page_of_frame_ids()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        async Task<(int RowGroups, long LargestPage, string Encodings)> WriteAsync(int vocabulary)
+        {
+            var names = Enumerable.Range(0, vocabulary).Select(i => $"fn{i:D5}").ToArray();
+            for (var batch = 0; batch < 6; batch++)
+            {
+                await store.AppendAsync(
+                    [.. Enumerable.Range(batch * 5000, 5000).Select(r => r < 20_000
+                        ? Sample(Now, r + 1, $"main;shallow{r % 50};{names[r % vocabulary]};{names[(r * 3) % vocabulary]}") with { Service = "a-shallow" }
+                        : Sample(Now, r + 1, [.. Enumerable.Range(0, 256).Select(k => names[((r * 7919) + (k * 31)) % vocabulary])]) with { Service = "b-deep" })],
+                    Ct);
+            }
+
+            var segment = (await store.SealProfilesAsync(Ct))!;
+            Assert.Equal(30_000, segment.Rows);
+            using var duck = new DuckDBConnection("DataSource=:memory:");
+            await duck.OpenAsync(Ct);
+            await using var command = duck.CreateCommand();
+            command.CommandText =
+                $"SELECT count(DISTINCT row_group_id), max(total_uncompressed_size), string_agg(DISTINCT encodings, ',') FROM parquet_metadata('{Local(segment.Path)}') " +
+                "WHERE path_in_schema = 'stack, list, element'";
+            await using var reader = await command.ExecuteReaderAsync(Ct);
+            Assert.True(await reader.ReadAsync(Ct));
+            return ((int)reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2));
+        }
+
+        // 20,000 distinct frames: written plain, 2.6 million ids (21 MB) in rows of 256 are cut into 6,144-row groups
+        // (3 runs of 2,048 deep rows); the largest holds 5,424 of the deep rows.
+        var (rowGroups, largest, encodings) = await WriteAsync(20_000);
+        Assert.Equal(5, rowGroups);
+        Assert.Contains("PLAIN", encodings.Split(','));
+        Assert.InRange(largest, 8_000_000, DuckDbEventStore.MaxRowGroupIdBytes);
+
+        // 2,000 distinct frames: an index takes 11 bits, so the same ids (3.6 MB) stay one group.
+        (rowGroups, largest, encodings) = await WriteAsync(2_000);
+        Assert.Equal((1, "PLAIN_DICTIONARY"), (rowGroups, encodings));
+        Assert.InRange(largest, 1, DuckDbEventStore.MaxRowGroupIdBytes);
     }
 
     // The event migration sends ClickHouse stacks of names: a segment of frame ids is written with them put back.
@@ -722,10 +779,13 @@ public sealed class ProfileFrameIdsTests : IDisposable
         return [.. names];
     }
 
-    /// <summary>Limits the store's DuckDB (shared per file in this process) to <paramref name="megabytes"/> and one thread until disposed.</summary>
-    private Limited Limit(int megabytes)
+    /// <summary>
+    /// Limits the DuckDB of the store in <paramref name="dataPath"/> (shared per file in this process) to
+    /// <paramref name="megabytes"/> and one thread until disposed.
+    /// </summary>
+    private static Limited Limit(string dataPath, int megabytes)
     {
-        var duck = new DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}");
+        var duck = new DuckDBConnection($"DataSource={Path.Combine(dataPath, DuckDbEventStore.FileName)}");
         duck.Open();
         using var command = duck.CreateCommand();
         command.CommandText = "SELECT current_setting('memory_limit'), current_setting('threads')::VARCHAR";
