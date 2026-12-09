@@ -1,4 +1,6 @@
+using System.Data.Common;
 using System.Globalization;
+using ClickHouse.Driver;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Traces;
@@ -27,25 +29,32 @@ public sealed partial class ClickHouseEventStore
     /// </summary>
     internal bool ForceTwoLevelAggregation { get; set; }
 
-    // Whether the server has max_bytes_ratio_before_external_sort (ClickHouse 24.12 and later; an older one rejects a
-    // setting it doesn't know): 0 not read yet, 1 it has, 2 it hasn't. Read once; two first reads at once both read it.
-    private int _sortRatioSetting;
+    /// <summary>
+    /// The setting that makes the service map's window sort spill at its byte limit alone (see
+    /// <see cref="GetServiceMapAsync"/>). A server before ClickHouse 24.12 doesn't know it, and a settings profile may
+    /// forbid changing it: such a server rejects the query, which then runs again without it.
+    /// </summary>
+    internal const string SortRatioSetting = "max_bytes_ratio_before_external_sort";
 
-    private async Task<bool> HasSortRatioSettingAsync(CancellationToken cancellationToken)
-    {
-        var known = Volatile.Read(ref _sortRatioSetting);
-        if (known == 0)
-        {
-            var found = await ReadAsync(
-                "SELECT count() FROM system.settings WHERE name = 'max_bytes_ratio_before_external_sort'", null,
-                async reader => await reader.ReadAsync(cancellationToken) && Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture) > 0,
-                cancellationToken);
-            known = found ? 1 : 2;
-            Volatile.Write(ref _sortRatioSetting, known);
-        }
+    /// <summary>
+    /// How long the service map leaves out <see cref="SortRatioSetting"/> after the server rejected it, before sending it
+    /// again: an upgrade, a changed profile or another replica may take it by then.
+    /// </summary>
+    internal static readonly TimeSpan SortRatioRetryAfter = TimeSpan.FromMinutes(5);
 
-        return known == 1;
-    }
+    // The server errors that reject a query's setting when they name it: UNKNOWN_SETTING (a server before 24.12),
+    // SETTING_CONSTRAINT_VIOLATION (a profile's min, max or disallowed values), READONLY_SETTING (a profile's const or
+    // readonly) and READONLY (a readonly user, which also rejects the map's other settings, so the map fails anyway).
+    private static readonly int[] SettingRejections = [115, 452, 472, 164];
+
+    /// <summary>Tests: the clock that times <see cref="SortRatioRetryAfter"/>.</summary>
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
+
+    // Until when (UTC ticks) the service map leaves out SortRatioSetting; before then it sends it.
+    private long _omitSortRatioUntil;
+
+    private static bool RejectsSortRatio(ClickHouseServerException e) =>
+        SettingRejections.Contains(e.ErrorCode) && e.Message.Contains(SortRatioSetting, StringComparison.Ordinal);
 
     // The settings that make an aggregation two-level from its first key when ForceTwoLevelAggregation is set.
     private void AddTwoLevelAggregation(Dictionary<string, object> settings)
@@ -210,8 +219,10 @@ public sealed partial class ClickHouseEventStore
         // The window's sort spills once one of its streams holds more than its share of ServiceMapSpillBytes (the limit is
         // divided across them). From ClickHouse 24.12 a sort also waits until the query uses a ratio of the server's
         // memory (max_bytes_ratio_before_external_sort, 0.5 from 25.1), which on a large server can come after
-        // max_memory_usage: 0 turns that wait off, so the byte limit alone decides, as before 24.12. (An aggregation
-        // spills at the lower of its byte limit and that ratio's, so it needs no such setting.)
+        // max_memory_usage: 0 (SortRatioSetting) turns that wait off, so the byte limit alone decides, as before 24.12. It
+        // applies to the query's every sort, the outer ORDER BY's too, which sorts few rows. A server that rejects it
+        // (SortRatioRetryAfter) runs the map without it. (An aggregation spills at the lower of its byte limit and that
+        // ratio's, so it needs no such setting.)
         var settings = new Dictionary<string, object>
         {
             ["max_bytes_before_external_group_by"] = ServiceMapSpillBytes,
@@ -224,13 +235,25 @@ public sealed partial class ClickHouseEventStore
             ["compile_aggregate_expressions"] = 0,
             ["compile_sort_description"] = 0,
         };
-        if (await HasSortRatioSettingAsync(cancellationToken))
+        AddTwoLevelAggregation(settings);
+        if (Time.GetUtcNow().UtcTicks >= Volatile.Read(ref _omitSortRatioUntil))
         {
-            settings["max_bytes_ratio_before_external_sort"] = 0;
+            try
+            {
+                return await ReadAsync(sql, parameters, Read, cancellationToken,
+                    settings: new Dictionary<string, object>(settings) { [SortRatioSetting] = 0 });
+            }
+            catch (ClickHouseServerException e) when (RejectsSortRatio(e))
+            {
+                // Without it the sort spills only once the query also uses that ratio of the server's memory (or, before
+                // 24.12, at its byte limit alone).
+                Volatile.Write(ref _omitSortRatioUntil, (Time.GetUtcNow() + SortRatioRetryAfter).UtcTicks);
+            }
         }
 
-        AddTwoLevelAggregation(settings);
-        return await ReadAsync(sql, parameters, async reader =>
+        return await ReadAsync(sql, parameters, Read, cancellationToken, settings: settings);
+
+        async Task<ServiceMap> Read(DbDataReader reader)
         {
             var nodes = new List<ServiceMapNode>();
             var edges = new List<ServiceMapEdge>();
@@ -253,6 +276,6 @@ public sealed partial class ClickHouseEventStore
             }
 
             return ServiceMap.Create(nodes, edges, query.Limit);
-        }, cancellationToken, settings: settings);
+        }
     }
 }

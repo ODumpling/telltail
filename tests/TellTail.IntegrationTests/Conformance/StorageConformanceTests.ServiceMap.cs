@@ -84,7 +84,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query set the
             // sort's settings too and wrote aggregation parts to disk.
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
-            Assert.True(spill.SortBytes == 1 && spill.SortRatioOff && spill.AggregationParts > 0, spill.ToString());
+            Assert.True(spill.SortBytes == 1 && spill.SortByBytesAlone && spill.AggregationParts > 0, spill.ToString());
 
             await ClickHouseQueryLog.ReportServiceMapAsync(data, since, "the conformance map, then spilling", Ct);
         }
@@ -121,13 +121,17 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         // ClickHouse: the same map when the window's sort spills to disk. Its limit is divided across the query's
         // streams (one per thread), so at 64 KiB each stream still has a limit (1 byte would be 0, which is off), and
-        // the window's rows (a few MiB) pass it in every stream.
+        // the window's rows (10,000 of over a dozen columns, well over 64 KiB) pass it in every stream. A two-level
+        // aggregation below the window hands it many small blocks rather than one per stream, so a stream may spill
+        // more than once.
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             const long sortSpillBytes = 64 * 1024;
             var spillBytes = clickHouse.ServiceMapSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.ServiceMapSpillBytes = sortSpillBytes;
+            clickHouse.ForceTwoLevelAggregation = true;
             try
             {
                 Assert.Equal(JsonSerializer.Serialize(map), JsonSerializer.Serialize(await ServiceMapAsync(data, MapRange)));
@@ -135,14 +139,16 @@ public abstract partial class StorageConformanceTests<TBackend>
             finally
             {
                 clickHouse.ServiceMapSpillBytes = spillBytes;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
             }
 
             // The sort wrote parts to disk, though the query used nowhere near the server's memory: it set the sort's
-            // limit and turned off the wait for a ratio of the server's memory (max_bytes_ratio_before_external_sort).
+            // limit and turned off the wait for a ratio of the server's memory (max_bytes_ratio_before_external_sort; a
+            // server without that setting, before ClickHouse 24.12, spills at the limit alone).
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: 1, Ct));
             Assert.True(spill.SortParts > 0, spill.ToString());
-            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortRatioOff, spill.ToString());
-            ClickHouseQueryLog.Note("ClickHouse service map, window sort spilling", spill.ToString());
+            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone, spill.ToString());
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} service map, window sort spilling", spill.ToString());
         }
     }
 

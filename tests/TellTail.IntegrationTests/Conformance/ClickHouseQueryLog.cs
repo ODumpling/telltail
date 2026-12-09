@@ -73,7 +73,7 @@ internal static class ClickHouseQueryLog
     /// </summary>
     public static async Task ReportServiceMapAsync(Dataset data, long since, string label, CancellationToken cancellationToken)
     {
-        label = $"{(ConfiguredConnectionString(data) is null ? "Migrated" : "ClickHouse")}, {label}";
+        label = $"{Backend(data)}, {label}";
         var line = await ReadAsync(data, since, @"%AS call\_child%", cancellationToken);
         TestContext.Current.TestOutputHelper?.WriteLine($"ClickHouse service map: {label}: {line}");
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
@@ -86,6 +86,9 @@ internal static class ClickHouseQueryLog
 
         AppendArtifact($"service map: {label}\t\t{line}");
     }
+
+    /// <summary>The backend's name in reports: ClickHouse, or Migrated on data migrated to it.</summary>
+    public static string Backend(Dataset data) => ConfiguredConnectionString(data) is null ? "Migrated" : "ClickHouse";
 
     /// <summary>
     /// Writes a number a test measured on ClickHouse (reported, not asserted) under <paramref name="title"/>: to the
@@ -106,11 +109,15 @@ internal static class ClickHouseQueryLog
     }
 
     /// <summary>
-    /// A query that ran with the spill settings: the sort's byte limit it set (0 if none), whether it turned off the sort's
-    /// wait for a ratio of the server's memory (<c>max_bytes_ratio_before_external_sort</c> at 0), and the parts it wrote
-    /// to disk.
+    /// A query that ran with the spill settings: the sort's byte limit it set (0 if none), the ratio of the server's memory
+    /// its sort waited for before spilling (<c>max_bytes_ratio_before_external_sort</c>, 0 for none; null on a server without
+    /// the setting, which spills a sort at its byte limit alone), and the parts it wrote to disk.
     /// </summary>
-    public readonly record struct Spill(long SortBytes, bool SortRatioOff, long AggregationParts, long SortParts);
+    public readonly record struct Spill(long SortBytes, double? SortRatio, long AggregationParts, long SortParts)
+    {
+        /// <summary>Whether its sort spilled at its byte limit alone, whatever the server's memory.</summary>
+        public bool SortByBytesAlone => SortRatio is null or 0;
+    }
 
     /// <summary>
     /// The queries that finished on <paramref name="data"/> since <paramref name="since"/> with
@@ -133,8 +140,11 @@ internal static class ClickHouseQueryLog
             using (var reader = await client.ExecuteReaderAsync(
                 """
                 SELECT toInt64OrZero(Settings['max_bytes_before_external_sort']),
-                       mapContains(Settings, 'max_bytes_ratio_before_external_sort')
-                           AND ifNull(toFloat64OrNull(Settings['max_bytes_ratio_before_external_sort']) = 0, false),
+                       -- query_log lists only the settings a query changed from the session's (a ratio sent at the
+                       -- server's default isn't listed): those are read from system.settings, in the same profile.
+                       if(mapContains(Settings, 'max_bytes_ratio_before_external_sort'),
+                          toFloat64OrNull(Settings['max_bytes_ratio_before_external_sort']),
+                          (SELECT any(toFloat64OrNull(value)) FROM system.settings WHERE name = 'max_bytes_ratio_before_external_sort')),
                        ProfileEvents['ExternalAggregationWritePart'], ProfileEvents['ExternalSortWritePart']
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase()
@@ -147,7 +157,7 @@ internal static class ClickHouseQueryLog
                 {
                     spills.Add(new(
                         Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture),
-                        Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture) == 1,
+                        reader.IsDBNull(1) ? null : Convert.ToDouble(reader.GetValue(1), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture)));
                 }
