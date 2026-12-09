@@ -1,6 +1,9 @@
 using TellTail.Core.Events;
 using TellTail.Data.Signals;
 using TellTail.Query;
+using TellTail.Query.Sql;
+using TellTail.Storage.ClickHouse;
+using SignalLimits = TellTail.Data.Signals.Signal;
 
 namespace TellTail.IntegrationTests;
 
@@ -41,7 +44,7 @@ public sealed class SignalFilterTests
 
     private static string[] Matching(IEnumerable<Signal> signals, string? filter = null)
     {
-        var (combined, error) = SignalFilter.Combine(signals, filter is null ? null : TqlParser.Parse(filter));
+        var (combined, error, _) = SignalFilter.Combine(signals, filter is null ? null : TqlParser.Parse(filter));
         Assert.Null(error);
         return [.. Events.Where(EventPredicate.Compile(combined!)).Select(e => e.Message)];
     }
@@ -66,6 +69,77 @@ public sealed class SignalFilterTests
         Assert.Equal("Service", SignalFilter.GroupName([Api, Web]));
         Assert.Equal("service", SignalFilter.GroupName([Api]));
         Assert.Null(SignalFilter.GroupName([Keep]));
+    }
+
+    // term(0) or term(1) or ... with as many terms as fit in max characters.
+    internal static string UpToTheLimit(Func<int, string> term, int max)
+    {
+        var filter = term(0);
+        for (var i = 1; filter.Length + " or ".Length + term(i).Length <= max; i++)
+        {
+            filter += " or " + term(i);
+        }
+
+        return filter;
+    }
+
+    [Fact]
+    public void Signals_at_the_length_limit_past_the_size_cap_are_refused_saying_what_to_do()
+    {
+        // Signals at the length limit (each about 1,200 terms), as many as fit under the cap, then one more.
+        var atTheLimit = Enumerable.Range(1, SignalLimits.MaxSelected)
+            .Select(n => Signal(n, $"Signal {n}", UpToTheLimit(i => $"s{n}_{i} = {i}", SignalLimits.MaxFilterLength), null))
+            .ToList();
+        var fit = 0;
+        while (SignalFilter.Combine(atTheLimit.Take(fit + 1), null) is { TooLarge: false, Error: null })
+        {
+            fit++;
+        }
+
+        Assert.InRange(fit, 2, SignalLimits.MaxSelected - 1);
+        var (filter, error, tooLarge) = SignalFilter.Combine(atTheLimit.Take(fit + 1), null);
+        Assert.Null(filter);
+        Assert.True(tooLarge);
+        Assert.Contains("too large to run together", error);
+        Assert.Contains("Select fewer signals", error);
+
+        // The filter counts with them: the signals that fit alone are refused with a filter at the length limit too.
+        var own = TqlParser.Parse(UpToTheLimit(i => $"f{i} = {i}", TqlParser.MaxLength));
+        Assert.True(SignalFilter.Combine(atTheLimit.Take(fit), own).TooLarge);
+        Assert.False(SignalFilter.Combine(atTheLimit.Take(1), own).TooLarge);
+
+        // A filter is never refused on its own, nor a selection of everyday signals.
+        Assert.Same(own, SignalFilter.Combine([], own).Filter);
+        var everyday = Enumerable.Range(1, SignalLimits.MaxSelected).Select(n => Signal(n, $"Signal {n}", $"@Service = 'svc{n}' and StatusCode >= 500", "Service"));
+        var (_, everydayError, everydayTooLarge) = SignalFilter.Combine(everyday, own);
+        Assert.Null(everydayError);
+        Assert.False(everydayTooLarge);
+    }
+
+    /// <summary>
+    /// Each filter shape at the length limit (<see cref="StorageConformanceTests{TBackend}.ExtremeExpressions"/>), as the
+    /// filter and as many signals (up to <see cref="Data.Signals.Signal.MaxSelected"/>) as the size cap lets run with it, comes to at
+    /// most half the query text ClickHouse reads allow, leaving the rest of the statement and the syntax tree headroom.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(StorageConformanceTests<EmbeddedBackend>.ExtremeExpressions), MemberType = typeof(StorageConformanceTests<EmbeddedBackend>))]
+    public void What_the_size_cap_lets_run_fits_in_a_ClickHouse_read(string shape)
+    {
+        var own = TqlParser.Parse(shape);
+        var signals = new List<Signal>();
+        var combined = own;
+        while (signals.Count < SignalLimits.MaxSelected
+            && SignalFilter.Combine([.. signals, Signal(signals.Count + 1, "Shape", shape, null)], own) is { TooLarge: false } next)
+        {
+            Assert.Null(next.Error);
+            signals.Add(Signal(signals.Count + 1, "Shape", shape, null));
+            combined = next.Filter!;
+        }
+
+        var sql = SqlTranslator.Translate(combined, ClickHouseDialect.Instance).Sql;
+        Assert.True(
+            sql.Length <= ClickHouseEventStore.MaxReadQuerySize / 2,
+            $"{signals.Count} signals and the filter, {combined.Size():N0} terms: {sql.Length:N0} characters of SQL");
     }
 
     [Fact]

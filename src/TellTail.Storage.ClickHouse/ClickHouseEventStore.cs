@@ -37,6 +37,9 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // How long a kill may take, whatever the connection string's Timeout (a short one may be what cut the query off).
     private static readonly TimeSpan KillTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>The most query text (bytes) reads allow ClickHouse to parse: <c>max_query_size</c> (see <see cref="ReadSettings"/>).</summary>
+    internal const int MaxReadQuerySize = 16 * 1024 * 1024;
+
     private readonly HttpClient _http;
     private readonly ClickHouseClient _client;
     private readonly ClickHouseClient _killer;
@@ -514,11 +517,13 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // ClickHouse's defaults, and parser backtracking as headroom for long chains (a % a % ... = b) and the doubled
     // trace search filter (#210). A new dictionary per query: the client may keep or change the one it is given. A
     // query's own settings (extra) are added, and override these where they set the same one.
+    // Selected signals and the filter with them are capped together (SignalFilter.MaxCombinedSize) to stay well within
+    // these (#206).
     private static Dictionary<string, object> ReadSettings(IReadOnlyDictionary<string, object>? extra = null)
     {
         var settings = new Dictionary<string, object>
         {
-            ["max_query_size"] = 16 * 1024 * 1024,
+            ["max_query_size"] = MaxReadQuerySize,
             ["max_ast_elements"] = 5_000_000,
             ["max_expanded_ast_elements"] = 50_000_000,
             ["max_parser_backtracks"] = 20_000_000,

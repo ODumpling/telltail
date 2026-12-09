@@ -295,37 +295,12 @@ public sealed record Drilldown
             }
 
             yield return node;
-            foreach (var child in Children(node))
+            foreach (var child in TqlTree.Children(node))
             {
                 pending.Push(child);
             }
         }
     }
-
-    // The nodes a filter or expression is made of, as it runs: an if's condition partly on an All variable is its
-    // Rest (one of its sides, so walking both as well would visit each level twice, 2^n nodes for a run of n).
-    private static IEnumerable<TqlNode> Children(TqlNode node) => node switch
-    {
-        AndPredicate a => [a.Left, a.Right],
-        OrPredicate o => [o.Left, o.Right],
-        NotPredicate n => [n.Operand],
-        AllVariableCondition => [],
-        AllVariablePart p => [p.Rest],
-        Comparison c => [c.Property, c.Value],
-        TextMatch m => [m.Property],
-        InList l => [l.Property, .. l.Values],
-        ValueComparison v => [v.Left, v.Right],
-        HasPredicate h => [h.Property],
-        ArrayMatch m => [m.Array, m.Condition],
-        TextTest t => [t.Text, t.Affix],
-        ElementProperty e => [e.Array],
-        ComputedProperty c => [c.Value],
-        Arithmetic a => [a.Left, a.Right],
-        Negation n => [n.Operand],
-        Conditional c => [c.Condition, c.Then, c.Else],
-        FunctionCall f => f.Arguments,
-        _ => [],
-    };
 
     // The largest finite double: a number expression past it (either way) is infinite, a group of no value.
     private static readonly string MaxDouble = double.MaxValue.ToString("R", System.Globalization.CultureInfo.InvariantCulture);

@@ -42,7 +42,7 @@ public sealed record AnomalyQuery(AggregateQuery? Events, MetricQuery? Metric)
         var query = AlertQuery.Parse(text, computed);
         if (signals.Count > 0)
         {
-            var (where, error) = SignalFilter.Combine(signals, query.Where, computed);
+            var (where, error, _) = SignalFilter.Combine(signals, query.Where, computed);
             query = error is null ? query with { Where = where } : throw new InvalidOperationException(error);
         }
 

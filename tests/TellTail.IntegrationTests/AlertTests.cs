@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Data;
+using TellTail.Data.Signals;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -239,6 +240,18 @@ public sealed class AlertTests : IAsyncLifetime
 
         var id = await Create(Rule(signals: [signal.Id, signal.Id]));
         Assert.Equal([signal.Id], (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("signalIds").EnumerateArray().Select(s => s.GetInt32()));
+
+        // Signals too large to run with the query (#206) are refused saying what to do, rather than failing every evaluation.
+        var large = new List<int>();
+        for (var n = 1; n <= 10; n++)
+        {
+            large.Add((await SignalTests.CreateAsync(_client, $"Large {n}", SignalFilterTests.UpToTheLimit(i => $"s{n}_{i} = {i}", Signal.MaxFilterLength))).Id);
+        }
+
+        var tooLarge = await _client.PostAsJsonAsync("/api/alerts", Rule(signals: [.. large]), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, tooLarge.StatusCode);
+        Assert.Contains("Select fewer signals", (await tooLarge.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("signalIds")[0].GetString());
+        Assert.Equal(HttpStatusCode.Created, (await _client.PostAsJsonAsync("/api/alerts", Rule(signals: [.. large[..2]]), Ct)).StatusCode);
     }
 
     [Fact]

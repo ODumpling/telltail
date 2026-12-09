@@ -169,15 +169,16 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
     /// <summary>
     /// The selected signals combined (<see cref="SignalFilter.Combine"/>: OR within a group, AND across groups), then
     /// <paramref name="filter"/> (the user's own) ANDed on the end. Ids with no signal (deleted meanwhile) are skipped.
-    /// Error = a stored filter no longer parses. <paramref name="computed"/>: the computed fields the filters may use, as
-    /// the user's own was parsed with.
+    /// Error = a stored filter no longer parses, or (<c>TooLarge</c>) the signals and <paramref name="filter"/> are too
+    /// large to run together (<see cref="SignalFilter.MaxCombinedSize"/>). <paramref name="computed"/>: the computed fields
+    /// the filters may use, as the user's own was parsed with.
     /// </summary>
-    public async Task<(Predicate? Filter, string? Error)> CombineAsync(
+    public async Task<(Predicate? Filter, string? Error, bool TooLarge)> CombineAsync(
         IReadOnlyCollection<int> ids, Predicate? filter, ComputedFields computed, CancellationToken cancellationToken = default)
     {
         if (ids.Count == 0)
         {
-            return (filter, null);
+            return (filter, null, false);
         }
 
         var signals = await db.Signals.AsNoTracking().Where(s => ids.Contains(s.Id)).ToListAsync(cancellationToken);

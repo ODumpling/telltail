@@ -1,3 +1,4 @@
+using System.Globalization;
 using TellTail.Query;
 
 namespace TellTail.Data.Signals;
@@ -12,6 +13,17 @@ public static class SignalFilter
 {
     /// <summary>Group names compare case-insensitively.</summary>
     public static readonly StringComparer GroupComparer = StringComparer.OrdinalIgnoreCase;
+
+    /// <summary>
+    /// Most nodes (<see cref="TqlTree.Size"/>, "terms" to users) selected signals and the filter with them may come to
+    /// together; more is refused (<see cref="TooLarge"/>), on every store alike, before it runs. Each filter is at most
+    /// <see cref="TqlParser.MaxLength"/> characters, but up to <see cref="Signal.MaxSelected"/> signals and the filter
+    /// would otherwise reach a store as one: on ClickHouse, past the query size and syntax tree limits its reads allow
+    /// (#206). The densest filter at the length limit has about 4,300 nodes, so two such (a filter and a signal) fit, as
+    /// do dozens of everyday signals; no filter at the limit comes to more than about 500 bytes of SQL per node, so the
+    /// most this allows is about 5 MB, a third of ClickHouse's <c>max_query_size</c> for reads.
+    /// </summary>
+    public const int MaxCombinedSize = 10_000;
 
     /// <summary>
     /// A group's name, wherever its signals' spellings could differ (saving re-spells them alike, but a race can leave
@@ -37,10 +49,11 @@ public static class SignalFilter
 
     /// <summary>
     /// The signals' combined filter with <paramref name="filter"/> ANDed on the end (just <paramref name="filter"/>
-    /// if there are none). Error = a stored filter no longer parses. <paramref name="computed"/>: the computed fields the
-    /// filters may use (none if null).
+    /// if there are none, never refused for its size). Error = a stored filter no longer parses, or (<c>TooLarge</c>) the
+    /// signals and <paramref name="filter"/> together are past <see cref="MaxCombinedSize"/>. <paramref name="computed"/>:
+    /// the computed fields the filters may use (none if null).
     /// </summary>
-    public static (Predicate? Filter, string? Error) Combine(IEnumerable<Signal> signals, Predicate? filter, ComputedFields? computed = null)
+    public static (Predicate? Filter, string? Error, bool TooLarge) Combine(IEnumerable<Signal> signals, Predicate? filter, ComputedFields? computed = null)
     {
         Predicate? combined = null;
         foreach (var (_, members) in Arrange(signals))
@@ -55,7 +68,7 @@ public static class SignalFilter
                 }
                 catch (TqlException ex)
                 {
-                    return (null, $"Signal “{signal.Title}” has an invalid filter: {ex.Message}");
+                    return (null, $"Signal “{signal.Title}” has an invalid filter: {ex.Message}", false);
                 }
 
                 either = either is null ? parsed : new OrPredicate(either, parsed, Empty);
@@ -64,7 +77,22 @@ public static class SignalFilter
             combined = And(combined, either);
         }
 
-        return (And(combined, filter), null);
+        var result = And(combined, filter);
+        return combined is not null && TooLarge(result!) is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
+    }
+
+    /// <summary>
+    /// Why selected signals and the filter with them (<paramref name="combined"/>, ANDed) can't run together: they come
+    /// to more than <see cref="MaxCombinedSize"/> nodes. Null if they can.
+    /// </summary>
+    public static string? TooLarge(Predicate combined)
+    {
+        var size = combined.Size();
+        return size <= MaxCombinedSize
+            ? null
+            : string.Create(
+                CultureInfo.InvariantCulture,
+                $"The selected signals and the filter are too large to run together: {size:N0} terms, at most {MaxCombinedSize:N0}. Select fewer signals, or shorten their filters or your own.");
     }
 
     /// <summary>

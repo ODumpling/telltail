@@ -99,6 +99,21 @@ describe('Events page', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Queries can cover at most 7 days. Pick a shorter time range.')
   })
 
+  it('shows the server’s reason when the selected signals are too large to run together', async () => {
+    const detail =
+      'The selected signals and the filter are too large to run together: 12,034 terms, at most 10,000. Select fewer signals, or shorten their filters or your own.'
+    stubApi({
+      '/api/version': version,
+      '/api/signals': () => Response.json([]),
+      '/api/events': () =>
+        Response.json({ title: 'Signals and filter too large', detail, code: 'signals_too_large', errors: { signals: [detail] } }, { status: 400 }),
+    })
+
+    renderApp('/events?signals=1,2')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(detail)
+  })
+
   it('keeps the spacing inside messages', async () => {
     stubApi({
       '/api/version': version,

@@ -6,12 +6,16 @@ namespace TellTail.Server;
 /// <summary>
 /// <c>Query:*</c> limits on the read endpoints (<see cref="QueryLimitOptions"/>). Errors are problem details with a
 /// <c>code</c> the web app shows: 503 <see cref="TimeoutCode"/>, 400 <see cref="RangeCode"/> (also for a
-/// <see cref="QueryTooLargeException"/>, such as one needing more archived data than <c>Storage:Archive:MaxQueryBytes</c>).
+/// <see cref="QueryTooLargeException"/>, such as one needing more archived data than <c>Storage:Archive:MaxQueryBytes</c>),
+/// 400 <see cref="SignalsCode"/>.
 /// </summary>
 public static partial class QueryLimits
 {
     public const string TimeoutCode = "query_timeout";
     public const string RangeCode = "range_too_large";
+
+    /// <summary>400: selected signals and the filter with them are too large to run together (<see cref="SignalsTooLarge"/>).</summary>
+    public const string SignalsCode = "signals_too_large";
 
     /// <summary>503: a rate change analysis waited too long for its turn (<see cref="RateChangeGate"/>).</summary>
     public const string BusyCode = "busy";
@@ -96,6 +100,18 @@ public static partial class QueryLimits
             detail: $"Queries can cover at most {QueryLimitOptions.Describe(max)}. Pick a shorter time range.",
             extensions: new Dictionary<string, object?> { ["code"] = RangeCode });
     }
+
+    /// <summary>
+    /// The 400 for selected signals and a filter that are too large to run together
+    /// (<see cref="Data.Signals.SignalFilter.TooLarge"/>): code <see cref="SignalsCode"/>, the reason as its
+    /// <c>detail</c> and, as for the other signal errors, <c>errors.signals</c>.
+    /// </summary>
+    public static IResult SignalsTooLarge(string reason) =>
+        TypedResults.ValidationProblem(
+            new Dictionary<string, string[]> { ["signals"] = [reason] },
+            detail: reason,
+            title: "Signals and filter too large",
+            extensions: new Dictionary<string, object?> { ["code"] = SignalsCode });
 
     /// <summary><paramref name="limit"/> capped at <c>Query:MaxRows</c>.</summary>
     public static int CapRows(this QueryLimitOptions options, int limit) => Math.Min(limit, options.MaxRows);

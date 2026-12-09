@@ -38,4 +38,10 @@ The sidebar lists ungrouped signals first, then each group under its heading, an
 
 A signal that an alert rule uses can't be deleted (the rule would silently match more): remove it from those rules first. Editing it is allowed and changes those rules.
 
+### Size limit
+
+Each signal's filter can be up to 4,000 characters, and the query box's up to 4,096, but up to 50 selected signals and the query together run as one filter. So that this always runs (and not only on the embedded store), together they can have at most **10,000 terms**: each property, value, comparison, `and`, `or`, `not`, operator, function call and `if` counts one, and a computed field counts the terms of its definition each time it is used. A long text value is one term, so this is about how much a filter compares, not how long it is.
+
+That is dozens of everyday signals (`@Level = 'Error'` is 3 terms), or two filters at the length limit that compare hundreds of properties. Beyond it, searches, exports, aggregate queries, dashboards and live tail are refused before they run with "The selected signals and the filter are too large to run together: … Select fewer signals, or shorten their filters or your own." An alert rule can't be saved with such signals; if a signal it uses is edited larger later, the rule's evaluations fail with the same message (in its history) until it uses fewer. The query box on its own is never refused for this.
+
 API: `/api/signals` (see the [API reference](/reference/api#signals)); `signals` ids are accepted by `GET /api/events?signals=1,4`, `GET /api/events/export`, the `POST /api/query` body, live tail, and alert rules' `signalIds`.

@@ -16,8 +16,9 @@ export class ForbiddenError extends Error {}
 export class NotFoundError extends Error {}
 
 /**
- * The server stopped or refused a query to protect itself: it ran past the timeout (503 `query_timeout`) or its time
- * range is too wide (400 `range_too_large`). The message is the server's, saying what to change.
+ * The server stopped or refused a query to protect itself: it ran past the timeout (503 `query_timeout`), its time
+ * range is too wide (400 `range_too_large`) or its selected signals are too large to run with the filter (400
+ * `signals_too_large`). The message is the server's, saying what to change.
  */
 export class QueryLimitError extends Error {
   readonly code: string
@@ -32,7 +33,10 @@ export class QueryLimitError extends Error {
 async function queryLimitError(response: Response): Promise<QueryLimitError | null> {
   if (response.status !== 400 && response.status !== 503) return null
   const problem = (await response.clone().json().catch(() => null)) as { code?: string; detail?: string } | null
-  return problem?.code === 'query_timeout' || problem?.code === 'range_too_large' || problem?.code === 'busy'
+  return problem?.code === 'query_timeout' ||
+    problem?.code === 'range_too_large' ||
+    problem?.code === 'signals_too_large' ||
+    problem?.code === 'busy'
     ? new QueryLimitError(problem.detail ?? 'The server stopped the query.', problem.code)
     : null
 }

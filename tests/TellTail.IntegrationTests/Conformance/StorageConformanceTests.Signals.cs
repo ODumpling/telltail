@@ -63,11 +63,68 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal($"[[{expectedMessages.Length}]]", count.GetProperty("rows").GetRawText());
 
         // The store and the live-tail predicate agree on the combined filter.
-        var (combined, error) = SignalFilter.Combine(signals, filter == "" ? null : TqlParser.Parse(filter));
+        var (combined, error, _) = SignalFilter.Combine(signals, filter == "" ? null : TqlParser.Parse(filter));
         Assert.Null(error);
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = combined, Limit = EventSearch.MaxLimit }, Ct);
         var live = data.Committed.ToArray().Where(EventPredicate.Compile(combined!, await data.Query.CaseMappingAsync(Ct)));
         Assert.Equal(expectedMessages, stored.Select(e => e.Message).Order(StringComparer.Ordinal));
         Assert.Equal(expectedMessages, live.Select(e => e.Message).Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// Signals at the length limit, each reading hundreds of attributes, run together on the store with a filter, as many
+    /// as the size cap allows (about 2 MB of SQL on ClickHouse), and match what live tail matches; one more is a 400
+    /// saying what to do (<c>signals_too_large</c>) on search, export and aggregate queries, not the store's error (#206).
+    /// </summary>
+    [Fact]
+    public async Task Signals_at_the_length_limit_run_together_up_to_the_size_cap()
+    {
+        var data = await Backend.DatasetAsync("aggregate", AggregateData);
+        const string filter = "@Level = 'Error'";
+        var own = TqlParser.Parse(filter);
+
+        // Each matches the web events (c, e); the rest of it reads attributes no event has.
+        var signals = new List<Signal>();
+        while (signals.Count == 0 || !SignalFilter.Combine(signals, own).TooLarge)
+        {
+            var n = signals.Count + 1;
+            var text = SignalFilterTests.UpToTheLimit(i => i == 0 ? "@Service = 'web'" : $"s{n}_{i} = {i}", Signal.MaxFilterLength);
+            var created = await SignalTests.CreateAsync(data.Client, $"Large {n} {Guid.NewGuid()}", text);
+            signals.Add(new Signal { Id = created.Id, Title = created.Title, Filter = text });
+        }
+
+        var fit = signals[..^1];
+        Assert.True(fit.Count >= 2, $"{fit.Count} signals at the length limit fit");
+
+        var since = Backend is ClickHouseBackend ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+        var page = await data.Client.GetFromJsonAsync<JsonElement>(
+            $"/api/events?limit=1000&signals={string.Join(',', fit.Select(s => s.Id))}&filter={Uri.EscapeDataString(filter)}", Ct);
+        if (Backend is ClickHouseBackend)
+        {
+            await ClickHouseQueryLog.ReportAsync(data, since, $"{fit.Count} signals at the length limit and {filter}", Ct);
+        }
+
+        var (combined, error, _) = SignalFilter.Combine(fit, own);
+        Assert.Null(error);
+        var live = data.Committed.ToArray().Where(EventPredicate.Compile(combined!, await data.Query.CaseMappingAsync(Ct)));
+        Assert.Equal(["e"], live.Select(e => e.Message));
+        Assert.Equal(["e"], page.GetProperty("events").EnumerateArray().Select(e => e.GetProperty("message").GetString()));
+
+        // One more: refused before reaching the store, everywhere signals are taken. (Aggregate queries combine the same
+        // way, so the one heavy query above is enough: each takes seconds on a store.)
+        var ids = string.Join(',', signals.Select(s => s.Id));
+        foreach (var refused in new[]
+        {
+            await data.Client.GetAsync($"/api/events?signals={ids}&filter={Uri.EscapeDataString(filter)}", Ct),
+            await data.Client.GetAsync($"/api/events/export?format=json&signals={ids}", Ct),
+            await data.Client.PostAsJsonAsync("/api/query", new { query = $"select count(*) where {filter}", signals = signals.Select(s => s.Id) }, Ct),
+        })
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            var problem = await refused.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.Equal("signals_too_large", problem.GetProperty("code").GetString());
+            Assert.Contains("Select fewer signals", problem.GetProperty("detail").GetString(), StringComparison.Ordinal);
+            Assert.Equal(problem.GetProperty("detail").GetString(), problem.GetProperty("errors").GetProperty("signals")[0].GetString());
+        }
     }
 }
