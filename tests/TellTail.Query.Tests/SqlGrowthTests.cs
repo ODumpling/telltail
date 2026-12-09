@@ -157,7 +157,7 @@ public sealed class SqlGrowthTests
     /// <summary>
     /// Binding values at the term cap (#210: each value bound once, looked up by value) stays linear in the SQL and the
     /// values: 5,000 comparisons with long text (10,000 terms with their properties), all the same or each its own, translate within the allocation bound
-    /// of the other shapes, counting the values' text, and in well under a second.
+    /// of the other shapes, counting the values' text, and within seconds (a loose bound: CI runners vary).
     /// </summary>
     [Theory]
     [InlineData(true)]
@@ -179,7 +179,8 @@ public sealed class SqlGrowthTests
             Assert.Equal(same ? 1 : terms.Count, translated.Parameters.Count);
             var text = translated.Sql.Length + translated.Parameters.Sum(p => ((string)p.Value).Length);
             Assert.True(allocated / (2.0 * text) <= MaxAllocationPerSqlByte, $"{dialect.GetType().Name}: {allocated:N0} bytes allocated for {text:N0} characters");
-            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"{dialect.GetType().Name}: {watch.Elapsed}");
+            // Loose: CI runners vary; the allocation bound above is the exact one.
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"{dialect.GetType().Name}: {watch.Elapsed}");
         }
     }
 

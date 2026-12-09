@@ -37,6 +37,23 @@ public sealed class TqlTreeTests
         Assert.True(TqlParser.Parse("a[*][?].b[*][?] = 1 or a[*][?].c[*][?] = 2").DistinctPaths() > once);
     }
 
+    [Fact]
+    public void DistinctPaths_counts_a_path_once_whichever_quantifier_reads_it()
+    {
+        var once = TqlParser.Parse("a[?].b = 1").DistinctPaths();
+        Assert.Equal(once, TqlParser.Parse("a[?].b = 1 or a[*].b = 2").DistinctPaths());
+        Assert.Equal(once + 1, TqlParser.Parse("a[?].b = 1 or a.b = 2").DistinctPaths()); // key b of a itself
+    }
+
+    [Theory]
+    [InlineData("@Level = 'Error'", 0, 0)]
+    [InlineData("a = b or b = a or a = b", 6, 2)]
+    [InlineData("a % a % a = b", 4, 2)]
+    [InlineData("a0 > a1 or a1 > a2", 4, 3)]
+    [InlineData("$kb > 10 and $kb < 20", 2, 1)] // the definition at each use
+    public void PathReads_counts_every_read_and_the_paths_they_read(string filter, int reads, int paths) =>
+        Assert.Equal((reads, paths), TqlParser.Parse(filter, computed: Fields).PathReads());
+
     [Theory]
     [InlineData("select count(*)", 2)]
     [InlineData("select count(*) where a = 1", 5)]

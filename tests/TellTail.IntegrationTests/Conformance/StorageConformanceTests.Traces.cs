@@ -188,14 +188,14 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     [Theory]
     [MemberData(nameof(TraceFiltersAtTheLimit))]
-    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string filter, string expected, bool heavy)
+    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string filter, string expected, bool heavy, bool oldAnalyzer)
     {
         // The issue's shapes (#197), filled up to the length limit, and the heaviest ones (#210): a=b, which reads both
-        // attributes as every type, modulo chains, the most syntax tree per character, and nested array matches; and the
-        // largest of the others on either side of ClickHouse's heavy filters (HeavyTraceFilterSql). On ClickHouse, the
-        // test output (and a GitHub Actions job summary) reports the time each took on the server.
+        // attributes as every type, modulo chains, the most syntax tree per character, and nested array matches; and others
+        // on either side of ClickHouse's heavy filters (TraceFilterWeight). On ClickHouse, the test output (and a GitHub
+        // Actions job summary) reports the time each took on the server.
         Assert.True(filter.Length <= TqlParser.MaxLength);
-        Assert.Equal(heavy, IsHeavyTraceFilter(filter));
+        Assert.Equal((heavy, oldAnalyzer), TraceFilterWeight(filter));
         var data = await TraceLimitDatasetAsync();
         var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
 
@@ -205,22 +205,27 @@ public abstract partial class StorageConformanceTests<TBackend>
         await AssertTraceSearchSentAsync(data, filter, sent, report: true);
     }
 
-    public static TheoryData<string, string, bool> TraceFiltersAtTheLimit() => new()
+    // Each filter, what it finds, and whether it is heavy and asks for the old analyzer.
+    public static TheoryData<string, string, bool, bool> TraceFiltersAtTheLimit() => new()
     {
-        { UpToTheLimit(i => $"a{i} = {i}"), "", false },
-        { UpToTheLimit(i => $"a{i} in [0, 1, null]"), "fast,slow", false }, // null matches the missing attributes
-        { UpToTheLimit(_ => "`http.route`=@Name"), "", false },
-        { UpToTheLimit(_ => "`http.route`!=@Name"), "fast,slow", false },
-        { UpToTheLimit(i => $"a = {i}"), "fast,slow", false },
-        { UpToTheLimit(i => $"a{i} > a{i + 1}"), "", true },
-        { UpToTheLimit(_ => "a=b"), "slow", true },
-        { ModuloChains, "fast", true }, // every a % a % ... is 0
-        { UpToTheLimit(_ => "a[*][?].b[*][?]=1"), "", true }, // a is no array
-        // Shorter modulo chains, under HeavyTraceFilterSql (9 copies, 1,175 characters, 499 KiB of SQL), and a chain over
-        // 17 paths (a0 to a16, which the spans lack) up to the limit.
-        { ModuloChainCopies(9), "fast", false },
-        { ModuloChainCopies(5), "fast", false },
-        { UpToTheLimit(c => string.Join("%", Enumerable.Range(0, 63).Select(i => $"a{((c * 63) + i) % 17}")) + "=b"), "", true },
+        // Each path read once: light up to 257 KiB of SQL.
+        { UpToTheLimit(i => $"a{i} = {i}"), "", false, false },
+        { UpToTheLimit(i => $"a{i} in [0, 1, null]"), "fast,slow", false, false }, // null matches the missing attributes
+        // One path read hundreds of times: light under 256 KiB (133 KiB) ...
+        { UpToTheLimit(_ => "`http.route`=@Name"), "", false, false },
+        { UpToTheLimit(_ => "`http.route`!=@Name"), "fast,slow", false, false },
+        // ... heavy from it (318 KiB).
+        { UpToTheLimit(i => $"a = {i}"), "fast,slow", true, true },
+        // Heavy at 515.8 KiB, reading most paths twice.
+        { UpToTheLimit(i => $"a{i} > a{i + 1}"), "", true, false },
+        { UpToTheLimit(_ => "a=b"), "slow", true, true },
+        { ModuloChains, "fast", true, true }, // every a % a % ... is 0
+        { UpToTheLimit(_ => "a[*][?].b[*][?]=1"), "", true, true }, // a is no array
+        // Shorter modulo chains, 9 copies (1,175 characters, 499 KiB of SQL) and 5 (277 KiB); and one over 17 paths (a0 to
+        // a16, which the spans lack, 64 reads each) up to the limit.
+        { ModuloChainCopies(9), "fast", true, true },
+        { ModuloChainCopies(5), "fast", true, true },
+        { UpToTheLimit(c => string.Join("%", Enumerable.Range(0, 63).Select(i => $"a{((c * 63) + i) % 17}")) + "=b"), "", true, true },
     };
 
     // copies of a % a % ... % a = b (63 reads each, as ModuloChains repeats up to the length limit).
@@ -294,7 +299,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     private static readonly Dictionary<string, string> TraceLimitSettings = new() { ["Query:Timeout"] = "00:02:00" };
 
     /// <summary>
-    /// A heavy trace filter (#210: on ClickHouse, written once, one at a time, and of few paths before 26.9 on the old
+    /// A heavy trace filter (#210: on ClickHouse, written once, one at a time, and, if it reads its paths over and over, before 26.9 on the old
     /// analyzer) finds what it finds alone: each filter here, alone and padded past
     /// <see cref="ClickHouseEventStore.HeavyTraceFilterSql"/> characters of SQL with terms that match nothing, gives the
     /// same summaries, all of them and the first (with its truncation). Over

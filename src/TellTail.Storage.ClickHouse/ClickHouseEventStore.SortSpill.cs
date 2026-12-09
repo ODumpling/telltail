@@ -24,8 +24,8 @@ public sealed partial class ClickHouseEventStore
     internal const string SortBlockSetting = "prefer_external_sort_block_bytes";
 
     /// <summary>
-    /// The setting that runs a trace search with a heavy filter of few paths on ClickHouse's old analyzer (0; see
-    /// <see cref="OldAnalyzerPaths"/>). ClickHouse 26.9 refuses to turn the analyzer off (SETTING_CONSTRAINT_VIOLATION,
+    /// The setting that runs a trace search with a heavy filter that reads its paths over and over on ClickHouse's old
+    /// analyzer (0; see <see cref="RepeatedPathReads"/>). ClickHouse 26.9 refuses to turn the analyzer off (SETTING_CONSTRAINT_VIOLATION,
     /// naming it or its alias <c>enable_analyzer</c>), and so may a settings profile: such a server gets the query again
     /// without it, as for the spill settings. From 26.10 the old analyzer is gone and the setting is taken but ignored.
     /// </summary>

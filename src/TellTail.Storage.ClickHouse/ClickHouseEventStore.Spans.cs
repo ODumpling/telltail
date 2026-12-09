@@ -35,39 +35,71 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// each first copy, rather than also to pick the candidate traces (which are then every trace with a span in range),
     /// and the search runs one at a time on each TellTail node. Analysing a filter that reads attributes hundreds of
     /// times up to the length limit is most of such a search's time and memory, whatever the spans: written twice, the
-    /// heaviest (a % a % ... = b chains, 1.7 MB each) took 12.8 s and 1.8 GiB on ClickHouse 26.11, and over the 30 s
-    /// timeout on 25.8; once, 5.7 s and 0.9 GiB on 26.11. Filters up to the limit that read each path once or a few times
-    /// (a = N, aN = N, 257 to 318 KB) are lighter, and keep the candidates' pruning; aN &gt; aN+1 (515 KB) is past it.
+    /// heaviest (a % a % ... = b chains, 1.7 MB of SQL each) took up to 14.2 s and 1.8 GiB on ClickHouse 26.11, and over
+    /// the 30 s timeout on 25.8; once, 5.7 s and 0.9 GiB on 26.11. Filters up to the limit that read each path once
+    /// (aN = N, 257 KiB) are lighter, and keep the candidates' pruning; aN &gt; aN+1 (515.8 KiB) is past it. A filter
+    /// that reads its paths over and over (<see cref="ReadsPathsRepeatedly"/>) is heavy from
+    /// <see cref="HeavyRepeatedTraceFilterSql"/>.
     /// </summary>
     internal const int HeavyTraceFilterSql = 512 * 1024;
 
     /// <summary>
-    /// A heavy filter that reads at most this many different paths (<see cref="TqlTree.DistinctPaths"/>) also asks for
-    /// ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>; before 26.9): on 25.8 it analysed the shapes that read
-    /// a few paths hundreds of times (a = b, a % a % ... = b, a[*][?].b[*][?] = 1) three to seven times faster than the
-    /// new one, and those that read hundreds of paths (a0 = 0, a0 &gt; a1) slower. The translator's SQL keeps to what the
-    /// old analyzer binds right (no lambda reuses the name of one it sits inside).
+    /// From this many characters of SQL, a filter that reads its paths over and over (<see cref="ReadsPathsRepeatedly"/>)
+    /// is heavy: ClickHouse 25.8's new analyzer took several times as long per character of SQL on those as on the
+    /// others. Written twice on 25.8, 9 copies of a % a % ... = b (1,175 characters, 499 KiB) took 18.7 s, 5 copies
+    /// (277 KiB) 10.3 s, and a = N up to the limit (318 KiB) 5.1 s. Smaller ones, such as `http.route` = @Name up to
+    /// the limit (133 KiB, 1.7 s), keep the candidates' pruning.
     /// </summary>
-    internal const int OldAnalyzerPaths = 16;
+    internal const int HeavyRepeatedTraceFilterSql = 256 * 1024;
+
+    /// <summary>
+    /// How many times, on average, a filter reads each of its paths (<see cref="TqlTree.PathReads"/>) for its searches to
+    /// count as reading them over and over: a heavy one also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>;
+    /// before 26.9), which on 25.8 analysed such filters written once (a = b, a[*][?].b[*][?] = 1, a % a % ... = b, 585 to
+    /// 992 reads a path) 3.7, 7.5 and over 4.4 times as fast as the new one, and is slower on those that read most paths
+    /// once or twice (a0 &gt; a1, a0 = 0, a0[?] = b0: 1 to 4 reads a path). The translator's SQL keeps to what the old
+    /// analyzer binds right (no lambda reuses the name of one it sits inside).
+    /// </summary>
+    internal const int RepeatedPathReads = 8;
+
+    /// <summary>
+    /// Whether <paramref name="filter"/> reads its attribute paths <see cref="RepeatedPathReads"/> times each or more, on
+    /// average.
+    /// </summary>
+    internal static bool ReadsPathsRepeatedly(TqlNode filter)
+    {
+        var (reads, paths) = filter.PathReads();
+        return paths > 0 && reads >= RepeatedPathReads * paths;
+    }
 
     /// <summary>
     /// Whether a trace filter (<paramref name="filter"/>, <paramref name="sqlLength"/> characters of SQL) is heavy
-    /// (<see cref="HeavyTraceFilterSql"/>) and, if so, whether its search asks for the old analyzer
-    /// (<see cref="OldAnalyzerPaths"/>).
+    /// (<see cref="HeavyTraceFilterSql"/>, <see cref="HeavyRepeatedTraceFilterSql"/>) and, if so, whether its search
+    /// asks for the old analyzer (<see cref="RepeatedPathReads"/>).
     /// </summary>
     internal static (bool Heavy, bool OldAnalyzer) TraceFilterWeight(TqlNode filter, int sqlLength)
     {
-        var heavy = sqlLength >= HeavyTraceFilterSql;
-        return (heavy, heavy && filter.DistinctPaths() <= OldAnalyzerPaths);
+        var repeated = sqlLength >= HeavyRepeatedTraceFilterSql && ReadsPathsRepeatedly(filter);
+        return (sqlLength >= HeavyTraceFilterSql || repeated, repeated);
     }
 
     // MEMORY_LIMIT_EXCEEDED.
     private const int MemoryLimitExceeded = 241;
 
-    // One heavy trace search at a time (see HeavyTraceFilterSql); a search waits for its turn within its own timeout.
+    // One heavy trace search at a time on this node (see HeavyTraceFilterSql). A search waits for its turn within its own
+    // timeout (Query:Timeout counts the wait), and one cancelled or timed out while it waits takes no turn. A search
+    // cancelled while it runs gives its turn up at once, though its query may run on in ClickHouse for a while: the kill
+    // is asynchronous, and ClickHouse checks for it between stages (analysing the filter is one), so the next heavy
+    // search can overlap the end of it.
     private readonly SemaphoreSlim _heavyTraceSearches = new(1, 1);
 
-    /// <summary>Tests: each trace search's query, as sent (its id and settings).</summary>
+    /// <summary>Tests: 1 while no heavy trace search runs on this node, 0 while one does.</summary>
+    internal int HeavyTraceSearchesFree => _heavyTraceSearches.CurrentCount;
+
+    /// <summary>
+    /// Tests: called with each trace search query's id and settings as it is sent (more than one per search when the
+    /// server refuses a setting), to find it in system.query_log. Internal, and unset outside tests.
+    /// </summary>
     internal Action<string, IReadOnlyDictionary<string, object>>? TraceSearchSent { get; set; }
 
     public async Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
@@ -170,9 +202,13 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
     /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
     /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The filter
-    /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="HeavyTraceFilterSql"/>)
+    /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="TraceFilterWeight"/>)
     /// only for each first copy, the candidates being every trace with a span in range, and it waits for the node's
-    /// heavy search before it to end (#210). The query is killed on cancel.
+    /// heavy search before it to end (#210). Over a range dense with spans, a heavy filter that finds few traces then
+    /// sorts and summarizes every trace in range, as a search without a filter does, and tests the filter on each first
+    /// copy, as the candidates' query of a light one tests it on each span in range: a = b up to the length limit took
+    /// 12.4 s over 20,002 spans on ClickHouse 25.8, 9.8 s of it testing them, against 1.8 s over two spans and 34 ms for
+    /// the same range without a filter. The query is killed on cancel.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
@@ -266,9 +302,11 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         }
         catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
         {
-            // Analysing the filter alone can take over a GiB (HeavyTraceFilterSql): a server with less to give a query
-            // refuses it, whatever the spans, which a 400 says rather than a server error.
-            throw new QueryTooLargeException("The filter is too large for ClickHouse to run within the memory it gives one query. Shorten the filter, then try again.");
+            // Analysing the filter alone can take most of a GiB (HeavyTraceFilterSql), and the candidates are every trace
+            // with a span in range, whose ids ClickHouse holds in memory: a server with less to give a query refuses it,
+            // which a 400 says rather than a server error.
+            throw new QueryTooLargeException(
+                "The filter is too large for ClickHouse to run over this time range within the memory it gives one query. Shorten the filter or narrow the time range, then try again.");
         }
         finally
         {

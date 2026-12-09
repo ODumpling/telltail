@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using TellTail.Core.Events;
 using TellTail.Core.Traces;
 using TellTail.Query;
 using TellTail.Storage.ClickHouse;
@@ -337,8 +338,8 @@ public sealed class ClickHouseSpillSettingsTests
     private static readonly TraceSearch HeavySearch = new() { Filter = TqlParser.Parse(string.Join(" or ", Enumerable.Repeat("a=b", 585)), TqlTarget.Spans) };
 
     [Theory]
-    // ClickHouse 26.9, which still has the old analyzer but no longer lets a query turn the new one off.
-    [InlineData(452, "Setting 'allow_experimental_analyzer' cannot be disabled: the old analyzer is deprecated and will be removed. (SETTING_CONSTRAINT_VIOLATION)")]
+    // ClickHouse 26.9's own answer (26.9.51.8, as ClickHouse269ConformanceTests meet it, #210).
+    [InlineData(452, "Setting 'allow_experimental_analyzer' cannot be disabled: the analyzer is mandatory since v26.9 and the old query analysis is no longer supported. Remove 'allow_experimental_analyzer = 0' from the query, the session, the settings profile and the client configuration. To compare with the old query analysis, use a ClickHouse version older than v26.9. (SETTING_CONSTRAINT_VIOLATION) (version 26.9.51.8 (official build))")]
     // A profile's const, naming the setting's alias.
     [InlineData(452, "Setting enable_analyzer should not be changed. (SETTING_CONSTRAINT_VIOLATION)")]
     // A readonly user whose profile lets it change the other settings.
@@ -391,6 +392,54 @@ public sealed class ClickHouseSpillSettingsTests
         await Assert.ThrowsAsync<Core.Events.QueryTooLargeException>(() => store.ListTracesAsync(HeavySearch, Ct));
         var light = await Assert.ThrowsAsync<ClickHouseServerException>(() => store.ListTracesAsync(new TraceSearch(), Ct));
         Assert.Equal(241, light.ErrorCode);
+    }
+
+    [Fact]
+    public async Task Heavy_trace_searches_run_one_at_a_time_and_one_that_stops_waiting_takes_no_turn()
+    {
+        // The first heavy search is held on the server while the others come.
+        var holding = 1;
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await FakeClickHouse.StartAsync((_, _, _) => null, async _ =>
+        {
+            if (Interlocked.Exchange(ref holding, 0) == 1)
+            {
+                held.SetResult();
+                await release.Task;
+            }
+        });
+        using var store = server.Connect(new ManualTime());
+        var first = store.ListTracesAsync(HeavySearch, Ct);
+        await held.Task.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.Equal(0, store.HeavyTraceSearchesFree);
+
+        // One cancelled while it waits, and one whose timeout passes while it waits (a 503 at the endpoints: the wait
+        // counts in its timeout): neither reaches the server, nor takes or gives up a turn.
+        using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            var cancelled = store.ListTracesAsync(HeavySearch, cancel.Token);
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        }
+
+        await Assert.ThrowsAsync<QueryTimeoutException>(() =>
+            QueryTimeout.RunAsync(TimeSpan.FromMilliseconds(200), ct => store.ListTracesAsync(HeavySearch, ct), Ct));
+        Assert.Equal(0, store.HeavyTraceSearchesFree);
+        Assert.Single(server.Queries);
+
+        // A light search doesn't wait.
+        await store.ListTracesAsync(new TraceSearch(), Ct);
+        Assert.Equal(2, server.Queries.Count);
+
+        // The next heavy one runs once the first has ended, and then the turn is free.
+        var next = store.ListTracesAsync(HeavySearch, Ct);
+        Assert.False(next.IsCompleted);
+        release.SetResult();
+        await first;
+        await next;
+        Assert.Equal(3, server.Queries.Count);
+        Assert.Equal(1, store.HeavyTraceSearchesFree);
     }
 
     /// <summary>A clock moved by hand: its monotonic timestamps only forward, its wall clock either way.</summary>
