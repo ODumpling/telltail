@@ -35,6 +35,32 @@ public static class TqlTree
     }
 
     /// <summary>
+    /// How many different attribute paths <paramref name="node"/> reads, as it runs: each attribute path, and each path
+    /// inside an array's elements (<c>a[*].b</c>), once however often it is read.
+    /// </summary>
+    public static int DistinctPaths(this TqlNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<TqlNode>();
+        pending.Push(node);
+        while (pending.TryPop(out var next))
+        {
+            if (next is AttributeProperty or ElementProperty)
+            {
+                paths.Add(next.ToString()!);
+            }
+
+            foreach (var child in Children(next))
+            {
+                pending.Push(child);
+            }
+        }
+
+        return paths.Count;
+    }
+
+    /// <summary>
     /// The nodes a filter, expression or aggregate query is made of, as it runs: an <c>if</c>'s condition partly on an All
     /// variable is its <see cref="AllVariablePart.Rest"/> (one of its sides, so walking both as well would visit each
     /// level twice, 2^n nodes for a run of n).

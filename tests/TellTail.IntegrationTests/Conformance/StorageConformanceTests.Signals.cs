@@ -208,9 +208,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         while (signals.Count < Signal.MaxSelected && (signals.Count == 0 || !SignalFilter.Combine(signals, own).TooLarge))
         {
             var n = signals.Count + 1;
-            var text = n % 2 == 1
-                ? $"@Message <> '{n}{new string('界', Signal.MaxFilterLength - $"@Message <> '{n}'".Length)}'"
-                : $"not (@Message like '{n}{new string('\\', Signal.MaxFilterLength - $"not (@Message like '{n}')".Length)}')";
+            var text = LongText(n);
             var created = await SignalTests.CreateAsync(data.Client, $"Long text {n} {Guid.NewGuid()}", text);
             signals.Add(new Signal { Id = created.Id, Title = created.Title, Filter = text });
         }
@@ -230,8 +228,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         if (Backend is ClickHouseBackend)
         {
-            // As many as could be selected, run without the cap: ClickHouse refuses the URL (an empty 400).
-            var all = Enumerable.Range(0, Signal.MaxSelected).Select(i => TqlParser.Parse(signals[i % signals.Count].Filter))
+            // As many as could be selected, each its own text (a value that recurs is sent once), run without the cap:
+            // ClickHouse refuses the URL (an empty 400).
+            var all = Enumerable.Range(1, Signal.MaxSelected).Select(n => TqlParser.Parse(LongText(n)))
                 .Aggregate(own, (left, right) => new AndPredicate(left, right, default));
             var error = await Assert.ThrowsAsync<ClickHouseServerException>(() => data.Query.SearchAsync(new EventSearch { Filter = all, Limit = 10 }, Ct));
             ClickHouseQueryLog.Note(
@@ -239,6 +238,12 @@ public abstract partial class StorageConformanceTests<TBackend>
                 $"{Signal.MaxSelected} signals, values {SignalFilter.ValuesLength(all):N0} characters as sent: {error.Message.Split('\n')[0]}");
             Assert.Contains("HTTP 400", error.Message, StringComparison.Ordinal);
         }
+
+        // The nth signal's filter, as long as a signal's can be: text of 3 bytes a character, or of backslashes (2 each in a
+        // pattern as sent).
+        static string LongText(int n) => n % 2 == 1
+            ? $"@Message <> '{n}{new string('界', Signal.MaxFilterLength - $"@Message <> '{n}'".Length)}'"
+            : $"not (@Message like '{n}{new string('\\', Signal.MaxFilterLength - $"not (@Message like '{n}')".Length)}')";
     }
 
     /// <summary>

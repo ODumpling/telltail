@@ -219,9 +219,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     };
 
     /// <summary>
-    /// A heavy trace filter (#210: on ClickHouse, one at a time and, before 26.9, on the old analyzer) finds what it finds
-    /// alone: each filter here, alone and padded past <see cref="ClickHouseEventStore.HeavyTraceFilterSql"/> characters of
-    /// SQL with terms that match nothing, gives the same summaries, all of them and the first (with its truncation). Over
+    /// A heavy trace filter (#210: on ClickHouse, written once, one at a time, and of few paths before 26.9 on the old
+    /// analyzer) finds what it finds alone: each filter here, alone and padded past
+    /// <see cref="ClickHouseEventStore.HeavyTraceFilterSql"/> characters of SQL with terms that match nothing, gives the
+    /// same summaries, all of them and the first (with its truncation). Over
     /// traces of several spans, one with a span resent with other values (its first copy counts) and one that starts
     /// before the range (a span in range finds it, and it is summarized whole). Values as each type, in arithmetic
     /// (NaN and infinity too), as null, exactly, in arrays (lambdas, which the old analyzer binds wrongly when nested under
@@ -365,8 +366,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     /// <summary>
-    /// On ClickHouse: the trace search asked for the old analyzer exactly when its filter is heavy, and its query (the
-    /// last one sent, which finished) ran on it exactly when the server still has it (before 26.9). With
+    /// On ClickHouse: the trace search asked for the old analyzer exactly when its filter is heavy and of few paths, and
+    /// its query (the last one sent, which finished) ran on it exactly when the server still has it (before 26.9). With
     /// <paramref name="report"/>, reports the time it took on the server. (Asked once per search on the servers the
     /// tests run: 25.8 takes the setting, 26.10 and later take and ignore it. 26.9 refuses it, and the store then stops
     /// asking for 5 minutes, which <c>ClickHouseSpillSettingsTests</c> covers.)
@@ -379,16 +380,17 @@ public abstract partial class StorageConformanceTests<TBackend>
             return;
         }
 
-        var heavy = IsHeavyTraceFilter(filter);
+        // Heavy, and of few paths (OldAnalyzerPaths).
+        var asks = IsHeavyTraceFilter(filter) && TqlParser.Parse(filter, TqlTarget.Spans).DistinctPaths() <= ClickHouseEventStore.OldAnalyzerPaths;
         Assert.NotEmpty(sent);
-        Assert.Equal(heavy, sent[0].Settings.ContainsKey(ClickHouseEventStore.OldAnalyzerSetting));
+        Assert.Equal(asks, sent[0].Settings.ContainsKey(ClickHouseEventStore.OldAnalyzerSetting));
         var (id, _) = sent[^1];
         if (report && Backend is ClickHouseBackend)
         {
             await ClickHouseQueryLog.ReportTraceSearchAsync(data, id, filter, Ct);
         }
 
-        var oldAnalyzer = heavy && await ClickHouseQueryLog.VersionAsync(data, Ct) < new Version(26, 9);
+        var oldAnalyzer = asks && await ClickHouseQueryLog.VersionAsync(data, Ct) < new Version(26, 9);
         Assert.Equal(oldAnalyzer, await ClickHouseQueryLog.RanOnTheOldAnalyzerAsync(data, id, Ct));
     }
 

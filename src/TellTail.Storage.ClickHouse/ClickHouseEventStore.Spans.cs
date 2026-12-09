@@ -31,16 +31,24 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     internal long TraceSpillBytes { get; set; } = 512L * 1024 * 1024;
 
     /// <summary>
-    /// From this many characters of SQL (each of the two copies of the filter), a trace search's filter is heavy: it runs
-    /// one at a time on each TellTail node, and asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>,
-    /// before 26.9). Analysing a filter that reads attributes hundreds of times up to the length limit took
-    /// ClickHouse 25.8's analyzer most of the query timeout or more, and up to about 1.3 GiB of memory, whatever the
-    /// spans (#210); the old one ran those shapes five to ten times faster. The flat ones (aN = N, 264 KB) ran no faster
-    /// on it, and the heavy ones (a = b, a % a % ... = b, a[*][?].b[*][?] = 1) are 0.99 to 1.8 MB, hence the limit
-    /// between. The translator's SQL keeps to what the old analyzer binds right (no lambda reuses the name of one it sits
-    /// inside).
+    /// From this many characters of filter SQL, a trace search's filter is heavy (#210): the query writes it once, for
+    /// each first copy, rather than also to pick the candidate traces (which are then every trace with a span in range),
+    /// and the search runs one at a time on each TellTail node. Analysing a filter that reads attributes hundreds of
+    /// times up to the length limit is most of such a search's time and memory, whatever the spans: written twice, the
+    /// heaviest (a % a % ... = b chains, 1.7 MB each) took 12.8 s and 1.8 GiB on ClickHouse 26.11, and over the 30 s
+    /// timeout on 25.8; once, 5.7 s and 0.9 GiB on 26.11. Filters up to the limit that read each path once or a few times
+    /// (a = N, aN = N, 257 to 318 KB) are lighter, and keep the candidates' pruning; aN &gt; aN+1 (515 KB) is past it.
     /// </summary>
     internal const int HeavyTraceFilterSql = 512 * 1024;
+
+    /// <summary>
+    /// A heavy filter that reads at most this many different paths (<see cref="TqlTree.DistinctPaths"/>) also asks for
+    /// ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>; before 26.9): on 25.8 it analysed the shapes that read
+    /// a few paths hundreds of times (a = b, a % a % ... = b, a[*][?].b[*][?] = 1) three to seven times faster than the
+    /// new one, and those that read hundreds of paths (a0 = 0, a0 &gt; a1) slower. The translator's SQL keeps to what the
+    /// old analyzer binds right (no lambda reuses the name of one it sits inside).
+    /// </summary>
+    internal const int OldAnalyzerPaths = 16;
 
     // MEMORY_LIMIT_EXCEEDED.
     private const int MemoryLimitExceeded = 241;
@@ -151,20 +159,29 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
     /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
     /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The filter
-    /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="HeavyTraceFilterSql"/>) waits
-    /// for the node's heavy search before it to end, and asks for ClickHouse's old analyzer, which analyses one at the
-    /// length limit five to ten times faster (#210). The query is killed on cancel.
+    /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="HeavyTraceFilterSql"/>)
+    /// only for each first copy, the candidates being every trace with a span in range, and it waits for the node's
+    /// heavy search before it to end (#210). The query is killed on cancel.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(search.From, search.To, parameters, "start");
+        // The candidates' conditions: the filter's too, unless it is heavy (then the range's alone).
+        var candidates = conditions.ToList();
         var heavy = false;
+        var oldAnalyzer = false;
         if (search.Filter is not null)
         {
             var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans, now: search.Now);
             conditions.Add(tql.Sql);
             heavy = tql.Sql.Length >= HeavyTraceFilterSql;
+            oldAnalyzer = heavy && search.Filter.DistinctPaths() <= OldAnalyzerPaths;
+            if (!heavy)
+            {
+                candidates.Add(tql.Sql);
+            }
+
             AddParameters(parameters, tql.Parameters);
         }
 
@@ -191,7 +208,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                 FROM spans
                 WHERE trace_id IN (
                     SELECT DISTINCT trace_id FROM spans
-                    {{(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}}
+                    {{(candidates.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidates))}}
                 )
                 ORDER BY trace_id, span_id, {{FirstCopyOrder}}
                 LIMIT 1 BY trace_id, span_id
@@ -235,7 +252,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                 }
 
                 return traces;
-            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: heavy, sending: TraceSearchSent);
+            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent);
         }
         catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
         {

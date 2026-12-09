@@ -374,7 +374,11 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ListTracesAsync(HeavySearch, Ct);
         await store.ListTracesAsync(new TraceSearch(), Ct);
         await store.ListTracesAsync(HeavySearch, Ct);
-        Assert.Equal(["0", null, "0"], server.Analyzers);
+
+        // Not a heavy one of many paths, which the new one analyses faster.
+        var paths = string.Join(" or ", Enumerable.Range(0, 287).Select(i => $"a{i} > a{i + 1}")); // 4083 characters
+        await store.ListTracesAsync(new TraceSearch { Filter = TqlParser.Parse(paths, TqlTarget.Spans) }, Ct);
+        Assert.Equal(["0", null, "0", null], server.Analyzers);
     }
 
     [Fact]
@@ -472,6 +476,8 @@ public sealed class ClickHouseSpillSettingsTests
         {
             var builder = WebApplication.CreateSlimBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
+            // A heavy trace filter of many paths sends hundreds of parameters in the URL, as ClickHouse takes them.
+            builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestLineSize = 1024 * 1024);
             builder.Logging.ClearProviders();
             var app = builder.Build();
             var server = new FakeClickHouse(app);
