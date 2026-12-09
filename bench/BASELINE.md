@@ -192,6 +192,27 @@ Before, every unnested bucket carried its point's whole bounds list as a group k
 after, each group's layouts are numbered (`dense_rank`) and only the number is unnested, the bounds joined back per
 group. What is left is unnesting and summing each bucket (100k × 160 = 16M), about 1 s over the plain read.
 
+### TQL translation at the term cap (#322, before / after)
+
+Recorded 2026-12-09, `main` (`5ffe547`) vs this change, back to back, BenchmarkDotNet `--job short --inProcess`,
+Release. **Machine:** AMD Ryzen 7 9800X3D (8 cores, 16 threads), 32 GB RAM, Windows 11, .NET 10. Not a quiet machine
+(other builds ran at times). `TranslateCapBenchmarks`: each shape ORed up to the length limit, then ORed with more of
+itself while within the 10,000-term cap (`SignalFilter.MaxCombinedSize`); one translation per operation.
+
+| Shape | Terms | SQL (ClickHouse / DuckDB) | ClickHouse before | ClickHouse after | DuckDB before | DuckDB after |
+|---|--:|--:|--:|--:|--:|--:|
+| `a % a % … = b` (60 deep) | 9,919 | 4.4M / 1.0M chars | 295 ms, 318 MB | **8.2 ms, 27 MB** | 4.1 ms, 72 MB | **2.2 ms, 6.4 MB** |
+| nested `if` (20 deep) `= c` | 9,424 | 3.0M / 0.5M | 79 ms, 272 MB | **8.5 ms, 20 MB** | 2.8 ms, 45 MB | **1.6 ms, 5.1 MB** |
+| `a = b` | 9,215 | 4.6M / 1.9M | 21 ms, 74 MB | **13 ms, 40 MB** | 6.0 ms, 30 MB | 6.9 ms, **17 MB** |
+| `a[*][?].b[*][?] = 1` | 8,049 | 1.6M / 0.3M | 3.5 ms, 37 MB | **2.4 ms, 9.4 MB** | 0.84 ms, 6.4 MB | **0.58 ms, 1.9 MB** |
+| `QueryBenchmarks` filter (everyday) | 23 | 3,271 / 629 | 3.5 µs, 50 KB | **2.7 µs, 32 KB** | 1.28 µs, 10.3 KB | 1.33 µs, **8.8 KB** |
+
+Before, each level of the SQL copied the text of the levels inside it, so a translation allocated its SQL's size
+times its depth (38 times the SQL for the `%` chain); after, SQL is built from `SqlFragment`s that hold their parts and
+is copied once, 3 to 5 times the SQL in all. DuckDB's `a = b` and everyday filter are within this run's noise: a
+stopwatch harness run alternately (best of 5) had `a = b` at 5.8–7.2 ms before and 5.0–5.6 ms after, and the everyday
+filter at 1.3 µs before and 1.3–1.4 µs after.
+
 ### Against the plan's targets
 
 - Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s on 4 cores of a desktop CPU (affinity-limited, not a

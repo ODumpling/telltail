@@ -38,6 +38,7 @@ public sealed class SqlGrowthTests
 
     private static string Build(string shape, int n) => shape switch
     {
+        "% chain" => string.Join(" % ", Enumerable.Repeat("a", n + 1)) + " = b",
         "computed number in a list" => Ored(n, _ => "$kb in [" + string.Join(", ", Enumerable.Range(0, 100)) + "]"),
         "computed extract in a list" => Ored(n, _ => "$ext in [" + string.Join(", ", Enumerable.Range(0, 100).Select(v => $"'{v}'")) + "]"),
         "computed if in a list" => Ored(n, _ => "$pick in [" + string.Join(", ", Enumerable.Range(0, 100).Select(v => $"'{v}'")) + "]"),
@@ -78,6 +79,60 @@ public sealed class SqlGrowthTests
             }
         }
     }
+
+    /// <summary>
+    /// Translating allocates a few times the SQL it writes however deeply the filter nests: SQL is built from fragments
+    /// that hold their parts rather than copying them at each level (#322), where a <c>%</c> chain 60 deep allocated 38
+    /// times its SQL and nested <c>if</c>s up to 127 times.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(DeepShapes))]
+    public void Translating_allocates_linearly_in_the_sql(string shape)
+    {
+        // As deep as the parser's length and depth limits let the shape go.
+        var filter = new[] { 60, 48, 32, 24, 16, 8 }.Select(n =>
+        {
+            try
+            {
+                return TqlParser.Parse(Build(shape, n), computed: Fields);
+            }
+            catch (TqlException ex) when (ex.Message.Contains("too", StringComparison.Ordinal))
+            {
+                return null;
+            }
+        }).First(f => f is not null)!;
+
+        var measured = new ISqlDialect[] { ClickHouseDialect.Instance, DuckDbDialect.Instance }.Select(dialect =>
+        {
+            SqlTranslator.Translate(filter, dialect);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var sql = SqlTranslator.Translate(filter, dialect).Sql;
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            return (Dialect: dialect.GetType().Name, Allocated: allocated, sql.Length, Ratio: allocated / (2.0 * sql.Length));
+        }).ToList();
+        Assert.True(
+            measured.All(m => m.Ratio <= MaxAllocationPerSqlByte),
+            string.Join("; ", measured.Select(m => $"{m.Dialect}: {m.Allocated:N0} bytes allocated for {m.Length:N0} characters of SQL ({m.Ratio:F1} times)")));
+    }
+
+    // Bytes allocated per byte of SQL (two per character) a translation may take. These shapes take 3.2 to 5.3: 1 is the
+    // SQL itself, most of the rest the text of each JSON read and the values each node binds. Copying at each level took
+    // 35 to 127.
+    private const double MaxAllocationPerSqlByte = 8;
+
+    // The shapes that nest (the others repeat a term, or lengthen a path), and a % chain.
+    public static TheoryData<string> DeepShapes() =>
+    [
+        "% chain",
+        "nested extract",
+        "nested if in a condition",
+        "nested if in a branch",
+        "nested if in ends_with",
+        "remainder in a nested if",
+        "nested remainder",
+        "if compared with an if",
+        "negated nested if",
+    ];
 
     /// <summary><c>first</c> and <c>last</c> write their argument once.</summary>
     [Fact]

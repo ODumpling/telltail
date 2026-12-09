@@ -36,8 +36,8 @@ public sealed class DuckDbDialect : ISqlDialect
     public string JsonMemberString(string column, string member) => JsonValue(column, member, SqlType.String);
 
     // A lambda over a one-element list reads value once (as NullIfZero does).
-    public string Let(string value, string name, Func<string, string> body) =>
-        SqlText.IsSimple(value) ? body(value) : $"list_transform([{value}], lambda {name}: {body(name)})[1]";
+    public SqlFragment Let(SqlFragment value, string name, Func<string, SqlFragment> body) =>
+        SqlText.IsSimple(value) ? body(value.ToString()) : $"list_transform([{value}], lambda {name}: {body(name)})[1]";
 
     public string MapValue(string column, string key) => $"map_extract_value({column}, {key})";
 
@@ -45,19 +45,19 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 
-    public string Like(string expression, string pattern) => $"{expression} LIKE {pattern} ESCAPE '\\'";
+    public SqlFragment Like(SqlFragment expression, string pattern) => $"{expression} LIKE {pattern} ESCAPE '\\'";
 
-    public string ContainsIgnoreCase(string expression, string text) => $"contains(lower({expression}), lower({text}))";
+    public SqlFragment ContainsIgnoreCase(SqlFragment expression, string text) => $"contains(lower({expression}), lower({text}))";
 
     // In a capturing group, so the optimizer doesn't turn it into LIKE or contains(): that rewrite mishandles anchors
     // and empty groups ((?:)abc, a^, \A\A).
     public string RegexPattern(string pattern) => $"({pattern})";
 
-    public string Matches(string expression, string pattern) => $"regexp_matches({expression}, {pattern})";
+    public SqlFragment Matches(SqlFragment expression, string pattern) => $"regexp_matches({expression}, {pattern})";
 
     // RegexPattern's group is group 1, so the pattern's first is 2. regexp_extract gives '' when nothing matches, so
     // whether it matches is tested first, on the text read once. The group number is ours, not query text.
-    public string Extract(string expression, string pattern, int groups, string name) =>
+    public SqlFragment Extract(SqlFragment expression, string pattern, int groups, string name) =>
         Let(expression, name, text => $"CASE WHEN regexp_matches({text}, {pattern}) THEN regexp_extract({text}, {pattern}, {(groups > 0 ? 2 : 1)}) END");
 
     // Integers keep their text; a non-integer JSON number (1.0, 1e2) is keyed by its double value.
@@ -68,12 +68,12 @@ public sealed class DuckDbDialect : ISqlDialect
     public string TimeBucket(string timestamp, string widthMilliseconds) =>
         $"time_bucket(to_milliseconds({widthMilliseconds}), {timestamp}, TIMESTAMPTZ '1970-01-01 00:00:00+00')";
 
-    public string Percentile(string expression, string fraction) => $"quantile_cont({expression}, {fraction})";
+    public SqlFragment Percentile(SqlFragment expression, string fraction) => $"quantile_cont({expression}, {fraction})";
 
-    public string Double(string expression) => $"CAST({expression} AS DOUBLE)";
+    public SqlFragment Double(SqlFragment expression) => $"CAST({expression} AS DOUBLE)";
 
     // arg_min and arg_max skip rows whose value is NULL (arg_min_null keeps them), so the value is read once.
-    public string FirstValue(string value, string order, bool last, string name) =>
+    public SqlFragment FirstValue(SqlFragment value, string order, bool last, string name) =>
         $"{(last ? "arg_max" : "arg_min")}({value}, {order})";
 
     public string Previous(string expression, string partition, string order) =>
@@ -111,24 +111,24 @@ public sealed class DuckDbDialect : ISqlDialect
     public string ExactInteger(string text) => $"CAST({text} AS HUGEINT)";
 
     // nullif(x, 0) is CASE WHEN x = 0 THEN NULL ELSE x END with x copied, so a lambda over a one-element list reads it once.
-    public string NullIfZero(string expression) => $"list_filter([{expression}], lambda v: v <> 0)[1]";
+    public SqlFragment NullIfZero(SqlFragment expression) => $"list_filter([{expression}], lambda v: v <> 0)[1]";
 
     // DuckDB orders NaN above every number and equal to itself; isnan(NULL) is NULL, which the filter drops too.
-    public string NullIfNaN(string expression) => $"list_filter([{expression}], lambda v: NOT isnan(v))[1]";
+    public SqlFragment NullIfNaN(SqlFragment expression) => $"list_filter([{expression}], lambda v: NOT isnan(v))[1]";
 
-    public string NullIfNotFinite(string expression) => $"list_filter([{expression}], lambda v: isfinite(v))[1]";
+    public SqlFragment NullIfNotFinite(SqlFragment expression) => $"list_filter([{expression}], lambda v: isfinite(v))[1]";
 
-    public string Remainder(string left, string right) => $"list_transform([[{left}, {right}]], lambda p: p[1] - p[2] * trunc(p[1] / p[2]))[1]";
+    public SqlFragment Remainder(SqlFragment left, SqlFragment right) => $"list_transform([[{left}, {right}]], lambda p: p[1] - p[2] * trunc(p[1] / p[2]))[1]";
 
     // DuckDB compares UUIDs by their bytes.
     public string UuidOrder(string expression) => expression;
 
-    public string ToLower(string text) => $"lower({text})";
+    public SqlFragment ToLower(SqlFragment text) => $"lower({text})";
 
-    public string ToUpper(string text) => $"upper({text})";
+    public SqlFragment ToUpper(SqlFragment text) => $"upper({text})";
 
     // length counts code points (length_grapheme counts what readers see as characters).
-    public string Length(string text) => $"CAST(length({text}) AS DOUBLE)";
+    public SqlFragment Length(SqlFragment text) => $"CAST(length({text}) AS DOUBLE)";
 
     // strlen counts bytes; a JSON value (in the hot table or a segment) is measured as its text.
     public string ByteLength(string text) => $"CAST(strlen(CAST({text} AS VARCHAR)) AS BIGINT)";
@@ -136,15 +136,15 @@ public sealed class DuckDbDialect : ISqlDialect
     public string MapByteLength(string column) =>
         $"CAST(coalesce(list_sum(list_transform(map_entries({column}), lambda tql_m: strlen(tql_m.key) + strlen(tql_m.value))), 0) AS BIGINT)";
 
-    public string Substring(string text, string start, string? length) =>
-        length is null ? $"substring({text}, {start})" : $"substring({text}, {start}, {length})";
+    public SqlFragment Substring(SqlFragment text, string start, string? length) =>
+        length is null ? (SqlFragment)$"substring({text}, {start})" : $"substring({text}, {start}, {length})";
 
     // instr counts code points from 1, and is 0 when search isn't there.
-    public string IndexOf(string text, string search) => $"CAST(instr({text}, {search}) - 1 AS DOUBLE)";
+    public SqlFragment IndexOf(SqlFragment text, SqlFragment search) => $"CAST(instr({text}, {search}) - 1 AS DOUBLE)";
 
-    public string StartsWith(string text, string prefix) => $"starts_with({text}, {prefix})";
+    public SqlFragment StartsWith(SqlFragment text, SqlFragment prefix) => $"starts_with({text}, {prefix})";
 
-    public string EndsWith(string text, string suffix) => $"suffix({text}, {suffix})";
+    public SqlFragment EndsWith(SqlFragment text, SqlFragment suffix) => $"suffix({text}, {suffix})";
 
     // From the microseconds since the epoch, so the session's time zone (TIMESTAMPTZ parts use it) plays no part; the
     // remainder is made non-negative for times before 1970 (defensive: ingest refuses them).
@@ -164,13 +164,13 @@ public sealed class DuckDbDialect : ISqlDialect
         $"CASE WHEN json_type({column}, {path}) = 'ARRAY' THEN CAST(json_array_length({column}, {path}) AS DOUBLE) END";
 
     // json_type and the other JSON functions read a path where it is used.
-    public string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body) => body(values);
+    public SqlFragment ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, SqlFragment> body) => body(values);
 
     // list_bool_or/and of an empty list is NULL; so is the list of a value that isn't an array.
-    public string AnyElement(string column, string path, string element, string condition) =>
+    public SqlFragment AnyElement(string column, string path, string element, SqlFragment condition) =>
         $"coalesce(list_bool_or(list_transform({Elements(column, path)}, lambda {element}: {condition})), false)";
 
-    public string EveryElement(string column, string path, string element, string condition) =>
+    public SqlFragment EveryElement(string column, string path, string element, SqlFragment condition) =>
         $"(coalesce(json_type({column}, {path}), '') = 'ARRAY' AND coalesce(list_bool_and(list_transform({Elements(column, path)}, lambda {element}: {condition})), true))";
 
     // The elements of the JSON array at path, each a JSON value that keeps its type (1.0 stays a double, null stays JSON

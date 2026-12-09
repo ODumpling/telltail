@@ -192,7 +192,7 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // Each value is walked once, into a lambda parameter (name_0, name_1, ...); one read with JsonInteger is walked with
     // the positions that needs, into (raw text, exact integer or NULL).
-    public string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body)
+    public SqlFragment ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, SqlFragment> body)
     {
         var parameters = values.Select((_, i) => $"{name}_{i}").ToList();
         var read = values.Select((v, i) => new JsonRead(parameters[i], v.Keys is null ? ReadText : ReadExact, v.Keys)).ToList();
@@ -201,8 +201,8 @@ public sealed class ClickHouseDialect : ISqlDialect
         return $"arrayMap({lambda} -> {body(read)}, {string.Join(", ", arrays.Select(a => $"[{a}]"))})[1]";
     }
 
-    public string Let(string value, string name, Func<string, string> body) =>
-        SqlText.IsSimple(value) ? body(value) : $"arrayMap({name} -> {body(name)}, [{value}])[1]";
+    public SqlFragment Let(SqlFragment value, string name, Func<string, SqlFragment> body) =>
+        SqlText.IsSimple(value) ? body(value.ToString()) : $"arrayMap({name} -> {body(name)}, [{value}])[1]";
 
     public string MapValue(string column, string key) => $"if(mapContains({column}, {key}), {column}[{key}], NULL)";
 
@@ -212,9 +212,9 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 
-    public string Like(string expression, string pattern) => $"{expression} LIKE {pattern}";
+    public SqlFragment Like(SqlFragment expression, string pattern) => $"{expression} LIKE {pattern}";
 
-    public string ContainsIgnoreCase(string expression, string text) => $"position({Lower(expression)}, {Lower(text)}) > 0";
+    public SqlFragment ContainsIgnoreCase(SqlFragment expression, string text) => $"position({Lower(expression)}, {Lower(text)}) > 0";
 
     // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on). Its
     // required-substring analysis (the match prefilter and the message skip index) misreads some patterns ([^]a]a,
@@ -223,11 +223,11 @@ public sealed class ClickHouseDialect : ISqlDialect
     // the pattern ([^])] reads as the group's end) and never see a later branch.
     public string RegexPattern(string pattern) => $"(?-s)\\b\\B|(?:{pattern})";
 
-    public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
+    public SqlFragment Matches(SqlFragment expression, string pattern) => $"match({expression}, {pattern})";
 
     // extract takes the first capturing group, or the whole match without one (RegexPattern adds no group); it gives ''
     // when nothing matches, so whether it matches is tested first, on the text read once.
-    public string Extract(string expression, string pattern, int groups, string name) =>
+    public SqlFragment Extract(SqlFragment expression, string pattern, int groups, string name) =>
         Let(expression, name, text => $"if(match({text}, {pattern}), extract({text}, {pattern}), NULL)");
 
     // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
@@ -247,7 +247,7 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // Linear interpolation between the closest ranks, like the SQL standard's percentile_cont, as lo + d * (hi - lo)
     // over the sorted values (bound to s), which rounds like the embedded store. groupArray skips NULLs.
-    public string Percentile(string expression, string fraction)
+    public SqlFragment Percentile(SqlFragment expression, string fraction)
     {
         var rank = $"(length(s) - 1) * {fraction}";
         var lo = $"s[toUInt64(floor({rank})) + 1]";
@@ -255,12 +255,12 @@ public sealed class ClickHouseDialect : ISqlDialect
         return $"arrayMap(s -> if(empty(s), NULL, {lo} + ({rank} - floor({rank})) * ({hi} - {lo})), [arraySort(groupArray({expression}))])[1]";
     }
 
-    public string Double(string expression) => $"toFloat64({expression})";
+    public SqlFragment Double(SqlFragment expression) => $"toFloat64({expression})";
 
     // toNullable: over no rows, -If gives NULL only for a Nullable value (else the type's default, such as ''). An
     // expression is read once, as an alias the condition uses.
-    public string FirstValue(string value, string order, bool last, string name) => SqlText.IsSimple(value)
-        ? $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)"
+    public SqlFragment FirstValue(SqlFragment value, string order, bool last, string name) => SqlText.IsSimple(value)
+        ? (SqlFragment)$"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)"
         : $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}) AS {name}, {order}, {name} IS NOT NULL)";
 
     // lagInFrame reads within the frame, so the frame is the partition up to this row.
@@ -297,7 +297,7 @@ public sealed class ClickHouseDialect : ISqlDialect
     // result of the exact integer (Int128, or NULL), with the walk as t (its leaf's text as tupleElement(t, 1)).
     private static string Exact(string column, string path, IReadOnlyList<string> keys, Func<string, string> result)
     {
-        var walk = $"arrayFold((acc, k) -> ({Step("acc.1", "k")}, arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+        var walk = $"arrayFold((acc, k) -> ({ExactStep}, arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
             + $"if({IsIndex("k")}, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), "
             + $"JSONExtract({path}, 'Array(String)'), ({column}, emptyArrayInt64()))";
         var positions = "tupleElement(t, 2)";
@@ -308,25 +308,25 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string ExactInteger(string text) => $"toInt128({text})";
 
-    public string NullIfZero(string expression) => $"nullIf({expression}, 0)";
+    public SqlFragment NullIfZero(SqlFragment expression) => $"nullIf({expression}, 0)";
 
     // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.
-    public string NullIfNaN(string expression) => $"arrayFilter(v -> NOT isNaN(v), [toNullable({expression})])[1]";
+    public SqlFragment NullIfNaN(SqlFragment expression) => $"arrayFilter(v -> NOT isNaN(v), [toNullable({expression})])[1]";
 
-    public string NullIfNotFinite(string expression) => $"arrayFilter(v -> isFinite(v), [toNullable({expression})])[1]";
+    public SqlFragment NullIfNotFinite(SqlFragment expression) => $"arrayFilter(v -> isFinite(v), [toNullable({expression})])[1]";
 
     // The same steps as the other backends, rather than ClickHouse's own %.
-    public string Remainder(string left, string right) =>
+    public SqlFragment Remainder(SqlFragment left, SqlFragment right) =>
         $"arrayMap((a, b) -> a - b * trunc(a / b), [toNullable({left})], [toNullable({right})])[1]";
 
     // ClickHouse compares UUIDs by their two 64-bit halves in its internal byte order; the text orders by the bytes.
     public string UuidOrder(string expression) => $"toString({expression})";
 
-    public string ToLower(string text) => Lower(text);
+    public SqlFragment ToLower(SqlFragment text) => Lower(text);
 
-    public string ToUpper(string text) => Upper(text);
+    public SqlFragment ToUpper(SqlFragment text) => Upper(text);
 
-    public string Length(string text) => $"toFloat64(lengthUTF8({text}))";
+    public SqlFragment Length(SqlFragment text) => $"toFloat64(lengthUTF8({text}))";
 
     // length counts bytes.
     public string ByteLength(string text) => $"toInt64(length({text}))";
@@ -334,15 +334,15 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string MapByteLength(string column) =>
         $"toInt64(arraySum(tql_k -> length(tql_k), mapKeys({column})) + arraySum(tql_v -> length(tql_v), mapValues({column})))";
 
-    public string Substring(string text, string start, string? length) =>
-        length is null ? $"substringUTF8({text}, {start})" : $"substringUTF8({text}, {start}, {length})";
+    public SqlFragment Substring(SqlFragment text, string start, string? length) =>
+        length is null ? (SqlFragment)$"substringUTF8({text}, {start})" : $"substringUTF8({text}, {start}, {length})";
 
     // positionUTF8 counts code points from 1, and is 0 when search isn't there.
-    public string IndexOf(string text, string search) => $"(toFloat64(positionUTF8({text}, {search})) - 1)";
+    public SqlFragment IndexOf(SqlFragment text, SqlFragment search) => $"(toFloat64(positionUTF8({text}, {search})) - 1)";
 
-    public string StartsWith(string text, string prefix) => $"startsWith({text}, {prefix})";
+    public SqlFragment StartsWith(SqlFragment text, SqlFragment prefix) => $"startsWith({text}, {prefix})";
 
-    public string EndsWith(string text, string suffix) => $"endsWith({text}, {suffix})";
+    public SqlFragment EndsWith(SqlFragment text, SqlFragment suffix) => $"endsWith({text}, {suffix})";
 
     // The timestamp column is in UTC.
     public string HourOfDay(string timestamp) => $"toFloat64(toHour({timestamp}))";
@@ -362,16 +362,16 @@ public sealed class ClickHouseDialect : ISqlDialect
     // JSONExtractArrayRaw gives each element's raw text ([] for a value that isn't an array). Like JSONExtractRaw, it
     // writes a whole double as an integer (1.0 → 1); ingest stores no whole double that an exact integer comparison
     // (JsonInteger) could then read differently (see EventNormalizer: those of 2^53 to 2^64 in size become integers).
-    public string AnyElement(string column, string path, string element, string condition) =>
+    public SqlFragment AnyElement(string column, string path, string element, SqlFragment condition) =>
         $"arrayExists({element} -> {condition}, {Elements(Raw(column, path))})";
 
     // The array is read once, as {element}_a: unique at each depth (the condition can hold another [*], or a value read
     // as tql_r), since the old analyzer (allow_experimental_analyzer = 0) binds a lambda inside one of the same name wrongly.
-    public string EveryElement(string column, string path, string element, string condition) =>
+    public SqlFragment EveryElement(string column, string path, string element, SqlFragment condition) =>
         $"arrayMap({element}_a -> JSONType({element}_a) = 'Array' AND arrayAll({element} -> {condition}, {Elements($"{element}_a")}), [{Raw(column, path)}])[1]";
 
     // The raw text of each element of the array json (none when it isn't one), repaired (see Repair).
-    private static string Elements(string json) => $"arrayMap(tql_x -> {Repair("tql_x")}, JSONExtractArrayRaw({json}))";
+    private static string Elements(string json) => $"arrayMap(tql_x -> {RepairedElement}, JSONExtractArrayRaw({json}))";
 
     private static string ParameterType(SqlType type) => type switch
     {
@@ -395,11 +395,17 @@ public sealed class ClickHouseDialect : ISqlDialect
     };
 
     // The raw JSON at keys (an Array(String) expression) in column, '' where there is none.
-    private static string Fold(string column, string keys) => $"arrayFold((acc, k) -> {Step("acc", "k")}, {keys}, {column})";
+    private static string Fold(string column, string keys) => $"arrayFold((acc, k) -> {FoldStep}, {keys}, {column})";
+
+    // Text every walk of a path writes the same, written once: the repaired element tql_x, and the step of a walk from
+    // acc (Fold) or acc.1 (Exact) to key k.
+    private static readonly string RepairedElement = Repair("tql_x");
+    private static readonly string FoldStep = Step("acc", "k");
+    private static readonly string ExactStep = Step("acc.1", "k");
 
     // The raw JSON at key in the raw JSON json, repaired (see Repair).
     private static string Step(string json, string key) =>
-        $"arrayMap(tql_x -> {Repair("tql_x")}, [if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))])[1]";
+        $"arrayMap(tql_x -> {RepairedElement}, [if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))])[1]";
 
     // JSONExtractRaw (and JSONExtractArrayRaw) re-serialize what they return, and write a whole double from 2^64 to
     // 1e21 in size as plain digits (1e20 → 100000000000000000000; below -2^63, from -1e21), which their JSON parser
@@ -427,13 +433,13 @@ public sealed class ClickHouseDialect : ISqlDialect
     /// Lower-cases text one code point at a time (simple case mapping), as <c>ci_contains</c> does: lowerUTF8 applies the
     /// full mapping, which differs only for U+0130 (to i plus a combining dot) and a word-final capital sigma (to ς).
     /// </summary>
-    public static string Lower(string expression) => $"lowerUTF8(replaceAll(replaceAll({expression}, 'İ', 'I'), 'Σ', 'σ'))";
+    public static SqlFragment Lower(SqlFragment expression) => $"lowerUTF8(replaceAll(replaceAll({expression}, 'İ', 'I'), 'Σ', 'σ'))";
 
     /// <summary>
     /// Upper-cases text one code point at a time, as <c>upper()</c> does, with the server's own Unicode data (which may
     /// turn one code point into several).
     /// </summary>
-    public static string Upper(string expression) => $"upperUTF8({expression})";
+    public static SqlFragment Upper(SqlFragment expression) => $"upperUTF8({expression})";
 
     // Makes every character literal in a LIKE pattern (backslash is the escape character).
     private static string EscapeLike(string text) => text
