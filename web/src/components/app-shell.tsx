@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { authStateQuery, logout, versionQuery } from '@/lib/api'
 import { hasRole, signedOut } from '@/lib/auth'
+import { useMounted } from '@/lib/use-mounted'
 import { useWorkspace } from '@/lib/workspaces'
 
 type NavItem = { to: string; label: string; icon: LucideIcon }
@@ -109,13 +110,14 @@ function SignedInUser() {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const [failed, setFailed] = useState(false)
+  const mounted = useMounted()
   if (!data?.user) return null
 
   const signOut = async () => {
     try {
       await logout()
     } catch {
-      setFailed(true)
+      if (mounted()) setFailed(true)
       return
     }
     // Not signed straight back in by the login page's automatic Windows sign-in.

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import type { Role, User } from '@/lib/api'
 
-type Handler = (init: RequestInit | undefined) => Response
+type Handler = (init: RequestInit | undefined) => Response | Promise<Response>
 
 const version = () => Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
 
@@ -185,6 +185,83 @@ describe('Settings > Users', () => {
 
     await actor.click(screen.getByRole('button', { name: 'Delete bob' }))
     await waitFor(() => expect(screen.queryByRole('cell', { name: 'bob' })).not.toBeInTheDocument())
+  })
+
+  it('a password reset that finishes after another user’s form opened says so and leaves that form open', async () => {
+    const actor = userEvent.setup()
+    let answer!: (response: Response) => void
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), user({ id: 'u2', userName: 'bob', role: 'Viewer' })]),
+      'POST /api/users/u2/password': () => new Promise<Response>((resolve) => (answer = resolve)),
+    })
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Reset password for bob' }))
+    const form = screen.getByRole('form', { name: 'Reset password for bob' })
+    await actor.type(within(form).getByLabelText('New password for bob'), 'another long password')
+    await actor.click(within(form).getByRole('button', { name: 'Set password' }))
+    await waitFor(() => expect(answer).toBeDefined())
+    // While bob's is saved, start on admin's (bob's form goes away).
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    answer(new Response(null, { status: 204 }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Password for bob changed')
+    expect(screen.getByRole('form', { name: 'Reset password for admin' })).toBeInTheDocument()
+  })
+
+  it('a reset that finishes after the same user’s form was opened again leaves that form, and its own save, alone', async () => {
+    const actor = userEvent.setup()
+    const answers: ((response: Response) => void)[] = []
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), user({ id: 'u2', userName: 'bob', role: 'Viewer' })]),
+      'POST /api/users/u2/password': () => new Promise<Response>((resolve) => answers.push(resolve)),
+    })
+    const setPassword = async (password: string) => {
+      const form = await screen.findByRole('form', { name: 'Reset password for bob' })
+      await actor.type(within(form).getByLabelText('New password for bob'), password)
+      await actor.click(within(form).getByRole('button', { name: 'Set password' }))
+    }
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Reset password for bob' }))
+    await setPassword('a first long password')
+    await waitFor(() => expect(answers).toHaveLength(1))
+    // Away to admin's form and back to bob's, which starts a second save of its own.
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    await setPassword('a second long password')
+    await waitFor(() => expect(answers).toHaveLength(2))
+
+    answers[0](new Response(null, { status: 204 }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Password for bob changed')
+    const reopened = screen.getByRole('form', { name: 'Reset password for bob' })
+
+    answers[1](Response.json({ title: 'One or more validation errors occurred.', errors: { password: ['Too weak.'] } }, { status: 400 }))
+    expect(await within(reopened).findByText('Too weak.')).toBeInTheDocument()
+  })
+
+  it('an add that finishes after its form closed says so and leaves a newly opened form open', async () => {
+    const actor = userEvent.setup()
+    let answer!: (response: Response) => void
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), user({ id: 'u2', userName: 'bob', role: 'Viewer' })]),
+      'POST /api/users': () => new Promise<Response>((resolve) => (answer = resolve)),
+    })
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Add user' }))
+    const form = screen.getByRole('form', { name: 'Add user' })
+    await actor.type(within(form).getByLabelText('User name'), 'carol')
+    await actor.type(within(form).getByLabelText('Initial password'), 'a long enough password')
+    await actor.click(within(form).getByRole('button', { name: 'Add user' }))
+    await waitFor(() => expect(answer).toBeDefined())
+    // While carol is added, start on bob's password (the add form goes away), then open a new add form.
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    await actor.click(screen.getByRole('button', { name: 'Add user' }))
+    answer(Response.json(user({ id: 'u3', userName: 'carol', role: 'Viewer' }), { status: 201 }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Added carol')
+    expect(screen.getByRole('form', { name: 'Add user' })).toBeInTheDocument()
   })
 
   it('shows why the server refused a change', async () => {

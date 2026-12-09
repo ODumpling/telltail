@@ -1,8 +1,10 @@
-import { screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { renderApp, signedIn } from '@/test/render-app'
+import { ExportMenu } from '@/components/export-menu'
 import type { AggregateResult, Dashboard, LogEvent } from '@/lib/api'
+import { renderApp, signedIn } from '@/test/render-app'
+import { settleWithoutWindow } from '@/test/without-window'
 
 // uPlot draws on a canvas jsdom doesn't have.
 vi.mock('uplot', () => ({
@@ -208,5 +210,25 @@ describe('Export', () => {
     expect(saved).toHaveLength(1)
     expect(saved[0].name).toMatch(/^by-service-\d{8}T\d{6}Z\.json$/)
     expect(JSON.parse(await saved[0].blob.text())).toEqual({ from: null, to: null, ...byService })
+  })
+})
+
+describe('ExportMenu', () => {
+  it.each(['finishes', 'fails'])('an export that %s after the menu unmounts doesn’t reach it (#306)', async (outcome) => {
+    let finish!: () => void
+    let fail!: (error: Error) => void
+    const exporting = new Promise<void>((resolve, reject) => {
+      finish = resolve
+      fail = reject
+    })
+    const user = userEvent.setup()
+    const { unmount } = render(<ExportMenu options={[{ format: 'csv', label: 'CSV' }]} onExport={() => exporting} />)
+
+    await user.click(screen.getByRole('button', { name: 'Export' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'CSV' }))
+    expect(screen.getByRole('button', { name: 'Exporting…' })).toBeDisabled()
+    unmount()
+
+    expect(await settleWithoutWindow(() => (outcome === 'finishes' ? finish() : fail(new Error('gone'))))).toEqual([])
   })
 })

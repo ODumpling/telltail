@@ -16,6 +16,7 @@ import {
   type AccessToken,
   type CreatedAccessToken,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 /** Settings › Access tokens: the signed-in user's personal access tokens, for scripts and the command-line client. */
 export function AccessTokensPage() {
@@ -88,6 +89,7 @@ export function AccessTokensPage() {
 
 function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; onDismiss: () => void }) {
   const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const mounted = useMounted()
   return (
     <div role="status" className="flex flex-col gap-3 rounded-md border border-primary/40 bg-primary/5 p-4">
       <p className="text-sm">
@@ -108,8 +110,12 @@ function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; o
             // The clipboard API is missing on plain-HTTP origins other than localhost.
             if (!navigator.clipboard) return setCopy('failed')
             navigator.clipboard.writeText(created.token).then(
-              () => setCopy('copied'),
-              () => setCopy('failed'),
+              () => {
+                if (mounted()) setCopy('copied')
+              },
+              () => {
+                if (mounted()) setCopy('failed')
+              },
             )
           }}
         >
