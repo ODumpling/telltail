@@ -606,6 +606,16 @@ public static class FilterCases
         { "if a = b then length(s) else -1 = 2", ["p2"] },
         { "if length(s) > 1 then a else b = 1", ["p1", "p2"] },
         { "if a = b then 1 else 0 = if length(s) > 1 then 1 else 0", ["p1", "p2", "p6", "p7", "p8", "p9", "p10", "p13", "p14", "p17"] },
+
+        // A path read more than once, which ClickHouse reads once for all of those reads (#210): in an or, beside a
+        // conjunct that reads none (written outside), in an array match's condition, exactly, in arithmetic.
+        { "a = b or b = a", ["p1", "p2", "p4", "p5", "p15", "p16"] },
+        { "a = 1 or a = 'x'", ["p1", "p2", "p4", "p8", "p17"] },
+        { "@Level = 'Information' and (a = 1 or a = 'x')", ["p1", "p2", "p4", "p8", "p17"] },
+        { "items[?] = a or a = 'x'", ["p1", "p4", "p17"] },
+        { "n = 9007199254740993 or n = 9007199254740992", ["p1", "p2", "p4"] },
+        { "a % a = 0 or a % 2 = 1", ["p1", "p2", "p8", "p12", "p15"] },
+        { "typeof(a) = 'string' and length(a) = 1", ["p3", "p4", "p13", "p17"] },
     };
 
     /// <summary>Letters with upper and lower case only since Unicode 16, which stores may or may not lower-case (#186).</summary>

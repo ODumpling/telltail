@@ -51,7 +51,7 @@ public static partial class SqlTranslator
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, target, columns, now ?? DateTimeOffset.UtcNow);
         var sql = new StringBuilder();
-        context.Write(filter, sql);
+        context.WriteFilter(filter, sql);
         return new SqlFilter(sql.ToString(), context.Parameters);
     }
 
@@ -201,6 +201,146 @@ public static partial class SqlTranslator
             }
 
             yield return $"{column} {direction}";
+        }
+
+        // The filter, with each attribute path it reads more than once read once for all of those reads (ReadEach around
+        // them, #210): a filter at the length limit can read one path hundreds of times (a = b or a = b ..., a % a % ...),
+        // and each read walks the JSON, which on ClickHouse is most of the SQL and of the time spent analysing it. Its
+        // top-level conjuncts that read none of those paths are written outside, where the store's indexes still see
+        // them (@TraceId = '...' and ...). Not with typed columns, which read some attributes without the JSON.
+        public void WriteFilter(Predicate filter, StringBuilder sql)
+        {
+            var conjuncts = columns is null ? Conjuncts(filter) : [filter];
+            var reads = conjuncts.Select(c => AttributeReads(c).ToList()).ToList();
+            var repeated = reads.SelectMany(r => r).GroupBy(PathKey, StringComparer.Ordinal).Where(g => g.Count() > 1)
+                .Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
+            if (columns is not null || repeated.Count == 0)
+            {
+                Write(filter, sql);
+                return;
+            }
+
+            var shared = Enumerable.Range(0, conjuncts.Count).Where(i => reads[i].Any(p => repeated.Contains(PathKey(p)))).ToList();
+            var outside = Enumerable.Range(0, conjuncts.Count).Except(shared).Select(i => conjuncts[i]).ToList();
+            var properties = shared.SelectMany(i => reads[i]).Where(p => repeated.Contains(PathKey(p))).ToList();
+
+            // A path compared with an integer a double may round is also read exactly (see Comparison).
+            var exact = AllNodes(filter).Any(n => n is NumberLiteral { IsBeyondDouble: true });
+            var read = ReadPaths(properties, exact, () => outside.Count == 0 ? Written(filter) : All(shared.Select(i => conjuncts[i])));
+            sql.Append(outside.Count == 0 ? read : $"({string.Join(" AND ", outside.Select(Written))} AND {read})");
+        }
+
+        private string Written(Predicate predicate)
+        {
+            var sql = new StringBuilder();
+            Write(predicate, sql);
+            return sql.ToString();
+        }
+
+        // The predicates' and: (a AND b ...), or the one predicate.
+        private string All(IEnumerable<Predicate> predicates) =>
+            predicates.Select(Written).ToList() is var written && written.Count == 1 ? written[0] : $"({string.Join(" AND ", written)})";
+
+        // The top-level run of and (see Binary), as its operands.
+        private static List<Predicate> Conjuncts(Predicate filter)
+        {
+            var conjuncts = new List<Predicate>();
+            var pending = new Stack<Predicate>();
+            pending.Push(filter);
+            while (pending.TryPop(out var next))
+            {
+                switch (next)
+                {
+                    case AndPredicate both:
+                        pending.Push(both.Right);
+                        pending.Push(both.Left);
+                        break;
+                    case AllVariablePart part:
+                        pending.Push(part.Rest);
+                        break;
+                    default:
+                        conjuncts.Add(next);
+                        break;
+                }
+            }
+
+            return conjuncts;
+        }
+
+        // The nodes of a predicate as it runs (TqlTree.Children).
+        private static IEnumerable<TqlNode> AllNodes(TqlNode node)
+        {
+            var pending = new Stack<TqlNode>();
+            pending.Push(node);
+            while (pending.TryPop(out var next))
+            {
+                yield return next;
+                foreach (var child in TqlTree.Children(next))
+                {
+                    pending.Push(child);
+                }
+            }
+        }
+
+        // The attributes a predicate reads from the JSON, once per read: a computed field's at each use, as it is
+        // written out there. (An element's array is read by its array match, not by the element.)
+        private static IEnumerable<AttributeProperty> AttributeReads(TqlNode node)
+        {
+            var pending = new Stack<TqlNode>();
+            pending.Push(node);
+            while (pending.TryPop(out var next))
+            {
+                if (next is AttributeProperty attribute)
+                {
+                    yield return attribute;
+                }
+                else if (next is not ElementProperty)
+                {
+                    foreach (var child in TqlTree.Children(next))
+                    {
+                        pending.Push(child);
+                    }
+                }
+            }
+        }
+
+        private string PathKey(AttributeProperty property) => dialect.JsonPath(property.Path);
+
+        // body, with each path of the properties read once (ReadEach) for every property at that path.
+        private string ReadPaths(IReadOnlyList<AttributeProperty> properties, bool exact, Func<string> body)
+        {
+            var paths = properties.GroupBy(PathKey, StringComparer.Ordinal).Select(g => g.Distinct(ReferenceEqualityComparer.Instance).Cast<Property>().ToList()).ToList();
+            var values = paths.Select(p =>
+            {
+                var (column, path, keys) = Json(p[0]);
+                return new JsonRead(column, path, exact ? keys : null);
+            }).ToList();
+
+            return dialect.ReadEach(values, "tql_v" + _reads, read =>
+            {
+                _reads++;
+                for (var i = 0; i < paths.Count; i++)
+                {
+                    foreach (var property in paths[i])
+                    {
+                        _read.Add(property, read[i]);
+                    }
+                }
+
+                try
+                {
+                    return body();
+                }
+                finally
+                {
+                    foreach (var property in paths.SelectMany(p => p))
+                    {
+                        _read.Remove(property);
+                    }
+
+                    _reads--;
+                }
+            });
         }
 
         public void Write(Predicate predicate, StringBuilder sql)

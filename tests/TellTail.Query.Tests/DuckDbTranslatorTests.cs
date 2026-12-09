@@ -96,7 +96,8 @@ public sealed class DuckDbTranslatorTests
         { "@Resource.x in ['a', 'b', 1, 2]", "coalesce(map_extract_value(resource, $tql0) IN ($tql1, $tql2), false)", ["x", "a", "b"] },
         { "@Resource.x not in [1, true]", "(NOT false)", [] },
         { "@Resource.x in [1, null]", "(map_extract_value(resource, $tql0) IS NULL)", ["x"] },
-        { "Elapsed in [1, 'x'] or Elapsed = 3", $"((coalesce({Num} = $tql1, false) OR coalesce({Str} = $tql2, false)) OR coalesce({Num.Replace("$tql0", "$tql3")} = $tql4, false))", ["/Elapsed", 1.0, "x", "/Elapsed", 3.0] },
+        // One path read more than once shares its parameter (#210).
+        { "Elapsed in [1, 'x'] or Elapsed = 3", $"((coalesce({Num} = $tql1, false) OR coalesce({Str} = $tql2, false)) OR coalesce({Num} = $tql3, false))", ["/Elapsed", 1.0, "x", 3.0] },
         {
             "@Id in ['0193a5c2-7d1e-7c3a-8f00-123456789abc', '0193a5c2-7d1e-7c3a-8f00-123456789abd']", "(id IN ($tql0, $tql1))",
             [Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abc"), Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abd")]

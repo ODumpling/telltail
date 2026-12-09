@@ -273,11 +273,12 @@ public interface ISqlDialect
     /// <summary>
     /// SQL expression: <paramref name="body"/>'s value, with each of <paramref name="values"/> read once for it. The body is
     /// given, for each value, a column and path to read it at instead, with <see cref="JsonValue"/>, <see cref="JsonText"/>,
-    /// <see cref="JsonIsNull"/>, <see cref="JsonTypeName"/>, <see cref="JsonArrayLength"/> and (for a value with
-    /// <see cref="JsonRead.Keys"/>) <see cref="JsonInteger"/> only. A backend that walks a path to read it walks each one
-    /// once here, rather than once per read (a comparison reads a value as each type it can be); another may give back
-    /// the values as they are. Names the backend gives the values start with <paramref name="name"/>, which no other
-    /// call around the body uses.
+    /// <see cref="JsonIsNull"/>, <see cref="JsonTypeName"/>, <see cref="JsonArrayLength"/>, <see cref="AnyElement"/>,
+    /// <see cref="EveryElement"/> and (for a value with <see cref="JsonRead.Keys"/>) <see cref="JsonInteger"/> only, also
+    /// inside an element's condition. A backend that walks a path to read it walks each one once here, rather than once
+    /// per read (a comparison reads a value as each type it can be; a filter can read one path hundreds of times, #210);
+    /// another may give back the values as they are. Names the backend gives the values start with
+    /// <paramref name="name"/>, which no other call around the body uses.
     /// </summary>
     string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body);
 
