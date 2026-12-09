@@ -14,8 +14,10 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
         $"(kind IN ('{SpanKinds.Server}', '{SpanKinds.Consumer}') OR parent_span_id IS NULL OR parent_span_id = span_id)";
 
     /// <summary>
-    /// Past this many bytes, a service performance query's deduplicating aggregation spills to disk rather than hold
-    /// every request of its window in memory. Settable so tests run the spilling path on a few spans.
+    /// Past this many bytes, a service performance query's deduplicating aggregation, its aggregation by service, name
+    /// or step, and the sort that ranks the services or operations spill to disk rather than hold every request (or row)
+    /// in memory (the sort's limit is shared across its streams, and it spills whatever the server's free memory).
+    /// Settable so tests run the spilling paths on a few spans.
     /// </summary>
     internal long ServicePerformanceSpillBytes { get; set; } = 512L * 1024 * 1024;
 
@@ -128,7 +130,9 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             _ => "toFloat64(current_requests)",
         };
 
-        // Without requests in a period, its quantiles are NaN (read as null); rows with none in the range sort last.
+        // Without requests in a period, its quantiles are NaN (read as null); rows with none in the range sort last. The
+        // ranking's frame is the row itself (row_number ignores it): with the default frame, from the partition's start,
+        // the window keeps every row of the partition (one of two: is_total) in memory, sorted to disk or not.
         var sql =
             $$"""
             SELECT row_key, is_total, position <= {perf_limit:UInt32} AS listed,
@@ -137,7 +141,8 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
                 SELECT *, row_number() OVER (
                            PARTITION BY is_total
                            ORDER BY current_requests = 0, if(current_requests > 0, {{order}}, 0) DESC,
-                                    previous_requests DESC, row_key ASC NULLS FIRST) AS position
+                                    previous_requests DESC, row_key ASC NULLS FIRST
+                           ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS position
                 FROM (
                     SELECT {{key}} AS row_key, {{isTotal}} AS is_total,
                            countIf(is_current) AS current_requests,
@@ -154,7 +159,10 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             ORDER BY is_total, position
             """;
 
-        return await ReadAsync(sql, parameters, async reader =>
+        // The ranking sorts one row per name: few for most services, but one per request when names carry URLs or ids. Its
+        // sort spills past ServicePerformanceSpillBytes, whatever the server's free memory, and merges back in small blocks
+        // (ReadSpillingSortAsync): with long names, a few rows fill a default block.
+        return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var rows = new List<RequestStatsRow>();
             RequestStatsRow? total = null, chosen = null;
@@ -179,16 +187,18 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
-        }, cancellationToken, settings: PerformanceSettings(groupingSets: true));
+        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken);
     }
 
     // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to
-    // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause).
-    private Dictionary<string, object> PerformanceSettings(bool groupingSets = false)
+    // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause), and so
+    // does a ranked read's sort.
+    private Dictionary<string, object> PerformanceSettings(bool ranked = false)
     {
         var settings = new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = ServicePerformanceSpillBytes };
-        if (groupingSets)
+        if (ranked)
         {
+            settings["max_bytes_before_external_sort"] = ServicePerformanceSpillBytes;
             settings["force_grouping_standard_compatibility"] = 1;
         }
 

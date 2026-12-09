@@ -1,0 +1,246 @@
+using System.Data.Common;
+using System.Text.RegularExpressions;
+using ClickHouse.Driver;
+using ClickHouse.Driver.ADO.Parameters;
+
+namespace TellTail.Storage.ClickHouse;
+
+// Spilling to disk: sorts that spill at their byte limit alone, whatever the server's free memory (see
+// ReadSpillingSortAsync), and the tests' two-level aggregations.
+public sealed partial class ClickHouseEventStore
+{
+    /// <summary>
+    /// The setting that makes a query's sorts spill at their byte limit alone (see <see cref="ReadSpillingSortAsync"/>).
+    /// A server before ClickHouse 24.12 (24.8 LTS among them) doesn't know it, and a settings profile may forbid changing
+    /// it: such a server rejects the query, which then runs again without it.
+    /// </summary>
+    internal const string SortRatioSetting = "max_bytes_ratio_before_external_sort";
+
+    /// <summary>
+    /// The setting that sets the size of the blocks a spilled sort writes (see <see cref="SpilledSortBlockBytes"/>). A
+    /// server before ClickHouse 24.5 doesn't know it, and a settings profile may forbid changing it: such a server rejects
+    /// the query, which then runs again without it.
+    /// </summary>
+    internal const string SortBlockSetting = "prefer_external_sort_block_bytes";
+
+    /// <summary>
+    /// How long the queries leave out <see cref="SortRatioSetting"/> or <see cref="SortBlockSetting"/> after the server
+    /// rejected it, before one query sends it again: an upgrade, a changed profile or another replica may take it by then.
+    /// Each setting has its own: a server from 24.5 to 24.11 takes the block size but not the ratio. (Behind a load
+    /// balancer over servers of mixed versions, one rejection leaves the setting out on every replica for that long.)
+    /// </summary>
+    internal static readonly TimeSpan SpillSettingsRetryAfter = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// The size of the blocks a spilled sort writes (prefer_external_sort_block_bytes; 16 MiB by default, and at least
+    /// 128 rows a block either way) in the queries that ask for small ones (trace search and waterfall, the ranked service
+    /// performance lists). Its merge of the files back holds one block per file, which is the whole file when its share of
+    /// the limit (the limit divided among the query's threads) is under the block size: at 16 MiB, a trace search spilling
+    /// at 32 MiB on four threads peaked above the same search without spilling (444 against 361 MiB; 287 MiB in 1 MiB
+    /// blocks, #317). Smaller blocks make the query slower when it spills (2.8 times as long as in 16 MiB blocks, measured
+    /// there): the merge reads more blocks, and an aggregation after it, which spills after each block it receives once
+    /// the query is over its limit, writes about ten times as many files (257 against 22). A sort that doesn't spill is
+    /// left as it is. The service map keeps the default: it couldn't be measured spilling within CI's limits (#321).
+    /// Settable so tests compare block sizes.
+    /// </summary>
+    internal long SpilledSortBlockBytes { get; set; } = 1024 * 1024;
+
+    // The server errors that reject a query's setting, when they name it: UNKNOWN_SETTING (a server before 24.12 or 24.5),
+    // SETTING_CONSTRAINT_VIOLATION (a profile's const or readonly, min, max or disallowed values) and READONLY (a readonly
+    // user, or a profile that doesn't let this source set it; a readonly user whose profile makes the query's other
+    // settings changeable in readonly mode is rejected for these alone, and the query runs without them).
+    private static readonly int[] SettingRejections = [115, 452, 164];
+
+    // An UNKNOWN_SETTING error ends with the settings its name is close to ("Maybe you meant [...]"), which may name one
+    // of these when the unknown setting is another.
+    private const string SettingHint = "Maybe you meant";
+
+    // Whether the server takes each setting, for every query that sends it: whether it does depends on the server and
+    // its profile, not on the query.
+    private readonly SpillSetting _sortRatio = new(SortRatioSetting, SortRatioName());
+    private readonly SpillSetting _sortBlocks = new(SortBlockSetting, SortBlockName());
+
+    /// <summary>Tests: the clock (its monotonic timestamps) that times <see cref="SpillSettingsRetryAfter"/>.</summary>
+    internal TimeProvider Time { get; set; } = TimeProvider.System;
+
+    /// <summary>
+    /// Tests: makes the service map's, service performance's and the trace reads' aggregations two-level whatever their
+    /// size. ClickHouse spills only a two-level aggregation, which a few spans never become, so the spill settings alone
+    /// don't spill them.
+    /// </summary>
+    internal bool ForceTwoLevelAggregation { get; set; }
+
+    // The settings that make an aggregation two-level from its first key when ForceTwoLevelAggregation is set.
+    private void AddTwoLevelAggregation(Dictionary<string, object> settings)
+    {
+        if (ForceTwoLevelAggregation)
+        {
+            settings["group_by_two_level_threshold"] = 1;
+            settings["group_by_two_level_threshold_bytes"] = 1;
+        }
+    }
+
+    /// <summary>
+    /// Reads a query whose sorts spill to disk at <c>max_bytes_before_external_sort</c> (in <paramref name="settings"/>),
+    /// divided across the query's streams. From ClickHouse 24.12 a sort also waits until the query uses a share of the
+    /// memory free when it starts (max_bytes_ratio_before_external_sort: 0 in 24.12, half from 25.1), which on a large
+    /// server can come after max_memory_usage: <see cref="SortRatioSetting"/> at 0 turns that wait off, so the byte limit
+    /// alone decides, as before 24.12. It applies to every sort of the query, and so, with
+    /// <paramref name="smallSortBlocks"/>, do blocks of <see cref="SpilledSortBlockBytes"/>
+    /// (<see cref="SortBlockSetting"/>) for a sort that spills. A server that rejects either setting gets the query
+    /// again without that one, and the queries leave it out for <see cref="SpillSettingsRetryAfter"/>; then one query tries
+    /// it again. (An aggregation spills at the lower of its byte limit and that ratio's, so it needs no such setting.)
+    /// </summary>
+    private async Task<T> ReadSpillingSortAsync<T>(
+        string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
+        Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken)
+    {
+        // The settings this query sends, each with the state it saw (see SpillSetting.ToSend).
+        var sending = new List<(SpillSetting Setting, object Value, long Seen)>(2);
+        if (_sortRatio.ToSend(Time) is { } ratio)
+        {
+            sending.Add((_sortRatio, 0, ratio));
+        }
+
+        if (smallSortBlocks && _sortBlocks.ToSend(Time) is { } blocks)
+        {
+            sending.Add((_sortBlocks, SpilledSortBlockBytes, blocks));
+        }
+
+        while (true)
+        {
+            var sent = new Dictionary<string, object>(settings);
+            foreach (var (setting, value, _) in sending)
+            {
+                sent[setting.Name] = value;
+            }
+
+            var settled = false;
+            var rejected = -1;
+            try
+            {
+                var result = await ReadAsync(sql, parameters, read, cancellationToken, settings: sent);
+                settled = true;
+                foreach (var (setting, _, seen) in sending)
+                {
+                    setting.Taken(seen);
+                }
+
+                return result;
+            }
+            catch (ClickHouseServerException e) when ((rejected = Rejected(e, sending)) >= 0)
+            {
+                // Without the ratio a sort spills only once the query also uses that share of the memory free when it
+                // starts (or, before 24.12, at its byte limit alone); without the block size it merges its files back in
+                // default blocks. The rejected query sent no rows.
+                settled = true;
+            }
+            finally
+            {
+                // A probe that failed otherwise (or was cancelled) tells nothing: the next query tries again.
+                if (!settled)
+                {
+                    foreach (var (setting, _, seen) in sending)
+                    {
+                        setting.Unsettled(seen, Time);
+                    }
+                }
+            }
+
+            // Run again without it (any other still sent, and still a probe if it was one).
+            sending[rejected].Setting.Rejected(Time);
+            sending.RemoveAt(rejected);
+
+            // Not run again once cancelled (nor a kill sent for a query that never started).
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    // Which of the settings sent a rejection names (itself, not a setting whose name starts with it, before any hint), or
+    // -1 for none.
+    private static int Rejected(ClickHouseServerException e, List<(SpillSetting Setting, object Value, long Seen)> sending)
+    {
+        if (!SettingRejections.Contains(e.ErrorCode))
+        {
+            return -1;
+        }
+
+        var message = e.Message;
+        var hint = message.IndexOf(SettingHint, StringComparison.Ordinal);
+        var named = hint < 0 ? message : message[..hint];
+        return sending.FindIndex(s => s.Setting.Pattern.IsMatch(named));
+    }
+
+    [GeneratedRegex($"(?<![A-Za-z0-9_]){SortRatioSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex SortRatioName();
+
+    [GeneratedRegex($"(?<![A-Za-z0-9_]){SortBlockSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex SortBlockName();
+
+    /// <summary>
+    /// Whether the server takes a setting the queries send: <see cref="NeverRejected"/> while it does (every query sends
+    /// it); otherwise when (the clock's monotonic timestamp) the server last rejected it, or when the one query trying it
+    /// again (the probe) claimed that: the others leave it out until the probe settles. A monotonic timestamp: a wall
+    /// clock set back would leave the setting out for as much longer.
+    /// </summary>
+    private sealed class SpillSetting(string name, Regex named)
+    {
+        public const long NeverRejected = long.MinValue;
+
+        private long _rejectedAt = NeverRejected;
+
+        public string Name => name;
+
+        // Matches the setting's name in an error message.
+        public Regex Pattern => named;
+
+        // Whether a query sends it: null to leave it out, else the state it saw, NeverRejected or, for the one query that
+        // claimed the probe once the retry time passed, the timestamp it claimed it at.
+        public long? ToSend(TimeProvider time)
+        {
+            var rejectedAt = Interlocked.Read(ref _rejectedAt);
+            if (rejectedAt == NeverRejected)
+            {
+                return NeverRejected;
+            }
+
+            if (time.GetElapsedTime(rejectedAt) < SpillSettingsRetryAfter)
+            {
+                return null;
+            }
+
+            // Claimed by moving the timestamp to now: the other queries leave it out until this probe settles (or for
+            // the retry time, should it never do so).
+            var claimed = time.GetTimestamp();
+            if (claimed == NeverRejected)
+            {
+                claimed++;
+            }
+
+            return Interlocked.CompareExchange(ref _rejectedAt, claimed, rejectedAt) == rejectedAt ? claimed : null;
+        }
+
+        // The query that sent it (having seen seen) ran: a probe's, the server takes it now.
+        public void Taken(long seen)
+        {
+            if (seen != NeverRejected)
+            {
+                Interlocked.CompareExchange(ref _rejectedAt, NeverRejected, seen);
+            }
+        }
+
+        // The server rejected it: left out for the retry time.
+        public void Rejected(TimeProvider time) => Interlocked.Exchange(ref _rejectedAt, time.GetTimestamp());
+
+        // The query that sent it failed otherwise, or was cancelled: a probe's leaves the next query to try (a rejection
+        // time whose retry time has passed).
+        public void Unsettled(long seen, TimeProvider time)
+        {
+            if (seen != NeverRejected)
+            {
+                var retryNow = time.GetTimestamp() - (long)(SpillSettingsRetryAfter.TotalSeconds * time.TimestampFrequency) - 1;
+                Interlocked.CompareExchange(ref _rejectedAt, retryNow, seen);
+            }
+        }
+    }
+}
