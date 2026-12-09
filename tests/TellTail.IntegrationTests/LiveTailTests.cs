@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
+using TellTail.Data.Signals;
 using TellTail.Data.Users;
 using TellTail.Server;
 using TellTail.Storage.Embedded;
@@ -155,6 +156,27 @@ public sealed class LiveTailTests
 
         Assert.Contains(message, Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
         Assert.Equal(0, broadcaster.Count);
+        Assert.Equal(HubConnectionState.Connected, hub.State);
+    }
+
+    [Fact]
+    public async Task Signals_too_large_to_run_together_fail_the_tail_as_a_search_refuses_them()
+    {
+        await using var factory = new TellTailFactory();
+        var editor = factory.CreateAuthenticatedClient(Role.Editor);
+        var ids = new List<int>();
+        for (var n = 1; n <= 10; n++)
+        {
+            ids.Add((await SignalTests.CreateAsync(editor, $"Large {n}", SignalFilterTests.UpToTheLimit(i => $"s{n}_{i} = {i}", Signal.MaxFilterLength))).Id);
+        }
+
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+
+        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", null, ids.ToArray(), Ct);
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(() => batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct));
+
+        Assert.Contains("too large to run together", Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
         Assert.Equal(HubConnectionState.Connected, hub.State);
     }
 

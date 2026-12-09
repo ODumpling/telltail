@@ -22,7 +22,8 @@ public static class QueryEndpoints
     /// <c>errors.query</c> says what is wrong and whose <c>position</c>/<c>length</c> say where. <c>Query:*</c> limits
     /// apply (<see cref="QueryLimits"/>). <c>signals</c> (ids) narrows by those saved filters (OR within a group, AND
     /// across groups; <see cref="SignalFilter.Combine"/>), ANDed with the query's <c>where</c>;
-    /// unknown ids are ignored.
+    /// unknown ids are ignored; signals and a query too large to run together are a 400
+    /// (<see cref="QueryLimits.SignalsTooLarge"/>).
     /// A metric query (<c>metric rate(http.server.requests) group by time(1m)</c>; <see cref="MetricQuery"/>) returns the
     /// same shape; it takes no <c>signals</c> or <c>filters</c>.
     /// <c>variables</c> (a dashboard's: name → values, null or empty for All) are what the query's <c>{{name}}</c> stand
@@ -101,11 +102,13 @@ public static class QueryEndpoints
         }
 
         // The signals' own filter, for the drilldown (written into its where when it uses now()), then ANDed before the
-        // query's where as SignalService.CombineAsync does.
-        var (signalFilter, signalError) = await signals.CombineAsync(signalIds, null, computed, cancellationToken);
+        // query's where as SignalService.CombineAsync does; measured with the whole query.
+        var (signalFilter, signalError, signalsTooLarge) = await signals.CombineAsync(signalIds, null, computed, query, cancellationToken);
         if (signalError is not null)
         {
-            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
+            return signalsTooLarge
+                ? QueryLimits.SignalsTooLarge(signalError, query: true)
+                : TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
         }
 
         var where = signalFilter is null ? query.Where

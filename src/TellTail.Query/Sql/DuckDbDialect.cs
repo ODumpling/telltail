@@ -35,6 +35,10 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string JsonMemberString(string column, string member) => JsonValue(column, member, SqlType.String);
 
+    // A lambda over a one-element list reads value once (as NullIfZero does).
+    public string Let(string value, string name, Func<string, string> body) =>
+        SqlText.IsSimple(value) ? body(value) : $"list_transform([{value}], lambda {name}: {body(name)})[1]";
+
     public string MapValue(string column, string key) => $"map_extract_value({column}, {key})";
 
     public string JsonIsNull(string column, string path) => $"coalesce(json_type({column}, {path}), 'NULL') = 'NULL'";
@@ -52,9 +56,9 @@ public sealed class DuckDbDialect : ISqlDialect
     public string Matches(string expression, string pattern) => $"regexp_matches({expression}, {pattern})";
 
     // RegexPattern's group is group 1, so the pattern's first is 2. regexp_extract gives '' when nothing matches, so
-    // whether it matches is tested first. The group number is ours, not query text.
-    public string Extract(string expression, string pattern, int groups) =>
-        $"CASE WHEN regexp_matches({expression}, {pattern}) THEN regexp_extract({expression}, {pattern}, {(groups > 0 ? 2 : 1)}) END";
+    // whether it matches is tested first, on the text read once. The group number is ours, not query text.
+    public string Extract(string expression, string pattern, int groups, string name) =>
+        Let(expression, name, text => $"CASE WHEN regexp_matches({text}, {pattern}) THEN regexp_extract({text}, {pattern}, {(groups > 0 ? 2 : 1)}) END");
 
     // Integers keep their text; a non-integer JSON number (1.0, 1e2) is keyed by its double value.
     public string JsonText(string column, string path) =>
@@ -68,8 +72,9 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Double(string expression) => $"CAST({expression} AS DOUBLE)";
 
-    public string FirstValue(string value, string order, bool last) =>
-        $"{(last ? "arg_max" : "arg_min")}({value}, {order}) FILTER (WHERE {value} IS NOT NULL)";
+    // arg_min and arg_max skip rows whose value is NULL (arg_min_null keeps them), so the value is read once.
+    public string FirstValue(string value, string order, bool last, string name) =>
+        $"{(last ? "arg_max" : "arg_min")}({value}, {order})";
 
     public string Previous(string expression, string partition, string order) =>
         $"lag({expression}) OVER (PARTITION BY {partition} ORDER BY {order})";

@@ -428,7 +428,7 @@ public sealed class TailHub(
 
         if (ids.Length > 0)
         {
-            var (combined, error) = await signalService.CombineAsync(ids, predicate, computed, cancellationToken);
+            var (combined, error, _) = await signalService.CombineAsync(ids, predicate, computed, cancellationToken: cancellationToken);
             predicate = error is null ? combined : throw new HubException(error);
         }
 

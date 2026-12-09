@@ -351,11 +351,12 @@ public sealed class AlertRuleService(
         // An error-group rule has no query, condition, window, suppression or signals: what it is sent with is left out.
         var errorGroupRule = kind == AlertRuleKind.ErrorGroups;
         var query = errorGroupRule ? "" : input.Query?.Trim() ?? "";
+        var computed = errorGroupRule ? null : await db.LoadComputedFieldsAsync(cancellationToken);
         if (!errorGroupRule)
         {
             try
             {
-                AlertQuery.Validate(query, await db.LoadComputedFieldsAsync(cancellationToken));
+                AlertQuery.Validate(query, computed);
             }
             catch (TqlException ex)
             {
@@ -456,6 +457,12 @@ public sealed class AlertRuleService(
         else if (signalIds.Length > 0 && AlertQuery.IsMetric(query))
         {
             errors["signalIds"] = [AlertQuery.MetricSignalsError];
+        }
+        else if (signals.Count > 0 && !errors.ContainsKey("query")
+            && SignalFilter.Narrow(signals, AlertQuery.Parse(query, computed), computed) is { TooLarge: true, Error: { } tooLarge })
+        {
+            // Combined as the evaluator will; a signal edited larger later fails the rule's evaluations instead.
+            errors["signalIds"] = [tooLarge];
         }
 
         if (errors.Count > 0)

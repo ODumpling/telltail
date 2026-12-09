@@ -122,13 +122,16 @@ public static class StorageAdminEndpoints
 
         if (group == UsageGroup.Filter)
         {
-            // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals
-            // and on their filters' text with the computed field definitions they use written out, which keeps the query
-            // within the size a store takes), are skipped.
+            // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals,
+            // on their filters' text with the computed field definitions they use written out, and on their terms, as for
+            // signals selected together: SignalFilter.MaxCombinedSize), which keep the query within the size a store takes,
+            // are skipped, and past what their values take as sent to a store (SignalFilter.MaxSignalValues, as for signals
+            // selected together; the text cap leaves it unreached by every shape measured, SignalFilterTests). That is
+            // measured last, by a walk's bound, translating a filter only when the bound passes what is left.
             var computed = await signals.ComputedFieldsAsync(cancellationToken);
             var counted = new List<Signal>();
             var filters = new List<Predicate>();
-            var (skipped, text) = (0, 0);
+            var (skipped, text, terms, values) = (0, 0, 0, 0L);
             foreach (var signal in await signals.ListAsync(cancellationToken))
             {
                 Predicate filter;
@@ -143,7 +146,16 @@ public static class StorageAdminEndpoints
                 }
 
                 var length = signal.Filter.Length + computed.Expansion(signal.Filter);
-                if (filters.Count == EventUsageQuery.MaxFilters || text + length > EventUsageQuery.MaxFilterText)
+                var size = filter.Size();
+                if (filters.Count == EventUsageQuery.MaxFilters || text + length > EventUsageQuery.MaxFilterText
+                    || terms + size > SignalFilter.MaxCombinedSize)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var sent = SignalFilter.ValuesLength(filter, SignalFilter.MaxSignalValues - values);
+                if (values + sent > SignalFilter.MaxSignalValues)
                 {
                     skipped++;
                     continue;
@@ -152,6 +164,8 @@ public static class StorageAdminEndpoints
                 counted.Add(signal);
                 filters.Add(filter);
                 text += length;
+                terms += size;
+                values += sent;
             }
 
             // Nothing to count: no scan (the total stays 0).

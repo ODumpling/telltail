@@ -408,8 +408,7 @@ public sealed partial class AlertEvaluator(
         if (rule.Signals.Count > 0)
         {
             // Narrowed by the rule's signals as they are now, combined as on every other read path.
-            var (where, error) = SignalFilter.Combine(rule.Signals, query.Where, computed);
-            query = error is null ? query with { Where = where } : throw new InvalidOperationException(error);
+            query = SignalFilter.NarrowOrThrow(rule.Signals, query, computed);
         }
 
         return query;

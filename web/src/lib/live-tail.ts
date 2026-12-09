@@ -11,6 +11,15 @@ export type LiveBatch = { events: LogEvent[]; dropped: number }
 
 export type LiveStatus = 'off' | 'connecting' | 'live' | 'reconnecting' | 'error'
 
+/**
+ * Why the server refused or ended a stream, when it said (a hub error's message, such as signals too large to run
+ * together); the client's own wording around it is dropped.
+ */
+export function streamErrorReason(error: unknown): string | undefined {
+  const message = error instanceof Error ? error.message : undefined
+  return message?.match(/HubException: ([\s\S]+)$/)?.[1]
+}
+
 /** Most rows the Events list keeps in live mode; older ones fall off the bottom. */
 export const liveRowCap = 1000
 
@@ -74,7 +83,8 @@ export async function createTailConnection(): Promise<HubConnection> {
  * server, as for searches) while `enabled`. The connection stays open while `enabled`; a new filter or signal
  * selection starts a new stream on it. The stream waits while `ready` is false (the caller is still checking the
  * filter). `onSubscribed` runs once the server is sending (again, after a reconnect or a new filter), so the caller
- * can reload history without a gap; `onBatch` gets every push after that.
+ * can reload history without a gap; `onBatch` gets every push after that. `reason`: why the server refused or ended the
+ * stream, when the status is `error` and it said.
  */
 export function useLiveTail(
   enabled: boolean,
@@ -82,9 +92,10 @@ export function useLiveTail(
   signals: SelectedSignals,
   handlers: { onSubscribed: () => void; onBatch: (batch: LiveBatch) => void },
   ready = true,
-): LiveStatus {
+): { status: LiveStatus; reason?: string } {
   const signalIds = signals.ids.join(',')
   const [status, setStatus] = useState<Exclude<LiveStatus, 'off'>>('connecting')
+  const [reason, setReason] = useState<string>()
   const [connection, setConnection] = useState<HubConnection>()
   // Bumped on reconnect: the old stream ended with the old transport.
   const [round, setRound] = useState(0)
@@ -127,8 +138,10 @@ export function useLiveTail(
     // While reconnecting (or closed), keep that status; reconnecting bumps `round`, which runs this again.
     if (connection?.state !== 'Connected') return
     let disposed = false
-    const update = (next: Exclude<LiveStatus, 'off'>) => {
-      if (!disposed) setStatus(next)
+    const update = (next: Exclude<LiveStatus, 'off'>, why?: string) => {
+      if (disposed) return
+      setStatus(next)
+      setReason(why)
     }
 
     update('connecting')
@@ -146,7 +159,7 @@ export function useLiveTail(
       },
       // A dropped connection ends the stream too; reconnecting (if it does) resubscribes. Otherwise the server
       // refused or ended the stream.
-      error: () => update(connection.state === 'Reconnecting' ? 'reconnecting' : 'error'),
+      error: (error) => (connection.state === 'Reconnecting' ? update('reconnecting') : update('error', streamErrorReason(error))),
       complete: () => update('error'),
     })
 
@@ -156,7 +169,7 @@ export function useLiveTail(
     }
   }, [connection, round, ready, filter, signalIds, signals.key])
 
-  return enabled ? status : 'off'
+  return enabled ? { status, reason: status === 'error' ? reason : undefined } : { status: 'off' }
 }
 
 /** Newest first: `top` above `rest`, without duplicates, at most `cap` rows. */
@@ -219,7 +232,7 @@ export function useLiveEvents(
     latest.current.onSubscribed()
   }, [])
 
-  const status = useLiveTail(
+  const { status, reason } = useLiveTail(
     enabled,
     filter,
     signals,
@@ -274,5 +287,5 @@ export function useLiveEvents(
     if (behindRef.current) reload()
   }
 
-  return { status, rows, waiting, dropped, behind, resume }
+  return { status, reason, rows, waiting, dropped, behind, resume }
 }

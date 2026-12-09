@@ -143,7 +143,7 @@ public static partial class SqlTranslator
     // Each series' latest value in the group (by time, then ingest time), added up over the series.
     private static string Last(ISqlDialect dialect, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where) =>
         $"SELECT {Select(groups, "sum(m_last) AS r0")} FROM ("
-        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at)", last: true)} AS m_last")} "
+        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at)", last: true, "m_value")} AS m_last")} "
         + $"FROM {source}{Where(where)}{GroupBy(groups, "m_series")}"
         + $"){GroupBy(groups)}";
 

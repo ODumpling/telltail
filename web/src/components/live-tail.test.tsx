@@ -317,6 +317,28 @@ describe('Events live mode', () => {
     expect(hub.state.streams[1]).toEqual(['Tail', 'boom', [1, 4]])
   })
 
+  it('says why the server ended the stream when it said', async () => {
+    stubEvents(() => [event('old')])
+    renderApp('/events?filter=boom&signals=4')
+    await screen.findByText('old')
+    await goLive()
+
+    const reason = 'The selected signals and the filter are too large to run together: 10,412 terms, at most 10,000.'
+    act(() => hub.state.observer?.error(new Error(`An error occurred on the server while streaming results. HubException: ${reason}`)))
+    expect(await screen.findByText(`Live updates stopped: ${reason}`)).toBeInTheDocument()
+    expect(screen.queryByText(/An error occurred on the server/)).not.toBeInTheDocument()
+  })
+
+  it('asks to check the server when a stream ends without a reason', async () => {
+    stubEvents(() => [event('old')])
+    renderApp('/events?filter=boom')
+    await screen.findByText('old')
+    await goLive()
+
+    act(() => hub.state.observer?.error(new Error('Server timeout elapsed without receiving a message from the server.')))
+    expect(await screen.findByText(/^Live updates stopped\. Check that the server is running/)).toBeInTheDocument()
+  })
+
   it('is unavailable with a time range that ends before now', async () => {
     stubEvents(() => [event('old')])
     renderApp('/events?from=2026-12-01T00:00:00.000Z&to=2026-12-02T00:00:00.000Z')

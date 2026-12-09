@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Text.Json;
+using System.Web;
 
 namespace TellTail.Query.Sql;
 
@@ -17,6 +19,130 @@ public sealed class ClickHouseDialect : ISqlDialect
     private const string TimestampType = "DateTime64(9, 'UTC')";
 
     public string Parameter(string name, SqlType type) => $"{{{name}:{ParameterType(type)}}}";
+
+    /// <summary>
+    /// How many characters <paramref name="parameters"/> take in a ClickHouse HTTP request's URL, where the .NET driver
+    /// sends them by default (as form data the SQL itself would be capped at <c>http_max_field_value_size</c>, 128 KiB):
+    /// <c>&amp;param_name=value</c>, text escaped (backslash, quote, newline, tab) then form-URL-encoded, so a byte of text
+    /// takes up to 12 characters (a backslash in a <c>LIKE</c> pattern, escaped there first) and most non-ASCII bytes 3.
+    /// At least what is sent: a time counts the most a DateTime64 takes. ClickHouse refuses a URL over 1 MiB
+    /// (<c>http_max_uri_size</c>). Throws for a value of a kind the translator doesn't bind.
+    /// </summary>
+    public static long UrlLength(IEnumerable<SqlParameter> parameters)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        long length = 0;
+        foreach (var parameter in parameters)
+        {
+            length += "&param_=".Length + parameter.Name.Length + Encoded(Written(parameter.Value));
+        }
+
+        return length;
+    }
+
+    // A value as the driver writes it in the URL, before encoding (a time as long as the longest).
+    private static string Written(object? value) => value switch
+    {
+        null => "\\N",
+        string text => Escaped(text),
+        DateTimeOffset or DateTime => new string('x', MaxTimeLength),
+        Guid id => id.ToString("D"),
+        bool flag => flag ? "true" : "false",
+        double or float or long or int or short or byte or ulong or uint or ushort or sbyte or decimal or Int128 or UInt128 =>
+            ((IFormattable)value).ToString(null, CultureInfo.InvariantCulture),
+        System.Collections.IEnumerable items =>
+            "[" + string.Join(",", items.Cast<object?>().Select(i => i is string t ? $"'{Escaped(t)}'" : Written(i))) + "]",
+        _ => throw new ArgumentException($"A parameter value of type {value.GetType()} isn't one the translator binds.", nameof(value)),
+    };
+
+    /// <summary>
+    /// At least <see cref="UrlLength"/> of the parameters <paramref name="node"/> (a filter or an aggregate query) binds as
+    /// translated, without translating it: a walk of its nodes, each counted the most it can bind (a text character 12, a
+    /// number 42, a time 56, an id 52, a property path by its keys, a regular expression's prefix 60, and 20 for any node
+    /// besides). Cheap where translating
+    /// is not (a filter at the term cap: tens of milliseconds and hundreds of MB on ClickHouse), and usually well under
+    /// any cap: a translation is then needed only past it.
+    /// </summary>
+    public static long UrlLengthBound(TqlNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        long length = 0;
+        var pending = new Stack<TqlNode>();
+        pending.Push(node);
+        while (pending.TryPop(out var next))
+        {
+            length += AnyNode + next switch
+            {
+                // As a value or a LIKE pattern; a regular expression's prefix counted where one is built.
+                StringLiteral s => Named + Characters(s.Value, TextCharacter),
+                TextMatch { Operator: TextMatchOperator.Matches } or FunctionCall { Function: TqlFunction.Extract } => PatternLength,
+                NumberLiteral n => Named + 26 + (n.IsBeyondDouble ? Named + 40 : 0),
+                BooleanLiteral => Named + 5,
+                UuidLiteral => Named + 36,
+                TimestampLiteral or NowLiteral => Named + MaxTimeLength,
+                DurationLiteral => Named + 26,
+                AttributeProperty a => Path(a.Path),
+                ElementProperty e => Path(e.Path),
+                ResourceProperty r => Named + Characters(r.Key, TextCharacter),
+                Aggregate { Percentile: not null } or Query.TimeBucket => Named + 26,
+                _ => 0,
+            };
+            foreach (var child in TqlTree.Children(next))
+            {
+                pending.Push(child);
+            }
+        }
+
+        return length;
+    }
+
+    // Each node may bind a little besides (a level's rank); a parameter's name and its &param_ and =; the most
+    // RegexPattern adds to a pattern, as sent.
+    private const int AnyNode = 20;
+    private const int Named = 16;
+    private const int PatternLength = 60;
+
+    // A path as JSON (["a","b"]), its brackets and each key's quotes and comma percent-encoded.
+    private static long Path(IReadOnlyList<string> keys) => Named + 6 + keys.Sum(k => 9 + Characters(k, KeyCharacter));
+
+    private static long Characters(string text, Func<char, int> each)
+    {
+        long length = 0;
+        foreach (var c in text)
+        {
+            length += each(c);
+        }
+
+        return length;
+    }
+
+    // As text sent: a backslash 12 (doubled for LIKE, again by the driver, then %5C each), _ 7 (escaped for LIKE),
+    // ' 6 (\' by the driver), newline and tab 4, other ASCII punctuation 3, a non-ASCII character 9 (three UTF-8 bytes,
+    // %XX each; half of a pair's four), and what the URL keeps as is 1.
+    private static int TextCharacter(char c) => c switch
+    {
+        '\\' => 12,
+        '_' => 7,
+        '\'' => 6,
+        '\n' or '\t' => 4,
+        _ when char.IsAsciiLetterOrDigit(c) || c is ' ' or '-' or '.' or '!' or '*' or '(' or ')' => 1,
+        _ when char.IsAscii(c) => 3,
+        _ => 9,
+    };
+
+    // In a JSON path: what JSON writes as \uXXXX (non-ASCII, HTML-sensitive and control characters) or \\ takes up to 12
+    // once the driver doubles its backslash and the URL encodes it; letters, digits, space and -_. 1.
+    private static int KeyCharacter(char c) =>
+        char.IsAsciiLetterOrDigit(c) || c is ' ' or '-' or '_' or '.' ? 1 : 12;
+
+    // 2026-12-03 00:00:00.0000000 with its space and colons encoded, rounded up.
+    private const int MaxTimeLength = 40;
+
+    private static string Escaped(string text) =>
+        text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal).Replace("\t", "\\t", StringComparison.Ordinal);
+
+    private static int Encoded(string text) => HttpUtility.UrlEncode(text).Length;
 
     public string TimeBound(string placeholder, DateTimeOffset value) => Bound(placeholder, value);
 
@@ -75,6 +201,9 @@ public sealed class ClickHouseDialect : ISqlDialect
         return $"arrayMap({lambda} -> {body(read)}, {string.Join(", ", arrays.Select(a => $"[{a}]"))})[1]";
     }
 
+    public string Let(string value, string name, Func<string, string> body) =>
+        SqlText.IsSimple(value) ? body(value) : $"arrayMap({name} -> {body(name)}, [{value}])[1]";
+
     public string MapValue(string column, string key) => $"if(mapContains({column}, {key}), {column}[{key}], NULL)";
 
     // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's (but not an Overflowed number's).
@@ -97,9 +226,9 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 
     // extract takes the first capturing group, or the whole match without one (RegexPattern adds no group); it gives ''
-    // when nothing matches, so whether it matches is tested first.
-    public string Extract(string expression, string pattern, int groups) =>
-        $"if(match({expression}, {pattern}), extract({expression}, {pattern}), NULL)";
+    // when nothing matches, so whether it matches is tested first, on the text read once.
+    public string Extract(string expression, string pattern, int groups, string name) =>
+        Let(expression, name, text => $"if(match({text}, {pattern}), extract({text}, {pattern}), NULL)");
 
     // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
     // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.
@@ -128,9 +257,11 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Double(string expression) => $"toFloat64({expression})";
 
-    // toNullable: over no rows, -If gives NULL only for a Nullable value (else the type's default, such as '').
-    public string FirstValue(string value, string order, bool last) =>
-        $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)";
+    // toNullable: over no rows, -If gives NULL only for a Nullable value (else the type's default, such as ''). An
+    // expression is read once, as an alias the condition uses.
+    public string FirstValue(string value, string order, bool last, string name) => SqlText.IsSimple(value)
+        ? $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)"
+        : $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}) AS {name}, {order}, {name} IS NOT NULL)";
 
     // lagInFrame reads within the frame, so the frame is the partition up to this row.
     public string Previous(string expression, string partition, string order) =>

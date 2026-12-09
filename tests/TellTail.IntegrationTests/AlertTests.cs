@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Data;
+using TellTail.Data.Signals;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -239,6 +240,62 @@ public sealed class AlertTests : IAsyncLifetime
 
         var id = await Create(Rule(signals: [signal.Id, signal.Id]));
         Assert.Equal([signal.Id], (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("signalIds").EnumerateArray().Select(s => s.GetInt32()));
+
+        // Signals too large to run with the query (#206) are refused saying what to do, rather than failing every evaluation.
+        var large = new List<int>();
+        for (var n = 1; n <= 10; n++)
+        {
+            large.Add((await SignalTests.CreateAsync(_client, $"Large {n}", SignalFilterTests.UpToTheLimit(i => $"s{n}_{i} = {i}", Signal.MaxFilterLength))).Id);
+        }
+
+        var tooLarge = await _client.PostAsJsonAsync("/api/alerts", Rule(signals: [.. large]), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, tooLarge.StatusCode);
+        Assert.Contains("Select fewer signals", (await tooLarge.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("signalIds")[0].GetString());
+        Assert.Equal(HttpStatusCode.Created, (await _client.PostAsJsonAsync("/api/alerts", Rule(signals: [.. large[..2]]), Ct)).StatusCode);
+    }
+
+    /// <summary>
+    /// A rule whose signals are edited past the size cap after it was saved (#206): each evaluation fails saying what to
+    /// do (on the rule and once in its history), and the rule can't be saved again until they are trimmed.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_whose_signals_grew_past_the_size_cap_fails_saying_so_until_they_are_trimmed()
+    {
+        var signals = new List<Server.SignalEndpoints.SignalDto>();
+        for (var n = 1; n <= 3; n++)
+        {
+            signals.Add(await SignalTests.CreateAsync(_client, $"Small {n}", "@Service = 'api'"));
+        }
+
+        var id = await Create(Rule(signals: [.. signals.Select(s => s.Id)]));
+        await Errors(4, T0.AddSeconds(-10));
+
+        // Each edit is allowed (a signal is checked on its own); together they are now past the cap.
+        var dense = SignalFilterTests.UpToTheLimit(_ => "a[*][?].b[*][?]=1", Signal.MaxFilterLength);
+        foreach (var signal in signals)
+        {
+            var edited = await _client.PutAsJsonAsync($"/api/signals/{signal.Id}", new { title = signal.Title, filter = dense }, Ct);
+            Assert.Equal(HttpStatusCode.OK, edited.StatusCode);
+        }
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        var state = await State(id);
+        Assert.Equal("ok", state.GetProperty("status").GetString());
+        var lastError = state.GetProperty("lastError").GetString();
+        Assert.StartsWith("The selected signals and the query are too large to run together: ", lastError, StringComparison.Ordinal);
+        Assert.EndsWith("Select fewer signals, or shorten their filters or the query.", lastError, StringComparison.Ordinal);
+        var history = await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct);
+        var entry = Assert.Single(history.EnumerateArray());
+        Assert.Equal(("error", lastError), (entry.GetProperty("kind").GetString(), entry.GetProperty("detail").GetString()));
+
+        // Saving it again, for any change, is refused until the signals are trimmed; then it evaluates again.
+        var resaved = await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(threshold: 2, signals: [.. signals.Select(s => s.Id)]), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, resaved.StatusCode);
+        Assert.Equal(lastError, (await resaved.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("signalIds")[0].GetString());
+        Assert.Equal(HttpStatusCode.OK, (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(threshold: 2, signals: [signals[0].Id]), Ct)).StatusCode);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
+        Assert.Equal(JsonValueKind.Null, (await State(id)).GetProperty("lastError").ValueKind);
     }
 
     [Fact]

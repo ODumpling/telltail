@@ -29,7 +29,8 @@ internal static class ClickHouseQueryLog
 
     /// <summary>
     /// Writes the server-side time of the event searches (<c>SELECT ... FROM events WHERE ...</c>) run on
-    /// <paramref name="data"/> since <paramref name="since"/>: query_duration_ms, the SQL's length, the ProfileEvents
+    /// <paramref name="data"/> since <paramref name="since"/>: query_duration_ms, the SQL's length (as logged: see
+    /// <c>ReadAsync</c>), the ProfileEvents
     /// that ClickHouse counted and how much of the duration the pipeline ran (the rest being parsing, analysis and
     /// planning). A failure to read them is reported, not thrown.
     /// </summary>
@@ -192,46 +193,60 @@ internal static class ClickHouseQueryLog
           AND query LIKE {like:String} AND query NOT LIKE '%system.query_log%' AND query NOT LIKE '%processors_profile_log%'
         """;
 
-    // Of each query matching like that finished or failed since since: query_duration_ms, the SQL's length, memory, the
-    // ProfileEvents above and, from system.processors_profile_log (log_processors_profiles is on by default), how long
-    // the pipeline ran (its longest-lived processor, so what is left of the duration went to parsing, analysis and
-    // planning), the processors' summed busy time and the three busiest; or why they couldn't be read.
+    // Of each query matching like that finished or failed since since: query_duration_ms, the SQL's length (the log keeps
+    // at most log_queries_cut_to_length of it, said cut when within 1 KiB of that, as it cuts a little short: a whole
+    // query that close is said cut too), memory, the ProfileEvents above and, from system.processors_profile_log
+    // (log_processors_profiles is on by default), how long the pipeline ran (its longest-lived processor, so what is left
+    // of the duration went to parsing, analysis and planning), the processors' summed busy time and the three busiest; or
+    // why they couldn't be read. Read again for up to 10 seconds while there are none, since ClickHouse may answer a
+    // query before it queues its log row.
     private static async Task<string> ReadAsync(Dataset data, long since, string like, CancellationToken cancellationToken)
     {
         try
         {
             using var client = Client(data);
-            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
             var parameters = new ClickHouseParameterCollection();
             parameters.AddParameter("since", since);
             parameters.AddParameter("like", like);
             var rows = new List<(string Id, long Duration, string Line)>();
-            using (var reader = await client.ExecuteReaderAsync(
-                $$"""
-                SELECT query_id, query_duration_ms, type = 'QueryFinish', length(query), memory_usage,
-                       arrayStringConcat(arrayMap((k, v) -> concat(k, '=', toString(v)), mapKeys(e), mapValues(e)), ', ')
-                FROM (
-                    SELECT query_id, query_duration_ms, type, query, memory_usage, event_time_microseconds,
-                           mapFilter((k, v) -> v > 0 AND has({{Events}}, k), ProfileEvents) AS e
-                    {{Matching}}
-                )
-                ORDER BY event_time_microseconds
-                """,
-                parameters, null, cancellationToken))
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (rows.Count == 0)
             {
-                while (await reader.ReadAsync(cancellationToken))
+                await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
+                using (var reader = await client.ExecuteReaderAsync(
+                    $$"""
+                    SELECT query_id, query_duration_ms, type = 'QueryFinish', length(query), memory_usage,
+                           arrayStringConcat(arrayMap((k, v) -> concat(k, '=', toString(v)), mapKeys(e), mapValues(e)), ', '),
+                           length(query) >= getSetting('log_queries_cut_to_length') - 1024
+                    FROM (
+                        SELECT query_id, query_duration_ms, type, query, memory_usage, event_time_microseconds,
+                               mapFilter((k, v) -> v > 0 AND has({{Events}}, k), ProfileEvents) AS e
+                        {{Matching}}
+                    )
+                    ORDER BY event_time_microseconds
+                    """,
+                    parameters, null, cancellationToken))
                 {
-                    var duration = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
-                    rows.Add((reader.GetString(0), duration,
-                        $"{(Convert.ToInt32(reader.GetValue(2), CultureInfo.InvariantCulture) == 1 ? "" : "failed after ")}{duration} ms, "
-                        + $"SQL {Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture) / 1024} KiB, "
-                        + $"memory {Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture) / (1024 * 1024)} MiB | {reader.GetString(5)}"));
+                    while (await reader.ReadAsync(cancellationToken))
+                    {
+                        var duration = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+                        var cut = Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture) == 1;
+                        rows.Add((reader.GetString(0), duration,
+                            $"{(Convert.ToInt32(reader.GetValue(2), CultureInfo.InvariantCulture) == 1 ? "" : "failed after ")}{duration} ms, "
+                            + $"SQL {(cut ? "over " : "")}{Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture) / 1024} KiB{(cut ? " (the log keeps no more)" : "")}, "
+                            + $"memory {Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture) / (1024 * 1024)} MiB | {reader.GetString(5)}"));
+                    }
                 }
-            }
 
-            if (rows.Count == 0)
-            {
-                return "no query found in system.query_log";
+                if (rows.Count == 0)
+                {
+                    if (waited.Elapsed >= TimeSpan.FromSeconds(10))
+                    {
+                        return "no query found in system.query_log";
+                    }
+
+                    await Task.Delay(200, cancellationToken);
+                }
             }
 
             var pipelines = await ReadPipelinesAsync(client, parameters, cancellationToken);

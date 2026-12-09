@@ -325,7 +325,8 @@ public static class EventEndpoints
     /// <summary>
     /// The TQL <c>filter</c> ANDed with the combined saved <c>signals</c> (ids, <c>1,4</c>), or the 400 to return: malformed
     /// signal ids, then an invalid filter (with <c>position</c>/<c>length</c>) whatever the range (live mode relies on
-    /// it), then a range wider than <c>Query:MaxRange</c>, then signals that can't be combined.
+    /// it), then a range wider than <c>Query:MaxRange</c>, then signals that can't be combined, or are too large to run
+    /// with the filter (<see cref="QueryLimits.SignalsTooLarge"/>).
     /// </summary>
     internal static async Task<(Predicate? Filter, IResult? Error)> ResolveFilterAsync(
         string? filter, string? signals, DateTimeOffset? from, DateTimeOffset? to, SignalService signalService,
@@ -358,9 +359,9 @@ public static class EventEndpoints
             return (null, tooWide);
         }
 
-        var (combined, signalError) = await signalService.CombineAsync(signalIds, predicate, computed, cancellationToken);
-        return signalError is null
-            ? (combined, null)
+        var (combined, signalError, tooLarge) = await signalService.CombineAsync(signalIds, predicate, computed, cancellationToken: cancellationToken);
+        return signalError is null ? (combined, null)
+            : tooLarge ? (null, QueryLimits.SignalsTooLarge(signalError))
             : (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] }));
     }
 

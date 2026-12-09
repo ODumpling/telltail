@@ -31,7 +31,10 @@ public sealed record AnomalyQuery(AggregateQuery? Events, MetricQuery? Metric)
     /// An alert query (<see cref="AlertQuery.Validate"/>) narrowed by <paramref name="signals"/> as they are now.
     /// </summary>
     /// <exception cref="TqlException">The query is invalid.</exception>
-    /// <exception cref="InvalidOperationException">The signals can't be combined, or narrow a metric query.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The signals can't be combined (<see cref="SignalsTooLargeException"/>: they are too large to run with the query), or
+    /// narrow a metric query.
+    /// </exception>
     public static AnomalyQuery Resolve(string text, IReadOnlyCollection<Signal> signals, ComputedFields computed)
     {
         if (AlertQuery.IsMetric(text))
@@ -42,8 +45,7 @@ public sealed record AnomalyQuery(AggregateQuery? Events, MetricQuery? Metric)
         var query = AlertQuery.Parse(text, computed);
         if (signals.Count > 0)
         {
-            var (where, error) = SignalFilter.Combine(signals, query.Where, computed);
-            query = error is null ? query with { Where = where } : throw new InvalidOperationException(error);
+            query = SignalFilter.NarrowOrThrow(signals, query, computed);
         }
 
         return new(query, null);

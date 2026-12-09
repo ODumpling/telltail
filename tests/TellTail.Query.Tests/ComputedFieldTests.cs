@@ -296,9 +296,10 @@ public sealed class ComputedFieldTests
         },
         {
             "$user in ['a', 'b']",
-            "(coalesce(if(match(message, {tql0:String}), extract(message, {tql0:String}), NULL) = {tql1:String}, false) OR "
-            + "coalesce(if(match(message, {tql2:String}), extract(message, {tql2:String}), NULL) = {tql3:String}, false))",
-            [@"(?-s)\b\B|(?:user=(\w+))", "a", @"(?-s)\b\B|(?:user=(\w+))", "b"]
+            // The extract written once for both values (#206).
+            "arrayMap(tql_l1 -> (coalesce(tql_l1 = {tql1:String}, false) OR coalesce(tql_l1 = {tql2:String}, false)), "
+            + "[if(match(message, {tql0:String}), extract(message, {tql0:String}), NULL)])[1]",
+            [@"(?-s)\b\B|(?:user=(\w+))", "a", "b"]
         },
     };
 
@@ -310,6 +311,19 @@ public sealed class ComputedFieldTests
 
         Assert.Equal(sql, result.Sql);
         Assert.Equal(values, result.Parameters.Select(p => p.Value));
+    }
+
+    [Fact]
+    public void A_number_that_may_be_NaN_in_a_list_is_checked_once_for_all_its_values()
+    {
+        // a - b is NaN for inf - inf: NULL instead, checked as the value is bound, not at each comparison (#206).
+        var fields = new ComputedFields([("d", "a - b")]);
+        foreach (ISqlDialect dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            int Checks(string tql) => SqlTranslator.Translate(TqlParser.Parse(tql, computed: fields), dialect).Sql.ToLowerInvariant().Split("isnan(").Length - 1;
+            Assert.Equal(1, Checks("$d = 1"));
+            Assert.Equal(1, Checks("$d in [1, 2, 3]"));
+        }
     }
 
     [Fact]
