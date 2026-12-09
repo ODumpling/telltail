@@ -20,8 +20,9 @@ namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// Event data snapshots of the embedded store: exactly the data acknowledged when one starts while ingest and every kind
-/// of maintenance run, incremental, never listed when incomplete, retention that keeps what kept snapshots need (also
-/// with other stores sharing the destination), checks before reuse and on restore, and archived segments.
+/// of maintenance run, incremental, never listed when incomplete, retention that keeps what kept snapshots need and
+/// deletes only what TellTail wrote, one owner per destination (claims, take-overs and the fences that stop an old
+/// server), checks before reuse and on restore, links, and archived segments.
 /// </summary>
 public sealed class SnapshotStoreTests : IDisposable
 {
@@ -32,11 +33,18 @@ public sealed class SnapshotStoreTests : IDisposable
     private readonly string _restorePath = Directory.CreateTempSubdirectory("telltail-snapshot-restore-").FullName;
     private readonly string _destination = Directory.CreateTempSubdirectory("telltail-snapshot-dest-").FullName;
     private readonly string _scratch = Directory.CreateTempSubdirectory("telltail-snapshot-scratch-").FullName;
+    private readonly List<string> _links = [];
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     public void Dispose()
     {
+        // The links first, not what they point to (a recursive delete can't take a junction).
+        foreach (var link in _links)
+        {
+            Directory.Delete(link);
+        }
+
         foreach (var folder in new[] { _dataPath, _restorePath, _destination, _scratch })
         {
             Directory.Delete(folder, recursive: true);
@@ -387,17 +395,19 @@ public sealed class SnapshotStoreTests : IDisposable
         Assert.Equal(before, await AllKeys(target));
         Assert.False(Directory.Exists(Path.Combine(_dataPath, EventSnapshots.WorkFolder)));
 
-        // What a crash leaves (no manifest names it, partly written files) goes with a later retention pass, once older than
-        // the grace period; nothing snapshots don't write is ever deleted, whatever its name.
+        // What a crash leaves (files its journal records that no manifest names, partly written ones) goes with a later
+        // retention pass, once older than the grace period, and the journal with them; nothing TellTail has no record of
+        // writing is ever deleted, whatever its name.
         string[] leftovers =
         [
             "files/segments/events/2026/12/01/seg-crashed.parquet", "snapshots/20261201-000000-000-aaaaaa/hot/events.parquet",
             "files/segments/events/2026/12/01/seg-partial.parquet.tmp-0123abcd", "manifests/20261201-000000-000-aaaaaa.json.tmp-89abcdef",
+            "telltail-snapshots.json.tmp-0123abcd", "repairs/20261201-000000-000-aaaaaa.json.tmp-0123abcd", "runs/20261201-000000-000-bbbbbb.json.tmp-0123abcd",
         ];
         string[] foreign =
         [
             "files/notes.txt", "files/segments/events/../../escape.parquet.tmp-1", "snapshots/vm-2026-01-01/disk.img", "snapshots/20261201-000000-000-aaaaaa/hot/other.parquet",
-            "runs/20261201-000000-000-aaaaaa.json", "manifests/notes.txt",
+            "runs/notes.txt", "manifests/notes.txt", "files/segments/events/2026/12/01/seg-foreign.parquet", "snapshots/20261201-000000-000-cccccc/hot/events.parquet",
         ];
         foreach (var name in leftovers.Concat(foreign))
         {
@@ -407,6 +417,14 @@ public sealed class SnapshotStoreTests : IDisposable
             File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-2));
         }
 
+        var journal = await Journal(
+            target,
+            "20261201-000000-000-aaaaaa",
+            "files/segments/events/2026/12/01/seg-crashed.parquet",
+            "files/segments/events/2026/12/01/seg-partial.parquet",
+            "snapshots/20261201-000000-000-aaaaaa/hot/events.parquet",
+            "manifests/20261201-000000-000-aaaaaa.json");
+
         var next = await EventSnapshots.CreateAsync(store, target, Now.AddMinutes(2), "test", Ct);
         var fresh = Path.Combine(_destination, "files", "segments", "fresh.parquet.tmp-01234567");
         await File.WriteAllTextAsync(fresh, "being written", Ct);
@@ -414,6 +432,7 @@ public sealed class SnapshotStoreTests : IDisposable
 
         Assert.Equal(leftovers.Length, pruned.FilesDeleted);
         Assert.Equal(0, pruned.SnapshotsDeleted);
+        Assert.False(File.Exists(Path.Combine(_destination, journal)), "Its journal goes once what it records is gone.");
         Assert.True(File.Exists(fresh), "A file written in the last hour is kept (a defense in depth: one store writes here, one thing at a time).");
         File.Delete(fresh);
         var kept = await EventSnapshots.ListAsync(target, Ct);
@@ -492,7 +511,7 @@ public sealed class SnapshotStoreTests : IDisposable
         var aSnap = await EventSnapshots.CreateAsync(a, dest, Now, "test", Ct);
         Assert.Equal(a.SnapshotStoreId, (await EventSnapshots.ReadOwnerAsync(dest, Ct))!.StoreId);
 
-        // An old leftover with B's segment's path (from before), and one that sorts first: A's retention deletes them, and
+        // An old leftover with B's segment's path (A's crashed run wrote it), and one that sorts first: A's retention deletes them, and
         // B's snapshot, tried in the middle of that, is refused before it writes anything, so it can't publish a snapshot
         // naming a file A's retention then deletes.
         var orphan = Path.Combine(_destination, "files", bSegment.Path);
@@ -513,7 +532,8 @@ public sealed class SnapshotStoreTests : IDisposable
                 }
             },
         };
-        var keysBefore = await AllKeys(dest);
+        var journal = await Journal(dest, "20261201-000000-000-aaaaaa", "files/segments/0-first.parquet", "files/" + bSegment.Path);
+        var keysBefore = (await AllKeys(dest)).Except([journal]).ToList();
         var pruned = await EventSnapshots.PruneAsync(a, hook, new SnapshotRetention { Retain = 7, Now = Now }, Ct);
 
         Assert.Equal(SnapshotError.NotOwner, refused!.Error);
@@ -539,7 +559,11 @@ public sealed class SnapshotStoreTests : IDisposable
     {
         var bucket = new FakeSegmentArchive();
         ISnapshotTarget dest = objectStorage ? new ObjectStorageSnapshotTarget(bucket, "backups", "") : new DirectorySnapshotTarget(_destination);
-        string[] foreign = ["snapshots/vm-2026-01-01/disk.img", "files/segments/report.pdf", "files/segments/a/b.parquet.bak", "manifests/readme.txt", "notes.txt"];
+        string[] foreign =
+        [
+            "snapshots/vm-2026-01-01/disk.img", "files/segments/report.pdf", "files/segments/a/b.parquet.bak", "manifests/readme.txt", "notes.txt",
+            "files/segments/import/customer.parquet", "snapshots/20260101-000000-000-abcdef/hot/events.parquet",
+        ];
         var source = Path.Combine(_scratch, "foreign.bin");
         await File.WriteAllTextAsync(source, "precious", Ct);
         foreach (var key in foreign)
@@ -564,10 +588,13 @@ public sealed class SnapshotStoreTests : IDisposable
 
         using var store = DuckDbEventStore.Open(_dataPath);
         await Seal(store, Now.AddDays(-1), "a", 3);
-        var refused = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.CreateAsync(store, dest, Now, "test", Ct));
+        var deletes = new ConcurrentQueue<string>();
+        var refused = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.CreateAsync(
+            store, new HookTarget(dest) { BeforeDelete = key => { deletes.Enqueue(key); return Task.CompletedTask; } }, Now, "test", Ct));
         Assert.Equal(SnapshotError.NotOwner, refused.Error);
         Assert.Contains("isn't empty", refused.Message, StringComparison.Ordinal);
         Assert.Equal(foreign.Order(StringComparer.Ordinal), await AllKeys(dest));
+        Assert.Empty(deletes);
 
         // Taken over on purpose: snapshots go there, and retention deletes only what snapshots wrote.
         Assert.Null(await EventSnapshots.TakeOverAsync(store, dest, Now, "test", Ct));
@@ -582,6 +609,10 @@ public sealed class SnapshotStoreTests : IDisposable
         var left = await AllKeys(dest);
         Assert.All(foreign, key => Assert.Contains(key, left));
         Assert.DoesNotContain(first.Id, (await EventSnapshots.ListAsync(dest, Ct)).Snapshots.Select(s => s.Id));
+
+        // Checking says which files nothing accounts for (those under files/ and snapshots/).
+        var check = await EventSnapshots.VerifyAsync(dest, new SnapshotVerifyOptions(), Ct);
+        Assert.Equal(foreign.Where(k => k.StartsWith("files/", StringComparison.Ordinal) || k.StartsWith("snapshots/", StringComparison.Ordinal)).Order(StringComparer.Ordinal), check.Unknown);
     }
 
     [Fact]
@@ -632,17 +663,22 @@ public sealed class SnapshotStoreTests : IDisposable
 
         // Both find it empty before either writes the owner file: the second write of it (a conditional one) loses.
         var bothChecked = new Barrier(2);
-        var gated = new Func<DuckDbEventStore, HookTarget>(store => new HookTarget(dest)
+        var gated = new Func<DuckDbEventStore, HookTarget>(store =>
         {
-            BeforePut = key =>
+            var first = 1;
+            return new HookTarget(dest)
             {
-                if (key == EventSnapshots.OwnerKey)
+                BeforePut = key =>
                 {
-                    bothChecked.SignalAndWait(TimeSpan.FromSeconds(30), CancellationToken.None);
-                }
+                    // The first write of the owner file (the winner writes it again, to check the second is refused).
+                    if (key == EventSnapshots.OwnerKey && Interlocked.Exchange(ref first, 0) == 1)
+                    {
+                        bothChecked.SignalAndWait(TimeSpan.FromSeconds(30), CancellationToken.None);
+                    }
 
-                return Task.CompletedTask;
-            },
+                    return Task.CompletedTask;
+                },
+            };
         });
         async Task<(DuckDbEventStore Store, SnapshotManifest? Manifest, SnapshotException? Error)> Take(DuckDbEventStore store)
         {
@@ -669,6 +705,295 @@ public sealed class SnapshotStoreTests : IDisposable
         Assert.Equal(winner.Store.SnapshotStoreId, (await EventSnapshots.ReadOwnerAsync(dest, Ct))!.StoreId);
         Assert.Equal([winner.Manifest!.Id], (await EventSnapshots.ListAsync(dest, Ct)).Snapshots.Select(s => s.Id));
     }
+
+    [Fact]
+    public async Task Two_stores_on_a_service_that_ignores_conditional_writes_are_both_refused()
+    {
+        // The service lets each server's conditional write of the owner file through, the second over the first: each
+        // would read back its own (the other's came first), and both would take snapshots there.
+        var bucket = new FakeSegmentArchive { Conditions = ConditionalWrites.Ignored };
+        var dest = new ObjectStorageSnapshotTarget(bucket, "backups", "snaps");
+        using var a = DuckDbEventStore.Open(_dataPath);
+        using var b = DuckDbEventStore.Open(Path.Combine(_scratch, "b"));
+        await Seal(a, Now.AddDays(-1), "a", 2);
+        await Seal(b, Now.AddDays(-1), "b", 2);
+        var bothChecked = new Barrier(2);
+        HookTarget Gated()
+        {
+            var first = 1;
+            return new HookTarget(dest)
+            {
+                BeforePut = key =>
+                {
+                    if (key == EventSnapshots.OwnerKey && Interlocked.Exchange(ref first, 0) == 1)
+                    {
+                        bothChecked.SignalAndWait(TimeSpan.FromSeconds(30), CancellationToken.None);
+                    }
+
+                    return Task.CompletedTask;
+                },
+            };
+        }
+
+        async Task<SnapshotException> Refused(DuckDbEventStore store, HookTarget target) =>
+            await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.CreateAsync(store, target, Now, "test", CancellationToken.None));
+
+        var runs = new[] { (a, Gated()), (b, Gated()) }.Select(r => Task.Run(() => Refused(r.Item1, r.Item2), Ct)).ToList();
+        foreach (var run in runs)
+        {
+            Assert.Equal(SnapshotError.Unsupported, (await run).Error);
+        }
+
+        Assert.Empty((await EventSnapshots.ListAsync(dest, Ct)).Snapshots);
+        Assert.DoesNotContain(bucket.Objects.Keys, k => k.StartsWith("snaps/" + EventSnapshots.FilesPrefix, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(ConditionalWrites.Ignored)]
+    [InlineData(ConditionalWrites.Refused)]
+    public async Task A_service_without_working_conditional_writes_is_refused_with_a_clear_error(ConditionalWrites conditions)
+    {
+        var bucket = new FakeSegmentArchive { Conditions = conditions };
+        var dest = new ObjectStorageSnapshotTarget(bucket, "backups", "snaps");
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-1), "a", 2);
+
+        var error = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.CreateAsync(store, dest, Now, "test", Ct));
+
+        Assert.Equal(SnapshotError.Unsupported, error.Error);
+        Assert.Contains("conditional writes", error.Message, StringComparison.Ordinal);
+        Assert.Empty(bucket.Objects);
+    }
+
+    [Fact]
+    public async Task A_take_over_stops_the_old_servers_snapshot_before_it_publishes_and_its_files_go_later()
+    {
+        var dest = new DirectorySnapshotTarget(_destination);
+        using var old = DuckDbEventStore.Open(_dataPath);
+        await Seal(old, Now.AddDays(-2), "a", 3);
+        var first = await EventSnapshots.CreateAsync(old, dest, Now, "test", Ct);
+        var segment = await Seal(old, Now.AddDays(-1), "a", 3);
+
+        var uploading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var paused = new HookTarget(dest)
+        {
+            BeforePut = async key =>
+            {
+                if (key.StartsWith(EventSnapshots.FilesPrefix, StringComparison.Ordinal))
+                {
+                    uploading.TrySetResult();
+                    await release.Task;
+                }
+            },
+        };
+        var running = EventSnapshots.CreateAsync(old, paused, Now.AddMinutes(1), "test", Ct);
+        await uploading.Task.WaitAsync(Ct);
+
+        // The old server is restored elsewhere, and the new one takes the destination over while it uploads.
+        await EventSnapshots.RestoreAsync(dest, first.Id, _restorePath, null, Ct);
+        using var successor = DuckDbEventStore.Open(_restorePath);
+        Assert.Equal(old.SnapshotStoreId, (await EventSnapshots.TakeOverAsync(successor, dest, Now.AddMinutes(1), "test", Ct))!.StoreId);
+        release.SetResult();
+
+        var stopped = await Assert.ThrowsAsync<SnapshotException>(() => running);
+        Assert.Equal(SnapshotError.NotOwner, stopped.Error);
+        Assert.Contains(successor.SnapshotStoreId, stopped.Message, StringComparison.Ordinal);
+        Assert.Equal([first.Id], (await EventSnapshots.ListAsync(dest, Ct)).Snapshots.Select(s => s.Id));
+        Assert.Equal(successor.SnapshotStoreId, (await EventSnapshots.ReadOwnerAsync(dest, Ct))!.StoreId);
+
+        // It deleted nothing (no longer its destination). What it uploaded, its journal records: the new owner's retention
+        // deletes it, though not in the first hour after the take-over (another step of the old server may be finishing).
+        var uploaded = EventSnapshots.FilesPrefix + segment.Path;
+        Assert.Contains(uploaded, await FileKeys(dest));
+        var draining = await EventSnapshots.PruneAsync(successor, dest, new SnapshotRetention { Retain = 7, Now = Now.AddMinutes(2) }, Ct);
+        Assert.True(draining.Draining);
+        Assert.Equal(0, draining.FilesDeleted);
+        Assert.Contains(uploaded, await FileKeys(dest));
+        var later = await EventSnapshots.PruneAsync(
+            successor, dest, new SnapshotRetention { Retain = 7, Now = Now.AddMinutes(2), Clock = new ShiftedClock(TimeSpan.FromHours(2)) }, Ct);
+        Assert.False(later.Draining);
+        Assert.DoesNotContain(uploaded, await FileKeys(dest));
+        await EventSnapshots.RestoreAsync(dest, first.Id, Path.Combine(_scratch, "again"), null, Ct);
+    }
+
+    [Fact]
+    public async Task A_take_over_stops_the_old_servers_retention_before_its_next_delete()
+    {
+        var dest = new DirectorySnapshotTarget(_destination);
+        using var old = DuckDbEventStore.Open(_dataPath);
+        await Seal(old, Now.AddDays(-3), "a", 3);
+        await Seal(old, Now.AddDays(-2), "a", 3);
+        var first = await EventSnapshots.CreateAsync(old, dest, Now, "test", Ct);
+        await old.CompactAsync(RetentionPolicy.KeepForever, Now, 1_000_000, Ct);
+        var second = await EventSnapshots.CreateAsync(old, dest, Now.AddMinutes(1), "test", Ct);
+        var before = await AllKeys(dest);
+
+        // The old server's retention (keeping one: it would delete the first snapshot and the files only it names) has
+        // listed the destination when the new server takes it over.
+        var listed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var paused = new HookTarget(dest)
+        {
+            AfterList = async prefix =>
+            {
+                if (prefix == EventSnapshots.ManifestsPrefix && listed.TrySetResult())
+                {
+                    await release.Task;
+                }
+            },
+        };
+        var pruning = Prune(old, paused, 1, Now.AddMinutes(1), second.Id);
+        await listed.Task.WaitAsync(Ct);
+        await EventSnapshots.RestoreAsync(dest, second.Id, _restorePath, null, Ct);
+        using var successor = DuckDbEventStore.Open(_restorePath);
+        await EventSnapshots.TakeOverAsync(successor, dest, Now.AddMinutes(2), "test", Ct);
+        release.SetResult();
+
+        var stopped = await Assert.ThrowsAsync<SnapshotException>(() => pruning);
+        Assert.Equal(SnapshotError.NotOwner, stopped.Error);
+        Assert.Equal(before, await AllKeys(dest));
+        Assert.Equal([second.Id, first.Id], (await EventSnapshots.ListAsync(dest, Ct)).Snapshots.Select(s => s.Id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_volume_root_or_a_consoles_folder_marker_counts_as_empty(bool objectStorage)
+    {
+        ISnapshotTarget dest;
+        if (objectStorage)
+        {
+            var bucket = new FakeSegmentArchive();
+            bucket.Objects["snaps/"] = [];
+            dest = new ObjectStorageSnapshotTarget(bucket, "backups", "snaps");
+        }
+        else
+        {
+            foreach (var entry in new[] { "lost+found", "System Volume Information", "$RECYCLE.BIN", ".snapshot", "#recycle" })
+            {
+                Directory.CreateDirectory(Path.Combine(_destination, entry));
+            }
+
+            dest = new DirectorySnapshotTarget(_destination);
+        }
+
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-1), "a", 2);
+        var taken = await EventSnapshots.CreateAsync(store, dest, Now, "test", Ct);
+        Assert.Equal([taken.Id], (await EventSnapshots.ListAsync(dest, Ct)).Snapshots.Select(s => s.Id));
+
+        // Anything more is still in use.
+        var other = new FakeSegmentArchive();
+        other.Objects["snaps/"] = [];
+        other.Objects["snaps/report.pdf"] = [1];
+        var refused = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.CreateAsync(store, new ObjectStorageSnapshotTarget(other, "backups", "snaps"), Now, "test", Ct));
+        Assert.Equal(SnapshotError.NotOwner, refused.Error);
+    }
+
+    [Fact]
+    public async Task Only_well_formed_repair_reports_naming_snapshot_files_are_acted_on()
+    {
+        var dest = new DirectorySnapshotTarget(_destination);
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-1), "a", 2);
+        await EventSnapshots.CreateAsync(store, dest, Now, "test", Ct);
+        var repairs = Path.Combine(_destination, "repairs");
+        Directory.CreateDirectory(repairs);
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+        // 50,000 paths no snapshot names: nothing to check or report, and the report is used up.
+        await File.WriteAllTextAsync(
+            Path.Combine(repairs, "20261203-000000-000-aaaaaa.json"),
+            JsonSerializer.Serialize(new SnapshotRepairReport(Now, [.. Enumerable.Range(0, 50_000).Select(i => $"segments/events/x/seg-{i:D6}.parquet")]), json),
+            Ct);
+
+        // Not reports: left alone.
+        string[] others = ["20261203-000000-000-bbbbbb.json", "20261203-000000-000-cccccc.json", "not a report.json", "20261203-000000-000-dddddd.txt"];
+        await File.WriteAllTextAsync(Path.Combine(repairs, others[0]), "{}", Ct);
+        await File.WriteAllTextAsync(Path.Combine(repairs, others[1]), "null", Ct);
+        await File.WriteAllTextAsync(Path.Combine(repairs, others[2]), JsonSerializer.Serialize(new SnapshotRepairReport(Now, ["segments/x.parquet"]), json), Ct);
+        await File.WriteAllTextAsync(Path.Combine(repairs, others[3]), "{}", Ct);
+
+        var next = await EventSnapshots.CreateAsync(store, dest, Now.AddMinutes(1), "test", Ct);
+
+        Assert.Empty(next.UnrepairedFiles);
+        Assert.Empty(next.RepairedFiles);
+        Assert.Equal(others.Select(o => "repairs/" + o).Order(StringComparer.Ordinal), (await dest.ListAsync(EventSnapshots.RepairsPrefix, Ct)).Select(o => o.Key).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_manifest_with_an_entry_missing_or_impossible_is_never_followed_or_reused()
+    {
+        var dest = new DirectorySnapshotTarget(_destination);
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-1), "a", 2);
+        var first = await EventSnapshots.CreateAsync(store, dest, Now, "test", Ct);
+
+        // A file without its SHA-256: can't be read as a manifest (and checking it doesn't fail).
+        await EditManifest(json =>
+        {
+            var manifest = JsonNode.Parse(json)!;
+            manifest["files"]![0]!.AsObject().Remove("sha256");
+            return manifest.ToJsonString();
+        });
+        var check = await EventSnapshots.VerifyAsync(dest, new SnapshotVerifyOptions(), Ct);
+        Assert.Equal([$"manifests/{first.Id}.json"], check.Unreadable);
+        await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.VerifyAsync(dest, new SnapshotVerifyOptions { Id = first.Id }, Ct));
+
+        // One that isn't a SHA-256: refused like a restore would, and its files aren't reused (they're copied again).
+        await EditManifest(json =>
+        {
+            var manifest = JsonNode.Parse(json)!;
+            manifest["files"]![0]!["sha256"] = "not-a-digest";
+            return manifest.ToJsonString();
+        });
+        check = await EventSnapshots.VerifyAsync(dest, new SnapshotVerifyOptions(), Ct);
+        Assert.Contains(check.Invalid, i => i.StartsWith(first.Id + ":", StringComparison.Ordinal) && i.Contains("SHA-256", StringComparison.Ordinal));
+        var next = await EventSnapshots.CreateAsync(store, dest, Now.AddMinutes(1), "test", Ct);
+        Assert.Equal(next.Files.Count, next.CopiedFiles);
+        await EventSnapshots.RestoreAsync(dest, next.Id, _restorePath, null, Ct);
+    }
+
+    [Fact]
+    public async Task Each_reused_file_is_still_checked_in_turn_after_the_clock_is_set_back()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        for (var i = 0; i < 5; i++)
+        {
+            await Seal(store, Now.AddDays(-2).AddHours(i), "alpha", 2);
+        }
+
+        var dest = new DirectorySnapshotTarget(_destination);
+        var first = await EventSnapshots.CreateAsync(store, dest, new SnapshotCreateOptions { Now = Now, VerifyPercent = 10 }, Ct);
+        var files = first.Files.Count;
+        Assert.Equal(1, EventSnapshots.VerifyCount(files, 10));
+
+        // A week later the clock goes back a day: each snapshot still checks the file checked longest ago.
+        var checkedFiles = new HashSet<string>();
+        for (var i = 0; i < files; i++)
+        {
+            var at = i == 0 ? Now.AddDays(7) : Now.AddDays(6).AddMinutes(i);
+            var taken = await EventSnapshots.CreateAsync(store, dest, new SnapshotCreateOptions { Now = at, VerifyPercent = 10 }, Ct);
+            Assert.Equal(1, taken.VerifiedFiles);
+            checkedFiles.Add(Assert.Single(taken.Files, f => f.VerifiedIn == taken.Sequence).Path);
+            Assert.Equal(taken.Id, (await EventSnapshots.ListAsync(dest, Ct)).Snapshots[0].Id);
+        }
+
+        Assert.Equal(first.Files.Select(f => f.Path).Order(StringComparer.Ordinal), checkedFiles.Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(100, 7, 7)]
+    [InlineData(10, 10, 1)]
+    [InlineData(14, 10, 2)]
+    [InlineData(1, 10, 1)]
+    [InlineData(0, 10, 0)]
+    [InlineData(3, 100, 3)]
+    [InlineData(3, 250, 3)]
+    [InlineData(5, 0, 0)]
+    public void The_share_of_files_checked_is_rounded_up_in_whole_numbers(int files, int percent, int expected) =>
+        Assert.Equal(expected, EventSnapshots.VerifyCount(files, percent));
 
     [Fact]
     public async Task Retention_and_a_take_over_wait_for_a_snapshot_in_progress()
@@ -1113,52 +1438,54 @@ public sealed class SnapshotStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task A_restore_never_writes_through_a_link_in_the_data_folder()
+    public async Task A_restore_never_opens_or_writes_into_a_data_folder_holding_a_link()
     {
         await TakeOne();
+
+        // Segments of another store (or anything else) behind a link where the restored store's segments would go: opening
+        // the store deletes files it doesn't know of, so the restore refuses before it opens it.
         var elsewhere = Path.Combine(_scratch, "elsewhere");
-        Directory.CreateDirectory(elsewhere);
-        Directory.CreateDirectory(_restorePath);
-        try
-        {
-            Directory.CreateSymbolicLink(Path.Combine(_restorePath, "segments"), elsewhere);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Assert.Skip($"Can't make a symbolic link here ({ex.Message}).");
-        }
+        var precious = Path.Combine(elsewhere, "2026", "12", "01", "seg-other.parquet");
+        Directory.CreateDirectory(Path.GetDirectoryName(precious)!);
+        await File.WriteAllTextAsync(precious, "another store's", Ct);
+        Directory.CreateDirectory(Path.Combine(_restorePath, "segments"));
+        Link(Path.Combine(_restorePath, "segments", "events"), elsewhere);
 
         var error = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.RestoreAsync(new DirectorySnapshotTarget(_destination), null, _restorePath, null, Ct));
 
         Assert.Equal(SnapshotError.UnsafePath, error.Error);
-        Assert.Empty(Directory.EnumerateFiles(elsewhere, "*", SearchOption.AllDirectories));
+        Assert.Contains("link", error.Message, StringComparison.Ordinal);
+        Assert.True(File.Exists(precious));
+        Assert.Equal([precious], Directory.EnumerateFiles(elsewhere, "*", SearchOption.AllDirectories));
+        Assert.Equal([Path.Combine(_restorePath, "segments")], Directory.EnumerateFileSystemEntries(_restorePath));
     }
 
     [Fact]
-    public async Task The_store_never_deletes_a_retired_file_through_a_link()
+    public async Task A_store_whose_segments_are_on_another_disk_through_a_link_deletes_the_files_it_retires()
     {
-        var elsewhere = Path.Combine(_scratch, "elsewhere");
-        Directory.CreateDirectory(Path.Combine(elsewhere, "day"));
-        var precious = Path.Combine(elsewhere, "day", "seg-1.parquet");
-        await File.WriteAllTextAsync(precious, "not the store's", Ct);
+        // The data folder's segments folder linked to another volume: a store works there as anywhere.
+        var disk = Path.Combine(_scratch, "disk2");
+        Directory.CreateDirectory(disk);
         var data = Path.Combine(_scratch, "data");
-        Directory.CreateDirectory(Path.Combine(data, "segments"));
-        try
-        {
-            Directory.CreateSymbolicLink(Path.Combine(data, "segments", "events"), elsewhere);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Assert.Skip($"Can't make a symbolic link here ({ex.Message}).");
-        }
+        Directory.CreateDirectory(data);
+        Link(Path.Combine(data, "segments"), disk);
+        using var store = DuckDbEventStore.Open(data);
+        var a = await Seal(store, Now.AddDays(-1).AddHours(1), "alpha", 3);
+        var b = await Seal(store, Now.AddDays(-1).AddHours(2), "alpha", 3);
+        Assert.True(File.Exists(Path.Combine(disk, Path.GetRelativePath("segments", a.Path))));
 
-        var own = Path.Combine(data, "segments", "own.parquet");
-        await File.WriteAllTextAsync(own, "the store's", Ct);
+        Assert.Equal(2, (await store.CompactAsync(RetentionPolicy.KeepForever, Now, 1_000_000, Ct)).SegmentsMerged);
+
+        Assert.False(File.Exists(Path.Combine(disk, Path.GetRelativePath("segments", a.Path))));
+        Assert.False(File.Exists(Path.Combine(disk, Path.GetRelativePath("segments", b.Path))));
+        Assert.Equal(6, (await SearchAll(store)).Count);
+
+        // Only files inside the data folder, by path.
+        var outside = Path.Combine(_scratch, "outside.parquet");
+        await File.WriteAllTextAsync(outside, "not the store's", Ct);
         var reaper = new SegmentFileReaper(data);
-        reaper.Retire(["segments/events/day/seg-1.parquet", "segments/own.parquet", "../outside.parquet"]);
-
-        Assert.True(File.Exists(precious));
-        Assert.False(File.Exists(own));
+        reaper.Retire(["../outside.parquet"]);
+        Assert.True(File.Exists(outside));
         Assert.Equal(0, reaper.PendingCount);
     }
 
@@ -1342,6 +1669,21 @@ public sealed class SnapshotStoreTests : IDisposable
     private static Task<SnapshotPruneResult> Prune(DuckDbEventStore store, ISnapshotTarget target, int retain, DateTimeOffset now, string keep) =>
         EventSnapshots.PruneAsync(store, target, new SnapshotRetention { Retain = retain, Now = now, Keep = keep, Grace = TimeSpan.Zero }, Ct);
 
+    /// <summary>Writes a journal recording <paramref name="keys"/> (as a run that crashed would leave), long enough ago.</summary>
+    private async Task<string> Journal(ISnapshotTarget target, string id, params string[] keys)
+    {
+        var key = EventSnapshots.RunsPrefix + id + ".json";
+        var path = Path.Combine(_scratch, "journal-" + id + ".json");
+        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new SnapshotJournal(id, Now, "a-store", keys), new JsonSerializerOptions(JsonSerializerDefaults.Web)), Ct);
+        await target.PutAsync(key, path, null, Ct);
+        if (target is DirectorySnapshotTarget)
+        {
+            File.SetLastWriteTimeUtc(Path.Combine(_destination, key), DateTime.UtcNow.AddHours(-2));
+        }
+
+        return key;
+    }
+
     private async Task TakeOne()
     {
         using var store = DuckDbEventStore.Open(_dataPath);
@@ -1363,6 +1705,37 @@ public sealed class SnapshotStoreTests : IDisposable
         bytes[bytes.Length / 2] ^= 0xFF;
         await File.WriteAllBytesAsync(path, bytes, Ct);
         File.SetLastWriteTimeUtc(path, written);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="link"/> a link to the folder <paramref name="target"/>: a symbolic link, or on Windows without
+    /// the privilege, a junction (which needs none). Skips the test where neither can be made.
+    /// </summary>
+    private void Link(string link, string target)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(link, target);
+            _links.Add(link);
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Skip($"Can't make a symbolic link here ({ex.Message}).");
+            }
+        }
+
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target])
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        })!;
+        mklink.WaitForExit();
+        Assert.True(mklink.ExitCode == 0 && Directory.Exists(link), $"mklink /J failed: {mklink.StandardError.ReadToEnd()}");
+        _links.Add(link);
     }
 
     private static async Task<IReadOnlyList<string>> FileKeys(ISnapshotTarget target) =>
@@ -1426,6 +1799,12 @@ public sealed class SnapshotStoreTests : IDisposable
         Attributes = new Dictionary<string, JsonElement>(),
     };
 
+    /// <summary>The system clock, shifted (to see past a grace period without waiting).</summary>
+    private sealed class ShiftedClock(TimeSpan shift) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + shift;
+    }
+
     /// <summary>Reports on the calling thread.</summary>
     private sealed class Reporter(Action<string> report) : IProgress<string>
     {
@@ -1440,11 +1819,23 @@ internal sealed class HookTarget(ISnapshotTarget inner) : ISnapshotTarget
 
     public Func<string, Task>? BeforeDelete { get; init; }
 
+    /// <summary>Awaited after each listing, with its prefix, before it is returned.</summary>
+    public Func<string, Task>? AfterList { get; init; }
+
     public string Location => inner.Location;
 
     public long? AvailableBytes => inner.AvailableBytes;
 
-    public Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken) => inner.ListAsync(prefix, cancellationToken);
+    public async Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken)
+    {
+        var listed = await inner.ListAsync(prefix, cancellationToken);
+        if (AfterList is { } after)
+        {
+            await after(prefix);
+        }
+
+        return listed;
+    }
 
     public Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken) => inner.AnyAsync(prefix, cancellationToken);
 

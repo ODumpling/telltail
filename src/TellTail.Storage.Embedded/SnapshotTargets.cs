@@ -18,7 +18,11 @@ public interface ISnapshotTarget
     /// </summary>
     Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken);
 
-    /// <summary>Whether anything is there under <paramref name="prefix"/> (<c>""</c>: anything at all, a folder's subfolders too).</summary>
+    /// <summary>
+    /// Whether anything is there under <paramref name="prefix"/>. With <c>""</c>, anything at all (a folder's subfolders
+    /// too) but what a volume or console puts in an empty one: <c>lost+found</c>, <c>System Volume Information</c>, a
+    /// recycle bin, a <c>.snapshot</c> folder; an object storage prefix's zero-byte folder marker.
+    /// </summary>
     Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken);
 
     /// <summary>Bytes free where it stores objects, or <c>null</c> when that isn't known (object storage).</summary>
@@ -33,9 +37,10 @@ public interface ISnapshotTarget
     Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Stores the file as <paramref name="key"/> only if nothing is there (atomically in a folder, and in object storage
-    /// that supports conditional writes): <c>false</c> when something is.
+    /// Stores the file as <paramref name="key"/> only if nothing is there (atomically: a rename that doesn't replace in a
+    /// folder, a conditional write in object storage): <c>false</c> when something is.
     /// </summary>
+    /// <exception cref="NotSupportedException">The storage service doesn't support conditional writes.</exception>
     Task<bool> PutIfAbsentAsync(string key, string localPath, CancellationToken cancellationToken);
 
     /// <summary>Writes the object to <paramref name="destination"/>.</summary>
@@ -56,6 +61,10 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
 {
     /// <summary>The suffix of a file being written (<c>&lt;name&gt;.tmp-&lt;random&gt;</c>).</summary>
     public const string PartialSuffix = ".tmp-";
+
+    // What a file system, an operating system or a NAS puts at the top of a volume or share, which doesn't make it in use.
+    private static readonly HashSet<string> SystemEntries = new(
+        ["lost+found", "System Volume Information", "$RECYCLE.BIN", ".snapshot", ".snapshots", "#recycle", "@Recycle", ".Trashes", ".DS_Store"], StringComparer.OrdinalIgnoreCase);
 
     private readonly string _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
 
@@ -87,7 +96,8 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
 
     public Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken)
     {
-        // Prefixes here end at a folder ("manifests/") or are a key's start within one: list the folder they name.
+        // Prefixes here end at a folder ("manifests/") or are a key's start within one: list the folder they name (at the
+        // top, only the entries whose names start with it).
         var slash = prefix.LastIndexOf('/');
         var folder = slash < 0 ? _root : PathOf(prefix[..slash]);
         if (!Directory.Exists(folder))
@@ -95,8 +105,11 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
             return Task.FromResult<IReadOnlyList<ArchiveObject>>([]);
         }
 
+        var files = slash >= 0 || prefix.Length == 0
+            ? Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+            : Directory.EnumerateFileSystemEntries(folder, prefix + "*").SelectMany(e => Directory.Exists(e) ? Directory.EnumerateFiles(e, "*", SearchOption.AllDirectories) : [e]);
         var objects = new List<ArchiveObject>();
-        foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+        foreach (var file in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var key = Path.GetRelativePath(_root, file).Replace('\\', '/');
@@ -121,7 +134,7 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
     {
         if (prefix.Length == 0)
         {
-            return Task.FromResult(Directory.Exists(_root) && Directory.EnumerateFileSystemEntries(_root).Any());
+            return Task.FromResult(Directory.Exists(_root) && Directory.EnumerateFileSystemEntries(_root).Any(e => !SystemEntries.Contains(Path.GetFileName(e))));
         }
 
         var slash = prefix.LastIndexOf('/');
@@ -298,7 +311,21 @@ public sealed class ObjectStorageSnapshotTarget(ISegmentArchive client, string b
     public async Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken) =>
         [.. (await client.ListAsync(_prefix + prefix, cancellationToken)).Select(o => o with { Key = o.Key[_prefix.Length..] })];
 
-    public Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken) => client.AnyAsync(_prefix + prefix, cancellationToken);
+    public async Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken)
+    {
+        if (!await client.AnyAsync(_prefix + prefix, cancellationToken))
+        {
+            return false;
+        }
+
+        // The whole prefix: is it more than the zero-byte folder marker a console's "create folder" leaves ("prefix/")?
+        if (prefix.Length > 0 || _prefix.Length == 0 || await client.GetSizeAsync(_prefix, cancellationToken) != 0)
+        {
+            return true;
+        }
+
+        return (await client.ListAsync(_prefix, cancellationToken)).Any(o => o.Key != _prefix);
+    }
 
     public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken) =>
         await client.UploadAsync(_prefix + key, localPath, md5 ?? await Md5Async(localPath, cancellationToken), cancellationToken);

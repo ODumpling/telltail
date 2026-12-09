@@ -15,10 +15,10 @@ public interface ISegmentArchive
     Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Stores the file as <paramref name="key"/> only if there is no object there: <c>false</c> when there is one. Where the
-    /// service supports conditional writes (<c>If-None-Match: *</c>) two writers can't both succeed; elsewhere it checks
-    /// first, so the caller reads the object back to confirm what it holds.
+    /// Stores the file as <paramref name="key"/> only if there is no object there, with a conditional write
+    /// (<c>If-None-Match: *</c>), so two writers can't both succeed: <c>false</c> when there is one.
     /// </summary>
+    /// <exception cref="NotSupportedException">The service refuses conditional writes (it doesn't implement them).</exception>
     Task<bool> UploadIfAbsentAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken);
 
     /// <summary>The object's size in bytes, or <c>null</c> when there is none.</summary>

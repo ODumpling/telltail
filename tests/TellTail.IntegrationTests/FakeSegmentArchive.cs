@@ -41,6 +41,9 @@ public sealed class FakeSegmentArchive : ISegmentArchive
     /// <summary>Entity tags that aren't the body's MD5 (SSE-KMS, SSE-C): a random one each time an object is written.</summary>
     public bool KmsETags { get; set; }
 
+    /// <summary>How the service treats conditional writes (<c>If-None-Match: *</c>).</summary>
+    public ConditionalWrites Conditions { get; set; }
+
     public async Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
     {
         if (BeforeUpload is { } before)
@@ -66,9 +69,14 @@ public sealed class FakeSegmentArchive : ISegmentArchive
 
         var bytes = File.ReadAllBytes(localPath);
         Assert.Equal(MD5.HashData(bytes), md5);
+        if (Conditions == ConditionalWrites.Refused)
+        {
+            throw new NotSupportedException("The service refused a conditional write (501 NotImplemented).");
+        }
+
         lock (_gate)
         {
-            if (Objects.ContainsKey(key))
+            if (Objects.ContainsKey(key) && Conditions == ConditionalWrites.Honored)
             {
                 return false;
             }
@@ -133,4 +141,17 @@ public sealed class FakeSegmentArchive : ISegmentArchive
 
     /// <summary>Sets when <paramref name="key"/> was last written.</summary>
     public void Touch(string key, DateTimeOffset at) => _written[key] = at;
+}
+
+/// <summary>How an object storage service treats conditional writes.</summary>
+public enum ConditionalWrites
+{
+    /// <summary>Refuses one over an object (412).</summary>
+    Honored,
+
+    /// <summary>Ignores the condition: writes over the object.</summary>
+    Ignored,
+
+    /// <summary>Refuses conditional writes altogether (501, or 400).</summary>
+    Refused,
 }

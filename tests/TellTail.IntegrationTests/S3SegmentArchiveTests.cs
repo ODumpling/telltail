@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Reflection;
@@ -5,13 +6,14 @@ using System.Security.Cryptography;
 using Amazon.S3;
 using Amazon.S3.Model;
 using TellTail.Server;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// The object storage client's uploads, against a fake service (<see cref="FakeS3"/>): the parts of a multipart upload
-/// (boundaries, the last part, the part limit), each part's MD5, aborting a failed one without hiding why it failed, and
-/// writes only when nothing is there.
+/// The object storage client against a fake service (<see cref="FakeS3"/>): the parts of a multipart upload (boundaries,
+/// the last part, the part limit), each part's MD5, aborting a failed one without hiding why it failed; writes only when
+/// nothing is there, and a destination claimed only where the service honors them.
 /// </summary>
 public sealed class S3SegmentArchiveTests : IDisposable
 {
@@ -97,7 +99,7 @@ public sealed class S3SegmentArchiveTests : IDisposable
         using var archive = new S3SegmentArchive(s3, "bucket") { MultipartThreshold = 1000, PartSize = 400 };
         var (path, bytes) = await FileOf(1000);
 
-        Assert.Equal("put-etag", await archive.UploadAsync("snaps/files/small.parquet", path, MD5.HashData(bytes), Ct));
+        Assert.Equal(Convert.ToHexStringLower(MD5.HashData(bytes)), await archive.UploadAsync("snaps/files/small.parquet", path, MD5.HashData(bytes), Ct));
 
         var put = Assert.Single(fake.Requests.OfType<PutObjectRequest>());
         Assert.Equal(Convert.ToBase64String(MD5.HashData(bytes)), put.MD5Digest);
@@ -111,27 +113,57 @@ public sealed class S3SegmentArchiveTests : IDisposable
     {
         var (path, bytes) = await FileOf(10);
         var md5 = MD5.HashData(bytes);
-
-        // Conditional writes: the service refuses one over an object.
         var (s3, fake) = FakeS3.Create();
-        using (var archive = new S3SegmentArchive(s3, "bucket"))
+        using var archive = new S3SegmentArchive(s3, "bucket");
+
+        Assert.True(await archive.UploadIfAbsentAsync("owner.json", path, md5, Ct));
+        Assert.False(await archive.UploadIfAbsentAsync("owner.json", path, md5, Ct));
+        Assert.All(fake.Requests.OfType<PutObjectRequest>(), put => Assert.Equal("*", put.IfNoneMatch));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotImplemented, "NotImplemented")]
+    [InlineData(HttpStatusCode.BadRequest, "InvalidArgument")]
+    public async Task A_service_refusing_conditional_writes_is_reported_never_worked_around(HttpStatusCode status, string code)
+    {
+        var (path, bytes) = await FileOf(10);
+        var (s3, fake) = FakeS3.Create();
+        fake.FailPut = put => put.IfNoneMatch == "*" ? new AmazonS3Exception("Not supported.") { StatusCode = status, ErrorCode = code } : null;
+        using var archive = new S3SegmentArchive(s3, "bucket");
+
+        var error = await Assert.ThrowsAsync<NotSupportedException>(() => archive.UploadIfAbsentAsync("owner.json", path, MD5.HashData(bytes), Ct));
+
+        Assert.Contains(code, error.Message, StringComparison.Ordinal);
+        Assert.Empty(fake.Objects);
+        Assert.Single(fake.Requests.OfType<PutObjectRequest>());
+    }
+
+    [Theory]
+    [InlineData(ConditionalWrites.Honored)]
+    [InlineData(ConditionalWrites.Ignored)]
+    [InlineData(ConditionalWrites.Refused)]
+    public async Task A_destination_is_claimed_only_where_conditional_writes_hold(ConditionalWrites conditions)
+    {
+        var (s3, fake) = FakeS3.Create();
+        fake.Conditions = conditions;
+        using var target = new ObjectStorageSnapshotTarget(new S3SegmentArchive(s3, "bucket"), "bucket", "snaps");
+        using var store = DuckDbEventStore.Open(Path.Combine(_folder, "store"));
+        await store.AppendAsync([SnapshotStoreTests.Event(DateTimeOffset.UtcNow.AddDays(-1), "api", "one")], Ct);
+        await store.SealAsync(Ct);
+
+        if (conditions == ConditionalWrites.Honored)
         {
-            Assert.True(await archive.UploadIfAbsentAsync("owner.json", path, md5, Ct));
-            Assert.Equal("*", Assert.Single(fake.Requests.OfType<PutObjectRequest>()).IfNoneMatch);
-            fake.FailPut = put => put.IfNoneMatch == "*" ? new AmazonS3Exception("There is one.") { StatusCode = HttpStatusCode.PreconditionFailed } : null;
-            Assert.False(await archive.UploadIfAbsentAsync("owner.json", path, md5, Ct));
+            var manifest = await EventSnapshots.CreateAsync(store, target, DateTimeOffset.UtcNow, "test", Ct);
+            Assert.Equal(store.SnapshotStoreId, (await EventSnapshots.ReadOwnerAsync(target, Ct))!.StoreId);
+            Assert.Equal([manifest.Id], (await EventSnapshots.ListAsync(target, Ct)).Snapshots.Select(s => s.Id));
+            return;
         }
 
-        // A service without them: checks first.
-        foreach (var present in new[] { false, true })
-        {
-            var (plain, service) = FakeS3.Create();
-            service.FailPut = put => put.IfNoneMatch == "*" ? new AmazonS3Exception("Not implemented.") { StatusCode = HttpStatusCode.NotImplemented } : null;
-            service.Present = present;
-            using var archive = new S3SegmentArchive(plain, "bucket");
-            Assert.Equal(!present, await archive.UploadIfAbsentAsync("owner.json", path, md5, Ct));
-            Assert.Equal(present ? 1 : 2, service.Requests.OfType<PutObjectRequest>().Count());
-        }
+        // Ignored: the second conditional write of the owner file went through, so another server's could have too.
+        var error = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.CreateAsync(store, target, DateTimeOffset.UtcNow, "test", Ct));
+        Assert.Equal(SnapshotError.Unsupported, error.Error);
+        Assert.Contains("conditional write", error.Message, StringComparison.Ordinal);
+        Assert.Empty(fake.Objects);
     }
 
     private async Task<(string Path, byte[] Bytes)> FileOf(int length)
@@ -145,11 +177,16 @@ public sealed class S3SegmentArchiveTests : IDisposable
     // The SDK's numbers are nullable in some versions: compare them as long either way.
     private static long Long(object? value) => Convert.ToInt64(value, CultureInfo.InvariantCulture);
 
-    /// <summary>A fake object storage service: records each request, answers the ones uploads make, fails as told.</summary>
+    /// <summary>
+    /// A fake object storage service: keeps objects (put, get, head, list, delete), answers multipart uploads, records
+    /// each request, treats conditional writes as <see cref="Conditions"/> says, and fails as told.
+    /// </summary>
     public class FakeS3 : DispatchProxy
     {
         private readonly Lock _gate = new();
         private readonly List<object> _requests = [];
+
+        public ConcurrentDictionary<string, byte[]> Objects { get; } = new(StringComparer.Ordinal);
 
         public IReadOnlyList<object> Requests
         {
@@ -162,14 +199,13 @@ public sealed class S3SegmentArchiveTests : IDisposable
             }
         }
 
+        public ConditionalWrites Conditions { get; set; }
+
         public Func<UploadPartRequest, Exception?>? FailPart { get; set; }
 
         public Func<PutObjectRequest, Exception?>? FailPut { get; set; }
 
         public Exception? AbortError { get; set; }
-
-        /// <summary>Whether a HEAD finds the object.</summary>
-        public bool Present { get; set; }
 
         public static (IAmazonS3 Client, FakeS3 Fake) Create()
         {
@@ -200,14 +236,62 @@ public sealed class S3SegmentArchiveTests : IDisposable
                 AbortMultipartUploadRequest => AbortError is { } error
                     ? Task.FromException<AbortMultipartUploadResponse>(error)
                     : Task.FromResult(new AbortMultipartUploadResponse()),
-                PutObjectRequest put => FailPut?.Invoke(put) is { } refused
-                    ? Task.FromException<PutObjectResponse>(refused)
-                    : Task.FromResult(new PutObjectResponse { ETag = "\"put-etag\"" }),
-                GetObjectMetadataRequest => Present
-                    ? Task.FromResult(new GetObjectMetadataResponse { ContentLength = 10 })
-                    : Task.FromException<GetObjectMetadataResponse>(new AmazonS3Exception("Not found.") { StatusCode = HttpStatusCode.NotFound }),
+                PutObjectRequest put => Put(put),
+                GetObjectRequest get => Objects.TryGetValue(get.Key, out var body)
+                    ? Task.FromResult(new GetObjectResponse { ResponseStream = new MemoryStream(body) })
+                    : Task.FromException<GetObjectResponse>(NotFound()),
+                GetObjectMetadataRequest head => Objects.TryGetValue(head.Key, out var found)
+                    ? Task.FromResult(new GetObjectMetadataResponse { ContentLength = found.Length })
+                    : Task.FromException<GetObjectMetadataResponse>(NotFound()),
+                ListObjectsV2Request list => Task.FromResult(new ListObjectsV2Response
+                {
+                    S3Objects =
+                    [
+                        .. Objects.Where(o => o.Key.StartsWith(list.Prefix ?? "", StringComparison.Ordinal))
+                            .OrderBy(o => o.Key, StringComparer.Ordinal)
+                            .Take(list.MaxKeys is > 0 and var max ? (int)max : int.MaxValue)
+                            .Select(o => new S3Object { Key = o.Key, Size = o.Value.Length, LastModified = DateTime.UtcNow, ETag = $"\"{Convert.ToHexStringLower(MD5.HashData(o.Value))}\"" }),
+                    ],
+                    IsTruncated = false,
+                }),
+                DeleteObjectRequest delete => Task.FromResult(Delete(delete.Key)),
                 _ => throw new NotSupportedException(targetMethod?.Name),
             };
         }
+
+        private Task<PutObjectResponse> Put(PutObjectRequest put)
+        {
+            if (FailPut?.Invoke(put) is { } refused)
+            {
+                return Task.FromException<PutObjectResponse>(refused);
+            }
+
+            var body = File.ReadAllBytes(put.FilePath);
+            lock (_gate)
+            {
+                if (put.IfNoneMatch == "*")
+                {
+                    switch (Conditions)
+                    {
+                        case ConditionalWrites.Refused:
+                            return Task.FromException<PutObjectResponse>(new AmazonS3Exception("Not implemented.") { StatusCode = HttpStatusCode.NotImplemented, ErrorCode = "NotImplemented" });
+                        case ConditionalWrites.Honored when Objects.ContainsKey(put.Key):
+                            return Task.FromException<PutObjectResponse>(new AmazonS3Exception("At least one of the preconditions failed.") { StatusCode = HttpStatusCode.PreconditionFailed });
+                    }
+                }
+
+                Objects[put.Key] = body;
+            }
+
+            return Task.FromResult(new PutObjectResponse { ETag = $"\"{Convert.ToHexStringLower(MD5.HashData(body))}\"" });
+        }
+
+        private DeleteObjectResponse Delete(string key)
+        {
+            Objects.TryRemove(key, out _);
+            return new DeleteObjectResponse();
+        }
+
+        private static AmazonS3Exception NotFound() => new("Not found.") { StatusCode = HttpStatusCode.NotFound, ErrorCode = "NoSuchKey" };
     }
 }

@@ -32,8 +32,13 @@ namespace TellTail.Storage.Embedded;
 /// restorable) only once it is complete.</item>
 /// <item><c>repairs/&lt;id&gt;.json</c> (<see cref="SnapshotRepairReport"/>): files <see cref="VerifyAsync"/> found
 /// damaged; the next snapshot checks them and copies them again. Verifying never deletes anything.</item>
+/// <item><c>runs/&lt;id&gt;.json</c> (<see cref="SnapshotJournal"/>): the keys a snapshot is about to write, written before
+/// it writes any (deleted once its manifest names them), and those of the snapshots retention expires, before it deletes
+/// their manifests.</item>
 /// </list>
-/// Retention (<see cref="PruneAsync"/>) deletes only keys of these forms that no snapshot names.
+/// Retention (<see cref="PruneAsync"/>) deletes only files a journal records that no snapshot names, so nothing TellTail
+/// didn't write. Before a manifest is written, and before each batch of deletes, the owner file is read again: a server
+/// whose destination was taken over meanwhile stops.
 /// </summary>
 public static class EventSnapshots
 {
@@ -47,6 +52,7 @@ public static class EventSnapshots
     public const string FilesPrefix = "files/";
     public const string TablesPrefix = "snapshots/";
     public const string RepairsPrefix = "repairs/";
+    public const string RunsPrefix = "runs/";
 
     /// <summary>A snapshot's work folder in the data folder (exported tables, downloads), deleted when it ends.</summary>
     public const string WorkFolder = "snapshot-tmp";
@@ -69,6 +75,9 @@ public static class EventSnapshots
     private const string ManifestExtension = ".json";
     private const string StampFormat = "yyyyMMdd-HHmmss-fff";
     private const int Parallelism = 4;
+
+    // Deletes between two reads of the owner file (a take-over stops retention within this many).
+    private const int DeleteBatch = 100;
 
     // A manifest is a few hundred bytes a file; one larger than this isn't one of ours. Owner files and repair reports are small.
     private const long MaxManifestBytes = 256L * 1024 * 1024;
@@ -119,164 +128,188 @@ public static class EventSnapshots
             var work = Path.Combine(store.DataPath, WorkFolder);
             DeleteFolder(work);
             Directory.CreateDirectory(work);
-            var created = new ConcurrentStack<string>();
-            var manifestKey = ManifestsPrefix + id + ManifestExtension;
             try
             {
-                await ClaimAsync(store, target, options.Now, options.ServerVersion, takeOver: false, work, cancellationToken);
-
-                // Read before the view is taken: files listed then were copied by complete snapshots.
-                var listing = await ListAsync(target, cancellationToken);
-                var stored = (await target.ListAsync(FilesPrefix, cancellationToken)).ToDictionary(o => o.Key, StringComparer.Ordinal);
-                var known = KnownFiles(listing, stored);
-                var (reported, reports) = await ReadRepairsAsync(target, cancellationToken);
-
-                using var view = await store.OpenSnapshotAsync(Path.Combine(work, "tables"), cancellationToken);
-                var missing = view.Files.Where(f => f is { Sidecar: true, Bytes: < 0 }).Select(f => f.Path).Order(StringComparer.Ordinal).ToList();
-                missing.ForEach(view.Release);
-                var copy = view.Files.Where(f => f.Bytes >= 0).DistinctBy(f => f.Path).ToList();
-                if (target.AvailableBytes is { } free)
+                // Before anything is written (or cleaned up): a destination this store doesn't own is left as it is.
+                var (owner, _) = await ClaimAsync(store, target, options.Now, options.ServerVersion, takeOver: false, work, cancellationToken);
+                var created = new ConcurrentStack<string>();
+                var manifestKey = ManifestsPrefix + id + ManifestExtension;
+                var journalKey = RunsPrefix + id + ManifestExtension;
+                var journaled = false;
+                try
                 {
-                    var need = copy.Where(f => !known.ContainsKey(f.Path)).Sum(f => f.Bytes) + view.Tables.Sum(t => new FileInfo(t.Path).Length);
-                    if (free - need < FreeSpaceReserve)
+                    // Read before the view is taken: files listed then were copied by complete snapshots.
+                    var listing = await ListAsync(target, cancellationToken);
+                    var valid = listing.Snapshots.Where(IsValid).ToList();
+                    var stored = (await target.ListAsync(FilesPrefix, cancellationToken)).ToDictionary(o => o.Key, StringComparer.Ordinal);
+                    var known = KnownFiles(valid, stored);
+                    var named = valid.SelectMany(s => s.Files).Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
+                    var (reported, reports) = await ReadRepairsAsync(target, named, cancellationToken);
+                    var sequence = listing.Snapshots.Select(s => s.Sequence).DefaultIfEmpty().Max() + 1;
+
+                    using var view = await store.OpenSnapshotAsync(Path.Combine(work, "tables"), cancellationToken);
+                    var missing = view.Files.Where(f => f is { Sidecar: true, Bytes: < 0 }).Select(f => f.Path).Order(StringComparer.Ordinal).ToList();
+                    missing.ForEach(view.Release);
+                    var copy = view.Files.Where(f => f.Bytes >= 0).DistinctBy(f => f.Path).ToList();
+                    if (target.AvailableBytes is { } free)
                     {
-                        throw new SnapshotException(
-                            SnapshotError.NoSpace,
-                            $"There isn't room in {target.Location}: the snapshot needs {need} bytes, and {free} are free ({FreeSpaceReserve} are kept free).");
+                        var need = copy.Where(f => !known.ContainsKey(f.Path)).Sum(f => f.Bytes) + view.Tables.Sum(t => new FileInfo(t.Path).Length);
+                        if (free - need < FreeSpaceReserve)
+                        {
+                            throw new SnapshotException(
+                                SnapshotError.NoSpace,
+                                $"There isn't room in {target.Location}: the snapshot needs {need} bytes, and {free} are free ({FreeSpaceReserve} are kept free).");
+                        }
                     }
-                }
 
-                // The rolling share, and every file a check reported damaged.
-                var verify = PickForVerification(copy, known, options.VerifyPercent);
-                verify.UnionWith(copy.Select(f => f.Path).Where(p => reported.Contains(p) && known.ContainsKey(p)));
-                var unrepaired = reported.Except(copy.Select(f => f.Path), StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+                    // The rolling share, and every file a check reported damaged.
+                    var verify = PickForVerification(copy, known, options.VerifyPercent);
+                    verify.UnionWith(copy.Select(f => f.Path).Where(p => reported.Contains(p) && known.ContainsKey(p)));
+                    var unrepaired = reported.Except(copy.Select(f => f.Path), StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
 
-                var files = new ConcurrentDictionary<string, SnapshotFile>(StringComparer.Ordinal);
-                var repaired = new ConcurrentBag<string>();
-                var copiedFiles = 0;
-                var copiedBytes = 0L;
-                var verified = 0;
-                await Parallel.ForEachAsync(
-                    copy,
-                    new ParallelOptions { MaxDegreeOfParallelism = Parallelism, CancellationToken = cancellationToken },
-                    async (file, token) =>
+                    // Every key it may write, recorded before it writes any: retention deletes only what TellTail wrote.
+                    var tableKeys = view.Tables.Select(t => TableKey(id, t.Kind, t.Table)).ToList();
+                    await WriteJournalAsync(
+                        target,
+                        journalKey,
+                        new SnapshotJournal(id, options.Now, store.SnapshotStoreId, [.. copy.Where(f => !known.ContainsKey(f.Path) || verify.Contains(f.Path)).Select(f => FilesPrefix + f.Path), .. tableKeys, manifestKey]),
+                        work,
+                        cancellationToken);
+                    journaled = true;
+
+                    var files = new ConcurrentDictionary<string, SnapshotFile>(StringComparer.Ordinal);
+                    var repaired = new ConcurrentBag<string>();
+                    var copiedFiles = 0;
+                    var copiedBytes = 0L;
+                    var verified = 0;
+                    await Parallel.ForEachAsync(
+                        copy,
+                        new ParallelOptions { MaxDegreeOfParallelism = Parallelism, CancellationToken = cancellationToken },
+                        async (file, token) =>
+                        {
+                            string? download = null;
+                            try
+                            {
+                                var key = FilesPrefix + file.Path;
+                                if (known.TryGetValue(file.Path, out var have))
+                                {
+                                    if (!verify.Contains(file.Path))
+                                    {
+                                        files[file.Path] = have;
+                                        return;
+                                    }
+
+                                    if (await MatchesAsync(target, key, have.Size, have.Sha256, token))
+                                    {
+                                        files[file.Path] = have with { VerifiedAt = options.Now, VerifiedIn = sequence, Version = stored[key].ETag ?? have.Version };
+                                        Interlocked.Increment(ref verified);
+                                        return;
+                                    }
+
+                                    // Damaged in the destination: copied again below, over it.
+                                    repaired.Add(file.Path);
+                                }
+
+                                string source;
+                                if (file.ArchiveKey is { } archived)
+                                {
+                                    download = Path.Combine(work, "download-" + Guid.NewGuid().ToString("N"));
+                                    await store.DownloadArchivedAsync(archived, file.Bytes, file.ArchiveMd5, download, token);
+                                    source = download;
+                                }
+                                else
+                                {
+                                    source = Path.GetFullPath(file.Path, store.DataPath);
+                                    var length = new FileInfo(source) is { Exists: true } info ? info.Length : -1;
+                                    if (length != file.Bytes)
+                                    {
+                                        throw new SnapshotException(
+                                            SnapshotError.Damaged,
+                                            length < 0
+                                                ? $"The segment file {file.Path} is missing from the data folder."
+                                                : $"The segment file {file.Path} has {length} bytes; the catalog says {file.Bytes}.");
+                                    }
+                                }
+
+                                var (sha, md5) = await HashAsync(source, token);
+                                if (!stored.ContainsKey(key))
+                                {
+                                    created.Push(key);
+                                }
+
+                                var version = await target.PutAsync(key, source, md5, token);
+                                files[file.Path] = new SnapshotFile(file.Path, file.Bytes, sha, version, options.Now, sequence);
+                                Interlocked.Increment(ref copiedFiles);
+                                Interlocked.Add(ref copiedBytes, file.Bytes);
+                            }
+                            finally
+                            {
+                                // Done with it: the store may delete it now, if it was replaced meanwhile.
+                                view.Release(file.Path);
+                                if (download is not null)
+                                {
+                                    TryDelete(download);
+                                }
+                            }
+                        });
+
+                    var tables = new List<SnapshotTable>();
+                    foreach (var (table, key) in view.Tables.Zip(tableKeys))
                     {
-                        string? download = null;
-                        try
-                        {
-                            var key = FilesPrefix + file.Path;
-                            if (known.TryGetValue(file.Path, out var have))
-                            {
-                                if (!verify.Contains(file.Path))
-                                {
-                                    files[file.Path] = have;
-                                    return;
-                                }
+                        var size = new FileInfo(table.Path).Length;
+                        var (sha, md5) = await HashAsync(table.Path, cancellationToken);
+                        created.Push(key);
+                        await target.PutAsync(key, table.Path, md5, cancellationToken);
+                        tables.Add(new SnapshotTable(table.Table, table.Kind, key, size, sha, table.Rows));
+                    }
 
-                                if (await MatchesAsync(target, key, have.Size, have.Sha256, token))
-                                {
-                                    files[file.Path] = have with { VerifiedAt = options.Now, Version = stored[key].ETag ?? have.Version };
-                                    Interlocked.Increment(ref verified);
-                                    return;
-                                }
+                    var manifest = new SnapshotManifest
+                    {
+                        Format = Format,
+                        Id = id,
+                        StoreId = store.SnapshotStoreId,
+                        Sequence = sequence,
+                        Scheduled = options.Scheduled,
+                        CreatedAt = options.Now,
+                        ServerVersion = options.ServerVersion,
+                        Files = [.. files.Values.OrderBy(f => f.Path, StringComparer.Ordinal)],
+                        Tables = tables,
+                        MissingFiles = missing,
+                        CopiedFiles = copiedFiles,
+                        CopiedBytes = copiedBytes,
+                        VerifiedFiles = verified,
+                        RepairedFiles = [.. repaired.Order(StringComparer.Ordinal)],
+                        UnrepairedFiles = unrepaired,
+                    };
 
-                                // Damaged in the destination: copied again below, over it.
-                                repaired.Add(file.Path);
-                            }
+                    // Everything it names must still be there (deleted by hand meanwhile, say).
+                    await CheckPresentAsync(target, manifest, cancellationToken);
 
-                            string source;
-                            if (file.ArchiveKey is { } archived)
-                            {
-                                download = Path.Combine(work, "download-" + Guid.NewGuid().ToString("N"));
-                                await store.DownloadArchivedAsync(archived, file.Bytes, file.ArchiveMd5, download, token);
-                                source = download;
-                            }
-                            else
-                            {
-                                source = Path.GetFullPath(file.Path, store.DataPath);
-                                var length = new FileInfo(source) is { Exists: true } info ? info.Length : -1;
-                                if (length != file.Bytes)
-                                {
-                                    throw new SnapshotException(
-                                        SnapshotError.Damaged,
-                                        length < 0
-                                            ? $"The segment file {file.Path} is missing from the data folder."
-                                            : $"The segment file {file.Path} has {length} bytes; the catalog says {file.Bytes}.");
-                                }
-                            }
+                    // Last: until it exists the snapshot isn't listed. Never once the destination was taken over meanwhile.
+                    var manifestPath = Path.Combine(work, "manifest.json");
+                    await File.WriteAllBytesAsync(manifestPath, JsonSerializer.SerializeToUtf8Bytes(manifest, Json), cancellationToken);
+                    await FenceAsync(target, owner, cancellationToken);
+                    created.Push(manifestKey);
+                    await target.PutAsync(manifestKey, manifestPath, null, cancellationToken);
 
-                            var (sha, md5) = await HashAsync(source, token);
-                            if (!stored.ContainsKey(key))
-                            {
-                                created.Push(key);
-                            }
+                    // Acted on: what they reported is checked (and copied again) or can't be. The manifest names what it wrote.
+                    foreach (var report in reports)
+                    {
+                        await TryDeleteAsync(target, report);
+                    }
 
-                            var version = await target.PutAsync(key, source, md5, token);
-                            files[file.Path] = new SnapshotFile(file.Path, file.Bytes, sha, version, options.Now);
-                            Interlocked.Increment(ref copiedFiles);
-                            Interlocked.Add(ref copiedBytes, file.Bytes);
-                        }
-                        finally
-                        {
-                            // Done with it: the store may delete it now, if it was replaced meanwhile.
-                            view.Release(file.Path);
-                            if (download is not null)
-                            {
-                                TryDelete(download);
-                            }
-                        }
-                    });
-
-                var tables = new List<SnapshotTable>();
-                foreach (var table in view.Tables)
-                {
-                    var key = $"{TablesPrefix}{id}/{table.Kind.ToString().ToLowerInvariant()}/{table.Table}.parquet";
-                    var size = new FileInfo(table.Path).Length;
-                    var (sha, md5) = await HashAsync(table.Path, cancellationToken);
-                    created.Push(key);
-                    await target.PutAsync(key, table.Path, md5, cancellationToken);
-                    tables.Add(new SnapshotTable(table.Table, table.Kind, key, size, sha, table.Rows));
+                    await TryDeleteAsync(target, journalKey);
+                    return manifest;
                 }
-
-                var manifest = new SnapshotManifest
+                catch
                 {
-                    Format = Format,
-                    Id = id,
-                    StoreId = store.SnapshotStoreId,
-                    Scheduled = options.Scheduled,
-                    CreatedAt = options.Now,
-                    ServerVersion = options.ServerVersion,
-                    Files = [.. files.Values.OrderBy(f => f.Path, StringComparer.Ordinal)],
-                    Tables = tables,
-                    MissingFiles = missing,
-                    CopiedFiles = copiedFiles,
-                    CopiedBytes = copiedBytes,
-                    VerifiedFiles = verified,
-                    RepairedFiles = [.. repaired.Order(StringComparer.Ordinal)],
-                    UnrepairedFiles = unrepaired,
-                };
+                    if (await CleanUpAsync(target, owner, created, manifestKey) && journaled)
+                    {
+                        await TryDeleteAsync(target, journalKey);
+                    }
 
-                // Everything it names must still be there (deleted by hand meanwhile, say).
-                await CheckPresentAsync(target, manifest, cancellationToken);
-
-                // Last: until it exists the snapshot isn't listed.
-                var manifestPath = Path.Combine(work, "manifest.json");
-                await File.WriteAllBytesAsync(manifestPath, JsonSerializer.SerializeToUtf8Bytes(manifest, Json), cancellationToken);
-                created.Push(manifestKey);
-                await target.PutAsync(manifestKey, manifestPath, null, cancellationToken);
-
-                // Acted on: what they reported is checked (and copied again) or can't be.
-                foreach (var report in reports)
-                {
-                    await TryDeleteAsync(target, report);
+                    throw;
                 }
-
-                return manifest;
-            }
-            catch
-            {
-                await CleanUpAsync(target, created, manifestKey);
-                throw;
             }
             finally
             {
@@ -292,7 +325,8 @@ public static class EventSnapshots
     /// <summary>
     /// Makes <paramref name="store"/> the owner of <paramref name="target"/> whoever owns it now (or if it holds other
     /// things): for a server restored from the owner's snapshots, once that server is gone for good. Its snapshots stay,
-    /// and the new owner's retention treats them as its own. Waits for a snapshot or retention in progress.
+    /// and the new owner's retention treats them as its own, but deletes no file for <see cref="SnapshotRetention.Grace"/>
+    /// (while a server that hasn't noticed yet may still be finishing). Waits for a snapshot or retention in progress.
     /// </summary>
     /// <returns>The owner before, or <c>null</c> (none, or this store already).</returns>
     public static async Task<SnapshotOwner?> TakeOverAsync(
@@ -306,7 +340,7 @@ public static class EventSnapshots
             Directory.CreateDirectory(work);
             try
             {
-                return await ClaimAsync(store, target, now, serverVersion, takeOver: true, work, cancellationToken);
+                return (await ClaimAsync(store, target, now, serverVersion, takeOver: true, work, cancellationToken)).Previous;
             }
             finally
             {
@@ -346,7 +380,7 @@ public static class EventSnapshots
     }
 
     /// <summary>
-    /// The complete snapshots in <paramref name="target"/>, newest first, and the keys of manifests that couldn't be read
+    /// The complete snapshots in <paramref name="target"/>, newest (by <see cref="SnapshotManifest.Sequence"/>) first, and the keys of manifests that couldn't be read
     /// (damaged, or not TellTail's).
     /// </summary>
     public static async Task<SnapshotListing> ListAsync(ISnapshotTarget target, CancellationToken cancellationToken)
@@ -373,26 +407,32 @@ public static class EventSnapshots
             }
         }
 
-        return new SnapshotListing([.. snapshots.OrderByDescending(s => s.CreatedAt).ThenByDescending(s => s.Id, StringComparer.Ordinal)], unreadable);
+        // Newest first by sequence (each snapshot numbers itself after those before it), so a clock set back doesn't reorder them.
+        return new SnapshotListing(
+            [.. snapshots.OrderByDescending(s => s.Sequence).ThenByDescending(s => s.CreatedAt).ThenByDescending(s => s.Id, StringComparer.Ordinal)], unreadable);
     }
 
     /// <summary>
     /// Retention in <paramref name="target"/>, which <paramref name="store"/> must own (one at a time a store, never while
     /// it takes a snapshot): of the scheduled snapshots, and apart from them of those taken on request, keeps the newest
     /// <see cref="SnapshotRetention.Retain"/> (and with a maximum age, none older), always <see cref="SnapshotRetention.Keep"/>;
-    /// deletes the others' manifests first (so they're no longer listed). Then, unless a manifest can't be read (its files
-    /// may be among them), deletes the files, exported tables and partly written manifests that no snapshot names and that
-    /// are older than <see cref="SnapshotRetention.Grace"/>: what expired snapshots, and failed or interrupted ones, left.
-    /// Nothing else in the destination is ever deleted.
+    /// records the keys of the others in a journal (<c>runs/</c>), then deletes their manifests (so they're no longer
+    /// listed). Then, unless a manifest can't be read (its files may be among them), deletes the files and exported tables
+    /// that no snapshot names, that a journal records TellTail writing (what expired snapshots, and failed or interrupted
+    /// ones, left), and that are older than <see cref="SnapshotRetention.Grace"/>, with partly written metadata files.
+    /// Nothing else in the destination is ever deleted, and no file within the grace period after a take-over (an old
+    /// server may be finishing). The owner file is read again before each batch of deletes: once another store owns the
+    /// destination, this stops.
     /// </summary>
-    /// <exception cref="SnapshotException">The destination isn't this store's (<see cref="SnapshotError.NotOwner"/>).</exception>
+    /// <exception cref="SnapshotException">The destination isn't this store's, or stopped being so (<see cref="SnapshotError.NotOwner"/>).</exception>
     public static async Task<SnapshotPruneResult> PruneAsync(
         DuckDbEventStore store, ISnapshotTarget target, SnapshotRetention retention, CancellationToken cancellationToken)
     {
         await store.SnapshotLock.WaitAsync(cancellationToken);
+        var work = Path.Combine(store.DataPath, WorkFolder);
         try
         {
-            await RequireOwnerAsync(store, target, cancellationToken);
+            var owner = await RequireOwnerAsync(store, target, cancellationToken);
             var listing = await ListAsync(target, cancellationToken);
             var expired = new List<SnapshotManifest>();
             foreach (var kind in listing.Snapshots.GroupBy(s => s.Scheduled))
@@ -412,31 +452,57 @@ public static class EventSnapshots
                 }
             }
 
-            foreach (var snapshot in expired)
+            var referenced = listing.Snapshots.Except(expired).SelectMany(Keys).ToHashSet(StringComparer.Ordinal);
+            if (expired.Count > 0)
             {
-                await target.DeleteAsync(ManifestsPrefix + snapshot.Id + ManifestExtension, cancellationToken);
+                // Their files keep a record of who wrote them once the manifests are gone (and this pass may be interrupted).
+                DeleteFolder(work);
+                Directory.CreateDirectory(work);
+                await FenceAsync(target, owner, cancellationToken);
+                var id = NewId(retention.Now);
+                await WriteJournalAsync(
+                    target,
+                    RunsPrefix + id + ManifestExtension,
+                    new SnapshotJournal(id, retention.Now, store.SnapshotStoreId, [.. expired.SelectMany(Keys).Where(k => !referenced.Contains(k)).Distinct(StringComparer.Ordinal)]),
+                    work,
+                    cancellationToken);
+                await DeleteFencedAsync(target, owner, [.. expired.Select(s => ManifestsPrefix + s.Id + ManifestExtension)], cancellationToken);
             }
 
             var filesDeleted = 0;
+            var draining = false;
             if (listing.Unreadable.Count == 0)
             {
                 var clock = retention.Clock.GetUtcNow();
-                var referenced = listing.Snapshots.Except(expired).SelectMany(Keys).ToHashSet(StringComparer.Ordinal);
-                foreach (var prefix in new[] { FilesPrefix, TablesPrefix, ManifestsPrefix })
+                var ownerFile = (await target.ListAsync(OwnerKey, cancellationToken)).FirstOrDefault(o => o.Key == OwnerKey);
+                draining = owner.PreviousStoreId is not null && ownerFile is not null && clock - ownerFile.LastModified < retention.Grace;
+                if (!draining)
                 {
-                    foreach (var orphan in (await target.ListAsync(prefix, cancellationToken))
-                        .Where(o => IsLeftover(o.Key) && !referenced.Contains(o.Key) && clock - o.LastModified >= retention.Grace))
+                    var (journaled, journals) = await ReadJournalsAsync(target, cancellationToken);
+                    var present = new List<ArchiveObject>();
+                    foreach (var prefix in new[] { OwnerKey, FilesPrefix, TablesPrefix, ManifestsPrefix, RepairsPrefix, RunsPrefix })
                     {
-                        await target.DeleteAsync(orphan.Key, cancellationToken);
-                        filesDeleted++;
+                        present.AddRange(await target.ListAsync(prefix, cancellationToken));
                     }
+
+                    var orphans = present.Where(o => IsDeletable(o.Key, journaled) && !referenced.Contains(o.Key)).ToList();
+                    var due = orphans.Where(o => clock - o.LastModified >= retention.Grace).Select(o => o.Key).ToList();
+                    await DeleteFencedAsync(target, owner, due, cancellationToken);
+                    filesDeleted = due.Count;
+
+                    // A journal is done with once nothing it records is left unnamed: its files are deleted or named again.
+                    var deleted = due.ToHashSet(StringComparer.Ordinal);
+                    var left = orphans.Where(o => !deleted.Contains(o.Key)).Select(o => Unpartial(o.Key)).ToHashSet(StringComparer.Ordinal);
+                    var done = journals.Where(j => !j.Keys.Any(left.Contains)).Select(j => j.Key).ToList();
+                    await DeleteFencedAsync(target, owner, done, cancellationToken);
                 }
             }
 
-            return new SnapshotPruneResult(expired.Count, filesDeleted, listing.Unreadable.Count);
+            return new SnapshotPruneResult(expired.Count, filesDeleted, listing.Unreadable.Count, draining);
         }
         finally
         {
+            DeleteFolder(work);
             store.SnapshotLock.Release();
         }
     }
@@ -453,7 +519,7 @@ public static class EventSnapshots
     {
         var listing = await ListAsync(target, cancellationToken);
         var snapshots = options.Id is null ? listing.Snapshots : [.. listing.Snapshots.Where(s => s.Id == options.Id)];
-        if (snapshots.Count == 0)
+        if (snapshots.Count == 0 && (options.Id is not null || listing.Unreadable.Count == 0))
         {
             throw new SnapshotException(
                 SnapshotError.NotFound, options.Id is null ? $"There are no snapshots in {target.Location}." : $"There is no snapshot {options.Id} in {target.Location}.");
@@ -522,9 +588,15 @@ public static class EventSnapshots
             }
         }
 
+        // Files no snapshot names that TellTail has no record of writing: retention never deletes them.
+        var named = listing.Snapshots.SelectMany(Keys).ToHashSet(StringComparer.Ordinal);
+        var (journaled, _) = await ReadJournalsAsync(target, cancellationToken);
+        var unknown = (await target.ListAsync(FilesPrefix, cancellationToken)).Concat(await target.ListAsync(TablesPrefix, cancellationToken))
+            .Select(o => o.Key).Where(k => !named.Contains(Unpartial(k)) && !journaled.Contains(Unpartial(k))).Order(StringComparer.Ordinal).ToList();
+
         return new SnapshotVerifyResult(
             snapshots.Count, expected.Count, [.. damaged.Order(StringComparer.Ordinal)], [.. unrestorable.Keys.Order(StringComparer.Ordinal)], conflicts, invalid,
-            listing.Unreadable, report);
+            listing.Unreadable, report, unknown);
     }
 
     /// <inheritdoc cref="RestoreAsync(ISnapshotTarget, string, SnapshotRestoreOptions, CancellationToken)"/>
@@ -586,6 +658,16 @@ public static class EventSnapshots
         }
 
         Validate(manifest);
+
+        // Before the store is opened: opening it deletes files it doesn't know of, which through a link could be anywhere.
+        if (FirstLink(dataPath) is { } link)
+        {
+            throw new SnapshotException(
+                SnapshotError.UnsafePath,
+                $"The data folder {dataPath} holds a link ({link}: a symbolic link, junction or mounted folder): restore into a data folder with none. "
+                + "Once restored, with the server stopped, move its segments folder where you want it and link it there.");
+        }
+
         using var store = DuckDbEventStore.Open(dataPath);
         await store.SnapshotLock.WaitAsync(cancellationToken);
         try
@@ -697,16 +779,17 @@ public static class EventSnapshots
     }
 
     /// <summary>
-    /// Path in the data folder → its entry, for files complete snapshots name that the destination still has with the same
-    /// size and version tag (when the entry records one): the entity tag the service gave when it stored the file, or a
-    /// folder file's last-written time. The newest snapshot's entry wins (it carries when the file was last checked).
+    /// Path in the data folder → its entry, for files the snapshots (complete, and passing the checks a restore makes) name
+    /// that the destination still has with the same size and version tag (when the entry records one): the entity tag the
+    /// service gave when it stored the file, or a folder file's last-written time. The entry of the newest snapshot by
+    /// sequence wins (it carries when the file was last checked), whatever the clocks said.
     /// </summary>
-    private static Dictionary<string, SnapshotFile> KnownFiles(SnapshotListing listing, Dictionary<string, ArchiveObject> stored)
+    private static Dictionary<string, SnapshotFile> KnownFiles(IEnumerable<SnapshotManifest> snapshots, Dictionary<string, ArchiveObject> stored)
     {
         var known = new Dictionary<string, SnapshotFile>(StringComparer.Ordinal);
-        foreach (var file in listing.Snapshots.SelectMany(s => s.Files))
+        foreach (var file in snapshots.OrderByDescending(s => s.Sequence).SelectMany(s => s.Files))
         {
-            if (!known.ContainsKey(file.Path) && IsSegmentPath(file.Path) && stored.TryGetValue(FilesPrefix + file.Path, out var have) && have.Size == file.Size
+            if (!known.ContainsKey(file.Path) && stored.TryGetValue(FilesPrefix + file.Path, out var have) && have.Size == file.Size
                 && (file.Version is null || string.Equals(have.ETag, file.Version, StringComparison.Ordinal)))
             {
                 known[file.Path] = file;
@@ -717,16 +800,19 @@ public static class EventSnapshots
     }
 
     /// <summary>
-    /// The reused files a snapshot checks: <paramref name="percent"/> of them (rounded up), the longest unchecked first, so
-    /// while the files stay the same each is checked at least every <c>100 / percent</c> snapshots (rounded up).
+    /// The reused files a snapshot checks: <paramref name="percent"/> of them (rounded up), those checked longest ago (by
+    /// snapshot sequence, not clock) first, so while the files stay the same each is checked at least every
+    /// <c>100 / percent</c> snapshots (rounded up).
     /// </summary>
     private static HashSet<string> PickForVerification(IReadOnlyList<StoreSnapshotFile> files, Dictionary<string, SnapshotFile> known, int percent)
     {
         var reused = files.Where(f => known.ContainsKey(f.Path)).Select(f => known[f.Path])
-            .OrderBy(f => f.VerifiedAt ?? DateTimeOffset.MinValue).ThenBy(f => f.Path, StringComparer.Ordinal).ToList();
-        var count = percent <= 0 ? 0 : (int)Math.Ceiling(reused.Count * (Math.Min(percent, 100) / 100d));
-        return reused.Take(count).Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
+            .OrderBy(f => f.VerifiedIn).ThenBy(f => f.VerifiedAt ?? DateTimeOffset.MinValue).ThenBy(f => f.Path, StringComparer.Ordinal).ToList();
+        return reused.Take(VerifyCount(reused.Count, percent)).Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
     }
+
+    /// <summary><paramref name="percent"/> of <paramref name="files"/>, rounded up (in whole numbers: 7% of 100 is 7).</summary>
+    internal static int VerifyCount(int files, int percent) => percent <= 0 ? 0 : (int)((files * (long)Math.Min(percent, 100) + 99) / 100);
 
     /// <summary>Whether <paramref name="key"/> is in the target with this size and SHA-256 (downloaded to check).</summary>
     private static async Task<bool> MatchesAsync(ISnapshotTarget target, string key, long size, string sha256, CancellationToken cancellationToken)
@@ -753,12 +839,14 @@ public static class EventSnapshots
 
     /// <summary>
     /// Makes <paramref name="store"/> the destination's owner: when it has none and is empty (or <paramref name="takeOver"/>,
-    /// whatever it holds and whoever owns it). Writes the owner file only if there is none (a conditional write), or over
-    /// it for a take-over, then reads it back.
+    /// whatever it holds and whoever owns it), under a new generation. The owner file is written only if there is none (a
+    /// conditional write, which the destination must honor: a second one is written to check it is refused), or over it
+    /// for a take-over, then read back.
     /// </summary>
-    /// <returns>The owner before, unless it was this store.</returns>
-    /// <exception cref="SnapshotException">Another store owns it, or it isn't empty (<see cref="SnapshotError.NotOwner"/>).</exception>
-    private static async Task<SnapshotOwner?> ClaimAsync(
+    /// <returns>The owner now (this store, the generation the fences compare), and the one before unless it was this store.</returns>
+    /// <exception cref="SnapshotException">Another store owns it, it isn't empty (<see cref="SnapshotError.NotOwner"/>), or it
+    /// doesn't honor conditional writes (<see cref="SnapshotError.Unsupported"/>).</exception>
+    private static async Task<(SnapshotOwner Current, SnapshotOwner? Previous)> ClaimAsync(
         DuckDbEventStore store, ISnapshotTarget target, DateTimeOffset now, string? serverVersion, bool takeOver, string work, CancellationToken cancellationToken)
     {
         var storeId = store.SnapshotStoreId;
@@ -772,9 +860,9 @@ public static class EventSnapshots
             owner = null;
         }
 
-        if (owner?.StoreId == storeId)
+        if (owner is not null && owner.StoreId == storeId)
         {
-            return null;
+            return (owner, null);
         }
 
         if (!takeOver)
@@ -788,47 +876,106 @@ public static class EventSnapshots
             {
                 throw new SnapshotException(
                     SnapshotError.NotOwner,
-                    $"{target.Location} isn't empty, and isn't a TellTail snapshot destination (it has no {OwnerKey}): choose an empty folder or prefix of its own. "
+                    $"{target.Location} isn't empty, and isn't a TellTail snapshot destination (it has no {OwnerKey}): choose an empty folder or prefix of its own (a subfolder is best). "
                     + "If it does hold only this server's snapshots, take it over with the server's `snapshot take-over` command; retention never deletes what snapshots didn't write.");
             }
         }
 
+        var claim = new SnapshotOwner
+        {
+            Format = Format,
+            StoreId = storeId,
+            Generation = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8)),
+            ClaimedAt = now,
+            ServerVersion = serverVersion,
+            PreviousStoreId = owner?.StoreId,
+        };
         var path = Path.Combine(work, "owner.json");
-        await File.WriteAllBytesAsync(
-            path,
-            JsonSerializer.SerializeToUtf8Bytes(
-                new SnapshotOwner { Format = Format, StoreId = storeId, ClaimedAt = now, ServerVersion = serverVersion, PreviousStoreId = owner?.StoreId }, Json),
-            cancellationToken);
+        await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(claim, Json), cancellationToken);
         if (takeOver)
         {
             await target.PutAsync(OwnerKey, path, null, cancellationToken);
         }
-        else
+        else if (await PutIfAbsentAsync(target, path, cancellationToken))
         {
-            await target.PutIfAbsentAsync(OwnerKey, path, cancellationToken);
+            // Written. A service that ignores the condition would have let another server's write through too: the same
+            // write again must be refused, or neither can be told from the other.
+            if (await PutIfAbsentAsync(target, path, cancellationToken))
+            {
+                await TryDeleteAsync(target, OwnerKey);
+                throw new SnapshotException(
+                    SnapshotError.Unsupported,
+                    $"{target.Location} accepted a conditional write (If-None-Match: *) over an object already there: the storage service ignores conditional writes, "
+                    + "which snapshots need so that one server owns a destination. Use a service that supports them (AWS S3 and most S3-compatible services do), or a folder.");
+            }
         }
 
-        // Read back: another server claiming it at the same moment (where writes can't be conditional) shows here.
         var after = await ReadOwnerAsync(target, cancellationToken);
-        if (after?.StoreId != storeId)
+        if (after is null || after.StoreId != storeId || after.Generation != claim.Generation)
         {
             throw after is null
                 ? new SnapshotException(SnapshotError.NotOwner, $"{target.Location}/{OwnerKey} couldn't be written.")
                 : NotOwned(target, after);
         }
 
-        return owner;
+        return (claim, owner);
+    }
+
+    private static async Task<bool> PutIfAbsentAsync(ISnapshotTarget target, string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await target.PutIfAbsentAsync(OwnerKey, path, cancellationToken);
+        }
+        catch (NotSupportedException ex)
+        {
+            throw new SnapshotException(
+                SnapshotError.Unsupported,
+                $"{target.Location} doesn't support conditional writes (If-None-Match: *), which snapshots need so that one server owns a destination: {ex.Message} "
+                + "Use a service that supports them (AWS S3 and most S3-compatible services do), or a folder.",
+                ex);
+        }
     }
 
     /// <summary>Refuses unless <paramref name="store"/> owns the destination.</summary>
-    private static async Task RequireOwnerAsync(DuckDbEventStore store, ISnapshotTarget target, CancellationToken cancellationToken)
+    /// <returns>The owner, for the fences that follow.</returns>
+    private static async Task<SnapshotOwner> RequireOwnerAsync(DuckDbEventStore store, ISnapshotTarget target, CancellationToken cancellationToken)
     {
         var owner = await ReadOwnerAsync(target, cancellationToken);
-        if (owner?.StoreId != store.SnapshotStoreId)
+        if (owner is null)
         {
-            throw owner is null
-                ? new SnapshotException(SnapshotError.NotOwner, $"{target.Location} has no {OwnerKey}: this server hasn't taken a snapshot there, so retention leaves it alone.")
-                : NotOwned(target, owner);
+            throw new SnapshotException(SnapshotError.NotOwner, $"{target.Location} has no {OwnerKey}: this server hasn't taken a snapshot there, so retention leaves it alone.");
+        }
+
+        return owner.StoreId == store.SnapshotStoreId ? owner : throw NotOwned(target, owner);
+    }
+
+    /// <summary>
+    /// Reads the owner file again before a write that matters (a manifest) or a batch of deletes: refuses if it changed since
+    /// <paramref name="owner"/> was read (taken over meanwhile).
+    /// </summary>
+    private static async Task FenceAsync(ISnapshotTarget target, SnapshotOwner owner, CancellationToken cancellationToken)
+    {
+        var now = await ReadOwnerAsync(target, cancellationToken);
+        if (now is null || now.StoreId != owner.StoreId || now.Generation != owner.Generation)
+        {
+            throw now is null
+                ? new SnapshotException(SnapshotError.NotOwner, $"{target.Location}/{OwnerKey} was deleted meanwhile: this server no longer writes there.")
+                : NotOwned(target, now);
+        }
+    }
+
+    /// <summary>Deletes <paramref name="keys"/> in batches, each after a fence (<see cref="FenceAsync"/>).</summary>
+    private static async Task DeleteFencedAsync(ISnapshotTarget target, SnapshotOwner owner, IReadOnlyList<string> keys, CancellationToken cancellationToken)
+    {
+        for (var i = 0; i < keys.Count; i++)
+        {
+            if (i % DeleteBatch == 0)
+            {
+                await FenceAsync(target, owner, cancellationToken);
+            }
+
+            await target.DeleteAsync(keys[i], cancellationToken);
         }
     }
 
@@ -840,14 +987,17 @@ public static class EventSnapshots
         + "If that server is gone for good (this one was restored from its snapshots, say), take the destination over with the server's `snapshot take-over` command, "
         + "with this server stopped; otherwise give this server a destination of its own.");
 
-    /// <summary>The files repair reports name (checked paths only), and the reports' keys.</summary>
-    private static async Task<(HashSet<string> Files, List<string> Reports)> ReadRepairsAsync(ISnapshotTarget target, CancellationToken cancellationToken)
+    /// <summary>
+    /// The files well-formed repair reports name that a snapshot names too (others are no business of a snapshot's), and
+    /// the reports' keys. Anything else under <c>repairs/</c> is left alone.
+    /// </summary>
+    private static async Task<(HashSet<string> Files, List<string> Reports)> ReadRepairsAsync(ISnapshotTarget target, HashSet<string> named, CancellationToken cancellationToken)
     {
         var files = new HashSet<string>(StringComparer.Ordinal);
         var reports = new List<string>();
         foreach (var entry in await target.ListAsync(RepairsPrefix, cancellationToken))
         {
-            if (!entry.Key.EndsWith(ManifestExtension, StringComparison.Ordinal) || entry.Size > MaxSmallFileBytes)
+            if (!IsMetadataKey(entry.Key, RepairsPrefix) || entry.Size > MaxSmallFileBytes)
             {
                 continue;
             }
@@ -856,9 +1006,12 @@ public static class EventSnapshots
             {
                 using var buffer = new MemoryStream();
                 await target.GetAsync(entry.Key, new LimitedStream(buffer, MaxSmallFileBytes), cancellationToken);
-                var report = JsonSerializer.Deserialize<SnapshotRepairReport>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), Json);
-                files.UnionWith((report?.Files ?? []).Where(IsSegmentPath));
-                reports.Add(entry.Key);
+                if (JsonSerializer.Deserialize<SnapshotRepairReport>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), Json) is { Files: { } listed } report
+                    && report.CreatedAt != default && listed.All(p => p is not null))
+                {
+                    files.UnionWith(listed.Where(named.Contains));
+                    reports.Add(entry.Key);
+                }
             }
             catch (Exception ex) when (ex is JsonException or FileNotFoundException or InvalidDataException)
             {
@@ -867,6 +1020,50 @@ public static class EventSnapshots
         }
 
         return (files, reports);
+    }
+
+    /// <summary>Writes <paramref name="journal"/> as <paramref name="key"/> (<c>runs/&lt;id&gt;.json</c>).</summary>
+    private static async Task WriteJournalAsync(ISnapshotTarget target, string key, SnapshotJournal journal, string work, CancellationToken cancellationToken)
+    {
+        var path = Path.Combine(work, "journal-" + Guid.NewGuid().ToString("N") + ManifestExtension);
+        await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(journal, Json), cancellationToken);
+        await target.PutAsync(key, path, null, cancellationToken);
+        TryDelete(path);
+    }
+
+    /// <summary>
+    /// The keys the journals under <c>runs/</c> record TellTail writing (or leaving, for expired snapshots), and each
+    /// readable journal. One that can't be read is left alone, and records nothing.
+    /// </summary>
+    private static async Task<(HashSet<string> Keys, List<(string Key, IReadOnlyList<string> Keys)> Journals)> ReadJournalsAsync(
+        ISnapshotTarget target, CancellationToken cancellationToken)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var journals = new List<(string, IReadOnlyList<string>)>();
+        foreach (var entry in await target.ListAsync(RunsPrefix, cancellationToken))
+        {
+            if (!IsMetadataKey(entry.Key, RunsPrefix) || entry.Size > MaxManifestBytes)
+            {
+                continue;
+            }
+
+            try
+            {
+                using var buffer = new MemoryStream();
+                await target.GetAsync(entry.Key, new LimitedStream(buffer, MaxManifestBytes), cancellationToken);
+                if (JsonSerializer.Deserialize<SnapshotJournal>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), Json) is { Keys: { } recorded }
+                    && recorded.All(k => k is not null))
+                {
+                    keys.UnionWith(recorded);
+                    journals.Add((entry.Key, recorded));
+                }
+            }
+            catch (Exception ex) when (ex is JsonException or FileNotFoundException or InvalidDataException)
+            {
+            }
+        }
+
+        return (keys, journals);
     }
 
     /// <summary>Refuses to publish a manifest naming a file the target no longer has (with that size).</summary>
@@ -887,12 +1084,22 @@ public static class EventSnapshots
     }
 
     /// <summary>
-    /// After a failed snapshot: deletes its manifest and tables, and the files it added that no manifest names. Best effort;
-    /// retention deletes whatever is left.
+    /// After a failed snapshot: deletes its manifest and tables, and the files it added that no manifest names, while this
+    /// store still owns the destination (taken over meanwhile, it leaves them to the new owner's retention). Best effort.
     /// </summary>
-    private static async Task CleanUpAsync(ISnapshotTarget target, IEnumerable<string> created, string manifestKey)
+    /// <returns>Whether everything it added is deleted (or named by a snapshot): its journal is no longer needed.</returns>
+    private static async Task<bool> CleanUpAsync(ISnapshotTarget target, SnapshotOwner owner, IEnumerable<string> created, string manifestKey)
     {
-        await TryDeleteAsync(target, manifestKey);
+        try
+        {
+            await FenceAsync(target, owner, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+
+        var done = await TryDeleteAsync(target, manifestKey);
         HashSet<string>? referenced = null;
         try
         {
@@ -911,56 +1118,76 @@ public static class EventSnapshots
         {
             if (!key.StartsWith(FilesPrefix, StringComparison.Ordinal) || (referenced is not null && !referenced.Contains(key)))
             {
-                await TryDeleteAsync(target, key);
+                done &= await TryDeleteAsync(target, key);
             }
         }
+
+        return done && referenced is not null;
     }
 
-    private static async Task TryDeleteAsync(ISnapshotTarget target, string key)
+    private static async Task<bool> TryDeleteAsync(ISnapshotTarget target, string key)
     {
         try
         {
             await target.DeleteAsync(key, CancellationToken.None);
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            return false;
         }
     }
 
     private static IEnumerable<string> Keys(SnapshotManifest manifest) =>
         manifest.Files.Select(f => FilesPrefix + f.Path).Concat(manifest.Tables.Select(t => t.Key));
 
+    private static string TableKey(string id, SnapshotTableKind kind, string table) => $"{TablesPrefix}{id}/{kind.ToString().ToLowerInvariant()}/{table}.parquet";
+
     private static bool IsSafeId(string id) =>
         id.Length is > 0 and <= 128 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && !id.Contains("..", StringComparison.Ordinal);
 
-    private static bool IsManifestKey(string key) =>
-        key.StartsWith(ManifestsPrefix, StringComparison.Ordinal) && key.EndsWith(ManifestExtension, StringComparison.Ordinal)
-        && IsSafeId(key[ManifestsPrefix.Length..^ManifestExtension.Length]);
+    private static bool IsManifestKey(string key) => IsMetadataKey(key, ManifestsPrefix);
+
+    /// <summary>Whether <paramref name="key"/> is <c>&lt;prefix&gt;&lt;safe id&gt;.json</c> (a manifest, repair report or journal).</summary>
+    private static bool IsMetadataKey(string key, string prefix) =>
+        key.StartsWith(prefix, StringComparison.Ordinal) && key.EndsWith(ManifestExtension, StringComparison.Ordinal)
+        && key.Length > prefix.Length + ManifestExtension.Length && IsSafeId(key[prefix.Length..^ManifestExtension.Length]);
+
+    /// <summary>The key a folder destination's partly written file (<c>&lt;key&gt;.tmp-&lt;8 hex&gt;</c>) was for; otherwise the key itself.</summary>
+    private static string Unpartial(string key) =>
+        key.Length > PartialSuffixLength
+        && key.AsSpan(key.Length - PartialSuffixLength).StartsWith(DirectorySnapshotTarget.PartialSuffix, StringComparison.Ordinal)
+        && key[^8..].All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f')
+            ? key[..^PartialSuffixLength]
+            : key;
 
     /// <summary>
-    /// Whether <paramref name="key"/> is something a snapshot writes that retention may delete once no snapshot names it: a
-    /// segment file, an exported table, or a file a folder destination was writing (a manifest's too). Nothing else.
+    /// Whether retention may delete <paramref name="key"/> once no snapshot names it: a segment file or exported table a
+    /// journal records TellTail writing (or a partly written one), or a partly written owner file, manifest, repair report or
+    /// journal. Nothing else, whatever its name.
     /// </summary>
-    private static bool IsLeftover(string key)
+    private static bool IsDeletable(string key, HashSet<string> journaled)
     {
-        var partial = key.Length > PartialSuffixLength
-            && key.AsSpan(key.Length - PartialSuffixLength).StartsWith(DirectorySnapshotTarget.PartialSuffix, StringComparison.Ordinal)
-            && key[^8..].All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
-        var name = partial ? key[..^PartialSuffixLength] : key;
-        if (name.StartsWith(FilesPrefix, StringComparison.Ordinal))
+        var name = Unpartial(key);
+        if (name != key && (name == OwnerKey || IsManifestKey(name) || IsMetadataKey(name, RepairsPrefix) || IsMetadataKey(name, RunsPrefix)))
         {
-            // A segment file or a sidecar of one: nothing else a snapshot copies.
-            return IsSegmentPath(name[FilesPrefix.Length..])
-                && (name.EndsWith(".parquet", StringComparison.Ordinal) || name.EndsWith(DuckDbEventStore.BloomExtension, StringComparison.Ordinal)
-                    || name.EndsWith(DuckDbEventStore.FramesExtension, StringComparison.Ordinal));
+            return true;
         }
 
-        if (name.StartsWith(ManifestsPrefix, StringComparison.Ordinal))
+        return journaled.Contains(name) && IsSnapshotFileKey(name);
+    }
+
+    /// <summary>Whether <paramref name="key"/> has the form of a segment file, sidecar or exported table snapshots write.</summary>
+    private static bool IsSnapshotFileKey(string key)
+    {
+        if (key.StartsWith(FilesPrefix, StringComparison.Ordinal))
         {
-            return partial && IsManifestKey(name);
+            return IsSegmentPath(key[FilesPrefix.Length..])
+                && (key.EndsWith(".parquet", StringComparison.Ordinal) || key.EndsWith(DuckDbEventStore.BloomExtension, StringComparison.Ordinal)
+                    || key.EndsWith(DuckDbEventStore.FramesExtension, StringComparison.Ordinal));
         }
 
-        if (!name.StartsWith(TablesPrefix, StringComparison.Ordinal) || name[TablesPrefix.Length..].Split('/') is not [var id, var kind, var file]
+        if (!key.StartsWith(TablesPrefix, StringComparison.Ordinal) || key[TablesPrefix.Length..].Split('/') is not [var id, var kind, var file]
             || !IsSafeId(id) || !file.EndsWith(".parquet", StringComparison.Ordinal))
         {
             return false;
@@ -973,6 +1200,20 @@ public static class EventSnapshots
             "hot" => DuckDbEventStore.SnapshotHotTables.Contains(table),
             _ => false,
         };
+    }
+
+    /// <summary>Whether <paramref name="manifest"/> passes the checks a restore makes (<see cref="Validate"/>).</summary>
+    private static bool IsValid(SnapshotManifest manifest)
+    {
+        try
+        {
+            Validate(manifest);
+            return true;
+        }
+        catch (SnapshotException)
+        {
+            return false;
+        }
     }
 
     private static async Task<SnapshotManifest> ReadManifestAsync(ISnapshotTarget target, string key, CancellationToken cancellationToken)
@@ -989,8 +1230,12 @@ public static class EventSnapshots
 
         var manifest = JsonSerializer.Deserialize<SnapshotManifest>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), Json)
             ?? throw new JsonException("The manifest is empty.");
+        // Every entry whole (a field missing is null here, whatever the type says).
         return manifest.Id + ManifestExtension == key[ManifestsPrefix.Length..] && manifest.Files is not null && manifest.Tables is not null
-            && manifest.MissingFiles is not null && manifest.StoreId is not null
+            && manifest.MissingFiles is not null && manifest.StoreId is not null && manifest.RepairedFiles is not null && manifest.UnrepairedFiles is not null
+            && manifest.Files.All(f => f is { Path: not null, Sha256: not null })
+            && manifest.Tables.All(t => t is { Name: not null, Key: not null, Sha256: not null })
+            && manifest.MissingFiles.All(p => p is not null)
             ? manifest
             : throw new JsonException($"{key} isn't a snapshot manifest.");
     }
@@ -1043,6 +1288,19 @@ public static class EventSnapshots
             throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} lacks the table {lacking}.");
         }
 
+        foreach (var (name, size, sha) in manifest.Files.Select(f => (f.Path, f.Size, f.Sha256)).Concat(manifest.Tables.Select(t => (t.Name, t.Size, t.Sha256))))
+        {
+            if (size < 0 || sha.Length != 64 || !sha.All(char.IsAsciiHexDigit))
+            {
+                throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} records an impossible size or SHA-256 for {name}.");
+            }
+        }
+
+        if (manifest.Tables.Any(t => t.Rows < 0) || manifest.Files.Any(f => f.Version is { Length: > 1024 }))
+        {
+            throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} records an impossible row count or version tag.");
+        }
+
         foreach (var path in manifest.Files.Select(f => f.Path).Concat(manifest.MissingFiles))
         {
             if (!IsSegmentPath(path))
@@ -1058,8 +1316,13 @@ public static class EventSnapshots
     /// dot or space (Windows drops those, so two spellings would name one file); no control characters or characters Windows
     /// refuses; no device names; not a temp file.
     /// </summary>
-    internal static bool IsSegmentPath(string path)
+    internal static bool IsSegmentPath(string? path)
     {
+        if (path is null)
+        {
+            return false;
+        }
+
         var parts = path.Split('/');
         if (parts.Length < 2 || parts[0] != "segments" || path.EndsWith(".tmp", StringComparison.Ordinal))
         {
@@ -1079,10 +1342,14 @@ public static class EventSnapshots
         return true;
     }
 
-    /// <summary>Downloads <paramref name="key"/> to <paramref name="path"/>, refusing it unless its size and SHA-256 match.</summary>
+    /// <summary>
+    /// Downloads <paramref name="key"/> to <paramref name="path"/>, refusing it unless its size and SHA-256 match. Into a new
+    /// file: whatever was at <paramref name="path"/> (a link, a hard link to another file) is deleted, not written through.
+    /// </summary>
     private static async Task DownloadCheckedAsync(ISnapshotTarget source, string key, string path, long size, string sha256, CancellationToken cancellationToken)
     {
-        await using (var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+        File.Delete(path);
+        await using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
         {
             try
             {
@@ -1122,6 +1389,34 @@ public static class EventSnapshots
         }
 
         return (Convert.ToHexStringLower(sha.GetHashAndReset()), md5.GetHashAndReset());
+    }
+
+    /// <summary>The first link (symbolic link, junction, mount point) in <paramref name="folder"/>'s tree, not following any.</summary>
+    private static string? FirstLink(string folder)
+    {
+        if (!Directory.Exists(folder))
+        {
+            return null;
+        }
+
+        var pending = new Stack<DirectoryInfo>([new DirectoryInfo(folder)]);
+        while (pending.TryPop(out var current))
+        {
+            foreach (var entry in current.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false }))
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return entry.FullName;
+                }
+
+                if (entry is DirectoryInfo child)
+                {
+                    pending.Push(child);
+                }
+            }
+        }
+
+        return null;
     }
 
     private static void DeleteFolder(string folder)
@@ -1346,6 +1641,9 @@ public sealed record SnapshotOwner
 
     public string StoreId { get; init; } = "";
 
+    /// <summary>New with each claim or take-over: what a running operation compares to find the destination taken over.</summary>
+    public string? Generation { get; init; }
+
     public DateTimeOffset ClaimedAt { get; init; }
 
     public string? ServerVersion { get; init; }
@@ -1357,14 +1655,21 @@ public sealed record SnapshotOwner
 public sealed record SnapshotRepairReport(DateTimeOffset CreatedAt, IReadOnlyList<string> Files);
 
 /// <summary>
+/// Keys TellTail is about to write, or leaves behind (<c>runs/&lt;id&gt;.json</c>): a snapshot's, written before it writes
+/// any of them, or those of the snapshots retention expires. Retention deletes only such keys once no snapshot names them.
+/// </summary>
+public sealed record SnapshotJournal(string Id, DateTimeOffset CreatedAt, string StoreId, IReadOnlyList<string> Keys);
+
+/// <summary>
 /// What <see cref="EventSnapshots.VerifyAsync"/> found: snapshots and files checked; the damaged or missing files (keys);
 /// the snapshots that can't be restored as they are (a file of theirs is damaged); files snapshots disagree about; the
 /// snapshots whose manifests fail the checks a restore makes (not followed); the manifests that couldn't be read; and the
-/// repair report written, if any.
+/// repair report written, if any; and the files under <c>files/</c> and <c>snapshots/</c> that no snapshot names and no
+/// journal records TellTail writing (retention never deletes them).
 /// </summary>
 public sealed record SnapshotVerifyResult(
     int Snapshots, int Checked, IReadOnlyList<string> Damaged, IReadOnlyList<string> Unrestorable, IReadOnlyList<string> Conflicts, IReadOnlyList<string> Invalid,
-    IReadOnlyList<string> Unreadable, string? Report);
+    IReadOnlyList<string> Unreadable, string? Report, IReadOnlyList<string> Unknown);
 
 /// <summary>
 /// A complete snapshot (<see cref="EventSnapshots"/>): every file and table it needs, so it restores on its own.
@@ -1379,6 +1684,12 @@ public sealed record SnapshotManifest
 
     /// <summary>The store that took it (<see cref="DuckDbEventStore.SnapshotStoreId"/>).</summary>
     public string StoreId { get; init; } = "";
+
+    /// <summary>
+    /// One more than the highest of the snapshots in the destination when it was taken: their order, whatever the clocks
+    /// said (newest first in listings, and which file was checked longest ago).
+    /// </summary>
+    public long Sequence { get; init; }
 
     /// <summary>Taken by the schedule, rather than on request (retention keeps them apart).</summary>
     public bool Scheduled { get; init; }
@@ -1426,9 +1737,9 @@ public sealed record SnapshotManifest
 /// A segment file or sidecar in a snapshot: its path in the data folder, size and SHA-256 (hex); its version tag in the
 /// destination when it was copied or last checked (the entity tag the service gave, or a folder file's last-written time:
 /// a file is reused only while the destination still lists it with this tag); and when it was last checked there (copied,
-/// or downloaded and checked).
+/// or downloaded and checked), by time and by the <see cref="SnapshotManifest.Sequence"/> of the snapshot that did.
 /// </summary>
-public sealed record SnapshotFile(string Path, long Size, string Sha256, string? Version = null, DateTimeOffset? VerifiedAt = null);
+public sealed record SnapshotFile(string Path, long Size, string Sha256, string? Version = null, DateTimeOffset? VerifiedAt = null, long VerifiedIn = 0);
 
 /// <summary>A table exported for a snapshot: its name, kind, key in the target, size, SHA-256 (hex) and rows.</summary>
 public sealed record SnapshotTable(string Name, SnapshotTableKind Kind, string Key, long Size, string Sha256, long Rows);
@@ -1437,10 +1748,11 @@ public sealed record SnapshotTable(string Name, SnapshotTableKind Kind, string K
 public sealed record SnapshotListing(IReadOnlyList<SnapshotManifest> Snapshots, IReadOnlyList<string> Unreadable);
 
 /// <summary>
-/// What retention deleted: snapshots (their manifests) and files no snapshot names, and how many manifests couldn't be read
-/// (while one can't, only manifests are deleted).
+/// What retention deleted: snapshots (their manifests) and files no snapshot names; how many manifests couldn't be read
+/// (while one can't, only manifests are deleted); and whether files were left for now as the destination was taken over
+/// less than the grace period ago.
 /// </summary>
-public sealed record SnapshotPruneResult(int SnapshotsDeleted, int FilesDeleted, int Unreadable);
+public sealed record SnapshotPruneResult(int SnapshotsDeleted, int FilesDeleted, int Unreadable, bool Draining = false);
 
 /// <summary>Why a snapshot, retention, a take-over or a restore was refused.</summary>
 public enum SnapshotError
@@ -1465,6 +1777,9 @@ public enum SnapshotError
 
     /// <summary>A path in the data folder goes through a link.</summary>
     UnsafePath,
+
+    /// <summary>The destination's storage service doesn't honor conditional writes.</summary>
+    Unsupported,
 }
 
 public sealed class SnapshotException(SnapshotError error, string message, Exception? inner = null) : Exception(message, inner)

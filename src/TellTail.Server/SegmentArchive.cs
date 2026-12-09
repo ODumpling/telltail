@@ -218,16 +218,11 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
             // There is one (or another conditional write to it is in progress).
             return false;
         }
-        catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.NotImplemented || ex.ErrorCode is "NotImplemented")
+        catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.NotImplemented or HttpStatusCode.BadRequest || ex.ErrorCode is "NotImplemented")
         {
-            // A service without conditional writes: check, then write; the caller reads it back.
-            if (await GetSizeAsync(key, cancellationToken) is not null)
-            {
-                return false;
-            }
-
-            await _client.PutObjectAsync(Put(key, localPath, md5), cancellationToken);
-            return true;
+            // No check-then-write instead: two writers could both find nothing, and both write.
+            throw new NotSupportedException(
+                $"The service refused a conditional write ({(int)ex.StatusCode} {ex.ErrorCode}: {ex.Message}).", ex);
         }
     }
 

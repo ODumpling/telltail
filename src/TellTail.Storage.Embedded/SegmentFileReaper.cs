@@ -17,7 +17,8 @@ namespace TellTail.Storage.Embedded;
 /// A long reader that knows which files it needs (an event data snapshot, which copies them one by one) holds a
 /// <see cref="Pin"/> instead: taken while it is still entered (so none of them can have been deleted), it keeps only
 /// the files it names, each until it is released, and lets every other retired file go.
-/// Only files inside the data folder are ever deleted, and never through a link (a symbolic link or junction on the way).
+/// Only files inside the data folder (by path) are ever deleted. A link on the way (segments on another disk through a
+/// symbolic link, junction or mounted folder) is followed like any folder: the files there are the store's.
 /// </remarks>
 internal sealed class SegmentFileReaper(string dataPath, Action<string>? archivedDue = null)
 {
@@ -118,8 +119,8 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
         // An archived segment's leftover local segment file (archived after a crash, its delete at open failing as the file
         // was held) keeps its frames file here too, until an open deletes both: harmless, a small uncataloged file that
         // nothing reads, and the order still holds.
-        var failed = due.Where(r => !IsFramesFile(r.Path) && !TryDelete(_folder, r.Path)).ToList();
-        failed.AddRange(due.Where(r => IsFramesFile(r.Path) && (Path.Exists(Path.ChangeExtension(r.Path, ".parquet")) || !TryDelete(_folder, r.Path))));
+        var failed = due.Where(r => !IsFramesFile(r.Path) && !TryDelete(r.Path)).ToList();
+        failed.AddRange(due.Where(r => IsFramesFile(r.Path) && (Path.Exists(Path.ChangeExtension(r.Path, ".parquet")) || !TryDelete(r.Path))));
         if (failed.Count > 0)
         {
             lock (_gate)
@@ -144,14 +145,8 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
 
     private static bool IsFramesFile(string path) => path.EndsWith(DuckDbEventStore.FramesExtension, StringComparison.Ordinal);
 
-    private static bool TryDelete(string folder, string path)
+    private static bool TryDelete(string path)
     {
-        // Through a link the file may be anywhere: leave it (an uncataloged file there is harmless).
-        if (DuckDbEventStore.HasLink(folder, path))
-        {
-            return true;
-        }
-
         try
         {
             File.Delete(path);

@@ -162,6 +162,16 @@ public static class SnapshotCommand
             await error.WriteLineAsync($"Snapshots disagree about {key} (its size or SHA-256): at most one of them can be right.");
         }
 
+        if (result.Unknown.Count > 0)
+        {
+            await output.WriteLineAsync(
+                $"{result.Unknown.Count} file(s) under files/ or snapshots/ that no snapshot names and TellTail has no record of writing: retention never deletes them (delete them by hand if they aren't needed).");
+            foreach (var key in result.Unknown.Take(20))
+            {
+                await output.WriteLineAsync("  " + key);
+            }
+        }
+
         var problems = result.Unreadable.Count + result.Invalid.Count + result.Conflicts.Count;
         if (result.Damaged.Count == 0)
         {
@@ -192,8 +202,8 @@ public static class SnapshotCommand
             var previous = await EventSnapshots.TakeOverAsync(store, target, DateTimeOffset.UtcNow, Version, cancellationToken);
             await output.WriteLineAsync(
                 $"{target.Location} is now owned by this server's store ({store.SnapshotStoreId})"
-                + (previous is null ? "." : $", taken over from store {previous.StoreId}: its server can no longer take snapshots there.")
-                + " Its snapshots stay, and this server's retention treats them as its own.");
+                + (previous is null ? "." : $", taken over from store {previous.StoreId}: its server can no longer take snapshots there, and stops within its current step if it is taking one.")
+                + " Its snapshots stay, and this server's retention treats them as its own, deleting no file for the first hour.");
             return 0;
         }
         catch (DataFolderInUseException e)
