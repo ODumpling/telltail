@@ -32,7 +32,10 @@ public sealed record SegmentCheckpoint(
     public IReadOnlyList<SegmentDay>? CurrentDays => KeyVersion == ClickHouseMigration.KeyVersion ? Days : null;
 }
 
-/// <summary>Rows of one segment file on one UTC day; <paramref name="Unique"/> counts distinct row keys.</summary>
+/// <summary>
+/// Rows of one segment file on one UTC day; <paramref name="Unique"/> counts distinct rows (as ClickHouse tells them apart),
+/// less those a segment copied before holds too.
+/// </summary>
 public sealed record SegmentDay(DateOnly Day, long Rows, long Unique);
 
 /// <summary>

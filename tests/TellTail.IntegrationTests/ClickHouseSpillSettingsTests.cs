@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Query;
@@ -73,7 +74,7 @@ public sealed class ClickHouseSpillSettingsTests
             await read(store);
         }
 
-        // The flame graph's three reads of its samples see the same parts (#320); it sorts nothing big, so it sends no
+        // The flame graph's reads of its samples see the same parts (#320); it sorts nothing big, so it sends no
         // sort setting. The other queries read each table once and don't ask for the snapshot.
         Assert.Equal(["1", .. Enumerable.Repeat<string?>(null, Reads.Count)], server.Snapshots);
         Assert.Null(server.Queries[0]);
@@ -99,13 +100,35 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ReadStacksAsync(Flames, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
         Assert.Equal(["1", null, null], server.Snapshots);
         Assert.Equal(["1", "-", "-"], sent);
-        // Without the snapshot, the query reads only the samples ingested by the time it started (p_snapshot 0).
-        Assert.Equal(["1", "0", "0"], server.SnapshotParameters);
+        // Without the snapshot, the same query: its total, stack count and ranking come from one read either way.
+        Assert.Single(server.Sql.Distinct());
 
         // After the retry time, asked for again.
         time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
         await store.ReadStacksAsync(Flames, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
         Assert.Equal(["1", null, null, "1", null], server.Snapshots);
+    }
+
+    [Theory]
+    // Increases by time alone, or not at all: a few numbers per group, no limit.
+    [InlineData("metric increase(requests) group by time(1m)", MetricType.Sum, false)]
+    [InlineData("metric rate(requests)", MetricType.Sum, false)]
+    [InlineData("metric count(latency) group by time(1s)", MetricType.Histogram, false)]
+    // A histogram percentile's bucket counts per time bucket, increases by a key, and every other aggregation: the limit.
+    [InlineData("metric percentile(latency, 99) group by time(1s)", MetricType.Histogram, true)]
+    [InlineData("metric percentile(latency, 99)", MetricType.Histogram, true)]
+    [InlineData("metric increase(requests) group by time(1m), route", MetricType.Sum, true)]
+    [InlineData("metric last(memory) group by time(1m)", MetricType.Gauge, true)]
+    [InlineData("metric avg(memory) group by time(1m)", MetricType.Gauge, true)]
+    public async Task A_metric_query_has_the_group_by_limit_unless_its_increases_keep_a_few_numbers_per_time_bucket(string query, MetricType type, bool limited)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.MetricSpillBytes = 12345;
+
+        await store.QueryMetricAsync(new MetricAggregation { Query = TqlParser.ParseMetric(query), Type = type, From = Query.From, To = Query.To, Limit = 100 }, Ct);
+
+        Assert.Equal(limited ? "12345" : null, Assert.Single(server.GroupByLimits));
     }
 
     [Theory]
@@ -542,7 +565,8 @@ public sealed class ClickHouseSpillSettingsTests
         private readonly List<string?> _blocks = [];
         private readonly List<string?> _analyzers = [];
         private readonly List<string?> _snapshots = [];
-        private readonly List<string?> _snapshotParameters = [];
+        private readonly List<string> _sql = [];
+        private readonly List<string?> _groupByLimits = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
@@ -596,14 +620,26 @@ public sealed class ClickHouseSpillSettingsTests
             }
         }
 
-        /// <summary>For each query but kills, its p_snapshot parameter (the flame graph's; null without it).</summary>
-        public IReadOnlyList<string?> SnapshotParameters
+        /// <summary>For each query but kills, its group-by limit (null without it).</summary>
+        public IReadOnlyList<string?> GroupByLimits
         {
             get
             {
                 lock (_queries)
                 {
-                    return [.. _snapshotParameters];
+                    return [.. _groupByLimits];
+                }
+            }
+        }
+
+        /// <summary>For each query but kills, its SQL.</summary>
+        public IReadOnlyList<string> Sql
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _sql];
                 }
             }
         }
@@ -646,7 +682,8 @@ public sealed class ClickHouseSpillSettingsTests
                     server._blocks.Add(blocks);
                     server._analyzers.Add(analyzer);
                     server._snapshots.Add(snapshot);
-                    server._snapshotParameters.Add(Setting("param_p_snapshot"));
+                    server._sql.Add(sql);
+                    server._groupByLimits.Add(Setting("max_bytes_before_external_group_by"));
                 }
 
                 if (hold is not null)

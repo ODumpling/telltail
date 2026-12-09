@@ -6,9 +6,11 @@ using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Migration.Events;
+using TellTail.Query;
 using TellTail.Server;
 using TellTail.Storage.ClickHouse;
 using TellTail.Storage.Embedded;
@@ -360,6 +362,186 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         Assert.Equal((2L, 3L, 1L), (day.Embedded, day.ClickHouse, day.Duplicates));
     }
 
+    // #320 (council r3): rows alike in every column are copied as often as the segments hold them, also across segments
+    // (a span and a profile sample once in the first and twice in the second), and a redo of a segment whose move went
+    // through before its checkpoint was written adds none again. Two spans alike but for integers past 64 bits, which
+    // ClickHouse stores as one double, are one row to both sides of the per-day count.
+    [Fact]
+    public async Task Rows_alike_in_every_column_are_copied_as_often_as_the_segments_hold_them_and_a_redo_keeps_the_count()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        static Span Wide(Span span, string value) => span with
+        {
+            Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonDocument.Parse(value).RootElement.Clone() },
+        };
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var store = server.Services.GetRequiredService<DuckDbEventStore>();
+            var spans = server.Services.GetRequiredService<ISpanStore>();
+            var profiles = server.Services.GetRequiredService<IProfileStore>();
+            await spans.AppendAsync(
+                [Span("s1", T0), Wide(Span("s2", T0.AddSeconds(1)), "18446744073709551616"), Wide(Span("s2", T0.AddSeconds(1)), "18446744073709551617")], Ct);
+            await store.SealSpansAsync(Ct);
+            await spans.AppendAsync([Span("s1", T0), Span("s1", T0)], Ct);
+            await store.SealSpansAsync(Ct);
+            await profiles.AppendAsync([Profile(5, ["main", "work"])], Ct);
+            await store.SealProfilesAsync(Ct);
+            await profiles.AppendAsync([Profile(5, ["main", "work"]), Profile(5, ["main", "work"])], Ct);
+            await store.SealProfilesAsync(Ct);
+        }
+
+        // Each signal's second segment is cut off once its rows are moved, before its checkpoint is written.
+        var second = new HashSet<string>(StringComparer.Ordinal);
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            // Segment files are named by UUIDv7: the later one sorts last.
+            second.UnionWith(migration.State.Snapshot.GroupBy(p => p.Split('/')[1]).Select(g => g.OrderBy(Path.GetFileName, StringComparer.Ordinal).Last()));
+            Assert.Equal(2, second.Count);
+            migration.Moved = path =>
+            {
+                if (second.Remove(path))
+                {
+                    throw new IOException("cut off");
+                }
+            };
+            await Assert.ThrowsAsync<IOException>(() => migration.BackfillAsync(cancellationToken: Ct));
+            await Assert.ThrowsAsync<IOException>(() => migration.BackfillAsync(cancellationToken: Ct));
+            await migration.BackfillAsync(cancellationToken: Ct);
+        }
+
+        Assert.Empty(second);
+        Assert.Equal(3L, await Count(ch, "SELECT count() FROM spans WHERE span_id = 's1'"));
+        Assert.Equal(new long[] { 2, 1 }, await Counts(ch, "SELECT count(), uniqExact(attributes) FROM spans WHERE span_id = 's2'"));
+        Assert.Equal(3L, await Count(ch, "SELECT count() FROM profile_samples"));
+
+        using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        var days = await reopened.CutOverAsync(embedded, cancellationToken: Ct);
+        Assert.Equal((5L, 5L, 0L), Assert.Single(days, d => d.Signal == "spans") is var s ? (s.Embedded, s.ClickHouse, s.Duplicates) : default);
+        Assert.Equal((3L, 3L, 0L), Assert.Single(days, d => d.Signal == "profile_samples") is var p ? (p.Embedded, p.ClickHouse, p.Duplicates) : default);
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
+    }
+
+    // #320 (council r3): a span, metric point and profile sample dual-written while the migration runs is the row its
+    // segment holds, so the cutover's copy of that segment finds it there and stores none twice. The attributes carry
+    // escapes (quotes, backslashes, control characters, non-ASCII), as valid JSON and, with an integer past 64 bits, as
+    // JSON ClickHouse can't parse, which the copy rewrites keyed by the text it read (and before the migration too).
+    [Fact]
+    public async Task Dual_written_spans_metric_points_and_profile_samples_are_the_rows_their_segments_hold()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        var escaped = new Dictionary<string, JsonElement>
+        {
+            ["q\"uote\\back\u0001ctl é😀"] = JsonSerializer.SerializeToElement("line\nbreak \"q\" \\ \u0007 é😀 ' {x:1}"),
+            ["n"] = JsonSerializer.SerializeToElement(2.5),
+        };
+        var big = new Dictionary<string, JsonElement>(escaped) { ["big"] = JsonDocument.Parse("123456789012345678901234567890").RootElement.Clone() };
+        MetricPoint Point(string name, IReadOnlyDictionary<string, JsonElement> attributes) => new()
+        {
+            Name = name,
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            Timestamp = T0,
+            StartTime = T0.AddHours(-1),
+            Value = 3,
+            Attributes = attributes,
+            IngestedAt = T0,
+        };
+        IReadOnlyList<Span> Spans(string prefix) => [Span(prefix + "1", T0) with { Attributes = escaped }, Span(prefix + "2", T0) with { Attributes = big }];
+        IReadOnlyList<MetricPoint> Points(string prefix) => [Point(prefix + "_escaped", escaped), Point(prefix + "_big", big)];
+        ProfileSample Sample(long value) => Profile(value, ["main", "q\"uote\\é😀"]) with { Labels = new Dictionary<string, string> { ["l\"\\\u0001é😀"] = "v\n'\"" } };
+
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var store = server.Services.GetRequiredService<DuckDbEventStore>();
+            var spans = server.Services.GetRequiredService<ISpanStore>();
+            var metrics = server.Services.GetRequiredService<IMetricStore>();
+            var profiles = server.Services.GetRequiredService<IProfileStore>();
+            await spans.AppendAsync(Spans("a"), Ct);
+            await metrics.AppendAsync(Points("a"), Ct);
+            await profiles.AppendAsync([Sample(1)], Ct);
+            await store.SealSpansAsync(Ct);
+            await store.SealMetricsAsync(Ct);
+            await store.SealProfilesAsync(Ct);
+            using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+            {
+                Assert.Equal(3, await migration.BackfillAsync(cancellationToken: Ct));
+            }
+
+            // Dual-written, and left hot for the cutover to seal and copy.
+            await spans.AppendAsync(Spans("d"), Ct);
+            await metrics.AppendAsync(Points("d"), Ct);
+            await profiles.AppendAsync([Sample(2)], Ct);
+            Assert.Equal(new long[] { 4, 4, 2 }, await Counts(ch, "SELECT (SELECT count() FROM spans), (SELECT count() FROM metric_points), (SELECT count() FROM profile_samples)"));
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var days = await migration.CutOverAsync(store, cancellationToken: Ct);
+            Assert.All(days.Where(d => d.Signal != "events"), d => Assert.Equal((d.Embedded, 0L), (d.ClickHouse, d.Duplicates)));
+            // The cutover's copies found every dual-written row: none inserted.
+            Assert.All(EventMigrationState.Read(_dataPath)!.Copied.Values.Where(c => !EventMigrationState.Read(_dataPath)!.Snapshot.Contains(c.Path)), c => Assert.Equal(0L, c.Inserted));
+        }
+
+        Assert.Equal(new long[] { 4, 4, 2 }, await Counts(ch, "SELECT (SELECT count() FROM spans), (SELECT count() FROM metric_points), (SELECT count() FROM profile_samples)"));
+        // As ClickHouse stores them on ingest: the valid text as written, the other rewritten (the big integer a double).
+        Assert.Equal(
+            new[] { ClickHouseEventStore.AttributesJson(escaped), ClickHouseEventStore.AttributesJson(big) },
+            await Strings(ch, "SELECT DISTINCT attributes FROM spans ORDER BY length(attributes)"));
+        Assert.Equal(
+            new[] { ClickHouseEventStore.AttributesJson(escaped), ClickHouseEventStore.AttributesJson(big) },
+            await Strings(ch, "SELECT DISTINCT attributes FROM metric_points ORDER BY length(attributes)"));
+    }
+
+    // #320 (council r3): the cutover counts an older checkpoint's file again one file at a time, saving each count in its
+    // checkpoint as it goes (so DuckDB holds one segment's distinct rows at a time, and a cutover run again after a failed
+    // one doesn't count them again).
+    [Fact]
+    public async Task A_cutover_counts_older_checkpoints_again_one_file_at_a_time_and_saves_each()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var store = server.Services.GetRequiredService<DuckDbEventStore>();
+            await PostAsync(server, $$"""[{ "timestamp": "{{T0:O}}", "message": "a" }]""");
+            await store.SealAsync(Ct);
+            await PostAsync(server, $$"""[{ "timestamp": "{{T0.AddDays(1):O}}", "message": "b" }, { "timestamp": "{{T0.AddDays(1):O}}", "message": "c" }]""");
+            await store.SealAsync(Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            await migration.BackfillAsync(cancellationToken: Ct);
+        }
+
+        var old = EventMigrationState.Read(_dataPath)!;
+        (old with { Copied = old.Copied.ToDictionary(c => c.Key, c => c.Value with { Days = null, KeyVersion = 0 }) }).Write(_dataPath);
+        // A row stored twice, so the cutover fails after counting.
+        await ch.ExecuteNonQueryAsync("INSERT INTO events SELECT * FROM events WHERE message = 'b'", null, null, Ct);
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await Assert.ThrowsAsync<VerificationFailedException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
+        }
+
+        // Each checkpoint has its own file's days, counted with the current row identity, saved though the cutover failed.
+        var day = DateOnly.FromDateTime(T0.UtcDateTime);
+        var copied = EventMigrationState.Read(_dataPath)!.Copied.Values.OrderBy(c => c.Days![0].Day).ToList();
+        Assert.All(copied, c => Assert.Equal(ClickHouseMigration.KeyVersion, c.KeyVersion));
+        Assert.Equal(
+            $"{day} 1 1 | {day.AddDays(1)} 2 2",
+            string.Join(" | ", copied.Select(c => string.Join(", ", c.Days!.Select(d => $"{d.Day} {d.Rows} {d.Unique}")))));
+    }
+
     // #280: profile segments of both formats (stacks of names, and frame ids with a frames file beside them) reach ClickHouse
     // as names, a stack that repeats a frame and an empty one included. A frames file is deleted only after its segment file
     // (SegmentFileReaper), so one gone beside its segment file is lost (r3): its names are looked up in the other frames
@@ -513,6 +695,18 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
 
     private static async Task<long> Count(ClickHouseClient client, string sql) =>
         Convert.ToInt64(await client.ExecuteScalarAsync(sql, null, null, Ct), CultureInfo.InvariantCulture);
+
+    private static async Task<List<string>> Strings(ClickHouseClient client, string sql)
+    {
+        using var reader = await client.ExecuteReaderAsync(sql, null, null, Ct);
+        var values = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            values.Add(reader.GetString(0));
+        }
+
+        return values;
+    }
 
     private static async Task<long[]> Counts(ClickHouseClient client, string sql)
     {

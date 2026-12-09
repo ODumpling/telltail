@@ -176,9 +176,10 @@ public sealed class ClickHouseMigration : IDisposable
 
     /// <summary>
     /// The version of the row identity the checkpoints' distinct counts (<see cref="SegmentDay.Unique"/>) were made with:
-    /// 0 before #320 (the light key alone), 1 with the hash of the rest. A checkpoint of another version is counted again.
+    /// 0 before #320 (the light key alone); 2 with the hash of the rest, of attributes as the copy writes them, less the
+    /// rows an earlier segment holds too (#320). A checkpoint of another version is counted again from its file.
     /// </summary>
-    internal const int KeyVersion = 1;
+    internal const int KeyVersion = 2;
 
     /// <summary>How long a redo waits for an earlier copy of its segment to stop in ClickHouse.</summary>
     private static readonly TimeSpan LeftoverTimeout = TimeSpan.FromSeconds(60);
@@ -207,6 +208,15 @@ public sealed class ClickHouseMigration : IDisposable
     /// segment (<see cref="LostFrameNamesException"/>). The choice is the caller's for each run; it isn't saved.
     /// </summary>
     public UnknownFrameNames UnknownFrames { get; set; }
+
+    /// <summary>
+    /// Past this many bytes, the per-day count of ClickHouse's rows spills its aggregation by light key (one per row of the
+    /// days counted, to find those that repeat) to disk. Settable so tests measure it.
+    /// </summary>
+    internal long CountSpillBytes { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>Tests: called with a segment's path once its rows are moved, before they are verified (a throw stands for a crash).</summary>
+    internal Action<string>? Moved { get; set; }
 
     /// <summary>
     /// The hot table's names of the given frame ids, when the embedded store is open in this process (the server's
@@ -327,17 +337,9 @@ public sealed class ClickHouseMigration : IDisposable
         IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         await CatchUpAsync(paths, progress, cancellationToken);
-        var copied = new Dictionary<string, SegmentCheckpoint>(_state.Copied);
-        foreach (var (path, checkpoint) in _state.Copied.Where(c => c.Value.CurrentDays is null && File.Exists(Path.Combine(_dataPath, c.Key))))
+        foreach (var path in _state.Copied.Where(c => c.Value.CurrentDays is null && File.Exists(Path.Combine(_dataPath, c.Key))).Select(c => c.Key).ToList())
         {
-            var days = await CountParquetDaysAsync(Signals.Single(s => s.Name == checkpoint.Signal), [Path.Combine(_dataPath, path)], cancellationToken);
-            copied[path] = checkpoint with { Days = [.. days.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))], KeyVersion = KeyVersion };
-        }
-
-        if (copied.Count(c => c.Value.CurrentDays is not null) != _state.Copied.Count(c => c.Value.CurrentDays is not null))
-        {
-            _state = _state with { Copied = copied };
-            _state.Write(_dataPath);
+            await RecountAsync(path, cancellationToken);
         }
 
         var clickHouse = new Dictionary<string, Dictionary<DateOnly, (long Rows, long Unique)>>();
@@ -396,7 +398,7 @@ public sealed class ClickHouseMigration : IDisposable
         foreach (var signal in Signals)
         {
             var segments = catalog[signal.Name];
-            var embedded = await CountEmbeddedDaysAsync(signal, segments, cancellationToken);
+            var embedded = await CountEmbeddedDaysAsync(segments, cancellationToken);
             var since = segments.Where(s => baseline?.Segments.Contains(s.Path) != true).Select(s => _state.Copied[s.Path].CurrentDays).ToList();
             Dictionary<DateOnly, (long Rows, long Unique)> clickHouse;
             if (baseline is null || since.Any(d => d is null))
@@ -427,7 +429,8 @@ public sealed class ClickHouseMigration : IDisposable
 
         // Left by interrupted copies (of segments since deleted by retention; others were recopied).
         var ours = _state.Snapshot.Concat(_state.Copied.Keys)
-            .Select(p => StagingTable(Signals.Single(s => p.StartsWith(s.Folder + "/", StringComparison.Ordinal)), p)).ToHashSet();
+            .Select(p => StagingTable(Signals.Single(s => p.StartsWith(s.Folder + "/", StringComparison.Ordinal)), p))
+            .SelectMany(t => new[] { t, EarlierTable(t), EarlierTable(t) + "_new" }).ToHashSet();
         foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(ours.Contains))
         {
             await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
@@ -472,6 +475,8 @@ public sealed class ClickHouseMigration : IDisposable
             copied++;
             _state = _state with { Copied = new Dictionary<string, SegmentCheckpoint>(_state.Copied) { [path] = checkpoint } };
             _state.Write(_dataPath);
+            // Kept until now: a redo before the checkpoint was written needs it (EarlierCopiesAsync).
+            await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {EarlierTable(StagingTable(signal, path))}", null, null, cancellationToken);
             progress?.Report(new EventMigrationProgress(signal.Name, path, i + 1, paths.Count, checkpoint.Rows, checkpoint.Inserted, unknownFrames));
         }
 
@@ -546,8 +551,7 @@ public sealed class ClickHouseMigration : IDisposable
             }
         }
 
-        var fileDays = await CountParquetDaysAsync(signal, [file], cancellationToken);
-        var fileRows = fileDays.Values.Sum(d => d.Rows);
+        var fileRows = await CountParquetRowsAsync(file, cancellationToken);
         var staged = await CountAsync(_client, $"SELECT count() FROM {staging}", cancellationToken);
         if (staged != fileRows)
         {
@@ -560,30 +564,136 @@ public sealed class ClickHouseMigration : IDisposable
         var candidates = signal.Rest.Count == 0 ? range : $"{range} AND {signal.LightKey} IN (SELECT {signal.LightKey} FROM {staging})";
         // A staged row's key is of its attributes as written (StagedKey), as the table's rows are.
         var parameters = new ClickHouseParameterCollection();
-        parameters.AddParameter("fixes", await AttributeFixesAsync(signal, staging, cancellationToken));
+        var fixes = await AttributeFixesAsync(signal, staging, cancellationToken);
+        parameters.AddParameter("fixes", fixes);
+        // The rewrites go back keyed by the text read: one ClickHouse didn't find (a text the parameter didn't carry as it
+        // is) would be stored empty, so the copy stops instead.
+        var unmatched = $"SELECT count() FROM {staging} WHERE NOT isValidJSON(attributes) AND NOT mapContains({{fixes:Map(String, String)}}, attributes)";
+        if (fixes.Count > 0 && await CountAsync(_client, unmatched, cancellationToken, parameters) is > 0 and var count)
+        {
+            throw new EventMigrationException($"Segment {path}: {count} rows' attributes ClickHouse can't parse as JSON weren't matched to their rewrite.");
+        }
+
+        // Every copy of a row is copied, so ClickHouse ends with as many copies of each as the segments hold (#320). Of a
+        // snapshot segment's rows, the table's copies before its first move are other segments' (no dual-written row is
+        // in it): kept in a table of their own (EarlierCopiesAsync) until its checkpoint is written, so a redo adds only
+        // what an interrupted move didn't. A later segment's rows (and events, whose ids are their own) may have been
+        // dual-written: the table's copies count as the segment's own, and one alike in every column to an earlier
+        // segment's is taken as copied (the cutover then finds it missing).
+        var earlier = signal.HashRest && _state.Snapshot.Contains(path) ? await EarlierCopiesAsync(signal, staging, candidates, parameters, queryId, cancellationToken) : null;
         var present = $"SELECT count() FROM {signal.Table} WHERE {candidates} AND {signal.Key} IN (SELECT {signal.StagedKey} FROM {staging})";
         var before = await CountAsync(_client, present, cancellationToken, parameters);
 
+        // A row of the segment whose key it holds once and the table held none of before (most of them): copied unless
+        // the table has it. One it holds more than once, or that an earlier segment holds too: as many of its copies as
+        // the table is short of, numbered within the segment.
+        var repeated = $"SELECT {signal.StagedKey} FROM {staging} GROUP BY {signal.StagedKey} HAVING count() > 1";
+        var several = earlier is null ? repeated : $"{repeated} UNION ALL SELECT e_key FROM {earlier}";
+        var copies = await CountAsync(_client, $"SELECT count() FROM ({several})", cancellationToken, parameters) > 0;
         var columns = signal.Columns.Replace("attributes", Signal.FixedAttributes + " AS attributes", StringComparison.Ordinal);
         var move =
             $"""
             INSERT INTO {signal.Table} ({signal.Columns})
             SELECT {columns} FROM {staging}
-            WHERE {signal.StagedKey} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {candidates})
+            WHERE {signal.StagedKey} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {candidates}){(copies ? $" AND {signal.StagedKey} NOT IN ({several})" : "")}
             SETTINGS max_partitions_per_insert_block = 0
             """;
         await _client.ExecuteNonQueryAsync(move, parameters, new QueryOptions { QueryId = queryId + "move" }, cancellationToken);
-
-        var after = await CountAsync(_client, present, cancellationToken, parameters);
-        if (after != staged)
+        if (copies)
         {
-            throw new EventMigrationException($"Segment {path}: {staged} rows staged but {after} found in ClickHouse after the copy.");
+            var moveCopies =
+                $"""
+                INSERT INTO {signal.Table} ({signal.Columns})
+                SELECT {columns} FROM (
+                    SELECT *, sipHash128({signal.StagedKey}) AS m_key, row_number() OVER (PARTITION BY {signal.StagedKey}) AS m_copy
+                    FROM {staging} WHERE {signal.StagedKey} IN ({several})
+                ) AS m
+                LEFT JOIN (
+                    SELECT sipHash128({signal.Key}) AS t_key, count() AS t_count FROM {signal.Table}
+                    WHERE {candidates} AND {signal.Key} IN ({several}) GROUP BY t_key
+                ) AS t ON m.m_key = t.t_key
+                {(earlier is null ? "" : $"LEFT JOIN (SELECT sipHash128(e_key) AS e_hash, e_count FROM {earlier}) AS e ON m.m_key = e.e_hash")}
+                WHERE m.m_copy + {(earlier is null ? "0" : "e.e_count")} > t.t_count
+                SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
+                """;
+            await _client.ExecuteNonQueryAsync(moveCopies, parameters, new QueryOptions { QueryId = queryId + "copies" }, cancellationToken);
+        }
+
+        Moved?.Invoke(path);
+
+        var expected = staged + (earlier is null ? 0 : await CountAsync(_client, $"SELECT sum(e_count) FROM {earlier}", cancellationToken));
+        var after = await CountAsync(_client, present, cancellationToken, parameters);
+        if (after != expected)
+        {
+            throw new EventMigrationException($"Segment {path}: {staged} rows staged, {expected - staged} copies of them already in ClickHouse from other segments, but {after} found in ClickHouse after the copy.");
+        }
+
+        // Its rows per day, and distinct rows as ClickHouse tells them apart (attributes as the copy writes them), less
+        // those an earlier segment holds: the cutover adds the segments' up.
+        var days = new Dictionary<DateOnly, (long Rows, long Unique)>();
+        var day = $"toString(toDate({signal.Time}))";
+        using (var reader = await _client.ExecuteReaderAsync(
+            $"SELECT {day} AS d, count(), uniqExact({signal.StagedKey}) FROM {staging} GROUP BY d", parameters, null, cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                days[DateOnly.Parse(reader.GetString(0), CultureInfo.InvariantCulture)] = (
+                    Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture), Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture));
+            }
+        }
+
+        if (earlier is not null)
+        {
+            using var reader = await _client.ExecuteReaderAsync($"SELECT e_day, count() FROM {earlier} GROUP BY e_day", null, null, cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var shared = DateOnly.Parse(reader.GetString(0), CultureInfo.InvariantCulture);
+                var (rows, unique) = days[shared];
+                days[shared] = (rows, unique - Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture));
+            }
         }
 
         await _client.ExecuteNonQueryAsync($"DROP TABLE {staging}", null, null, cancellationToken);
         return (new SegmentCheckpoint(
-            signal.Name, path, staged, after - before, DateTimeOffset.UtcNow, [.. fileDays.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))], KeyVersion),
+            signal.Name, path, staged, after - before, DateTimeOffset.UtcNow, [.. days.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))], KeyVersion),
             unknownFrames);
+    }
+
+    /// <summary>
+    /// The table's copies of a snapshot segment's rows before its first move (<see cref="EarlierTable"/>: key, count and
+    /// day of each), made once: a redo reuses it, so the rows an interrupted move added aren't taken for another
+    /// segment's. Filled under another name and renamed, so it is whole or missing.
+    /// </summary>
+    private async Task<string> EarlierCopiesAsync(
+        Signal signal, string staging, string candidates, ClickHouseParameterCollection parameters, string queryId, CancellationToken cancellationToken)
+    {
+        var earlier = EarlierTable(staging);
+        if (await CountAsync(_client, $"EXISTS TABLE {earlier}", cancellationToken) == 1)
+        {
+            return earlier;
+        }
+
+        await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {earlier}_new", null, null, cancellationToken);
+        await _client.ExecuteNonQueryAsync(
+            $"CREATE TABLE {earlier}_new ENGINE = MergeTree ORDER BY tuple() AS SELECT {signal.Key} AS e_key, toUInt64(0) AS e_count, '' AS e_day FROM {signal.Table} WHERE 0",
+            null, null, cancellationToken);
+        await _client.ExecuteNonQueryAsync(
+            $"""
+            INSERT INTO {earlier}_new
+            SELECT {signal.Key} AS e_key, count() AS e_count, toString(toDate(any({signal.Time}))) AS e_day FROM {signal.Table}
+            WHERE {candidates} AND {signal.Key} IN (SELECT {signal.StagedKey} FROM {staging}) GROUP BY e_key
+            """,
+            parameters, new QueryOptions { QueryId = queryId + "earlier" }, cancellationToken);
+        await _client.ExecuteNonQueryAsync($"RENAME TABLE {earlier}_new TO {earlier}", null, null, cancellationToken);
+        return earlier;
+    }
+
+    // DuckDB's count of a segment file's rows.
+    private async Task<long> CountParquetRowsAsync(string file, CancellationToken cancellationToken)
+    {
+        await using var command = _parquet.CreateCommand();
+        command.CommandText = $"SELECT count(*) FROM read_parquet({Literal(file)})";
+        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -651,21 +761,38 @@ public sealed class ClickHouseMigration : IDisposable
     }
 
     /// <summary>
-    /// Per-day rows in the cataloged segments (hot is empty after the seal), from their checkpoints; files of older
-    /// checkpoints are read. Distinct keys are summed per segment: a row is in one segment only.
+    /// Per-day rows in the cataloged segments (hot is empty after the seal), from their checkpoints; an older
+    /// checkpoint's file is counted again first (<see cref="RecountAsync"/>). Distinct rows are summed per segment: a
+    /// checkpoint's leave out those an earlier segment holds.
     /// </summary>
     private async Task<Dictionary<DateOnly, (long Rows, long Unique)>> CountEmbeddedDaysAsync(
-        Signal signal, IReadOnlyList<SegmentInfo> segments, CancellationToken cancellationToken)
+        IReadOnlyList<SegmentInfo> segments, CancellationToken cancellationToken)
     {
-        var unread = segments.Where(s => _state.Copied[s.Path].CurrentDays is null).Select(s => Path.Combine(_dataPath, s.Path)).ToList();
-        var days = unread.Count > 0 ? await CountParquetDaysAsync(signal, unread, cancellationToken) : [];
-        foreach (var day in segments.SelectMany(s => _state.Copied[s.Path].CurrentDays ?? []))
+        var days = new Dictionary<DateOnly, (long Rows, long Unique)>();
+        foreach (var segment in segments)
         {
-            var (rows, unique) = days.GetValueOrDefault(day.Day);
-            days[day.Day] = (rows + day.Rows, unique + day.Unique);
+            foreach (var day in _state.Copied[segment.Path].CurrentDays ?? await RecountAsync(segment.Path, cancellationToken))
+            {
+                var (rows, unique) = days.GetValueOrDefault(day.Day);
+                days[day.Day] = (rows + day.Rows, unique + day.Unique);
+            }
         }
 
         return days;
+    }
+
+    /// <summary>
+    /// Counts an older checkpoint's file again, per day (its distinct rows as the file holds them), and saves the counts in
+    /// its checkpoint: one file at a time, so DuckDB's memory is one segment's, and a cutover run again doesn't redo it.
+    /// </summary>
+    private async Task<IReadOnlyList<SegmentDay>> RecountAsync(string path, CancellationToken cancellationToken)
+    {
+        var checkpoint = _state.Copied[path];
+        var days = await CountParquetDaysAsync(Signals.Single(s => s.Name == checkpoint.Signal), [Path.Combine(_dataPath, path)], cancellationToken);
+        var recounted = checkpoint with { Days = [.. days.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))], KeyVersion = KeyVersion };
+        _state = _state with { Copied = new Dictionary<string, SegmentCheckpoint>(_state.Copied) { [path] = recounted } };
+        _state.Write(_dataPath);
+        return recounted.Days!;
     }
 
     // The load lets a column be missing (input_format_parquet_allow_missing_columns) for segments written before it
@@ -753,8 +880,10 @@ public sealed class ClickHouseMigration : IDisposable
                   GROUP BY c_day
               ) GROUP BY c_day
               """;
+        // The light keys' aggregation holds one key per row of the days counted: it spills to disk past CountSpillBytes.
         var counts = new Dictionary<DateOnly, (long Rows, long Unique)>();
-        using var reader = await _client.ExecuteReaderAsync(sql, null, null, cancellationToken);
+        var options = new QueryOptions { CustomSettings = new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = CountSpillBytes } };
+        using var reader = await _client.ExecuteReaderAsync(sql, null, options, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             counts[DateOnly.Parse(reader.GetString(0), CultureInfo.InvariantCulture)] = (
@@ -810,6 +939,9 @@ public sealed class ClickHouseMigration : IDisposable
 
     private static string StagingTable(Signal signal, string path) =>
         $"migration_{signal.Name}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path)))[..32]}";
+
+    // The table of a snapshot segment's rows' copies already in ClickHouse before its first move (EarlierCopiesAsync).
+    private static string EarlierTable(string staging) => staging + "_earlier";
 
     private static bool SameTarget(string a, string b)
     {

@@ -33,11 +33,14 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// The setting that has every read of a table in one query see the same parts (1): a flame graph reads its samples
-    /// three times (the top stacks twice, the total once, #320), and without it rows inserted between the reads can make
-    /// them disagree. Off by default (ClickHouse 25.8); a server before it doesn't know it, and a settings profile may
-    /// forbid it: such a server gets the query again without it, as for the spill settings.
+    /// three times (the top stacks with the total, then the top again and the frames of its stacks, #320), and without it
+    /// rows inserted between the reads can leave a top stack without frames. Off by default (ClickHouse 25.8); a server before it doesn't know it, and a
+    /// settings profile may forbid it: such a server gets the query again without it, as for the spill settings.
     /// </summary>
     internal const string SharedSnapshotSetting = "enable_shared_storage_snapshot_in_query";
+
+    /// <summary>Tests: false sends flame graphs without <see cref="SharedSnapshotSetting"/>, as to a server that refuses it.</summary>
+    internal bool AskForSharedSnapshot { get; set; } = true;
 
     /// <summary>
     /// How long the queries leave out <see cref="SortRatioSetting"/> or <see cref="SortBlockSetting"/> after the server

@@ -23,9 +23,9 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
     /// <summary>
     /// Past this many bytes, the aggregations of a metric query spill to disk rather than hold its series or groups in
     /// memory (#320): a <c>last()</c>'s by series, which grows with the series in range, and every one by group, but a
-    /// query of increases' by time alone (see <see cref="QueryMetricAsync"/>). The windows of a query of increases get the
-    /// same limit on their sort, a guard: ClickHouse reads the points in the table's order (by name, series and time),
-    /// leaving only points of one series and time to sort.
+    /// rate's, increase's or histogram count's, sum's or avg's by time alone (see <see cref="MetricGroupByLimit"/>). The
+    /// windows of a query of increases get the same limit on their sort, a guard: ClickHouse reads the points in the
+    /// table's order (by name, series and time), leaving only points of one series and time to sort.
     /// Settable so tests run the spilling paths on a few points.
     /// </summary>
     internal long MetricSpillBytes { get; set; } = 512L * 1024 * 1024;
@@ -159,14 +159,9 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
         // series and time, and the name is fixed), so it only finishes the order of a series' points at one time: no sort
         // part was spilled in any test (#320). Its limit, sent as ReadSpillingSortAsync does, is a guard. The other
         // queries aggregate the points they read (a last() by series, which grows with the series in range) and spill
-        // those aggregations past MetricSpillBytes; so does a query of increases grouped by an attribute or resource key
-        // (any number of groups). One grouped by time alone (one group per time bucket of the range) or not at all
-        // doesn't: ClickHouse compares an aggregation's limit with the whole query's memory, which the windows' pipeline
-        // takes most of, so an aggregation of a few rows spilled hundreds of parts and took twice as long, for no less
-        // memory (two million points, 32 MiB: 162.6 MiB and 1.1 s against 158.5 MiB and 0.5 s without, #320). Grouped by
-        // a key, it may pay that too near the limit: slower, never wrong.
+        // those aggregations past MetricSpillBytes (MetricGroupByLimit).
         var settings = new Dictionary<string, object> { ["max_bytes_before_external_sort"] = MetricSpillBytes };
-        if (!aggregation.Query.UsesIncreases(aggregation.Type) || aggregation.Query.GroupBy.Any(g => g is not TimeBucket))
+        if (MetricGroupByLimit(aggregation))
         {
             settings["max_bytes_before_external_group_by"] = MetricSpillBytes;
         }
@@ -201,6 +196,19 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
 
         return MetricResults.Build(aggregation, statement.Shape, raw);
     }
+
+    // Whether a metric query's aggregations spill past MetricSpillBytes. Every query's do, but those of a rate, increase,
+    // or histogram count, sum or avg grouped by time alone (or not at all): each group (a time bucket) holds a few numbers,
+    // and ClickHouse compares an aggregation's limit with the whole query's memory, which the windows' pipeline takes most
+    // of, so an aggregation of a few rows spilled hundreds of parts and took twice as long, for no less memory (two million
+    // points, 32 MiB: 162.6 MiB and 1.1 s against 158.5 MiB and 0.5 s without, #320). A histogram percentile sums each
+    // bucket's bucket counts as an array (and per bucket layout), which can be large for every one of many time buckets,
+    // and a query grouped by an attribute or resource key has any number of groups: both keep the limit. Near it, an
+    // aggregation of increases may spill early: slower, never wrong.
+    internal static bool MetricGroupByLimit(MetricAggregation aggregation) =>
+        !aggregation.Query.UsesIncreases(aggregation.Type)
+        || aggregation.Query.Function == MetricFunction.Percentile
+        || aggregation.Query.GroupBy.Any(g => g is not TimeBucket);
 
     /// <summary>Rows and bytes on disk of the metric points table (active parts).</summary>
     public Task<(long Rows, long Bytes)> GetMetricUsageAsync(CancellationToken cancellationToken = default) => GetUsageAsync("metric_points", cancellationToken);

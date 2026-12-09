@@ -99,52 +99,42 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
     public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        // Every read of the table below sees one snapshot of it, or, where the server refuses that, the samples ingested
-        // by the time the query started (#320): see the end. p_snapshot says which, per attempt (sending, below).
-        var where = ProfileConditions(filter, overlapping: true, parameters) + " AND ({p_snapshot:UInt8} OR ingested_at <= {p_cutoff:DateTime64(6, 'UTC')})";
-        parameters.AddParameter("p_cutoff", Microseconds(Time.GetUtcNow()));
-        parameters.AddParameter("p_snapshot", (byte)0);
-
-        parameters.AddParameter("limit", Math.Max(1, maxStacks));
+        var where = ProfileConditions(filter, overlapping: true, parameters);
         parameters.AddParameter("max_size", Math.Max(0, maxSize));
-        // An aggregation of the light columns by stack gives the top stacks with their stored sizes; p_read is the size
-        // read up to and including each top stack (ties break on stack_id, as in DuckDB, so the cut is the same stack).
-        // Only the stacks within max_size have their frames read: the same top again picks their rows. The first stack
-        // past it comes back without frames (for the total and count when no stack fits) and ends the read. A stack
-        // within the budget that finds no frames (the reads disagreeing, below) is kept by the LEFT JOIN (p_found 0, or
-        // null with join_use_nulls): it is left out, its value counts in the root's self and, as fewer stacks come back
-        // than matched, the flame graph says it was truncated.
-        // What grows with the stacks in range is the aggregations by stack, which spill to disk past ProfileSpillBytes
-        // (#320). The top is at most limit rows (FlameGraph.MaxStacks), so its sort (a top-N) and the running sum over it
-        // hold no more. The total and the stack count come from an aggregation of their own, joined to each row, rather
-        // than windows over every stack (OVER (), one partition), which held a row per stack in memory, spilled or not.
-        // The table is read three times (the top twice, the total once), and rows inserted between the reads could make
-        // them disagree, a stack then over the total. So every read sees one snapshot of the table (SharedSnapshotSetting)
-        // on a server that takes it: exact, whatever the clocks. A server that refuses it (or doesn't know it) gets the
-        // query again with only the samples ingested by the time it started, by this node's clock: a sample still in
-        // flight to ClickHouse with an earlier ingest time can land between the reads all the same, and one stamped by a
-        // node whose clock runs ahead of this one is left out until this one's clock passes its ingest time (delayed, not
-        // lost). (WITH TOTALS would sum every stack in the top's own read, but ClickHouse doesn't send totals in the
-        // RowBinary format this client reads, and the stack count would still need a read of its own.)
+        // One aggregation of the light columns by stack gives the total, the stack count and the top stacks with their
+        // stored sizes: groupArraySorted keeps the `limit` largest by value (ties on stack_id, as in DuckDB, so the cut is
+        // the same stack), and p_read is the size read up to and including each. Only the stacks within max_size have their
+        // frames read: the same top again picks their rows. The first stack past it comes back without frames (for the
+        // total and count when no stack fits) and ends the read. A stack within the budget that finds no frames (the reads
+        // disagreeing, below) is kept by the LEFT JOIN (p_found 0, or null with join_use_nulls): it is left out, its value
+        // counts in the root's self and, as fewer stacks come back than matched, the flame graph says it was truncated.
+        // What grows with the stacks in range is the aggregation by stack, which spills to disk past ProfileSpillBytes
+        // (#320); above it, the top is one row of at most limit entries (FlameGraph.MaxStacks). (Windows over every stack,
+        // OVER () in one partition, held a row per stack in memory, spilled or not.)
+        // The total, the count and the ranking come out of the same read of the table, so they agree whatever is inserted
+        // meanwhile: no stack over the total, none in the total missing from the ranking. The frames are read apart (the
+        // top again picking the stacks, then their rows): rows inserted in between can only change which top stacks find
+        // theirs (left out, as above), and not even that on a server that takes one snapshot of the table for the whole
+        // query (SharedSnapshotSetting). A server that refuses it gets the same query again without it.
+        var limit = Math.Max(1, maxStacks).ToString(CultureInfo.InvariantCulture);
         var top =
             $$"""
-            SELECT p_id, p_sum, p_size,
-                   sum(p_size) OVER (ORDER BY p_sum DESC, p_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS p_read
+            SELECT p_all, p_stacks, tupleElement(p_entry, 2) AS p_id, negate(tupleElement(p_entry, 1)) AS p_sum,
+                   tupleElement(p_entry, 3) AS p_size, p_read
             FROM (
-                SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, toUInt64(max(stack_size)) AS p_size
-                FROM profile_samples WHERE {{where}} GROUP BY stack_id ORDER BY p_sum DESC, stack_id LIMIT {limit:UInt32}
+                SELECT sum(p_part) AS p_all, count() AS p_stacks,
+                       groupArraySorted({{limit}})((negate(p_part), p_part_id, p_part_size)) AS p_list
+                FROM (
+                    SELECT stack_id AS p_part_id, sum(toInt128(value)) AS p_part, toUInt64(max(stack_size)) AS p_part_size
+                    FROM profile_samples WHERE {{where}} GROUP BY stack_id
+                )
             )
-            """;
-        var totals =
-            $$"""
-            SELECT sum(p_part) AS p_all, count() AS p_stacks
-            FROM (SELECT sum(toInt128(value)) AS p_part FROM profile_samples WHERE {{where}} GROUP BY stack_id)
+            ARRAY JOIN p_list AS p_entry, arrayCumSum(arrayMap(p_e -> tupleElement(p_e, 3), p_list)) AS p_read
             """;
         var sql =
             $$"""
             SELECT {{ClampedSum("p_sum")}} AS p_value, {{ClampedSum("p_all")}} AS p_total, p_stacks, p_stack, toInt64(p_read) AS p_read_size, p_found
             FROM ({{top}}) AS p_top
-            CROSS JOIN ({{totals}}) AS p_totals
             LEFT JOIN (
                 SELECT stack_id AS p_frames_id, any(stack) AS p_stack, toUInt8(1) AS p_found FROM profile_samples
                 WHERE {{where}} AND stack_id IN (SELECT p_id FROM ({{top}}) WHERE p_read <= {max_size:UInt64}) GROUP BY stack_id
@@ -176,11 +166,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             }
 
             return (result, all, distinct);
-        }, ProfileSettings(), smallSortBlocks: false, cancellationToken, sending: (id, sent) =>
-        {
-            parameters["p_snapshot"].Value = (byte)(sent.ContainsKey(SharedSnapshotSetting) ? 1 : 0);
-            ProfileStacksSent?.Invoke(id, sent);
-        }, sortByBytes: false, sharedSnapshot: true);
+        }, ProfileSettings(), smallSortBlocks: false, cancellationToken, sending: ProfileStacksSent, sortByBytes: false, sharedSnapshot: AskForSharedSnapshot);
 
         return new ProfileStacks(stacks, total, count);
     }

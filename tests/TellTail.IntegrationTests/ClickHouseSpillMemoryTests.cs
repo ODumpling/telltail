@@ -330,14 +330,28 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
                 await embedded.SealSpansAsync(Ct);
             }
 
-            var since = await ClickHouseQueryLog.NowAsync(new ClickHouse.Driver.ClickHouseClient(connectionString), Ct);
-            var watch = System.Diagnostics.Stopwatch.StartNew();
+            // The migration creates the database when it opens, so the clock is read through it only after that. After the
+            // backfill, the per-day count of ClickHouse's rows (PrepareCutOverAsync), whose aggregation by light key has a
+            // spill limit (council r3).
+            long since;
+            System.Diagnostics.Stopwatch watch;
+            Migration.Events.CutOverBaseline baseline;
             using (var migration = await Migration.Events.ClickHouseMigration.OpenAsync(dataPath, connectionString, Ct))
             {
+                using (var clock = new ClickHouse.Driver.ClickHouseClient(connectionString))
+                {
+                    since = await ClickHouseQueryLog.NowAsync(clock, Ct);
+                }
+
+                watch = System.Diagnostics.Stopwatch.StartNew();
                 Assert.Equal(2, await migration.BackfillAsync(cancellationToken: Ct));
+                watch.Stop();
+                baseline = await migration.PrepareCutOverAsync([], cancellationToken: Ct);
             }
 
-            watch.Stop();
+            // The retries are other rows (ingested later), and so are the copies at the same instant (another kind).
+            var counted = baseline.ClickHouse["spans"].Values;
+            Assert.Equal((2L * spans, 2L * spans), (counted.Sum(d => d.Rows), counted.Sum(d => d.Unique)));
             using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
             Assert.Equal(2L * spans, Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM spans", null, null, Ct), CultureInfo.InvariantCulture));
             await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
@@ -346,19 +360,27 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
             var lines = new List<string>();
             using (var reader = await client.ExecuteReaderAsync(
                 """
-                SELECT if(endsWith(query_id, 'move'), 'move', if(query LIKE 'SELECT count() FROM spans WHERE%', 'present', 'other')) AS kind,
-                       formatReadableSize(memory_usage), query_duration_ms, formatReadableSize(read_bytes)
+                SELECT multiIf(endsWith(query_id, 'move'), 'move', endsWith(query_id, 'copies'), 'copies', endsWith(query_id, 'earlier'), 'earlier',
+                               query LIKE 'SELECT count() FROM spans WHERE%', 'present', 'count') AS kind,
+                       formatReadableSize(memory_usage), query_duration_ms, formatReadableSize(read_bytes), Settings['max_bytes_before_external_group_by']
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
-                  AND (endsWith(query_id, 'move') OR query LIKE 'SELECT count() FROM spans WHERE%')
+                  AND (endsWith(query_id, 'move') OR endsWith(query_id, 'copies') OR endsWith(query_id, 'earlier')
+                       OR query LIKE 'SELECT count() FROM spans WHERE%' OR (query LIKE '%FROM spans%' AND query LIKE '%HAVING count() > 1%'))
                 ORDER BY event_time_microseconds
                 """, parameters, null, Ct))
             {
                 while (await reader.ReadAsync(Ct))
                 {
                     lines.Add($"{reader.GetString(0)}: {reader.GetString(1)}, {reader.GetValue(2)} ms, read {reader.GetString(3)}");
+                    if (reader.GetString(0) == "count")
+                    {
+                        Assert.Equal("536870912", reader.GetString(4));
+                    }
                 }
             }
+
+            Assert.Contains(lines, l => l.StartsWith("count:", StringComparison.Ordinal));
 
             ClickHouseQueryLog.Note($"ClickHouse migration of two overlapping segments of {spans} wide spans ({watch.ElapsedMilliseconds} ms in all)", string.Join("; ", lines));
         }
