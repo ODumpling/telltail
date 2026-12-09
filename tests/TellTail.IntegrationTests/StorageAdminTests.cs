@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Profiles;
+using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Data.Users;
 using TellTail.Storage.Embedded;
@@ -82,6 +83,31 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Equal(FileBytes(DuckDbEventStore.ProfileSegmentsFolder, DuckDbEventStore.FramesExtension), storage.Profiles.SidecarBytes);
         Assert.Equal(storage.Profiles.SegmentBytes + storage.Profiles.SidecarBytes, storage.Profiles.TotalBytes);
         Assert.Equal(storage.HotBytes + storage.Profiles.TotalBytes, storage.TotalBytes);
+    }
+
+    // #303 council: a span segment's trace id filter, written as it's archived and kept local, counts as the spans' sidecar
+    // bytes, in their total and the store's.
+    [Fact]
+    public async Task Counts_archived_span_segments_trace_id_filters_beside_them()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        store.UseArchive(new FakeSegmentArchive(), "p/", ArchiveOptions.DefaultCacheBytes);
+        await store.AppendAsync([Span("0000000000000001"), Span("0000000000000002")], Ct);
+        await store.SealSpansAsync(Ct);
+        Assert.Equal(0, (await Get(client)).Spans.SidecarBytes);
+
+        Assert.Equal(1, (await store.ArchiveAsync(DateTimeOffset.UtcNow.AddDays(1), RetentionPolicy.KeepForever, DateTimeOffset.UtcNow, Ct)).SegmentsArchived);
+        var storage = await Get(client);
+
+        var archived = Assert.Single(storage.Spans.Segments);
+        Assert.NotNull(archived.ArchiveKey);
+        Assert.NotNull(archived.Bloom);
+        Assert.True(storage.Spans.SidecarBytes > 0);
+        Assert.Equal(new FileInfo(Path.Combine(_dataPath, archived.Bloom)).Length, storage.Spans.SidecarBytes);
+        Assert.Equal(storage.Spans.SegmentBytes + storage.Spans.SidecarBytes, storage.Spans.TotalBytes);
+        Assert.Equal(storage.HotBytes + storage.Spans.TotalBytes, storage.TotalBytes);
     }
 
     [Fact]

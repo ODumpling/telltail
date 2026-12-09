@@ -341,7 +341,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 
     /// <summary>
     /// <see cref="SealAsync(CancellationToken)"/> for profile samples: <c>segments/profiles/yyyy/MM/dd/seg-&lt;uuidv7&gt;.parquet</c>,
-    /// sorted by service, type, unit, time, with its frame names in <c>seg-&lt;uuidv7&gt;.frames</c>; cataloged in <c>profile_segments</c>.
+    /// sorted by service, type, unit, time and stack id, with its frame names in <c>seg-&lt;uuidv7&gt;.frames</c>; cataloged in <c>profile_segments</c>.
     /// </summary>
     public Task<SegmentInfo?> SealProfilesAsync(CancellationToken cancellationToken = default) => SealAsync(ProfileSignal, cancellationToken);
 

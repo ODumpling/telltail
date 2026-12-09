@@ -42,7 +42,7 @@ public sealed partial class SegmentCompactor(
 
         if (!result.Paused)
         {
-            await UpgradeProfileSegmentsAsync(policy, cancellationToken);
+            await UpgradeProfileSegmentsAsync(policy, compaction.MaxProfileStackBytes, [.. result.Unreadable.Select(u => u.Path)], cancellationToken);
         }
 
         return result;
@@ -54,17 +54,19 @@ public sealed partial class SegmentCompactor(
     /// <summary>
     /// Profile segments written before frame ids (#303): a few rewritten with them per pass, so the old ones compaction
     /// leaves alone (big enough already) are read at the new cost too, without one pass holding the store for long. Each
-    /// is rewritten whole, as a merge of it alone would be.
+    /// is rewritten whole, as a merge of it alone would be, so under the same limit on stack bytes (none at 0 or less).
+    /// Segments compaction reported this pass (<paramref name="reported"/>) aren't reported again.
     /// </summary>
-    private async Task UpgradeProfileSegmentsAsync(RetentionPolicy policy, CancellationToken cancellationToken)
+    private async Task UpgradeProfileSegmentsAsync(
+        RetentionPolicy policy, long maxStackBytes, HashSet<string> reported, CancellationToken cancellationToken)
     {
-        var upgrade = await store.UpgradeProfileSegmentsAsync(policy, time.GetUtcNow(), ProfileUpgradesPerPass, cancellationToken);
-        foreach (var unreadable in upgrade.Unreadable)
+        var upgrade = await store.UpgradeProfileSegmentsAsync(policy, time.GetUtcNow(), ProfileUpgradesPerPass, maxStackBytes, cancellationToken);
+        foreach (var unreadable in upgrade.Unreadable.Where(u => reported.Add(u.Path)))
         {
             LogUnreadable(unreadable.Path, unreadable.Error);
         }
 
-        if (upgrade.Upgraded > 0)
+        if (upgrade.Upgraded > 0 || upgrade.Unreadable.Count > 0)
         {
             LogUpgraded(upgrade.Upgraded, upgrade.BytesBefore, upgrade.BytesAfter, upgrade.Remaining);
         }

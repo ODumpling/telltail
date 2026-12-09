@@ -700,7 +700,8 @@ public sealed class SegmentCompactorTests
         Assert.NotNull(segment.Frames);
     }
 
-    // The server passes Storage:Compaction:MaxProfileStackBytes through: at 0 a pass merges no profile segments.
+    // The server passes Storage:Compaction:MaxProfileStackBytes through: at 0 a pass merges no profile segments, and rewrites
+    // none from before frame ids either (#303: a rewrite sorts its rows as a merge does).
     [Fact]
     public async Task The_configured_stack_byte_limit_reaches_the_server_pass()
     {
@@ -710,6 +711,9 @@ public sealed class SegmentCompactorTests
         });
         var store = server.Services.GetRequiredService<DuckDbEventStore>();
         var yesterday = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var older = await CompactionTests.SealProfiles(store, yesterday.AddHours(-1), 3);
+        store.WriteFormat = SegmentInfo.CurrentFormat;
         for (var i = 0; i < 3; i++)
         {
             await CompactionTests.SealProfiles(store, yesterday.AddHours(i), 3);
@@ -718,6 +722,8 @@ public sealed class SegmentCompactorTests
         var result = await server.Services.GetRequiredService<TellTail.Server.SegmentCompactor>().RunAsync(Ct);
 
         Assert.Equal(0, result.SegmentsMerged);
-        Assert.Equal(3, (await store.ListProfileSegmentsAsync(Ct)).Count);
+        var segments = await store.ListProfileSegmentsAsync(Ct);
+        Assert.Equal(4, segments.Count);
+        Assert.Equal(SegmentInfo.FrameIdsFormat - 1, Assert.Single(segments, s => s.Id == older.Id).Format);
     }
 }
