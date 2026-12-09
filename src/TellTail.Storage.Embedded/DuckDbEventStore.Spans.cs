@@ -20,6 +20,14 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     private const string FirstCopyOrder =
         "ingested_at, start, duration_ns, status, parent_span_id NULLS LAST, name, service NULLS LAST";
 
+    // The waterfall's last tie-break, between copies equal in all of FirstCopyOrder (#320): the columns it leaves out, so
+    // the copy shown doesn't depend on how the sort runs. A map by its keys, then its values (each in the order stored).
+    // As the ClickHouse store's. The trace list leaves it out: it summarizes only FirstCopyOrder's columns, which such
+    // copies share.
+    private const string CopyTieBreak =
+        "kind, status_message NULLS LAST, environment NULLS LAST, api_key_id NULLS LAST, error_group NULLS LAST, " +
+        "attributes, events, links, map_keys(resource), map_values(resource)";
+
     private const string SpanSchema =
         """
         CREATE TABLE IF NOT EXISTS spans (
@@ -143,7 +151,8 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     /// <summary>
     /// Hot spans plus every cataloged span segment, filtered by trace id. Segments are sorted by trace id, so
     /// Parquet row-group statistics skip all but the row group that can hold the trace. A span stored twice
-    /// (e.g. a client retry after a lost response) is returned once, the first ingested.
+    /// (e.g. a client retry after a lost response) is returned once, the first ingested (<see cref="FirstCopyOrder"/>;
+    /// copies equal in all of it, by <see cref="CopyTieBreak"/>).
     /// </summary>
     public async Task<IReadOnlyList<Span>> GetTraceAsync(
         string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default)
@@ -184,7 +193,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         command.CommandText =
             $"""
             SELECT {SpanColumns} FROM ({source})
-            QUALIFY row_number() OVER (PARTITION BY span_id ORDER BY {FirstCopyOrder}) = 1
+            QUALIFY row_number() OVER (PARTITION BY span_id ORDER BY {FirstCopyOrder}, {CopyTieBreak}) = 1
             ORDER BY start, span_id
             LIMIT $limit
             """;
@@ -308,7 +317,8 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         await using var command = connection.CreateCommand();
         // Candidates: traces with a matching span in range (any copy). Then their spans, each once (the copy the
         // waterfall shows), and the traces where one of those still matches. The root is the parentless span, else the
-        // earliest: arg_min over (has parent, start). One struct so a root without a service doesn't take a child's
+        // earliest; of those that start together, the lowest span id (each span is there once, #320): arg_min over (has
+        // parent, start, span id), as ClickHouse's. One struct so a root without a service doesn't take a child's
         // (arg_min skips null args). Durations are summed in 128 bits: nanoseconds after 2262 overflow 64.
         command.CommandText =
             $"""
@@ -320,12 +330,12 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
                        min(start) AS start,
                        CAST(least(max(CAST(epoch_us(start) AS HUGEINT) * 1000 + duration_ns) - min(CAST(epoch_us(start) AS HUGEINT)) * 1000,
                                   9223372036854775807) AS BIGINT) AS duration_ns,
-                       arg_min(struct_pack(name := name, service := service), (parent_span_id IS NOT NULL, start)) AS root,
+                       arg_min(struct_pack(name := name, service := service), (parent_span_id IS NOT NULL, start, span_id)) AS root,
                        count(*) AS spans,
                        count(*) FILTER (WHERE status = 'Error') AS errors,
                        bool_or(parent_span_id IS NULL) AS has_root
                 FROM (
-                    SELECT trace_id, parent_span_id, name, service, start, duration_ns, status,
+                    SELECT trace_id, span_id, parent_span_id, name, service, start, duration_ns, status,
                            {(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match
                     FROM ({Source(SpanColumns, allSegments)})
                     WHERE trace_id IN (SELECT trace_id FROM candidates)

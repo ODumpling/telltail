@@ -137,7 +137,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
     /// <summary>
     /// The trace's spans through the trace id bloom filter. A span stored twice (e.g. a client retry after a lost
-    /// response) is returned once, the first ingested.
+    /// response) is returned once, the first ingested (<see cref="FirstCopyOrder"/>; copies equal in all of it, by
+    /// <see cref="CopyTieBreak"/>).
     /// </summary>
     public async Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default)
     {
@@ -148,7 +149,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             $$"""
             SELECT {{SpanColumns}} FROM (
                 SELECT {{SpanColumns}} FROM spans WHERE trace_id = {trace_id:String}
-                ORDER BY span_id, {{FirstCopyOrder}} LIMIT 1 BY span_id
+                ORDER BY span_id, {{FirstCopyOrder}}, {{CopyTieBreak}} LIMIT 1 BY span_id
             )
             ORDER BY start, span_id
             LIMIT {limit:UInt32}
@@ -194,6 +195,14 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     private const string FirstCopyOrder =
         "ingested_at, start, duration_ns, status, parent_span_id NULLS LAST, name, service NULLS LAST";
 
+    // The waterfall's last tie-break, between copies equal in all of FirstCopyOrder (#320): the columns it leaves out, so
+    // the copy shown doesn't depend on how the sort runs. A map by its keys, then its values (each in the order stored).
+    // As the embedded store's. The trace list leaves it out: it summarizes only FirstCopyOrder's columns, which such
+    // copies share, and the tie-break would have it sort every candidate span's attributes, events and links.
+    private const string CopyTieBreak =
+        "kind, status_message NULLS LAST, environment NULLS LAST, api_key_id NULLS LAST, error_group NULLS LAST, " +
+        "attributes, events, links, mapKeys(resource), mapValues(resource)";
+
     /// <inheritdoc />
     /// <remarks>
     /// The ids of traces with a matching span in range, then every span of those traces (any start), so a trace that
@@ -237,15 +246,16 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         // Candidates: traces with a matching span in range (any copy). Then their spans, each once (the copy the
         // waterfall shows), and the traces where one of those still matches. The root is the parentless span, else the
-        // earliest: argMin over (has parent, start); a tuple value, so a root without a service doesn't take a child's.
-        // Durations are summed in 128 bits, then capped to 64.
+        // earliest; of those that start together, the lowest span id (each span is there once, #320): argMin over (has
+        // parent, start, span id), as the embedded store's; a tuple value, so a root without a service doesn't take a
+        // child's. Durations are summed in 128 bits, then capped to 64.
         var sql =
             $$"""
             SELECT trace_id,
                    min(start) AS trace_start,
                    toInt64(least(max(toInt128(toUnixTimestamp64Nano(start)) + duration_ns) - toInt128(toUnixTimestamp64Nano(min(start))),
                                  toInt128(9223372036854775807))) AS trace_duration,
-                   argMin(tuple(name, service), tuple(parent_span_id IS NOT NULL, start)) AS root,
+                   argMin(tuple(name, service), tuple(parent_span_id IS NOT NULL, start, span_id)) AS root,
                    count() AS span_count,
                    countIf(status = 'Error') AS error_count,
                    max(parent_span_id IS NULL) AS has_root
