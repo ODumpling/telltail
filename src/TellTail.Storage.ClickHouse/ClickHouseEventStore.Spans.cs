@@ -23,9 +23,9 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
     /// <summary>
     /// Past this many bytes, a trace search's sort (every span of its candidate traces, to keep each span's first copy)
-    /// and its aggregation by trace spill to disk rather than hold those spans in memory (the sort's limit is shared
-    /// across its streams, and it spills whatever the server's free memory). Settable so tests run the spilling paths on
-    /// a few spans.
+    /// and its aggregation by trace, and the waterfall's sort of a trace's spans, spill to disk rather than hold those
+    /// spans in memory (a sort's limit is shared across its streams, and it spills whatever the server's free memory).
+    /// Settable so tests run the spilling paths on a few spans.
     /// </summary>
     internal long TraceSpillBytes { get; set; } = 512L * 1024 * 1024;
 

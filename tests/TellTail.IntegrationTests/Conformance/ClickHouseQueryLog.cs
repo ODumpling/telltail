@@ -118,10 +118,10 @@ internal static class ClickHouseQueryLog
     /// A query that ran with the spill settings: the sort's byte limit it set (0 if none), the ratio of the server's memory
     /// its sort waited for before spilling (<c>max_bytes_ratio_before_external_sort</c>, 0 for none; null on a server without
     /// the setting, which spills a sort at its byte limit alone), the size of the blocks a spilled sort writes
-    /// (<c>prefer_external_sort_block_bytes</c>, 0 for the default), the parts it wrote to disk and its peak memory
-    /// (<c>memory_usage</c>).
+    /// (<c>prefer_external_sort_block_bytes</c>, 0 for the default), the parts it wrote to disk, its peak memory
+    /// (<c>memory_usage</c>) and its duration.
     /// </summary>
-    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes)
+    public readonly record struct Spill(long SortBytes, double? SortRatio, long SortBlockBytes, long AggregationParts, long SortParts, long MemoryBytes, long DurationMs)
     {
         /// <summary>Whether its sort spilled at its byte limit alone, whatever the server's memory.</summary>
         public bool SortByBytesAlone => SortRatio is null or 0;
@@ -130,7 +130,7 @@ internal static class ClickHouseQueryLog
         public bool SmallSortBlocks => SortBlockBytes == 1024 * 1024;
 
         public override string ToString() => string.Create(CultureInfo.InvariantCulture,
-            $"Spill {{ SortBytes = {SortBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB }}");
+            $"Spill {{ SortBytes = {SortBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB, Duration = {DurationMs} ms }}");
     }
 
     /// <summary>
@@ -168,7 +168,8 @@ internal static class ClickHouseQueryLog
                           toFloat64OrNull(Settings['max_bytes_ratio_before_external_sort']),
                           (SELECT any(toFloat64OrNull(value)) FROM system.settings WHERE name = 'max_bytes_ratio_before_external_sort')),
                        toInt64OrZero(Settings['prefer_external_sort_block_bytes']),
-                       ProfileEvents['ExternalAggregationWritePart'], ProfileEvents['ExternalSortWritePart'], memory_usage
+                       ProfileEvents['ExternalAggregationWritePart'], ProfileEvents['ExternalSortWritePart'], memory_usage,
+                       query_duration_ms
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase()
                   AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
@@ -185,7 +186,8 @@ internal static class ClickHouseQueryLog
                         Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture),
                         Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture),
-                        Convert.ToInt64(reader.GetValue(5), CultureInfo.InvariantCulture)));
+                        Convert.ToInt64(reader.GetValue(5), CultureInfo.InvariantCulture),
+                        Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture)));
                 }
             }
 
