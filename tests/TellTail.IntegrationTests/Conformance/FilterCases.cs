@@ -1013,6 +1013,8 @@ public static class FilterCases
         [
             """{"Client":{"Ip":"10.0.0.5","Port":443},"Client.Ip":"dotted-c"}""",
             """{"Client.Ip":"dotted-c","Client":{"Ip":"10.0.0.1","Geo":{"Zone":{"Id":7}}}}""",
+            // Client an array of objects, in a segment where the other rows have it an object: Client.Ip is missing here.
+            """{"Client":[{"Ip":"10.0.0.1","Port":443}],"Elapsed":90}""",
         ],
     ]);
 
@@ -1027,12 +1029,15 @@ public static class FilterCases
         { "`Client.Ip` = '10.0.0.1'", ["n4"] },
         { "`Client.Ip` like 'dotted-%'", ["n1", "n5", "n13", "n14"] },
         { "Client.Ip like '10.0.0.%'", ["n1", "n2", "n3", "n5", "n10", "n11", "n12", "n13", "n14"] },
-        { "Client.Ip != '10.0.0.1'", ["n2", "n4", "n5", "n6", "n7", "n8", "n9", "n11", "n12", "n13"] },
+        { "Client.Ip != '10.0.0.1'", ["n2", "n4", "n5", "n6", "n7", "n8", "n9", "n11", "n12", "n13", "n15"] },
         { "Client.Ip = `Client.Ip`", [] },
         { "Client.Ip in ['10.0.0.2', 42]", ["n2", "n7", "n12"] },
-        // Other types than the one a segment shreds, missing (Client not an object), null, an array.
+        // Other types than the one a segment shreds, missing (Client not an object, or an array), null, an array.
         { "Client.Ip = 42", ["n7"] },
-        { "Client.Ip = null", ["n4", "n6", "n8"] },
+        { "Client.Ip = null", ["n4", "n6", "n8", "n15"] },
+        { "Client[0].Ip = '10.0.0.1'", ["n15"] },
+        { "Client.`0`.Ip = '10.0.0.1' and Client[0].Port = 443", ["n15"] },
+        { "Client[?].Ip = '10.0.0.1' or Client.Ip = '10.0.0.1'", ["n1", "n3", "n10", "n14", "n15"] },
         { "has(Client.Ip)", ["n1", "n2", "n3", "n5", "n7", "n9", "n10", "n11", "n12", "n13", "n14"] },
         { "Client.Port = 443", ["n1", "n8", "n10", "n13"] },
         { "Client.Port = '443'", ["n3"] },

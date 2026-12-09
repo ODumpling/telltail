@@ -38,6 +38,8 @@ public sealed partial class DuckDbEventStore
     /// The attribute paths (top-level keys, and keys of nested objects up to <see cref="MaxShredDepth"/> keys deep) most
     /// often holding a scalar (as their most frequent scalar type) in a sample of the rows of <paramref name="source"/>
     /// matching <paramref name="where"/>, at most <see cref="ShreddedProperties"/>, in column order (<see cref="SortShredded"/>).
+    /// Ties go to the shallower path, then in key order, so where frequencies tie a top-level key keeps the column it got
+    /// before nested paths were shredded too.
     /// </summary>
     private async Task<IReadOnlyList<ShreddedProperty>> ChooseShreddedAsync(
         DuckDBConnection connection, Signal signal, string source, string? where, IReadOnlyList<SqlParameter> parameters,
@@ -48,12 +50,14 @@ public sealed partial class DuckDbEventStore
             return [];
         }
 
-        // Each depth's members with their key path; the next depth walks the objects among them. Materialized, so
-        // every depth reads the same sample, once.
-        var levels = new StringBuilder("l1 AS MATERIALIZED (SELECT [j.key] AS path, j.type, j.value FROM s, json_each(s.attributes) j)");
+        // Each depth's members with their key path and JSON type; the next depth walks the objects among them, so only
+        // an object's value is carried (NULL for others: a large string or array is never copied), and the deepest
+        // carries none. Materialized, so every depth reads the same sample, once.
+        string Value(int depth) => depth < MaxShredDepth ? "CASE WHEN j.type = 'OBJECT' THEN j.value END" : "NULL::JSON";
+        var levels = new StringBuilder($"l1 AS MATERIALIZED (SELECT [j.key] AS path, j.type, {Value(1)} AS value FROM s, json_each(s.attributes) j)");
         for (var depth = 2; depth <= MaxShredDepth; depth++)
         {
-            levels.Append($", l{depth} AS MATERIALIZED (SELECT list_append(p.path, j.key) AS path, j.type, j.value FROM l{depth - 1} p, json_each(p.value) j WHERE p.type = 'OBJECT')");
+            levels.Append($", l{depth} AS MATERIALIZED (SELECT list_append(p.path, j.key) AS path, j.type, {Value(depth)} AS value FROM l{depth - 1} p, json_each(p.value) j WHERE p.value IS NOT NULL)");
         }
 
         await using var command = connection.CreateCommand();
@@ -75,7 +79,7 @@ public sealed partial class DuckDbEventStore
                 GROUP BY path, kind
             )
             WHERE rank = 1
-            ORDER BY n DESC, path
+            ORDER BY n DESC, len(path), path
             LIMIT $shred_limit
             """;
         command.Parameters.Add(new DuckDBParameter("shred_limit", ShreddedProperties));
@@ -126,11 +130,11 @@ public sealed partial class DuckDbEventStore
                 ? []
                 : [.. names.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new ShreddedProperty([p.Key], Enum.Parse<SqlType>(p.Value)))];
 
-    /// <summary>The shredded properties of the catalog row <paramref name="reader"/> is on: its <c>shredded</c> at <paramref name="names"/>, then <c>shredded_paths</c>.</summary>
-    private static IReadOnlyList<ShreddedProperty> ReadShredded(DbDataReader reader, int names) =>
+    /// <summary>The shredded properties of the catalog row <paramref name="reader"/> is on: its <c>shredded</c> at <paramref name="names"/>, <c>shredded_paths</c> at <paramref name="paths"/>.</summary>
+    private static IReadOnlyList<ShreddedProperty> ReadShredded(DbDataReader reader, int names, int paths) =>
         ReadShredded(
             reader.IsDBNull(names) ? null : reader.GetFieldValue<Dictionary<string, string>>(names),
-            reader.IsDBNull(names + 1) ? null : reader.GetFieldValue<Dictionary<string, string>>(names + 1));
+            reader.IsDBNull(paths) ? null : reader.GetFieldValue<Dictionary<string, string>>(paths));
 
     /// <summary>The attribute paths (and types) translating <paramref name="translate"/>'s query would read from the JSON.</summary>
     private static List<ShreddedProperty> AttributesRead(Action<AttributeColumns> translate)

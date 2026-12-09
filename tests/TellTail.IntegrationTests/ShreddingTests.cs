@@ -223,20 +223,8 @@ public sealed class ShreddingTests : IDisposable
             segment = (await store.SealAsync(Ct))!;
         }
 
-        var file = File(segment);
         string[] names = ["A", "Client.Ip", "a/b", "a~"];
-        await Execute(
-            $"COPY (SELECT *, {string.Join(", ", names.Select((name, i) => $"'col:' || json_extract_string(attributes, '{DuckDbDialect.Instance.JsonPath([name])}') AS __shred{i}"))} " +
-            $"FROM read_parquet('{file}')) TO '{file}.new' (FORMAT parquet)");
-        System.IO.File.Move(file + ".new", file, overwrite: true);
-        await using (var hot = new DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}"))
-        {
-            await hot.OpenAsync(Ct);
-            await using var catalog = hot.CreateCommand();
-            catalog.CommandText =
-                $"UPDATE segments SET shredded = MAP {{{string.Join(", ", names.Select(n => $"'{n}': 'String'"))}}}, shredded_paths = NULL WHERE id = '{segment.Id}'";
-            Assert.Equal(1, await catalog.ExecuteNonQueryAsync(Ct));
-        }
+        await CatalogByNameAsync(segment, names, "col:");
 
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
@@ -260,6 +248,96 @@ public sealed class ShreddingTests : IDisposable
             Assert.Equal(["r1", "r1"], await Matches(store, "Client.Ip = 'n1'"));
             Assert.Equal(["r1"], await Matches(store, "`Client.Ip` = 'd1'"));
         }
+    }
+
+    [Fact]
+    public async Task Compaction_merges_segments_cataloged_by_name_and_by_path_into_one_keyed_by_path()
+    {
+        string[] rows =
+        [
+            """{"A":"r0","Client.Ip":"d0","Client":{"Ip":"n0"},"a/b":"s0","a~":"t0"}""",
+            """{"A":"r1","Client.Ip":"d1","Client":{"Ip":"n1"},"a/b":"s1","a~":"t1"}""",
+        ];
+        SegmentInfo legacy;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            store.ShreddedProperties = 0;
+            await store.AppendAsync(Events(rows), Ct);
+            legacy = (await store.SealAsync(Ct))!;
+        }
+
+        await CatalogByNameAsync(legacy, ["A", "Client.Ip", "a/b", "a~"], prefix: "");
+
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            store.ShreddedProperties = 100;
+            await store.AppendAsync(Events(rows), Ct);
+            var current = (await store.SealAsync(Ct))!;
+            Assert.Contains(new ShreddedProperty(["Client", "Ip"], SqlType.String), current.Shredded);
+            Assert.Contains(new ShreddedProperty(["Client.Ip"], SqlType.String), current.Shredded);
+
+            async Task ReadsAsync()
+            {
+                Assert.Equal(["r1", "r1"], await Matches(store, "Client.Ip = 'n1'"));
+                Assert.Equal(["r0", "r0"], await Matches(store, "`Client.Ip` = 'd0'"));
+                Assert.Equal(["r0", "r0"], await Matches(store, "`a/b` = 's0' and `a~` like 't%'"));
+                Assert.Empty(await Matches(store, "Client.Ip = 'd0' or `Client.Ip` = 'n0'"));
+                var counts = await store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*) where Client.Ip like 'n%' and `Client.Ip` like 'd%'") }, Ct);
+                Assert.Equal(4.0, counts.Rows.Single()[0]);
+            }
+
+            await ReadsAsync();
+
+            var result = await store.CompactAsync(RetentionPolicy.KeepForever, T0.AddDays(2), 1_000_000, Ct);
+
+            Assert.Equal(2, result.SegmentsMerged);
+            var merged = (await store.ListSegmentsAsync(Ct)).Single();
+            Assert.Equal(
+                [.. new[] { "A", "Client.Ip", "a/b", "a~" }.Select(n => new ShreddedProperty([n], SqlType.String)).Append(new ShreddedProperty(["Client", "Ip"], SqlType.String))
+                    .OrderBy(p => p.Pointer, StringComparer.Ordinal)],
+                merged.Shredded);
+            await ReadsAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Where_frequencies_tie_top_level_keys_keep_their_columns()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+
+        // Every row holds all four scalars. By key alone A.x and Client.Ip would come first; shallower paths win ties.
+        string[] rows = [.. Enumerable.Range(0, 4).Select(i => $$"""{"A":{"x":{{i}}},"Client":{"Ip":"i{{i}}"},"Y":"y{{i}}","Z":{{i}}}""")];
+        store.ShreddedProperties = 2;
+        await store.AppendAsync(Events(rows), Ct);
+        Assert.Equal([new ShreddedProperty(["Y"], SqlType.String), new ShreddedProperty(["Z"], SqlType.Number)], (await store.SealAsync(Ct))!.Shredded);
+
+        // With a slot left after the top-level keys, the tie between nested paths goes by key.
+        store.ShreddedProperties = 3;
+        await store.AppendAsync(Events(rows), Ct);
+        Assert.Equal(
+            [new ShreddedProperty(["A", "x"], SqlType.Number), new ShreddedProperty(["Y"], SqlType.String), new ShreddedProperty(["Z"], SqlType.Number)],
+            (await store.SealAsync(Ct))!.Shredded);
+    }
+
+    /// <summary>
+    /// Rewrites <paramref name="segment"/>'s file and catalog row as written before paths: a column per top-level
+    /// name in <paramref name="names"/> (in that order, which must be name order), holding <paramref name="prefix"/> and
+    /// the string value, and the catalog's <c>shredded</c> keyed by name, <c>shredded_paths</c> NULL. The store must be closed.
+    /// </summary>
+    private async Task CatalogByNameAsync(SegmentInfo segment, string[] names, string prefix)
+    {
+        Assert.Equal(names.Order(StringComparer.Ordinal), names);
+        var file = File(segment);
+        await Execute(
+            $"COPY (SELECT *, {string.Join(", ", names.Select((name, i) => $"'{prefix}' || json_extract_string(attributes, '{DuckDbDialect.Instance.JsonPath([name])}') AS __shred{i}"))} " +
+            $"FROM read_parquet('{file}')) TO '{file}.new' (FORMAT parquet)");
+        System.IO.File.Move(file + ".new", file, overwrite: true);
+        await using var hot = new DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}");
+        await hot.OpenAsync(Ct);
+        await using var catalog = hot.CreateCommand();
+        catalog.CommandText =
+            $"UPDATE segments SET shredded = MAP {{{string.Join(", ", names.Select(n => $"'{n}': 'String'"))}}}, shredded_paths = NULL WHERE id = '{segment.Id}'";
+        Assert.Equal(1, await catalog.ExecuteNonQueryAsync(Ct));
     }
 
     private string File(SegmentInfo segment) => Path.Combine(_dataPath, segment.Path);

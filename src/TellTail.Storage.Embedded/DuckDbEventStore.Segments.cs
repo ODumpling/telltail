@@ -284,7 +284,7 @@ public sealed partial class DuckDbEventStore
                 reader.GetFieldValue<List<string>>(6),
                 reader.GetFieldValue<List<string>>(7),
                 reader.GetFieldValue<DateTimeOffset>(8),
-                ReadShredded(reader, 9),
+                ReadShredded(reader, names: 9, paths: 10),
                 GetNullableString(reader, 11),
                 reader.IsDBNull(12) ? 0 : reader.GetInt32(12),
                 GetNullableString(reader, 13))
@@ -464,7 +464,7 @@ public sealed partial class DuckDbEventStore
                 reader.GetString(0),
                 reader.GetFieldValue<DateTimeOffset>(1),
                 reader.GetFieldValue<DateTimeOffset>(2),
-                ReadShredded(reader, 3),
+                ReadShredded(reader, names: 3, paths: 4),
                 reader.IsDBNull(5) ? 0 : reader.GetInt32(5)));
         }
 

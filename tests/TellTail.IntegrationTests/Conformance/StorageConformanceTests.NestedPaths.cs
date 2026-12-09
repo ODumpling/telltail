@@ -61,9 +61,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             return [.. rows.Select(row => string.Join('|', row.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.Null ? "null" : v.ToString()))).Order(StringComparer.Ordinal)];
         }
 
-        Assert.Equal(["Bergen|1", "Oslo|3", "null|10"], await GroupsAsync("select count(*) group by Client.Geo.City"));
+        Assert.Equal(["Bergen|1", "Oslo|3", "null|11"], await GroupsAsync("select count(*) group by Client.Geo.City"));
         Assert.Equal(
-            ["10.0.0.1|1", "10.0.0.2|1", "dotted-a|1", "dotted-b|1", "dotted-c|2", "null|8"],
+            ["10.0.0.1|1", "10.0.0.2|1", "dotted-a|1", "dotted-b|1", "dotted-c|2", "null|9"],
             await GroupsAsync("select count(*) group by `Client.Ip`"));
         Assert.Equal(["0|2", "3|4"], await GroupsAsync("select count(*) where Client.Port >= 80 group by Client.Port % 4"));
     }
