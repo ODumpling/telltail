@@ -1702,6 +1702,66 @@ export async function restoreBackup(archive: File, passphrase: string): Promise<
   return (await (await send('POST', '/api/admin/backup/restore', form)).json()) as RestoredBackup
 }
 
+/** Scheduled event data snapshots (`Snapshots:*` settings); `maxAgeSeconds` 0 keeps them by count only. */
+export type SnapshotSchedule = { enabled: boolean; intervalSeconds: number; retain: number; maxAgeSeconds: number }
+
+/** This node's last snapshot since it started; `error` says why it failed, `warning` why old ones weren't deleted. */
+export type SnapshotRun = {
+  at: string
+  succeeded: boolean
+  scheduled: boolean
+  id: string | null
+  files: number
+  copiedFiles: number
+  copiedBytes: number
+  snapshotsDeleted: number
+  error: string | null
+  warning: string | null
+}
+
+/** A complete snapshot; `bytes` is what a restore downloads, `copiedFiles` what it didn't share with earlier ones. */
+export type EventSnapshot = {
+  id: string
+  createdAt: string
+  serverVersion: string | null
+  segments: number
+  hotRows: number
+  files: number
+  bytes: number
+  copiedFiles: number
+  copiedBytes: number
+  missingFiles: string[]
+}
+
+/**
+ * `supported` is false on ClickHouse (nothing else is set then). `snapshots`: complete ones in the destination,
+ * newest first; `snapshotsError`: why it couldn't be listed; `unreadable`: manifests that couldn't be read.
+ */
+export type SnapshotStatus = {
+  supported: boolean
+  destination: string | null
+  schedule: SnapshotSchedule
+  running: boolean
+  lastRun: SnapshotRun | null
+  lastSuccessAt: string | null
+  nextRunAt: string | null
+  snapshots: EventSnapshot[]
+  unreadable: string[]
+  snapshotsError: string | null
+}
+
+export const snapshotStatusQuery = queryOptions({
+  queryKey: ['snapshots'],
+  queryFn: () => getJson<SnapshotStatus>('/api/admin/snapshots'),
+  // Follow a snapshot being taken until it ends.
+  refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
+})
+
+/** Starts a snapshot in the background. A refusal (one is already running, or ClickHouse) is an {@link ApiError}. */
+export async function createSnapshot(): Promise<void> {
+  await send('POST', '/api/admin/snapshots')
+}
+
 /** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */
 export type User = {
   id: string

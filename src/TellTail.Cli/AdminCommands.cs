@@ -19,7 +19,7 @@ public static class AdminCommands
     private const string BackupPath = "api/admin/backup";
 
     public static Command Admin(CliHost host, GlobalOptions global) =>
-        new("admin", "Server administration (Admin).") { Backup(host, global) };
+        new("admin", "Server administration (Admin).") { Backup(host, global), SnapshotCommands.Snapshot(host, global) };
 
     private static Command Backup(CliHost host, GlobalOptions global)
     {

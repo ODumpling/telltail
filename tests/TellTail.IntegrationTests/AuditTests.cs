@@ -321,6 +321,9 @@ public sealed class AuditTests : IAsyncDisposable
             }),
             // The backup just taken: the same users and stamps, so both clients stay signed in.
             ("RestoreBackup", AuditActions.BackupRestore, () => BackupTests.RestoreAsync(admin, backup)),
+
+            // Taken in the background (to the default folder in the data folder); the request records who asked.
+            ("CreateSnapshot", AuditActions.SnapshotCreate, () => admin.PostAsync("/api/admin/snapshots", null, Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
 

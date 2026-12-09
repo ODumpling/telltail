@@ -2,7 +2,7 @@ import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn, signedInAs } from '@/test/render-app'
-import type { BackupStatus, RestoredBackup } from '@/lib/api'
+import type { BackupStatus, RestoredBackup, SnapshotStatus } from '@/lib/api'
 
 const passphrase = 'a long backup passphrase'
 
@@ -13,6 +13,19 @@ const off: BackupStatus = {
   nextRunAt: null,
   files: [],
   filesError: null,
+}
+
+const noSnapshots: SnapshotStatus = {
+  supported: true,
+  destination: '/data/snapshots',
+  schedule: { enabled: false, intervalSeconds: 86_400, retain: 7, maxAgeSeconds: 0 },
+  running: false,
+  lastRun: null,
+  lastSuccessAt: null,
+  nextRunAt: null,
+  snapshots: [],
+  unreadable: [],
+  snapshotsError: null,
 }
 
 const restored: RestoredBackup = {
@@ -29,7 +42,13 @@ const restored: RestoredBackup = {
 
 function stubBackup(
   status: BackupStatus,
-  handlers: { restore?: () => Response; create?: () => Response; auth?: () => Response } = {},
+  handlers: {
+    restore?: () => Response
+    create?: () => Response
+    auth?: () => Response
+    snapshots?: () => SnapshotStatus
+    snapshot?: () => Response
+  } = {},
 ) {
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input)
@@ -48,6 +67,9 @@ function stubBackup(
         })
       )
     if (url === '/api/admin/backup/restore' && method === 'POST') return handlers.restore?.() ?? Response.json(restored)
+    if (url === '/api/admin/snapshots' && method === 'GET') return Response.json(handlers.snapshots?.() ?? noSnapshots)
+    if (url === '/api/admin/snapshots' && method === 'POST')
+      return handlers.snapshot?.() ?? Response.json({ running: true, destination: '/data/snapshots' }, { status: 202 })
     return new Response(null, { status: 404 })
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -213,6 +235,108 @@ describe('Settings > Backup', () => {
     stubBackup(off)
     renderApp('/settings/backup')
     expect(await screen.findByText(/^Off\./)).toHaveTextContent('Backup:Enabled')
+  })
+
+  it('lists event data snapshots and the last run, and takes one now', async () => {
+    const user = userEvent.setup()
+    let status: SnapshotStatus = {
+      ...noSnapshots,
+      schedule: { enabled: true, intervalSeconds: 86_400, retain: 7, maxAgeSeconds: 0 },
+      lastRun: {
+        at: '2026-12-06T00:00:00Z',
+        succeeded: true,
+        scheduled: true,
+        id: '20261206-000000-000-abcdef',
+        files: 30,
+        copiedFiles: 4,
+        copiedBytes: 4096,
+        snapshotsDeleted: 1,
+        error: null,
+        warning: null,
+      },
+      nextRunAt: '2026-12-07T00:00:00Z',
+      snapshots: [
+        {
+          id: '20261206-000000-000-abcdef',
+          createdAt: '2026-12-06T00:00:00Z',
+          serverVersion: '1.2.3',
+          segments: 12,
+          hotRows: 3456,
+          files: 30,
+          bytes: 3 * 1024 * 1024,
+          copiedFiles: 4,
+          copiedBytes: 4096,
+          missingFiles: [],
+        },
+      ],
+    }
+    const fetchMock = stubBackup(off, {
+      snapshots: () => status,
+      snapshot: () => {
+        status = { ...status, running: true }
+        return Response.json({ running: true, destination: '/data/snapshots' }, { status: 202 })
+      },
+    })
+
+    renderApp('/settings/backup')
+
+    const section = await screen.findByRole('region', { name: 'Event data snapshots' })
+    expect(await screen.findByText(/Every 1 day, keeping the newest 7\./)).toBeInTheDocument()
+    expect(section).toHaveTextContent('/data/snapshots')
+    expect(screen.getByRole('status')).toHaveTextContent('30 files, 4 copied (4.0 KB), 1 old ones deleted.')
+    const table = screen.getByRole('table', { name: 'Event data snapshots' })
+    expect(table).toHaveTextContent('20261206-000000-000-abcdef')
+    expect(table).toHaveTextContent('3,456')
+    expect(table).toHaveTextContent('3.0 MB')
+
+    await user.click(screen.getByRole('button', { name: 'Take a snapshot now' }))
+
+    expect(await screen.findByRole('button', { name: 'Taking a snapshot…' })).toBeDisabled()
+    const [post] = calls(fetchMock, 'POST', '/api/admin/snapshots')
+    expect(post[1]?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
+  })
+
+  it('shows why a snapshot failed or was refused', async () => {
+    const user = userEvent.setup()
+    stubBackup(off, {
+      snapshots: () => ({
+        ...noSnapshots,
+        lastRun: {
+          at: '2026-12-06T00:00:00Z',
+          succeeded: false,
+          scheduled: true,
+          id: null,
+          files: 0,
+          copiedFiles: 0,
+          copiedBytes: 0,
+          snapshotsDeleted: 0,
+          error: 'Disk full.',
+          warning: null,
+        },
+      }),
+      snapshot: () =>
+        Response.json(
+          { title: 'A snapshot is already being taken. Try again once it has finished.', status: 409, code: 'busy' },
+          { status: 409 },
+        ),
+    })
+
+    renderApp('/settings/backup')
+
+    expect(await screen.findByText(/The last snapshot, at .*, failed: Disk full\./)).toBeInTheDocument()
+    expect(screen.getByText(/Not scheduled/)).toHaveTextContent('Snapshots:Enabled')
+    await user.click(screen.getByRole('button', { name: 'Take a snapshot now' }))
+    expect(await screen.findByText('A snapshot is already being taken. Try again once it has finished.')).toHaveAttribute(
+      'role',
+      'alert',
+    )
+  })
+
+  it('points ClickHouse servers to ClickHouse’s own backups', async () => {
+    stubBackup(off, { snapshots: () => ({ ...noSnapshots, supported: false, destination: null }) })
+    renderApp('/settings/backup')
+    expect(await screen.findByText(/use ClickHouse’s own backups/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Take a snapshot now' })).not.toBeInTheDocument()
   })
 
   it('is only for admins', async () => {

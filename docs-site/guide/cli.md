@@ -220,6 +220,20 @@ refuses to overwrite a file without `--force`, and writes it readable by you onl
 server, so it asks you to type `restore` first; in scripts, pass `--yes`. Afterwards your profile's access token works
 only if it is in the backup: if not, `telltail login` again.
 
+## Snapshots
+
+Snapshots of the server's event data (Admin; embedded store; see [Event data snapshots](/operations/snapshots)), taken
+by the server into its configured destination:
+
+```sh
+telltail admin snapshot create          # starts one in the background
+telltail admin snapshot create --wait   # ... and waits for it, failing if it fails
+telltail admin snapshot status          # settings, the last run, the snapshots in the destination
+```
+
+Restoring isn't done through the API: run the server binary's `snapshot restore` with the server stopped (see
+[Restore](/operations/snapshots#restore)).
+
 ## Exit codes
 
 | Code | Meaning |

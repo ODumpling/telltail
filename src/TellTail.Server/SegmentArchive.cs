@@ -162,7 +162,10 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
                 Key = key,
                 FilePath = localPath,
                 MD5Digest = Convert.ToBase64String(md5),
-                ContentType = "application/vnd.apache.parquet",
+                // Segments and exported tables are Parquet; snapshot manifests JSON; sidecars binary.
+                ContentType = key.EndsWith(".parquet", StringComparison.Ordinal) ? "application/vnd.apache.parquet"
+                    : key.EndsWith(".json", StringComparison.Ordinal) ? "application/json"
+                    : "application/octet-stream",
 
                 // A plain body with its Content-Length, not aws-chunked with a streaming signature, which some
                 // S3-compatible services handle poorly. Content-MD5 checks the body.
@@ -206,6 +209,22 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
         }
+    }
+
+    public async Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken)
+    {
+        var objects = new List<ArchiveObject>();
+        var request = new ListObjectsV2Request { BucketName = _bucket, Prefix = prefix };
+        ListObjectsV2Response response;
+        do
+        {
+            response = await _client.ListObjectsV2Async(request, cancellationToken);
+            objects.AddRange((response.S3Objects ?? []).Select(o => new ArchiveObject(o.Key, o.Size ?? 0)));
+            request.ContinuationToken = response.NextContinuationToken;
+        }
+        while (response.IsTruncated == true);
+
+        return objects;
     }
 
     public void Dispose() => _client.Dispose();

@@ -59,4 +59,8 @@ public sealed class FakeSegmentArchive : ISegmentArchive
         Interlocked.Increment(ref _deletes);
         return Task.CompletedTask;
     }
+
+    public Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<ArchiveObject>>(
+            [.. Objects.Where(o => o.Key.StartsWith(prefix, StringComparison.Ordinal)).Select(o => new ArchiveObject(o.Key, o.Value.Length))]);
 }

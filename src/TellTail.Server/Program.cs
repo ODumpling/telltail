@@ -20,7 +20,7 @@ try
     builder.Services.AddWindowsService();
     builder.Services.AddSystemd();
 
-    if (MigrateCommand.Matches(args))
+    if (MigrateCommand.Matches(args) || SnapshotCommand.Matches(args))
     {
         using var cancel = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
@@ -28,7 +28,9 @@ try
             e.Cancel = true;
             cancel.Cancel();
         };
-        return await MigrateCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token);
+        return MigrateCommand.Matches(args)
+            ? await MigrateCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token)
+            : await SnapshotCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token);
     }
 
     builder.AddServiceDefaults();

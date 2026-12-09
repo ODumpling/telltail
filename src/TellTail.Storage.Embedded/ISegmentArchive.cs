@@ -22,7 +22,16 @@ public interface ISegmentArchive
 
     /// <summary>Deletes the object; no error when there is none.</summary>
     Task DeleteAsync(string key, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Every object whose key starts with <paramref name="prefix"/>, with its size. Event data snapshots
+    /// (<see cref="EventSnapshots"/>) list their destination with it; the archive itself never lists.
+    /// </summary>
+    Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken);
 }
+
+/// <summary>An object in object storage: its key and size in bytes.</summary>
+public sealed record ArchiveObject(string Key, long Size);
 
 /// <summary>An archived segment couldn't be read or written (download, upload or check failed).</summary>
 public sealed class SegmentArchiveException(string message, Exception? inner = null) : IOException(message, inner);

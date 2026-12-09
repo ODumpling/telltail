@@ -446,6 +446,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _keepAlive.Dispose();
         _sealLock.Dispose();
         _maintenanceLock.Dispose();
+        _snapshotLock.Dispose();
         _reaper.DeleteUnreferenced();
         _lock.Dispose();
         ReleaseFolder(_dataPath);
