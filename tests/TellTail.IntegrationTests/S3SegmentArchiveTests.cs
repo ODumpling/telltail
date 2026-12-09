@@ -182,7 +182,10 @@ public sealed class S3SegmentArchiveTests : IDisposable
         var error = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.CreateAsync(store, target, DateTimeOffset.UtcNow, "test", Ct));
         Assert.Equal(SnapshotError.Unsupported, error.Error);
         Assert.Contains("conditional write", error.Message, StringComparison.Ordinal);
-        Assert.Empty(fake.Objects);
+
+        // Ignored: the claim is left (no conditional delete to take it back with); refused: nothing was written.
+        Assert.Equal(conditions == ConditionalWrites.Ignored ? 1 : 0, fake.Objects.Count);
+        Assert.All(fake.Objects.Keys, k => Assert.EndsWith(EventSnapshots.OwnerKey, k, StringComparison.Ordinal));
     }
 
     private async Task<(string Path, byte[] Bytes)> FileOf(int length)

@@ -25,6 +25,13 @@ public interface ISnapshotTarget
     /// </summary>
     Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Those of <paramref name="keys"/> (which <see cref="ListAsync"/> didn't list) where something is stored under another
+    /// spelling, which a write would replace: in a folder on a file system that ignores case, <c>files/Segments/a</c> is
+    /// where <c>files/segments/a</c> would be written. Object storage keys are exact, so there are none.
+    /// </summary>
+    Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken);
+
     /// <summary>Bytes free where it stores objects, or <c>null</c> when that isn't known (object storage).</summary>
     long? AvailableBytes { get; }
 
@@ -113,6 +120,14 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
         {
             cancellationToken.ThrowIfCancellationRequested();
             var key = Path.GetRelativePath(_root, file).Replace('\\', '/');
+
+            // On a file system that ignores case the prefix found a folder spelled otherwise (Files/ for files/): what is
+            // in it is at the prefix, so listed under it (a write there would replace it).
+            if (!key.StartsWith(prefix, StringComparison.Ordinal) && key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                key = prefix + key[prefix.Length..];
+            }
+
             if (key.StartsWith(prefix, StringComparison.Ordinal))
             {
                 try
@@ -142,6 +157,9 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
         return Task.FromResult(Directory.Exists(folder) && Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             .Any(f => Path.GetRelativePath(_root, f).Replace('\\', '/').StartsWith(prefix, StringComparison.Ordinal)));
     }
+
+    public Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<string>>([.. keys.Where(k => Path.Exists(PathOf(k)))]);
 
     public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken)
     {
@@ -326,6 +344,9 @@ public sealed class ObjectStorageSnapshotTarget(ISegmentArchive client, string b
 
         return (await client.ListAsync(_prefix, cancellationToken)).Any(o => o.Key != _prefix);
     }
+
+    public Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<string>>([]);
 
     public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken) =>
         await client.UploadAsync(_prefix + key, localPath, md5 ?? await Md5Async(localPath, cancellationToken), cancellationToken);
