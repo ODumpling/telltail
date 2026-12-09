@@ -53,6 +53,28 @@ public sealed class ClickHouseStalledReadTests
             "profile series" => store.ReadSeriesAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, TimeSpan.FromMinutes(1), cancel),
             _ => store.ListTracesAsync(new TraceSearch { Limit = 10 }, cancel),
         });
+
+        // The map's own query stalled (it reads nothing before it).
+        if (read == "service map")
+        {
+            Assert.Contains("AS call_child", Assert.Single(server.Exchanges, e => !e.IsKill).Request, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task A_service_map_run_again_without_its_sort_setting_ends_on_cancellation_and_closes_its_connection()
+    {
+        // The server rejects the sort setting (#296), and the map's second run, without it, stalls.
+        var withSetting = $"{ClickHouseEventStore.SortRatioSetting}=0";
+        await using var server = new StallingServer(request => request.Contains(withSetting, StringComparison.Ordinal)
+            ? Response.Error($"Code: 115. DB::Exception: Setting {ClickHouseEventStore.SortRatioSetting} is neither a builtin setting nor started with the prefix 'custom_' registered for user-defined settings. (UNKNOWN_SETTING)", 115)
+            : Response.Stall([]));
+        using var store = Connect(server);
+
+        await AssertEndsOnCancellationAsync(server,
+            cancel => store.GetServiceMapAsync(new ServiceMapQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
+            e => !e.Request.Contains(withSetting, StringComparison.Ordinal));
+        Assert.Single(server.Exchanges, e => !e.IsKill && e.Request.Contains(withSetting, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -97,7 +119,8 @@ public sealed class ClickHouseStalledReadTests
     private static ClickHouseEventStore Connect(StallingServer server, bool compression = false) =>
         ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={server.Port};Protocol=http;Timeout=600;Compression={compression}");
 
-    private static async Task AssertEndsOnCancellationAsync(StallingServer server, Func<CancellationToken, Task> read)
+    // stalled: which of the requests (other than kills) stalls, if not the only one.
+    private static async Task AssertEndsOnCancellationAsync(StallingServer server, Func<CancellationToken, Task> read, Func<Exchange, bool>? stalled = null)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         cancel.CancelAfter(TimeSpan.FromMilliseconds(500));
@@ -107,7 +130,7 @@ public sealed class ClickHouseStalledReadTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.Run(() => read(cancel.Token), CancellationToken.None).WaitAsync(Bound, Ct));
         Assert.InRange(started.Elapsed, TimeSpan.FromMilliseconds(400), Bound);
 
-        var exchange = Assert.Single(server.Exchanges, e => !e.IsKill);
+        var exchange = Assert.Single(server.Exchanges, e => !e.IsKill && (stalled?.Invoke(e) ?? true));
         await exchange.Closed.Task.WaitAsync(Bound, Ct);
 
         // The query is still killed on the server, by its id.
@@ -154,11 +177,11 @@ public sealed class ClickHouseStalledReadTests
 
         public static Response Complete(byte[] body) => new([.. ChunkedClose, .. Chunk(body), .. "0\r\n\r\n"u8], false);
 
-        public static Response Error(string message)
+        public static Response Error(string message, int code = 62)
         {
             var body = Encoding.UTF8.GetBytes(message);
             return new([.. Encoding.ASCII.GetBytes(
-                $"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=UTF-8\r\nX-ClickHouse-Exception-Code: 62\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"), .. body], false);
+                $"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=UTF-8\r\nX-ClickHouse-Exception-Code: {code}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"), .. body], false);
         }
 
         private static byte[] Chunk(byte[] body) => body.Length == 0

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -60,8 +61,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         var checkout = map.Nodes[0].Stats!;
         Assert.Equal((60e6, 114e6), (checkout.P50Ns, checkout.P95Ns), new TupleTolerance(1));
 
-        // ClickHouse: the same map when the aggregations spill to disk (the window's sort is asked to as well, but
-        // didn't write to disk on CI at 1 byte, so only its setting is checked).
+        // ClickHouse: the same map when the aggregations spill to disk (the window's sort is asked to as well, but its
+        // limit is divided across the query's streams, so 1 byte is 0 in each, which is off: only its settings are
+        // checked here, and The_service_map_of_thousands_of_calls_is_the_same_when_its_window_sort_spills checks that it spills).
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServiceMapSpillBytes;
@@ -79,12 +81,74 @@ public abstract partial class StorageConformanceTests<TBackend>
                 clickHouse.ForceTwoLevelAggregation = twoLevel;
             }
 
-            // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query set both
-            // settings and wrote aggregation parts to disk.
-            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, expected: 1, Ct));
-            Assert.True(spill.SortSetting && spill.AggregationParts > 0, spill.ToString());
+            // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query set the
+            // sort's settings too and wrote aggregation parts to disk.
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
+            Assert.True(spill.SortBytes == 1 && spill.SortByBytesAlone && spill.AggregationParts > 0, spill.ToString());
 
             await ClickHouseQueryLog.ReportServiceMapAsync(data, since, "the conformance map, then spilling", Ct);
+        }
+    }
+
+    [Fact]
+    public async Task The_service_map_of_thousands_of_calls_is_the_same_when_its_window_sort_spills()
+    {
+        // 2,000 frontend requests each calling checkout (one in ten failing, 10 to 59 ms): 6,000 spans, which the window
+        // sorts as 10,000 rows (each span under its own key, and a child under its parent's too).
+        const int traces = 2000;
+        var data = Backend.New();
+        await Backend.SeedAsync(data, Enumerable.Range(1, traces).SelectMany(i =>
+        {
+            var trace = i.ToString("x32", CultureInfo.InvariantCulture);
+            var start = T0.AddMilliseconds(i);
+            return new[]
+            {
+                Span(trace, "0000000000000001", start, 100, service: "frontend"),
+                Span(trace, "0000000000000002", start, 80, parent: "0000000000000001", service: "frontend", kind: SpanKinds.Client),
+                Span(trace, "0000000000000003", start, 10 + (i % 50), parent: "0000000000000002", service: "checkout",
+                    status: i % 10 == 0 ? SpanStatuses.Error : SpanStatuses.Unset),
+            };
+        }).ToArray());
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.Equal(["frontend -> service:checkout 2000/200"],
+            map.Edges.Select(e => $"{e.Source} -> {e.TargetKind}:{e.Target} {e.Stats.Requests}/{e.Stats.Errors}"));
+        Assert.Equal(["service:checkout 2000/200", "service:frontend 2000/0"],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}/{n.Stats?.Errors}"));
+        // 40 calls each of 10 to 59 ms: the median is between 34 and 35 ms.
+        Assert.Equal(34.5e6, map.Edges[0].Stats.P50Ns, 1);
+
+        // ClickHouse: the same map when the window's sort spills to disk. Its limit is divided across the query's
+        // streams (one per thread), so at 64 KiB each stream still has a limit (1 byte would be 0, which is off), and
+        // the window's rows (10,000 of over a dozen columns, well over 64 KiB) pass it in every stream. A two-level
+        // aggregation below the window hands it many small blocks rather than one per stream, so a stream may spill
+        // more than once.
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            const long sortSpillBytes = 64 * 1024;
+            var spillBytes = clickHouse.ServiceMapSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+            clickHouse.ServiceMapSpillBytes = sortSpillBytes;
+            clickHouse.ForceTwoLevelAggregation = true;
+            try
+            {
+                Assert.Equal(JsonSerializer.Serialize(map), JsonSerializer.Serialize(await ServiceMapAsync(data, MapRange)));
+            }
+            finally
+            {
+                clickHouse.ServiceMapSpillBytes = spillBytes;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            // The sort wrote parts to disk, though the query used nowhere near the server's memory: it set the sort's
+            // limit and turned off the wait for a ratio of the server's memory (max_bytes_ratio_before_external_sort; a
+            // server without that setting, before ClickHouse 24.12, spills at the limit alone).
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: 1, Ct));
+            Assert.True(spill.SortParts > 0, spill.ToString());
+            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone, spill.ToString());
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} service map, window sort spilling", spill.ToString());
         }
     }
 
