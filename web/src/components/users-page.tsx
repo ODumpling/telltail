@@ -511,9 +511,12 @@ function UserRow({
   onResetPassword: () => void
   onShowTokens: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
-  const onError = (e: Error) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
+  const onError = (e: Error) => {
+    if (mounted()) setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
+  }
   const onSettled = () => queryClient.invalidateQueries({ queryKey: usersQuery.queryKey })
   const update = useMutation({
     mutationFn: (changes: { role?: Role; disabled?: boolean }) => updateUser(user.id, changes),

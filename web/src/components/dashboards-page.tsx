@@ -9,6 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { addToWorkspace, ApiError, authStateQuery, createDashboard, dashboardsQuery, workspacesQuery } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { describeTimeRange } from '@/lib/time-range'
+import { useMounted } from '@/lib/use-mounted'
 import { useWorkspace } from '@/lib/workspaces'
 
 /**
@@ -97,6 +98,7 @@ export function DashboardsPage() {
 }
 
 function NewDashboardForm({ onCancel }: { onCancel: () => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const { current: workspace } = useWorkspace()
   const navigate = useNavigate()
@@ -117,7 +119,9 @@ function NewDashboardForm({ onCancel }: { onCancel: () => void }) {
       void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey })
       void navigate({ to: '/dashboards/$dashboardId', params: { dashboardId: String(dashboard.id) }, search: {} })
     },
-    onError: (e) => setError((e instanceof ApiError && (e.errors.title?.[0] ?? e.title)) || 'Couldn’t create the dashboard. Try again.'),
+    onError: (e) => {
+      if (mounted()) setError((e instanceof ApiError && (e.errors.title?.[0] ?? e.title)) || 'Couldn’t create the dashboard. Try again.')
+    },
   })
 
   return (

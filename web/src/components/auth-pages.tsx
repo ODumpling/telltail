@@ -16,6 +16,7 @@ import {
   type Credentials,
 } from '@/lib/api'
 import { browser, signedOut } from '@/lib/auth'
+import { useMounted } from '@/lib/use-mounted'
 
 const minPasswordLength = 12
 
@@ -104,6 +105,7 @@ export function LoginPage() {
 }
 
 export function SetupPage() {
+  const mounted = useMounted()
   const onSignedIn = useSignedIn()
   const queryClient = useQueryClient()
   const navigate = useNavigate()
@@ -114,7 +116,8 @@ export function SetupPage() {
     onError: async (error) => {
       if (!(error instanceof AuthError) || error.status !== 409) return
       await queryClient.fetchQuery({ ...authStateQuery, staleTime: 0 }).catch(() => undefined)
-      void navigate({ to: '/login', replace: true })
+      // Left the page meanwhile: don't pull the user back to sign-in.
+      if (mounted()) void navigate({ to: '/login', replace: true })
     },
   })
   const serverErrors = mutation.error instanceof AuthError ? mutation.error.errors : {}

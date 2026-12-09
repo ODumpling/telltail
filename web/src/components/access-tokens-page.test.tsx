@@ -3,8 +3,9 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import type { AccessToken, Role, User } from '@/lib/api'
+import { settleWithoutWindow } from '@/test/without-window'
 
-type Handler = (init: RequestInit | undefined) => Response
+type Handler = (init: RequestInit | undefined) => Response | Promise<Response>
 
 const version = () => Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
 
@@ -119,6 +120,26 @@ describe('Settings > Access tokens', () => {
     await user.type(within(form).getByLabelText('Expires after (days)'), '7')
     await user.click(within(form).getByRole('button', { name: 'Create token' }))
     expect(await within(form).findByText('Too long.')).toBeInTheDocument()
+  })
+
+  it('a create that fails after the page is gone doesn’t reach its form (#311)', async () => {
+    const user = userEvent.setup()
+    let fail!: (error: Error) => void
+    const creating = new Promise<Response>((_, reject) => (fail = reject))
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/auth/tokens': () => Response.json([]),
+      'POST /api/auth/tokens': () => creating,
+    })
+
+    const { unmount } = renderApp('/settings/access-tokens')
+    await user.click(await screen.findByRole('button', { name: 'Create token' }))
+    const form = screen.getByRole('form', { name: 'Create access token' })
+    await user.type(within(form).getByLabelText('Name'), 'CI')
+    await user.click(within(form).getByRole('button', { name: 'Create token' }))
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true))
+    unmount()
+
+    expect(await settleWithoutWindow(() => fail(new TypeError('Failed to fetch')))).toEqual([])
   })
 
   it('revokes a token after confirmation', async () => {

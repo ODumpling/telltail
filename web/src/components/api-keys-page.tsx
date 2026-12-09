@@ -127,6 +127,7 @@ function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismis
 const anyLevel = ''
 
 function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (created: CreatedApiKey) => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [title, setTitle] = useState('')
@@ -144,6 +145,7 @@ function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
       onCreated(result)
     },
     onError: (error) => {
+      if (!mounted()) return
       const fieldErrors = error instanceof ApiError ? error.errors : {}
       setErrors(
         Object.keys(fieldErrors).length > 0

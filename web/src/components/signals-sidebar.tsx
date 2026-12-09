@@ -20,6 +20,7 @@ import {
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { arrangeSignals, describeSignals, groupNames, maxSelectedSignals } from '@/lib/signals'
+import { useMounted } from '@/lib/use-mounted'
 import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
 
 /**
@@ -40,6 +41,7 @@ export function SignalsSidebar({
   onToggle: (id: number) => void
   currentFilter: string
 }) {
+  const mounted = useMounted()
   const { data: all, isPending, isError } = useQuery(signalsQuery)
   const { current: workspace, choose } = useWorkspace()
   const signals = workspace && all ? all.filter((s) => workspace.signalIds.includes(s.id) || selected.includes(s.id)) : all
@@ -54,7 +56,9 @@ export function SignalsSidebar({
   const remove = useMutation({
     mutationFn: (id: number) => deleteSignal(id),
     // A signal an alert rule uses is refused (409) with the rules' names.
-    onError: (e) => setRemoveError(errorsFrom(e, 'Couldn’t delete the signal. Try again.').form ?? 'Couldn’t delete the signal. Try again.'),
+    onError: (e) => {
+      if (mounted()) setRemoveError(errorsFrom(e, 'Couldn’t delete the signal. Try again.').form ?? 'Couldn’t delete the signal. Try again.')
+    },
     onMutate: () => setRemoveError(null),
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
@@ -249,6 +253,7 @@ function SignalForm({
   groups: string[]
   onDone: () => void
 }) {
+  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const [title, setTitle] = useState(initial.title)
@@ -271,7 +276,9 @@ function SignalForm({
       void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
       onDone()
     },
-    onError: (e) => setErrors(errorsFrom(e, 'Couldn’t save the signal. Try again.')),
+    onError: (e) => {
+      if (mounted()) setErrors(errorsFrom(e, 'Couldn’t save the signal. Try again.'))
+    },
   })
 
   return (

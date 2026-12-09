@@ -23,6 +23,7 @@ import {
   type PluginInstance,
 } from '@/lib/api'
 import { formatBytes, formatCount, formatDateTime, formatDuration } from '@/lib/format'
+import { useMounted } from '@/lib/use-mounted'
 
 const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -177,12 +178,15 @@ function OutputRow({
   onEdit: () => void
   editing: boolean
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
   const remove = useMutation({
     mutationFn: () => deleteForwardingOutput(output.id),
     onMutate: () => setMessage(null),
-    onError: (e) => setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true }),
+    onError: (e) => {
+      if (mounted()) setMessage({ text: errorsFrom(e, 'Couldn’t delete. Try again.').form ?? 'Couldn’t delete. Try again.', error: true })
+    },
     onSettled: () => queryClient.invalidateQueries({ queryKey: forwardingQuery.queryKey }),
   })
   const test = useMutation({
@@ -190,7 +194,9 @@ function OutputRow({
     onMutate: () => setMessage(null),
     onSuccess: (result) =>
       setMessage(result.delivered ? { text: 'Test event sent.', error: false } : { text: `Test failed: ${result.error}`, error: true }),
-    onError: () => setMessage({ text: 'Couldn’t send a test. Try again.', error: true }),
+    onError: () => {
+      if (mounted()) setMessage({ text: 'Couldn’t send a test. Try again.', error: true })
+    },
   })
   const busy = remove.isPending || test.isPending
 
@@ -286,6 +292,7 @@ function OutputForm({
   instances: PluginInstance[] | undefined
   onDone: () => void
 }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [form, setForm] = useState<FormState>(() => ({
@@ -308,7 +315,9 @@ function OutputForm({
       void queryClient.invalidateQueries({ queryKey: forwardingQuery.queryKey })
       onDone()
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the output. Try again.')),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t save the output. Try again.'))
+    },
   })
 
   function submit(event: FormEvent) {

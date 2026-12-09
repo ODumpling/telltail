@@ -14,6 +14,7 @@ import {
   type EventRetentionRule,
   type Retention,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 const maxDays = 36_500
 const maxRules = 20
@@ -66,6 +67,7 @@ function parseDays(text: string): number | null | string {
 }
 
 function RetentionForm({ retention }: { retention: Retention }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
   const [events, setEvents] = useState(retention.eventsDays?.toString() ?? '')
@@ -82,6 +84,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
     mutationFn: saveRetention,
     onSuccess: (saved) => queryClient.setQueryData(retentionQuery.queryKey, saved),
     onError: (error) => {
+      if (!mounted()) return
       const fieldErrors = error instanceof ApiError ? error.errors : {}
       setErrors(
         Object.keys(fieldErrors).length > 0

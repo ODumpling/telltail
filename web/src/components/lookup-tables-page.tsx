@@ -18,6 +18,7 @@ import {
   type LookupTableUse,
 } from '@/lib/api'
 import { formatBytes, formatCount, formatDateTime } from '@/lib/format'
+import { useMounted } from '@/lib/use-mounted'
 
 /** The server's limits (`LookupTables`). */
 const maxBytes = 10 * 1024 * 1024
@@ -91,6 +92,7 @@ function UploadForm({
   fileRef: RefObject<HTMLInputElement | null>
   onDone: () => void
 }) {
+  const mounted = useMounted()
   const id = useId()
   const queryClient = useQueryClient()
   const [name, setName] = useState(initialName)
@@ -107,6 +109,7 @@ function UploadForm({
       await queryClient.invalidateQueries({ queryKey: lookupTablesQuery.queryKey })
     },
     onError: (error) => {
+      if (!mounted()) return
       const next = errorsFrom(error, 'Couldn’t upload the table. Try again.')
       // The server's errors are keyed name and file; a refusal (409, 413) comes as a title.
       setErrors(
@@ -211,6 +214,7 @@ function UploadForm({
 }
 
 function TableList({ tables, onReplace }: { tables: LookupTable[]; onReplace: (name: string) => void }) {
+  const mounted = useMounted()
   const queryClient = useQueryClient()
   const [shown, setShown] = useState<string>()
   const [error, setError] = useState<string>()
@@ -221,7 +225,9 @@ function TableList({ tables, onReplace }: { tables: LookupTable[]; onReplace: (n
       setError(undefined)
       await queryClient.invalidateQueries({ queryKey: lookupTablesQuery.queryKey })
     },
-    onError: (e) => setError(errorsFrom(e, 'Couldn’t delete the table. Try again.').form),
+    onError: (e) => {
+      if (mounted()) setError(errorsFrom(e, 'Couldn’t delete the table. Try again.').form)
+    },
   })
 
   return (
