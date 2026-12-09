@@ -222,6 +222,66 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task A_services_thousands_of_operations_rank_the_same_when_their_sort_spills()
+    {
+        // 5,000 operations of api (an id in each name), each one request in the range (10 to 59 ms, one in ten failing),
+        // every other one a request in the previous period too: the ranking sorts 5,000 rows.
+        const int names = 5000;
+        var data = Backend.New();
+        await Backend.SeedAsync(data, Enumerable.Range(1, names).SelectMany(i =>
+        {
+            var name = string.Create(CultureInfo.InvariantCulture, $"GET /items/{i:D5}");
+            var current = Span(i.ToString("x32", CultureInfo.InvariantCulture), "0000000000000001", T0.AddMilliseconds(i), 10 + (i % 50),
+                name: name, status: i % 10 == 0 ? SpanStatuses.Error : SpanStatuses.Unset);
+            return i % 2 == 0
+                ? new[] { current, Span((names + i).ToString("x32", CultureInfo.InvariantCulture), "0000000000000002", T0.AddMinutes(-30).AddMilliseconds(i), 5, name: name) }
+                : [current];
+        }).ToArray());
+        var query = $"/api/traces/services/api/operations?sort=p95&limit=100&operation={Uri.EscapeDataString("GET /items/00001")}&{PerformanceRange}";
+
+        var operations = await PerformanceAsync<OperationsDto>(data, query);
+
+        // The slowest (59 ms: every name whose number ends in 49 or 99, none of them in the previous period) by name; the
+        // selected one past the limit; the service's numbers.
+        Assert.Equal(
+            Enumerable.Range(1, names).Where(i => i % 50 == 49).Select(i => string.Create(CultureInfo.InvariantCulture, $"GET /items/{i:D5} 1/0 (0/0)")),
+            operations.Operations.Select(o => $"{o.Name} {o.Current.Requests}/{o.Current.Errors} ({o.Previous.Requests}/{o.Previous.Errors})"));
+        Assert.True(operations.Truncated);
+        Assert.Equal(("GET /items/00001", 1L, 0L), (operations.Selected!.Name, operations.Selected.Current.Requests, operations.Selected.Previous.Requests));
+        Assert.Equal((5000L, 500L, 2500L), (operations.Total.Current.Requests, operations.Total.Current.Errors, operations.Total.Previous.Requests));
+
+        // ClickHouse: the same operations when the ranking's sort spills to disk. Its limit is divided across the query's
+        // streams (one per thread), so at 64 KiB each stream still has a limit (1 byte would be 0, which is off), and the
+        // ranked rows (5,000, each with two quantile arrays: well over 64 KiB) pass it in every stream that has them.
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            const long sortSpillBytes = 64 * 1024;
+            var spillBytes = clickHouse.ServicePerformanceSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+            clickHouse.ServicePerformanceSpillBytes = sortSpillBytes;
+            clickHouse.ForceTwoLevelAggregation = true;
+            try
+            {
+                Assert.Equal(JsonSerializer.Serialize(operations), JsonSerializer.Serialize(await PerformanceAsync<OperationsDto>(data, query)));
+            }
+            finally
+            {
+                clickHouse.ServicePerformanceSpillBytes = spillBytes;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            // The sort wrote parts to disk, though the query used nowhere near the server's memory: it set the sort's limit
+            // and turned off the wait for a ratio of the server's memory (max_bytes_ratio_before_external_sort; a server
+            // without that setting, before ClickHouse 24.12, spills at the limit alone).
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: 1, Ct));
+            Assert.True(spill.SortParts > 0, spill.ToString());
+            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone, spill.ToString());
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} service operations, ranking sort spilling", spill.ToString());
+        }
+    }
+
+    [Fact]
     public async Task Service_performance_defaults_to_now_in_whole_milliseconds()
     {
         var data = await PerformanceDatasetAsync();

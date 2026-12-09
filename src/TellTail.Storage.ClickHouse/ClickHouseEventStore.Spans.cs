@@ -21,6 +21,12 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     // Span events and links are stored as JSON arrays with camelCase keys, like the embedded store.
     private static readonly JsonSerializerOptions SpanJson = new(JsonSerializerDefaults.Web);
 
+    /// <summary>
+    /// Past this many bytes, a trace search's aggregations spill to disk rather than hold every span of its candidate
+    /// traces in memory. Settable so tests run the spilling paths on a few spans.
+    /// </summary>
+    internal long TraceSearchSpillBytes { get; set; } = 512L * 1024 * 1024;
+
     public async Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
     {
         if (spans.Count == 0)

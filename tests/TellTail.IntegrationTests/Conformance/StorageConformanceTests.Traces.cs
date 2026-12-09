@@ -7,6 +7,7 @@ using TellTail.Alerts;
 using TellTail.Core.Traces;
 using TellTail.Query;
 using TellTail.Server;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -266,6 +267,88 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Empty((await ListTracesAsync(data, "@Service = 'other'")).Traces);
         Assert.Empty((await ListTracesAsync(data, "", $"&to={Uri.EscapeDataString(T0.ToString("O"))}")).Traces);
         Assert.Single((await ListTracesAsync(data, "@Name = 'child'")).Traces);
+    }
+
+    [Fact]
+    public async Task The_trace_list_of_thousands_of_traces_is_the_same_when_it_spills()
+    {
+        // 2,000 traces of three spans (one in seven failing below its root), every tenth with its root and child sent again
+        // later with another start, parent, service, name, duration and status: the first copies count, also when the
+        // search spills to disk.
+        const int traces = 2000;
+        var first = new List<Span>();
+        var resent = new List<Span>();
+        for (var i = 1; i <= traces; i++)
+        {
+            var trace = i.ToString("x32", CultureInfo.InvariantCulture);
+            var start = T0.AddMilliseconds(i);
+            var root = Span(trace, "0000000000000001", start, 100 + (i % 50));
+            var child = Span(trace, "0000000000000002", start.AddMilliseconds(1), 10, parent: root.SpanId, name: "SELECT orders",
+                service: "db", kind: SpanKinds.Client, status: i % 7 == 0 ? SpanStatuses.Error : SpanStatuses.Unset);
+            first.AddRange([root, child, Span(trace, "0000000000000003", start.AddMilliseconds(2), 5, parent: child.SpanId, name: "parse", service: "db")]);
+            if (i % 10 == 0)
+            {
+                resent.Add(root with { IngestedAt = T0.AddMinutes(1), Start = start.AddSeconds(-10), ParentSpanId = "00000000000000ff", Service = "other", Name = "resent" });
+                resent.Add(child with { IngestedAt = T0.AddMinutes(1), DurationNs = 5_000_000_000, Status = SpanStatuses.Error });
+            }
+        }
+
+        var data = Backend.New();
+        await Backend.SeedAsync(data, first.ToArray(), resent.ToArray());
+        string Summary(int i) => string.Create(CultureInfo.InvariantCulture,
+            $"{i:x32} {T0.AddMilliseconds(i):O} {(100 + (i % 50)) * 1_000_000L} GET /orders api 3/{(i % 7 == 0 ? 1 : 0)} root");
+        var searches = new (string Filter, string Extra)[]
+        {
+            ("", "&limit=1000"),
+            ("@Status = 'Error'", "&sort=duration&limit=1000"),
+            ("@Name = 'parse' and @Service = 'db'", $"&from={Uri.EscapeDataString(T0.AddMilliseconds(500).ToString("O"))}&to={Uri.EscapeDataString(T0.AddMilliseconds(1500).ToString("O"))}"),
+        };
+        var lists = new List<TraceEndpoints.TraceListDto>();
+        foreach (var (filter, extra) in searches)
+        {
+            lists.Add(await ListTracesAsync(data, filter, extra));
+        }
+
+        static string Summarized(TraceSummary t) => string.Create(CultureInfo.InvariantCulture,
+            $"{t.TraceId} {t.Start:O} {t.DurationNs} {t.RootName} {t.RootService} {t.SpanCount}/{t.ErrorCount} {(t.HasRoot ? "root" : "no root")}");
+        // Newest first, the first 1,000.
+        Assert.Equal(Enumerable.Range(1, traces).Reverse().Take(1000).Select(Summary), lists[0].Traces.Select(Summarized));
+        Assert.True(lists[0].Truncated);
+        // Failed (one in seven, none by a resent copy), longest first.
+        Assert.Equal(
+            Enumerable.Range(1, traces).Where(i => i % 7 == 0).OrderByDescending(i => i % 50).ThenBy(i => i).Select(Summary),
+            lists[1].Traces.Select(Summarized));
+        // Whose leaf starts in the range: [T0 + 500 ms, T0 + 1500 ms) less its 2 ms after the trace.
+        Assert.Equal(Enumerable.Range(498, 1000).Reverse().Take(TraceSearch.DefaultLimit).Select(Summary), lists[2].Traces.Select(Summarized));
+
+        // ClickHouse: the same lists when the search's aggregations spill to disk.
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            var spillBytes = clickHouse.TraceSearchSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+            clickHouse.TraceSearchSpillBytes = 1;
+            clickHouse.ForceTwoLevelAggregation = true;
+            try
+            {
+                for (var s = 0; s < searches.Length; s++)
+                {
+                    Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
+                }
+            }
+            finally
+            {
+                clickHouse.TraceSearchSpillBytes = spillBytes;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            // The reruns spilled (they compare results only, so they would pass with nothing spilled): each query wrote
+            // aggregation parts to disk.
+            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: searches.Length, Ct);
+            Assert.Equal(searches.Length, spills.Count);
+            Assert.All(spills, spill => Assert.True(spill.AggregationParts > 0, spill.ToString()));
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace search, spilling", string.Join("; ", spills));
+        }
     }
 
     [Fact]
