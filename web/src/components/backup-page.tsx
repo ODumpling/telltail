@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { EventSnapshots } from '@/components/snapshot-section'
 import {
   backupStatusQuery,
   createBackup,
@@ -32,13 +33,14 @@ export function BackupPage() {
         </h2>
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
           An encrypted copy of the server’s metadata: users and their roles, API keys, access tokens, signals, dashboards,
-          alerts, HTTP checks and settings. Events, spans and the audit log aren’t included; back up storage separately.
+          alerts, HTTP checks and settings. The audit log isn’t included, nor are events and spans: those have their own snapshots, below.
           The passphrase is needed to restore it and can’t be recovered.
         </p>
       </div>
       <CreateBackup />
       <RestoreBackup />
       <ScheduledBackups />
+      <EventSnapshots />
     </section>
   )
 }

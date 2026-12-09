@@ -169,6 +169,15 @@ See [Backup and restore](/operations/backup). The passphrase is never recorded.
 | `POST` | `/api/admin/backup` | Admin | `{ passphrase }` (at least 12 characters) → the encrypted backup file (`application/octet-stream`, `telltail-metadata-<time>.ttbackup`); `409` with `code` `too_large` when it would be larger than a restore takes, `busy` when the metadata store stayed locked (try again) |
 | `POST` | `/api/admin/backup/restore` | Admin | Multipart form: `archive` (the file, at most 256 MiB) and `passphrase`. Replaces all metadata → `{ createdAt, schema, serverVersion, provider, rows, tables: [{ table, rows }] }`; refused with `400` or `409` and a `code`: `wrong_passphrase`, `not_a_backup`, `damaged`, `invalid`, `no_admin` (`400`); `newer_schema`, `newer_format`, `older_schema`, `too_large` (the file over 256 MiB, or its contents uncompressed; a request well over it may get `413`), `busy` (another restore is running, or a database lock couldn't be taken; try again) (`409`) |
 
+## Event data snapshots
+
+See [Event data snapshots](/operations/snapshots). Embedded store only; restoring is the server's `snapshot restore` command.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/admin/snapshots` | Admin | `{ supported, configured, destination, schedule: { enabled, intervalSeconds, retain, maxAgeSeconds }, running, currentId, lastRun: { at, succeeded, scheduled, id, files, copiedFiles, copiedBytes, snapshotsDeleted, error, warning }, lastSuccessAt, nextRunAt, snapshots: [{ id, createdAt, scheduled, own, serverVersion, segments, hotRows, files, bytes, copiedFiles, copiedBytes, missingFiles }], unreadable, snapshotsError, recentRuns }`, snapshots newest first (`own`: taken by this server's store, not one it took the destination over from; listed at most a minute before), `recentRuns` the last 20 runs like `lastRun`, newest first, `destination` null until `Snapshots:Destination` is set (`configured` false); `supported` is false on ClickHouse |
+| `POST` | `/api/admin/snapshots` | Admin | Take a snapshot now, in the background → `202` `{ running, destination, id }` (the id shows as `currentId`, then as `lastRun.id` and in `recentRuns`); `409` with `code` `busy` while one is being taken, `not_configured` without `Snapshots:Destination`, `not_embedded` on ClickHouse |
+
 ## Storage migration
 
 See [Migration](/operations/migration#from-the-ui). Only while the server runs on the embedded store.

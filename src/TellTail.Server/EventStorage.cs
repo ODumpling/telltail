@@ -34,6 +34,7 @@ public static partial class EventStorage
         // Checked against the store actually used: after a cutover with Storage:Provider unset, that is ClickHouse.
         builder.Services.AddSingleton<IValidateOptions<StorageOptions>>(new ArchiveOptionsValidator(provider));
         builder.Services.AddOptions<StorageOptions>().ValidateOnStart();
+        builder.AddEventSnapshots(provider);
         if (provider.Equals(StorageOptions.ClickHouseProvider, StringComparison.OrdinalIgnoreCase))
         {
             builder.AddClickHouseStorage(migration?.ConnectionString);

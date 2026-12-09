@@ -14,6 +14,11 @@ namespace TellTail.Storage.Embedded;
 /// Archived segments (in object storage, DuckDbEventStore.Archive.cs) retire the same way, by their path: once no
 /// query can be reading one, <c>archivedDue</c> is called with it (the object itself is deleted by the archive job,
 /// which finds it in the <c>archive_deletes</c> table).
+/// A long reader that knows which files it needs (an event data snapshot, which copies them one by one) holds a
+/// <see cref="Pin"/> instead: taken while it is still entered (so none of them can have been deleted), it keeps only
+/// the files it names, each until it is released, and lets every other retired file go.
+/// Only files inside the data folder (by path) are ever deleted. A link on the way (segments on another disk through a
+/// symbolic link, junction or mounted folder) is followed like any folder: the files there are the store's.
 /// </remarks>
 internal sealed class SegmentFileReaper(string dataPath, Action<string>? archivedDue = null)
 {
@@ -21,6 +26,8 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
     private readonly Dictionary<long, int> _active = [];
     private readonly List<(long Epoch, string Path)> _retired = [];
     private readonly List<(long Epoch, string Path)> _retiredArchived = [];
+    private readonly List<Pin> _pins = [];
+    private readonly string _folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataPath));
     private long _epoch;
 
     /// <summary>Files retired but not deleted yet.</summary>
@@ -45,6 +52,21 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
         }
     }
 
+    /// <summary>
+    /// Keeps the files <paramref name="relativePaths"/> names (local, or archived by their cataloged path) until each is
+    /// released or the pin is disposed. Take it while entered (<see cref="Enter"/>), from the catalog read since.
+    /// </summary>
+    public Pin Hold(IEnumerable<string> relativePaths)
+    {
+        var pin = new Pin(this, relativePaths, dataPath);
+        lock (_gate)
+        {
+            _pins.Add(pin);
+        }
+
+        return pin;
+    }
+
     /// <summary>Schedules files (relative to the data folder) whose catalog rows are committed as deleted.</summary>
     public void Retire(IEnumerable<string> relativePaths) => Retire(relativePaths, []);
 
@@ -57,7 +79,11 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
         lock (_gate)
         {
             _epoch++;
-            _retired.AddRange(relativePaths.Select(p => (_epoch, Path.GetFullPath(p, dataPath))));
+
+            // A path outside the data folder (a damaged or crafted catalog) is never deleted.
+            _retired.AddRange(relativePaths.Select(p => Path.GetFullPath(p, dataPath))
+                .Where(p => DuckDbEventStore.IsInside(_folder, p) && !string.Equals(Path.TrimEndingDirectorySeparator(p), _folder, DuckDbEventStore.PathComparison))
+                .Select(p => (_epoch, p)));
             _retiredArchived.AddRange(archivedPaths.Select(p => (_epoch, p)));
         }
 
@@ -72,15 +98,15 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
         lock (_gate)
         {
             var oldestReader = _active.Count == 0 ? long.MaxValue : _active.Keys.Min();
-            due = _retired.Where(r => r.Epoch <= oldestReader).ToList();
-            dueArchived = _retiredArchived.Where(r => r.Epoch <= oldestReader).ToList();
+            due = _retired.Where(r => r.Epoch <= oldestReader && !_pins.Any(p => p.HoldsFile(r.Path))).ToList();
+            dueArchived = _retiredArchived.Where(r => r.Epoch <= oldestReader && !_pins.Any(p => p.HoldsArchived(r.Path))).ToList();
             if (due.Count == 0 && dueArchived.Count == 0)
             {
                 return;
             }
 
-            _retired.RemoveAll(r => r.Epoch <= oldestReader);
-            _retiredArchived.RemoveAll(r => r.Epoch <= oldestReader);
+            _retired.RemoveAll(due.Contains);
+            _retiredArchived.RemoveAll(dueArchived.Contains);
         }
 
         foreach (var (_, path) in dueArchived)
@@ -143,5 +169,59 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
     public readonly struct Reader(SegmentFileReaper reaper, long epoch) : IDisposable
     {
         public void Dispose() => reaper.Exit(epoch);
+    }
+
+    /// <summary>Files kept for a long reader (<see cref="Hold"/>), each until released.</summary>
+    public sealed class Pin : IDisposable
+    {
+        private readonly SegmentFileReaper _reaper;
+        private readonly HashSet<string> _relative;
+        private readonly HashSet<string> _full;
+        private readonly string _dataPath;
+
+        internal Pin(SegmentFileReaper reaper, IEnumerable<string> relativePaths, string dataPath)
+        {
+            _reaper = reaper;
+            _dataPath = dataPath;
+            _relative = new HashSet<string>(relativePaths, StringComparer.Ordinal);
+            _full = new HashSet<string>(_relative.Select(p => Path.GetFullPath(p, dataPath)), StringComparer.Ordinal);
+        }
+
+        /// <summary>Stops keeping the file <paramref name="relativePath"/>: it is deleted now if it was retired meanwhile.</summary>
+        public void Release(string relativePath)
+        {
+            lock (_reaper._gate)
+            {
+                if (!_relative.Remove(relativePath))
+                {
+                    return;
+                }
+
+                _full.Remove(Path.GetFullPath(relativePath, _dataPath));
+            }
+
+            _reaper.DeleteUnreferenced();
+        }
+
+        public void Dispose()
+        {
+            lock (_reaper._gate)
+            {
+                if (!_reaper._pins.Remove(this))
+                {
+                    return;
+                }
+
+                _relative.Clear();
+                _full.Clear();
+            }
+
+            _reaper.DeleteUnreferenced();
+        }
+
+        // Called under the reaper's lock.
+        internal bool HoldsFile(string fullPath) => _full.Contains(fullPath);
+
+        internal bool HoldsArchived(string relativePath) => _relative.Contains(relativePath);
     }
 }

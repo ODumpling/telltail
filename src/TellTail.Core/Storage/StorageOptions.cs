@@ -93,6 +93,16 @@ public sealed class ArchiveOptions
     /// retention isn't limited by it: it works through archived segments in batches that fit in the cache.
     /// </summary>
     public long? MaxQueryBytes { get; set; }
+
+    /// <summary>The default of <see cref="StallTimeout"/>.</summary>
+    public static readonly TimeSpan DefaultStallTimeout = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// An upload (a segment archived, a file of an event data snapshot, or a part of either) that sends nothing for this
+    /// long is given up and sent again, up to 3 times in all: a connection that stalls without closing can't hold the
+    /// archive job or a snapshot up for ever. A slow upload that keeps sending is never cut off. At least 10 seconds.
+    /// </summary>
+    public TimeSpan StallTimeout { get; set; } = DefaultStallTimeout;
 }
 
 /// <summary>Seal triggers: whichever fires first seals the whole hot table.</summary>

@@ -51,6 +51,25 @@ public sealed class SegmentTests : IDisposable
     }
 
     [Fact]
+    public void A_store_that_fails_to_open_lets_the_folder_go()
+    {
+        // The database can't be opened (a folder where its file goes): the lock, and the held folder's one store, are let
+        // go, so the folder opens once it's put right.
+        var database = Path.Combine(_dataPath, DuckDbEventStore.FileName);
+        Directory.CreateDirectory(database);
+        Assert.ThrowsAny<Exception>(() => DuckDbEventStore.Open(_dataPath));
+        using (var folder = DuckDbEventStore.LockFolder(_dataPath))
+        {
+            Assert.ThrowsAny<Exception>(() => DuckDbEventStore.Open(folder));
+            Directory.Delete(database);
+            DuckDbEventStore.Open(folder).Dispose();
+            DuckDbEventStore.Open(folder).Dispose();
+        }
+
+        using var store = DuckDbEventStore.Open(_dataPath);
+    }
+
+    [Fact]
     public async Task Seal_moves_hot_events_into_a_sorted_zstd_segment_without_changing_results()
     {
         using var store = DuckDbEventStore.Open(_dataPath);
