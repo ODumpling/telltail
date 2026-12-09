@@ -8,9 +8,12 @@ namespace TellTail.Storage.Embedded;
 // through RewriteAsync, until none is left.
 public sealed partial class DuckDbEventStore
 {
-    // Older profile segments whose rewrite, or the read of their stacks' sizes, failed in an earlier upgrade: tried after
-    // the others, so a few that keep failing don't take every call's tries. Under the maintenance lock.
-    private readonly HashSet<Guid> _upgradeFailures = [];
+    // Older profile segments whose rewrite, or the read of their stacks' sizes, failed in an earlier upgrade, each with the
+    // count of failures when it last did: tried after the others, the longest since failing first, so a few that keep
+    // failing don't take every call's tries, and one that failed once among them gets its turn again. Under the
+    // maintenance lock.
+    private readonly Dictionary<Guid, long> _upgradeFailures = [];
+    private long _upgradeFailureCount;
 
     /// <summary>
     /// Rewrites up to <paramref name="maxSegments"/> local profile segments written before frame ids
@@ -21,8 +24,9 @@ public sealed partial class DuckDbEventStore
     /// rewrite sorts all its rows, like a merge (<c>Storage:Compaction:MaxProfileStackBytes</c>); at 0 or less, none is
     /// rewritten. A size the catalog lacks is read from the file (and recorded) when the segment's turn comes. Runs under
     /// the maintenance lock, like compaction; does nothing (<see cref="ProfileUpgradeResult.Paused"/>) while rewrites
-    /// aren't allowed (<see cref="RewritesAllowed"/>). A segment whose rewrite or size read fails is reported, tried again
-    /// next time after the others, and doesn't count against <paramref name="maxSegments"/>; but each rewrite and each
+    /// aren't allowed (<see cref="RewritesAllowed"/>), and stops before the next segment once they stop being. A segment
+    /// whose rewrite or size read fails is reported, tried again next time after the others (those that failed longest
+    /// ago first), and doesn't count against <paramref name="maxSegments"/>; but each rewrite and each
     /// size read is a try, and a call makes no more than twice <paramref name="maxSegments"/>, so failures every segment
     /// meets (a full disk) cost a call no more than that.
     /// </summary>
@@ -49,8 +53,8 @@ public sealed partial class DuckDbEventStore
                 segments = await ReadSegmentsAsync(connection, ProfileSignal, id: null, cancellationToken);
             }
 
-            // Newest data first, as listed, those that failed before last.
-            var older = segments.Where(Older).OrderBy(s => _upgradeFailures.Contains(s.Id)).ToList();
+            // Newest data first, as listed (the sort is stable), then those that failed before, the longest since failing first.
+            var older = segments.Where(Older).OrderBy(s => _upgradeFailures.GetValueOrDefault(s.Id)).ToList();
             var result = ProfileUpgradeResult.None;
             var unreadable = new List<UnreadableSegment>();
             var expiry = Expiry.For(ProfileSignal, policy, now);
@@ -63,8 +67,16 @@ public sealed partial class DuckDbEventStore
                     break;
                 }
 
+                // Before each segment, as a size read records what it reads too: nothing more once a migration starts.
+                if (!RewritesAllowed())
+                {
+                    result = result with { Paused = true };
+                    break;
+                }
+
                 var segment = listed;
-                if (segment.StackBytes is null)
+                var sizeRead = segment.StackBytes is null;
+                if (sizeRead)
                 {
                     tries++;
                     var (filled, sizeUnreadable) = await BackfillStackBytesAsync(ProfileSignal, [segment], _ => true, cancellationToken);
@@ -72,9 +84,12 @@ public sealed partial class DuckDbEventStore
                     if (sizeUnreadable.Count > 0)
                     {
                         unreadable.AddRange(sizeUnreadable);
-                        _upgradeFailures.Add(segment.Id);
+                        Failed(segment.Id);
                         continue;
                     }
+
+                    // A size is read only while the catalog lacks it, so whatever failed before was this read.
+                    _upgradeFailures.Remove(segment.Id);
                 }
 
                 if (segment.StackBytes > maxStackBytes)
@@ -87,7 +102,7 @@ public sealed partial class DuckDbEventStore
                     break;
                 }
 
-                if (!RewritesAllowed())
+                if (sizeRead && !RewritesAllowed())
                 {
                     result = result with { Paused = true };
                     break;
@@ -102,7 +117,7 @@ public sealed partial class DuckDbEventStore
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     unreadable.Add(new UnreadableSegment(segment.Path, $"it couldn't be rewritten with frame ids ({ex.Message})"));
-                    _upgradeFailures.Add(segment.Id);
+                    Failed(segment.Id);
                     result = result with { Failed = result.Failed + 1 };
                     continue;
                 }
@@ -138,6 +153,8 @@ public sealed partial class DuckDbEventStore
             _maintenanceLock.Release();
         }
 
+        void Failed(Guid id) => _upgradeFailures[id] = ++_upgradeFailureCount;
+
         static bool Older(SegmentInfo s) => s.ArchiveKey is null && s.Format < SegmentInfo.FrameIdsFormat;
 
         // Still to do and left as they are, as the catalog now stands: whatever happened to each one tried.
@@ -150,7 +167,12 @@ public sealed partial class DuckDbEventStore
             }
 
             var older = segments.Where(Older).ToList();
-            _upgradeFailures.IntersectWith(older.Select(s => s.Id));
+            var ids = older.Select(s => s.Id).ToHashSet();
+            foreach (var id in _upgradeFailures.Keys.Where(id => !ids.Contains(id)).ToList())
+            {
+                _upgradeFailures.Remove(id);
+            }
+
             var tooLarge = older.Count(s => s.StackBytes > maxStackBytes);
             return result with { Remaining = older.Count - tooLarge, TooLarge = tooLarge };
         }

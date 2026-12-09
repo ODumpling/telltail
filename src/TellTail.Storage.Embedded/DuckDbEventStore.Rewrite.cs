@@ -654,7 +654,8 @@ public sealed partial class DuckDbEventStore
     /// The rows per row group a profile segment of the rows of <paramref name="frameCounts"/> (see
     /// <see cref="WriteSegmentFileAsync"/>) matching <paramref name="where"/> is written with, so that none holds more than
     /// about <paramref name="budget"/> bytes of stacks (<see cref="RowGroupFrames"/> frames, as many as
-    /// <paramref name="distinctFrames"/> allow, counted only when the segment's frames would fit whatever their count):
+    /// <paramref name="distinctFrames"/> allow, counted only when the segment's frames might not fit at some count, not when
+    /// they fit whatever it is):
     /// <c>null</c> (DuckDB's default) when the whole segment holds no more, as most do. Else a multiple of 2,048 rows that
     /// fits that many times the densest run of 2,048 rows in the file's order: exact, ties in that order having the same
     /// stack (<see cref="ProfileSignal"/>'s sort key). Deep stacks gathered in one part of a segment (one service's, say) set

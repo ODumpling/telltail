@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
@@ -725,5 +726,35 @@ public sealed class SegmentCompactorTests
         var segments = await store.ListProfileSegmentsAsync(Ct);
         Assert.Equal(4, segments.Count);
         Assert.Equal(SegmentInfo.FrameIdsFormat - 1, Assert.Single(segments, s => s.Id == older.Id).Format);
+    }
+
+    // #303: the upgrade's progress line is logged when a pass rewrites a segment or the count left as they are (over the limit
+    // on stack bytes) changes: once when only such segments remain, not every pass after.
+    [Fact]
+    public async Task The_upgrade_progress_is_logged_when_it_changes()
+    {
+        var logs = new ListLoggerProvider();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["Storage:Compaction:MaxProfileStackBytes"] = "1" },
+            services => services.AddSingleton<ILoggerProvider>(logs));
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var compactor = server.Services.GetRequiredService<TellTail.Server.SegmentCompactor>();
+        var yesterday = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        await CompactionTests.SealProfiles(store, yesterday, 3);
+
+        await compactor.RunAsync(Ct);
+        await compactor.RunAsync(Ct);
+        Assert.Equal(["0 still to do; 1 left as they are"], Progress());
+
+        await CompactionTests.SealProfiles(store, yesterday.AddDays(-1), 3);
+        await compactor.RunAsync(Ct);
+        await compactor.RunAsync(Ct);
+        Assert.Equal(["0 still to do; 1 left as they are", "0 still to do; 2 left as they are"], Progress());
+
+        string[] Progress() => [.. logs.Messages
+            .Select(m => m.Text)
+            .Where(t => t.StartsWith("Rewrote ", StringComparison.Ordinal) && t.Contains("frame ids", StringComparison.Ordinal))
+            .Select(t => t[(t.IndexOf("; ", StringComparison.Ordinal) + 2)..t.IndexOf(", their", StringComparison.Ordinal)])];
     }
 }

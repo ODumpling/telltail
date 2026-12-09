@@ -879,7 +879,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
 
         store.WriteFormat = SegmentInfo.CurrentFormat;
 
-        // Allowed for the upgrade's checks (on starting and before the first rewrite) and the start of that rewrite
+        // Allowed for the upgrade's checks (on starting and before the first segment) and the start of that rewrite
         // (RewriteAsync), not its commit.
         var allowed = 3;
         store.RewritesAllowed = () => allowed-- > 0;
@@ -960,6 +960,86 @@ public sealed class ProfileFrameIdsTests : IDisposable
         Assert.Equal((1, 8), (second.Upgraded, second.Remaining));
         Assert.DoesNotContain(good.Id, (await store.ListProfileSegmentsAsync(Ct)).Select(s => s.Id));
         Assert.Single(await store.ListProfileSegmentsAsync(Ct), s => s.Format == SegmentInfo.CurrentFormat);
+    }
+
+    // #303 council r3: once every segment has failed, those that failed longest ago go first, so one that failed only once
+    // (its file away for a moment) gets its turn again rather than the 8 that always fail (the newest) taking every try.
+    [Fact]
+    public async Task Segments_that_failed_take_turns_by_when_they_last_did()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var good = (await SealAsync(store, Sample(Old, 1, "main;good")))!;
+        for (var i = 1; i <= 8; i++)
+        {
+            var broken = (await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;broken{i}")))!;
+            File.Move(Local(broken.Path), Local(broken.Path) + ".gone");
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+
+        // The 8 broken ones, newest first: 8 tries.
+        var first = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((0, 8), (first.Upgraded, first.Failed));
+
+        // The good one first, as it never failed, but its file is away: then 7 of the broken ones.
+        File.Move(Local(good.Path), Local(good.Path) + ".away");
+        var second = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((0, 8), (second.Upgraded, second.Failed));
+        Assert.Contains(good.Path, second.Unreadable.Select(u => u.Path));
+        File.Move(Local(good.Path) + ".away", Local(good.Path));
+
+        // The broken one the second call didn't get to, then the good one.
+        var third = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((1, 8), (third.Upgraded, third.Remaining));
+        Assert.DoesNotContain(good.Id, (await store.ListProfileSegmentsAsync(Ct)).Select(s => s.Id));
+    }
+
+    // #303 council r3: rewrites that stop being allowed after a commit stop the upgrade before the next segment, its size
+    // not read (nor recorded) either.
+    [Fact]
+    public async Task An_upgrade_paused_after_a_rewrite_reads_no_more_sizes()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        for (var i = 0; i < 3; i++)
+        {
+            await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;s{i}"));
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        await ExecuteAsync(_dataPath, "UPDATE profile_segments SET stack_bytes = NULL");
+
+        // Allowed on starting, before the first segment, after its size read, and for its rewrite's start and commit.
+        var allowed = 5;
+        store.RewritesAllowed = () => allowed-- > 0;
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+
+        Assert.Equal((1, 2, true), (result.Upgraded, result.Remaining, result.Paused));
+        var left = (await store.ListProfileSegmentsAsync(Ct)).Where(s => s.Format < SegmentInfo.FrameIdsFormat).ToList();
+        Assert.Equal(2, left.Count);
+        Assert.All(left, s => Assert.Null(s.StackBytes));
+    }
+
+    // #303 council r3: each size read counts as a try, even when the segment is then left as it is (over the limit), so a
+    // store of many such segments isn't read whole by one call: 8 tries at 4 rewrites a call, here 8 of 10 sizes read.
+    [Fact]
+    public async Task Size_reads_count_as_tries_when_no_rewrite_follows()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        for (var i = 0; i < 10; i++)
+        {
+            await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;s{i}"));
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        await ExecuteAsync(_dataPath, "UPDATE profile_segments SET stack_bytes = NULL");
+
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, 1, Ct);
+
+        Assert.Equal((0, 2, 8), (result.Upgraded, result.Remaining, result.TooLarge));
+        Assert.Equal(2, (await store.ListProfileSegmentsAsync(Ct)).Count(s => s.StackBytes is null));
     }
 
     // The event migration sends ClickHouse stacks of names: a segment of frame ids is written with them put back.
