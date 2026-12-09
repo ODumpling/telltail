@@ -135,7 +135,7 @@ function Snapshots({ status }: { status: SnapshotStatus }) {
                 <TableCell>{formatDateTime(snapshot.createdAt)}</TableCell>
                 <TableCell>
                   {snapshot.scheduled ? 'Scheduled' : 'On request'}
-                  {snapshot.own ? '' : ', another server’s'}
+                  {snapshot.own ? '' : ', taken over'}
                 </TableCell>
                 <TableCell className="text-right tabular-nums">{formatCount(snapshot.segments)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatCount(snapshot.hotRows)}</TableCell>

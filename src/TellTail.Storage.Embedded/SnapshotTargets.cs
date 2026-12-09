@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 
 namespace TellTail.Storage.Embedded;
@@ -11,17 +12,31 @@ public interface ISnapshotTarget
     /// <summary>Where it is, for people (a folder's path, or <c>s3://bucket/prefix</c>); never holds credentials.</summary>
     string Location { get; }
 
-    /// <summary>Every object whose key starts with <paramref name="prefix"/>, with its size, last-written time and entity tag.</summary>
+    /// <summary>
+    /// Every object whose key starts with <paramref name="prefix"/>, with its size, last-written time and version tag
+    /// (<see cref="ArchiveObject.ETag"/>: the entity tag in object storage, the last-written time in a folder).
+    /// </summary>
     Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken);
+
+    /// <summary>Whether anything is there under <paramref name="prefix"/> (<c>""</c>: anything at all, a folder's subfolders too).</summary>
+    Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken);
 
     /// <summary>Bytes free where it stores objects, or <c>null</c> when that isn't known (object storage).</summary>
     long? AvailableBytes { get; }
 
     /// <summary>
     /// Stores the file at <paramref name="localPath"/> as <paramref name="key"/>, replacing any object there; a reader
-    /// finds either the whole object or none (or the one it replaces), never part of it.
+    /// finds either the whole object or none (or the one it replaces), never part of it. <paramref name="md5"/> is the
+    /// file's MD5 when the caller has it (computed otherwise, where needed). Returns the stored object's version tag, as
+    /// <see cref="ListAsync"/> lists it, when known.
     /// </summary>
-    Task PutAsync(string key, string localPath, CancellationToken cancellationToken);
+    Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Stores the file as <paramref name="key"/> only if nothing is there (atomically in a folder, and in object storage
+    /// that supports conditional writes): <c>false</c> when something is.
+    /// </summary>
+    Task<bool> PutIfAbsentAsync(string key, string localPath, CancellationToken cancellationToken);
 
     /// <summary>Writes the object to <paramref name="destination"/>.</summary>
     /// <exception cref="FileNotFoundException">There is no such object.</exception>
@@ -33,8 +48,9 @@ public interface ISnapshotTarget
 
 /// <summary>
 /// Snapshots in a folder (a mounted volume, a network share). Objects are written to a temporary file beside their
-/// name, flushed to disk and renamed, so a crash never leaves part of one under its name; on Unix the folders and files
-/// are the server user's only.
+/// name, flushed to disk and renamed, so a crash never leaves part of one under its name; the rename, and any folder
+/// created for it, are flushed too. On Unix the folders and files are the server user's only. A file's version tag is its
+/// last-written time, which a rewrite (or a copy that doesn't keep times) changes.
 /// </summary>
 public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
 {
@@ -89,7 +105,7 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
                 try
                 {
                     var info = new FileInfo(file);
-                    objects.Add(new ArchiveObject(key, info.Length, info.LastWriteTimeUtc));
+                    objects.Add(new ArchiveObject(key, info.Length, info.LastWriteTimeUtc, VersionOf(info.LastWriteTimeUtc)));
                 }
                 catch (FileNotFoundException)
                 {
@@ -101,31 +117,84 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
         return Task.FromResult<IReadOnlyList<ArchiveObject>>(objects);
     }
 
-    public async Task PutAsync(string key, string localPath, CancellationToken cancellationToken)
+    public Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken)
+    {
+        if (prefix.Length == 0)
+        {
+            return Task.FromResult(Directory.Exists(_root) && Directory.EnumerateFileSystemEntries(_root).Any());
+        }
+
+        var slash = prefix.LastIndexOf('/');
+        var folder = slash < 0 ? _root : PathOf(prefix[..slash]);
+        return Task.FromResult(Directory.Exists(folder) && Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+            .Any(f => Path.GetRelativePath(_root, f).Replace('\\', '/').StartsWith(prefix, StringComparison.Ordinal)));
+    }
+
+    public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken)
     {
         var path = PathOf(key);
-        CreatePrivateDirectory(Path.GetDirectoryName(path)!);
-        var temporary = path + PartialSuffix + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4));
+        var temporary = await WriteTemporaryAsync(path, localPath, cancellationToken);
         try
         {
-            await using (var source = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, FileOptions.Asynchronous))
-            await using (var file = new FileStream(temporary, PrivateFile()))
-            {
-                await source.CopyToAsync(file, cancellationToken);
-                await file.FlushAsync(cancellationToken);
-                file.Flush(flushToDisk: true);
-            }
-
             File.Move(temporary, path, overwrite: true);
 
             // The rename too: a manifest is written only once the files it names are durable.
             DurableFolder.Flush(Path.GetDirectoryName(path)!);
+            return VersionOf(File.GetLastWriteTimeUtc(path));
         }
         catch
         {
             TryDelete(temporary);
             throw;
         }
+    }
+
+    public async Task<bool> PutIfAbsentAsync(string key, string localPath, CancellationToken cancellationToken)
+    {
+        var path = PathOf(key);
+        var temporary = await WriteTemporaryAsync(path, localPath, cancellationToken);
+        try
+        {
+            // Fails if the name exists (a hard link, or a rename that doesn't replace): one writer wins.
+            File.Move(temporary, path, overwrite: false);
+            DurableFolder.Flush(Path.GetDirectoryName(path)!);
+            return true;
+        }
+        catch (IOException) when (File.Exists(path))
+        {
+            TryDelete(temporary);
+            return false;
+        }
+        catch
+        {
+            TryDelete(temporary);
+            throw;
+        }
+    }
+
+    /// <summary>A file's version tag: its last-written time in ticks.</summary>
+    private static string VersionOf(DateTime lastWriteUtc) => lastWriteUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>Copies <paramref name="localPath"/> to a new temporary file beside <paramref name="path"/>, flushed to disk.</summary>
+    private static async Task<string> WriteTemporaryAsync(string path, string localPath, CancellationToken cancellationToken)
+    {
+        DurableFolder.CreateDirectory(Path.GetDirectoryName(path)!, OperatingSystem.IsWindows() ? null : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var temporary = path + PartialSuffix + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4));
+        try
+        {
+            await using var source = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, FileOptions.Asynchronous);
+            await using var file = new FileStream(temporary, PrivateFile());
+            await source.CopyToAsync(file, cancellationToken);
+            await file.FlushAsync(cancellationToken);
+            file.Flush(flushToDisk: true);
+        }
+        catch
+        {
+            TryDelete(temporary);
+            throw;
+        }
+
+        return temporary;
     }
 
     public async Task GetAsync(string key, Stream destination, CancellationToken cancellationToken)
@@ -183,21 +252,9 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
     private string PathOf(string key)
     {
         var path = Path.GetFullPath(key, _root);
-        return path.StartsWith(_root + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+        return DuckDbEventStore.IsInside(_root, path) && !string.Equals(path, _root, DuckDbEventStore.PathComparison)
             ? path
             : throw new ArgumentException($"The key {key} is outside the snapshot folder.", nameof(key));
-    }
-
-    private static void CreatePrivateDirectory(string folder)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(folder);
-        }
-        else
-        {
-            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
     }
 
     private static FileStreamOptions PrivateFile()
@@ -225,8 +282,10 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
 
 /// <summary>
 /// Snapshots under <paramref name="prefix"/> in a bucket, through the same object storage client as tiered storage
-/// (<see cref="ISegmentArchive"/>). Each upload carries its MD5, so the service refuses a body damaged on the way, and
-/// a PUT replaces an object whole, so a reader never finds part of one.
+/// (<see cref="ISegmentArchive"/>). Each upload carries its MD5 (each part's, for a large file), so the service refuses a
+/// body damaged on the way, and a PUT replaces an object whole, so a reader never finds part of one. An object's version
+/// tag is its entity tag, compared only with the one the service gave for it before (with some kinds of server-side
+/// encryption it isn't the MD5).
 /// </summary>
 public sealed class ObjectStorageSnapshotTarget(ISegmentArchive client, string bucket, string? prefix) : ISnapshotTarget, IDisposable
 {
@@ -239,15 +298,18 @@ public sealed class ObjectStorageSnapshotTarget(ISegmentArchive client, string b
     public async Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken) =>
         [.. (await client.ListAsync(_prefix + prefix, cancellationToken)).Select(o => o with { Key = o.Key[_prefix.Length..] })];
 
-    public async Task PutAsync(string key, string localPath, CancellationToken cancellationToken)
-    {
-        byte[] md5;
-        await using (var read = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, FileOptions.Asynchronous))
-        {
-            md5 = await MD5.HashDataAsync(read, cancellationToken);
-        }
+    public Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken) => client.AnyAsync(_prefix + prefix, cancellationToken);
 
-        await client.UploadAsync(_prefix + key, localPath, md5, cancellationToken);
+    public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken) =>
+        await client.UploadAsync(_prefix + key, localPath, md5 ?? await Md5Async(localPath, cancellationToken), cancellationToken);
+
+    public async Task<bool> PutIfAbsentAsync(string key, string localPath, CancellationToken cancellationToken) =>
+        await client.UploadIfAbsentAsync(_prefix + key, localPath, await Md5Async(localPath, cancellationToken), cancellationToken);
+
+    private static async Task<byte[]> Md5Async(string localPath, CancellationToken cancellationToken)
+    {
+        await using var read = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, FileOptions.Asynchronous);
+        return await MD5.HashDataAsync(read, cancellationToken);
     }
 
     public Task GetAsync(string key, Stream destination, CancellationToken cancellationToken) =>

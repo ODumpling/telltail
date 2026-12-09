@@ -48,7 +48,8 @@ public static class SnapshotCommands
                     continue;
                 }
 
-                if (!status.TryGetProperty("lastRun", out var last) || last.ValueKind != JsonValueKind.Object || last.GetProperty("id").GetString() != id)
+                // Its run, among the server's recent ones (another may have ended since).
+                if (FindRun(status, id) is not { } last)
                 {
                     throw new CliException(ExitCodes.Error, $"The server no longer knows snapshot {TerminalText.Escape(id)} (did it restart?); see its log.");
                 }
@@ -149,4 +150,26 @@ public static class SnapshotCommands
     }
 
     private static string Number(long n) => n.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>The run of snapshot <paramref name="id"/> in the status: its last run, or one of its recent runs.</summary>
+    private static JsonElement? FindRun(JsonElement status, string? id)
+    {
+        if (status.TryGetProperty("lastRun", out var last) && last.ValueKind == JsonValueKind.Object && last.GetProperty("id").GetString() == id)
+        {
+            return last;
+        }
+
+        if (status.TryGetProperty("recentRuns", out var recent) && recent.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var run in recent.EnumerateArray())
+            {
+                if (run.ValueKind == JsonValueKind.Object && run.GetProperty("id").GetString() == id)
+                {
+                    return run;
+                }
+            }
+        }
+
+        return null;
+    }
 }

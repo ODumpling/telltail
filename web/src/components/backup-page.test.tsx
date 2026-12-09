@@ -28,6 +28,7 @@ const noSnapshots: SnapshotStatus = {
   snapshots: [],
   unreadable: [],
   snapshotsError: null,
+  recentRuns: [],
 }
 
 const restored: RestoredBackup = {
@@ -293,7 +294,7 @@ describe('Settings > Backup', () => {
     expect(table).toHaveTextContent('3,456')
     expect(table).toHaveTextContent('3.0 MB')
     expect(table).toHaveTextContent('Scheduled')
-    expect(table).not.toHaveTextContent('another server')
+    expect(table).not.toHaveTextContent('taken over')
 
     await user.click(screen.getByRole('button', { name: 'Take a snapshot now' }))
 

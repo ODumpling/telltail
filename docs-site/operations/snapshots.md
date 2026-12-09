@@ -55,18 +55,21 @@ and every later snapshot copies only what is new.
 ## Incremental, and checked
 
 Segment files never change once written, and every new segment (a seal, a compaction, a retention rewrite) gets a new
-id in its path. So a snapshot copies a file only if the destination doesn't already have it from one of this server's
-complete earlier snapshots: known by its path in the data folder (which holds the segment's id) and its size, and in
-object storage also by its entity tag, which for a file uploaded in one piece is its MD5 (recorded in the manifest). Each
-snapshot after the first copies only the segments written since, plus the exported catalogs and hot tables.
+id in its path. So a snapshot copies a file only if the destination already has it from a complete earlier snapshot,
+unchanged since it was copied: known by its path in the data folder (which holds the segment's id), its size, and the
+version the destination gave it when it was written, recorded in the manifest. In object storage that is the entity
+tag the service answered with (compared tag to tag, so it needn't be the MD5: server-side encryption with `SSE-KMS` or
+`SSE-C`, and multipart uploads, are reused like any other); in a folder, its modification time. A file written again
+since (by hand, or another tool) is copied again. Each snapshot after the first copies only the segments written since,
+plus the exported catalogs and hot tables.
 
 Every file's SHA-256 is recorded when it is copied, and checked on restore. To find damage **before** it is needed,
 each snapshot also downloads a share of the files it reuses, those checked longest ago first, and checks them against
-their SHA-256: `Snapshots:VerifyPercent` (default `10`) of the reused bytes, so with daily snapshots every file is
-checked about every ten days. A damaged or missing one is copied again (from the store, which still has it), which
-repairs every snapshot that names it; the run logs a warning naming it. `0` checks none; `100` checks everything on
-every snapshot (downloading it all: mind egress costs). To check everything now, run the server's `snapshot verify`
-command (see [Checking a destination](#checking-a-destination)).
+their SHA-256: `Snapshots:VerifyPercent` (default `10`) percent of them, rounded up, so every reused file is checked at
+least once every ten snapshots (every `100 / VerifyPercent`). A damaged or missing one is copied again (from the store,
+which still has it), which repairs every snapshot that names it; the run logs a warning naming it. `0` checks none;
+`100` checks everything on every snapshot (downloading it all: mind egress costs). To check everything now, run the
+server's `snapshot verify` command (see [Checking a destination](#checking-a-destination)).
 
 Each snapshot's **manifest** lists every file and table it needs, with its size and SHA-256, so any one snapshot
 restores on its own, whichever others have been deleted.
@@ -74,52 +77,66 @@ restores on its own, whichever others have been deleted.
 ## Where snapshots go
 
 `Snapshots:Destination` has **no default**: until it is set, no snapshot is taken (the page and the command-line client
-say how to set it, and the API answers `409` `not_configured`). It is a folder, or `s3://bucket/prefix` for object
-storage:
+say how to set it, and the API answers `409` `not_configured`). It is an absolute folder path, or `s3://bucket/prefix`
+for object storage:
 
 ```text
 <destination>/
+  telltail-snapshots.json                             the store that owns the destination (see below)
   files/segments/events/2026/12/09/seg-<id>.parquet   segment files and sidecars, shared by every snapshot that has them
   snapshots/<id>/catalog/segments.parquet             the catalogs and hot tables of one snapshot
   snapshots/<id>/hot/events.parquet
   manifests/<id>.json                                 written last: a snapshot exists once its manifest does
-  runs/<id>.json                                      a snapshot in progress (rewritten every minute, deleted when it ends)
+  repairs/<id>.json                                   damaged files snapshot verify --repair found, for the next snapshot
 ```
 
-- **A folder** (absolute, or relative to the data folder): a mounted volume, a network share. Put it on **another
-  volume** than the data folder: on the same disk it protects against mistakes (a bad retention rule, a deleted
-  segment) but not against losing the disk, and its growth competes with ingest for space. It can't be the data folder
-  itself or one of the folders the store keeps files in (`segments`, `snapshot-tmp`, `snapshot-restore`): the server
-  refuses to start. Each file is written under a temporary name, flushed to disk and renamed, and the rename is flushed
-  too before the manifest is written. On Linux the folders and files are the server user's only. Before copying, a
-  snapshot checks the folder's volume has room for what it will copy plus 1 GB to spare, and is refused (`NoSpace`)
-  otherwise.
+- **A folder**, as an absolute path: a mounted volume, a network share. Put it on **another volume** than the data
+  folder: on the same disk it protects against mistakes (a bad retention rule, a deleted segment) but not against losing
+  the disk, and its growth competes with ingest for space. It can't be inside the data folder, nor hold it (the data
+  folder's parent, or the root of its volume): the server refuses to start. Each file is written under a temporary name,
+  flushed to disk and renamed, and each new folder and rename is flushed too before the manifest is written; a flush the
+  file system refuses fails the snapshot (one that doesn't support flushing folders, such as some network file systems,
+  is accepted). On Linux the folders and files are the server user's only. Before copying, a snapshot checks the
+  folder's volume has room for what it will copy plus 1 GB to spare, and is refused (`NoSpace`) otherwise.
 - **Object storage** (`s3://bucket/prefix`): through the same S3-compatible client and connection settings as
   [tiered storage](/operations/tiered-storage): `Storage:Archive:ServiceUrl`, `Region`, `ForcePathStyle`,
   `AccessKeyId` and `SecretAccessKey` (or the usual sources: environment, profile, instance or pod role). Tiered storage
   needn't be on. The credentials need `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and `s3:ListBucket` on the
-  prefix (and `s3:AbortMultipartUpload` for files over 1 GB, which are uploaded in 128 MB parts). Each upload (each part)
-  carries its MD5, so the service refuses a body damaged on the way. A separate bucket is best (a different failure
-  domain, its own versioning and lifecycle); in the tiered storage bucket, give snapshots and `Storage:Archive:Prefix`
-  prefixes of their own, neither inside the other (the server refuses to start otherwise).
+  prefix (and `s3:AbortMultipartUpload` for files over 1 GB, which are uploaded in 128 MB parts, larger for a file that
+  would need more than 10,000). Each upload (each part) carries its MD5, so the service refuses a body damaged on the
+  way. A separate bucket is best (a different failure domain, its own versioning and lifecycle); in the tiered storage
+  bucket, give snapshots and `Storage:Archive:Prefix` prefixes of their own, neither inside the other (the server
+  refuses to start otherwise).
 
 A snapshot is only listed once its manifest is written, and only after checking that every file it names is in the
 destination. One that fails (a full disk, the network) deletes the files it added that no snapshot names; whatever a
 crash leaves is deleted by a later retention pass.
 
-### Sharing a destination
+### One server per destination
 
-Each store has an id (kept in `snapshot-store-id` in its data folder; a store restored from a snapshot gets a new one),
-recorded in each snapshot's manifest. Several servers can write to one destination, for example a server restored on a
-new host while the old one still runs with the same configuration:
+Each store has an id (kept in `snapshot-store-id` in its data folder; a store restored from a snapshot gets a new one).
+The first snapshot into a destination claims it, writing that id to `telltail-snapshots.json` (in object storage with a
+conditional write, so of two servers claiming one at once, one wins); from then on only that store's server takes
+snapshots there, applies retention there or acts on repair reports there. Another server's snapshot fails, naming the
+owner, and changes nothing. A destination that isn't empty and has no owner file (a folder or prefix used for something
+else) is refused too, so nothing TellTail didn't write is ever deleted. On one server, snapshots, retention and a take-over
+run one at a time.
 
-- Each server reuses files and applies retention to **its own** snapshots only; the others' are never deleted.
-- A file is deleted only when no snapshot of any server names it, never while another snapshot is in progress (its
-  `runs/` marker was written in the last 10 minutes), and never if it was written in the last hour (one being uploaded).
+To move a destination to another store, typically a server restored on a new host, **take it over**, with the new
+server stopped:
 
-A server that is gone for good leaves its snapshots behind: `snapshot list` shows each one's store; delete that store's
-`manifests/<id>.json` by hand once you no longer need them, and the next retention pass deletes their files. A copy of
-a data folder keeps its store's id: don't run the original and the copy against one destination.
+```sh
+sudo -u telltail env Storage__DataPath=/var/lib/telltail-new \
+  /opt/telltail/TellTail.Server snapshot take-over [--from s3://telltail-snapshots/prod]
+```
+
+(or `snapshot restore --take-over`, which does so once the restore succeeds). The new store then owns every snapshot
+there: its retention keeps and deletes them as its own, and the old server's next snapshot fails, naming the new owner.
+Take over only once the old server is gone for good (or point it elsewhere): otherwise give the new server a destination
+of its own. A copy of a data folder keeps its store's id: don't run the original and the copy against one destination.
+A take-over also claims a destination that isn't empty; retention there still deletes only files of the shapes
+snapshots write (segment files and sidecars under `files/`, exported tables under `snapshots/`, unfinished manifests),
+never anything else.
 
 ### Encryption
 
@@ -146,14 +163,15 @@ telltail admin snapshot status
 
 or the API: `POST /api/admin/snapshots` starts one in the background and answers `202` with its `id` (`409` `busy`
 while one is being taken, `not_configured` without a destination). `GET /api/admin/snapshots` shows it as `currentId`
-while it runs, then its result as `lastRun` (with the same `id`), and the snapshots in the destination (listed at most a
-minute before; each run refreshes the list). `create --wait` follows its own snapshot this way. The embedded store runs
+while it runs, then its result as `lastRun` and among `recentRuns` (the last 20, by `id`), and the snapshots in the
+destination (listed at most a minute before; each run refreshes the list). `create --wait` follows its own snapshot this
+way, even when another starts right after it. The embedded store runs
 on one server, so every request reaches the one taking it.
 
 ### Scheduled snapshots
 
 With `Snapshots:Enabled=true` (and a destination), the server takes a snapshot every `Snapshots:Interval` (default 1
-day). The first is due an interval after this server's newest scheduled snapshot in the destination, so restarts don't
+day). The first is due an interval after the newest scheduled snapshot in the destination, so restarts don't
 skip or repeat them, and snapshots taken on request don't move the schedule.
 
 ```sh
@@ -164,12 +182,13 @@ export Snapshots__Retain=14
 
 ### Retention
 
-After each snapshot (scheduled or on request), retention keeps this server's newest `Snapshots:Retain` (default 7)
-**scheduled** snapshots, and apart from them its newest `Snapshots:Retain` taken **on request**, so a few clicks of
+After each snapshot (scheduled or on request), retention keeps the newest `Snapshots:Retain` (default 7) **scheduled**
+snapshots in the destination, and apart from them the newest `Snapshots:Retain` taken **on request**, so a few clicks of
 **Take a snapshot now** never push out the scheduled ones. With `Snapshots:MaxAge` set, those older than that are
 deleted too (the one just taken is always kept). Their manifests go first, so a snapshot being deleted is never listed
-half-deleted; then every file under `files/`, `snapshots/` and `runs/` that no snapshot names (subject to the rules in
-[Sharing a destination](#sharing-a-destination)). A segment file a kept snapshot still needs stays, however old the
+half-deleted; then every file of the shapes snapshots write (see
+[One server per destination](#one-server-per-destination)) that no snapshot names and that wasn't written in the last
+hour. A segment file a kept snapshot still needs stays, however old the
 snapshot that first copied it. While a manifest in the destination can't be read, only manifests are deleted (its files
 might be among the rest); the last run then shows a warning.
 
@@ -191,7 +210,7 @@ with existing events.
 sudo -u telltail env Storage__DataPath=/var/lib/telltail-new \
   /opt/telltail/TellTail.Server snapshot list --from s3://telltail-snapshots/prod
 sudo -u telltail env Storage__DataPath=/var/lib/telltail-new \
-  /opt/telltail/TellTail.Server snapshot restore --from s3://telltail-snapshots/prod [--snapshot <id>]
+  /opt/telltail/TellTail.Server snapshot restore --from s3://telltail-snapshots/prod [--snapshot <id>] [--take-over]
 ```
 
 It reads the same configuration as the server: `--from` defaults to `Snapshots:Destination`, object storage uses the
@@ -210,9 +229,14 @@ failed or refused, 2 bad arguments.
 4. Start the server on the folder. Unsealed rows are sealed by the next seal as usual.
 
 A restore is refused, changing nothing, when the data folder holds event data, when it is in use (the server is running),
-when the snapshot isn't there, when its manifest lacks a table or names a file outside the segments, and when it was
-taken by a newer TellTail (a newer manifest format, or columns this server doesn't have): restore it with that version
-or newer.
+when the snapshot isn't there, when its manifest has no format this server knows, lacks a table, or names a file that
+isn't a plain path in the segments folder (`..`, `.`, empty parts, a part ending in a dot or space, a device name), when
+a folder or file on the way to one in the data folder is a link (a symbolic link or junction), and when it was taken by
+a newer TellTail (a newer manifest format, or columns this server doesn't have): restore it with that version or newer.
+
+The restored store has an id of its own, so it doesn't own the destination it came from: add `--take-over` to take it
+over once the restore succeeds (see [One server per destination](#one-server-per-destination)), or give the server a
+destination of its own.
 
 ::: warning Tiered storage on the restored server
 Archived segments are stored under `Storage:Archive:Prefix` plus the segment's path, and a restored store has the same
@@ -238,7 +262,14 @@ everything the snapshot holds, check it before that pass runs (at startup, then 
 ```
 
 downloads every file of a snapshot (every snapshot's by default) and checks it against the size and SHA-256 in the
-manifest. Exit code 0 when all match, 1 when any is damaged or missing (each named) or a manifest can't be read. With
-`--repair`, damaged segment files and sidecars are deleted, so the next snapshot copies them again from the store
-(while it still has them), which repairs every snapshot that names them; a damaged exported table can't be repaired,
-and that snapshot can't be restored. It can run while the server runs.
+manifest, changing nothing, so it can run while the server runs. It names each damaged or missing file and the
+snapshots that can't be restored as they are; a manifest it can't read, one a restore would refuse (it follows no path
+such a manifest names), and files whose size or SHA-256 two snapshots disagree on are reported and not checked. Exit
+code 0 when all match, 1 otherwise.
+
+With `--repair`, it also records the damaged segment files and sidecars in `repairs/<id>.json`; it deletes nothing. The
+server's next snapshot downloads and checks each of them (whatever `VerifyPercent` says) and copies a damaged one again
+from the store, which repairs every snapshot that names it, then deletes the report. One the store no longer has (a
+segment compaction or retention has since replaced) can't be repaired: the run warns, naming it, and the snapshots that
+need it stay unrestorable until retention deletes them. A damaged exported table can't be repaired either: that
+snapshot can't be restored.

@@ -28,12 +28,12 @@ public static class SnapshotEndpoints
             settings.Enabled, (int)settings.Interval.TotalSeconds, settings.Retain, (int)settings.MaxAge.TotalSeconds);
         if (services.GetService<EventSnapshotService>() is not { } snapshots)
         {
-            return TypedResults.Ok(new SnapshotStatusDto(false, false, null, schedule, false, null, null, null, null, [], [], null));
+            return TypedResults.Ok(new SnapshotStatusDto(false, false, null, schedule, false, null, null, null, null, [], [], null, []));
         }
 
         if (!snapshots.Configured)
         {
-            return TypedResults.Ok(new SnapshotStatusDto(true, false, null, schedule, false, null, snapshots.LastRun, null, null, [], [], null));
+            return TypedResults.Ok(new SnapshotStatusDto(true, false, null, schedule, false, null, snapshots.LastRun, null, null, [], [], null, snapshots.RecentRuns));
         }
 
         IReadOnlyList<SnapshotDto> list = [];
@@ -54,7 +54,7 @@ public static class SnapshotEndpoints
         }
 
         return TypedResults.Ok(new SnapshotStatusDto(
-            true, true, snapshots.Location, schedule, snapshots.Running, snapshots.CurrentId, snapshots.LastRun, snapshots.LastSuccess?.At, next, list, unreadable, error));
+            true, true, snapshots.Location, schedule, snapshots.Running, snapshots.CurrentId, snapshots.LastRun, snapshots.LastSuccess?.At, next, list, unreadable, error, snapshots.RecentRuns));
     }
 
     private static async Task<IResult> Create(IServiceProvider services, IAuditLog audit)
@@ -71,7 +71,7 @@ public static class SnapshotEndpoints
             await audit.RecordAsync(AuditActions.SnapshotCreate, Target, "Refused: no destination is set (Snapshots:Destination)", AuditOutcome.Failure, cancellationToken: CancellationToken.None);
             return Conflict(
                 "not_configured",
-                "No destination is set: set Snapshots:Destination in the server's configuration (a folder, best on another volume than the data folder, or s3://bucket/prefix), then restart it.");
+                "No destination is set: set Snapshots:Destination in the server's configuration (an absolute folder path, best on another volume than the data folder, or s3://bucket/prefix), then restart it.");
         }
 
         using var reservation = snapshots.TryReserve();
@@ -103,6 +103,7 @@ public static class SnapshotEndpoints
     /// <param name="Snapshots">Complete snapshots in the destination, newest first (listed at most a minute ago).</param>
     /// <param name="Unreadable">Manifests in the destination that couldn't be read.</param>
     /// <param name="SnapshotsError">Why the destination couldn't be listed.</param>
+    /// <param name="RecentRuns">This server's last runs since it started, newest first (<see cref="EventSnapshotService.RecentRunCount"/>).</param>
     public sealed record SnapshotStatusDto(
         bool Supported,
         bool Configured,
@@ -115,10 +116,11 @@ public static class SnapshotEndpoints
         DateTimeOffset? NextRunAt,
         IReadOnlyList<SnapshotDto> Snapshots,
         IReadOnlyList<string> Unreadable,
-        string? SnapshotsError);
+        string? SnapshotsError,
+        IReadOnlyList<SnapshotRun> RecentRuns);
 
     /// <param name="Scheduled">Taken by the schedule (retention keeps scheduled and on-request ones apart).</param>
-    /// <param name="Own">Taken by this server's store: retention here deletes only those.</param>
+    /// <param name="Own">Taken by this server's store (others were taken by the store it took the destination over from).</param>
     /// <param name="Bytes">What a restore downloads: every file and table it needs.</param>
     /// <param name="CopiedFiles">Files it copied; the rest it shares with earlier snapshots.</param>
     /// <param name="MissingFiles">Sidecar files the catalog named but the data folder didn't have.</param>
@@ -130,6 +132,6 @@ public static class SnapshotEndpoints
             new(m.Id, m.CreatedAt, m.ServerVersion, m.Scheduled, m.StoreId == storeId, m.Segments, m.HotRows, m.Files.Count, m.Bytes, m.CopiedFiles, m.CopiedBytes, m.MissingFiles);
     }
 
-    /// <param name="Id">The snapshot's id: follow it in <see cref="SnapshotStatusDto.CurrentId"/>, then <see cref="SnapshotStatusDto.LastRun"/>.</param>
+    /// <param name="Id">The snapshot's id: follow it in <see cref="SnapshotStatusDto.CurrentId"/>, then in <see cref="SnapshotStatusDto.RecentRuns"/>.</param>
     public sealed record StartedDto(bool Running, string Destination, string Id);
 }

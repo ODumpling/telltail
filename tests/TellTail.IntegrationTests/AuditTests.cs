@@ -40,7 +40,7 @@ public sealed class AuditTests : IAsyncDisposable
             ["Assistant:AllowLoopback"] = "true",
 
             // A destination, so the snapshot recipe takes one (in the temp data folder).
-            ["Snapshots:Destination"] = "snapshots",
+            ["Snapshots:Destination"] = Path.Combine(Path.GetTempPath(), "telltail-audit-snapshots-" + Guid.NewGuid().ToString("N")),
 
             // SAML on, so its assertion consumer (mapped only then) is among the endpoints checked.
             ["Auth:Saml:IdpEntityId"] = FakeSamlIdp.EntityId,

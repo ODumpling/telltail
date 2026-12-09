@@ -17,7 +17,7 @@ namespace TellTail.Storage.Embedded;
 /// A long reader that knows which files it needs (an event data snapshot, which copies them one by one) holds a
 /// <see cref="Pin"/> instead: taken while it is still entered (so none of them can have been deleted), it keeps only
 /// the files it names, each until it is released, and lets every other retired file go.
-/// Only files inside the data folder are ever deleted.
+/// Only files inside the data folder are ever deleted, and never through a link (a symbolic link or junction on the way).
 /// </remarks>
 internal sealed class SegmentFileReaper(string dataPath, Action<string>? archivedDue = null)
 {
@@ -26,7 +26,7 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
     private readonly List<(long Epoch, string Path)> _retired = [];
     private readonly List<(long Epoch, string Path)> _retiredArchived = [];
     private readonly List<Pin> _pins = [];
-    private readonly string _folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataPath)) + Path.DirectorySeparatorChar;
+    private readonly string _folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataPath));
     private long _epoch;
 
     /// <summary>Files retired but not deleted yet.</summary>
@@ -80,7 +80,9 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
             _epoch++;
 
             // A path outside the data folder (a damaged or crafted catalog) is never deleted.
-            _retired.AddRange(relativePaths.Select(p => Path.GetFullPath(p, dataPath)).Where(p => p.StartsWith(_folder, DuckDbEventStore.PathComparison)).Select(p => (_epoch, p)));
+            _retired.AddRange(relativePaths.Select(p => Path.GetFullPath(p, dataPath))
+                .Where(p => DuckDbEventStore.IsInside(_folder, p) && !string.Equals(Path.TrimEndingDirectorySeparator(p), _folder, DuckDbEventStore.PathComparison))
+                .Select(p => (_epoch, p)));
             _retiredArchived.AddRange(archivedPaths.Select(p => (_epoch, p)));
         }
 
@@ -116,8 +118,8 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
         // An archived segment's leftover local segment file (archived after a crash, its delete at open failing as the file
         // was held) keeps its frames file here too, until an open deletes both: harmless, a small uncataloged file that
         // nothing reads, and the order still holds.
-        var failed = due.Where(r => !IsFramesFile(r.Path) && !TryDelete(r.Path)).ToList();
-        failed.AddRange(due.Where(r => IsFramesFile(r.Path) && (Path.Exists(Path.ChangeExtension(r.Path, ".parquet")) || !TryDelete(r.Path))));
+        var failed = due.Where(r => !IsFramesFile(r.Path) && !TryDelete(_folder, r.Path)).ToList();
+        failed.AddRange(due.Where(r => IsFramesFile(r.Path) && (Path.Exists(Path.ChangeExtension(r.Path, ".parquet")) || !TryDelete(_folder, r.Path))));
         if (failed.Count > 0)
         {
             lock (_gate)
@@ -142,8 +144,14 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
 
     private static bool IsFramesFile(string path) => path.EndsWith(DuckDbEventStore.FramesExtension, StringComparison.Ordinal);
 
-    private static bool TryDelete(string path)
+    private static bool TryDelete(string folder, string path)
     {
+        // Through a link the file may be anywhere: leave it (an uncataloged file there is harmless).
+        if (DuckDbEventStore.HasLink(folder, path))
+        {
+            return true;
+        }
+
         try
         {
             File.Delete(path);

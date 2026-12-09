@@ -5,31 +5,36 @@ using TellTail.Storage.Embedded;
 namespace TellTail.Server;
 
 /// <summary>
-/// <c>TellTail.Server snapshot list|restore|verify [--from &lt;destination&gt;] [--snapshot &lt;id&gt;] [--repair]</c>: lists
-/// the event data snapshots in a destination (default <c>Snapshots:Destination</c>), restores one (default the newest)
-/// into the embedded store in <c>Storage:DataPath</c>, which must hold no event data, with the server stopped, or checks
-/// a snapshot's files (every snapshot's by default) against their checksums. Object storage is reached with the
+/// <c>TellTail.Server snapshot list|restore|verify|take-over [--from &lt;destination&gt;] [--snapshot &lt;id&gt;] [--repair]
+/// [--take-over]</c>: lists the event data snapshots in a destination (default <c>Snapshots:Destination</c>), restores one
+/// (default the newest) into the embedded store in <c>Storage:DataPath</c>, which must hold no event data, with the server
+/// stopped, checks a snapshot's files (every snapshot's by default) against their checksums without changing anything
+/// (<c>--repair</c> records the damaged ones for the server's next snapshot to copy again), or makes the store in
+/// <c>Storage:DataPath</c> the destination's owner (server stopped). Object storage is reached with the
 /// <c>Storage:Archive</c> connection settings.
 /// </summary>
 public static class SnapshotCommand
 {
+    private static readonly string Version = TellTail.Core.BuildInfo.FromAssembly(typeof(SnapshotCommand).Assembly).Version;
+
     public const string Usage =
         """
         Usage: telltail snapshot list [--from <folder or s3://bucket/prefix>]
-               telltail snapshot restore [--from <folder or s3://bucket/prefix>] [--snapshot <id>]
+               telltail snapshot restore [--from <folder or s3://bucket/prefix>] [--snapshot <id>] [--take-over]
                telltail snapshot verify [--from <folder or s3://bucket/prefix>] [--snapshot <id>] [--repair]
+               telltail snapshot take-over [--from <folder or s3://bucket/prefix>]
         """;
 
     public static bool Matches(string[] args) => args is ["snapshot", ..];
 
     /// <returns>
-    /// 0 on success, 1 if the restore failed or was refused or the check found damaged files, 2 for bad arguments.
+    /// 0 on success, 1 if the restore or take-over failed or was refused or the check found damaged files, 2 for bad arguments.
     /// </returns>
     public static async Task<int> RunAsync(
         string[] args, IConfiguration configuration, string contentRoot, TextWriter output, TextWriter error, CancellationToken cancellationToken,
         SnapshotBucketClient? buckets = null)
     {
-        if (!TryParse(args, out var what, out var from, out var id, out var repair, out var problem))
+        if (!TryParse(args, out var what, out var from, out var id, out var flag, out var problem))
         {
             await error.WriteLineAsync(problem);
             await error.WriteLineAsync(Usage);
@@ -45,7 +50,8 @@ public static class SnapshotCommand
         }
 
         var dataPath = Path.GetFullPath(storage.DataPath, contentRoot);
-        var destination = from ?? snapshots.Destination;
+        // --from relative to where the command runs; the configured destination is absolute.
+        var destination = from is not null && !SnapshotDestinations.TryParseBucket(from, out _, out _) ? Path.GetFullPath(from) : from ?? snapshots.Destination;
         if (string.IsNullOrWhiteSpace(destination))
         {
             await error.WriteLineAsync("Say where the snapshots are: --from <folder or s3://bucket/prefix> (or set Snapshots:Destination).");
@@ -59,14 +65,15 @@ public static class SnapshotCommand
         }
 
         buckets ??= bucket => new S3SegmentArchive(SnapshotDestinations.Connection(storage.Archive, bucket));
-        var target = SnapshotDestinations.Open(destination, dataPath, buckets);
+        var target = SnapshotDestinations.Open(destination, buckets);
         try
         {
             return what switch
             {
                 "list" => await ListAsync(target, output, error, cancellationToken),
-                "verify" => await VerifyAsync(target, id, repair, output, error, cancellationToken),
-                _ => await RestoreAsync(target, id, dataPath, storage.Archive, buckets, output, error, cancellationToken),
+                "verify" => await VerifyAsync(target, id, flag, output, error, cancellationToken),
+                "take-over" => await TakeOverAsync(target, dataPath, output, error, cancellationToken),
+                _ => await RestoreAsync(target, id, flag, dataPath, storage.Archive, buckets, output, error, cancellationToken),
             };
         }
         finally
@@ -86,6 +93,18 @@ public static class SnapshotCommand
         {
             await error.WriteLineAsync($"Can't list {target.Location}: {e.GetBaseException().Message}");
             return 1;
+        }
+
+        try
+        {
+            if (await EventSnapshots.ReadOwnerAsync(target, cancellationToken) is { } owner)
+            {
+                await output.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"Owned by store {owner.StoreId} since {owner.ClaimedAt:u}."));
+            }
+        }
+        catch (SnapshotException e)
+        {
+            await error.WriteLineAsync(e.Message);
         }
 
         await output.WriteLineAsync($"Snapshots in {target.Location}:");
@@ -111,11 +130,11 @@ public static class SnapshotCommand
 
     private static async Task<int> VerifyAsync(ISnapshotTarget target, string? id, bool repair, TextWriter output, TextWriter error, CancellationToken cancellationToken)
     {
-        await output.WriteLineAsync($"Checking {(id is null ? "every snapshot" : $"snapshot {id}")} in {target.Location} ...");
+        await output.WriteLineAsync($"Checking {(id is null ? "every snapshot" : $"snapshot {id}")} in {target.Location} (nothing there is changed) ...");
         SnapshotVerifyResult result;
         try
         {
-            result = await EventSnapshots.VerifyAsync(target, id, repair, null, cancellationToken);
+            result = await EventSnapshots.VerifyAsync(target, new SnapshotVerifyOptions { Id = id, Report = repair }, cancellationToken);
         }
         catch (SnapshotException e)
         {
@@ -133,10 +152,21 @@ public static class SnapshotCommand
             await error.WriteLineAsync($"Can't read the manifest {key}: its snapshot wasn't checked.");
         }
 
+        foreach (var invalid in result.Invalid)
+        {
+            await error.WriteLineAsync($"Not checked, and can't be restored: {invalid}");
+        }
+
+        foreach (var key in result.Conflicts)
+        {
+            await error.WriteLineAsync($"Snapshots disagree about {key} (its size or SHA-256): at most one of them can be right.");
+        }
+
+        var problems = result.Unreadable.Count + result.Invalid.Count + result.Conflicts.Count;
         if (result.Damaged.Count == 0)
         {
             await output.WriteLineAsync($"Checked {result.Checked} files of {result.Snapshots} snapshot(s): all match their SHA-256.");
-            return result.Unreadable.Count == 0 ? 0 : 1;
+            return problems == 0 ? 0 : 1;
         }
 
         await error.WriteLineAsync($"{result.Damaged.Count} of {result.Checked} files are damaged or missing:");
@@ -145,14 +175,41 @@ public static class SnapshotCommand
             await error.WriteLineAsync("  " + key);
         }
 
-        await error.WriteLineAsync(repair
-            ? $"Deleted {result.Deleted} damaged segment file(s): the next snapshot copies them again while the server still has them, which repairs every snapshot that names them. A damaged table can't be repaired: that snapshot can't be restored."
-            : "Run with --repair to delete the damaged segment files, so the next snapshot copies them again.");
+        await error.WriteLineAsync($"Snapshots that can't be restored as they are: {string.Join(", ", result.Unrestorable)}.");
+        await error.WriteLineAsync(result.Report is { } report
+            ? $"Recorded the damaged segment files in {report}: the server's next snapshot checks them and copies them again (while its store still has them), which repairs every snapshot that names them. A damaged table can't be repaired: that snapshot can't be restored."
+            : repair
+                ? "None of them is a segment file the next snapshot could copy again: those snapshots can't be repaired."
+                : "Run with --repair to record the damaged segment files for the server's next snapshot to copy again.");
         return 1;
     }
 
+    private static async Task<int> TakeOverAsync(ISnapshotTarget target, string dataPath, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var store = DuckDbEventStore.Open(dataPath);
+            var previous = await EventSnapshots.TakeOverAsync(store, target, DateTimeOffset.UtcNow, Version, cancellationToken);
+            await output.WriteLineAsync(
+                $"{target.Location} is now owned by this server's store ({store.SnapshotStoreId})"
+                + (previous is null ? "." : $", taken over from store {previous.StoreId}: its server can no longer take snapshots there.")
+                + " Its snapshots stay, and this server's retention treats them as its own.");
+            return 0;
+        }
+        catch (DataFolderInUseException e)
+        {
+            await error.WriteLineAsync($"{e.Message} Stop the server before taking over a destination.");
+            return 1;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            await error.WriteLineAsync($"Not taken over: {e.GetBaseException().Message}");
+            return 1;
+        }
+    }
+
     private static async Task<int> RestoreAsync(
-        ISnapshotTarget target, string? id, string dataPath, ArchiveOptions archive, SnapshotBucketClient buckets, TextWriter output, TextWriter error,
+        ISnapshotTarget target, string? id, bool takeOver, string dataPath, ArchiveOptions archive, SnapshotBucketClient buckets, TextWriter output, TextWriter error,
         CancellationToken cancellationToken)
     {
         await output.WriteLineAsync($"Restoring {(id is null ? "the newest snapshot" : $"snapshot {id}")} from {target.Location} into {dataPath} ...");
@@ -169,6 +226,16 @@ public static class SnapshotCommand
             }
 
             await WarnAboutArchiveAsync(archive, buckets, error, cancellationToken);
+            if (takeOver && await TakeOverAsync(target, dataPath, output, error, cancellationToken) != 0)
+            {
+                await error.WriteLineAsync("The snapshot is restored; take the destination over later with snapshot take-over.");
+            }
+            else if (!takeOver)
+            {
+                await output.WriteLineAsync(
+                    $"This store has an id of its own: to take snapshots into {target.Location} again, take it over first (snapshot take-over), once the server it came from is gone for good; or give this server a destination of its own.");
+            }
+
             await output.WriteLineAsync(
                 "Start the server on this data folder. Restore the metadata (users, API keys, dashboards, alerts, settings) from a metadata backup "
                 + "under Settings > Backup or with `telltail admin backup restore`.");
@@ -233,15 +300,15 @@ public static class SnapshotCommand
         }
     }
 
-    private static bool TryParse(string[] args, out string what, out string? from, out string? id, out bool repair, out string problem)
+    private static bool TryParse(string[] args, out string what, out string? from, out string? id, out bool flag, out string problem)
     {
         what = "";
         from = id = null;
-        repair = false;
+        flag = false;
         problem = "";
-        if (args is not ["snapshot", var command, .. var rest] || command is not ("list" or "restore" or "verify"))
+        if (args is not ["snapshot", var command, .. var rest] || command is not ("list" or "restore" or "verify" or "take-over"))
         {
-            problem = "Say what to do: snapshot list, snapshot restore, or snapshot verify.";
+            problem = "Say what to do: snapshot list, snapshot restore, snapshot verify, or snapshot take-over.";
             return false;
         }
 
@@ -253,11 +320,12 @@ public static class SnapshotCommand
                 case "--from" when i + 1 < rest.Length:
                     from = rest[++i];
                     break;
-                case "--snapshot" when i + 1 < rest.Length && command != "list":
+                case "--snapshot" when i + 1 < rest.Length && command is "restore" or "verify":
                     id = rest[++i];
                     break;
                 case "--repair" when command == "verify":
-                    repair = true;
+                case "--take-over" when command == "restore":
+                    flag = true;
                     break;
                 default:
                     problem = $"Unknown argument: {rest[i]}";

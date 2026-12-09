@@ -25,8 +25,9 @@ public sealed class SnapshotOptions
     public bool Enabled { get; set; }
 
     /// <summary>
-    /// Where snapshots go: a folder (relative to the data folder, or absolute; best on another volume), or
-    /// <c>s3://bucket/prefix</c> through the <c>Storage:Archive</c> connection settings. Unset: no snapshots are taken.
+    /// Where snapshots go: a folder (an absolute path, outside the data folder; best on another volume), or
+    /// <c>s3://bucket/prefix</c> through the <c>Storage:Archive</c> connection settings. Unset: no snapshots are taken. One
+    /// store owns a destination (<see cref="EventSnapshots.OwnerKey"/>): it must be empty, or this store's.
     /// </summary>
     public string? Destination { get; set; }
 
@@ -43,8 +44,8 @@ public sealed class SnapshotOptions
     public TimeSpan MaxAge { get; set; }
 
     /// <summary>
-    /// The share (0-100, by bytes) of the files a snapshot reuses from earlier ones that it downloads and checks against
-    /// their SHA-256, the longest unchecked first; a damaged one is copied again. 0 checks none.
+    /// The share (0-100) of the files a snapshot reuses from earlier ones that it downloads and checks against their
+    /// SHA-256, the longest unchecked first; a damaged one is copied again. 0 checks none.
     /// </summary>
     public int VerifyPercent { get; set; } = EventSnapshots.DefaultVerifyPercent;
 }
@@ -88,13 +89,16 @@ public static class SnapshotDestinations
 
         if (!TryParseBucket(destination, out var bucket, out var prefix))
         {
-            // Not where the store keeps (or deletes) files of its own.
-            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination.Trim(), dataPath));
+            if (!Path.IsPathFullyQualified(destination.Trim()))
+            {
+                return "Snapshots:Destination must be an absolute folder path (outside the data folder, best on another volume) or s3://bucket/prefix.";
+            }
+
+            // Neither inside the other: the store's files aren't the destination's, and retention there never reaches the store.
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination.Trim()));
             var data = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataPath));
-            string[] owned = ["segments", EventSnapshots.WorkFolder, EventSnapshots.RestoreFolder];
-            return string.Equals(folder, data, DuckDbEventStore.PathComparison)
-                || owned.Any(o => Inside(folder, Path.Combine(data, o)))
-                ? $"Snapshots:Destination can't be the data folder or one of its {string.Join(", ", owned)} folders: choose a folder of its own, best on another volume."
+            return DuckDbEventStore.IsInside(folder, data) || DuckDbEventStore.IsInside(data, folder)
+                ? $"Snapshots:Destination ({folder}) and the data folder ({data}) can't be one inside the other: choose a folder of its own, best on another volume."
                 : null;
         }
 
@@ -114,15 +118,15 @@ public static class SnapshotDestinations
         return null;
     }
 
-    /// <summary>The target <paramref name="destination"/> names; a folder is relative to <paramref name="dataPath"/>.</summary>
-    public static ISnapshotTarget Open(string destination, string dataPath, SnapshotBucketClient buckets) =>
+    /// <summary>The target <paramref name="destination"/> (checked by <see cref="Check"/>) names.</summary>
+    public static ISnapshotTarget Open(string destination, SnapshotBucketClient buckets) =>
         TryParseBucket(destination, out var bucket, out var prefix)
             ? new ObjectStorageSnapshotTarget(buckets(bucket), bucket, prefix)
-            : new DirectorySnapshotTarget(Path.GetFullPath(destination.Trim(), dataPath));
+            : new DirectorySnapshotTarget(Path.GetFullPath(destination.Trim()));
 
     /// <summary>Where <paramref name="destination"/> is, for people (no I/O).</summary>
-    public static string Describe(string destination, string dataPath) =>
-        TryParseBucket(destination, out var bucket, out var prefix) ? $"{Scheme}{bucket}/{prefix}" : Path.GetFullPath(destination.Trim(), dataPath);
+    public static string Describe(string destination) =>
+        TryParseBucket(destination, out var bucket, out var prefix) ? $"{Scheme}{bucket}/{prefix}" : Path.GetFullPath(destination.Trim());
 
     /// <summary>The <c>Storage:Archive</c> connection settings for another bucket.</summary>
     public static ArchiveOptions Connection(ArchiveOptions archive, string bucket) => new()
@@ -134,9 +138,6 @@ public static class SnapshotDestinations
         AccessKeyId = archive.AccessKeyId,
         SecretAccessKey = archive.SecretAccessKey,
     };
-
-    private static bool Inside(string path, string folder) =>
-        string.Equals(path, folder, DuckDbEventStore.PathComparison) || path.StartsWith(folder + Path.DirectorySeparatorChar, DuckDbEventStore.PathComparison);
 }
 
 /// <summary>
@@ -170,6 +171,9 @@ public sealed partial class EventSnapshotService(
     /// <summary>How long shutdown waits for a snapshot to stop.</summary>
     public static readonly TimeSpan StopWait = TimeSpan.FromMinutes(2);
 
+    /// <summary>How many runs <see cref="RecentRuns"/> keeps.</summary>
+    public const int RecentRunCount = 20;
+
     private static readonly string Version = BuildInfo.FromAssembly(typeof(EventSnapshotService).Assembly).Version;
 
     private readonly SemaphoreSlim _running = new(1, 1);
@@ -179,13 +183,15 @@ public sealed partial class EventSnapshotService(
     private volatile SnapshotRun? _lastSuccess;
     private volatile string? _currentId;
     private volatile CachedListing? _listing;
+    private readonly Lock _recentGate = new();
+    private readonly LinkedList<SnapshotRun> _recent = new();
     private Task<SnapshotRun>? _current;
 
     /// <summary>Whether a destination is set: without one no snapshot is taken.</summary>
     public bool Configured => !string.IsNullOrWhiteSpace(options.Value.Destination);
 
     /// <summary>Where snapshots go, for people; <c>null</c> without a destination.</summary>
-    public string? Location => Configured ? SnapshotDestinations.Describe(options.Value.Destination!, store.DataPath) : null;
+    public string? Location => Configured ? SnapshotDestinations.Describe(options.Value.Destination!) : null;
 
     /// <summary>Whether a snapshot is being taken now.</summary>
     public bool Running => _running.CurrentCount == 0;
@@ -195,6 +201,18 @@ public sealed partial class EventSnapshotService(
 
     /// <summary>This server's last snapshot run since it started.</summary>
     public SnapshotRun? LastRun => _lastRun;
+
+    /// <summary>This server's last <see cref="RecentRunCount"/> runs since it started, newest first (a run looked up by id).</summary>
+    public IReadOnlyList<SnapshotRun> RecentRuns
+    {
+        get
+        {
+            lock (_recentGate)
+            {
+                return [.. _recent];
+            }
+        }
+    }
 
     /// <summary>This server's last snapshot run that worked.</summary>
     public SnapshotRun? LastSuccess => _lastSuccess;
@@ -260,9 +278,9 @@ public sealed partial class EventSnapshotService(
         return listing;
     }
 
-    /// <summary>When the next scheduled snapshot is due: an interval after this store's newest scheduled one, or now.</summary>
+    /// <summary>When the next scheduled snapshot is due: an interval after the newest scheduled one in the destination, or now.</summary>
     public DateTimeOffset NextDue(SnapshotListing listing) =>
-        listing.Snapshots.FirstOrDefault(s => s.Scheduled && s.StoreId == StoreId) is { } newest ? newest.CreatedAt + options.Value.Interval : time.GetUtcNow();
+        listing.Snapshots.FirstOrDefault(s => s.Scheduled) is { } newest ? newest.CreatedAt + options.Value.Interval : time.GetUtcNow();
 
     /// <inheritdoc cref="NextDue(SnapshotListing)"/>
     public async Task<DateTimeOffset> NextDueAsync(CancellationToken cancellationToken)
@@ -303,7 +321,7 @@ public sealed partial class EventSnapshotService(
             lock (_targetGate)
             {
                 return _target ??= SnapshotDestinations.Open(
-                    options.Value.Destination ?? throw new InvalidOperationException("Snapshots:Destination isn't set."), store.DataPath, buckets);
+                    options.Value.Destination ?? throw new InvalidOperationException("Snapshots:Destination isn't set."), buckets);
             }
         }
     }
@@ -351,6 +369,12 @@ public sealed partial class EventSnapshotService(
                 {
                     warning = $"{pruned.Unreadable} manifest(s) in the destination can't be read, so only expired manifests were deleted, not their files.";
                 }
+
+                if (manifest.UnrepairedFiles.Count > 0)
+                {
+                    warning = (warning is null ? "" : warning + " ")
+                        + $"{manifest.UnrepairedFiles.Count} file(s) a check found damaged can't be copied again (the store no longer has them): the snapshots naming them can't be restored.";
+                }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -365,9 +389,9 @@ public sealed partial class EventSnapshotService(
                 LogRepaired(manifest.RepairedFiles.Count, string.Join(", ", manifest.RepairedFiles));
             }
 
-            if (pruned.Deferred)
+            if (manifest.UnrepairedFiles.Count > 0)
             {
-                LogPruneDeferred();
+                LogUnrepaired(manifest.UnrepairedFiles.Count, string.Join(", ", manifest.UnrepairedFiles));
             }
 
             _lastSuccess = run;
@@ -396,6 +420,15 @@ public sealed partial class EventSnapshotService(
         }
 
         _lastRun = run;
+        lock (_recentGate)
+        {
+            _recent.AddFirst(run);
+            if (_recent.Count > RecentRunCount)
+            {
+                _recent.RemoveLast();
+            }
+        }
+
         try
         {
             await ListAsync(refresh: true, cancellationToken);
@@ -423,8 +456,8 @@ public sealed partial class EventSnapshotService(
     [LoggerMessage(LogLevel.Warning, "{Count} file(s) of earlier snapshots were damaged or missing in the destination and were copied again: {Files}")]
     private partial void LogRepaired(int count, string files);
 
-    [LoggerMessage(LogLevel.Information, "Another snapshot was in progress in the destination, so retention deleted no files this time; the next run does")]
-    private partial void LogPruneDeferred();
+    [LoggerMessage(LogLevel.Error, "{Count} file(s) a check found damaged in the destination can't be copied again, as the store no longer has them; the snapshots naming them can't be restored: {Files}")]
+    private partial void LogUnrepaired(int count, string files);
 
     [LoggerMessage(LogLevel.Error, "Event data snapshot {Id} to {Location} failed")]
     private partial void LogFailed(Exception exception, string id, string location);
@@ -539,7 +572,7 @@ internal sealed class SnapshotOptionsValidator(IOptions<StorageOptions> storage,
 
         if (options.Enabled && string.IsNullOrWhiteSpace(options.Destination))
         {
-            errors.Add("Snapshots:Destination must be set to take scheduled snapshots: a folder (best on another volume than the data folder) or s3://bucket/prefix.");
+            errors.Add("Snapshots:Destination must be set to take scheduled snapshots: an absolute folder path (best on another volume than the data folder) or s3://bucket/prefix.");
         }
         else if (!string.IsNullOrWhiteSpace(options.Destination) && SnapshotDestinations.Check(options.Destination, storage.Value.Archive, dataPath()) is { } problem)
         {

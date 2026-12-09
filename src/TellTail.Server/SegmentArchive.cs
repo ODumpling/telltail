@@ -120,12 +120,15 @@ internal sealed class ArchiveOptionsValidator(string? resolvedProvider = null) :
 
 /// <summary>
 /// The archive in a bucket of AWS S3 or another S3-compatible service at <see cref="ArchiveOptions.ServiceUrl"/>. Uploads
-/// carry their MD5 (<c>Content-MD5</c>), so the service refuses a body damaged on the way. Single uploads: a segment can
-/// be up to 5 GiB (compaction keeps them far smaller).
+/// carry their MD5 (<c>Content-MD5</c>), so the service refuses a body damaged on the way. Files over
+/// <see cref="MultipartThreshold"/> (snapshots of large segments) are uploaded in parts, each with its own MD5.
 /// </summary>
 internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
 {
-    private readonly AmazonS3Client _client;
+    /// <summary>The most parts a multipart upload may have.</summary>
+    internal const int MaxParts = 10_000;
+
+    private readonly IAmazonS3 _client;
     private readonly string _bucket;
 
     public S3SegmentArchive(ArchiveOptions options)
@@ -153,42 +156,100 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         _bucket = (options.Bucket ?? "").Trim();
     }
 
+    /// <summary>Over a client given (tests).</summary>
+    internal S3SegmentArchive(IAmazonS3 client, string bucket)
+    {
+        _client = client;
+        _bucket = bucket;
+    }
+
     /// <summary>Files larger than this are uploaded in parts (a single PUT takes at most 5 GB).</summary>
-    internal const long MultipartThreshold = 1L << 30;
+    internal long MultipartThreshold { get; init; } = 1L << 30;
 
-    /// <summary>The size of each part of a multipart upload (10,000 parts at most: objects up to 1.25 TB).</summary>
-    internal const long PartSize = 128L << 20;
+    /// <summary>The size of each part of a multipart upload, larger for files of over <see cref="MaxParts"/> parts.</summary>
+    internal long PartSize { get; init; } = 128L << 20;
 
-    public async Task UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
+    /// <summary>
+    /// The parts of a <paramref name="length"/>-byte file: number (from 1), offset and size, each <paramref name="partSize"/>
+    /// but the last, the part size raised (to a whole MiB) to keep within <see cref="MaxParts"/>.
+    /// </summary>
+    internal static IReadOnlyList<(int Number, long Offset, long Size)> PlanParts(long length, long partSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(partSize);
+        if ((length + partSize - 1) / partSize > MaxParts)
+        {
+            const long mebibyte = 1L << 20;
+            var least = (length + MaxParts - 1) / MaxParts;
+            partSize = (least + mebibyte - 1) / mebibyte * mebibyte;
+        }
+
+        var parts = new List<(int, long, long)>();
+        for (long offset = 0, number = 1; offset < length; offset += partSize, number++)
+        {
+            parts.Add(((int)number, offset, Math.Min(partSize, length - offset)));
+        }
+
+        return parts;
+    }
+
+    public async Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
     {
         var length = new FileInfo(localPath).Length;
         if (length > MultipartThreshold)
         {
-            await UploadPartsAsync(key, localPath, length, cancellationToken);
-            return;
+            return await UploadPartsAsync(key, localPath, length, cancellationToken);
         }
 
-        await _client.PutObjectAsync(
-            new PutObjectRequest
-            {
-                BucketName = _bucket,
-                Key = key,
-                FilePath = localPath,
-                MD5Digest = Convert.ToBase64String(md5),
-                ContentType = ContentTypeOf(key),
-
-                // A plain body with its Content-Length, not aws-chunked with a streaming signature, which some
-                // S3-compatible services handle poorly. Content-MD5 checks the body.
-                UseChunkEncoding = false,
-            },
-            cancellationToken);
+        var response = await _client.PutObjectAsync(Put(key, localPath, md5), cancellationToken);
+        return response.ETag?.Trim('"');
     }
+
+    public async Task<bool> UploadIfAbsentAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
+    {
+        var put = Put(key, localPath, md5);
+        put.IfNoneMatch = "*";
+        try
+        {
+            await _client.PutObjectAsync(put, cancellationToken);
+            return true;
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
+        {
+            // There is one (or another conditional write to it is in progress).
+            return false;
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.NotImplemented || ex.ErrorCode is "NotImplemented")
+        {
+            // A service without conditional writes: check, then write; the caller reads it back.
+            if (await GetSizeAsync(key, cancellationToken) is not null)
+            {
+                return false;
+            }
+
+            await _client.PutObjectAsync(Put(key, localPath, md5), cancellationToken);
+            return true;
+        }
+    }
+
+    private PutObjectRequest Put(string key, string localPath, byte[] md5) => new()
+    {
+        BucketName = _bucket,
+        Key = key,
+        FilePath = localPath,
+        MD5Digest = Convert.ToBase64String(md5),
+        ContentType = ContentTypeOf(key),
+
+        // A plain body with its Content-Length, not aws-chunked with a streaming signature, which some S3-compatible
+        // services handle poorly. Content-MD5 checks the body.
+        UseChunkEncoding = false,
+    };
 
     /// <summary>
     /// A multipart upload, each part checked in transit by its own Content-MD5 (the whole file's MD5 can't be: the
-    /// service only sees parts). An upload that fails is aborted, so no parts are left behind.
+    /// service only sees parts). An upload that fails is aborted, so no parts are left behind; the error that failed it
+    /// is the one thrown.
     /// </summary>
-    private async Task UploadPartsAsync(string key, string localPath, long length, CancellationToken cancellationToken)
+    private async Task<string?> UploadPartsAsync(string key, string localPath, long length, CancellationToken cancellationToken)
     {
         var upload = await _client.InitiateMultipartUploadAsync(
             new InitiateMultipartUploadRequest { BucketName = _bucket, Key = key, ContentType = ContentTypeOf(key) }, cancellationToken);
@@ -196,11 +257,9 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         {
             var parts = new List<PartETag>();
             await using var read = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, FileOptions.Asynchronous);
-            var number = 1;
-            for (var position = 0L; position < length; position += PartSize, number++)
+            foreach (var (number, offset, size) in PlanParts(length, PartSize))
             {
-                var size = Math.Min(PartSize, length - position);
-                var md5 = await PartMd5Async(read, position, size, cancellationToken);
+                var md5 = await PartMd5Async(read, offset, size, cancellationToken);
                 var part = await _client.UploadPartAsync(
                     new UploadPartRequest
                     {
@@ -209,16 +268,18 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
                         UploadId = upload.UploadId,
                         PartNumber = number,
                         FilePath = localPath,
-                        FilePosition = position,
+                        FilePosition = offset,
                         PartSize = size,
                         MD5Digest = Convert.ToBase64String(md5),
+                        UseChunkEncoding = false,
                     },
                     cancellationToken);
                 parts.Add(new PartETag(number, part.ETag));
             }
 
-            await _client.CompleteMultipartUploadAsync(
+            var done = await _client.CompleteMultipartUploadAsync(
                 new CompleteMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = upload.UploadId, PartETags = parts }, cancellationToken);
+            return done.ETag?.Trim('"');
         }
         catch
         {
@@ -227,9 +288,10 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
                 await _client.AbortMultipartUploadAsync(
                     new AbortMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = upload.UploadId }, CancellationToken.None);
             }
-            catch (AmazonServiceException)
+            catch (Exception)
             {
-                // The service deletes an abandoned upload's parts by its lifecycle rules, if any.
+                // Whatever went wrong aborting, the error that failed the upload is the one to report. The service deletes
+                // an abandoned upload's parts by its lifecycle rules, if any.
             }
 
             throw;

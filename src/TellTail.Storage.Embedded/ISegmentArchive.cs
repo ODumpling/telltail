@@ -9,9 +9,17 @@ public interface ISegmentArchive
     /// <summary>
     /// Stores the file at <paramref name="localPath"/> as <paramref name="key"/>, replacing any object there. The upload is
     /// checked in transit: the service refuses a body that doesn't match <paramref name="md5"/>, the file's MD5 (which
-    /// the store also keeps, and checks each download against).
+    /// the store also keeps, and checks each download against). Returns the stored object's entity tag, when the service
+    /// gives one (what <see cref="ListAsync"/> lists for it afterwards).
     /// </summary>
-    Task UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken);
+    Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Stores the file as <paramref name="key"/> only if there is no object there: <c>false</c> when there is one. Where the
+    /// service supports conditional writes (<c>If-None-Match: *</c>) two writers can't both succeed; elsewhere it checks
+    /// first, so the caller reads the object back to confirm what it holds.
+    /// </summary>
+    Task<bool> UploadIfAbsentAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken);
 
     /// <summary>The object's size in bytes, or <c>null</c> when there is none.</summary>
     Task<long?> GetSizeAsync(string key, CancellationToken cancellationToken);
@@ -36,7 +44,9 @@ public interface ISegmentArchive
 
 /// <summary>
 /// An object in object storage (or a file in a snapshot folder): its key, size in bytes, when it was last written, and
-/// its entity tag when the service gives one (the body's MD5 in hex for a single-part upload; other forms contain a '-').
+/// its entity tag when the service gives one (often the body's MD5 in hex, but not with some kinds of server-side
+/// encryption or for multipart uploads: compare it only with the tag the service gave for the same object before). For a
+/// file in a snapshot folder, the tag is its last-written time (in ticks), which changes whenever it is rewritten.
 /// </summary>
 public sealed record ArchiveObject(string Key, long Size, DateTimeOffset LastModified, string? ETag = null);
 

@@ -227,7 +227,7 @@ by the server into its configured destination:
 
 ```sh
 telltail admin snapshot create          # starts one in the background
-telltail admin snapshot create --wait   # ... and waits for that snapshot, failing if it fails
+telltail admin snapshot create --wait   # ... and waits for that snapshot (found by its id), failing if it fails
 telltail admin snapshot status          # settings, the last run, the snapshots in the destination (scheduled or on request)
 ```
 

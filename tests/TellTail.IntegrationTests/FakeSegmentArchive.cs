@@ -6,11 +6,14 @@ namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// An in-memory <see cref="ISegmentArchive"/>: objects by key (with when each was written, by <see cref="Clock"/>, and
-/// an entity tag that is its MD5, as for a single-part upload), with counters and a hook before each download.
+/// an entity tag that is its MD5, as for a single-part upload, or with <see cref="KmsETags"/> a random one per write, as
+/// with some kinds of server-side encryption), with counters and hooks before each download and upload.
 /// </summary>
 public sealed class FakeSegmentArchive : ISegmentArchive
 {
     private readonly ConcurrentDictionary<string, DateTimeOffset> _written = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _etags = new(StringComparer.Ordinal);
+    private readonly Lock _gate = new();
     private int _uploads;
     private int _downloads;
     private int _deletes;
@@ -35,7 +38,10 @@ public sealed class FakeSegmentArchive : ISegmentArchive
     /// <summary>When set, uploads store this many bytes fewer than the file has (a damaged upload).</summary>
     public int Truncate { get; set; }
 
-    public async Task UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
+    /// <summary>Entity tags that aren't the body's MD5 (SSE-KMS, SSE-C): a random one each time an object is written.</summary>
+    public bool KmsETags { get; set; }
+
+    public async Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
     {
         if (BeforeUpload is { } before)
         {
@@ -45,9 +51,42 @@ public sealed class FakeSegmentArchive : ISegmentArchive
         cancellationToken.ThrowIfCancellationRequested();
         var bytes = File.ReadAllBytes(localPath);
         Assert.Equal(MD5.HashData(bytes), md5);
-        Objects[key] = bytes[..Math.Max(0, bytes.Length - Truncate)];
+        lock (_gate)
+        {
+            return Store(key, bytes);
+        }
+    }
+
+    public async Task<bool> UploadIfAbsentAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
+    {
+        if (BeforeUpload is { } before)
+        {
+            await before(key, cancellationToken);
+        }
+
+        var bytes = File.ReadAllBytes(localPath);
+        Assert.Equal(MD5.HashData(bytes), md5);
+        lock (_gate)
+        {
+            if (Objects.ContainsKey(key))
+            {
+                return false;
+            }
+
+            Store(key, bytes);
+            return true;
+        }
+    }
+
+    private string Store(string key, byte[] bytes)
+    {
+        var stored = bytes[..Math.Max(0, bytes.Length - Truncate)];
+        Objects[key] = stored;
         _written[key] = Clock();
+        var etag = KmsETags ? Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)) : Convert.ToHexStringLower(MD5.HashData(stored));
+        _etags[key] = etag;
         Interlocked.Increment(ref _uploads);
+        return etag;
     }
 
     public Task<long?> GetSizeAsync(string key, CancellationToken cancellationToken) =>
@@ -73,6 +112,7 @@ public sealed class FakeSegmentArchive : ISegmentArchive
     {
         Objects.TryRemove(key, out _);
         _written.TryRemove(key, out _);
+        _etags.TryRemove(key, out _);
         Interlocked.Increment(ref _deletes);
         return Task.CompletedTask;
     }
@@ -81,11 +121,15 @@ public sealed class FakeSegmentArchive : ISegmentArchive
         Task.FromResult<IReadOnlyList<ArchiveObject>>(
         [
             .. Objects.Where(o => o.Key.StartsWith(prefix, StringComparison.Ordinal))
-                .Select(o => new ArchiveObject(o.Key, o.Value.Length, _written.GetValueOrDefault(o.Key), Convert.ToHexStringLower(MD5.HashData(o.Value)))),
+                .Select(o => new ArchiveObject(o.Key, o.Value.Length, _written.GetValueOrDefault(o.Key), ETagOf(o.Key, o.Value))),
         ]);
 
     public Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken) =>
         Task.FromResult(Objects.Keys.Any(k => k.StartsWith(prefix, StringComparison.Ordinal)));
+
+    // An object changed in place (by a test, as damage would) has the tag its new body gives; with KMS-like tags, the stored one.
+    private string ETagOf(string key, byte[] body) =>
+        KmsETags && _etags.TryGetValue(key, out var etag) ? etag : Convert.ToHexStringLower(MD5.HashData(body));
 
     /// <summary>Sets when <paramref name="key"/> was last written.</summary>
     public void Touch(string key, DateTimeOffset at) => _written[key] = at;

@@ -1722,7 +1722,7 @@ export type SnapshotRun = {
 /**
  * A complete snapshot; `bytes` is what a restore downloads, `copiedFiles` what it didn't share with earlier ones.
  * `scheduled`: taken by the schedule (retention keeps scheduled and on-request ones apart); `own`: taken by this server's
- * store (retention here deletes only those).
+ * store, not by one whose destination it took over.
  */
 export type EventSnapshot = {
   id: string
@@ -1742,7 +1742,8 @@ export type EventSnapshot = {
 /**
  * `supported` is false on ClickHouse (nothing else is set then); `configured` false without a destination
  * (`Snapshots:Destination`). `currentId`: the snapshot being taken now. `snapshots`: complete ones in the destination,
- * newest first; `snapshotsError`: why it couldn't be listed; `unreadable`: manifests that couldn't be read.
+ * newest first; `snapshotsError`: why it couldn't be listed; `unreadable`: manifests that couldn't be read; `recentRuns`:
+ * this node's last 20 runs, newest first.
  */
 export type SnapshotStatus = {
   supported: boolean
@@ -1757,6 +1758,7 @@ export type SnapshotStatus = {
   snapshots: EventSnapshot[]
   unreadable: string[]
   snapshotsError: string | null
+  recentRuns: SnapshotRun[]
 }
 
 export const snapshotStatusQuery = queryOptions({
