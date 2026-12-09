@@ -282,6 +282,15 @@ public interface ISqlDialect
     string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body);
 
     /// <summary>
+    /// For each of <paramref name="values"/>, as <see cref="ReadEach"/> gives it, where to read it instead (a column and
+    /// path, read as there), and the column (<c>expression AS name</c>) a query computes once per row for it; or no
+    /// column, and the value as it is, for a backend that reads a value where it is used. A backend that walks a path
+    /// to read it walks each one once here, rather than once per read (a filter can read one path hundreds of times,
+    /// #210). Column names start with <paramref name="name"/>.
+    /// </summary>
+    IReadOnlyList<(JsonRead Read, SqlBinding? Column)> ReadColumns(IReadOnlyList<JsonRead> values, string name);
+
+    /// <summary>
     /// SQL expression: <paramref name="body"/>'s value, given <paramref name="value"/> (an expression of the row, which may
     /// be NULL) read once, as <paramref name="name"/>: where the body would otherwise write it more than once, a nested
     /// or repeated expression would grow exponentially (#206). No other call around the body uses the name. A column or

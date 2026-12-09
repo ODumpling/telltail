@@ -215,10 +215,37 @@ public abstract partial class StorageConformanceTests<TBackend>
         { ModuloChains, "fast" }, // every a % a % ... is 0
     };
 
-    // a = b = 1 in the slow trace; a = 2 and b = 0 in the fast one.
+    /// <summary>
+    /// Trace filters that read a path more than once, which ClickHouse reads from a column of the spans (#210): its value
+    /// as each type, in arithmetic, as null, exactly, in an array match's condition, beside other conditions.
+    /// </summary>
+    [Theory]
+    [InlineData("a = b or b = a", "slow")]
+    [InlineData("a = 1 or a = 2", "fast,slow")]
+    [InlineData("a = 2 or a = 'x' or a = true", "fast")]
+    [InlineData("@Duration < 100 and (a = 2 or a = 3)", "fast")]
+    [InlineData("a % a = 0 and a % 2 = 0", "fast")]
+    [InlineData("typeof(a) = 'number' and a > 1 and a < 3", "fast")]
+    [InlineData("a = 9007199254740993 or a = 1", "slow")]
+    [InlineData("has(b) and b = 0 and b != a", "fast")]
+    [InlineData("items[?] = a or a = 5", "slow")]
+    [InlineData("items[*] = b and b != null", "fast")]
+    [InlineData("c = null and c = null", "fast,slow")]
+    [InlineData("not (a = 1 or a = 2)", "")]
+    public async Task Trace_filters_reading_a_path_more_than_once_match_its_spans(string filter, string expected)
+    {
+        var data = await TraceLimitDatasetAsync();
+        var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
+
+        var list = await ListTracesAsync(data, filter);
+
+        Assert.Equal(expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).Order(), list.Traces.Select(t => t.TraceId).Order());
+    }
+
+    // a = b = 1 and items [1, 3] in the slow trace; a = 2, b = 0 and items [0] in the fast one.
     private Task<Dataset> TraceLimitDatasetAsync() => Backend.DatasetAsync("trace-limit",
-        new[] { Span(TraceA, "0000000000000001", T0, 400) with { Attributes = Attributes(("http.route", "/orders"), ("a", 1), ("b", 1)) } },
-        new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2) with { Attributes = Attributes(("http.route", "/health"), ("a", 2), ("b", 0)) } });
+        new[] { Span(TraceA, "0000000000000001", T0, 400) with { Attributes = Attributes(("http.route", "/orders"), ("a", 1), ("b", 1), ("items", new[] { 1, 3 })) } },
+        new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2) with { Attributes = Attributes(("http.route", "/health"), ("a", 2), ("b", 0), ("items", new[] { 0 })) } });
 
     // TEMPORARY (#210 measurements, removed before review): the trace list's server time on ClickHouse through the
     // store, without the request's timeout.

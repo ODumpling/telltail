@@ -152,6 +152,49 @@ public sealed class ClickHouseTranslatorTests
         Assert.Equal(values, result.Parameters.Select(p => p.Value));
     }
 
+    /// <summary>
+    /// With bindReads (trace search, #210), a path the filter reads more than once is walked once, into a column, and so
+    /// is its value as each type it is read as; a path read once is read where it is used, as without.
+    /// </summary>
+    [Fact]
+    public void A_path_read_more_than_once_is_read_from_columns()
+    {
+        static SqlFilter Bound(string tql) => SqlTranslator.Translate(TqlParser.Parse(tql), ClickHouseDialect.Instance, bindReads: true);
+
+        var or = Bound("a = 1 or a = 'x' or b = 2");
+        Assert.Equal(
+            [("tql_c_0", Raw), ("tql_c_0_n", NumOf("tql_c_0")), ("tql_c_0_s", StrOf("tql_c_0"))],
+            or.Bindings.Select(b => (b.Name, b.Expression)));
+        Assert.Equal(
+            "(coalesce(tql_c_0_n = {tql1:Float64}, false) OR coalesce(tql_c_0_s = {tql2:String}, false) "
+            + $"OR coalesce({Num.Replace("tql0", "tql3", StringComparison.Ordinal)} = {{tql4:Float64}}, false))",
+            or.Sql);
+        Assert.Equal(["[\"a\"]", 1.0, "x", "[\"b\"]", 2.0], or.Parameters.Select(p => p.Value));
+
+        // The other reads of the column: arithmetic, null, and in an array match's condition.
+        var reads = Bound("a % a = 1 or a = null or items[?] = a");
+        Assert.Equal("tql_c_0", reads.Bindings[0].Name);
+        Assert.Contains("[toNullable(tql_c_0_n)], [toNullable(tql_c_0_n)]", reads.Sql, StringComparison.Ordinal);
+        Assert.Contains($"({IsNullOf("tql_c_0")})", reads.Sql, StringComparison.Ordinal);
+        Assert.Contains("= tql_c_0_s, false)", reads.Sql, StringComparison.Ordinal);
+
+        // Read exactly too when the filter compares an integer a double may round.
+        var exact = Bound("n = 18446744073709551615 or n = 1");
+        Assert.Equal([("tql_c_0", Exact), ("tql_c_0_n", NumOf("tupleElement(tql_c_0, 1)"))], exact.Bindings.Select(b => (b.Name, b.Expression)));
+        Assert.Equal(
+            "(coalesce(tupleElement(tql_c_0, 2) = toInt128({tql2:String}), tql_c_0_n = {tql1:Float64}, false) OR coalesce(tql_c_0_n = {tql3:Float64}, false))",
+            exact.Sql);
+
+        // Nothing read twice: nothing bound, the SQL as without.
+        Assert.Empty(Bound("a = 1 or b = 2").Bindings);
+        Assert.Equal(SqlTranslator.Translate(TqlParser.Parse("a = 1 or b = 2"), ClickHouseDialect.Instance).Sql, Bound("a = 1 or b = 2").Sql);
+
+        // DuckDB reads a value where it is used.
+        var duck = SqlTranslator.Translate(TqlParser.Parse("a = 1 or a = 2"), DuckDbDialect.Instance, bindReads: true);
+        Assert.Empty(duck.Bindings);
+        Assert.Equal(SqlTranslator.Translate(TqlParser.Parse("a = 1 or a = 2"), DuckDbDialect.Instance).Sql, duck.Sql);
+    }
+
     [Fact]
     public void Aggregates_group_by_json_text_and_count_distinct()
     {

@@ -128,18 +128,41 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// a sort of every span of the candidate traces (every span in range without a filter), which, with the aggregation
     /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
     /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
-    /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The query is
-    /// killed on cancel.
+    /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The filter is
+    /// written twice, for the candidates and for each first copy; an attribute path it reads more than once is read
+    /// from a column of the spans both times, computed once per span (<see cref="SqlFilter.Bindings"/>), rather than
+    /// walked in the JSON at each read: at the length limit that is most of the SQL, and of the time ClickHouse spends
+    /// analysing it (#210). The query is killed on cancel.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        var conditions = TimeConditions(search.From, search.To, parameters, "start");
+        var time = TimeConditions(search.From, search.To, parameters, "start");
+        var conditions = new List<string>(time);
+        IReadOnlyList<SqlBinding> bindings = [];
         if (search.Filter is not null)
         {
-            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans, now: search.Now);
+            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans, now: search.Now, bindReads: true);
             conditions.Add(tql.Sql);
+            bindings = tql.Bindings;
             AddParameters(parameters, tql.Parameters);
+        }
+
+        // The candidate traces, then their spans; both from the spans with the filter's columns when it has any, the
+        // range read inside, where the partitions and the key prune by it.
+        string candidates;
+        string source;
+        if (bindings.Count == 0)
+        {
+            candidates = $"SELECT DISTINCT trace_id FROM spans {(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}";
+            source = $"spans WHERE trace_id IN ({candidates})";
+        }
+        else
+        {
+            var columns = string.Join(", ", bindings.Select(b => $"{b.Expression} AS {b.Name}"));
+            candidates = $"SELECT DISTINCT trace_id FROM (SELECT *, {columns} FROM spans {(time.Count == 0 ? "" : "WHERE " + string.Join(" AND ", time))}) "
+                + $"WHERE {conditions[^1]}";
+            source = $"(SELECT *, {columns} FROM spans WHERE trace_id IN ({candidates}))";
         }
 
         parameters.AddParameter("limit", search.Limit);
@@ -162,11 +185,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             FROM (
                 SELECT trace_id, span_id, parent_span_id, name, service, start, duration_ns, status,
                        {{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")}} AS is_match
-                FROM spans
-                WHERE trace_id IN (
-                    SELECT DISTINCT trace_id FROM spans
-                    {{(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}}
-                )
+                FROM {{source}}
                 ORDER BY trace_id, span_id, {{FirstCopyOrder}}
                 LIMIT 1 BY trace_id, span_id
             )

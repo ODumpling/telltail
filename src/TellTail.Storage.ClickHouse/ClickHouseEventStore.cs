@@ -512,10 +512,10 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId, settings);
 
     // A filter at the length limit can name attributes hundreds of times (a = b or a = b or ..., a + a + ...), and
-    // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b), twice
-    // that in a trace search (which writes the filter twice). So reads allow far more query text and syntax tree than
-    // ClickHouse's defaults, and parser backtracking as headroom for long chains (a % a % ... = b) and the doubled
-    // trace search filter (#210). A new dictionary per query: the client may keep or change the one it is given. A
+    // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b). (Trace search writes its
+    // filter twice, but reads a path it reads more than once from a column, #210.) So reads allow far more query text
+    // and syntax tree than ClickHouse's defaults, and parser backtracking as headroom for long chains
+    // (a % a % ... = b). A new dictionary per query: the client may keep or change the one it is given. A
     // query's own settings (extra) are added, and override these where they set the same one.
     // Selected signals and the filter with them are capped together (SignalFilter.MaxCombinedSize) to stay well within
     // these (#206).

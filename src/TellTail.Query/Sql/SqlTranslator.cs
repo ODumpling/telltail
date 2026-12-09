@@ -7,7 +7,18 @@ namespace TellTail.Query.Sql;
 public sealed record SqlParameter(string Name, object Value);
 
 /// <summary>A SQL condition plus the parameters it references.</summary>
-public sealed record SqlFilter(string Sql, IReadOnlyList<SqlParameter> Parameters);
+public sealed record SqlFilter(string Sql, IReadOnlyList<SqlParameter> Parameters)
+{
+    /// <summary>
+    /// The columns the condition reads that the query computes for each row, in this order (a later one can read an
+    /// earlier one), where the condition is evaluated: <c>SELECT *, expression AS name, ... FROM table</c>. Only with
+    /// <c>bindReads</c> (see <see cref="SqlTranslator.Translate"/>); none otherwise.
+    /// </summary>
+    public IReadOnlyList<SqlBinding> Bindings { get; init; } = [];
+}
+
+/// <summary>A column a query computes for each row: <c>expression AS name</c>.</summary>
+public sealed record SqlBinding(string Name, string Expression);
 
 /// <summary>A SQL statement plus the parameters it references.</summary>
 public sealed record SqlStatement(string Sql, IReadOnlyList<SqlParameter> Parameters);
@@ -43,16 +54,27 @@ public static partial class SqlTranslator
     /// </param>
     /// <param name="columns">Typed columns to read attribute values from instead of the JSON (e.g. shredded segment columns).</param>
     /// <param name="now">The time <c>now()</c> stands for; the current time when null.</param>
+    /// <param name="bindReads">
+    /// Read each attribute path the filter reads more than once (and each type it is read as) from a column the query
+    /// computes once per row (<see cref="SqlFilter.Bindings"/>, named after <paramref name="parameterPrefix"/>), where
+    /// the backend walks a path to read it (<see cref="ISqlDialect.ReadColumns"/>): a filter at the length limit can
+    /// read one path hundreds of times (#210). Not with <paramref name="columns"/>.
+    /// </param>
     public static SqlFilter Translate(
         Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql", TqlTarget target = TqlTarget.Events, AttributeColumns? columns = null,
-        DateTimeOffset? now = null)
+        DateTimeOffset? now = null, bool bindReads = false)
     {
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, target, columns, now ?? DateTimeOffset.UtcNow);
+        if (bindReads && columns is null)
+        {
+            context.BindReads(filter);
+        }
+
         var sql = new StringBuilder();
         context.Write(filter, sql);
-        return new SqlFilter(sql.ToString(), context.Parameters);
+        return new SqlFilter(sql.ToString(), context.Parameters) { Bindings = context.Bindings };
     }
 
     /// <summary>
@@ -201,6 +223,94 @@ public static partial class SqlTranslator
             }
 
             yield return $"{column} {direction}";
+        }
+
+        // The columns the filter reads that the query computes for each row (see BindReads).
+        public List<SqlBinding> Bindings { get; } = [];
+
+        // Properties BindReads binds, as their path's column (the typed columns are named after it).
+        private readonly Dictionary<Property, string> _bound = new(ReferenceEqualityComparer.Instance);
+
+        // Each attribute path the filter reads more than once is read from a column (ISqlDialect.ReadColumns), as ReadEach
+        // reads it in a lambda: Json gives that column for every read of the path, and Attribute a column of its value
+        // as each type (see Typed). Paths are also read exactly when the filter compares an integer a double may round.
+        public void BindReads(Predicate filter)
+        {
+            var reads = AttributeReads(filter).ToList();
+            var paths = reads.GroupBy(r => dialect.JsonPath(r.Path), StringComparer.Ordinal).Where(g => g.Count() > 1)
+                .Select(g => g.Distinct(ReferenceEqualityComparer.Instance).Cast<Property>().ToList()).ToList();
+            if (paths.Count == 0)
+            {
+                return;
+            }
+
+            var exact = AllNodes(filter).Any(n => n is NumberLiteral { IsBeyondDouble: true });
+            var bound = Parameters.Count;
+            var values = paths.Select(p =>
+            {
+                var (column, path, keys) = Json(p[0]);
+                return new JsonRead(column, path, exact ? keys : null);
+            }).ToList();
+
+            var columns = dialect.ReadColumns(values, prefix + "_c");
+            if (columns.All(c => c.Column is null))
+            {
+                // Read where they are used (DuckDB): the SQL as without, its paths bound there.
+                Parameters.RemoveRange(bound, Parameters.Count - bound);
+                return;
+            }
+
+            for (var i = 0; i < paths.Count; i++)
+            {
+                if (columns[i].Column is not { } binding)
+                {
+                    continue;
+                }
+
+                Bindings.Add(binding);
+                foreach (var property in paths[i])
+                {
+                    _read.Add(property, columns[i].Read);
+                    _bound.Add(property, binding.Name);
+                }
+            }
+        }
+
+        // The nodes of a predicate as it runs (TqlTree.Children).
+        private static IEnumerable<TqlNode> AllNodes(TqlNode node)
+        {
+            var pending = new Stack<TqlNode>();
+            pending.Push(node);
+            while (pending.TryPop(out var next))
+            {
+                yield return next;
+                foreach (var child in TqlTree.Children(next))
+                {
+                    pending.Push(child);
+                }
+            }
+        }
+
+        // The attributes a predicate reads from the JSON, once per read: a computed field's at each use, as it is
+        // written out there. (An element's array is read by its array match, not by the element.)
+        private static IEnumerable<AttributeProperty> AttributeReads(TqlNode node)
+        {
+            var pending = new Stack<TqlNode>();
+            pending.Push(node);
+            while (pending.TryPop(out var next))
+            {
+                if (next is AttributeProperty attribute)
+                {
+                    yield return attribute;
+                }
+                else if (next is not ElementProperty)
+                {
+                    foreach (var child in TqlTree.Children(next))
+                    {
+                        pending.Push(child);
+                    }
+                }
+            }
         }
 
         public void Write(Predicate predicate, StringBuilder sql)
@@ -863,6 +973,18 @@ public static partial class SqlTranslator
             }
 
             var (column, path, _) = Json(property);
+            if (_bound.TryGetValue(property, out var bound))
+            {
+                // A bound path's value as this type is a column too, computed from the path's.
+                var name = $"{bound}_{type switch { SqlType.String => "s", SqlType.Number => "n", _ => "b" }}";
+                if (!Bindings.Any(b => b.Name == name))
+                {
+                    Bindings.Add(new SqlBinding(name, dialect.JsonValue(column, path, type)));
+                }
+
+                return name;
+            }
+
             return dialect.JsonValue(column, path, type);
         }
 
