@@ -98,16 +98,15 @@ export function UsersPage() {
     failuresNow.current = next
     setFailures(next)
     // A removed alert whose Dismiss button had focus hands it on: to the next alert's, else the previous one's, else
-    // the heading. They stay mounted, so they can take focus now.
-    const index = before.findIndex((failure) => document.getElementById(dismissId(failure)) === document.activeElement)
+    // the heading. Only an alert already on screen can take it now: one added since the last render isn't yet.
+    const active = document.activeElement
+    const index = active ? before.findIndex((failure) => document.getElementById(dismissId(failure)) === active) : -1
     if (index < 0 || next.includes(before[index])) return
-    const target =
-      before.slice(index + 1).find((failure) => next.includes(failure)) ??
-      before
-        .slice(0, index)
-        .reverse()
-        .find((failure) => next.includes(failure))
-    ;(target ? document.getElementById(dismissId(target)) : heading.current)?.focus()
+    const target = [...before.slice(index + 1), ...before.slice(0, index).reverse()]
+      .filter((failure) => next.includes(failure))
+      .map((failure) => document.getElementById(dismissId(failure)))
+      .find((element) => element !== null)
+    ;(target ?? heading.current)?.focus()
   }
   // Request callbacks can run after this page is gone (navigation away): they then change nothing.
   const stillOpen = (from: Opening) => mounted() && current.current === from

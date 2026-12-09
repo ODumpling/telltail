@@ -440,6 +440,49 @@ describe('Settings > Users', () => {
   })
 
   it.each([
+    ['its Dismiss button', 'the heading'],
+    ['a form field', 'that field'],
+  ] as const)('a later success removing an alert while %s has focus leaves focus on %s, even with a failure not yet shown', async (focused, kept) => {
+    const actor = userEvent.setup()
+    const bobAnswers: ((response: Response) => void)[] = []
+    let daveAnswer: ((response: Response) => void) | undefined
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), bob, dave]),
+      'POST /api/users/u2/password': () => new Promise<Response>((resolve) => bobAnswers.push(resolve)),
+      'POST /api/users/u4/password': () => new Promise<Response>((resolve) => (daveAnswer = resolve)),
+    })
+    const refused = () => Response.json({ title: 'Refused' }, { status: 409 })
+
+    renderApp('/settings/users')
+    await setPassword(actor, 'bob', 'a first long password')
+    await waitFor(() => expect(bobAnswers).toHaveLength(1))
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    await setPassword(actor, 'bob', 'a second long password')
+    await waitFor(() => expect(bobAnswers).toHaveLength(2))
+    await setPassword(actor, 'dave')
+    await waitFor(() => expect(daveAnswer).toBeDefined())
+    await actor.click(screen.getByRole('button', { name: 'Reset password for admin' }))
+    bobAnswers[0](refused())
+    expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t change the password for bob. Refused.')
+    const target =
+      focused === 'its Dismiss button'
+        ? screen.getByRole('button', { name: 'Dismiss' })
+        : screen.getByLabelText('New password for admin')
+    target.focus()
+
+    // dave's failure is recorded, then bob's later save succeeds and removes bob's alert, before either renders.
+    // React renders in a later task: microtasks alone settle the first request without showing its failure.
+    daveAnswer?.(refused())
+    for (let step = 0; step < 50; step++) await Promise.resolve()
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    bobAnswers[1](new Response(null, { status: 204 }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Password for bob changed')
+    expect(screen.getAllByRole('alert').map((alert) => alert.textContent)).toEqual(['Couldn’t change the password for dave. Refused.'])
+    expect(kept === 'the heading' ? screen.getByRole('heading', { name: 'Users' }) : target).toHaveFocus()
+  })
+
+  it.each([
     ['password reset', 'bob'],
     ['add', 'carol'],
   ] as const)('a later %s attempt that fails stays shown when an earlier attempt succeeds after it', async (kind, who) => {
@@ -539,6 +582,7 @@ describe('Settings > Users', () => {
     ['a password reset that succeeds', 'reset', (answer: Settle) => answer.resolve(new Response(null, { status: 204 })), 'success'],
     ['a password reset that fails', 'reset', (answer: Settle) => answer.reject(new TypeError('Failed to fetch')), 'error'],
     ['an add that fails', 'add', (answer: Settle) => answer.reject(new TypeError('Failed to fetch')), 'error'],
+    ['an add that succeeds', 'add', (answer: Settle) => answer.resolve(Response.json(user({ id: 'u3', userName: 'carol' }), { status: 201 })), 'success'],
   ] as const)('%s after the page is gone changes nothing on it', async (_, kind, settle, status) => {
     const actor = userEvent.setup()
     let answer!: Settle
