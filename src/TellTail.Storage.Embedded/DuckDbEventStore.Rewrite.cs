@@ -972,7 +972,8 @@ public sealed partial class DuckDbEventStore
                coalesce(list(DISTINCT service ORDER BY service) FILTER (WHERE service IS NOT NULL), []),
                {signal.Levels},
                $sealed_at,
-               map($shredded_names, $shredded_types),
+               map([]::VARCHAR[], []::VARCHAR[]),
+               map($shredded_paths, $shredded_types),
                $bloom,
                $format{(signal.StackBytes is null ? "" : ",\n       " + signal.StackBytes)}{(signal.FramesTable is null ? "" : ",\n       $frames")}
         FROM {source}
@@ -981,7 +982,7 @@ public sealed partial class DuckDbEventStore
     private static void AddRegisterParameters(DuckDBCommand command, Signal signal, Guid id, WrittenSegment written, DateTimeOffset sealedAt)
     {
         command.Parameters.Add(new DuckDBParameter("format", written.Format));
-        command.Parameters.Add(new DuckDBParameter("shredded_names", written.Shredded.Select(p => p.Name).ToList()));
+        command.Parameters.Add(new DuckDBParameter("shredded_paths", written.Shredded.Select(p => p.Pointer).ToList()));
         command.Parameters.Add(new DuckDBParameter("shredded_types", written.Shredded.Select(p => p.Type.ToString()).ToList()));
         command.Parameters.Add(new DuckDBParameter("bloom", (object?)written.Bloom ?? DBNull.Value));
         command.Parameters.Add(new DuckDBParameter("id", id));

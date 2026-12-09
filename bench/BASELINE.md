@@ -150,6 +150,27 @@ the load generator still on `FF00` (sharing CPUs with the server), with no other
 A filter read from the JSON scans ~6.8M of these generator events per second on 4 cores (1.5 s per 10M), ~13.5M on
 16 threads.
 
+### Nested property paths shredded (#213, before / after)
+
+Recorded 2026-12-08, `main` (`8f5b2f6`) vs this change, same machine and setup as "Four cores (#126)" above (Ryzen 7
+9800X3D, server on 4 physical cores with `ProcessorAffinity` 0x55, load generator on 0xFF00, Release, fresh data folder,
+`Storage__Seal__Interval=00:00:10`, `Storage__Compaction__Enabled=false`, gRPC off), back to back with no other build or
+test running (desktop apps open). Each server ingested CLEF for 175 s (32 × 1000), then searches with no match ran at
+concurrency 1, 20 s each, p50 ms, second of two rounds (the first agreed within 1%).
+Ingest was 53,200 events/s before and 66,000 after (run-to-run noise on this desktop: an earlier 120 s run of `main` gave
+51,500), so the stores differ in size; per 10M events normalizes for it.
+
+| Search (no match), 4 cores | Before: 9.35M events, 19 segments | After: 11.58M events, 18 segments | Per 10M, before → after |
+|---|--:|--:|--:|
+| `Client.Ip = 'no-such-ip'` (nested; after: shredded) | 1,816 | **149** | 1.94 s → **0.13 s** |
+| `Client.Agent = 'no-such-agent'` (nested; after: shredded) | 1,798 | **81** | 1.92 s → **0.07 s** |
+| `RequestId = 'no-such-id'` (shredded both, a distinct value per event) | 178 | 210 | 0.19 s → 0.18 s |
+| `StatusCode = 999` (shredded both) | 74 | 80 | 0.08 s → 0.07 s |
+
+Each segment now shreds the generator's 9 scalar paths (7 top-level, `Client.Ip`, `Client.Agent`) instead of 7. Cost:
+segments 116.7 → 120.3 bytes per event (+3%). This machine scanned the JSON more slowly than in #126 (`main`:
+1,816 ms over 9.35M here, 1,311 ms over 8.88M then), so the before column is slower than #126's 1.5 s per 10M.
+
 ### Histogram percentiles, DuckDB (`MetricBenchmarks`)
 
 Recorded 2026-12-07 on the metrics branch (#165), before (`9d56a69`) and after numbering bucket layouts in
@@ -175,13 +196,13 @@ group. What is left is unnesting and summing each bucket (100k × 160 = 16M), ab
 
 - Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s on 4 cores of a desktop CPU (affinity-limited, not a
   dedicated machine; 2.5× the target); 105,700 unconstrained on the 12-core M3 Pro above.
-- Property filter over 10M events < 1 s: **met for shredded properties** (each segment's 16 most frequent top-level
-  properties by default; more with `Storage:ShreddedProperties`). The no-match filter the target was measured with,
+- Property filter over 10M events < 1 s: **met for shredded properties** (each segment's 16 most frequent property paths,
+  nested ones up to four keys deep too, by default; more with `Storage:ShreddedProperties`). The no-match filter the target was measured with,
   `RequestId = 'no-such-id'`, took 6,066 ms over 45.9M events before shredding (1.3 s per 10M, on the M3 Pro above
   under other load) and 181 ms over 8.88M here (0.2 s per 10M, 4 cores); on one machine, shredding took it from 953 to
   83 ms over ~12.3M (property shredding, above). **Revised** for properties read from the JSON (outside a segment's
-  shredded set): < 2 s per 10M on 4 cores (measured ~1.5 s; ~0.75 s on 16 threads). Nested paths are always read from
-  the JSON until #213 lets them be shredded.
+  shredded set): < 2 s per 10M on 4 cores (measured ~1.5 s; ~0.75 s on 16 threads). Nested paths are shredded since
+  #213: `Client.Ip = 'no-such-ip'` 149 ms over 11.58M on 4 cores (0.13 s per 10M; 1.94 s before on that machine).
 
 ## Reproduce
 

@@ -13,10 +13,11 @@ public sealed record SqlFilter(string Sql, IReadOnlyList<SqlParameter> Parameter
 public sealed record SqlStatement(string Sql, IReadOnlyList<SqlParameter> Parameters);
 
 /// <summary>
-/// A column already holding top-level attribute <paramref name="key"/> exactly as <see cref="ISqlDialect.JsonValue"/>
+/// A column already holding the attribute at <paramref name="path"/> (<c>["Client", "Ip"]</c>: key <c>Ip</c> of object
+/// <c>Client</c>; <c>["Client.Ip"]</c>: the top-level key <c>Client.Ip</c>) exactly as <see cref="ISqlDialect.JsonValue"/>
 /// extracts it as <paramref name="type"/> (NULL when missing or of another type), or <c>null</c> to extract it from the JSON.
 /// </summary>
-public delegate string? AttributeColumns(string key, SqlType type);
+public delegate string? AttributeColumns(IReadOnlyList<string> path, SqlType type);
 
 /// <summary>
 /// Translates a TQL <see cref="Predicate"/> into a SQL condition over the logical event schema
@@ -816,7 +817,7 @@ public static partial class SqlTranslator
         // for the attribute, else from the JSON.
         private string Attribute(Property property, SqlType type)
         {
-            if (property is AttributeProperty { Path: [var key] } && columns?.Invoke(key, type) is { } typed)
+            if (property is AttributeProperty { Path: var keys } && columns?.Invoke(keys, type) is { } typed)
             {
                 return typed;
             }

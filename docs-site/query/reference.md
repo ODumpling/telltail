@@ -64,6 +64,8 @@ These name one attribute called `http.method`; key `City` of key `billing-addres
 
 The query editor quotes names this way when you click include/exclude in event details.
 
+On the embedded store, each segment keeps its most frequent paths (top-level, or up to four keys deep such as `Client.Ip`) as typed columns, so filters and numeric aggregates on them don't parse the JSON; other paths match the same events, only slower. See [`Storage:ShreddedProperties`](/reference/configuration).
+
 ### Arrays
 
 Square brackets right after a name step into an array:
