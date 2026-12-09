@@ -228,23 +228,32 @@ public static class StorageAdminEndpoints
             usage.Segments,
             retention.LastRun)
         {
+            SidecarBytes = usage.SidecarBytes,
             Spans = new SpanStorageDto(
-                usage.TotalSpanRows, usage.SpanSegmentBytes, usage.SpanHotRows, spanSegments.Count, usage.SpanSegmentRows, usage.SpanSegmentBytes,
-                spanSegments),
-            Metrics = new MetricStorageDto(
-                usage.TotalMetricRows, usage.MetricSegmentBytes, usage.MetricHotRows, metricSegments.Count, usage.MetricSegmentRows, usage.MetricSegmentBytes,
-                metricSegments),
-            Profiles = new ProfileStorageDto(
-                usage.TotalProfileRows, usage.ProfileSegmentBytes, usage.ProfileHotRows, profileSegments.Count, usage.ProfileSegmentRows,
-                usage.ProfileSegmentBytes, profileSegments)
+                usage.TotalSpanRows, usage.SpanSegmentBytes + usage.SpanSidecarBytes, usage.SpanHotRows, spanSegments.Count, usage.SpanSegmentRows,
+                usage.SpanSegmentBytes, spanSegments)
             {
+                SidecarBytes = usage.SpanSidecarBytes,
+            },
+            Metrics = new MetricStorageDto(
+                usage.TotalMetricRows, usage.MetricSegmentBytes + usage.MetricSidecarBytes, usage.MetricHotRows, metricSegments.Count, usage.MetricSegmentRows,
+                usage.MetricSegmentBytes, metricSegments)
+            {
+                SidecarBytes = usage.MetricSidecarBytes,
+            },
+            Profiles = new ProfileStorageDto(
+                usage.TotalProfileRows, usage.ProfileSegmentBytes + usage.ProfileSidecarBytes, usage.ProfileHotRows, profileSegments.Count,
+                usage.ProfileSegmentRows, usage.ProfileSegmentBytes, profileSegments)
+            {
+                SidecarBytes = usage.ProfileSidecarBytes,
                 MissingFramesFiles = usage.ProfileFramesMissing,
             },
         });
     }
 
     /// <param name="TotalRows">Events, hot and sealed.</param>
-    /// <param name="TotalBytes">Everything on disk: the hot database (events, spans, metric points, profile samples, catalog) and every segment file.</param>
+    /// <param name="TotalBytes">Everything on disk: the hot database (events, spans, metric points, profile samples, catalog) and every segment file, with its sidecar files.</param>
+    /// <param name="SegmentBytes">Event segment files, without their sidecar files (<see cref="SidecarBytes"/>).</param>
     public sealed record StorageDto(
         long TotalRows,
         long TotalBytes,
@@ -256,6 +265,9 @@ public static class StorageAdminEndpoints
         IReadOnlyList<SegmentInfo> Segments,
         RetentionRun? LastRetentionRun)
     {
+        /// <summary>Embedded: the event segments' sidecar files (token filters), in bytes, beside <c>SegmentBytes</c>.</summary>
+        public long SidecarBytes { get; init; }
+
         public SpanStorageDto Spans { get; init; } = new(0, 0, 0, 0, 0, 0, []);
 
         public MetricStorageDto Metrics { get; init; } = new(0, 0, 0, 0, 0, 0, []);
@@ -265,7 +277,8 @@ public static class StorageAdminEndpoints
     }
 
     /// <summary>Spans: hot rows (embedded; their bytes are in the hot database) and span segments.</summary>
-    /// <param name="TotalBytes">Span segment files (embedded) or the spans table (ClickHouse).</param>
+    /// <param name="TotalBytes">Span segment files with their sidecar files (embedded) or the spans table (ClickHouse).</param>
+    /// <param name="SegmentBytes">Span segment files, without their sidecar files.</param>
     public sealed record SpanStorageDto(
         long TotalRows,
         long TotalBytes,
@@ -273,10 +286,15 @@ public static class StorageAdminEndpoints
         int SegmentCount,
         long SegmentRows,
         long SegmentBytes,
-        IReadOnlyList<SegmentInfo> Segments);
+        IReadOnlyList<SegmentInfo> Segments)
+    {
+        /// <summary>Embedded: the span segments' sidecar files (trace id filters, written as they are archived), in bytes.</summary>
+        public long SidecarBytes { get; init; }
+    }
 
     /// <summary>Metric data points: hot rows (embedded; their bytes are in the hot database) and metric segments.</summary>
-    /// <param name="TotalBytes">Metric segment files (embedded) or the metric points table (ClickHouse).</param>
+    /// <param name="TotalBytes">Metric segment files with their sidecar files (embedded) or the metric points table (ClickHouse).</param>
+    /// <param name="SegmentBytes">Metric segment files, without their sidecar files.</param>
     public sealed record MetricStorageDto(
         long TotalRows,
         long TotalBytes,
@@ -284,10 +302,15 @@ public static class StorageAdminEndpoints
         int SegmentCount,
         long SegmentRows,
         long SegmentBytes,
-        IReadOnlyList<SegmentInfo> Segments);
+        IReadOnlyList<SegmentInfo> Segments)
+    {
+        /// <summary>Embedded: the metric segments' sidecar files, in bytes (none so far).</summary>
+        public long SidecarBytes { get; init; }
+    }
 
     /// <summary>Profile samples: hot rows (embedded; their bytes are in the hot database) and profile segments.</summary>
-    /// <param name="TotalBytes">Profile segment files (embedded) or the profile samples table (ClickHouse).</param>
+    /// <param name="TotalBytes">Profile segment files with their frames files (embedded) or the profile samples table (ClickHouse).</param>
+    /// <param name="SegmentBytes">Profile segment files, without their frames files.</param>
     public sealed record ProfileStorageDto(
         long TotalRows,
         long TotalBytes,
@@ -297,6 +320,9 @@ public static class StorageAdminEndpoints
         long SegmentBytes,
         IReadOnlyList<SegmentInfo> Segments)
     {
+        /// <summary>Embedded: the profile segments' frames files, in bytes.</summary>
+        public long SidecarBytes { get; init; }
+
         /// <summary>
         /// Embedded: the frames files (the names of their stacks' frame ids; paths relative to the data folder) of profile
         /// segments that are missing, deleted by hand: those segments' frames read as unknown until each is restored.

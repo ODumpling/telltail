@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
@@ -681,7 +682,27 @@ public sealed class SegmentCompactorTests
         Assert.Equal(20, (await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Count);
     }
 
-    // The server passes Storage:Compaction:MaxProfileStackBytes through: at 0 a pass merges no profile segments.
+    // #303: a pass also rewrites, with frame ids, a profile segment written before them that compaction leaves alone (alone in
+    // its day here).
+    [Fact]
+    public async Task A_pass_rewrites_a_profile_segment_from_before_frame_ids()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string>());
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var older = await CompactionTests.SealProfiles(store, new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero), 3);
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+
+        var result = await server.Services.GetRequiredService<TellTail.Server.SegmentCompactor>().RunAsync(Ct);
+
+        Assert.Equal(0, result.SegmentsMerged);
+        var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+        Assert.Equal((SegmentInfo.FrameIdsFormat, older.Rows), (segment.Format, segment.Rows));
+        Assert.NotNull(segment.Frames);
+    }
+
+    // The server passes Storage:Compaction:MaxProfileStackBytes through: at 0 a pass merges no profile segments, and rewrites
+    // none from before frame ids either (#303: a rewrite sorts its rows as a merge does).
     [Fact]
     public async Task The_configured_stack_byte_limit_reaches_the_server_pass()
     {
@@ -691,6 +712,9 @@ public sealed class SegmentCompactorTests
         });
         var store = server.Services.GetRequiredService<DuckDbEventStore>();
         var yesterday = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var older = await CompactionTests.SealProfiles(store, yesterday.AddHours(-1), 3);
+        store.WriteFormat = SegmentInfo.CurrentFormat;
         for (var i = 0; i < 3; i++)
         {
             await CompactionTests.SealProfiles(store, yesterday.AddHours(i), 3);
@@ -699,6 +723,53 @@ public sealed class SegmentCompactorTests
         var result = await server.Services.GetRequiredService<TellTail.Server.SegmentCompactor>().RunAsync(Ct);
 
         Assert.Equal(0, result.SegmentsMerged);
-        Assert.Equal(3, (await store.ListProfileSegmentsAsync(Ct)).Count);
+        var segments = await store.ListProfileSegmentsAsync(Ct);
+        Assert.Equal(4, segments.Count);
+        Assert.Equal(SegmentInfo.FrameIdsFormat - 1, Assert.Single(segments, s => s.Id == older.Id).Format);
+    }
+
+    // #303: the upgrade's progress line is logged when a pass rewrites a segment or the count left as they are (over the limit
+    // on stack bytes) changes: once when only such segments remain, not every pass after.
+    [Fact]
+    public async Task The_upgrade_progress_is_logged_when_it_changes()
+    {
+        var logs = new ListLoggerProvider();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["Storage:Compaction:MaxProfileStackBytes"] = "1" },
+            services => services.AddSingleton<ILoggerProvider>(logs));
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var compactor = server.Services.GetRequiredService<TellTail.Server.SegmentCompactor>();
+        var yesterday = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        await CompactionTests.SealProfiles(store, yesterday, 3);
+
+        await compactor.RunAsync(Ct);
+        await compactor.RunAsync(Ct);
+        Assert.Equal(["0 still to do; 1 left as they are"], Progress());
+
+        await CompactionTests.SealProfiles(store, yesterday.AddDays(-1), 3);
+        await compactor.RunAsync(Ct);
+        await compactor.RunAsync(Ct);
+        Assert.Equal(["0 still to do; 1 left as they are", "0 still to do; 2 left as they are"], Progress());
+
+        // A segment whose size the catalog lacks and whose file is gone: warned about, but no progress line on that alone.
+        var gone = await CompactionTests.SealProfiles(store, yesterday.AddDays(-2), 3);
+        using (var duck = new DuckDB.NET.Data.DuckDBConnection($"DataSource={Path.Combine(server.DataPath, DuckDbEventStore.FileName)}"))
+        {
+            await duck.OpenAsync(Ct);
+            await using var command = duck.CreateCommand();
+            command.CommandText = $"UPDATE profile_segments SET stack_bytes = NULL WHERE id = '{gone.Id}'";
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        File.Move(Path.Combine(server.DataPath, gone.Path), Path.Combine(server.DataPath, gone.Path) + ".gone");
+        await compactor.RunAsync(Ct);
+        Assert.Equal(2, Progress().Length);
+        Assert.Single(logs.Messages, m => m.Level == LogLevel.Warning && m.Text.Contains(gone.Path, StringComparison.Ordinal));
+
+        string[] Progress() => [.. logs.Messages
+            .Select(m => m.Text)
+            .Where(t => t.StartsWith("Rewrote ", StringComparison.Ordinal) && t.Contains("frame ids", StringComparison.Ordinal))
+            .Select(t => t[(t.IndexOf("; ", StringComparison.Ordinal) + 2)..t.IndexOf(", their", StringComparison.Ordinal)])];
     }
 }

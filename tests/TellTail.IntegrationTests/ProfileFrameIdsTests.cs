@@ -18,6 +18,10 @@ public sealed class ProfileFrameIdsTests : IDisposable
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-05T12:00:00Z", CultureInfo.InvariantCulture);
     private static readonly DateTimeOffset Old = Now.AddDays(-2);
     private static readonly ProfileFilter All = new() { Type = "cpu", Unit = "nanoseconds", From = Now.AddDays(-30), To = Now.AddDays(1) };
+    private static readonly string[] Names = [.. Enumerable.Range(0, 20_000).Select(i => $"f{i}")];
+
+    // No limit on the stack bytes of a segment an upgrade rewrites.
+    private const long NoLimit = long.MaxValue;
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -445,45 +449,597 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
     }
 
-    // The probe for #280: 2,048 distinct stacks of 1,024 frames of 92-character names (one DuckDB vector). Stored as names,
-    // reading their stacks makes DuckDB hold every name of the vector at once (a 256 MiB block): under a 128 MB limit the read
-    // fails. As frame ids it reads a list of 8-byte ids per row, then only the picked stacks' names.
+    // The probe for #280 and #303: 8,192 distinct stacks of 1,024 frames of 92-character names. Stored as names, reading their
+    // stacks makes DuckDB hold every name of a 2,048-row vector at once (a 256 MiB block): under a 64 MB limit the read fails,
+    // even of 2,048 of them. As frame ids it reads a list of ids per row, then only the picked stacks' names. #303: written
+    // plain, those ids were one 64 MiB page, read into a 128 MiB buffer; a dictionary of the 9,215 distinct ids (14-bit indices)
+    // makes them two row groups of pages of about 10 MB.
     [Fact]
     public async Task A_read_of_deep_stacks_of_long_names_fits_in_a_small_memory_limit()
     {
-        using var store = DuckDbEventStore.Open(_dataPath);
         var names = Enumerable.Range(0, 1023).Select(i => $"{i:D4}{new string('n', 88)}").ToArray();
-        for (var batch = 0; batch < 4; batch++)
+        async Task AppendAsync(DuckDbEventStore store, int rows)
         {
-            await store.AppendAsync(
-                [.. Enumerable.Range(batch * 512, 512).Select(i => Sample(Now.AddMinutes(-5), 10_000 - i, string.Join(';', [$"{i:D8}{new string('r', 84)}", .. names])))],
-                Ct);
+            for (var batch = 0; batch < rows / 512; batch++)
+            {
+                await store.AppendAsync(
+                    [.. Enumerable.Range(batch * 512, 512).Select(i => Sample(Now.AddMinutes(-5), 10_000 - i, string.Join(';', [$"{i:D8}{new string('r', 84)}", .. names])))],
+                    Ct);
+            }
         }
 
         Assert.Equal(126_976u, ProfileSample.SizeOf([.. names, names[0]]));
-        await store.SealProfilesAsync(Ct);
-
-        using (Limit(128))
+        using (var store = DuckDbEventStore.Open(_dataPath))
         {
-            var stacks = await store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct);
+            await AppendAsync(store, 8192);
+            Assert.Equal(8192, (await store.SealProfilesAsync(Ct))!.Rows);
 
-            Assert.Equal((33, 2048L), (stacks.Stacks.Count, stacks.StackCount));
-            Assert.Equal(names, stacks.Stacks[32].Stack.Skip(1));
+            using (Limit(_dataPath, 64))
+            {
+                var stacks = await store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct);
+
+                Assert.Equal((33, 8192L), (stacks.Stacks.Count, stacks.StackCount));
+                Assert.Equal(names, stacks.Stacks[32].Stack.Skip(1));
+            }
         }
 
-        // The same rows rewritten as names (merged with one more segment, so compaction rewrites them): the read can't fit.
+        // The first 2,048 of those rows written as names, in a store of their own (writing all of them so takes a minute): the
+        // read can't fit.
+        var older = Path.Combine(_dataPath, "older");
+        using (var store = DuckDbEventStore.Open(older))
+        {
+            store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+            await AppendAsync(store, 2048);
+            Assert.Equal(SegmentInfo.FrameIdsFormat - 1, (await store.SealProfilesAsync(Ct))!.Format);
+            using (Limit(older, 64))
+            {
+                var error = await Record.ExceptionAsync(() => store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct));
+                Assert.True(
+                    error is DuckDBException && error.Message.Contains("Out of Memory", StringComparison.Ordinal),
+                    "The same rows stored as names should not fit this limit: that is what makes the frame-id read above passing under it " +
+                    $"mean something. If DuckDB now reads them in less, lower the limit or deepen the stacks. Got: {error?.Message ?? "no error"}");
+            }
+        }
+    }
+
+    // #303: profile segments written before frame ids that compaction leaves alone are rewritten with them, a few per call, newest
+    // first, with what retention expired dropped; archived ones stay as they are, a failed rewrite doesn't stop the others, and
+    // nothing is rewritten while rewrites aren't allowed (an event migration).
+    [Fact]
+    public async Task Profile_segments_from_before_frame_ids_are_rewritten_with_them_a_few_at_a_time()
+    {
+        var archive = new FakeSegmentArchive();
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.UseArchive(archive, "p/", ArchiveOptions.DefaultCacheBytes);
         store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
-        await SealAsync(store, Sample(Now.AddMinutes(-4), 1, "x"));
-        await store.CompactAsync(RetentionPolicy.KeepForever, Now.AddDays(2), 1_000_000, Ct);
-        Assert.Equal(SegmentInfo.FrameIdsFormat - 1, Assert.Single(await store.ListProfileSegmentsAsync(Ct)).Format);
-        using (Limit(128))
+        var archived = (await SealAsync(store, Sample(Now.AddDays(-20), 1, "main;archived")))!;
+        Assert.Equal(1, (await store.ArchiveAsync(Now.AddDays(-10), RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+        var oldest = (await SealAsync(store, Sample(Now.AddDays(-5), 2, "main;oldest"), Sample(Now.AddDays(-4), 3, "main;expiring")))!;
+        var next = (await SealAsync(store, Sample(Now.AddDays(-3), 4, "main;next")))!;
+        var broken = (await SealAsync(store, Sample(Now.AddDays(-2), 5, "main;broken")))!;
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        var current = (await SealAsync(store, Sample(Now.AddDays(-1), 6, "main;current")))!;
+        var before = await StacksAsync(store);
+        var saved = Local(broken.Path) + ".saved";
+        File.Move(Local(broken.Path), saved);
+
+        store.RewritesAllowed = () => false;
+        var paused = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 10, NoLimit, Ct);
+        Assert.Equal((0, 3, true), (paused.Upgraded, paused.Remaining, paused.Paused));
+        store.RewritesAllowed = () => true;
+
+        // The newest first, one this time: the broken one is reported, and doesn't count.
+        var first = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 1, NoLimit, Ct);
+        Assert.Equal((1, 2, false), (first.Upgraded, first.Remaining, first.Paused));
+        Assert.Equal(broken.Path, Assert.Single(first.Unreadable).Path);
+        Assert.DoesNotContain(next.Id, (await store.ListProfileSegmentsAsync(Ct)).Select(s => s.Id));
+        Assert.True(first.BytesAfter > 0);
+
+        // Then the rest, with the rows the policy has expired dropped (the segment's oldest), once its file is back.
+        File.Move(saved, Local(broken.Path));
+        var rest = await store.UpgradeProfileSegmentsAsync(new RetentionPolicy(null, null) { Profiles = TimeSpan.FromDays(4.5) }, Now, 10, NoLimit, Ct);
+        Assert.Equal((2, 0, 1L), (rest.Upgraded, rest.Remaining, rest.RowsDropped));
+        Assert.Empty(rest.Unreadable);
+
+        var segments = await store.ListProfileSegmentsAsync(Ct);
+        Assert.Equal(5, segments.Count);
+        Assert.Equal(archived.Id, Assert.Single(segments, s => s.Format < SegmentInfo.FrameIdsFormat).Id);
+        Assert.Contains(current.Id, segments.Select(s => s.Id));
+        Assert.All(segments.Where(s => s.ArchiveKey is null), s => Assert.True(File.Exists(Local(s.Frames!))));
+        Assert.DoesNotContain(oldest.Id, segments.Select(s => s.Id));
+        Assert.Equal(before.Where(s => s != "main;oldest 2"), await StacksAsync(store));
+        Assert.Equal(0, (await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 10, NoLimit, Ct)).Remaining);
+    }
+
+    // #303: a profile segment's row groups are cut so that none holds more than about MaxRowGroupIdBytes of frame ids, sized by
+    // the densest part of the file (here one service's deep stacks, sorted together), and only when the segment needs it. With
+    // more distinct frames than a dictionary takes, ids are 8 bytes; with fewer, a few bits each, so the same rows fit one group.
+    [Fact]
+    public async Task A_profile_segment_s_row_groups_each_hold_a_bounded_page_of_frame_ids()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        async Task<(int RowGroups, long LargestPage, string[] Encodings)> WriteAsync(int vocabulary)
         {
-            var error = await Record.ExceptionAsync(() => store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct));
-            Assert.True(
-                error is DuckDBException && error.Message.Contains("Out of Memory", StringComparison.Ordinal),
-                "The same rows stored as names should not fit this limit: that is what makes the frame-id read above passing under it " +
-                $"mean something. If DuckDB now reads them in less, lower the limit or deepen the stacks. Got: {error?.Message ?? "no error"}");
+            var names = Enumerable.Range(0, vocabulary).Select(i => $"fn{i:D5}").ToArray();
+            for (var batch = 0; batch < 6; batch++)
+            {
+                await store.AppendAsync(
+                    [.. Enumerable.Range(batch * 5000, 5000).Select(r => r < 20_000
+                        ? Sample(Now, r + 1, $"main;shallow{r % 50};{names[r % vocabulary]};{names[(r * 3) % vocabulary]}") with { Service = "a-shallow" }
+                        : Sample(Now, r + 1, [.. Enumerable.Range(0, 256).Select(k => names[((r * 7919) + (k * 31)) % vocabulary])]) with { Service = "b-deep" })],
+                    Ct);
+            }
+
+            var segment = (await store.SealProfilesAsync(Ct))!;
+            Assert.Equal(30_000, segment.Rows);
+            return await StackChunksAsync(Local(segment.Path));
         }
+
+        // 20,000 distinct frames: written plain, 2.6 million ids (21 MB) in rows of 256 are cut into 6,144-row groups
+        // (3 runs of 2,048 deep rows); the largest holds 5,424 of the deep rows.
+        var (rowGroups, largest, encodings) = await WriteAsync(20_000);
+        Assert.Equal(5, rowGroups);
+        Assert.Contains("PLAIN", encodings);
+        Assert.InRange(largest, 8_000_000, DuckDbEventStore.MaxRowGroupIdBytes);
+
+        // 2,000 distinct frames: an index takes 11 bits, so the same ids (3.6 MB) stay one group.
+        (rowGroups, largest, encodings) = await WriteAsync(2_000);
+        Assert.Equal((1, "PLAIN_DICTIONARY"), (rowGroups, Assert.Single(encodings)));
+        Assert.InRange(largest, 1, DuckDbEventStore.MaxRowGroupIdBytes);
+    }
+
+    // #303 council: DuckDB writes a dictionary index in as many bits as the count of distinct frames takes (15 for 16,384, one
+    // more than for 16,383; 2 for 2), the dictionary's page in the column chunk too, and up to about a bit more per frame for
+    // the levels placing it in its list, most where stacks are short. Sized from the bits of the count less one alone, each
+    // of these was written as one row group over its budget (scaled down here, RowGroupIdBytes, to keep the data small). None
+    // of the files has 2,049 to 4,095 rows: DuckDB writes a file of more rows than the size asked for but fewer than 2,048 more
+    // as one row group, which the size chosen avoids unless it is 2,048, the least (#315).
+    [Theory]
+    [InlineData(16_384, 256, 8_594, 4_000_000)] // at the dictionary's limit: 4.4 MB in one group
+    [InlineData(2, 1_024, 4_200, 1_000_000)] // two frames, 2-bit indices: 1.2 MB
+    [InlineData(16_000, 100, 11_000, 2_000_000)] // shorter stacks, more levels per frame: 2.2 MB
+    public async Task A_profile_segment_s_row_groups_fit_their_budget_at_every_dictionary_width(int distinct, int depth, int rows, long budget)
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.RowGroupIdBytes = budget;
+        await AppendAsync(store, Deep(0, rows, depth, distinct, Now));
+        var segment = (await store.SealProfilesAsync(Ct))!;
+
+        Assert.Equal(distinct, (await FramesAsync(segment)).Length);
+        var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
+        Assert.Equal("PLAIN_DICTIONARY", Assert.Single(encodings));
+        Assert.True(rowGroups > 1, $"{rows:N0} stacks of {depth} frames should be cut into row groups of {budget:N0} bytes.");
+        Assert.InRange(largest, 1, budget);
+    }
+
+    // #303 council r2: DuckDB (1.5.6, sorting on several threads) writes a file of more rows than the row group size asked for
+    // but fewer than 2,048 more as one row group: 8,100 rows asked for in groups of 6,144 came out as one, over its budget.
+    // Such a file is asked for one vector fewer (4,096), which splits it. (Where DuckDB sorts on one thread, it splits anyway.)
+    [Fact]
+    public async Task A_profile_segment_just_over_a_row_group_is_still_cut()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.RowGroupIdBytes = 980_000; // 399,495 frames at 17 bits, the dictionary's page aside: 3 runs of 2,048 stacks of 64
+        await AppendAsync(store, Deep(0, 8_100, 64, DuckDbEventStore.ProfileDictionaryLimit, Now));
+        var segment = (await store.SealProfilesAsync(Ct))!;
+
+        Assert.Equal(DuckDbEventStore.ProfileDictionaryLimit, (await FramesAsync(segment)).Length);
+        var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
+        Assert.Equal(("PLAIN_DICTIONARY", 2), (Assert.Single(encodings), rowGroups));
+        Assert.InRange(largest, 1, 980_000);
+    }
+
+    // #303 council, at full size: 8,704 stacks of 1,024 frames, 16,384 distinct, were written as one row group of 17.2 MB, which
+    // a read couldn't fit in a 64 MB memory limit.
+    [Fact]
+    public async Task Deep_stacks_of_as_many_frames_as_a_dictionary_takes_read_in_a_small_memory_limit()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await AppendAsync(store, Deep(0, 8_704, 1_024, DuckDbEventStore.ProfileDictionaryLimit, Now));
+        var segment = (await store.SealProfilesAsync(Ct))!;
+
+        var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
+        Assert.Equal("PLAIN_DICTIONARY", Assert.Single(encodings));
+        Assert.True(rowGroups > 1);
+        Assert.InRange(largest, 1, DuckDbEventStore.MaxRowGroupIdBytes);
+        using (Limit(_dataPath, 64))
+        {
+            Assert.Equal(8_704, (await store.ReadStacksAsync(All, FlameGraph.MaxStacks, 4 * 1024 * 1024, Ct)).StackCount);
+        }
+    }
+
+    // #303 council: a merge and an upgrade size their output's row groups as a seal does, counting only the rows they keep (100
+    // expired here are left out; at the end, rows expired are what would have cut a merge's output). 20,000 distinct frames:
+    // plain ids.
+    [Fact]
+    public async Task Rewrites_cut_their_output_into_row_groups_within_the_budget_too()
+    {
+        var policy = new RetentionPolicy(null, null) { Profiles = TimeSpan.FromDays(10) };
+        var day = Now.AddDays(-2);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await AppendAsync(store, [.. Deep(0, 100, 256, 20_000, Now.AddDays(-20)), .. Deep(100, 5_000, 256, 20_000, day)]);
+            await store.SealProfilesAsync(Ct);
+            await AppendAsync(store, Deep(5_100, 5_000, 256, 20_000, day));
+            await store.SealProfilesAsync(Ct);
+
+            var merged = await store.CompactAsync(policy, Now, 1_000_000, Ct);
+
+            Assert.Equal((2, 1, 100L), (merged.SegmentsMerged, merged.SegmentsWritten, merged.RowsDropped));
+            var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            Assert.Equal(10_000, segment.Rows);
+            var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
+            Assert.Equal("PLAIN", Assert.Single(encodings));
+            Assert.True(rowGroups > 1);
+            Assert.InRange(largest, 1, DuckDbEventStore.MaxRowGroupIdBytes);
+        }
+
+        // Written as names (slowly), so shallower, in a smaller budget; not 2,049 to 4,095 rows, as above.
+        var older = Path.Combine(_dataPath, "older");
+        using (var store = DuckDbEventStore.Open(older))
+        {
+            store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+            await AppendAsync(store, [.. Deep(0, 100, 32, 20_000, Now.AddDays(-20)), .. Deep(100, 5_000, 32, 20_000, day)]);
+            await store.SealProfilesAsync(Ct);
+            store.WriteFormat = SegmentInfo.CurrentFormat;
+            store.RowGroupIdBytes = 1_000_000;
+
+            var upgrade = await store.UpgradeProfileSegmentsAsync(policy, Now, 1, NoLimit, Ct);
+
+            Assert.Equal((1, 0, 100L), (upgrade.Upgraded, upgrade.Remaining, upgrade.RowsDropped));
+            var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            Assert.Equal(5_000, segment.Rows);
+            var (rowGroups, largest, encodings) = await StackChunksAsync(Path.Combine(older, segment.Path));
+            Assert.Contains("PLAIN", encodings); // and dictionaries, where a group holds few enough distinct frames
+            Assert.True(rowGroups > 1);
+            Assert.InRange(largest, 1, 1_000_000);
+        }
+
+        // The rows a merge keeps (105,600 frames) fit one group of plain ids in the budget; with those it drops they would be
+        // cut in groups of 2,048.
+        var expiring = Path.Combine(_dataPath, "expiring");
+        using (var store = DuckDbEventStore.Open(expiring))
+        {
+            store.RowGroupIdBytes = 1_000_000; // 121,212 frames of plain ids
+            await AppendAsync(store, [.. Deep(0, 1_000, 24, 20_000, Now.AddDays(-20)), .. Deep(1_000, 2_200, 24, 20_000, day)]);
+            await store.SealProfilesAsync(Ct);
+            await AppendAsync(store, Deep(3_200, 2_200, 24, 20_000, day));
+            await store.SealProfilesAsync(Ct);
+
+            var merged = await store.CompactAsync(policy, Now, 1_000_000, Ct);
+
+            Assert.Equal((2, 1_000L), (merged.SegmentsMerged, merged.RowsDropped));
+            var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            var (rowGroups, largest, encodings) = await StackChunksAsync(Path.Combine(expiring, segment.Path));
+            Assert.Equal((1, "PLAIN"), (rowGroups, Assert.Single(encodings)));
+            Assert.InRange(largest, 1, 1_000_000);
+        }
+    }
+
+    // #303 council: a rewrite counts the distinct frames of its inputs, rather than adding up each one's: segments sharing names
+    // merge into one row group of dictionary indices (four frames files of up to 5,000 names each had added up to more than a
+    // dictionary takes, so ids were taken to be plain and the output cut small), and a segment from before frame ids is counted
+    // from its stacks (it had been taken to hold plain ids).
+    [Fact]
+    public async Task A_rewrite_counts_the_distinct_frames_its_inputs_share()
+    {
+        var day = Now.AddDays(-2);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            store.RowGroupIdBytes = 1_000_000;
+            var names = 0;
+            for (var s = 0; s < 4; s++)
+            {
+                await AppendAsync(store, Deep(s * 1_200, 1_200, 64, 5_000, day));
+                names += (await FramesAsync((await store.SealProfilesAsync(Ct))!)).Length;
+            }
+
+            Assert.True(names > DuckDbEventStore.ProfileDictionaryLimit, $"The frames files should add up to more names than a dictionary takes: {names}.");
+            Assert.Equal(4, (await store.CompactAsync(RetentionPolicy.KeepForever, Now, 1_000_000, Ct)).SegmentsMerged);
+            var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            var (rowGroups, _, encodings) = await StackChunksAsync(Local(segment.Path));
+            Assert.Equal((1, "PLAIN_DICTIONARY"), (rowGroups, Assert.Single(encodings)));
+        }
+
+        var older = Path.Combine(_dataPath, "older");
+        using (var store = DuckDbEventStore.Open(older))
+        {
+            store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+            await AppendAsync(store, Deep(0, 4_800, 64, 5_000, day));
+            await store.SealProfilesAsync(Ct);
+            store.WriteFormat = SegmentInfo.CurrentFormat;
+            store.RowGroupIdBytes = 1_000_000;
+
+            Assert.Equal(1, (await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 1, NoLimit, Ct)).Upgraded);
+            var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            var (rowGroups, _, encodings) = await StackChunksAsync(Path.Combine(older, segment.Path));
+            Assert.Equal((1, "PLAIN_DICTIONARY"), (rowGroups, Assert.Single(encodings)));
+        }
+
+        // A merge of a segment from before frame ids with newer ones, all of the same 9,000 frames: each frame counts once
+        // (counted apart, 18,000 would be more than a dictionary takes).
+        var mixed = Path.Combine(_dataPath, "mixed");
+        using (var store = DuckDbEventStore.Open(mixed))
+        {
+            store.RowGroupIdBytes = 1_000_000;
+            store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+            for (var s = 0; s < 4; s++)
+            {
+                await AppendAsync(store, Deep(s * 1_200, 1_200, 64, 9_000, day));
+                await store.SealProfilesAsync(Ct);
+                store.WriteFormat = SegmentInfo.CurrentFormat;
+            }
+
+            Assert.Equal(4, (await store.CompactAsync(RetentionPolicy.KeepForever, Now, 1_000_000, Ct)).SegmentsMerged);
+            var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+            Assert.Equal(9_000, (await NamesAsync(Path.Combine(mixed, segment.Frames!))).Length);
+            var (rowGroups, _, encodings) = await StackChunksAsync(Path.Combine(mixed, segment.Path));
+            Assert.Equal((1, "PLAIN_DICTIONARY"), (rowGroups, Assert.Single(encodings)));
+        }
+    }
+
+    // #303 council: an upgrade leaves alone a segment whose stacks are over the limit on stack bytes (a rewrite sorts its rows,
+    // as a merge does), its size read from the file when the catalog lacks it, and does nothing at 0.
+    [Fact]
+    public async Task An_upgrade_leaves_segments_over_the_stack_bytes_limit_as_they_are()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var small = (await SealAsync(store, Sample(Old, 1, "main;small")))!;
+        var large = (await SealAsync(store, Sample(Old.AddHours(1), 2, string.Join(';', Enumerable.Range(0, 200).Select(i => $"frame{i}")))))!;
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        Assert.True(small.StackBytes < 1_000 && large.StackBytes > 1_000, $"{small.StackBytes} and {large.StackBytes}");
+        await ExecuteAsync(_dataPath, "UPDATE profile_segments SET stack_bytes = NULL");
+
+        Assert.Equal(ProfileUpgradeResult.None, await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, 0, Ct));
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, 1_000, Ct);
+
+        Assert.Equal((1, 0, 1), (result.Upgraded, result.Remaining, result.TooLarge));
+        var segments = await store.ListProfileSegmentsAsync(Ct);
+        var left = Assert.Single(segments, s => s.Id == large.Id);
+        Assert.Equal((SegmentInfo.FrameIdsFormat - 1, large.StackBytes), (left.Format, left.StackBytes));
+        Assert.Equal(SegmentInfo.CurrentFormat, Assert.Single(segments, s => s.Id != large.Id).Format);
+    }
+
+    // #303 council: rewrites that fail don't count against how many a call makes, but it tries no more than twice that many, so
+    // a failure every one meets (a full disk, say) doesn't have each pass write and delete a copy of every old segment.
+    [Fact]
+    public async Task An_upgrade_tries_at_most_twice_as_many_rewrites_as_it_makes()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var segments = new List<SegmentInfo>();
+        for (var i = 0; i < 6; i++)
+        {
+            segments.Add((await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;s{i}")))!);
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        foreach (var segment in segments)
+        {
+            File.Move(Local(segment.Path), Local(segment.Path) + ".gone");
+        }
+
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 2, NoLimit, Ct);
+
+        Assert.Equal((0, 6, 4), (result.Upgraded, result.Remaining, result.Unreadable.Count));
+    }
+
+    // #303 council: a cancelled upgrade stops, rather than reporting the segment it was rewriting as one that couldn't be.
+    [Fact]
+    public async Task A_cancelled_upgrade_throws_and_leaves_the_segment_as_it_is()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var older = (await SealAsync(store, Sample(Old, 1, "main;older")))!;
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        store.RewritesAllowed = () =>
+        {
+            cancel.Cancel();
+            return true;
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, cancel.Token));
+
+        store.RewritesAllowed = () => true;
+        var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+        Assert.Equal((older.Id, older.Format), (segment.Id, segment.Format));
+        Assert.Equal(1, (await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct)).Upgraded);
+    }
+
+    // #303 council: an older segment whose rows have all expired is removed by its upgrade, leaving no frames file behind.
+    [Fact]
+    public async Task An_older_segment_whose_rows_have_all_expired_is_removed_by_its_upgrade()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        await SealAsync(store, Sample(Now.AddDays(-20), 1, "main;a"), Sample(Now.AddDays(-19), 2, "main;b"));
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+
+        var result = await store.UpgradeProfileSegmentsAsync(new RetentionPolicy(null, null) { Profiles = TimeSpan.FromDays(10) }, Now, 4, NoLimit, Ct);
+
+        Assert.Equal((1, 0, 2L, 0L), (result.Upgraded, result.Remaining, result.RowsDropped, result.BytesAfter));
+        Assert.Empty(await store.ListProfileSegmentsAsync(Ct));
+        Assert.Empty(Directory.GetFiles(_dataPath, "*" + DuckDbEventStore.FramesExtension, SearchOption.AllDirectories));
+    }
+
+    // #303 council: rewrites stop being allowed (an event migration starts) partway through an upgrade: before a rewrite's
+    // commit, nothing changes; after one, the rest wait. Either way it says how many are still to do as the catalog stands.
+    [Fact]
+    public async Task An_upgrade_stops_where_rewrites_stop_being_allowed()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        for (var i = 0; i < 3; i++)
+        {
+            await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;s{i}"));
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+
+        // Allowed for the upgrade's checks (on starting and before the first segment) and the start of that rewrite
+        // (RewriteAsync), not its commit.
+        var allowed = 3;
+        store.RewritesAllowed = () => allowed-- > 0;
+        var stopped = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((0, 3, true), (stopped.Upgraded, stopped.Remaining, stopped.Paused));
+        Assert.All(await store.ListProfileSegmentsAsync(Ct), s => Assert.Equal(SegmentInfo.FrameIdsFormat - 1, s.Format));
+        Assert.Empty(Directory.GetFiles(_dataPath, "*" + DuckDbEventStore.FramesExtension, SearchOption.AllDirectories));
+
+        // Allowed through the first rewrite's commit, not the next one's check.
+        allowed = 4;
+        var partway = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((1, 2, true), (partway.Upgraded, partway.Remaining, partway.Paused));
+        Assert.Equal(2, (await store.ListProfileSegmentsAsync(Ct)).Count(s => s.Format < SegmentInfo.FrameIdsFormat));
+    }
+
+    // #303 council r2: while rewrites aren't allowed an upgrade does nothing at all, not even read stacks' sizes from files
+    // (and record them), and says it paused even when every segment would have been left as it is.
+    [Fact]
+    public async Task A_paused_upgrade_reads_no_files()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        await SealAsync(store, Sample(Old, 1, "main;a"));
+        await SealAsync(store, Sample(Old.AddHours(1), 2, "main;b"));
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        await ExecuteAsync(_dataPath, "UPDATE profile_segments SET stack_bytes = NULL");
+        store.RewritesAllowed = () => false;
+
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, 1, Ct);
+
+        Assert.Equal((0, true), (result.Upgraded, result.Paused));
+        Assert.All(await store.ListProfileSegmentsAsync(Ct), s => Assert.Null(s.StackBytes));
+    }
+
+    // #303 council r2: a stack size the catalog lacks is read only for a segment the call gets to, and counts as a try, so a
+    // store of many such segments isn't read whole by one call.
+    [Fact]
+    public async Task An_upgrade_reads_only_the_sizes_of_the_segments_it_gets_to()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        for (var i = 0; i < 6; i++)
+        {
+            await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;s{i}"));
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        await ExecuteAsync(_dataPath, "UPDATE profile_segments SET stack_bytes = NULL");
+
+        // Two tries: the newest one's size, then its rewrite.
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 1, NoLimit, Ct);
+
+        Assert.Equal((1, 5), (result.Upgraded, result.Remaining));
+        var segments = await store.ListProfileSegmentsAsync(Ct);
+        Assert.Equal(5, segments.Count(s => s.Format < SegmentInfo.FrameIdsFormat && s.StackBytes is null));
+    }
+
+    // #303 council r2: segments whose rewrite failed are tried after the others next time, so as many failing as a call tries
+    // (8 here, the newest) don't keep the others from being rewritten.
+    [Fact]
+    public async Task Segments_that_failed_to_upgrade_are_tried_after_the_others()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var good = (await SealAsync(store, Sample(Old, 1, "main;good")))!;
+        for (var i = 1; i <= 8; i++)
+        {
+            var broken = (await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;broken{i}")))!;
+            File.Move(Local(broken.Path), Local(broken.Path) + ".gone");
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+
+        var first = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((0, 8, 9), (first.Upgraded, first.Failed, first.Remaining));
+
+        var second = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((1, 8), (second.Upgraded, second.Remaining));
+        Assert.DoesNotContain(good.Id, (await store.ListProfileSegmentsAsync(Ct)).Select(s => s.Id));
+        Assert.Single(await store.ListProfileSegmentsAsync(Ct), s => s.Format == SegmentInfo.CurrentFormat);
+    }
+
+    // #303 council r3: once every segment has failed, those that failed longest ago go first, so one that failed only once
+    // (its file away for a moment) gets its turn again rather than the 8 that always fail (the newest) taking every try.
+    [Fact]
+    public async Task Segments_that_failed_take_turns_by_when_they_last_did()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var good = (await SealAsync(store, Sample(Old, 1, "main;good")))!;
+        for (var i = 1; i <= 8; i++)
+        {
+            var broken = (await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;broken{i}")))!;
+            File.Move(Local(broken.Path), Local(broken.Path) + ".gone");
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+
+        // The 8 broken ones, newest first: 8 tries.
+        var first = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((0, 8), (first.Upgraded, first.Failed));
+
+        // The good one first, as it never failed, but its file is away: then 7 of the broken ones.
+        File.Move(Local(good.Path), Local(good.Path) + ".away");
+        var second = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((0, 8), (second.Upgraded, second.Failed));
+        Assert.Contains(good.Path, second.Unreadable.Select(u => u.Path));
+        File.Move(Local(good.Path) + ".away", Local(good.Path));
+
+        // The broken one the second call didn't get to, then the good one.
+        var third = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+        Assert.Equal((1, 8), (third.Upgraded, third.Remaining));
+        Assert.DoesNotContain(good.Id, (await store.ListProfileSegmentsAsync(Ct)).Select(s => s.Id));
+    }
+
+    // #303 council r3: rewrites that stop being allowed after a commit stop the upgrade before the next segment, its size
+    // not read (nor recorded) either.
+    [Fact]
+    public async Task An_upgrade_paused_after_a_rewrite_reads_no_more_sizes()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        for (var i = 0; i < 3; i++)
+        {
+            await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;s{i}"));
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        await ExecuteAsync(_dataPath, "UPDATE profile_segments SET stack_bytes = NULL");
+
+        // Allowed on starting, before the first segment, after its size read, and for its rewrite's start and commit.
+        var allowed = 5;
+        store.RewritesAllowed = () => allowed-- > 0;
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, NoLimit, Ct);
+
+        Assert.Equal((1, 2, true), (result.Upgraded, result.Remaining, result.Paused));
+        var left = (await store.ListProfileSegmentsAsync(Ct)).Where(s => s.Format < SegmentInfo.FrameIdsFormat).ToList();
+        Assert.Equal(2, left.Count);
+        Assert.All(left, s => Assert.Null(s.StackBytes));
+    }
+
+    // #303 council r3: each size read counts as a try, even when the segment is then left as it is (over the limit), so a
+    // store of many such segments isn't read whole by one call: 8 tries at 4 rewrites a call, here 8 of 10 sizes read.
+    [Fact]
+    public async Task Size_reads_count_as_tries_when_no_rewrite_follows()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        for (var i = 0; i < 10; i++)
+        {
+            await SealAsync(store, Sample(Old.AddHours(i), i + 1, $"main;s{i}"));
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        await ExecuteAsync(_dataPath, "UPDATE profile_segments SET stack_bytes = NULL");
+
+        var result = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 4, 1, Ct);
+
+        Assert.Equal((0, 2, 8), (result.Upgraded, result.Remaining, result.TooLarge));
+        Assert.Equal(2, (await store.ListProfileSegmentsAsync(Ct)).Count(s => s.StackBytes is null));
     }
 
     // The event migration sends ClickHouse stacks of names: a segment of frame ids is written with them put back.
@@ -684,6 +1240,63 @@ public sealed class ProfileFrameIdsTests : IDisposable
         return await store.SealProfilesAsync(Ct);
     }
 
+    private static async Task AppendAsync(DuckDbEventStore store, ProfileSample[] samples)
+    {
+        foreach (var batch in samples.Chunk(1_000))
+        {
+            await store.AppendAsync(batch, Ct);
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="count"/> rows from row <paramref name="first"/> of stacks <paramref name="depth"/> frames deep, drawn
+    /// from the first <paramref name="distinct"/> of <see cref="Names"/> (all of them, given frames enough); no two rows'
+    /// stacks alike while there are more distinct frames than rows.
+    /// </summary>
+    private static ProfileSample[] Deep(int first, int count, int depth, int distinct, DateTimeOffset at) =>
+        [.. Enumerable.Range(first, count).Select(r => Sample(at, r + 1, [.. Enumerable.Range(0, depth).Select(k => Names[(int)(((r * 7919L) + (k * 31L)) % distinct)])]))];
+
+    /// <summary>The stacks column of a profile segment file: its row groups, its largest column chunk (uncompressed bytes), and its encodings.</summary>
+    private static async Task<(int RowGroups, long Largest, string[] Encodings)> StackChunksAsync(string file)
+    {
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        await using var command = duck.CreateCommand();
+        command.CommandText =
+            $"SELECT count(DISTINCT row_group_id), max(total_uncompressed_size), string_agg(DISTINCT encodings, ',') FROM parquet_metadata('{file}') " +
+            "WHERE path_in_schema = 'stack, list, element'";
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        Assert.True(await reader.ReadAsync(Ct));
+        return ((int)reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2).Split(','));
+    }
+
+    /// <summary>The names in a frames file (a full path).</summary>
+    private static async Task<string[]> NamesAsync(string file)
+    {
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        await using var command = duck.CreateCommand();
+        command.CommandText = $"SELECT name FROM read_parquet('{file}')";
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var names = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            names.Add(reader.GetString(0));
+        }
+
+        return [.. names];
+    }
+
+    /// <summary>Runs <paramref name="sql"/> on the database of the store in <paramref name="dataPath"/>.</summary>
+    private static async Task ExecuteAsync(string dataPath, string sql)
+    {
+        using var duck = new DuckDBConnection($"DataSource={Path.Combine(dataPath, DuckDbEventStore.FileName)}");
+        await duck.OpenAsync(Ct);
+        await using var command = duck.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
     /// <summary>The rows of a file <see cref="DuckDbEventStore.WriteProfileSegmentWithNamesAsync"/> wrote: stack and value, by value.</summary>
     private static async Task<string[]> NamedStacksAsync(DuckDBConnection duck, string output)
     {
@@ -722,10 +1335,13 @@ public sealed class ProfileFrameIdsTests : IDisposable
         return [.. names];
     }
 
-    /// <summary>Limits the store's DuckDB (shared per file in this process) to <paramref name="megabytes"/> and one thread until disposed.</summary>
-    private Limited Limit(int megabytes)
+    /// <summary>
+    /// Limits the DuckDB of the store in <paramref name="dataPath"/> (shared per file in this process) to
+    /// <paramref name="megabytes"/> and one thread until disposed.
+    /// </summary>
+    private static Limited Limit(string dataPath, int megabytes)
     {
-        var duck = new DuckDBConnection($"DataSource={Path.Combine(_dataPath, DuckDbEventStore.FileName)}");
+        var duck = new DuckDBConnection($"DataSource={Path.Combine(dataPath, DuckDbEventStore.FileName)}");
         duck.Open();
         using var command = duck.CreateCommand();
         command.CommandText = "SELECT current_setting('memory_limit'), current_setting('threads')::VARCHAR";

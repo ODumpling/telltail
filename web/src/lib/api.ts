@@ -1409,7 +1409,11 @@ export type Segment = {
   sealedAt: string
 }
 
-/** Spans: `hotRows` not yet sealed (their bytes count in the hot database), span segments, newest data first. */
+/**
+ * Spans: `hotRows` not yet sealed (their bytes count in the hot database), span segments, newest data first.
+ * `segmentBytes`: the segment files alone; `sidecarBytes`: the files beside them (embedded: trace id filters, a profile
+ * segment's frames file); `totalBytes` counts both.
+ */
 export type SpanStorage = {
   totalRows: number
   totalBytes: number
@@ -1417,10 +1421,14 @@ export type SpanStorage = {
   segmentCount: number
   segmentRows: number
   segmentBytes: number
+  sidecarBytes: number
   segments: Segment[]
 }
 
-/** `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans, metrics and profiles. */
+/**
+ * `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans, metrics and profiles.
+ * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`.
+ */
 export type StorageUsage = {
   totalRows: number
   totalBytes: number
@@ -1429,6 +1437,7 @@ export type StorageUsage = {
   segmentCount: number
   segmentRows: number
   segmentBytes: number
+  sidecarBytes: number
   /** Newest data first. */
   segments: Segment[]
   spans: SpanStorage

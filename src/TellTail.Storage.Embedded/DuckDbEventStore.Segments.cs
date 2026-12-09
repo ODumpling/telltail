@@ -171,8 +171,10 @@ public sealed partial class DuckDbEventStore
     private static readonly Signal MetricSignal =
         new("metric_points", MetricSegmentsFolder, "metric_segments", MetricColumns, "timestamp", "name, series_id, timestamp", "[]::VARCHAR[]");
 
+    // Profile segments end their sort key with stack_id: rows tied on it have the same stack, so the frames a run of rows
+    // holds is the same in every order DuckDB may give ties (ProfileRowGroupRowsAsync counts them before the copy).
     private static readonly Signal ProfileSignal =
-        new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp", "[]::VARCHAR[]")
+        new("profile_samples", ProfileSegmentsFolder, "profile_segments", ProfileColumns, "timestamp", "service, profile_type, unit, timestamp, stack_id", "[]::VARCHAR[]")
         {
             StackBytes = "coalesce(sum(stack_size), 0)::BIGINT",
             Changed = [("stack", $"list_transform(stack, lambda n: {FrameIdSql("n")})", SegmentInfo.FrameIdsFormat)],
@@ -248,7 +250,7 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Disk usage: exact hot row counts and the segment catalogs (events, spans, metric data points and profile samples) from one snapshot (a concurrent seal
-    /// can't count rows twice or not at all), plus the current size of the hot database files.
+    /// can't count rows twice or not at all), plus the current size of the hot database files and of the segments' sidecar files.
     /// </summary>
     public async Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default)
     {
@@ -283,8 +285,16 @@ public sealed partial class DuckDbEventStore
             ProfileHotRows = hotProfileRows,
             ProfileSegments = profileSegments,
             ProfileFramesMissing = [.. profileSegments.Select(s => s.Frames).OfType<string>().Where(frames => !File.Exists(FullPath(frames)))],
+            SidecarBytes = SidecarFileBytes(segments),
+            SpanSidecarBytes = SidecarFileBytes(spanSegments),
+            MetricSidecarBytes = SidecarFileBytes(metricSegments),
+            ProfileSidecarBytes = SidecarFileBytes(profileSegments),
         };
     }
+
+    // The sizes of segments' files beside them (token filters, frames files): always local, archived segments' too.
+    private long SidecarFileBytes(IEnumerable<SegmentInfo> segments) =>
+        segments.Sum(s => (s.Bloom is null ? 0 : FileLength(FullPath(s.Bloom))) + (s.Frames is null ? 0 : FileLength(FullPath(s.Frames))));
 
     private static long FileLength(string path)
     {

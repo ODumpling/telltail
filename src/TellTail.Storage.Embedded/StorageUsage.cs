@@ -27,6 +27,21 @@ public sealed record StorageUsage(
     /// </summary>
     public IReadOnlyList<string> ProfileFramesMissing { get; init; } = [];
 
+    /// <summary>
+    /// The event segments' sidecar files (token filters) on disk, in bytes: beside <see cref="SegmentBytes"/>, which counts the
+    /// segment files alone.
+    /// </summary>
+    public long SidecarBytes { get; init; }
+
+    /// <summary>The span segments' sidecar files (trace id filters of archived ones), like <see cref="SidecarBytes"/>.</summary>
+    public long SpanSidecarBytes { get; init; }
+
+    /// <summary>The metric segments' sidecar files, like <see cref="SidecarBytes"/>.</summary>
+    public long MetricSidecarBytes { get; init; }
+
+    /// <summary>The profile segments' frames files (and any sidecar), like <see cref="SidecarBytes"/>.</summary>
+    public long ProfileSidecarBytes { get; init; }
+
     public long SegmentRows => Segments.Sum(s => s.Rows);
 
     public long SegmentBytes => Segments.Sum(s => s.Bytes);
@@ -55,6 +70,10 @@ public sealed record StorageUsage(
     /// <summary>Profile samples, hot and sealed.</summary>
     public long TotalProfileRows => ProfileHotRows + ProfileSegmentRows;
 
-    /// <summary>The hot database and every segment file: events, spans, metric data points and profile samples.</summary>
-    public long TotalBytes => HotBytes + SegmentBytes + SpanSegmentBytes + MetricSegmentBytes + ProfileSegmentBytes;
+    /// <summary>
+    /// The hot database and every segment file with its sidecar files: events, spans, metric data points and profile samples.
+    /// </summary>
+    public long TotalBytes =>
+        HotBytes + SegmentBytes + SpanSegmentBytes + MetricSegmentBytes + ProfileSegmentBytes
+        + SidecarBytes + SpanSidecarBytes + MetricSidecarBytes + ProfileSidecarBytes;
 }

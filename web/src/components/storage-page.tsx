@@ -149,7 +149,7 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
       value: formatCount(profiles.totalRows),
       detail: `Hot table and segments · ${formatBytes(profiles.totalBytes)}`,
     },
-    { label: 'On disk', value: formatBytes(usage.totalBytes), detail: 'Hot database and segment files' },
+    { label: 'On disk', value: formatBytes(usage.totalBytes), detail: 'Hot database, segment files and the files beside them' },
     {
       label: 'Hot table',
       value: formatCount(usage.hotRows + spans.hotRows + metrics.hotRows + profiles.hotRows),
@@ -158,22 +158,22 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
     {
       label: 'Event segments',
       value: formatCount(usage.segmentCount),
-      detail: `${formatCount(usage.segmentRows)} events · ${formatBytes(usage.segmentBytes)}`,
+      detail: `${formatCount(usage.segmentRows)} events · ${formatBytes(usage.segmentBytes)}${beside(usage.sidecarBytes, 'token filters')}`,
     },
     {
       label: 'Span segments',
       value: formatCount(spans.segmentCount),
-      detail: `${formatCount(spans.segmentRows)} spans · ${formatBytes(spans.segmentBytes)}`,
+      detail: `${formatCount(spans.segmentRows)} spans · ${formatBytes(spans.segmentBytes)}${beside(spans.sidecarBytes, 'trace id filters')}`,
     },
     {
       label: 'Metric segments',
       value: formatCount(metrics.segmentCount),
-      detail: `${formatCount(metrics.segmentRows)} data points · ${formatBytes(metrics.segmentBytes)}`,
+      detail: `${formatCount(metrics.segmentRows)} data points · ${formatBytes(metrics.segmentBytes)}${beside(metrics.sidecarBytes, 'sidecar files')}`,
     },
     {
       label: 'Profile segments',
       value: formatCount(profiles.segmentCount),
-      detail: `${formatCount(profiles.segmentRows)} samples · ${formatBytes(profiles.segmentBytes)}`,
+      detail: `${formatCount(profiles.segmentRows)} samples · ${formatBytes(profiles.segmentBytes)}${beside(profiles.sidecarBytes, 'frames files')}`,
     },
   ]
 
@@ -189,6 +189,9 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
     </dl>
   )
 }
+
+// The files beside a kind of segment (token filters, frames files), in its card's detail when there are any.
+const beside = (bytes: number, what: string) => (bytes > 0 ? ` + ${formatBytes(bytes)} ${what}` : '')
 
 function SegmentsTable({ segments, rowsLabel, label }: { segments: Segment[]; rowsLabel: string; label: string }) {
   return (
