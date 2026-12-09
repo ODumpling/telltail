@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
@@ -124,8 +125,13 @@ public sealed class ClickHouseMigration : IDisposable
             "spans",
             DuckDbEventStore.SpanSegmentsFolder,
             "start",
-            // A span sent twice (client retry) is stored twice, ingested at different times; reads show it once.
-            "(trace_id, span_id, ingested_at)",
+            // A span sent twice (client retry) is stored twice, ingested at different times; reads show it once. Copies
+            // ingested at the same instant (two requests in one microsecond) are told apart by the columns the waterfall
+            // breaks their ties on (#320), hashed as their text (the same whatever the column types: LowCardinality in the
+            // table, not in staging), so neither is taken for the other: a copy split from its twin across segments, or
+            // between a segment and the hot table, is still copied. Copies alike in all of these are taken for one, which
+            // reads can't tell apart anyway.
+            "(trace_id, span_id, ingested_at, cityHash64(toString(tuple(kind, status_message, environment, api_key_id, error_group, attributes, events, links, toString(resource)))))",
             "concat(trace_id, '/', span_id, '/', toString(ingested_at))",
             "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id, error_group",
             "trace_id String, span_id String, parent_span_id Nullable(String), name String, kind String, start DateTime64(6, 'UTC'), " +
@@ -133,7 +139,9 @@ public sealed class ClickHouseMigration : IDisposable
             "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32), " +
             "error_group Nullable(String)",
             new Dictionary<string, string>(),
-            ["error_group"]),
+            ["error_group"],
+            // The key's columns as DuckDB counts them distinct in a segment file (each file's copies apart as in ClickHouse).
+            "(trace_id, span_id, ingested_at, kind, status_message, environment, api_key_id, error_group, attributes, events, links, CAST(resource AS VARCHAR))"),
         new(
             "metric_points",
             DuckDbEventStore.MetricSegmentsFolder,
@@ -542,23 +550,24 @@ public sealed class ClickHouseMigration : IDisposable
         }
 
         var range = $"{signal.Time} BETWEEN (SELECT min({signal.Time}) FROM {staging}) AND (SELECT max({signal.Time}) FROM {staging})";
-        var present = $"SELECT count() FROM {signal.Table} WHERE {range} AND {signal.Key} IN (SELECT {signal.Key} FROM {staging})";
-        var before = await CountAsync(_client, present, cancellationToken);
-
+        // A staged row's key is of its attributes as written (StagedKey), as the table's rows are.
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("fixes", await AttributeFixesAsync(signal, staging, cancellationToken));
+        var present = $"SELECT count() FROM {signal.Table} WHERE {range} AND {signal.Key} IN (SELECT {signal.StagedKey} FROM {staging})";
+        var before = await CountAsync(_client, present, cancellationToken, parameters);
+
         var columns = signal.Columns.Replace(
             "attributes", "if(isValidJSON(attributes), attributes, {fixes:Map(String, String)}[" + signal.FixKey + "]) AS attributes", StringComparison.Ordinal);
         var move =
             $"""
             INSERT INTO {signal.Table} ({signal.Columns})
             SELECT {columns} FROM {staging}
-            WHERE {signal.Key} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {range})
+            WHERE {signal.StagedKey} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {range})
             SETTINGS max_partitions_per_insert_block = 0
             """;
         await _client.ExecuteNonQueryAsync(move, parameters, new QueryOptions { QueryId = queryId + "move" }, cancellationToken);
 
-        var after = await CountAsync(_client, present, cancellationToken);
+        var after = await CountAsync(_client, present, cancellationToken, parameters);
         if (after != staged)
         {
             throw new EventMigrationException($"Segment {path}: {staged} rows staged but {after} found in ClickHouse after the copy.");
@@ -674,12 +683,37 @@ public sealed class ClickHouseMigration : IDisposable
     }
 
     private async Task<Dictionary<DateOnly, (long Rows, long Unique)>> CountParquetDaysAsync(
-        Signal signal, IReadOnlyList<string> files, CancellationToken cancellationToken)
+        Signal signal, IReadOnlyList<string> paths, CancellationToken cancellationToken)
     {
         var days = new Dictionary<DateOnly, (long Rows, long Unique)>();
+        // A key of its own may name a column older files don't have: those files' columns are matched by name (NULL where
+        // missing), and a column none of them has reads NULL, as the copy loads it. Other signals read as they always did
+        // (profile segments' stacks differ in type between formats).
+        var files = $"[{string.Join(", ", paths.Select(Literal))}]";
+        var source = signal.ParquetKey is null ? $"read_parquet({files})" : $"read_parquet({files}, union_by_name = true)";
+        var key = signal.ParquetKey ?? signal.Key;
+        if (signal.ParquetKey is not null && signal.MayBeMissing.Count > 0)
+        {
+            var present = new HashSet<string>(StringComparer.Ordinal);
+            await using (var probe = _parquet.CreateCommand())
+            {
+                probe.CommandText = $"SELECT * FROM {source} LIMIT 0";
+                await using var columns = await probe.ExecuteReaderAsync(cancellationToken);
+                for (var i = 0; i < columns.FieldCount; i++)
+                {
+                    present.Add(columns.GetName(i));
+                }
+            }
+
+            foreach (var column in signal.MayBeMissing.Where(c => !present.Contains(c)))
+            {
+                key = Regex.Replace(key, $@"\b{column}\b", "NULL", RegexOptions.CultureInvariant);
+            }
+        }
+
         await using var command = _parquet.CreateCommand();
         command.CommandText =
-            $"SELECT CAST(timezone('UTC', {signal.Time}) AS DATE), count(*), count(DISTINCT {signal.Key}) FROM read_parquet([{string.Join(", ", files.Select(Literal))}]) GROUP BY 1";
+            $"SELECT CAST(timezone('UTC', {signal.Time}) AS DATE), count(*), count(DISTINCT {key}) FROM {source} GROUP BY 1";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -763,15 +797,20 @@ public sealed class ClickHouseMigration : IDisposable
     private static string Literal(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
 
     /// <param name="Key">Identifies a row: dedupes the copy against rows already there.</param>
-    /// <param name="FixKey">The key as text, for attribute fixes.</param>
+    /// <param name="FixKey">The row's time and ids as text, for attribute fixes (not the attributes).</param>
     /// <param name="ParquetStructure">The segment file's columns as ClickHouse reads them.</param>
     /// <param name="MayBeMissing">Columns an older segment file may not have (they read NULL); every other one must be there.</param>
+    /// <param name="ParquetKey">The key in DuckDB, to count a segment file's distinct rows, when <paramref name="Key"/> isn't DuckDB SQL.</param>
     private sealed record Signal(
         string Name, string Folder, string Time, string Key, string FixKey, string Columns, string ParquetStructure,
-        IReadOnlyDictionary<string, string> Conversions, IReadOnlyList<string> MayBeMissing)
+        IReadOnlyDictionary<string, string> Conversions, IReadOnlyList<string> MayBeMissing, string? ParquetKey = null)
     {
         public string Table => Name;
 
         public string[] ColumnList { get; } = Columns.Split(", ");
+
+        /// <summary>The key of a staged row: its attributes as the copy writes them (fixed when not valid JSON, in the {fixes} parameter).</summary>
+        public string StagedKey => Key.Replace(
+            "attributes", "if(isValidJSON(attributes), attributes, {fixes:Map(String, String)}[" + FixKey + "])", StringComparison.Ordinal);
     }
 }

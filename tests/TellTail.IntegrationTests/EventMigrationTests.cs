@@ -45,8 +45,8 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             var spans = server.Services.GetRequiredService<ISpanStore>();
 
             // Three event segments over two days (one with attributes ClickHouse's JSON functions can't parse as
-            // sent), two span segments (one span stored twice by a client retry, one sent twice in one request), then
-            // rows left hot.
+            // sent), two span segments (one span stored twice by a client retry, one sent twice in one request, one
+            // stored twice at the same instant with another kind, a copy in each segment: #320), then rows left hot.
             for (var i = 0; i < 3; i++)
             {
                 var at = T0.AddDays(i / 2).AddMinutes(i);
@@ -54,9 +54,11 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
                 await store.SealAsync(Ct);
             }
 
-            await spans.AppendAsync([Span("s1", T0), Span("s2", T0.AddSeconds(1))], Ct);
+            await spans.AppendAsync([Span("s1", T0), Span("s2", T0.AddSeconds(1)), Span("s5", T0.AddSeconds(2))], Ct);
             await store.SealSpansAsync(Ct);
-            await spans.AppendAsync([Span("s2", T0.AddSeconds(1), retry: true), Span("s3", T0.AddDays(1)), Span("s4", T0), Span("s4", T0)], Ct);
+            await spans.AppendAsync(
+                [Span("s2", T0.AddSeconds(1), retry: true), Span("s3", T0.AddDays(1)), Span("s4", T0), Span("s4", T0),
+                    Span("s5", T0.AddSeconds(2)) with { Kind = SpanKinds.Client }], Ct);
             await store.SealSpansAsync(Ct);
             await PostAsync(server, """[{ "message": "hot before the migration" }]""");
 
@@ -106,7 +108,9 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         Assert.Equal(EventMigrationPhase.CutOver, EventMigrationState.Read(_dataPath)!.Phase);
 
         Assert.Equal(new long[] { embedded.Count, embedded.Count }, await Counts(ch, "SELECT count(), uniqExact(id) FROM events"));
-        Assert.Equal(new long[] { 6, 5 }, await Counts(ch, "SELECT count(), uniqExact(trace_id, span_id, ingested_at) FROM spans"));
+        // s5's copies, stored at the same instant, are both copied (s4's, alike in every column, too).
+        Assert.Equal(new long[] { 8, 6 }, await Counts(ch, "SELECT count(), uniqExact(trace_id, span_id, ingested_at) FROM spans"));
+        Assert.Equal(2L, await Count(ch, "SELECT uniqExact(kind) FROM spans WHERE span_id = 's5'"));
         // Staging tables are gone; a table that only looks like one isn't touched.
         Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%' AND name != 'migration_events_leftover'"));
         Assert.Equal(1L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = 'migration_events_leftover'"));
@@ -129,7 +133,8 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             var big = TellTail.Query.TqlParser.Parse("big > 1");
             Assert.Equal(3, (await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Filter = big }, Ct)).Count);
             var migratedTrace = await server.Services.GetRequiredService<ITraceQuery>().GetTraceAsync(TraceId, cancellationToken: Ct);
-            Assert.Equal(trace.Select(s => s.SpanId), migratedTrace.Select(s => s.SpanId));
+            Assert.Equal(trace.Select(s => (s.SpanId, s.Kind)), migratedTrace.Select(s => (s.SpanId, s.Kind)));
+            Assert.Equal(SpanKinds.Client, Assert.Single(migratedTrace, s => s.SpanId == "s5").Kind);
         }
     }
 

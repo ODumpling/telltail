@@ -21,10 +21,11 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
     private static readonly string[] MetricColumnNames = MetricColumns.Split(", ");
 
     /// <summary>
-    /// Past this many bytes, a metric query's sort of the points it reads (a query of increases) and its aggregations
-    /// spill to disk rather than hold those points, series or groups in memory (#320; the sort's limit is shared across
-    /// its streams, and it spills whatever the server's free memory). Settable so tests run the spilling paths on a few
-    /// points.
+    /// Past this many bytes, the aggregations of a metric query that isn't one of increases (a <c>last()</c> by series,
+    /// which grows with the series in range, and every one by group) spill to disk rather than hold those series or groups
+    /// in memory (#320). The windows of a query of increases get the same limit on their sort, a guard: ClickHouse reads
+    /// the points in the table's order (by name, series and time), leaving only points of one series and time to sort.
+    /// Settable so tests run the spilling paths on a few points.
     /// </summary>
     internal long MetricSpillBytes { get; set; } = 512L * 1024 * 1024;
 
@@ -152,15 +153,21 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.RowsToRead);
 
-        // A query of increases sorts every point it reads by series and time for its windows (which hold a point and the
-        // one before it, SqlTranslator.PreviousFrame), and a last() aggregates by series: both grow with the points or
-        // series in range, and spill past MetricSpillBytes, a sort whatever the server's free memory
-        // (ReadSpillingSortAsync). So do the aggregations by group, the rows the query returns being at most its limit.
-        var settings = new Dictionary<string, object>
+        // A query of increases sorts the points it reads by series and time for its windows (which hold a point and the
+        // one before it, ISqlDialect.PreviousFrame). ClickHouse reads them in that order (the table is sorted by name,
+        // series and time, and the name is fixed), so it only finishes the order of a series' points at one time: no sort
+        // part was spilled in any test (#320). Its limit, sent as ReadSpillingSortAsync does, is a guard. The other
+        // queries aggregate the points they read (a last() by series, which grows with the series in range) and spill
+        // those aggregations past MetricSpillBytes. A query of increases doesn't: ClickHouse compares an aggregation's
+        // limit with the whole query's memory, which the windows' pipeline takes most of, so its aggregation by group (a
+        // few rows) spilled hundreds of parts and took twice as long, for no less memory (two million points, 32 MiB:
+        // 162.6 MiB and 1.1 s against 158.5 MiB and 0.5 s without, #320).
+        var settings = new Dictionary<string, object> { ["max_bytes_before_external_sort"] = MetricSpillBytes };
+        if (!aggregation.Query.UsesIncreases(aggregation.Type))
         {
-            ["max_bytes_before_external_group_by"] = MetricSpillBytes,
-            ["max_bytes_before_external_sort"] = MetricSpillBytes,
-        };
+            settings["max_bytes_before_external_group_by"] = MetricSpillBytes;
+        }
+
         AddTwoLevelAggregation(settings);
         var groups = aggregation.Query.GroupBy;
         var raw = await ReadSpillingSortAsync(statement.Sql, parameters, async reader =>

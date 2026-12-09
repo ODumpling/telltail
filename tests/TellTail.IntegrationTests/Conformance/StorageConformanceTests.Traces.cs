@@ -669,10 +669,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     /// Of a span's copies alike in every column that picks the first copy (ingested together, with the same start,
     /// duration, status, parent, name and service), the waterfall shows the same one on every store, whichever was
     /// stored first (#320): the copies differ in kind, status message, environment, API key, error group, attributes,
-    /// events, links or resource.
+    /// events, links or resource. Attributes are compared as stored: "&lt;" is stored escaped (<c>\u003C</c>), so after "=".
     /// </summary>
     [Fact]
-    public async Task Of_copies_alike_but_for_the_columns_after_the_first_copy_order_the_waterfall_shows_the_same()
+    public async Task Of_span_copies_alike_but_for_the_columns_after_the_first_copy_order_the_trace_waterfall_shows_the_same()
     {
         Span At(int i) => Span(TraceA, i.ToString("x16", CultureInfo.InvariantCulture), T0.AddMilliseconds(i), 10, parent: i == 1 ? null : "0000000000000001");
         static Dictionary<string, JsonElement> None() => [];
@@ -691,6 +691,8 @@ public abstract partial class StorageConformanceTests<TBackend>
             (At(10) with { Links = [new SpanLink(TraceB, "000000000000000a", None())] }, At(10) with { Links = [new SpanLink(TraceB, "000000000000000b", None())] }),
             (Span(TraceA, "000000000000000b", T0.AddMilliseconds(11), 10, parent: "0000000000000001", host: "a"),
                 Span(TraceA, "000000000000000b", T0.AddMilliseconds(11), 10, parent: "0000000000000001", host: "b")),
+            (Span(TraceA, "000000000000000c", T0.AddMilliseconds(12), 10, parent: "0000000000000001", route: "="),
+                Span(TraceA, "000000000000000c", T0.AddMilliseconds(12), 10, parent: "0000000000000001", route: "<")),
         };
         // Half the shown copies stored first, half last.
         var data = Backend.New();

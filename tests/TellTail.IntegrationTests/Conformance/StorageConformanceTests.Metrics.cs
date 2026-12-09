@@ -429,6 +429,51 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(1, value / expected, 12);
     }
 
+    [Theory]
+    [InlineData("metric increase(tied)", "10")]
+    [InlineData("metric last(tied)", "20")]
+    [InlineData("metric increase(tied_hist)", "3")]
+    public async Task A_series_points_at_one_time_ingested_together_are_taken_smaller_first(string query, string expected)
+    {
+        // A counter at 10 (the baseline), then two points at one time ingested together, 20 stored before 12; a histogram
+        // the same, counts 2, then 5 and 3. Smaller first, as a counter's would be (#320): 12 then 20 is an increase of
+        // 10 (20 then 12 would be a reset, 22), and the latest value is 20, whichever order the store reads them in.
+        MetricPoint Sum(int seconds, double value) => new()
+        {
+            Name = "tied",
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            Timestamp = M0.AddSeconds(seconds),
+            StartTime = M0.AddHours(-1),
+            Value = value,
+            IngestedAt = M0.AddSeconds(seconds),
+        };
+        MetricPoint Histogram(int seconds, long count) => new()
+        {
+            Name = "tied_hist",
+            Type = MetricType.Histogram,
+            Temporality = MetricTemporalities.Cumulative,
+            Timestamp = M0.AddSeconds(seconds),
+            StartTime = M0.AddHours(-1),
+            Count = count,
+            Sum = count * 5,
+            Bounds = [10],
+            BucketCounts = [count, 0],
+            IngestedAt = M0.AddSeconds(seconds),
+        };
+        var data = await Backend.DatasetAsync(
+            "metric-ties",
+            new[] { Sum(-30, 10), Histogram(-30, 2), Sum(30, 20), Histogram(30, 5) },
+            new[] { Sum(30, 12), Histogram(30, 3) });
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from = M0, to = M0.AddMinutes(5) }, Ct);
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(expected, string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell)))));
+    }
+
     private static List<MetricPoint> EdgePoints()
     {
         var before = M0.AddHours(-1);
@@ -573,8 +618,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     public async Task Metric_queries_over_thousands_of_points_are_the_same_when_they_spill()
     {
         // Three cumulative series of 3,000 points a second (route /a counting by 1, /b by 2, /c by 3), each started before
-        // the range (its first point a baseline), in two batches: increases sort every point by series and time, last()
-        // aggregates by series. The same results when those sorts and aggregations spill to disk (#320).
+        // the range (its first point a baseline), in two batches: increases read every point by series and time, last()
+        // aggregates by series, count() by group. The same results when those aggregations spill to disk (#320).
         const int points = 3000;
         MetricPoint Point(int i, string route, int step) => new()
         {
@@ -592,12 +637,13 @@ public abstract partial class StorageConformanceTests<TBackend>
         var all = series.SelectMany(s => Enumerable.Range(0, points).Select(i => Point(i, s.Item1, s.Item2))).ToList();
         var data = Backend.New();
         await Backend.SeedAsync(data, all.Where((_, k) => k % 2 == 0).ToArray(), all.Where((_, k) => k % 2 == 1).ToArray());
-        var queries = new (string Query, string Expected)[]
+        // Whether the query aggregates with a spill limit: a query of increases doesn't (see QueryMetricAsync).
+        var queries = new (string Query, string Expected, bool Aggregates)[]
         {
-            ("metric increase(spill.requests)", "17994"),
-            ("metric increase(spill.requests) group by route", "/a 2999; /b 5998; /c 8997"),
-            ("metric last(spill.requests) group by route", "/a 2999; /b 5998; /c 8997"),
-            ("metric count(spill.requests) group by time(10m)", "12:00:00 1800; 12:10:00 1800; 12:20:00 1800; 12:30:00 1800; 12:40:00 1800"),
+            ("metric increase(spill.requests)", "17994", false),
+            ("metric increase(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", false),
+            ("metric last(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true),
+            ("metric count(spill.requests) group by time(10m)", "12:00:00 1800; 12:10:00 1800; 12:20:00 1800; 12:30:00 1800; 12:40:00 1800", true),
         };
 
         async Task<string> RunAsync(string query)
@@ -608,13 +654,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             return string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell))));
         }
 
-        foreach (var (query, expected) in queries)
+        foreach (var (query, expected, _) in queries)
         {
             Assert.Equal(expected, await RunAsync(query));
         }
 
-        // ClickHouse: the same with the sorts and aggregations spilling at 64 KiB (the sort's limit is divided across the
-        // query's streams, so each still has one), the aggregations two-level from their first key.
+        // ClickHouse: the same with the aggregations spilling at 64 KiB, two-level from their first key, and the sort's
+        // limit (a guard) at 64 KiB too.
         if (data.Metrics is ClickHouseEventStore clickHouse)
         {
             const long spillBytes = 64 * 1024;
@@ -625,15 +671,17 @@ public abstract partial class StorageConformanceTests<TBackend>
             var spills = new List<ClickHouseQueryLog.Spill>();
             try
             {
-                foreach (var (query, expected) in queries)
+                foreach (var (query, expected, aggregates) in queries)
                 {
                     var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
                     Assert.Equal(expected, await RunAsync(query));
                     var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes, expected: 1, Ct));
-                    // Sent with the sort's limit, spilling at it whatever the server's memory, in small blocks. (The parts
-                    // written are reported: ClickHouse may read the points in the order of the table's key, by name,
-                    // series and time, and then has little left to sort.)
+                    // Sent with the sort's limit, at it whatever the server's memory, in small blocks. (No sort part is
+                    // asserted: ClickHouse reads the points in the order of the table's key, by name, series and time,
+                    // and has little left to sort.) The aggregations by series or group spill parts; a query of
+                    // increases has no aggregation limit.
                     Assert.True(spill.SortBytes == spillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
+                    Assert.True(aggregates ? spill.GroupByBytes == spillBytes && spill.AggregationParts > 0 : spill.GroupByBytes == 0, $"{query}: {spill}");
                     spills.Add(spill);
                 }
             }

@@ -150,6 +150,12 @@ public interface ISqlDialect
     string Previous(string expression, string partition, string order);
 
     /// <summary>
+    /// The frame of a metric query's windows over a series' points (<see cref="Previous"/> on ClickHouse, and the row
+    /// numbers beside it): the previous row and this one, so a window holds no more of a series in memory.
+    /// </summary>
+    const string PreviousFrame = "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
+
+    /// <summary>
     /// SQL expression: integer array <paramref name="left"/> minus <paramref name="right"/> element by element, as long
     /// as <paramref name="left"/>; an element <paramref name="right"/> doesn't have counts 0. Each side is a column.
     /// </summary>

@@ -266,7 +266,7 @@ public sealed class ClickHouseDialect : ISqlDialect
     // lagInFrame reads within the frame, so the frame holds the previous row: that row and this one, no more. A frame from
     // the partition's start would keep every row of the partition (a series' points) in memory until its end (#320).
     public string Previous(string expression, string partition, string order) =>
-        $"lagInFrame({expression}, 1) OVER (PARTITION BY {partition} ORDER BY {order} {SqlTranslator.PreviousFrame})";
+        $"lagInFrame({expression}, 1) OVER (PARTITION BY {partition} ORDER BY {order} {ISqlDialect.PreviousFrame})";
 
     // Past the end an index reads the type's default, 0.
     public string SubtractArrays(string left, string right) =>

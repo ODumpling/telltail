@@ -129,12 +129,6 @@ public static partial class SqlTranslator
         return new MetricStatement(statement.ToString(), context.Parameters, shape);
     }
 
-    /// <summary>
-    /// The frame of a metric query's windows over a series' points (<see cref="ISqlDialect.Previous"/> on ClickHouse, and
-    /// the row numbers beside it): the previous row and this one, so a window holds no more of a series in memory.
-    /// </summary>
-    internal const string PreviousFrame = "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
-
     private static string GroupBy(IReadOnlyList<string> groups, params string[] more) =>
         groups.Count + more.Length == 0 ? "" : " GROUP BY " + string.Join(", ", groups.Concat(more));
 
@@ -146,10 +140,11 @@ public static partial class SqlTranslator
     private static string Plain(string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where, string aggregate) =>
         $"SELECT {Select(keys, aggregate)} FROM {source}{Where(where)}{GroupBy(groups)}";
 
-    // Each series' latest value in the group (by time, then ingest time), added up over the series.
+    // Each series' latest value in the group (by time, then ingest time, then the larger value: points alike in both
+    // are told apart as the windows below tell them), added up over the series.
     private static string Last(ISqlDialect dialect, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where) =>
         $"SELECT {Select(groups, "sum(m_last) AS r0")} FROM ("
-        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at)", last: true, "m_value")} AS m_last")} "
+        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at, value)", last: true, "m_value")} AS m_last")} "
         + $"FROM {source}{Where(where)}{GroupBy(groups, "m_series")}"
         + $"){GroupBy(groups)}";
 
@@ -157,18 +152,23 @@ public static partial class SqlTranslator
     // (aliases m_*, which no column of the source has), the outer one adds up what the function needs. With inRange,
     // the inner query also reads the points before the range (baselines), which the outer one leaves out. A series'
     // first point read counts in full when started (a condition) says the series started after reading starts.
-    // row_number() ignores its frame: it takes PreviousFrame so that, on ClickHouse, it is one window with the previous
-    // values' (one pass over the sorted points), whose frame lets it release the rows before it.
+    // row_number() ignores its frame: it takes ISqlDialect.PreviousFrame so that, on ClickHouse, it is one window with
+    // the previous values' (one pass over the sorted points), whose frame lets it release the rows before it.
+    // A series' points at one time are in ingest order; those ingested together too are in order of start time, then
+    // value (a histogram's count, sum and bounds), smaller first, as a counter's would be (#320): any order is a guess,
+    // but one guess on every store, so a query's result doesn't hang on the order the rows were read in.
     private static (string Sql, MetricRawShape Shape) Windowed(
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
         IReadOnlyList<string> where, string? inRange, string? started)
     {
         const string Partition = "series_id";
-        const string Order = "timestamp, ingested_at";
-        string Previous(string column) => dialect.Previous(column, Partition, Order);
+        var order = type == MetricType.Histogram
+            ? "timestamp, ingested_at, start_time, hist_count, hist_sum, bounds"
+            : "timestamp, ingested_at, start_time, value";
+        string Previous(string column) => dialect.Previous(column, Partition, order);
         var columns = new List<string>(keys)
         {
-            $"row_number() OVER (PARTITION BY {Partition} ORDER BY {Order} {PreviousFrame}) AS m_rn",
+            $"row_number() OVER (PARTITION BY {Partition} ORDER BY {order} {ISqlDialect.PreviousFrame}) AS m_rn",
             "temporality AS m_temp",
             "timestamp AS m_ts",
             "start_time AS m_st",

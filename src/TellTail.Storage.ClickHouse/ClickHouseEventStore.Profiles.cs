@@ -22,6 +22,12 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
     /// </summary>
     internal long ProfileSpillBytes { get; set; } = 512L * 1024 * 1024;
 
+    /// <summary>
+    /// Tests: called with each flame graph query's id and settings as it is sent (two when the server refuses
+    /// <see cref="SharedSnapshotSetting"/>). Internal, and unset outside tests.
+    /// </summary>
+    internal Action<string, IReadOnlyDictionary<string, object>>? ProfileStacksSent { get; set; }
+
     // The query settings of a flame graph: its aggregations by stack spill past ProfileSpillBytes.
     private Dictionary<string, object> ProfileSettings()
     {
@@ -93,23 +99,28 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
     public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        var where = ProfileConditions(filter, overlapping: true, parameters);
+        // The samples ingested by the time the read starts, in every read of the table below (#320): see the end.
+        var where = ProfileConditions(filter, overlapping: true, parameters) + " AND ingested_at <= {p_cutoff:DateTime64(6, 'UTC')}";
+        parameters.AddParameter("p_cutoff", Microseconds(Time.GetUtcNow()));
 
         parameters.AddParameter("limit", Math.Max(1, maxStacks));
         parameters.AddParameter("max_size", Math.Max(0, maxSize));
         // An aggregation of the light columns by stack gives the top stacks with their stored sizes; p_read is the size
         // read up to and including each top stack (ties break on stack_id, as in DuckDB, so the cut is the same stack).
         // Only the stacks within max_size have their frames read: the same top again picks their rows. The first stack
-        // past it comes back without frames (for the total and count when no stack fits) and ends the read. The top is
-        // aggregated twice: rows inserted in between can change it, so a stack within the budget may find no frames. The
-        // LEFT JOIN keeps it (p_found 0, or null with join_use_nulls): it is left out, its value counts in the root's self
-        // and, as fewer stacks come back than matched, the flame graph says it was truncated.
+        // past it comes back without frames (for the total and count when no stack fits) and ends the read. A stack
+        // within the budget that finds no frames (the reads disagreeing, below) is kept by the LEFT JOIN (p_found 0, or
+        // null with join_use_nulls): it is left out, its value counts in the root's self and, as fewer stacks come back
+        // than matched, the flame graph says it was truncated.
         // What grows with the stacks in range is the aggregations by stack, which spill to disk past ProfileSpillBytes
         // (#320). The top is at most limit rows (FlameGraph.MaxStacks), so its sort (a top-N) and the running sum over it
         // hold no more. The total and the stack count come from an aggregation of their own, joined to each row, rather
         // than windows over every stack (OVER (), one partition), which held a row per stack in memory, spilled or not.
-        // Rows inserted between the two can make them disagree a little with the top: a total below the top's sum leaves
-        // the root no self (FlameGraph).
+        // The table is read three times (the top twice, the total once), and rows inserted between the reads could make
+        // them disagree, a stack then over the total. So every read sees one snapshot of the table (SharedSnapshotSetting)
+        // on a server that takes it, and on any server only the samples ingested by the time the read started: a sample
+        // in flight to ClickHouse with an earlier ingest time can still land between the reads where the setting isn't
+        // taken, and one from a node whose clock runs ahead shows once that time has come.
         var top =
             $$"""
             SELECT p_id, p_sum, p_size,
@@ -136,7 +147,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             WHERE p_read - p_size <= {max_size:UInt64}
             ORDER BY p_sum DESC, p_id
             """;
-        var (stacks, total, count) = await ReadAsync(sql, parameters, async reader =>
+        var (stacks, total, count) = await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var result = new List<StackValue>();
             var names = new FrameNames();
@@ -160,7 +171,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             }
 
             return (result, all, distinct);
-        }, cancellationToken, settings: ProfileSettings());
+        }, ProfileSettings(), smallSortBlocks: false, cancellationToken, sending: ProfileStacksSent, sortByBytes: false, sharedSnapshot: true);
 
         return new ProfileStacks(stacks, total, count);
     }

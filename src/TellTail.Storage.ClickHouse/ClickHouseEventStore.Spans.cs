@@ -190,8 +190,9 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         }, settings, smallSortBlocks: true, cancellationToken);
     }
 
-    // Which copy of a span stored more than once counts (the waterfall and the trace list agree): the first ingested;
-    // the rest only breaks ties, and copies equal in all of these summarize the same. As the embedded store's.
+    // Which copy of a span stored more than once counts (the waterfall and the trace list agree, and the list's filter
+    // tests it, but for copies equal in all of these): the first ingested; the rest only breaks ties, and copies equal in
+    // all of these summarize the same, though a filter may find one the waterfall (CopyTieBreak) doesn't show. As the embedded store's.
     private const string FirstCopyOrder =
         "ingested_at, start, duration_ns, status, parent_span_id NULLS LAST, name, service NULLS LAST";
 
@@ -207,8 +208,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <remarks>
     /// The ids of traces with a matching span in range, then every span of those traces (any start), so a trace that
     /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once, as the
-    /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range. That copy is kept by
-    /// a sort of every span of the candidate traces (every span in range without a filter), which, with the aggregation
+    /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range (of copies alike in
+    /// all of <see cref="FirstCopyOrder"/>, any one: they summarize the same, but the filter may test another than the
+    /// waterfall shows). That copy is kept by a sort of every span of the candidate traces (every span in range without
+    /// a filter), which, with the aggregation
     /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
     /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
     /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The filter
