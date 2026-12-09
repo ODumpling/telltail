@@ -307,18 +307,53 @@ public sealed class ProfileFrameIdsTests : IDisposable
         var lostFrames = new LostFrameNames(Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), null, Placeholders: false);
         var error = await Assert.ThrowsAsync<MissingFrameNamesException>(
             () => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, lostFrames, Ct));
-        Assert.Equal((frames, false, 1), (error.FramesFile, error.MissingFile, error.Count));
+        Assert.Equal((frames, FramesFileState.Incomplete, 1), (error.FramesFile, error.State, error.Count));
         Assert.Equal(
-            $"The profile segment {Local(segment.Path)} has 1 frame ids with no name (one: {lost:x16}): its frames file {frames} lacks them, "
-            + "and no other frames file or the hot table has them.",
+            $"The profile segment {Local(segment.Path)} has 1 frame id with no name (one: {lost:x16}): its frames file {frames} lacks names "
+            + "its segment uses, and no other frames file or the hot table has it.",
             error.Message);
         Assert.False(File.Exists(output));
 
         File.Delete(frames);
         error = await Assert.ThrowsAsync<MissingFrameNamesException>(
             () => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, cancellationToken: Ct));
-        Assert.Equal((frames, true, 3), (error.FramesFile, error.MissingFile, error.Count));
-        Assert.Contains($"its frames file {frames} is missing", error.Message, StringComparison.Ordinal);
+        Assert.Equal((frames, FramesFileState.Missing, 3), (error.FramesFile, error.State, error.Count));
+        Assert.Contains($"has 3 frame ids with no name (one: ", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"its frames file {frames} is missing, and no other frames file or the hot table has them.", error.Message, StringComparison.Ordinal);
+    }
+
+    // #280 r4: a segment's own frames file that is there but can't be read (cut short, or not Parquet at all) is lost like
+    // a missing one: its names are looked up elsewhere, the error says why it couldn't be used, and placeholders work.
+    [Theory]
+    [InlineData("cut short")]
+    [InlineData("garbage")]
+    public async Task An_unreadable_frames_file_is_completed_elsewhere_or_named_in_the_error(string damage)
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await SealAsync(store, Sample(Now.AddMinutes(-9), 1, "main;a"));
+        var segment = (await SealAsync(store, Sample(Now.AddMinutes(-8), 2, "main;a;only")))!;
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        var folder = Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder);
+        var output = Path.Combine(_dataPath, "named.parquet");
+        var frames = Local(segment.Frames!);
+        var bytes = await File.ReadAllBytesAsync(frames, Ct);
+        await File.WriteAllBytesAsync(frames, damage == "cut short" ? bytes[..(bytes.Length / 2)] : "not a frames file"u8.ToArray(), Ct);
+
+        var error = await Assert.ThrowsAsync<MissingFrameNamesException>(
+            () => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, new LostFrameNames(folder, null, false), Ct));
+        Assert.Equal((frames, FramesFileState.Unreadable, 1), (error.FramesFile, error.State, error.Count));
+        Assert.Contains($"(one: {ProfileSample.FrameId("only"):x16}): its frames file {frames} can't be read (", error.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(output));
+
+        Assert.Equal(1, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, new LostFrameNames(folder, null, true), Ct));
+        Assert.Equal([$"main;a;<unknown frame {ProfileSample.FrameId("only"):x16}> 2"], await NamedStacksAsync(duck, output));
+
+        // Every name found elsewhere ("only" now in a later segment's frames file): copied whole.
+        await SealAsync(store, Sample(Now.AddMinutes(-7), 4, "only"));
+        File.Delete(output);
+        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, new LostFrameNames(folder, null, false), Ct));
+        Assert.Equal(["main;a;only 2"], await NamedStacksAsync(duck, output));
     }
 
     // #280 r3: a frame id is a hash of its name, so the names a lost frames file held (missing, or damaged without some) are
@@ -368,7 +403,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         File.Delete(output);
         var error = await Assert.ThrowsAsync<MissingFrameNamesException>(
             () => DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(second.Path), output, new LostFrameNames(folder, null, false), Ct));
-        Assert.Equal((Local(second.Frames!), true, 1), (error.FramesFile, error.MissingFile, error.Count));
+        Assert.Equal((Local(second.Frames!), FramesFileState.Missing, 1), (error.FramesFile, error.State, error.Count));
         Assert.Contains($"(one: {ProfileSample.FrameId("hot"):x16})", error.Message, StringComparison.Ordinal);
         Assert.False(File.Exists(output));
 

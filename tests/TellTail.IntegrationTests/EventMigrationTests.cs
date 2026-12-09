@@ -351,7 +351,8 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
 
             var error = await Assert.ThrowsAsync<LostFrameNamesException>(() => migration.BackfillAsync(cancellationToken: Ct));
             Assert.Equal(frames, error.FramesFile);
-            Assert.Contains($"has 1 frame ids with no name (one: {ProfileSample.FrameId("retired"):x16}): its frames file {frames} is missing", error.Message);
+            Assert.Contains($"has 1 frame id with no name (one: {ProfileSample.FrameId("retired"):x16}): its frames file {frames} is missing", error.Message);
+            Assert.Contains("This run didn't search the hot table", error.Message);
             Assert.Contains($"Restore {frames} from a backup of the data folder", error.Message);
             Assert.Contains("--unknown-frames placeholder", error.Message);
             Assert.False(migration.State.Copied.ContainsKey(retired.Path));

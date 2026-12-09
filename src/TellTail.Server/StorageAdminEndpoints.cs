@@ -238,7 +238,7 @@ public static class StorageAdminEndpoints
                 usage.TotalProfileRows, usage.ProfileSegmentBytes, usage.ProfileHotRows, profileSegments.Count, usage.ProfileSegmentRows,
                 usage.ProfileSegmentBytes, profileSegments)
             {
-                MissingFramesFiles = usage.ProfileSegmentsMissingFrames,
+                MissingFramesFiles = usage.ProfileFramesMissing,
             },
         });
     }
@@ -298,10 +298,10 @@ public static class StorageAdminEndpoints
         IReadOnlyList<SegmentInfo> Segments)
     {
         /// <summary>
-        /// Embedded: profile segments whose frames file (the names of their stacks' frame ids) is missing, deleted by hand:
-        /// their frames read as unknown until it is restored.
+        /// Embedded: the frames files (the names of their stacks' frame ids; paths relative to the data folder) of profile
+        /// segments that are missing, deleted by hand: those segments' frames read as unknown until each is restored.
         /// </summary>
-        public int MissingFramesFiles { get; init; }
+        public IReadOnlyList<string> MissingFramesFiles { get; init; } = [];
     }
 
     /// <summary>A usage breakdown (<c>GET /api/admin/storage/usage</c>).</summary>

@@ -22,10 +22,10 @@ public sealed record StorageUsage(
     public IReadOnlyList<SegmentInfo> ProfileSegments { get; init; } = [];
 
     /// <summary>
-    /// Profile segments whose frames file is missing (deleted by hand: one is deleted only after its segment file), so
-    /// their stacks' frame names are lost until it is restored.
+    /// The frames files (relative paths, as cataloged) of profile segments that are missing: deleted by hand (one is
+    /// deleted only after its segment file), so those segments' frame names are lost until each is restored.
     /// </summary>
-    public int ProfileSegmentsMissingFrames { get; init; }
+    public IReadOnlyList<string> ProfileFramesMissing { get; init; } = [];
 
     public long SegmentRows => Segments.Sum(s => s.Rows);
 

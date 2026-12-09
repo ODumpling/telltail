@@ -12,14 +12,27 @@ internal sealed record LostFrameNames(
     Func<IReadOnlyCollection<ulong>, CancellationToken, Task<IReadOnlyDictionary<ulong, string>>>? HotNames,
     bool Placeholders);
 
+/// <summary>What became of a profile segment's frames file whose names had to be looked up elsewhere.</summary>
+public enum FramesFileState
+{
+    /// <summary>It is gone.</summary>
+    Missing,
+
+    /// <summary>It is there but can't be read (cut short, or not Parquet).</summary>
+    Unreadable,
+
+    /// <summary>It reads, but lacks some names its segment uses.</summary>
+    Incomplete,
+}
+
 /// <summary>
-/// A profile segment uses frame ids whose names are in neither its frames file (missing, or lacking them) nor anywhere
-/// else looked.
+/// A profile segment uses frame ids whose names are in neither its frames file (missing, unreadable, or lacking them) nor
+/// anywhere else looked.
 /// </summary>
-public sealed class MissingFrameNamesException(string segment, string framesFile, bool missingFile, int count, ulong example)
+public sealed class MissingFrameNamesException(string segment, string framesFile, FramesFileState state, string? problem, int count, ulong example)
     : Exception(
-        $"The profile segment {segment} has {count} frame ids with no name (one: {example:x16}): its frames file {framesFile} " +
-        $"{(missingFile ? "is missing" : "lacks them")}, and no other frames file or the hot table has them.")
+        $"The profile segment {segment} has {count} frame {(count == 1 ? "id" : "ids")} with no name (one: {example:x16}): its frames file " +
+        $"{framesFile} {Describe(state, problem)}, and no other frames file or the hot table has {(count == 1 ? "it" : "them")}.")
 {
     /// <summary>The segment file.</summary>
     public string Segment { get; } = segment;
@@ -27,9 +40,16 @@ public sealed class MissingFrameNamesException(string segment, string framesFile
     /// <summary>Its frames file.</summary>
     public string FramesFile { get; } = framesFile;
 
-    /// <summary>Whether the frames file is missing (else it lacks the names).</summary>
-    public bool MissingFile { get; } = missingFile;
+    /// <summary>What became of the frames file.</summary>
+    public FramesFileState State { get; } = state;
 
     /// <summary>How many frame ids have no name.</summary>
     public int Count { get; } = count;
+
+    private static string Describe(FramesFileState state, string? problem) => state switch
+    {
+        FramesFileState.Missing => "is missing",
+        FramesFileState.Unreadable => $"can't be read ({problem})",
+        _ => "lacks names its segment uses",
+    };
 }

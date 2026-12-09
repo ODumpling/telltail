@@ -53,12 +53,24 @@ export function StoragePage() {
       ) : (
         <>
           <StorageStats usage={data} />
-          {data.profiles.missingFramesFiles > 0 && (
-            <p role="alert" className="max-w-prose rounded-md border border-destructive/50 p-3 text-sm text-destructive">
-              Profile segments missing their frames file: {formatCount(data.profiles.missingFramesFiles)}. Their stacks
-              show &lt;unknown frame …&gt;, compaction leaves them unmerged, and a move to ClickHouse stops at them. Restore
-              each seg-&lt;id&gt;.frames beside its segment file from a backup of the data folder; the server log names them.
-            </p>
+          {data.profiles.missingFramesFiles.length > 0 && (
+            <div
+              role="alert"
+              className="flex max-w-prose flex-col gap-2 rounded-md border border-destructive/50 p-3 text-sm text-destructive"
+            >
+              <p>
+                Profile segments missing their frames file: {formatCount(data.profiles.missingFramesFiles.length)}. Their
+                stacks show &lt;unknown frame …&gt;, compaction leaves them unmerged, and a move to ClickHouse stops at them.{' '}
+                {isAdmin
+                  ? 'Restore each file below, in the data folder, from a backup of it.'
+                  : 'Ask an admin to restore each file below, in the data folder, from a backup of it.'}
+              </p>
+              <ul aria-label="Missing frames files" className="list-disc pl-5 font-mono text-xs break-all">
+                {data.profiles.missingFramesFiles.map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            </div>
           )}
           {isAdmin && (
             <StorageUsageSection

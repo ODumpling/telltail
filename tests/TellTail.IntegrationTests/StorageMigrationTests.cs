@@ -347,9 +347,9 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Contains("can't be read", audit);
     }
 
-    // #280 r3: profile segments whose frames files were deleted by hand. One's names are all in the hot table (which the
-    // server's copy looks in): copied whole. The other's "lost" is named nowhere: the copy stops there, says which file and
-    // how to go on, and the wizard offers placeholders; resumed with them, it copies "lost" as <unknown frame …>.
+    // #280 r3, r4: profile segments whose frames files were lost by hand: one deleted, its names all in the hot table (which the
+    // server's copy looks in): copied whole. The other's damaged, its "lost" named nowhere: the copy stops there, says which file,
+    // why and how to go on, and the wizard offers placeholders; resumed with them, it copies "lost" as <unknown frame …>.
     [Fact]
     public async Task Lost_profile_frame_names_come_from_the_hot_table_or_as_placeholders_once_asked()
     {
@@ -364,7 +364,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         var lost = (await store.SealProfilesAsync(Ct))!;
         await store.AppendAsync([Profile(4, "main", "hot")], Ct);
         File.Delete(Path.Combine(_dataPath, hot.Frames!));
-        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+        await File.WriteAllTextAsync(Path.Combine(_dataPath, lost.Frames!), "not a frames file", Ct);
 
         Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
         MigrationStatus failed;
@@ -374,7 +374,8 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         }
 
         Assert.True(failed.LostFrameNames);
-        Assert.Contains($"its frames file {Path.Combine(_dataPath, lost.Frames!)} is missing", failed.Error);
+        Assert.Contains($"its frames file {Path.Combine(_dataPath, lost.Frames!)} can't be read (", failed.Error);
+        Assert.DoesNotContain("didn't search the hot table", failed.Error);
         Assert.Contains("--unknown-frames placeholder", failed.Error);
         Assert.Contains("Resume with placeholders", failed.Error);
 

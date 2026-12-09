@@ -248,6 +248,9 @@ public sealed partial class DuckDbEventStore
     /// </summary>
     public async Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default)
     {
+        // Entered before the catalog is read: no file of a segment in this snapshot is deleted until it exits, so a frames
+        // file found missing below was missing, not deleted with a segment retired since (SegmentFileReaper).
+        using var files = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
@@ -275,9 +278,7 @@ public sealed partial class DuckDbEventStore
             MetricSegments = metricSegments,
             ProfileHotRows = hotProfileRows,
             ProfileSegments = profileSegments,
-            // A segment removed since this snapshot (a rewrite or retention) may have both files gone: not counted.
-            ProfileSegmentsMissingFrames = profileSegments.Count(s =>
-                s.Frames is { } frames && !File.Exists(FullPath(frames)) && (s.ArchiveKey is not null || File.Exists(FullPath(s.Path)))),
+            ProfileFramesMissing = [.. profileSegments.Select(s => s.Frames).OfType<string>().Where(frames => !File.Exists(FullPath(frames)))],
         };
     }
 

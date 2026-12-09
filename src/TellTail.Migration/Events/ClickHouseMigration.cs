@@ -198,8 +198,10 @@ public sealed class ClickHouseMigration : IDisposable
 
     /// <summary>
     /// The hot table's names of the given frame ids, when the embedded store is open in this process (the server's
-    /// wizard): where the copy also looks for names a lost frames file held, after the other frames files.
-    /// <see cref="CutOverAsync"/> looks in its store's.
+    /// wizard): where the copy also looks for names a lost frames file held, after the other frames files. Only a copy
+    /// before the cutover can find any there: <see cref="CutOverAsync"/> seals the hot table first (the names move to
+    /// the new segment's frames file, where the folder search finds them), and a command-line run can't open it at all
+    /// while the server runs.
     /// </summary>
     public Func<IReadOnlyCollection<ulong>, CancellationToken, Task<IReadOnlyDictionary<ulong, string>>>? HotFrameNames { get; set; }
 
@@ -366,7 +368,7 @@ public sealed class ClickHouseMigration : IDisposable
         }
 
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));
-        await CopyAsync([.. pending], progress, cancellationToken, store.ReadHotFrameNamesAsync);
+        await CopyAsync([.. pending], progress, cancellationToken);
 
         // Per segment: the catalog's count is what the copy found in the file and verified present in ClickHouse.
         foreach (var segment in catalog.Values.SelectMany(c => c))
@@ -431,8 +433,7 @@ public sealed class ClickHouseMigration : IDisposable
     }
 
     private async Task<int> CopyAsync(
-        IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress, CancellationToken cancellationToken,
-        Func<IReadOnlyCollection<ulong>, CancellationToken, Task<IReadOnlyDictionary<ulong, string>>>? hotFrameNames = null)
+        IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress, CancellationToken cancellationToken)
     {
         var copied = 0;
         for (var i = 0; i < paths.Count; i++)
@@ -443,7 +444,7 @@ public sealed class ClickHouseMigration : IDisposable
             int unknownFrames;
             try
             {
-                (checkpoint, unknownFrames) = await CopySegmentAsync(signal, path, hotFrameNames ?? HotFrameNames, cancellationToken);
+                (checkpoint, unknownFrames) = await CopySegmentAsync(signal, path, cancellationToken);
             }
             catch (Exception e) when (e is not OperationCanceledException && !File.Exists(Path.Combine(_dataPath, path)))
             {
@@ -469,9 +470,7 @@ public sealed class ClickHouseMigration : IDisposable
     /// there exactly once. The staging table is recreated on a retry, so a half-done earlier attempt doesn't matter,
     /// once it has stopped (<see cref="StopEarlierCopyAsync"/>).
     /// </summary>
-    private async Task<(SegmentCheckpoint Checkpoint, int UnknownFrames)> CopySegmentAsync(
-        Signal signal, string path, Func<IReadOnlyCollection<ulong>, CancellationToken, Task<IReadOnlyDictionary<ulong, string>>>? hotFrameNames,
-        CancellationToken cancellationToken)
+    private async Task<(SegmentCheckpoint Checkpoint, int UnknownFrames)> CopySegmentAsync(Signal signal, string path, CancellationToken cancellationToken)
     {
         var file = Path.Combine(_dataPath, path);
         var staging = StagingTable(signal, path);
@@ -486,7 +485,8 @@ public sealed class ClickHouseMigration : IDisposable
 
         // Profile segments store stacks as frame ids with the names in a frames file beside them; ClickHouse stores the
         // names (as LowCardinality, its own dictionary), so the file sent has them put back. Older files hold names already.
-        // A lost frames file's names are looked up in the other frames files and the hot table (ids are hashes of names).
+        // A lost frames file's names are looked up in the other frames files and the hot table (HotFrameNames; ids are
+        // hashes of names).
         var named = signal.Table == "profile_samples" ? Path.Combine(Path.GetDirectoryName(EventMigrationState.PathIn(_dataPath))!, staging + ".parquet") : null;
         var unknownFrames = 0;
         try
@@ -494,7 +494,7 @@ public sealed class ClickHouseMigration : IDisposable
             if (named is not null)
             {
                 var lost = new LostFrameNames(
-                    Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), hotFrameNames, UnknownFrames == UnknownFrameNames.Placeholder);
+                    Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, UnknownFrames == UnknownFrameNames.Placeholder);
                 try
                 {
                     var written = await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(_parquet, file, named, lost, cancellationToken);
@@ -503,10 +503,15 @@ public sealed class ClickHouseMigration : IDisposable
                 }
                 catch (MissingFrameNamesException e)
                 {
+                    // A command-line run can't read the hot table while the server runs; the server's next seal moves its
+                    // names into a frames file, where a later run finds them.
+                    var hot = HotFrameNames is null
+                        ? " This run didn't search the hot table (the server holds it): running it again after the server's next seal may find more."
+                        : "";
                     throw new LostFrameNamesException(
-                        $"{e.Message} Restore {e.FramesFile} from a backup of the data folder, or copy the segment with those frames named " +
-                        "<unknown frame …>, as reads show them: run migrate events with --unknown-frames placeholder, or Resume with " +
-                        "placeholders in Settings › Storage.",
+                        $"{e.Message}{hot} Restore {e.FramesFile} from a backup of the data folder, or copy the segment with those frames " +
+                        "named <unknown frame …>, as reads show them: run migrate events with --unknown-frames placeholder, or Resume " +
+                        "with placeholders in Settings › Storage.",
                         e.FramesFile);
                 }
             }

@@ -544,7 +544,8 @@ public sealed partial class DuckDbEventStore
     /// order; the rows don't (the database's <c>preserve_insertion_order</c> is off during the copy, then restored: the
     /// connection must be to a database of its own, so internal).
     /// <para>
-    /// A frames file missing, or lacking names its segment uses (lost: never deleted before its segment), is completed
+    /// A frames file missing, unreadable (damaged), or lacking names its segment uses (lost: never deleted before its
+    /// segment), is completed
     /// from <paramref name="lost"/>: a frame id is a hash of its name, so any frames file or the hot table naming it has
     /// its name (checked against the id). Ids still unnamed are written as <c>&lt;unknown frame …&gt;</c>, as reads show
     /// them, if <see cref="LostFrameNames.Placeholders"/>; otherwise nothing is written and it throws.
@@ -569,8 +570,9 @@ public sealed partial class DuckDbEventStore
 
         var framesFile = Path.ChangeExtension(segment, FramesExtension);
         var names = new Dictionary<ulong, string>();
-        var missingFile = !File.Exists(framesFile);
-        if (!missingFile)
+        FramesFileState? lostFile = File.Exists(framesFile) ? null : FramesFileState.Missing;
+        string? problem = null;
+        if (lostFile is null)
         {
             try
             {
@@ -582,18 +584,22 @@ public sealed partial class DuckDbEventStore
                     names.TryAdd(reader.GetFieldValue<ulong>(0), reader.GetString(1));
                 }
             }
-            catch (DuckDBException) when (!File.Exists(framesFile))
+            catch (DuckDBException e)
             {
-                missingFile = true;
+                // Gone since checked, or damaged (cut short, not Parquet): its names, any read so far included, are looked
+                // up elsewhere as for a missing one.
+                names.Clear();
+                lostFile = File.Exists(framesFile) ? FramesFileState.Unreadable : FramesFileState.Missing;
+                problem = lostFile == FramesFileState.Unreadable ? FirstLine(e.Message) : null;
             }
         }
 
         var lookup = FrameNameLookup.For(connection);
         try
         {
-            if (missingFile)
+            if (lostFile is { } state)
             {
-                var placeholders = await CompleteFrameNamesAsync(connection, segment, framesFile, missingFile, names, lost, cancellationToken);
+                var placeholders = await CompleteFrameNamesAsync(connection, segment, framesFile, state, problem, names, lost, cancellationToken);
                 lookup.Load(names, segment);
                 await CopyWithNamesAsync(connection, lookup, segment, output, cancellationToken);
                 return placeholders;
@@ -609,7 +615,8 @@ public sealed partial class DuckDbEventStore
             {
                 // The frames file lacks some names (never expected): completed as for a missing one, then copied again.
                 File.Delete(output);
-                var placeholders = await CompleteFrameNamesAsync(connection, segment, framesFile, missingFile, names, lost, cancellationToken);
+                var placeholders = await CompleteFrameNamesAsync(
+                    connection, segment, framesFile, FramesFileState.Incomplete, null, names, lost, cancellationToken);
                 lookup.Load(names, segment);
                 await CopyWithNamesAsync(connection, lookup, segment, output, cancellationToken);
                 return placeholders;
@@ -676,7 +683,8 @@ public sealed partial class DuckDbEventStore
     /// </summary>
     /// <returns>How many placeholders were added.</returns>
     private static async Task<int> CompleteFrameNamesAsync(
-        DuckDBConnection connection, string segment, string framesFile, bool missingFile, Dictionary<ulong, string> names, LostFrameNames? lost,
+        DuckDBConnection connection, string segment, string framesFile, FramesFileState state, string? problem, Dictionary<ulong, string> names,
+        LostFrameNames? lost,
         CancellationToken cancellationToken)
     {
         var unnamed = new HashSet<ulong>();
@@ -750,7 +758,7 @@ public sealed partial class DuckDbEventStore
 
         if (lost?.Placeholders is not true)
         {
-            throw new MissingFrameNamesException(segment, framesFile, missingFile, unnamed.Count, unnamed.Min());
+            throw new MissingFrameNamesException(segment, framesFile, state, problem, unnamed.Count, unnamed.Min());
         }
 
         foreach (var id in unnamed)
@@ -760,6 +768,8 @@ public sealed partial class DuckDbEventStore
 
         return unnamed.Count;
     }
+
+    private static string FirstLine(string text) => text.Split('\n', 2)[0].Trim();
 
     /// <summary>How a frame id with no name is shown: by reads, and by the event migration when asked to.</summary>
     internal static string UnknownFrameName(ulong id) => $"<unknown frame {id:x16}>";

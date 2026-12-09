@@ -1438,7 +1438,7 @@ export type StorageUsage = {
    * Profile samples, like `spans` (always sent; zero without any). `missingFramesFiles`: embedded profile segments whose
    * frames file is missing (deleted by hand), their frames read as unknown until it is restored.
    */
-  profiles: SpanStorage & { missingFramesFiles: number }
+  profiles: SpanStorage & { missingFramesFiles: string[] }
   /** Since the server started; `null` until the first pass. */
   lastRetentionRun: RetentionRun | null
 }
