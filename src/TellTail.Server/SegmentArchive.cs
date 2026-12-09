@@ -153,8 +153,21 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         _bucket = (options.Bucket ?? "").Trim();
     }
 
+    /// <summary>Files larger than this are uploaded in parts (a single PUT takes at most 5 GB).</summary>
+    internal const long MultipartThreshold = 1L << 30;
+
+    /// <summary>The size of each part of a multipart upload (10,000 parts at most: objects up to 1.25 TB).</summary>
+    internal const long PartSize = 128L << 20;
+
     public async Task UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
     {
+        var length = new FileInfo(localPath).Length;
+        if (length > MultipartThreshold)
+        {
+            await UploadPartsAsync(key, localPath, length, cancellationToken);
+            return;
+        }
+
         await _client.PutObjectAsync(
             new PutObjectRequest
             {
@@ -162,10 +175,7 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
                 Key = key,
                 FilePath = localPath,
                 MD5Digest = Convert.ToBase64String(md5),
-                // Segments and exported tables are Parquet; snapshot manifests JSON; sidecars binary.
-                ContentType = key.EndsWith(".parquet", StringComparison.Ordinal) ? "application/vnd.apache.parquet"
-                    : key.EndsWith(".json", StringComparison.Ordinal) ? "application/json"
-                    : "application/octet-stream",
+                ContentType = ContentTypeOf(key),
 
                 // A plain body with its Content-Length, not aws-chunked with a streaming signature, which some
                 // S3-compatible services handle poorly. Content-MD5 checks the body.
@@ -173,6 +183,84 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
             },
             cancellationToken);
     }
+
+    /// <summary>
+    /// A multipart upload, each part checked in transit by its own Content-MD5 (the whole file's MD5 can't be: the
+    /// service only sees parts). An upload that fails is aborted, so no parts are left behind.
+    /// </summary>
+    private async Task UploadPartsAsync(string key, string localPath, long length, CancellationToken cancellationToken)
+    {
+        var upload = await _client.InitiateMultipartUploadAsync(
+            new InitiateMultipartUploadRequest { BucketName = _bucket, Key = key, ContentType = ContentTypeOf(key) }, cancellationToken);
+        try
+        {
+            var parts = new List<PartETag>();
+            await using var read = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 81920, FileOptions.Asynchronous);
+            var number = 1;
+            for (var position = 0L; position < length; position += PartSize, number++)
+            {
+                var size = Math.Min(PartSize, length - position);
+                var md5 = await PartMd5Async(read, position, size, cancellationToken);
+                var part = await _client.UploadPartAsync(
+                    new UploadPartRequest
+                    {
+                        BucketName = _bucket,
+                        Key = key,
+                        UploadId = upload.UploadId,
+                        PartNumber = number,
+                        FilePath = localPath,
+                        FilePosition = position,
+                        PartSize = size,
+                        MD5Digest = Convert.ToBase64String(md5),
+                    },
+                    cancellationToken);
+                parts.Add(new PartETag(number, part.ETag));
+            }
+
+            await _client.CompleteMultipartUploadAsync(
+                new CompleteMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = upload.UploadId, PartETags = parts }, cancellationToken);
+        }
+        catch
+        {
+            try
+            {
+                await _client.AbortMultipartUploadAsync(
+                    new AbortMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = upload.UploadId }, CancellationToken.None);
+            }
+            catch (AmazonServiceException)
+            {
+                // The service deletes an abandoned upload's parts by its lifecycle rules, if any.
+            }
+
+            throw;
+        }
+    }
+
+    private static async Task<byte[]> PartMd5Async(FileStream file, long position, long size, CancellationToken cancellationToken)
+    {
+        using var md5 = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.MD5);
+        var buffer = new byte[1 << 20];
+        file.Position = position;
+        for (var left = size; left > 0;)
+        {
+            var read = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), cancellationToken);
+            if (read == 0)
+            {
+                throw new IOException($"The file ended before the part at {position} could be read: it changed while being uploaded.");
+            }
+
+            md5.AppendData(buffer, 0, read);
+            left -= read;
+        }
+
+        return md5.GetHashAndReset();
+    }
+
+    // Segments and exported tables are Parquet; snapshot manifests JSON; sidecars binary.
+    private static string ContentTypeOf(string key) =>
+        key.EndsWith(".parquet", StringComparison.Ordinal) ? "application/vnd.apache.parquet"
+        : key.EndsWith(".json", StringComparison.Ordinal) ? "application/json"
+        : "application/octet-stream";
 
     public async Task<long?> GetSizeAsync(string key, CancellationToken cancellationToken)
     {
@@ -219,13 +307,23 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         do
         {
             response = await _client.ListObjectsV2Async(request, cancellationToken);
-            objects.AddRange((response.S3Objects ?? []).Select(o => new ArchiveObject(o.Key, o.Size ?? 0)));
+            objects.AddRange((response.S3Objects ?? []).Select(o => new ArchiveObject(o.Key, o.Size ?? 0, Utc(o.LastModified), o.ETag?.Trim('"'))));
             request.ContinuationToken = response.NextContinuationToken;
         }
         while (response.IsTruncated == true);
 
         return objects;
     }
+
+    public async Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken)
+    {
+        var response = await _client.ListObjectsV2Async(new ListObjectsV2Request { BucketName = _bucket, Prefix = prefix, MaxKeys = 1 }, cancellationToken);
+        return response.S3Objects is { Count: > 0 };
+    }
+
+    // The client gives local (or unspecified, which is UTC) times.
+    private static DateTimeOffset Utc(DateTime? time) => time is not { } t ? DateTimeOffset.MinValue
+        : new DateTimeOffset(t.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(t, DateTimeKind.Utc) : t.ToUniversalTime());
 
     public void Dispose() => _client.Dispose();
 }

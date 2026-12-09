@@ -39,6 +39,9 @@ public sealed class AuditTests : IAsyncDisposable
             ["Plugins:Path"] = Path.Combine(AppContext.BaseDirectory, "TestPlugins"),
             ["Assistant:AllowLoopback"] = "true",
 
+            // A destination, so the snapshot recipe takes one (in the temp data folder).
+            ["Snapshots:Destination"] = "snapshots",
+
             // SAML on, so its assertion consumer (mapped only then) is among the endpoints checked.
             ["Auth:Saml:IdpEntityId"] = FakeSamlIdp.EntityId,
             ["Auth:Saml:IdpSsoUrl"] = FakeSamlIdp.SsoUrl,

@@ -397,10 +397,11 @@ Scheduled, encrypted [metadata backups](/operations/backup). Read at startup.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `Snapshots:Enabled` | `false` | Take a snapshot every `Interval` (on the leader). Embedded store only: the server refuses to start with it on ClickHouse |
-| `Snapshots:Destination` | `snapshots` | A folder (relative to `Storage:DataPath`, or absolute), or `s3://bucket/prefix`, reached with the `Storage:Archive` connection settings (`ServiceUrl`, `Region`, `ForcePathStyle`, `AccessKeyId`, `SecretAccessKey`). In the tiered storage bucket, its prefix and `Storage:Archive:Prefix` must not overlap |
-| `Snapshots:Interval` | `1.00:00:00` | Time between snapshots, from `00:01:00` to `30.00:00:00`; the first is due an interval after the newest in the destination |
-| `Snapshots:Retain` | `7` | Snapshots kept, newest first, after each snapshot; files no kept snapshot needs are deleted |
+| `Snapshots:Enabled` | `false` | Take a snapshot every `Interval`. Embedded store only: the server refuses to start with it on ClickHouse, or without a `Destination` |
+| `Snapshots:Destination` | — | Where snapshots go; none are taken until it is set. A folder (relative to `Storage:DataPath`, or absolute; best on another volume), never the data folder itself or its `segments`, `snapshot-tmp` or `snapshot-restore` folders, or `s3://bucket/prefix`, reached with the `Storage:Archive` connection settings (`ServiceUrl`, `Region`, `ForcePathStyle`, `AccessKeyId`, `SecretAccessKey`). In the tiered storage bucket, its prefix and `Storage:Archive:Prefix` must not overlap |
+| `Snapshots:Interval` | `1.00:00:00` | Time between snapshots, from `00:01:00` to `30.00:00:00`; the first is due an interval after this server's newest scheduled snapshot in the destination |
+| `Snapshots:Retain` | `7` | This server's scheduled snapshots kept, newest first, after each snapshot, and apart from them as many taken on request; files no snapshot in the destination needs are deleted |
+| `Snapshots:VerifyPercent` | `10` | Share (0 to 100) of the reused bytes each snapshot downloads and checks against their SHA-256, those checked longest ago first; a damaged file is copied again |
 | `Snapshots:MaxAge` | `00:00:00` | Also delete snapshots older than this (never the one just taken); `00:00:00` keeps them by count only |
 
 ## Plugins

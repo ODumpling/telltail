@@ -593,7 +593,18 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    private string FullPath(string relativePath) => Path.GetFullPath(relativePath, _dataPath);
+    /// <summary>How paths in the data folder compare: without case on Windows.</summary>
+    public static readonly StringComparison PathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    /// <summary>The full path of a file the catalog names, which must be inside the data folder.</summary>
+    /// <exception cref="InvalidDataException">It isn't (a damaged or crafted catalog): never read or deleted.</exception>
+    private string FullPath(string relativePath)
+    {
+        var path = Path.GetFullPath(relativePath, _dataPath);
+        return path.StartsWith(_dataPath + Path.DirectorySeparatorChar, PathComparison)
+            ? path
+            : throw new InvalidDataException($"The catalog names a file outside the data folder ({relativePath}).");
+    }
 
     private static string Literal(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
 

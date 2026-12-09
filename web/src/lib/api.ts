@@ -1719,11 +1719,17 @@ export type SnapshotRun = {
   warning: string | null
 }
 
-/** A complete snapshot; `bytes` is what a restore downloads, `copiedFiles` what it didn't share with earlier ones. */
+/**
+ * A complete snapshot; `bytes` is what a restore downloads, `copiedFiles` what it didn't share with earlier ones.
+ * `scheduled`: taken by the schedule (retention keeps scheduled and on-request ones apart); `own`: taken by this server's
+ * store (retention here deletes only those).
+ */
 export type EventSnapshot = {
   id: string
   createdAt: string
   serverVersion: string | null
+  scheduled: boolean
+  own: boolean
   segments: number
   hotRows: number
   files: number
@@ -1734,14 +1740,17 @@ export type EventSnapshot = {
 }
 
 /**
- * `supported` is false on ClickHouse (nothing else is set then). `snapshots`: complete ones in the destination,
+ * `supported` is false on ClickHouse (nothing else is set then); `configured` false without a destination
+ * (`Snapshots:Destination`). `currentId`: the snapshot being taken now. `snapshots`: complete ones in the destination,
  * newest first; `snapshotsError`: why it couldn't be listed; `unreadable`: manifests that couldn't be read.
  */
 export type SnapshotStatus = {
   supported: boolean
+  configured: boolean
   destination: string | null
   schedule: SnapshotSchedule
   running: boolean
+  currentId: string | null
   lastRun: SnapshotRun | null
   lastSuccessAt: string | null
   nextRunAt: string | null
@@ -1757,9 +1766,12 @@ export const snapshotStatusQuery = queryOptions({
   refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
 })
 
-/** Starts a snapshot in the background. A refusal (one is already running, or ClickHouse) is an {@link ApiError}. */
-export async function createSnapshot(): Promise<void> {
-  await send('POST', '/api/admin/snapshots')
+/**
+ * Starts a snapshot in the background; its `id` is followed in the status (`currentId`, then `lastRun`). A refusal (one is
+ * already running, no destination, ClickHouse) is an {@link ApiError}.
+ */
+export async function createSnapshot(): Promise<{ id: string; destination: string }> {
+  return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string }
 }
 
 /** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */

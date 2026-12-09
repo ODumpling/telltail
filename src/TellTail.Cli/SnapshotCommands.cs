@@ -30,24 +30,27 @@ public static class SnapshotCommands
             using var api = CliContext.Resolve(host, global, parse).Api();
             var started = await api.SendJsonAsync(HttpMethod.Post, SnapshotPath, null, cancellationToken);
             var destination = started?.GetProperty("destination").GetString();
-            await host.Error.WriteLineAsync($"Taking a snapshot to {TerminalText.Escape(destination)}.");
+            var id = started?.GetProperty("id").GetString();
+            await host.Error.WriteLineAsync($"Taking snapshot {TerminalText.Escape(id)} to {TerminalText.Escape(destination)}.");
             if (!parse.GetValue(wait))
             {
                 return ExitCodes.Ok;
             }
 
+            // Follows the run it started: while the server says it is taking it, then its result (the embedded store
+            // runs on one server, so the status comes from the one taking it).
             while (true)
             {
                 await Task.Delay(PollInterval, cancellationToken);
                 var status = await api.GetJsonAsync(SnapshotPath, cancellationToken);
-                if (status.GetProperty("running").GetBoolean())
+                if (status.TryGetProperty("currentId", out var current) && current.ValueKind == JsonValueKind.String && current.GetString() == id)
                 {
                     continue;
                 }
 
-                if (!status.TryGetProperty("lastRun", out var last) || last.ValueKind != JsonValueKind.Object)
+                if (!status.TryGetProperty("lastRun", out var last) || last.ValueKind != JsonValueKind.Object || last.GetProperty("id").GetString() != id)
                 {
-                    throw new CliException(ExitCodes.Error, "The snapshot ended without a result; see the server's log.");
+                    throw new CliException(ExitCodes.Error, $"The server no longer knows snapshot {TerminalText.Escape(id)} (did it restart?); see its log.");
                 }
 
                 if (!last.GetProperty("succeeded").GetBoolean())
@@ -88,8 +91,16 @@ public static class SnapshotCommands
                 return ExitCodes.Ok;
             }
 
+            if (!status.GetProperty("configured").GetBoolean())
+            {
+                await host.Out.WriteLineAsync(
+                    "Snapshots: no destination is set. Set Snapshots:Destination in the server's configuration (a folder, best on another volume "
+                    + "than the data folder, or s3://bucket/prefix) and restart it.");
+                return ExitCodes.Ok;
+            }
+
             var schedule = status.GetProperty("schedule");
-            var destination = status.GetProperty("destination").GetString();
+            var destination = TerminalText.Escape(status.GetProperty("destination").GetString());
             await host.Out.WriteLineAsync(schedule.GetProperty("enabled").GetBoolean()
                 ? $"Scheduled snapshots: every {TimeSpan.FromSeconds(schedule.GetProperty("intervalSeconds").GetInt32()).ToString("c", CultureInfo.InvariantCulture)}, " +
                   $"keeping {Number(schedule.GetProperty("retain").GetInt32())}, to {destination}"
@@ -121,10 +132,11 @@ public static class SnapshotCommands
             if (snapshots.Count > 0)
             {
                 await host.Out.WriteLineAsync();
-                Table.Write(host.Out, ["ID", "TAKEN", "SEGMENTS", "FILES", "BYTES", "COPIED BYTES"], snapshots.Select(s => (IReadOnlyList<string>)
+                Table.Write(host.Out, ["ID", "TAKEN", "KIND", "SEGMENTS", "FILES", "BYTES", "COPIED BYTES"], snapshots.Select(s => (IReadOnlyList<string>)
                 [
                     s.GetProperty("id").GetString()!,
                     ApiClient.Format(s.GetProperty("createdAt").GetDateTimeOffset()),
+                    (s.GetProperty("scheduled").GetBoolean() ? "scheduled" : "on request") + (s.GetProperty("own").GetBoolean() ? "" : ", other store"),
                     Number(s.GetProperty("segments").GetInt64()),
                     Number(s.GetProperty("files").GetInt32()),
                     Number(s.GetProperty("bytes").GetInt64()),

@@ -175,8 +175,8 @@ See [Event data snapshots](/operations/snapshots). Embedded store only; restorin
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/snapshots` | Admin | `{ supported, destination, schedule: { enabled, intervalSeconds, retain, maxAgeSeconds }, running, lastRun: { at, succeeded, scheduled, id, files, copiedFiles, copiedBytes, snapshotsDeleted, error, warning }, lastSuccessAt, nextRunAt, snapshots: [{ id, createdAt, serverVersion, segments, hotRows, files, bytes, copiedFiles, copiedBytes, missingFiles }], unreadable, snapshotsError }`, snapshots newest first (`running` and `lastRun` are the answering node's; `supported` is false on ClickHouse) |
-| `POST` | `/api/admin/snapshots` | Admin | Take a snapshot now, in the background → `202` `{ running, destination }`; `409` with `code` `busy` while one is being taken, `not_embedded` on ClickHouse |
+| `GET` | `/api/admin/snapshots` | Admin | `{ supported, configured, destination, schedule: { enabled, intervalSeconds, retain, maxAgeSeconds }, running, currentId, lastRun: { at, succeeded, scheduled, id, files, copiedFiles, copiedBytes, snapshotsDeleted, error, warning }, lastSuccessAt, nextRunAt, snapshots: [{ id, createdAt, scheduled, own, serverVersion, segments, hotRows, files, bytes, copiedFiles, copiedBytes, missingFiles }], unreadable, snapshotsError }`, snapshots newest first (`own`: taken by this server's store; listed at most a minute before), `destination` null until `Snapshots:Destination` is set (`configured` false); `supported` is false on ClickHouse |
+| `POST` | `/api/admin/snapshots` | Admin | Take a snapshot now, in the background → `202` `{ running, destination, id }` (the id shows as `currentId`, then as `lastRun.id`); `409` with `code` `busy` while one is being taken, `not_configured` without `Snapshots:Destination`, `not_embedded` on ClickHouse |
 
 ## Storage migration
 

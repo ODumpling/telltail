@@ -42,7 +42,7 @@ public sealed class SnapshotCliTests : IDisposable
 
         var created = await RunAsync(server, ["admin", "snapshot", "create", "--wait"]);
         Assert.Equal(0, created.Code);
-        Assert.Contains($"Taking a snapshot to {_destination}.", created.Error, StringComparison.Ordinal);
+        Assert.Matches($@"^Taking snapshot \S+ to {System.Text.RegularExpressions.Regex.Escape(_destination)}\.", created.Error);
         Assert.Matches(@"^Took snapshot \S+: \d+ files, \d+ copied \(\d+ bytes\); deleted 0 older snapshots\.", created.Out);
 
         var status = await RunAsync(server, ["admin", "snapshot", "status"]);

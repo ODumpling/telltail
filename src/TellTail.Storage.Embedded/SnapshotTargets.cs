@@ -11,8 +11,11 @@ public interface ISnapshotTarget
     /// <summary>Where it is, for people (a folder's path, or <c>s3://bucket/prefix</c>); never holds credentials.</summary>
     string Location { get; }
 
-    /// <summary>Every object whose key starts with <paramref name="prefix"/>, with its size.</summary>
+    /// <summary>Every object whose key starts with <paramref name="prefix"/>, with its size, last-written time and entity tag.</summary>
     Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken);
+
+    /// <summary>Bytes free where it stores objects, or <c>null</c> when that isn't known (object storage).</summary>
+    long? AvailableBytes { get; }
 
     /// <summary>
     /// Stores the file at <paramref name="localPath"/> as <paramref name="key"/>, replacing any object there; a reader
@@ -42,6 +45,30 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
 
     public string Location => _root;
 
+    /// <summary>Bytes free on the folder's volume (tests swap it); <c>null</c> when that can't be told (some network shares).</summary>
+    public Func<string, long?> FreeSpace { get; init; } = FreeSpaceOf;
+
+    public long? AvailableBytes => FreeSpace(_root);
+
+    /// <summary>Bytes free on the volume <paramref name="path"/> (a folder, which may not exist yet) is on, or <c>null</c>.</summary>
+    public static long? FreeSpaceOf(string path)
+    {
+        try
+        {
+            var folder = Path.GetFullPath(path);
+            while (!Directory.Exists(folder) && Path.GetDirectoryName(folder) is { } parent)
+            {
+                folder = parent;
+            }
+
+            return new DriveInfo(folder).AvailableFreeSpace;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     public Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken)
     {
         // Prefixes here end at a folder ("manifests/") or are a key's start within one: list the folder they name.
@@ -61,7 +88,8 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
             {
                 try
                 {
-                    objects.Add(new ArchiveObject(key, new FileInfo(file).Length));
+                    var info = new FileInfo(file);
+                    objects.Add(new ArchiveObject(key, info.Length, info.LastWriteTimeUtc));
                 }
                 catch (FileNotFoundException)
                 {
@@ -89,6 +117,9 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
             }
 
             File.Move(temporary, path, overwrite: true);
+
+            // The rename too: a manifest is written only once the files it names are durable.
+            DurableFolder.Flush(Path.GetDirectoryName(path)!);
         }
         catch
         {
@@ -202,6 +233,8 @@ public sealed class ObjectStorageSnapshotTarget(ISegmentArchive client, string b
     private readonly string _prefix = DuckDbEventStore.NormalizePrefix(prefix);
 
     public string Location => $"s3://{bucket}/{_prefix}";
+
+    public long? AvailableBytes => null;
 
     public async Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken) =>
         [.. (await client.ListAsync(_prefix + prefix, cancellationToken)).Select(o => o with { Key = o.Key[_prefix.Length..] })];

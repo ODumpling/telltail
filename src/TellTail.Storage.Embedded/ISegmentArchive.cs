@@ -24,14 +24,21 @@ public interface ISegmentArchive
     Task DeleteAsync(string key, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Every object whose key starts with <paramref name="prefix"/>, with its size. Event data snapshots
-    /// (<see cref="EventSnapshots"/>) list their destination with it; the archive itself never lists.
+    /// Every object whose key starts with <paramref name="prefix"/>, with its size, when it was last written and its
+    /// entity tag. Event data snapshots (<see cref="EventSnapshots"/>) list their destination with it; the archive itself
+    /// never lists.
     /// </summary>
     Task<IReadOnlyList<ArchiveObject>> ListAsync(string prefix, CancellationToken cancellationToken);
+
+    /// <summary>Whether any object's key starts with <paramref name="prefix"/> (one small listing request).</summary>
+    Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken);
 }
 
-/// <summary>An object in object storage: its key and size in bytes.</summary>
-public sealed record ArchiveObject(string Key, long Size);
+/// <summary>
+/// An object in object storage (or a file in a snapshot folder): its key, size in bytes, when it was last written, and
+/// its entity tag when the service gives one (the body's MD5 in hex for a single-part upload; other forms contain a '-').
+/// </summary>
+public sealed record ArchiveObject(string Key, long Size, DateTimeOffset LastModified, string? ETag = null);
 
 /// <summary>An archived segment couldn't be read or written (download, upload or check failed).</summary>
 public sealed class SegmentArchiveException(string message, Exception? inner = null) : IOException(message, inner);

@@ -17,9 +17,11 @@ const off: BackupStatus = {
 
 const noSnapshots: SnapshotStatus = {
   supported: true,
+  configured: true,
   destination: '/data/snapshots',
   schedule: { enabled: false, intervalSeconds: 86_400, retain: 7, maxAgeSeconds: 0 },
   running: false,
+  currentId: null,
   lastRun: null,
   lastSuccessAt: null,
   nextRunAt: null,
@@ -69,7 +71,7 @@ function stubBackup(
     if (url === '/api/admin/backup/restore' && method === 'POST') return handlers.restore?.() ?? Response.json(restored)
     if (url === '/api/admin/snapshots' && method === 'GET') return Response.json(handlers.snapshots?.() ?? noSnapshots)
     if (url === '/api/admin/snapshots' && method === 'POST')
-      return handlers.snapshot?.() ?? Response.json({ running: true, destination: '/data/snapshots' }, { status: 202 })
+      return handlers.snapshot?.() ?? Response.json({ running: true, destination: '/data/snapshots', id: '20261206-100000-000-abcdef' }, { status: 202 })
     return new Response(null, { status: 404 })
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -260,6 +262,8 @@ describe('Settings > Backup', () => {
           id: '20261206-000000-000-abcdef',
           createdAt: '2026-12-06T00:00:00Z',
           serverVersion: '1.2.3',
+          scheduled: true,
+          own: true,
           segments: 12,
           hotRows: 3456,
           files: 30,
@@ -273,21 +277,23 @@ describe('Settings > Backup', () => {
     const fetchMock = stubBackup(off, {
       snapshots: () => status,
       snapshot: () => {
-        status = { ...status, running: true }
-        return Response.json({ running: true, destination: '/data/snapshots' }, { status: 202 })
+        status = { ...status, running: true, currentId: '20261206-100000-000-abcdef' }
+        return Response.json({ running: true, destination: '/data/snapshots', id: '20261206-100000-000-abcdef' }, { status: 202 })
       },
     })
 
     renderApp('/settings/backup')
 
     const section = await screen.findByRole('region', { name: 'Event data snapshots' })
-    expect(await screen.findByText(/Every 1 day, keeping the newest 7\./)).toBeInTheDocument()
+    expect(await screen.findByText(/Every 1 day, keeping the newest 7 \(and as many taken on request\)\./)).toBeInTheDocument()
     expect(section).toHaveTextContent('/data/snapshots')
     expect(screen.getByRole('status')).toHaveTextContent('30 files, 4 copied (4.0 KB), 1 old ones deleted.')
     const table = screen.getByRole('table', { name: 'Event data snapshots' })
     expect(table).toHaveTextContent('20261206-000000-000-abcdef')
     expect(table).toHaveTextContent('3,456')
     expect(table).toHaveTextContent('3.0 MB')
+    expect(table).toHaveTextContent('Scheduled')
+    expect(table).not.toHaveTextContent('another server')
 
     await user.click(screen.getByRole('button', { name: 'Take a snapshot now' }))
 
@@ -330,6 +336,13 @@ describe('Settings > Backup', () => {
       'role',
       'alert',
     )
+  })
+
+  it('says how to set a destination before any snapshot is taken', async () => {
+    stubBackup(off, { snapshots: () => ({ ...noSnapshots, configured: false, destination: null }) })
+    renderApp('/settings/backup')
+    expect(await screen.findByText(/No destination is set/)).toHaveTextContent('Snapshots:Destination')
+    expect(screen.queryByRole('button', { name: 'Take a snapshot now' })).not.toBeInTheDocument()
   })
 
   it('points ClickHouse servers to ClickHouse’s own backups', async () => {

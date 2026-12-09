@@ -25,6 +25,12 @@ export function EventSnapshots() {
         <p className="text-sm text-muted-foreground">
           Snapshots are for the embedded store. This server stores events in ClickHouse: use ClickHouse’s own backups.
         </p>
+      ) : !data.configured ? (
+        <p className="text-sm text-muted-foreground">
+          No destination is set. Set <code className="font-mono">Snapshots:Destination</code> in the server’s configuration
+          to a folder (best on another volume than the data folder) or <code className="font-mono">s3://bucket/prefix</code>,
+          then restart it.
+        </p>
       ) : (
         <Snapshots status={data} />
       )}
@@ -56,7 +62,7 @@ function Snapshots({ status }: { status: SnapshotStatus }) {
         ones don’t have.{' '}
         {schedule.enabled ? (
           <>
-            Every {formatEvery(schedule.intervalSeconds)}, keeping {keep}.
+            Every {formatEvery(schedule.intervalSeconds)}, keeping {keep} (and as many taken on request).
             {status.nextRunAt ? ` Next: ${formatDateTime(status.nextRunAt)}.` : ''}
           </>
         ) : (
@@ -115,6 +121,7 @@ function Snapshots({ status }: { status: SnapshotStatus }) {
             <TableRow>
               <TableHead>Snapshot</TableHead>
               <TableHead>Taken</TableHead>
+              <TableHead>Kind</TableHead>
               <TableHead className="text-right">Segments</TableHead>
               <TableHead className="text-right">Recent rows</TableHead>
               <TableHead className="text-right">Size</TableHead>
@@ -126,6 +133,10 @@ function Snapshots({ status }: { status: SnapshotStatus }) {
               <TableRow key={snapshot.id}>
                 <TableCell className="font-mono">{snapshot.id}</TableCell>
                 <TableCell>{formatDateTime(snapshot.createdAt)}</TableCell>
+                <TableCell>
+                  {snapshot.scheduled ? 'Scheduled' : 'On request'}
+                  {snapshot.own ? '' : ', another server’s'}
+                </TableCell>
                 <TableCell className="text-right tabular-nums">{formatCount(snapshot.segments)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatCount(snapshot.hotRows)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatBytes(snapshot.bytes)}</TableCell>
