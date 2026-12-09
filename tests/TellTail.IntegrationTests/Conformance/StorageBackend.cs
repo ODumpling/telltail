@@ -340,21 +340,24 @@ public sealed class CompactedEmbeddedBackend : EmbeddedBackend
 }
 
 /// <summary>
-/// ClickHouse in one container per test class (Testcontainers, random host port); each server gets its own database.
+/// ClickHouse 25.8 in one container per test class (Testcontainers, random host port); each server gets its own database.
 /// Without Docker the tests are skipped, except in CI (<c>CI</c> set), where they fail.
 /// </summary>
-public sealed class ClickHouseBackend : StorageBackend
+public class ClickHouseBackend : StorageBackend
 {
     private const string Username = "telltail";
     private const string Password = "telltail-test";
 
     private ClickHouseContainer? _container;
 
+    /// <summary>The server's image.</summary>
+    protected virtual string Image => "clickhouse/clickhouse-server:25.8";
+
     public override async ValueTask InitializeAsync()
     {
         try
         {
-            _container = new ClickHouseBuilder("clickhouse/clickhouse-server:25.8")
+            _container = new ClickHouseBuilder(Image)
                 .WithUsername(Username)
                 .WithPassword(Password)
                 .Build();
@@ -444,4 +447,13 @@ public sealed class ArchivedEmbeddedBackend : EmbeddedBackend
                 s.AddSingleton<ISegmentArchive>(new FakeSegmentArchive());
                 services(s);
             });
+}
+
+/// <summary>
+/// A current ClickHouse release (26.11), where the old query analysis is gone (26.10) and a query can't turn the analyzer
+/// off (26.9): the conformance suite on it, since TellTail supports every release from 24.3 (#210).
+/// </summary>
+public sealed class CurrentClickHouseBackend : ClickHouseBackend
+{
+    protected override string Image => "clickhouse/clickhouse-server:26.11.1.2942";
 }

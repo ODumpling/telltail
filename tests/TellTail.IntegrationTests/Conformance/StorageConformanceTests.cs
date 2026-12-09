@@ -56,5 +56,8 @@ public sealed class ArchivedEmbeddedConformanceTests(ArchivedEmbeddedBackend bac
 /// <summary>ClickHouse (Testcontainers).</summary>
 public sealed class ClickHouseConformanceTests(ClickHouseBackend backend) : StorageConformanceTests<ClickHouseBackend>(backend);
 
+/// <summary>A current ClickHouse release (Testcontainers; see <see cref="CurrentClickHouseBackend"/>).</summary>
+public sealed class CurrentClickHouseConformanceTests(CurrentClickHouseBackend backend) : StorageConformanceTests<CurrentClickHouseBackend>(backend);
+
 /// <summary>Written embedded, then migrated to ClickHouse (Testcontainers).</summary>
 public sealed class MigratedConformanceTests(MigratedBackend backend) : StorageConformanceTests<MigratedBackend>(backend);

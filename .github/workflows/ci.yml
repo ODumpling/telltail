@@ -52,12 +52,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [clickhouse, migrated, embedded-a, embedded-b, other]
+        shard: [clickhouse, clickhouse-current, migrated, embedded-a, embedded-b, other]
     env:
-      # clickhouse and migrated each start their own ClickHouse containers. Each conformance class runs its tests one after
-      # another (one xUnit collection), so the six embedded ones are split over two shards to keep the longest chain short.
+      # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release) and migrated each start their
+      # own ClickHouse containers. Each conformance class runs its tests one after another (one xUnit collection), so the
+      # six embedded ones are split over two shards to keep the longest chain short.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests
+        clickhouse-current: CurrentClickHouseConformanceTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
