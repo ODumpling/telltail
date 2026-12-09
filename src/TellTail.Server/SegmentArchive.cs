@@ -218,13 +218,22 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
             // There is one (or another conditional write to it is in progress).
             return false;
         }
-        catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.NotImplemented or HttpStatusCode.BadRequest || ex.ErrorCode is "NotImplemented")
+        catch (AmazonS3Exception ex) when (RefusesConditions(ex))
         {
             // No check-then-write instead: two writers could both find nothing, and both write.
             throw new NotSupportedException(
                 $"The service refused a conditional write ({(int)ex.StatusCode} {ex.ErrorCode}: {ex.Message}).", ex);
         }
     }
+
+    /// <summary>
+    /// Whether the service refused the conditional write as such: 501 or a NotImplemented error, or a 400 about the
+    /// condition (If-None-Match). Any other 400 (a bucket policy requiring encryption, say) is that error, not this.
+    /// </summary>
+    internal static bool RefusesConditions(AmazonS3Exception ex) =>
+        ex.StatusCode == HttpStatusCode.NotImplemented
+        || ex.ErrorCode is "NotImplemented"
+        || (ex.StatusCode == HttpStatusCode.BadRequest && (ex.Message ?? "").Contains("If-None-Match", StringComparison.OrdinalIgnoreCase));
 
     private PutObjectRequest Put(string key, string localPath, byte[] md5) => new()
     {

@@ -6,11 +6,12 @@ namespace TellTail.Server;
 
 /// <summary>
 /// <c>TellTail.Server snapshot list|restore|verify|take-over [--from &lt;destination&gt;] [--snapshot &lt;id&gt;] [--repair]
-/// [--take-over]</c>: lists the event data snapshots in a destination (default <c>Snapshots:Destination</c>), restores one
+/// [--take-over] [--force]</c>: lists the event data snapshots in a destination (default <c>Snapshots:Destination</c>), restores one
 /// (default the newest) into the embedded store in <c>Storage:DataPath</c>, which must hold no event data, with the server
 /// stopped, checks a snapshot's files (every snapshot's by default) against their checksums without changing anything
 /// (<c>--repair</c> records the damaged ones for the server's next snapshot to copy again), or makes the store in
-/// <c>Storage:DataPath</c> the destination's owner (server stopped). Object storage is reached with the
+/// <c>Storage:DataPath</c> the destination's owner (server stopped; refused while the owner's server holds a fresh lease
+/// there, unless <c>--force</c>). Object storage is reached with the
 /// <c>Storage:Archive</c> connection settings.
 /// </summary>
 public static class SnapshotCommand
@@ -20,9 +21,9 @@ public static class SnapshotCommand
     public const string Usage =
         """
         Usage: telltail snapshot list [--from <folder or s3://bucket/prefix>]
-               telltail snapshot restore [--from <folder or s3://bucket/prefix>] [--snapshot <id>] [--take-over]
+               telltail snapshot restore [--from <folder or s3://bucket/prefix>] [--snapshot <id>] [--take-over [--force]]
                telltail snapshot verify [--from <folder or s3://bucket/prefix>] [--snapshot <id>] [--repair]
-               telltail snapshot take-over [--from <folder or s3://bucket/prefix>]
+               telltail snapshot take-over [--from <folder or s3://bucket/prefix>] [--force]
         """;
 
     public static bool Matches(string[] args) => args is ["snapshot", ..];
@@ -34,7 +35,7 @@ public static class SnapshotCommand
         string[] args, IConfiguration configuration, string contentRoot, TextWriter output, TextWriter error, CancellationToken cancellationToken,
         SnapshotBucketClient? buckets = null)
     {
-        if (!TryParse(args, out var what, out var from, out var id, out var flag, out var problem))
+        if (!TryParse(args, out var what, out var from, out var id, out var flag, out var force, out var problem))
         {
             await error.WriteLineAsync(problem);
             await error.WriteLineAsync(Usage);
@@ -72,8 +73,8 @@ public static class SnapshotCommand
             {
                 "list" => await ListAsync(target, output, error, cancellationToken),
                 "verify" => await VerifyAsync(target, id, flag, output, error, cancellationToken),
-                "take-over" => await TakeOverAsync(target, dataPath, output, error, cancellationToken),
-                _ => await RestoreAsync(target, id, flag, dataPath, storage.Archive, buckets, output, error, cancellationToken),
+                "take-over" => await TakeOverAsync(target, dataPath, force, output, error, cancellationToken),
+                _ => await RestoreAsync(target, id, flag, force, dataPath, storage.Archive, buckets, output, error, cancellationToken),
             };
         }
         finally
@@ -165,7 +166,7 @@ public static class SnapshotCommand
         if (result.Unknown.Count > 0)
         {
             await output.WriteLineAsync(
-                $"{result.Unknown.Count} file(s) under files/ or snapshots/ that no snapshot names and TellTail has no record of writing: retention never deletes them (delete them by hand if they aren't needed).");
+                $"{result.Unknown.Count} file(s) TellTail has no record of writing: under files/ or snapshots/ that no snapshot names, or journals under runs/ this destination's owner didn't write. Retention never deletes them (delete them by hand if they aren't needed).");
             foreach (var key in result.Unknown.Take(20))
             {
                 await output.WriteLineAsync("  " + key);
@@ -194,16 +195,18 @@ public static class SnapshotCommand
         return 1;
     }
 
-    private static async Task<int> TakeOverAsync(ISnapshotTarget target, string dataPath, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    private static async Task<int> TakeOverAsync(ISnapshotTarget target, string dataPath, bool force, TextWriter output, TextWriter error, CancellationToken cancellationToken)
     {
         try
         {
             using var store = DuckDbEventStore.Open(dataPath);
-            var previous = await EventSnapshots.TakeOverAsync(store, target, DateTimeOffset.UtcNow, Version, cancellationToken);
+            var previous = await EventSnapshots.TakeOverAsync(
+                store, target, new SnapshotTakeOverOptions { Now = DateTimeOffset.UtcNow, ServerVersion = Version, Force = force }, cancellationToken);
             await output.WriteLineAsync(
                 $"{target.Location} is now owned by this server's store ({store.SnapshotStoreId})"
-                + (previous is null ? "." : $", taken over from store {previous.StoreId}: its server can no longer take snapshots there, and stops within its current step if it is taking one.")
-                + " Its snapshots stay, and this server's retention treats them as its own, deleting no file for the first hour.");
+                + (previous is null ? "." : $", taken over from store {previous.StoreId}: its server can no longer take snapshots or apply retention there.")
+                + " Its snapshots stay, and this server's retention treats them as its own."
+                + (force ? " Forced: if that server was still writing there after all, it stops at its next step (one batch of writes or deletes at most)." : ""));
             return 0;
         }
         catch (DataFolderInUseException e)
@@ -219,7 +222,7 @@ public static class SnapshotCommand
     }
 
     private static async Task<int> RestoreAsync(
-        ISnapshotTarget target, string? id, bool takeOver, string dataPath, ArchiveOptions archive, SnapshotBucketClient buckets, TextWriter output, TextWriter error,
+        ISnapshotTarget target, string? id, bool takeOver, bool force, string dataPath, ArchiveOptions archive, SnapshotBucketClient buckets, TextWriter output, TextWriter error,
         CancellationToken cancellationToken)
     {
         await output.WriteLineAsync($"Restoring {(id is null ? "the newest snapshot" : $"snapshot {id}")} from {target.Location} into {dataPath} ...");
@@ -236,7 +239,7 @@ public static class SnapshotCommand
             }
 
             await WarnAboutArchiveAsync(archive, buckets, error, cancellationToken);
-            if (takeOver && await TakeOverAsync(target, dataPath, output, error, cancellationToken) != 0)
+            if (takeOver && await TakeOverAsync(target, dataPath, force, output, error, cancellationToken) != 0)
             {
                 await error.WriteLineAsync("The snapshot is restored; take the destination over later with snapshot take-over.");
             }
@@ -310,11 +313,11 @@ public static class SnapshotCommand
         }
     }
 
-    private static bool TryParse(string[] args, out string what, out string? from, out string? id, out bool flag, out string problem)
+    private static bool TryParse(string[] args, out string what, out string? from, out string? id, out bool flag, out bool force, out string problem)
     {
         what = "";
         from = id = null;
-        flag = false;
+        flag = force = false;
         problem = "";
         if (args is not ["snapshot", var command, .. var rest] || command is not ("list" or "restore" or "verify" or "take-over"))
         {
@@ -337,10 +340,19 @@ public static class SnapshotCommand
                 case "--take-over" when command == "restore":
                     flag = true;
                     break;
+                case "--force" when command is "take-over" or "restore":
+                    force = true;
+                    break;
                 default:
                     problem = $"Unknown argument: {rest[i]}";
                     return false;
             }
+        }
+
+        if (force && what == "restore" && !flag)
+        {
+            problem = "--force goes with --take-over.";
+            return false;
         }
 
         return true;

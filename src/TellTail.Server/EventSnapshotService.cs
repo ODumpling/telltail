@@ -365,9 +365,14 @@ public sealed partial class EventSnapshotService(
             {
                 pruned = await EventSnapshots.PruneAsync(
                     store, target, new SnapshotRetention { Retain = settings.Retain, MaxAge = settings.MaxAge, Now = time.GetUtcNow(), Keep = manifest.Id }, cancellationToken);
+                if (pruned.Draining)
+                {
+                    warning = "Another server still holds a lease in the destination (it was taken over from it while it was writing there): retention deletes no files until that lease is released or stale.";
+                }
+
                 if (pruned.Unreadable > 0)
                 {
-                    warning = $"{pruned.Unreadable} manifest(s) in the destination can't be read, so only expired manifests were deleted, not their files.";
+                    warning = (warning is null ? "" : warning + " ") + $"{pruned.Unreadable} manifest(s) in the destination can't be read (see snapshot verify): until they are removed or repaired, retention deletes no segment files, only partly written files and the tables of deleted snapshots.";
                 }
 
                 if (manifest.UnrepairedFiles.Count > 0)

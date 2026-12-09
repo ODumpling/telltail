@@ -122,13 +122,14 @@ public sealed class S3SegmentArchiveTests : IDisposable
     }
 
     [Theory]
-    [InlineData(HttpStatusCode.NotImplemented, "NotImplemented")]
-    [InlineData(HttpStatusCode.BadRequest, "InvalidArgument")]
-    public async Task A_service_refusing_conditional_writes_is_reported_never_worked_around(HttpStatusCode status, string code)
+    [InlineData(HttpStatusCode.NotImplemented, "NotImplemented", "A header you provided implies functionality that is not implemented.")]
+    [InlineData(HttpStatusCode.BadRequest, "NotImplemented", "Not implemented.")]
+    [InlineData(HttpStatusCode.BadRequest, "InvalidArgument", "The If-None-Match header isn't supported.")]
+    public async Task A_service_refusing_conditional_writes_is_reported_never_worked_around(HttpStatusCode status, string code, string message)
     {
         var (path, bytes) = await FileOf(10);
         var (s3, fake) = FakeS3.Create();
-        fake.FailPut = put => put.IfNoneMatch == "*" ? new AmazonS3Exception("Not supported.") { StatusCode = status, ErrorCode = code } : null;
+        fake.FailPut = put => put.IfNoneMatch == "*" ? new AmazonS3Exception(message) { StatusCode = status, ErrorCode = code } : null;
         using var archive = new S3SegmentArchive(s3, "bucket");
 
         var error = await Assert.ThrowsAsync<NotSupportedException>(() => archive.UploadIfAbsentAsync("owner.json", path, MD5.HashData(bytes), Ct));
@@ -136,6 +137,24 @@ public sealed class S3SegmentArchiveTests : IDisposable
         Assert.Contains(code, error.Message, StringComparison.Ordinal);
         Assert.Empty(fake.Objects);
         Assert.Single(fake.Requests.OfType<PutObjectRequest>());
+    }
+
+    [Fact]
+    public async Task Another_bad_request_on_a_conditional_write_is_that_error_not_missing_support()
+    {
+        // A bucket policy refusing unencrypted writes, say: not about the condition.
+        var (path, bytes) = await FileOf(10);
+        var (s3, fake) = FakeS3.Create();
+        fake.FailPut = _ => new AmazonS3Exception("Server Side Encryption with KMS managed key requires HTTP header x-amz-server-side-encryption : aws:kms")
+        {
+            StatusCode = HttpStatusCode.BadRequest,
+            ErrorCode = "InvalidArgument",
+        };
+        using var archive = new S3SegmentArchive(s3, "bucket");
+
+        var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => archive.UploadIfAbsentAsync("owner.json", path, MD5.HashData(bytes), Ct));
+
+        Assert.Equal("InvalidArgument", error.ErrorCode);
     }
 
     [Theory]

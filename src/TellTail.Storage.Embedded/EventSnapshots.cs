@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -34,11 +35,16 @@ namespace TellTail.Storage.Embedded;
 /// damaged; the next snapshot checks them and copies them again. Verifying never deletes anything.</item>
 /// <item><c>runs/&lt;id&gt;.json</c> (<see cref="SnapshotJournal"/>): the keys a snapshot is about to write, written before
 /// it writes any (deleted once its manifest names them), and those of the snapshots retention expires, before it deletes
-/// their manifests.</item>
+/// their manifests. A snapshot never writes over an object no snapshot names that no journal records.</item>
+/// <item><c>leases/&lt;store id&gt;.json</c> (<see cref="SnapshotLease"/>): held by the owner while it changes anything there
+/// (a snapshot, retention), renewed every <see cref="LeaseRenewal"/>. A take-over is refused while another store's lease
+/// is fresh (renewed in the last <see cref="LeaseExpiry"/>) unless forced, and the new owner deletes no unnamed file
+/// while one is.</item>
 /// </list>
 /// Retention (<see cref="PruneAsync"/>) deletes only files a journal records that no snapshot names, so nothing TellTail
-/// didn't write. Before a manifest is written, and before each batch of deletes, the owner file is read again: a server
-/// whose destination was taken over meanwhile stops.
+/// didn't write. Before a manifest is written, and before each batch of writes or deletes, the owner file is read again,
+/// and the holder's own lease must have been renewed lately: a server whose destination was taken over meanwhile, or that
+/// couldn't renew its lease, stops.
 /// </summary>
 public static class EventSnapshots
 {
@@ -53,6 +59,7 @@ public static class EventSnapshots
     public const string TablesPrefix = "snapshots/";
     public const string RepairsPrefix = "repairs/";
     public const string RunsPrefix = "runs/";
+    public const string LeasesPrefix = "leases/";
 
     /// <summary>A snapshot's work folder in the data folder (exported tables, downloads), deleted when it ends.</summary>
     public const string WorkFolder = "snapshot-tmp";
@@ -72,12 +79,27 @@ public static class EventSnapshots
     /// </summary>
     public static readonly TimeSpan DefaultGrace = TimeSpan.FromHours(1);
 
+    /// <summary>How often the owner renews its lease while it changes anything in the destination.</summary>
+    public static readonly TimeSpan LeaseRenewal = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// A lease not renewed for this long is stale: its server is taken to be stopped. Its holder stops on its own after
+    /// half of it without a renewal (<see cref="LeaseHold"/>), so clocks may disagree by a few minutes.
+    /// </summary>
+    public static readonly TimeSpan LeaseExpiry = TimeSpan.FromMinutes(30);
+
+    /// <summary>The holder of a lease it couldn't renew for this long stops before its next write or batch of deletes.</summary>
+    public static readonly TimeSpan LeaseHold = TimeSpan.FromMinutes(15);
+
+    /// <summary>The highest snapshot sequence number a manifest may record (far beyond any real one).</summary>
+    public const long MaxSequence = 1L << 53;
+
     private const string ManifestExtension = ".json";
     private const string StampFormat = "yyyyMMdd-HHmmss-fff";
     private const int Parallelism = 4;
 
-    // Deletes between two reads of the owner file (a take-over stops retention within this many).
-    private const int DeleteBatch = 100;
+    // Writes or deletes between two reads of the owner file (a take-over stops a server within this many).
+    private const int FenceEvery = 100;
 
     // A manifest is a few hundred bytes a file; one larger than this isn't one of ours. Owner files and repair reports are small.
     private const long MaxManifestBytes = 256L * 1024 * 1024;
@@ -131,11 +153,14 @@ public static class EventSnapshots
             try
             {
                 // Before anything is written (or cleaned up): a destination this store doesn't own is left as it is.
-                var (owner, _) = await ClaimAsync(store, target, options.Now, options.ServerVersion, takeOver: false, work, cancellationToken);
+                var (claimed, _, probed) = await ClaimAsync(store, target, options.Now, options.ServerVersion, takeOver: false, work, cancellationToken);
+                await using var lease = await Lease.AcquireAsync(target, claimed, "taking snapshot " + id, options.Clock, work, cancellationToken);
+                lease.Owner = await EnsureProbedAsync(target, lease.Owner, probed, lease.FenceAsync, work, cancellationToken);
                 var created = new ConcurrentStack<string>();
                 var manifestKey = ManifestsPrefix + id + ManifestExtension;
                 var journalKey = RunsPrefix + id + ManifestExtension;
-                var journaled = false;
+                var journalWritten = false;
+                var published = false;
                 try
                 {
                     // Read before the view is taken: files listed then were copied by complete snapshots.
@@ -144,8 +169,10 @@ public static class EventSnapshots
                     var stored = (await target.ListAsync(FilesPrefix, cancellationToken)).ToDictionary(o => o.Key, StringComparer.Ordinal);
                     var known = KnownFiles(valid, stored);
                     var named = valid.SelectMany(s => s.Files).Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
+                    var referenced = listing.Snapshots.SelectMany(Keys).ToHashSet(StringComparer.Ordinal);
+                    var journals = await ReadJournalsAsync(target, lease.Owner, cancellationToken);
                     var (reported, reports) = await ReadRepairsAsync(target, named, cancellationToken);
-                    var sequence = listing.Snapshots.Select(s => s.Sequence).DefaultIfEmpty().Max() + 1;
+                    var sequence = NextSequence(listing);
 
                     using var view = await store.OpenSnapshotAsync(Path.Combine(work, "tables"), cancellationToken);
                     var missing = view.Files.Where(f => f is { Sidecar: true, Bytes: < 0 }).Select(f => f.Path).Order(StringComparer.Ordinal).ToList();
@@ -167,21 +194,47 @@ public static class EventSnapshots
                     verify.UnionWith(copy.Select(f => f.Path).Where(p => reported.Contains(p) && known.ContainsKey(p)));
                     var unrepaired = reported.Except(copy.Select(f => f.Path), StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
 
-                    // Every key it may write, recorded before it writes any: retention deletes only what TellTail wrote.
+                    // Never over an object no snapshot names that no journal records (a foreign file in a destination taken
+                    // over): recorded in this run's journal, retention would then delete it.
                     var tableKeys = view.Tables.Select(t => TableKey(id, t.Kind, t.Table)).ToList();
+                    var existing = stored.Keys
+                        .Concat((await target.ListAsync($"{TablesPrefix}{id}/", cancellationToken)).Select(o => o.Key))
+                        .Concat((await target.ListAsync(manifestKey, cancellationToken)).Select(o => o.Key))
+                        .ToHashSet(StringComparer.Ordinal);
+                    var writes = copy.Where(f => !known.ContainsKey(f.Path)).Select(f => FilesPrefix + f.Path).Concat(tableKeys).Append(manifestKey);
+                    if (writes.FirstOrDefault(k => existing.Contains(k) && !referenced.Contains(k) && !journals.Keys.Contains(k)) is { } foreign)
+                    {
+                        throw new SnapshotException(
+                            SnapshotError.NotOwner,
+                            $"{target.Location} holds {foreign}, which no snapshot names and TellTail has no record of writing: the snapshot won't write over it. "
+                            + "Move it out of the destination (snapshot verify lists such files), then take the snapshot again.");
+                    }
+
+                    // Every key it may write, recorded before it writes any: retention deletes only what TellTail wrote.
+                    await lease.FenceAsync(cancellationToken);
                     await WriteJournalAsync(
                         target,
                         journalKey,
                         new SnapshotJournal(id, options.Now, store.SnapshotStoreId, [.. copy.Where(f => !known.ContainsKey(f.Path) || verify.Contains(f.Path)).Select(f => FilesPrefix + f.Path), .. tableKeys, manifestKey]),
                         work,
                         cancellationToken);
-                    journaled = true;
+                    journalWritten = true;
 
                     var files = new ConcurrentDictionary<string, SnapshotFile>(StringComparer.Ordinal);
                     var repaired = new ConcurrentBag<string>();
                     var copiedFiles = 0;
                     var copiedBytes = 0L;
                     var verified = 0;
+                    var puts = 0;
+                    async Task BeforePutAsync(CancellationToken token)
+                    {
+                        // Stops within a batch once taken over, or once its lease couldn't be renewed.
+                        lease.ThrowIfLost();
+                        if (Interlocked.Increment(ref puts) % FenceEvery == 0)
+                        {
+                            await lease.FenceAsync(token);
+                        }
+                    }
                     await Parallel.ForEachAsync(
                         copy,
                         new ParallelOptions { MaxDegreeOfParallelism = Parallelism, CancellationToken = cancellationToken },
@@ -237,6 +290,7 @@ public static class EventSnapshots
                                     created.Push(key);
                                 }
 
+                                await BeforePutAsync(token);
                                 var version = await target.PutAsync(key, source, md5, token);
                                 files[file.Path] = new SnapshotFile(file.Path, file.Bytes, sha, version, options.Now, sequence);
                                 Interlocked.Increment(ref copiedFiles);
@@ -259,6 +313,7 @@ public static class EventSnapshots
                         var size = new FileInfo(table.Path).Length;
                         var (sha, md5) = await HashAsync(table.Path, cancellationToken);
                         created.Push(key);
+                        await BeforePutAsync(cancellationToken);
                         await target.PutAsync(key, table.Path, md5, cancellationToken);
                         tables.Add(new SnapshotTable(table.Table, table.Kind, key, size, sha, table.Rows));
                     }
@@ -287,10 +342,25 @@ public static class EventSnapshots
 
                     // Last: until it exists the snapshot isn't listed. Never once the destination was taken over meanwhile.
                     var manifestPath = Path.Combine(work, "manifest.json");
-                    await File.WriteAllBytesAsync(manifestPath, JsonSerializer.SerializeToUtf8Bytes(manifest, Json), cancellationToken);
-                    await FenceAsync(target, owner, cancellationToken);
+                    var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, Json);
+                    await File.WriteAllBytesAsync(manifestPath, manifestBytes, cancellationToken);
+                    await lease.FenceAsync(cancellationToken);
                     created.Push(manifestKey);
-                    await target.PutAsync(manifestKey, manifestPath, null, cancellationToken);
+                    try
+                    {
+                        await target.PutAsync(manifestKey, manifestPath, null, cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        // The write may have gone through though its answer was lost: then the snapshot is published, and
+                        // nothing it names may be deleted.
+                        if (!await IsStoredAsync(target, manifestKey, manifestBytes))
+                        {
+                            ExceptionDispatchInfo.Throw(ex);
+                        }
+                    }
+
+                    published = true;
 
                     // Acted on: what they reported is checked (and copied again) or can't be. The manifest names what it wrote.
                     foreach (var report in reports)
@@ -301,9 +371,9 @@ public static class EventSnapshots
                     await TryDeleteAsync(target, journalKey);
                     return manifest;
                 }
-                catch
+                catch when (!published)
                 {
-                    if (await CleanUpAsync(target, owner, created, manifestKey) && journaled)
+                    if (await CleanUpAsync(target, lease, created, manifestKey) && journalWritten)
                     {
                         await TryDeleteAsync(target, journalKey);
                     }
@@ -322,15 +392,24 @@ public static class EventSnapshots
         }
     }
 
+    /// <inheritdoc cref="TakeOverAsync(DuckDbEventStore, ISnapshotTarget, SnapshotTakeOverOptions, CancellationToken)"/>
+    public static Task<SnapshotOwner?> TakeOverAsync(
+        DuckDbEventStore store, ISnapshotTarget target, DateTimeOffset now, string? serverVersion, CancellationToken cancellationToken) =>
+        TakeOverAsync(store, target, new SnapshotTakeOverOptions { Now = now, ServerVersion = serverVersion }, cancellationToken);
+
     /// <summary>
     /// Makes <paramref name="store"/> the owner of <paramref name="target"/> whoever owns it now (or if it holds other
-    /// things): for a server restored from the owner's snapshots, once that server is gone for good. Its snapshots stay,
-    /// and the new owner's retention treats them as its own, but deletes no file for <see cref="SnapshotRetention.Grace"/>
-    /// (while a server that hasn't noticed yet may still be finishing). Waits for a snapshot or retention in progress.
+    /// things), under a new generation: for a server restored from the owner's snapshots, once that server is gone for
+    /// good. Refused while another store's lease there is fresh (its server is taking a snapshot or applying retention, or
+    /// stopped less than <see cref="LeaseExpiry"/> after its last renewal), unless <see cref="SnapshotTakeOverOptions.Force"/>
+    /// (the operator's word that the server is stopped). The snapshots there stay, and the new owner's retention treats
+    /// them as its own. Waits for a snapshot or retention of this store in progress.
     /// </summary>
     /// <returns>The owner before, or <c>null</c> (none, or this store already).</returns>
+    /// <exception cref="SnapshotException">Another store's lease is fresh (<see cref="SnapshotError.InUse"/>), or the
+    /// destination doesn't honor conditional writes (<see cref="SnapshotError.Unsupported"/>).</exception>
     public static async Task<SnapshotOwner?> TakeOverAsync(
-        DuckDbEventStore store, ISnapshotTarget target, DateTimeOffset now, string? serverVersion, CancellationToken cancellationToken)
+        DuckDbEventStore store, ISnapshotTarget target, SnapshotTakeOverOptions options, CancellationToken cancellationToken)
     {
         await store.SnapshotLock.WaitAsync(cancellationToken);
         try
@@ -340,7 +419,29 @@ public static class EventSnapshots
             Directory.CreateDirectory(work);
             try
             {
-                return (await ClaimAsync(store, target, now, serverVersion, takeOver: true, work, cancellationToken)).Previous;
+                SnapshotOwner? current;
+                try
+                {
+                    current = await ReadOwnerAsync(target, cancellationToken);
+                }
+                catch (SnapshotException)
+                {
+                    current = null;
+                }
+
+                if (current?.StoreId == store.SnapshotStoreId)
+                {
+                    return null;
+                }
+
+                if (!options.Force && (await OtherLeasesAsync(target, store.SnapshotStoreId, options.Clock, cancellationToken)).Fresh is [var held, ..])
+                {
+                    throw InUse(target, held, options.Clock);
+                }
+
+                var (owner, previous, probed) = await ClaimAsync(store, target, options.Now, options.ServerVersion, takeOver: true, work, cancellationToken);
+                await EnsureProbedAsync(target, owner, probed, token => FenceAsync(target, owner, token), work, cancellationToken);
+                return previous;
             }
             finally
             {
@@ -407,22 +508,25 @@ public static class EventSnapshots
             }
         }
 
-        // Newest first by sequence (each snapshot numbers itself after those before it), so a clock set back doesn't reorder them.
+        // Newest first by sequence (each snapshot numbers itself after those before it), so a clock set back doesn't reorder
+        // them; one recording an impossible sequence last.
         return new SnapshotListing(
-            [.. snapshots.OrderByDescending(s => s.Sequence).ThenByDescending(s => s.CreatedAt).ThenByDescending(s => s.Id, StringComparer.Ordinal)], unreadable);
+            [.. snapshots.OrderByDescending(s => IsPossibleSequence(s.Sequence) ? s.Sequence : -1).ThenByDescending(s => s.CreatedAt).ThenByDescending(s => s.Id, StringComparer.Ordinal)],
+            unreadable);
     }
 
     /// <summary>
     /// Retention in <paramref name="target"/>, which <paramref name="store"/> must own (one at a time a store, never while
-    /// it takes a snapshot): of the scheduled snapshots, and apart from them of those taken on request, keeps the newest
-    /// <see cref="SnapshotRetention.Retain"/> (and with a maximum age, none older), always <see cref="SnapshotRetention.Keep"/>;
-    /// records the keys of the others in a journal (<c>runs/</c>), then deletes their manifests (so they're no longer
-    /// listed). Then, unless a manifest can't be read (its files may be among them), deletes the files and exported tables
-    /// that no snapshot names, that a journal records TellTail writing (what expired snapshots, and failed or interrupted
-    /// ones, left), and that are older than <see cref="SnapshotRetention.Grace"/>, with partly written metadata files.
-    /// Nothing else in the destination is ever deleted, and no file within the grace period after a take-over (an old
-    /// server may be finishing). The owner file is read again before each batch of deletes: once another store owns the
-    /// destination, this stops.
+    /// it takes a snapshot), under its lease: of the scheduled snapshots, and apart from them of those taken on request,
+    /// keeps the newest <see cref="SnapshotRetention.Retain"/> (and with a maximum age, none older), always
+    /// <see cref="SnapshotRetention.Keep"/>; records the keys of the others in a journal (<c>runs/</c>), then deletes their
+    /// manifests (so they're no longer listed). Then deletes the files and exported tables that no snapshot names, that a
+    /// journal records TellTail writing (what expired snapshots, and failed or interrupted ones, left), and that are older
+    /// than <see cref="SnapshotRetention.Grace"/>, with partly written metadata files and other stores' stale leases. While a
+    /// manifest can't be read (its files may be among them), of those only partly written files and the tables of snapshots
+    /// with no manifest at all. Nothing else in the destination is ever deleted, and none of it while another store's lease
+    /// is fresh (a server whose destination was taken over may be finishing a step). The owner file is read again before
+    /// each batch of deletes: once another store owns the destination, this stops.
     /// </summary>
     /// <exception cref="SnapshotException">The destination isn't this store's, or stopped being so (<see cref="SnapshotError.NotOwner"/>).</exception>
     public static async Task<SnapshotPruneResult> PruneAsync(
@@ -432,7 +536,11 @@ public static class EventSnapshots
         var work = Path.Combine(store.DataPath, WorkFolder);
         try
         {
+            DeleteFolder(work);
+            Directory.CreateDirectory(work);
             var owner = await RequireOwnerAsync(store, target, cancellationToken);
+            await using var lease = await Lease.AcquireAsync(target, owner, "applying retention", retention.Clock, work, cancellationToken);
+            lease.Owner = await EnsureProbedAsync(target, lease.Owner, probed: false, lease.FenceAsync, work, cancellationToken);
             var listing = await ListAsync(target, cancellationToken);
             var expired = new List<SnapshotManifest>();
             foreach (var kind in listing.Snapshots.GroupBy(s => s.Scheduled))
@@ -456,9 +564,7 @@ public static class EventSnapshots
             if (expired.Count > 0)
             {
                 // Their files keep a record of who wrote them once the manifests are gone (and this pass may be interrupted).
-                DeleteFolder(work);
-                Directory.CreateDirectory(work);
-                await FenceAsync(target, owner, cancellationToken);
+                await lease.FenceAsync(cancellationToken);
                 var id = NewId(retention.Now);
                 await WriteJournalAsync(
                     target,
@@ -466,39 +572,45 @@ public static class EventSnapshots
                     new SnapshotJournal(id, retention.Now, store.SnapshotStoreId, [.. expired.SelectMany(Keys).Where(k => !referenced.Contains(k)).Distinct(StringComparer.Ordinal)]),
                     work,
                     cancellationToken);
-                await DeleteFencedAsync(target, owner, [.. expired.Select(s => ManifestsPrefix + s.Id + ManifestExtension)], cancellationToken);
+                await DeleteFencedAsync(target, lease, [.. expired.Select(s => ManifestsPrefix + s.Id + ManifestExtension)], cancellationToken);
             }
 
-            var filesDeleted = 0;
-            var draining = false;
+            // A server whose destination was taken over (forced) may still be in a step: nothing unnamed is deleted until
+            // its lease is released or stale.
+            var leases = await OtherLeasesAsync(target, store.SnapshotStoreId, retention.Clock, cancellationToken);
+            if (leases.Fresh.Count > 0)
+            {
+                return new SnapshotPruneResult(expired.Count, 0, listing.Unreadable.Count, Draining: true);
+            }
+
+            var clock = retention.Clock.GetUtcNow();
+            var journals = await ReadJournalsAsync(target, lease.Owner, cancellationToken);
+            var present = new List<ArchiveObject>();
+            foreach (var prefix in new[] { OwnerKey, FilesPrefix, TablesPrefix, ManifestsPrefix, RepairsPrefix, RunsPrefix, LeasesPrefix })
+            {
+                present.AddRange(await target.ListAsync(prefix, cancellationToken));
+            }
+
+            // With a manifest that can't be read, what it names can't be told: only what no manifest can name (partly
+            // written files, and the tables of snapshots with no manifest at all).
+            var manifests = present.Select(o => o.Key).Where(IsManifestKey).ToHashSet(StringComparer.Ordinal);
+            var orphans = present.Where(o => IsDeletable(o.Key, journals.Keys) && !referenced.Contains(o.Key)
+                && (listing.Unreadable.Count == 0 || Unpartial(o.Key) != o.Key || (TableSnapshotId(o.Key) is { } table && !manifests.Contains(ManifestsPrefix + table + ManifestExtension))))
+                .ToList();
+            var due = orphans.Where(o => clock - o.LastModified >= retention.Grace).Select(o => o.Key).Concat(leases.Stale).ToList();
+            await DeleteFencedAsync(target, lease, due, cancellationToken);
+            var filesDeleted = due.Count - leases.Stale.Count;
+
+            // A journal is done with once nothing it records is left unnamed: its files are deleted or named again.
+            var deleted = due.ToHashSet(StringComparer.Ordinal);
+            var left = orphans.Where(o => !deleted.Contains(o.Key)).Select(o => Unpartial(o.Key)).ToHashSet(StringComparer.Ordinal);
             if (listing.Unreadable.Count == 0)
             {
-                var clock = retention.Clock.GetUtcNow();
-                var ownerFile = (await target.ListAsync(OwnerKey, cancellationToken)).FirstOrDefault(o => o.Key == OwnerKey);
-                draining = owner.PreviousStoreId is not null && ownerFile is not null && clock - ownerFile.LastModified < retention.Grace;
-                if (!draining)
-                {
-                    var (journaled, journals) = await ReadJournalsAsync(target, cancellationToken);
-                    var present = new List<ArchiveObject>();
-                    foreach (var prefix in new[] { OwnerKey, FilesPrefix, TablesPrefix, ManifestsPrefix, RepairsPrefix, RunsPrefix })
-                    {
-                        present.AddRange(await target.ListAsync(prefix, cancellationToken));
-                    }
-
-                    var orphans = present.Where(o => IsDeletable(o.Key, journaled) && !referenced.Contains(o.Key)).ToList();
-                    var due = orphans.Where(o => clock - o.LastModified >= retention.Grace).Select(o => o.Key).ToList();
-                    await DeleteFencedAsync(target, owner, due, cancellationToken);
-                    filesDeleted = due.Count;
-
-                    // A journal is done with once nothing it records is left unnamed: its files are deleted or named again.
-                    var deleted = due.ToHashSet(StringComparer.Ordinal);
-                    var left = orphans.Where(o => !deleted.Contains(o.Key)).Select(o => Unpartial(o.Key)).ToHashSet(StringComparer.Ordinal);
-                    var done = journals.Where(j => !j.Keys.Any(left.Contains)).Select(j => j.Key).ToList();
-                    await DeleteFencedAsync(target, owner, done, cancellationToken);
-                }
+                var done = journals.Journals.Where(j => !j.Keys.Any(left.Contains)).Select(j => j.Key).ToList();
+                await DeleteFencedAsync(target, lease, done, cancellationToken);
             }
 
-            return new SnapshotPruneResult(expired.Count, filesDeleted, listing.Unreadable.Count, draining);
+            return new SnapshotPruneResult(expired.Count, filesDeleted, listing.Unreadable.Count);
         }
         finally
         {
@@ -588,11 +700,23 @@ public static class EventSnapshots
             }
         }
 
-        // Files no snapshot names that TellTail has no record of writing: retention never deletes them.
+        // Files no snapshot names that TellTail has no record of writing (retention never deletes them), and journals that
+        // aren't the owner's (ignored).
         var named = listing.Snapshots.SelectMany(Keys).ToHashSet(StringComparer.Ordinal);
-        var (journaled, _) = await ReadJournalsAsync(target, cancellationToken);
+        SnapshotOwner? owner;
+        try
+        {
+            owner = await ReadOwnerAsync(target, cancellationToken);
+        }
+        catch (SnapshotException)
+        {
+            owner = null;
+        }
+
+        var journals = await ReadJournalsAsync(target, owner, cancellationToken);
         var unknown = (await target.ListAsync(FilesPrefix, cancellationToken)).Concat(await target.ListAsync(TablesPrefix, cancellationToken))
-            .Select(o => o.Key).Where(k => !named.Contains(Unpartial(k)) && !journaled.Contains(Unpartial(k))).Order(StringComparer.Ordinal).ToList();
+            .Select(o => o.Key).Where(k => !named.Contains(Unpartial(k)) && !journals.Keys.Contains(Unpartial(k)))
+            .Concat(journals.Ignored).Order(StringComparer.Ordinal).ToList();
 
         return new SnapshotVerifyResult(
             snapshots.Count, expected.Count, [.. damaged.Order(StringComparer.Ordinal)], [.. unrestorable.Keys.Order(StringComparer.Ordinal)], conflicts, invalid,
@@ -659,16 +783,116 @@ public static class EventSnapshots
 
         Validate(manifest);
 
-        // Before the store is opened: opening it deletes files it doesn't know of, which through a link could be anywhere.
-        if (FirstLink(dataPath) is { } link)
+        // Before the store is opened: it is created new, so opening it writes nothing that was there and deletes nothing.
+        CheckRestoreFolder(Path.GetFullPath(dataPath));
+        var state = new RestoreState();
+        try
         {
-            throw new SnapshotException(
-                SnapshotError.UnsafePath,
-                $"The data folder {dataPath} holds a link ({link}: a symbolic link, junction or mounted folder): restore into a data folder with none. "
-                + "Once restored, with the server stopped, move its segments folder where you want it and link it there.");
+            return await RestoreIntoAsync(source, dataPath, manifest, progress, options, state, cancellationToken);
         }
+        finally
+        {
+            // A restore that failed leaves no store behind: the folder can be restored into again.
+            if (state.Opened && !state.Committed)
+            {
+                foreach (var file in StoreFiles)
+                {
+                    TryDelete(Path.Combine(dataPath, file));
+                }
+            }
+        }
+    }
 
+    // What opening the store creates (DuckDB's database and write-ahead log): a restore needs a data folder without them.
+    private static readonly string[] StoreFiles = [DuckDbEventStore.FileName, DuckDbEventStore.FileName + ".wal"];
+
+    /// <summary>
+    /// Refuses a data folder a restore can't safely open a new store in: one holding the store's database or write-ahead
+    /// log (which may be a hard link to another file), or a file in its segments folder (opening the store would delete
+    /// it), or a link where the restore or the store's open write (the segments and work folders, the store's files).
+    /// Nothing else in the folder is looked at; the data folder itself may be a link.
+    /// </summary>
+    private static void CheckRestoreFolder(string dataPath)
+    {
+        try
+        {
+            foreach (var name in StoreFiles)
+            {
+                if (AttributesOf(Path.Combine(dataPath, name)) is not null)
+                {
+                    throw new SnapshotException(
+                        SnapshotError.NotEmpty,
+                        $"The data folder {dataPath} already holds an event store ({name}): a snapshot restores only into a data folder where the server hasn't stored event data. "
+                        + $"Restore into a new data folder; or, if the store there holds no event data you need, stop the server and remove {DuckDbEventStore.FileName}, {DuckDbEventStore.FileName}.wal and the {DuckDbEventStore.SegmentsFolder} folder first.");
+                }
+            }
+
+            foreach (var name in new[] { DuckDbEventStore.SegmentsFolder, RestoreFolder, WorkFolder, DuckDbEventStore.LockFileName, DuckDbEventStore.StoreIdFile })
+            {
+                if (AttributesOf(Path.Combine(dataPath, name)) is { } attributes && (attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw LinkRefused(dataPath, Path.Combine(dataPath, name));
+                }
+            }
+
+            var segments = new DirectoryInfo(Path.Combine(dataPath, DuckDbEventStore.SegmentsFolder));
+            if (!segments.Exists)
+            {
+                return;
+            }
+
+            foreach (var entry in segments.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, RecurseSubdirectories = true }))
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw LinkRefused(dataPath, entry.FullName);
+                }
+
+                if (entry is FileInfo)
+                {
+                    throw new SnapshotException(
+                        SnapshotError.NotEmpty,
+                        $"The data folder {dataPath} holds files in its {DuckDbEventStore.SegmentsFolder} folder ({entry.FullName}): restore into a data folder with none (an empty {DuckDbEventStore.SegmentsFolder} folder is fine).");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new SnapshotException(SnapshotError.UnsafePath, $"The data folder {dataPath} can't be checked before restoring into it: {ex.Message}", ex);
+        }
+    }
+
+    private static FileAttributes? AttributesOf(string path)
+    {
+        try
+        {
+            return File.GetAttributes(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static SnapshotException LinkRefused(string dataPath, string link) => new(
+        SnapshotError.UnsafePath,
+        $"The data folder {dataPath} holds a link where a restore writes ({link}: a symbolic link, junction or mounted folder): restore into a data folder with none there. "
+        + $"Once restored, with the server stopped, move its {DuckDbEventStore.SegmentsFolder} folder where you want it and link it there.");
+
+    /// <summary>Whether a restore opened (so created) the store, and committed its catalog: from then on, its files and store are the store's.</summary>
+    private sealed class RestoreState
+    {
+        public bool Opened { get; set; }
+
+        public bool Committed { get; set; }
+    }
+
+    private static async Task<SnapshotManifest> RestoreIntoAsync(
+        ISnapshotTarget source, string dataPath, SnapshotManifest manifest, IProgress<string>? progress, SnapshotRestoreOptions options, RestoreState state,
+        CancellationToken cancellationToken)
+    {
         using var store = DuckDbEventStore.Open(dataPath);
+        state.Opened = true;
         await store.SnapshotLock.WaitAsync(cancellationToken);
         try
         {
@@ -740,7 +964,7 @@ public static class EventSnapshots
                         manifest.Files.Select(f => f.Path).ToHashSet(StringComparer.Ordinal),
                         manifest.MissingFiles.ToHashSet(StringComparer.Ordinal),
                         cancellationToken);
-                    committed = true;
+                    committed = state.Committed = true;
                 }
                 catch (DuckDBException ex)
                 {
@@ -840,13 +1064,16 @@ public static class EventSnapshots
     /// <summary>
     /// Makes <paramref name="store"/> the destination's owner: when it has none and is empty (or <paramref name="takeOver"/>,
     /// whatever it holds and whoever owns it), under a new generation. The owner file is written only if there is none (a
-    /// conditional write, which the destination must honor: a second one is written to check it is refused), or over it
-    /// for a take-over, then read back.
+    /// conditional write), or over it for a take-over; then the same conditional write is made again, which the destination
+    /// must refuse (or it ignores conditions, and two servers could each think they own it), and the file is read back.
     /// </summary>
-    /// <returns>The owner now (this store, the generation the fences compare), and the one before unless it was this store.</returns>
+    /// <returns>
+    /// The owner now (this store, the generation the fences compare), the one before unless it was this store, and whether
+    /// the destination was just checked to refuse a second conditional write (<see cref="EnsureProbedAsync"/> records it).
+    /// </returns>
     /// <exception cref="SnapshotException">Another store owns it, it isn't empty (<see cref="SnapshotError.NotOwner"/>), or it
     /// doesn't honor conditional writes (<see cref="SnapshotError.Unsupported"/>).</exception>
-    private static async Task<(SnapshotOwner Current, SnapshotOwner? Previous)> ClaimAsync(
+    private static async Task<(SnapshotOwner Current, SnapshotOwner? Previous, bool Probed)> ClaimAsync(
         DuckDbEventStore store, ISnapshotTarget target, DateTimeOffset now, string? serverVersion, bool takeOver, string work, CancellationToken cancellationToken)
     {
         var storeId = store.SnapshotStoreId;
@@ -862,7 +1089,7 @@ public static class EventSnapshots
 
         if (owner is not null && owner.StoreId == storeId)
         {
-            return (owner, null);
+            return (owner, null, false);
         }
 
         if (!takeOver)
@@ -896,29 +1123,88 @@ public static class EventSnapshots
         {
             await target.PutAsync(OwnerKey, path, null, cancellationToken);
         }
-        else if (await PutIfAbsentAsync(target, path, cancellationToken))
+        else if (!await PutIfAbsentAsync(target, path, cancellationToken))
         {
-            // Written. A service that ignores the condition would have let another server's write through too: the same
-            // write again must be refused, or neither can be told from the other.
-            if (await PutIfAbsentAsync(target, path, cancellationToken))
-            {
-                await TryDeleteAsync(target, OwnerKey);
-                throw new SnapshotException(
-                    SnapshotError.Unsupported,
-                    $"{target.Location} accepted a conditional write (If-None-Match: *) over an object already there: the storage service ignores conditional writes, "
-                    + "which snapshots need so that one server owns a destination. Use a service that supports them (AWS S3 and most S3-compatible services do), or a folder.");
-            }
+            // Another server's claim came first.
+            return (await ReadOwnerAsync(target, cancellationToken)) is { } first ? throw NotOwned(target, first) : throw NotWritten(target);
         }
 
+        // Written: the same write again must be refused, or another server's could have gone over this one unseen.
+        await ProbeAsync(target, claim, path, cancellationToken);
         var after = await ReadOwnerAsync(target, cancellationToken);
         if (after is null || after.StoreId != storeId || after.Generation != claim.Generation)
         {
-            throw after is null
-                ? new SnapshotException(SnapshotError.NotOwner, $"{target.Location}/{OwnerKey} couldn't be written.")
-                : NotOwned(target, after);
+            throw after is null ? NotWritten(target) : NotOwned(target, after);
         }
 
-        return (claim, owner);
+        return (claim, owner, true);
+    }
+
+    private static SnapshotException NotWritten(ISnapshotTarget target) => new(SnapshotError.NotOwner, $"{target.Location}/{OwnerKey} couldn't be written.");
+
+    /// <summary>
+    /// Writes the owner file at <paramref name="path"/> again, conditionally: refused (as it must be, the file being there)
+    /// unless the destination ignores conditions. Then the owner file is deleted if it is still <paramref name="owner"/>'s
+    /// (never another claim's), and the destination refused.
+    /// </summary>
+    private static async Task ProbeAsync(ISnapshotTarget target, SnapshotOwner owner, string path, CancellationToken cancellationToken)
+    {
+        if (!await PutIfAbsentAsync(target, path, cancellationToken))
+        {
+            return;
+        }
+
+        try
+        {
+            if (await ReadOwnerAsync(target, CancellationToken.None) is { } now && now.StoreId == owner.StoreId && now.Generation == owner.Generation)
+            {
+                await TryDeleteAsync(target, OwnerKey);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Left as it is: refused either way.
+        }
+
+        throw new SnapshotException(
+            SnapshotError.Unsupported,
+            $"{target.Location} accepted a conditional write (If-None-Match: *) over an object already there: the storage service ignores conditional writes, "
+            + "which snapshots need so that one server owns a destination. Use a service that supports them (AWS S3 and most S3-compatible services do), or a folder.");
+    }
+
+    /// <summary>
+    /// Records in the owner file that the destination refuses a second conditional write (<see cref="SnapshotOwner.Probed"/>),
+    /// checking it first unless <paramref name="probed"/> (just checked by the claim). Until it is recorded (a claim whose
+    /// check was interrupted), every snapshot and retention pass checks again.
+    /// </summary>
+    /// <returns>The owner, as recorded.</returns>
+    private static async Task<SnapshotOwner> EnsureProbedAsync(
+        ISnapshotTarget target, SnapshotOwner owner, bool probed, Func<CancellationToken, Task> fence, string work, CancellationToken cancellationToken)
+    {
+        if (owner.Probed)
+        {
+            return owner;
+        }
+
+        var path = Path.Combine(work, "owner-" + Guid.NewGuid().ToString("N") + ManifestExtension);
+        try
+        {
+            if (!probed)
+            {
+                await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(owner, Json), cancellationToken);
+                await ProbeAsync(target, owner, path, cancellationToken);
+            }
+
+            var recorded = owner with { Probed = true };
+            await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(recorded, Json), cancellationToken);
+            await fence(cancellationToken);
+            await target.PutAsync(OwnerKey, path, null, cancellationToken);
+            return recorded;
+        }
+        finally
+        {
+            TryDelete(path);
+        }
     }
 
     private static async Task<bool> PutIfAbsentAsync(ISnapshotTarget target, string path, CancellationToken cancellationToken)
@@ -965,17 +1251,204 @@ public static class EventSnapshots
         }
     }
 
-    /// <summary>Deletes <paramref name="keys"/> in batches, each after a fence (<see cref="FenceAsync"/>).</summary>
-    private static async Task DeleteFencedAsync(ISnapshotTarget target, SnapshotOwner owner, IReadOnlyList<string> keys, CancellationToken cancellationToken)
+    /// <summary>Deletes <paramref name="keys"/> in batches, each after a fence (<see cref="Lease.FenceAsync"/>).</summary>
+    private static async Task DeleteFencedAsync(ISnapshotTarget target, Lease lease, IReadOnlyList<string> keys, CancellationToken cancellationToken)
     {
         for (var i = 0; i < keys.Count; i++)
         {
-            if (i % DeleteBatch == 0)
+            if (i % FenceEvery == 0)
             {
-                await FenceAsync(target, owner, cancellationToken);
+                await lease.FenceAsync(cancellationToken);
             }
 
             await target.DeleteAsync(keys[i], cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Other stores' leases in the destination (by key): those renewed in the last <see cref="LeaseExpiry"/> (or in the
+    /// future, by a clock ahead of this one), and the stale ones TellTail wrote (retention deletes those).
+    /// </summary>
+    private static async Task<(List<SnapshotLease> Fresh, List<string> Stale)> OtherLeasesAsync(
+        ISnapshotTarget target, string storeId, TimeProvider clock, CancellationToken cancellationToken)
+    {
+        var fresh = new List<SnapshotLease>();
+        var stale = new List<string>();
+        var now = clock.GetUtcNow();
+        foreach (var entry in await target.ListAsync(LeasesPrefix, cancellationToken))
+        {
+            if (!IsMetadataKey(entry.Key, LeasesPrefix) || entry.Key == LeaseKey(storeId))
+            {
+                continue;
+            }
+
+            SnapshotLease? lease = null;
+            try
+            {
+                using var buffer = new MemoryStream();
+                await target.GetAsync(entry.Key, new LimitedStream(buffer, MaxSmallFileBytes), cancellationToken);
+                lease = JsonSerializer.Deserialize<SnapshotLease>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), Json);
+            }
+            catch (Exception ex) when (ex is JsonException or FileNotFoundException or InvalidDataException)
+            {
+                // Gone, or not one: judged by when it was written.
+            }
+
+            var renewed = lease is { StoreId.Length: > 0 } ? lease.HeartbeatAt : entry.LastModified;
+            if (now - renewed < LeaseExpiry)
+            {
+                fresh.Add(lease is { StoreId.Length: > 0 } ? lease : new SnapshotLease { StoreId = entry.Key[LeasesPrefix.Length..^ManifestExtension.Length], HeartbeatAt = renewed });
+            }
+            else if (lease is not null && entry.Key == LeaseKey(lease.StoreId))
+            {
+                stale.Add(entry.Key);
+            }
+        }
+
+        return (fresh, stale);
+    }
+
+    private static string LeaseKey(string storeId) => LeasesPrefix + storeId + ManifestExtension;
+
+    private static SnapshotException InUse(ISnapshotTarget target, SnapshotLease lease, TimeProvider clock)
+    {
+        var ago = (int)(clock.GetUtcNow() - lease.HeartbeatAt).TotalMinutes;
+        return new SnapshotException(
+            SnapshotError.InUse,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{target.Location} is in use: the server of store {lease.StoreId}{(lease.Host is null ? "" : $" on {lease.Host}")} is {lease.Operation ?? "writing"} there (its lease was renewed at {lease.HeartbeatAt:u}, {ago} minute(s) ago). Stop that server first: once its lease is {LeaseExpiry.TotalMinutes} minutes old (at {lease.HeartbeatAt + LeaseExpiry:u}), the destination can be taken over. Only if that server is stopped for sure, take over now with --force."));
+    }
+
+    /// <summary>
+    /// A store's lease in a destination it owns (<c>leases/&lt;store id&gt;.json</c>, <see cref="SnapshotLease"/>), held while
+    /// it changes anything there: written when taken, renewed every <see cref="LeaseRenewal"/> (once the owner file shows the
+    /// destination still the store's), deleted when let go. <see cref="FenceAsync"/>, before each write that matters or
+    /// batch of deletes, stops the work once the destination was taken over, or once the lease couldn't be renewed for
+    /// <see cref="LeaseHold"/> (by this machine's monotonic clock): well before another server would take it to be stale.
+    /// </summary>
+    private sealed class Lease : IAsyncDisposable
+    {
+        private readonly ISnapshotTarget _target;
+        private readonly string _key;
+        private readonly string _operation;
+        private readonly TimeProvider _clock;
+        private readonly string _work;
+        private readonly DateTimeOffset _acquiredAt;
+        private readonly CancellationTokenSource _stop = new();
+        private long _renewed;
+        private volatile bool _lost;
+        private Task _renewing = Task.CompletedTask;
+
+        private Lease(ISnapshotTarget target, SnapshotOwner owner, string operation, TimeProvider clock, string work)
+        {
+            _target = target;
+            Owner = owner;
+            _key = LeaseKey(owner.StoreId);
+            _operation = operation;
+            _clock = clock;
+            _work = work;
+            _acquiredAt = clock.GetUtcNow();
+        }
+
+        /// <summary>The destination's owner (this store), as the fences compare it.</summary>
+        public SnapshotOwner Owner { get; set; }
+
+        public static async Task<Lease> AcquireAsync(
+            ISnapshotTarget target, SnapshotOwner owner, string operation, TimeProvider clock, string work, CancellationToken cancellationToken)
+        {
+            var lease = new Lease(target, owner, operation, clock, work);
+            await lease.WriteAsync(cancellationToken);
+            lease._renewing = lease.RenewAsync();
+            return lease;
+        }
+
+        /// <summary>Refuses (<see cref="SnapshotError.NotOwner"/>) once the destination was found taken over, or the lease couldn't be renewed lately.</summary>
+        public void ThrowIfLost()
+        {
+            if (_lost)
+            {
+                throw new SnapshotException(SnapshotError.NotOwner, $"{_target.Location} was taken over by another store while this server was writing there: it stopped.");
+            }
+
+            if (_clock.GetElapsedTime(Interlocked.Read(ref _renewed)) > LeaseHold)
+            {
+                throw new SnapshotException(
+                    SnapshotError.NotOwner,
+                    $"This server couldn't renew its lease in {_target.Location} for {LeaseHold.TotalMinutes} minutes, so it stopped: once a lease is stale, another server may take the destination over.");
+            }
+        }
+
+        /// <summary>
+        /// Refuses unless the lease is still held (<see cref="ThrowIfLost"/>) and the owner file still names this store and
+        /// generation (read again).
+        /// </summary>
+        public async Task FenceAsync(CancellationToken cancellationToken)
+        {
+            ThrowIfLost();
+            await EventSnapshots.FenceAsync(_target, Owner, cancellationToken);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync();
+            await _renewing;
+            _stop.Dispose();
+
+            // Its own key: let go even once taken over, so the new owner needn't wait for it to go stale.
+            await TryDeleteAsync(_target, _key);
+        }
+
+        private async Task WriteAsync(CancellationToken cancellationToken)
+        {
+            var started = _clock.GetTimestamp();
+            var path = Path.Combine(_work, "lease-" + Guid.NewGuid().ToString("N") + ManifestExtension);
+            try
+            {
+                var record = new SnapshotLease
+                {
+                    StoreId = Owner.StoreId,
+                    Generation = Owner.Generation,
+                    Operation = _operation,
+                    Host = Environment.MachineName,
+                    AcquiredAt = _acquiredAt,
+                    HeartbeatAt = _clock.GetUtcNow(),
+                };
+                await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(record, Json), cancellationToken);
+                await _target.PutAsync(_key, path, null, cancellationToken);
+                Interlocked.Exchange(ref _renewed, started);
+            }
+            finally
+            {
+                TryDelete(path);
+            }
+        }
+
+        private async Task RenewAsync()
+        {
+            while (true)
+            {
+                try
+                {
+                    await Task.Delay(LeaseRenewal, _clock, _stop.Token);
+                    var owner = await ReadOwnerAsync(_target, _stop.Token);
+                    if (owner is null || owner.StoreId != Owner.StoreId || owner.Generation != Owner.Generation)
+                    {
+                        _lost = true;
+                        return;
+                    }
+
+                    await WriteAsync(_stop.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Tried again at the next renewal; the work stops once it hasn't been renewed for LeaseHold.
+                }
+            }
         }
     }
 
@@ -1032,18 +1505,23 @@ public static class EventSnapshots
     }
 
     /// <summary>
-    /// The keys the journals under <c>runs/</c> record TellTail writing (or leaving, for expired snapshots), and each
-    /// readable journal. One that can't be read is left alone, and records nothing.
+    /// The journals under <c>runs/</c> (<see cref="SnapshotJournal"/>) the destination's owner, or the store it took over
+    /// from, wrote: the keys they record TellTail writing (or leaving, for expired snapshots), and each such journal. One
+    /// whose id isn't its key's, that another store wrote, or that can't be read is ignored (records nothing) and listed.
     /// </summary>
-    private static async Task<(HashSet<string> Keys, List<(string Key, IReadOnlyList<string> Keys)> Journals)> ReadJournalsAsync(
-        ISnapshotTarget target, CancellationToken cancellationToken)
+    private static async Task<JournalSet> ReadJournalsAsync(ISnapshotTarget target, SnapshotOwner? owner, CancellationToken cancellationToken)
     {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        var journals = new List<(string, IReadOnlyList<string>)>();
+        var set = new JournalSet(new HashSet<string>(StringComparer.Ordinal), [], []);
         foreach (var entry in await target.ListAsync(RunsPrefix, cancellationToken))
         {
+            if (Unpartial(entry.Key) != entry.Key)
+            {
+                continue;
+            }
+
             if (!IsMetadataKey(entry.Key, RunsPrefix) || entry.Size > MaxManifestBytes)
             {
+                set.Ignored.Add(entry.Key);
                 continue;
             }
 
@@ -1051,20 +1529,32 @@ public static class EventSnapshots
             {
                 using var buffer = new MemoryStream();
                 await target.GetAsync(entry.Key, new LimitedStream(buffer, MaxManifestBytes), cancellationToken);
-                if (JsonSerializer.Deserialize<SnapshotJournal>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), Json) is { Keys: { } recorded }
-                    && recorded.All(k => k is not null))
+                if (JsonSerializer.Deserialize<SnapshotJournal>(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), Json) is { Keys: { } recorded } journal
+                    && recorded.All(k => k is not null)
+                    && RunsPrefix + journal.Id + ManifestExtension == entry.Key
+                    && owner is not null && journal.StoreId is { } writer && (writer == owner.StoreId || writer == owner.PreviousStoreId))
                 {
-                    keys.UnionWith(recorded);
-                    journals.Add((entry.Key, recorded));
+                    set.Keys.UnionWith(recorded);
+                    set.Journals.Add((entry.Key, recorded));
+                    continue;
                 }
             }
-            catch (Exception ex) when (ex is JsonException or FileNotFoundException or InvalidDataException)
+            catch (Exception ex) when (ex is JsonException or InvalidDataException)
             {
             }
+            catch (FileNotFoundException)
+            {
+                continue;
+            }
+
+            set.Ignored.Add(entry.Key);
         }
 
-        return (keys, journals);
+        return set;
     }
+
+    /// <summary>What the owner's journals record (<see cref="ReadJournalsAsync"/>), and the keys under <c>runs/</c> ignored.</summary>
+    private sealed record JournalSet(HashSet<string> Keys, List<(string Key, IReadOnlyList<string> Keys)> Journals, List<string> Ignored);
 
     /// <summary>Refuses to publish a manifest naming a file the target no longer has (with that size).</summary>
     private static async Task CheckPresentAsync(ISnapshotTarget target, SnapshotManifest manifest, CancellationToken cancellationToken)
@@ -1084,45 +1574,57 @@ public static class EventSnapshots
     }
 
     /// <summary>
-    /// After a failed snapshot: deletes its manifest and tables, and the files it added that no manifest names, while this
-    /// store still owns the destination (taken over meanwhile, it leaves them to the new owner's retention). Best effort.
+    /// After a failed snapshot: deletes its manifest, then what it added that no manifest (read again) names, in batches
+    /// each after a fence, while this store still owns the destination (taken over meanwhile, it leaves them to the new
+    /// owner's retention). A manifest that couldn't be deleted is still listed, so nothing it names is. Best effort.
     /// </summary>
     /// <returns>Whether everything it added is deleted (or named by a snapshot): its journal is no longer needed.</returns>
-    private static async Task<bool> CleanUpAsync(ISnapshotTarget target, SnapshotOwner owner, IEnumerable<string> created, string manifestKey)
+    private static async Task<bool> CleanUpAsync(ISnapshotTarget target, Lease lease, IEnumerable<string> created, string manifestKey)
     {
         try
         {
-            await FenceAsync(target, owner, CancellationToken.None);
+            await lease.FenceAsync(CancellationToken.None);
+            var done = await TryDeleteAsync(target, manifestKey);
+            var listing = await ListAsync(target, CancellationToken.None);
+            if (listing.Unreadable.Count > 0)
+            {
+                // Can't tell what they name: nothing is deleted.
+                return false;
+            }
+
+            var referenced = listing.Snapshots.SelectMany(Keys).ToHashSet(StringComparer.Ordinal);
+            var keys = created.Where(k => k != manifestKey && !referenced.Contains(k)).Distinct(StringComparer.Ordinal).ToList();
+            for (var i = 0; i < keys.Count; i++)
+            {
+                if (i % FenceEvery == 0)
+                {
+                    await lease.FenceAsync(CancellationToken.None);
+                }
+
+                done &= await TryDeleteAsync(target, keys[i]);
+            }
+
+            return done;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return false;
         }
+    }
 
-        var done = await TryDeleteAsync(target, manifestKey);
-        HashSet<string>? referenced = null;
+    /// <summary>Whether <paramref name="key"/> holds exactly <paramref name="bytes"/> (<c>false</c> when that can't be told).</summary>
+    private static async Task<bool> IsStoredAsync(ISnapshotTarget target, string key, byte[] bytes)
+    {
         try
         {
-            var listing = await ListAsync(target, CancellationToken.None);
-            if (listing.Unreadable.Count == 0)
-            {
-                referenced = listing.Snapshots.SelectMany(Keys).ToHashSet(StringComparer.Ordinal);
-            }
+            using var buffer = new MemoryStream();
+            await target.GetAsync(key, new LimitedStream(buffer, bytes.Length), CancellationToken.None);
+            return buffer.GetBuffer().AsSpan(0, (int)buffer.Length).SequenceEqual(bytes);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Can't tell what other snapshots name: keep the files.
+            return false;
         }
-
-        foreach (var key in created.Where(k => k != manifestKey))
-        {
-            if (!key.StartsWith(FilesPrefix, StringComparison.Ordinal) || (referenced is not null && !referenced.Contains(key)))
-            {
-                done &= await TryDeleteAsync(target, key);
-            }
-        }
-
-        return done && referenced is not null;
     }
 
     private static async Task<bool> TryDeleteAsync(ISnapshotTarget target, string key)
@@ -1142,6 +1644,16 @@ public static class EventSnapshots
         manifest.Files.Select(f => FilesPrefix + f.Path).Concat(manifest.Tables.Select(t => t.Key));
 
     private static string TableKey(string id, SnapshotTableKind kind, string table) => $"{TablesPrefix}{id}/{kind.ToString().ToLowerInvariant()}/{table}.parquet";
+
+    /// <summary>The snapshot id of an exported table's key (<c>snapshots/&lt;id&gt;/…</c>), or <c>null</c>.</summary>
+    private static string? TableSnapshotId(string key) =>
+        key.StartsWith(TablesPrefix, StringComparison.Ordinal) && key.IndexOf('/', TablesPrefix.Length) is var slash and > 0 ? key[TablesPrefix.Length..slash] : null;
+
+    /// <summary>One more than the highest possible sequence the snapshots record (1 for the first).</summary>
+    private static long NextSequence(SnapshotListing listing) =>
+        checked(listing.Snapshots.Select(s => s.Sequence).Where(IsPossibleSequence).DefaultIfEmpty().Max() + 1);
+
+    private static bool IsPossibleSequence(long sequence) => sequence is >= 0 and <= MaxSequence;
 
     private static bool IsSafeId(string id) =>
         id.Length is > 0 and <= 128 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && !id.Contains("..", StringComparison.Ordinal);
@@ -1163,13 +1675,13 @@ public static class EventSnapshots
 
     /// <summary>
     /// Whether retention may delete <paramref name="key"/> once no snapshot names it: a segment file or exported table a
-    /// journal records TellTail writing (or a partly written one), or a partly written owner file, manifest, repair report or
-    /// journal. Nothing else, whatever its name.
+    /// journal records TellTail writing (or a partly written one), or a partly written owner file, manifest, repair report,
+    /// journal or lease. Nothing else, whatever its name.
     /// </summary>
     private static bool IsDeletable(string key, HashSet<string> journaled)
     {
         var name = Unpartial(key);
-        if (name != key && (name == OwnerKey || IsManifestKey(name) || IsMetadataKey(name, RepairsPrefix) || IsMetadataKey(name, RunsPrefix)))
+        if (name != key && (name == OwnerKey || IsManifestKey(name) || IsMetadataKey(name, RepairsPrefix) || IsMetadataKey(name, RunsPrefix) || IsMetadataKey(name, LeasesPrefix)))
         {
             return true;
         }
@@ -1296,6 +1808,11 @@ public static class EventSnapshots
             }
         }
 
+        if (!IsPossibleSequence(manifest.Sequence) || manifest.Files.Any(f => f.VerifiedIn < 0 || f.VerifiedIn > manifest.Sequence))
+        {
+            throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} records an impossible sequence number.");
+        }
+
         if (manifest.Tables.Any(t => t.Rows < 0) || manifest.Files.Any(f => f.Version is { Length: > 1024 }))
         {
             throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} records an impossible row count or version tag.");
@@ -1389,34 +1906,6 @@ public static class EventSnapshots
         }
 
         return (Convert.ToHexStringLower(sha.GetHashAndReset()), md5.GetHashAndReset());
-    }
-
-    /// <summary>The first link (symbolic link, junction, mount point) in <paramref name="folder"/>'s tree, not following any.</summary>
-    private static string? FirstLink(string folder)
-    {
-        if (!Directory.Exists(folder))
-        {
-            return null;
-        }
-
-        var pending = new Stack<DirectoryInfo>([new DirectoryInfo(folder)]);
-        while (pending.TryPop(out var current))
-        {
-            foreach (var entry in current.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false }))
-            {
-                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    return entry.FullName;
-                }
-
-                if (entry is DirectoryInfo child)
-                {
-                    pending.Push(child);
-                }
-            }
-        }
-
-        return null;
     }
 
     private static void DeleteFolder(string folder)
@@ -1578,6 +2067,25 @@ public sealed record SnapshotCreateOptions
 
     /// <summary>The share of reused files, longest unchecked first, downloaded and checked; 0 checks none.</summary>
     public int VerifyPercent { get; init; } = EventSnapshots.DefaultVerifyPercent;
+
+    /// <summary>The clock its lease is renewed and timed by.</summary>
+    public TimeProvider Clock { get; init; } = TimeProvider.System;
+}
+
+/// <summary>How to take a destination over (<see cref="EventSnapshots.TakeOverAsync(DuckDbEventStore, ISnapshotTarget, SnapshotTakeOverOptions, CancellationToken)"/>).</summary>
+public sealed record SnapshotTakeOverOptions
+{
+    /// <summary>When it is taken over (recorded in the owner file).</summary>
+    public required DateTimeOffset Now { get; init; }
+
+    /// <summary>The TellTail version taking it over.</summary>
+    public string? ServerVersion { get; init; }
+
+    /// <summary>Even while another store's lease is fresh: the operator's word that its server is stopped.</summary>
+    public bool Force { get; init; }
+
+    /// <summary>The clock leases are judged by.</summary>
+    public TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 
 /// <summary>Which snapshots retention keeps (<see cref="EventSnapshots.PruneAsync"/>).</summary>
@@ -1598,7 +2106,7 @@ public sealed record SnapshotRetention
     /// <summary>Files no snapshot names are deleted only once last written longer ago than this.</summary>
     public TimeSpan Grace { get; init; } = EventSnapshots.DefaultGrace;
 
-    /// <summary>The clock files' last-written times are compared with.</summary>
+    /// <summary>The clock files' last-written times and leases are judged by (and its own lease timed by).</summary>
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 
@@ -1649,6 +2157,32 @@ public sealed record SnapshotOwner
     public string? ServerVersion { get; init; }
 
     public string? PreviousStoreId { get; init; }
+
+    /// <summary>
+    /// The destination was checked to refuse a second conditional write after this claim (until then, each snapshot and
+    /// retention pass checks it).
+    /// </summary>
+    public bool Probed { get; init; }
+}
+
+/// <summary>
+/// A store's lease in a destination it owns (<c>leases/&lt;store id&gt;.json</c>): what it is doing there, on which host, and
+/// when it last renewed the lease (<see cref="EventSnapshots.LeaseRenewal"/>). Stale <see cref="EventSnapshots.LeaseExpiry"/>
+/// after that.
+/// </summary>
+public sealed record SnapshotLease
+{
+    public string StoreId { get; init; } = "";
+
+    public string? Generation { get; init; }
+
+    public string? Operation { get; init; }
+
+    public string? Host { get; init; }
+
+    public DateTimeOffset AcquiredAt { get; init; }
+
+    public DateTimeOffset HeartbeatAt { get; init; }
 }
 
 /// <summary>Segment files a check found damaged (<c>repairs/&lt;id&gt;.json</c>): the next snapshot checks them and copies them again.</summary>
@@ -1780,6 +2314,9 @@ public enum SnapshotError
 
     /// <summary>The destination's storage service doesn't honor conditional writes.</summary>
     Unsupported,
+
+    /// <summary>Another store's server holds a fresh lease in the destination (it may be writing there).</summary>
+    InUse,
 }
 
 public sealed class SnapshotException(SnapshotError error, string message, Exception? inner = null) : Exception(message, inner)

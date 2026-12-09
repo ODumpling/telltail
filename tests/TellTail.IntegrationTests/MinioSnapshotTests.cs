@@ -9,31 +9,38 @@ using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
-/// <summary>An S3-compatible service (MinIO), one per class. Skipped (per test) without Docker.</summary>
+/// <summary>
+/// An S3-compatible service (MinIO, which honors conditional writes), one per class. Without Docker the tests are skipped,
+/// except in CI (<c>CI=true</c>), where they fail: a green run there means they ran against the real service.
+/// </summary>
 public sealed class MinioFixture : IAsyncLifetime
 {
     private const string User = "telltail";
     private const string Password = "telltail-test-secret";
     private const ushort Port = 9000;
 
+    // The upstream images are no longer published on Docker Hub; this is MinIO RELEASE.2025-07-23, frozen.
+    private const string Image = "bitnamilegacy/minio:2025.7.23-debian-12-r5";
+
     private IContainer? _minio;
+    private DockerUnavailableException? _unavailable;
 
     public async ValueTask InitializeAsync()
     {
         try
         {
-            _minio = new ContainerBuilder("minio/minio:RELEASE.2025-04-22T22-12-26Z")
+            _minio = new ContainerBuilder(Image)
                 .WithEnvironment("MINIO_ROOT_USER", User)
                 .WithEnvironment("MINIO_ROOT_PASSWORD", Password)
-                .WithCommand("server", "/data")
                 .WithPortBinding(Port, assignRandomHostPort: true)
                 .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(Port).ForPath("/minio/health/ready")))
                 .Build();
             await _minio.StartAsync();
         }
-        catch (DockerUnavailableException)
+        catch (DockerUnavailableException ex)
         {
             _minio = null;
+            _unavailable = ex;
         }
     }
 
@@ -42,6 +49,11 @@ public sealed class MinioFixture : IAsyncLifetime
     {
         if (_minio is null)
         {
+            if (string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase))
+            {
+                Assert.Fail($"Docker is not available in CI, so the object storage tests can't run: {_unavailable?.Message}");
+            }
+
             Assert.Skip("Docker is not available.");
         }
 
@@ -109,12 +121,18 @@ public sealed class MinioSnapshotTests(MinioFixture minio) : IClassFixture<Minio
     {
         var options = await minio.NewBucketAsync(Ct);
         using var archive = new S3SegmentArchive(options);
-        var path = Path.Combine(_folder, "owner.json");
-        await File.WriteAllTextAsync(path, "{}", Ct);
-        var md5 = MD5.HashData(await File.ReadAllBytesAsync(path, Ct));
+        var first = Path.Combine(_folder, "first.json");
+        var second = Path.Combine(_folder, "second.json");
+        await File.WriteAllTextAsync(first, "{\"writer\":\"first\"}", Ct);
+        await File.WriteAllTextAsync(second, "{\"writer\":\"second\"}", Ct);
 
-        Assert.True(await archive.UploadIfAbsentAsync("owner.json", path, md5, Ct));
-        Assert.False(await archive.UploadIfAbsentAsync("owner.json", path, md5, Ct));
+        Assert.True(await archive.UploadIfAbsentAsync("owner.json", first, MD5.HashData(await File.ReadAllBytesAsync(first, Ct)), Ct));
+        Assert.False(await archive.UploadIfAbsentAsync("owner.json", second, MD5.HashData(await File.ReadAllBytesAsync(second, Ct)), Ct));
+
+        // The first write stands.
+        using var back = new MemoryStream();
+        await archive.DownloadAsync("owner.json", back, Ct);
+        Assert.Equal(await File.ReadAllBytesAsync(first, Ct), back.ToArray());
     }
 
     [Fact]
@@ -134,6 +152,10 @@ public sealed class MinioSnapshotTests(MinioFixture minio) : IClassFixture<Minio
             await EventSnapshots.CreateAsync(store, target, now, "test", Ct);
             var second = await EventSnapshots.CreateAsync(store, target, now.AddMinutes(1), "test", Ct);
             Assert.Equal(0, second.CopiedFiles);
+
+            // The second conditional write of the owner file was refused, as it must be: recorded.
+            Assert.True((await EventSnapshots.ReadOwnerAsync(target, Ct))!.Probed);
+            Assert.Empty(await target.ListAsync(EventSnapshots.LeasesPrefix, Ct));
         }
 
         using (var other = DuckDbEventStore.Open(Path.Combine(_folder, "other")))

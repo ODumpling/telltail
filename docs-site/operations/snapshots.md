@@ -90,6 +90,7 @@ for object storage:
   manifests/<id>.json                                 written last: a snapshot exists once its manifest does
   repairs/<id>.json                                   damaged files snapshot verify --repair found, for the next snapshot
   runs/<id>.json                                      what a snapshot is writing, or retention leaving (see below)
+  leases/<store id>.json                              held by the owner while it writes or deletes there (see below)
 ```
 
 - **A folder**, as an absolute path: a mounted volume, a network share. Put it on **another volume** than the data
@@ -120,8 +121,10 @@ Each store has an id (kept in `snapshot-store-id` in its data folder; a store re
 The first snapshot into a destination claims it, writing that id to `telltail-snapshots.json` only if there is none: in
 a folder with a rename that doesn't replace, in object storage with a conditional write (`If-None-Match: *`), so of two
 servers claiming one at once, one wins. The storage service must support conditional writes (AWS S3 and most
-S3-compatible services do): one that refuses them, or ignores them (a second conditional write of the owner file, made to
-check, goes through), is refused with an error saying so (`Unsupported`), and nothing is taken there. From then on only
+S3-compatible services do): one that refuses them (501, or a 400 about `If-None-Match`), or ignores them (a second
+conditional write of the owner file, made to check, goes through), is refused with an error saying so (`Unsupported`),
+and nothing is taken there. That check is recorded in the owner file once it passes; until then (a check interrupted by
+a dropped connection, say) every snapshot and retention pass makes it again. From then on only
 that store's server takes snapshots there, applies retention there or acts on repair reports there; another server's
 snapshot fails, naming the owner, and changes nothing. A destination that isn't empty and has no owner file (a folder or
 prefix used for something else) is refused too; what a volume or console puts in an empty one doesn't count
@@ -142,13 +145,33 @@ there: its retention keeps and deletes them as its own. Take over only once the 
 elsewhere): otherwise give the new server a destination of its own. A copy of a data folder keeps its store's id: don't
 run the original and the copy against one destination.
 
-Should the old server still be running, it stops: it reads the owner file again before it writes a snapshot's manifest
-and before each batch of 100 deletes (retention, or cleaning up after a failed snapshot), and stops (`NotOwner`) once
-another store owns the destination. So it never publishes a snapshot there afterwards, and deletes at most the rest of
-one batch it had already started: files of snapshots it was expiring, which the new owner might have just reused. For
-that window, and for files an old server's snapshot was still uploading, the new owner's retention deletes no file for
-the first hour after a take-over (its grace period), and every snapshot checks the files it names
-are there before it is written; stop the old server first and there is no window at all.
+#### Leases
+
+While the owner changes anything in the destination (a snapshot, a retention pass), it holds a **lease** there,
+`leases/<store id>.json`: which store, on which host, doing what, renewed every 5 minutes and deleted when it's done. A
+lease not renewed for 30 minutes is **stale**: its server is taken to be stopped. A take-over is refused (`InUse`,
+naming the server, what it's doing and when its lease was last renewed) while another store's lease is fresh: stop that
+server, and once its lease is let go (it is when the server stops cleanly) or stale, take over. If the old server is
+stopped for sure but its lease isn't stale yet (it crashed, or its host is gone), `--force` takes over at once:
+
+```sh
+/opt/telltail/TellTail.Server snapshot take-over --force [--from <destination>]
+```
+
+**`--force` is your word that the old server is stopped.** Should it still be running after all, it stops at its next
+step, before it publishes anything: it reads the owner file again before it writes a snapshot's journal and manifest,
+every 100 file writes, and before each batch of 100 deletes (retention, or cleaning up after a failed snapshot), and stops
+(`NotOwner`) once another store owns the destination. It also stops on its own once it couldn't renew its lease for 15
+minutes (half the time it takes to go stale, so clocks may disagree by a few minutes), before another server could take
+the destination over without `--force`. While another store's lease is fresh, the new owner's retention deletes no file
+no snapshot names (the run shows a warning), and files written in the last hour never.
+
+What remains, by design rather than chance: a server paused longer than its lease lasts (a suspended VM, a stopped
+process resumed), or one still running when `--force` was used, finishes the **one step it was in** when it resumes, at
+most one file write or one batch of up to 100 deletes, before its next check stops it. Such a batch can only hold files no
+snapshot it could read named, which the new owner may have just reused; the next snapshot checks every file it names is
+there before it is published, and a missing one makes it fail and copy it again. Stop the old server before taking over
+(without `--force`) and there is no window at all.
 
 ### What retention deletes
 
@@ -156,9 +179,16 @@ Nothing in a destination is deleted unless TellTail has a record of writing it. 
 writes a **journal** (`runs/<id>.json`) listing every key it may write, and deletes it once its manifest names them (or
 it has cleaned up after failing); before retention deletes expired snapshots' manifests, it journals their files. So a
 crash at any point leaves files a journal records, and a later retention pass deletes those no snapshot names, once
-older than an hour, with the journal. A file nothing records (one copied in by hand, an import, another tool's) is never
-deleted, whatever its name, even after a take-over of a destination that held other things; `snapshot verify` lists
-those under `files/` and `snapshots/`.
+older than an hour, with the journal. Only journals the owner (or the store it took over from) wrote count, under their
+own id; others are ignored and listed by `snapshot verify`. A file nothing records (one copied in by hand, an import,
+another tool's) is never deleted, whatever its name, even after a take-over of a destination that held other things;
+`snapshot verify` lists those under `files/` and `snapshots/`. A snapshot never writes over such a file either: if
+one is just where a segment of the store would go, the snapshot fails (`NotOwner`), naming it, and goes ahead once it
+is moved away.
+
+A failed snapshot deletes what it added that no snapshot names (read again after deleting its manifest, so if the
+manifest's write went through and deleting it failed, nothing it names is deleted). If the manifest's write fails but it
+is there, whole (the answer was lost on the way), the snapshot succeeded.
 
 ### Encryption
 
@@ -210,8 +240,9 @@ snapshots in the destination, and apart from them the newest `Snapshots:Retain` 
 deleted too (the one just taken is always kept). Their manifests go first, so a snapshot being deleted is never listed
 half-deleted; then every file a journal records that no snapshot names and that wasn't written in the last hour (see
 [What retention deletes](#what-retention-deletes)). A segment file a kept snapshot still needs stays, however old the
-snapshot that first copied it. While a manifest in the destination can't be read, only manifests are deleted (its files
-might be among the rest); the last run then shows a warning.
+snapshot that first copied it. While a manifest in the destination can't be read, no segment file is deleted (its files
+might be among them), only partly written files and the tables of snapshots with no manifest at all; the last run shows
+a warning until it is removed or repaired (`snapshot verify` names it).
 
 ### Failures
 
@@ -224,8 +255,9 @@ before closing the store.
 ## Restore
 
 Restoring is a command of the server binary (like [migration](/operations/migration)), run **with the server stopped**,
-into a data folder with **no event data**: a new server's, or one whose store is empty. It never replaces or merges
-with existing events.
+into a data folder where the event store hasn't been created: a new server's (its metadata database may be there), with
+no `hot.duckdb`, no `hot.duckdb.wal` and no files in a `segments` folder. It never replaces or merges with existing
+events, and opening the new store writes nothing that was there and deletes nothing.
 
 ```sh
 sudo -u telltail env Storage__DataPath=/var/lib/telltail-new \
@@ -249,14 +281,19 @@ failed or refused, 2 bad arguments.
    its bucket again. Once committed, nothing is undone: the files are the store's.
 4. Start the server on the folder. Unsealed rows are sealed by the next seal as usual.
 
-A restore is refused, changing nothing, when the data folder holds event data, when it is in use (the server is running),
-when the snapshot isn't there, when its manifest has no format this server knows, lacks a table or a file's size or
+A restore is refused, changing nothing, when the data folder holds an event store (`hot.duckdb` or its write-ahead log,
+even an empty one, which could be a hard link to another file: if it holds nothing you need, stop the server and remove
+them and the `segments` folder) or files in its `segments` folder, when the snapshot isn't there, when its manifest has no format this server knows, lacks a table or a file's size or
 SHA-256, or names a file that isn't a plain path in the segments folder (`..`, `.`, empty parts, a part ending in a dot or
-space, a device name), when the data folder holds a link anywhere (a symbolic link, junction or mounted folder: it is
-checked before the store is opened, as opening it deletes files it doesn't know of), and when it was taken by a newer
-TellTail (a newer manifest format, or columns this server doesn't have): restore it with that version or newer. To keep
-segments on another disk through a link, restore first, then (with the server stopped) move the `segments` folder there
-and link it: a running store works through such a link like any folder.
+space, a device name) or an impossible size, SHA-256 or sequence number, when the data folder has a link where the restore
+or the store writes (its `segments` folder or anything in it, the restore's work folders, the store's files: a symbolic
+link, junction or mounted folder), and when it was taken by a newer TellTail (a newer manifest format, or columns this
+server doesn't have): restore it with that version or newer. Only those paths are looked at: the data folder may itself
+be a link, or sit at a volume's root beside `lost+found` or other folders the server can't read. A restore that fails
+removes the store it created, so the folder can be restored into again.
+
+A `segments` folder on another disk through a link can't be restored into directly: restore first, then (with the server
+stopped) move the `segments` folder there and link it. A running store works through such a link like any folder.
 
 The restored store has an id of its own, so it doesn't own the destination it came from: add `--take-over` to take it
 over once the restore succeeds (see [One server per destination](#one-server-per-destination)), or give the server a
@@ -290,7 +327,8 @@ manifest, changing nothing, so it can run while the server runs. It names each d
 snapshots that can't be restored as they are; a manifest it can't read (an entry missing a field), one a restore would
 refuse (it follows no path such a manifest names), and files whose size or SHA-256 two snapshots disagree on are
 reported and not checked. It also lists the files under `files/` and `snapshots/` that no snapshot names and no journal
-records (see [What retention deletes](#what-retention-deletes)): retention never deletes them. Exit code 0 when all
+records, and the journals under `runs/` that don't count (see [What retention deletes](#what-retention-deletes)):
+retention never deletes them. Exit code 0 when all
 match, 1 otherwise.
 
 With `--repair`, it also records the damaged segment files and sidecars in `repairs/<id>.json`; it deletes nothing. The
