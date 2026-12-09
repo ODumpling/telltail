@@ -49,7 +49,7 @@ Whatever happens in between (a crash, a restart, the network failing), each segm
 
 The segment's **catalog entry stays local**: its time range, row count, services, and its sidecar files (the [token filter](/reference/configuration#storage) text searches use; for span segments, a filter of their trace ids written when they are archived; for event segments, the range of their event ids). Those let queries skip archived segments without downloading them. A profile segment's frames file (the names of its stacks' [frame ids](/features/profiles#how-samples-are-stored)) stays local too, and is never uploaded: the local disk, and backups of the data folder, hold the only copy of those names, so an archived profile segment can't be read without it.
 
-A segment is archived as it is: compaction has normally merged it into one segment per day long before, and compaction leaves archived segments alone. Passes are skipped while a [migration to ClickHouse](/operations/migration) copies segments, and while retention is paused for a cutover.
+A segment is archived as it is: compaction has normally merged it into one segment per day long before, and compaction leaves archived segments alone. So does its rewrite of profile segments written before [frame ids](/features/profiles#how-samples-are-stored): one archived before it got to it is read with its names in its stacks, as before, until retention deletes it, rather than downloaded and uploaded again. Passes are skipped while a [migration to ClickHouse](/operations/migration) copies segments, and while retention is paused for a cutover.
 
 ## Queries over archived data
 
