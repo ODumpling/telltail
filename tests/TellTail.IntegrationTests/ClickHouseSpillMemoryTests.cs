@@ -12,20 +12,25 @@ namespace TellTail.IntegrationTests;
 /// </summary>
 public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : IClassFixture<ClickHouseBackend>
 {
-    // The limit of the runs that spill: well below what the queries hold without one, and, shared among the CI runner's
-    // four threads, still many times a spilled block, so that the sort's merge of its files back holds little.
+    // The limit of the runs that spill: well below what the queries hold without one. (A sort's limit is divided among
+    // the query's threads, one per core by default, so its files are smaller on a larger server.)
     private const long SpillBytes = 32L * 1024 * 1024;
+
+    // The limit of the runs that don't spill: more than the server has.
+    private const long NoSpillBytes = 64L * 1024 * 1024 * 1024;
 
     private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-03T12:00:00Z", CultureInfo.InvariantCulture);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task A_trace_search_that_spills_peaks_at_under_four_fifths_of_the_memory_without_a_limit()
+    public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_default_blocks()
     {
         // 120,000 traces of ten spans: 1.2 million candidate spans for the first-copy step. Its sort spills, but the step
         // still holds a key per span (LIMIT BY) and the search the candidate trace ids, so the peak grows with the spans
-        // (#321): this checks that spilling lowers it, which with the merge of spilled files in default blocks it didn't.
+        // (#321). Merging its spilled files back in the default 16 MiB blocks, the search peaked above the same search
+        // without spilling (464 against 369, then 453 against 426 MiB, #317); in 1 MiB blocks, 55 and 66 % of the default
+        // blocks' peak (runs vary by tens of MiB).
         var (store, connectionString) = await OpenAsync();
         using var _ = store;
         await SeedAsync(store, Enumerable.Range(1, 120_000).SelectMany(i =>
@@ -35,50 +40,47 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
         }));
         var search = new TraceSearch { Limit = 101 };
 
-        var free = await RunAsync(connectionString, store.TraceSpillBytes, () => store.ListTracesAsync(search, Ct));
-        var spillBytes = store.TraceSpillBytes;
+        store.TraceSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, () => store.ListTracesAsync(search, Ct));
+        Assert.Equal(0, free.Spill.SortParts);
         store.TraceSpillBytes = SpillBytes;
-        try
-        {
-            var spill = await RunAsync(connectionString, SpillBytes, () => store.ListTracesAsync(search, Ct));
-            AssertSpilled("trace search", free, spill);
-            Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes * 4 / 5, $"without a limit: {free.Spill}; with: {spill.Spill}");
-        }
-        finally
-        {
-            store.TraceSpillBytes = spillBytes;
-        }
+        store.SpilledSortBlockBytes = 16L * 1024 * 1024;
+        var defaultBlocks = await RunAsync(connectionString, SpillBytes, () => store.ListTracesAsync(search, Ct));
+        store.SpilledSortBlockBytes = 1024 * 1024;
+        var spill = await RunAsync(connectionString, SpillBytes, () => store.ListTracesAsync(search, Ct));
+
+        AssertSpilled("trace search, 16 MiB blocks", free, defaultBlocks);
+        AssertSpilled("trace search, 1 MiB blocks", free, spill);
+        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes && spill.Spill.MemoryBytes < defaultBlocks.Spill.MemoryBytes * 4 / 5,
+            $"without spilling: {free.Spill}; 16 MiB blocks: {defaultBlocks.Spill}; 1 MiB blocks: {spill.Spill}");
     }
 
     [Fact]
-    public async Task A_service_operations_ranking_that_spills_holds_less_than_half_its_names()
+    public async Task A_service_operations_ranking_that_spills_peaks_at_under_a_third_of_the_same_ranking_without_spilling()
     {
         // 250,000 operations of one service, one request each, whose names (an id, then a 2 KiB query string) make up
-        // most of the ranked rows: 500 MiB of names, which the aggregations and the sort spill. A ranking window that kept
-        // its partition (the default frame) would hold them all after the sort.
+        // most of the ranked rows: 500 MiB of names, which the aggregations and the sort spill. Measured on the same data
+        // (#317, council r2): without spilling the query peaks at about 1.5 GiB; spilling at 32 MiB, about 375 MiB with the
+        // ranking's frame the row itself, and about 690 MiB with the default frame, which keeps every ranked row after the
+        // sort. Not lower than 375: merging each aggregation's spilled files back holds part of each file, and the
+        // aggregation by name writes one per block of the deduplication's output (about 260 here) once the query is over
+        // its limit (ClickHouse checks the query's memory, not the aggregation's), so spilling alone holds about 340 MiB.
         const int operations = 250_000;
         var queryString = new string('q', 2048);
         var (store, connectionString) = await OpenAsync();
         using var _ = store;
         await SeedAsync(store, Enumerable.Range(1, operations).Select(i =>
             Span(i.ToString("x32", CultureInfo.InvariantCulture), 1, T0.AddMilliseconds(i), parent: null, $"GET /items/{i:D7}?{queryString}")));
-        var nameBytes = operations * (long)(19 + queryString.Length);
         var query = new ServicePerformanceQuery { Service = "api", From = T0, To = T0.AddHours(1), Limit = 100, Sort = RequestSort.P95 };
 
-        var free = await RunAsync(connectionString, store.ServicePerformanceSpillBytes, () => store.GetOperationsAsync(query, Ct));
-        var spillBytes = store.ServicePerformanceSpillBytes;
+        store.ServicePerformanceSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, () => store.GetOperationsAsync(query, Ct));
+        Assert.Equal(0, free.Spill.SortParts + free.Spill.AggregationParts);
         store.ServicePerformanceSpillBytes = SpillBytes;
-        try
-        {
-            var spill = await RunAsync(connectionString, SpillBytes, () => store.GetOperationsAsync(query, Ct));
-            AssertSpilled("service operations", free, spill);
-            Assert.True(spill.Spill.MemoryBytes < nameBytes / 2 && spill.Spill.MemoryBytes < free.Spill.MemoryBytes / 2,
-                $"names: {nameBytes / (1024 * 1024)} MiB; without a limit: {free.Spill}; with: {spill.Spill}");
-        }
-        finally
-        {
-            store.ServicePerformanceSpillBytes = spillBytes;
-        }
+        var spill = await RunAsync(connectionString, SpillBytes, () => store.GetOperationsAsync(query, Ct));
+
+        AssertSpilled("service operations", free, spill);
+        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes / 3, $"without spilling: {free.Spill}; with: {spill.Spill}");
     }
 
     // The runs without and with the limit returned the same, and the one with it wrote sort parts to disk.

@@ -160,7 +160,8 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             """;
 
         // The ranking sorts one row per name: few for most services, but one per request when names carry URLs or ids. Its
-        // sort spills past ServicePerformanceSpillBytes, whatever the server's free memory (ReadSpillingSortAsync).
+        // sort spills past ServicePerformanceSpillBytes, whatever the server's free memory, and merges back in small blocks
+        // (ReadSpillingSortAsync): with long names, a few rows fill a default block.
         return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var rows = new List<RequestStatsRow>();
@@ -186,7 +187,7 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
-        }, PerformanceSettings(ranked: true), cancellationToken);
+        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken);
     }
 
     // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to

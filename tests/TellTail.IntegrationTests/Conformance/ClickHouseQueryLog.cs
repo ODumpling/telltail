@@ -126,8 +126,8 @@ internal static class ClickHouseQueryLog
         /// <summary>Whether its sort spilled at its byte limit alone, whatever the server's memory.</summary>
         public bool SortByBytesAlone => SortRatio is null or 0;
 
-        /// <summary>Whether a sort that spilled merges its files back in blocks of SpilledSortBlockBytes.</summary>
-        public bool SmallSortBlocks => SortBlockBytes == TellTail.Storage.ClickHouse.ClickHouseEventStore.SpilledSortBlockBytes;
+        /// <summary>Whether a sort that spilled merges its files back in the store's 1 MiB blocks (SpilledSortBlockBytes).</summary>
+        public bool SmallSortBlocks => SortBlockBytes == 1024 * 1024;
 
         public override string ToString() => string.Create(CultureInfo.InvariantCulture,
             $"Spill {{ SortBytes = {SortBytes}, SortRatio = {SortRatio}, SortBlockBytes = {SortBlockBytes}, AggregationParts = {AggregationParts}, SortParts = {SortParts}, Memory = {MemoryBytes / (1024.0 * 1024):F1} MiB }}");

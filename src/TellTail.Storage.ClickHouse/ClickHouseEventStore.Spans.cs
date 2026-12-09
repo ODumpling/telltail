@@ -112,7 +112,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             }
 
             return spans;
-        }, settings, cancellationToken);
+        }, settings, smallSortBlocks: true, cancellationToken);
     }
 
     // Which copy of a span stored more than once counts (the waterfall and the trace list agree): the first ingested;
@@ -202,6 +202,6 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             }
 
             return traces;
-        }, settings, cancellationToken);
+        }, settings, smallSortBlocks: true, cancellationToken);
     }
 }

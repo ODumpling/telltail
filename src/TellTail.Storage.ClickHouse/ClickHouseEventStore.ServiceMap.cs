@@ -187,7 +187,7 @@ public sealed partial class ClickHouseEventStore
             ["compile_sort_description"] = 0,
         };
         AddTwoLevelAggregation(settings);
-        return await ReadSpillingSortAsync(sql, parameters, Read, settings, cancellationToken);
+        return await ReadSpillingSortAsync(sql, parameters, Read, settings, smallSortBlocks: false, cancellationToken);
 
         async Task<ServiceMap> Read(DbDataReader reader)
         {
