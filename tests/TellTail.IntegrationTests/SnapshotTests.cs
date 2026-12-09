@@ -688,6 +688,57 @@ public sealed class SnapshotStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task A_work_folder_whose_deletion_stops_part_way_keeps_its_mark_and_is_reclaimed_later()
+    {
+        // A crash left a work folder; a file in it is still held open (an antivirus scan, say), so deleting it fails part-way
+        // on Windows. Its mark goes last, so the next run still knows it as TellTail's.
+        var dest = new DirectorySnapshotTarget(_destination);
+        var left = Path.Combine(_dataPath, EventSnapshots.WorkFolder + "-" + new string('c', 32));
+        Directory.CreateDirectory(Path.Combine(left, "tables"));
+        await File.WriteAllTextAsync(Path.Combine(left, EventSnapshots.WorkMarker), "", Ct);
+        await File.WriteAllTextAsync(Path.Combine(left, "tables", "events.parquet"), "exported", Ct);
+        await File.WriteAllTextAsync(Path.Combine(left, "tables", "spans.parquet"), "exported", Ct);
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-1), "a", 2);
+
+        using (new FileStream(Path.Combine(left, "tables", "spans.parquet"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            await EventSnapshots.CreateAsync(store, dest, Now, "test", Ct);
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(File.Exists(Path.Combine(left, EventSnapshots.WorkMarker)));
+                Assert.False(File.Exists(Path.Combine(left, "tables", "events.parquet")));
+            }
+        }
+
+        await EventSnapshots.PruneAsync(store, dest, new SnapshotRetention { Retain = 7, Now = Now }, Ct);
+        Assert.False(Directory.Exists(left));
+    }
+
+    [Fact]
+    public void Deleting_a_work_folder_never_enters_a_file_system_mounted_in_it()
+    {
+        // A bind mount (Linux) or mounted volume inside a work folder: what is on it stays, and so do the folder and its
+        // mark (it isn't empty).
+        var folder = Path.Combine(_dataPath, EventSnapshots.WorkFolder + "-" + new string('d', 32));
+        var mounted = Path.Combine(folder, "tables", "mnt");
+        Directory.CreateDirectory(mounted);
+        File.WriteAllText(Path.Combine(folder, EventSnapshots.WorkMarker), "");
+        File.WriteAllText(Path.Combine(mounted, "theirs.txt"), "on another file system");
+        File.WriteAllText(Path.Combine(folder, "tables", "events.parquet"), "exported");
+
+        EventSnapshots.DeleteFolder(folder, new HashSet<string>(StringComparer.Ordinal) { mounted });
+
+        Assert.True(File.Exists(Path.Combine(mounted, "theirs.txt")));
+        Assert.False(File.Exists(Path.Combine(folder, "tables", "events.parquet")));
+        Assert.True(File.Exists(Path.Combine(folder, EventSnapshots.WorkMarker)));
+
+        // Unmounted: it all goes.
+        EventSnapshots.DeleteFolder(folder, new HashSet<string>());
+        Assert.False(Directory.Exists(folder));
+    }
+
+    [Fact]
     public async Task A_restore_refuses_a_data_folder_holding_an_old_servers_store_id()
     {
         // The old server's store files were removed as the error says, but not its id: the restored server would be that
@@ -2712,7 +2763,7 @@ internal sealed class HookTarget(ISnapshotTarget inner) : ISnapshotTarget
 
     public Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken) => inner.AnyAsync(prefix, cancellationToken);
 
-    public Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken) => inner.AliasedAsync(keys, cancellationToken);
+    public Task<IReadOnlyList<SnapshotAlias>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken) => inner.AliasedAsync(keys, cancellationToken);
 
     public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken)
     {

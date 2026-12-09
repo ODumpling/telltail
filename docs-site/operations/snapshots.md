@@ -50,7 +50,9 @@ A snapshot holds no lock that ingest, queries, seals, compaction, retention or a
 A first snapshot of a large store, tiered storage especially (each archived segment is downloaded, checked, and uploaded
 again), can take hours: at about 100 MB/s, 1 TB takes about three hours. Meanwhile only the segments it hasn't copied yet
 are kept from deletion, at most four archived segments are on local disk at once (in a new `snapshot-tmp-<random>` folder in the data folder,
-deleted when it ends; one a crash leaves is deleted by the next snapshot, retention pass or take-over),
+deleted when it ends; one a crash leaves is deleted by the next snapshot, retention pass or take-over. Its
+contents go first and its mark last, so one only partly deleted, a file in it still held open, is still reclaimed; a
+link in it goes itself, never what it points to, and a file system mounted in it is never entered),
 and every later snapshot copies only what is new.
 
 ## Incremental, and checked
@@ -111,6 +113,14 @@ for object storage:
   way. A separate bucket is best (a different failure domain, its own versioning and lifecycle); in the tiered storage
   bucket, give snapshots and `Storage:Archive:Prefix` prefixes of their own, neither inside the other (the server
   refuses to start otherwise).
+
+  An upload (or a part of one) that fails in a way that may pass (a `5xx`, `408`, `429` or `499` answer, a dropped
+  connection), or that sends nothing for `Storage:Archive:StallTimeout` (5 minutes), is sent again, up to 3 times in
+  all, each retry logged as a warning naming the key, the reason and the attempt. A slow upload that keeps sending is
+  never cut off. The server's lease is checked before each attempt, so one that lost it while retrying sends nothing
+  more. An attempt given up can still complete at the service later: it carries the same bytes (the service checks each
+  body against its MD5), so it leaves the same object; where the service gives that object another entity tag
+  (server-side encryption with KMS), the next snapshot finds a version tag it didn't record and copies the file again.
 
 A snapshot is only listed once its manifest is written, and only after checking that every file it names is in the
 destination. One that fails (a full disk, the network) deletes the files it added that no snapshot names; whatever a

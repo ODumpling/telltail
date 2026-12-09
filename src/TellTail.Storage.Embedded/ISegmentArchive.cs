@@ -15,6 +15,17 @@ public interface ISegmentArchive
     Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken);
 
     /// <summary>
+    /// As <see cref="UploadAsync(string, string, byte[], CancellationToken)"/>, calling <paramref name="beforeAttempt"/>
+    /// before each request it sends (a part, or the file; again before one sent again after a failure): a caller that
+    /// must stop meanwhile (its lease in a snapshot destination lapsed, say) throws from it, and nothing more is sent.
+    /// </summary>
+    Task<string?> UploadAsync(string key, string localPath, byte[] md5, Action beforeAttempt, CancellationToken cancellationToken)
+    {
+        beforeAttempt();
+        return UploadAsync(key, localPath, md5, cancellationToken);
+    }
+
+    /// <summary>
     /// Stores the file as <paramref name="key"/> only if there is no object there, with a conditional write
     /// (<c>If-None-Match: *</c>), so two writers can't both succeed: <c>false</c> when there is one.
     /// </summary>

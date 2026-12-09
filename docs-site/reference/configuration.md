@@ -41,6 +41,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:Archive:AccessKeyId` | — | With `SecretAccessKey`; unset: the usual credential sources (environment, profile, instance or pod role) |
 | `Storage:Archive:SecretAccessKey` | — | Never logged; prefer an environment variable or a secret store over `appsettings.json` |
 | `Storage:Archive:CacheBytes` | `10737418240` | Archived segments downloaded for queries are kept in `<data>/archive-cache` up to this many bytes (10 GiB), least recently used dropped first; emptied at startup |
+| `Storage:Archive:StallTimeout` | `00:05:00` | An upload to the bucket (an archived segment, a file of an [event data snapshot](/operations/snapshots) in object storage, or a part of either) that sends nothing for this long is given up and sent again, up to 3 times in all, each retry logged as a warning. A slow upload that keeps sending is never cut off. At least `00:00:10` |
 | `Storage:Archive:MaxQueryBytes` | — | Most bytes of archived segments one query may read (downloaded, or already cached); a query needing more is refused (`400`, `range_too_large`) before downloading what would take it past. Unset: `CacheBytes`, but at least 10 GiB (`10737418240`), so a small or zero cache doesn't refuse every query. Per-filter retention isn't limited by it |
 | `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection (ClickHouse 24.3 or later), e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
 

@@ -24,7 +24,8 @@ public static class SegmentArchiving
     /// </summary>
     internal static void AddSegmentArchiving(this IHostApplicationBuilder builder)
     {
-        builder.Services.AddSingleton<ISegmentArchive>(sp => new S3SegmentArchive(sp.GetRequiredService<IOptions<StorageOptions>>().Value.Archive));
+        builder.Services.AddSingleton<ISegmentArchive>(sp => new S3SegmentArchive(
+            sp.GetRequiredService<IOptions<StorageOptions>>().Value.Archive, sp.GetRequiredService<ILogger<S3SegmentArchive>>()));
         builder.Services.AddSingleton<StorageArchiveMetrics>();
         builder.Services.AddSingleton<SegmentArchiver>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentArchiver>());
@@ -74,6 +75,11 @@ internal sealed class ArchiveOptionsValidator(string? resolvedProvider = null) :
         if (archive.Interval <= TimeSpan.Zero)
         {
             errors.Add("Storage:Archive:Interval must be positive.");
+        }
+
+        if (archive.StallTimeout < TimeSpan.FromSeconds(10))
+        {
+            errors.Add("Storage:Archive:StallTimeout must be at least 00:00:10.");
         }
 
         if (archive.CacheBytes < 0)
@@ -130,9 +136,12 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
 
     private readonly IAmazonS3 _client;
     private readonly string _bucket;
+    private readonly ILogger? _logger;
 
-    public S3SegmentArchive(ArchiveOptions options)
+    public S3SegmentArchive(ArchiveOptions options, ILogger? logger = null)
     {
+        _logger = logger;
+        StallTimeout = options.StallTimeout;
         var config = new AmazonS3Config
         {
             ForcePathStyle = options.ForcePathStyle,
@@ -157,10 +166,11 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
     }
 
     /// <summary>Over a client given (tests).</summary>
-    internal S3SegmentArchive(IAmazonS3 client, string bucket)
+    internal S3SegmentArchive(IAmazonS3 client, string bucket, ILogger? logger = null)
     {
         _client = client;
         _bucket = bucket;
+        _logger = logger;
     }
 
     /// <summary>Files larger than this are uploaded in parts (a single PUT takes at most 5 GB).</summary>
@@ -192,15 +202,30 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         return parts;
     }
 
-    public async Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
+    public Task<string?> UploadAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken) =>
+        UploadFileAsync(key, localPath, md5, null, cancellationToken);
+
+    public Task<string?> UploadAsync(string key, string localPath, byte[] md5, Action beforeAttempt, CancellationToken cancellationToken) =>
+        UploadFileAsync(key, localPath, md5, beforeAttempt, cancellationToken);
+
+    private async Task<string?> UploadFileAsync(string key, string localPath, byte[] md5, Action? beforeAttempt, CancellationToken cancellationToken)
     {
         var length = new FileInfo(localPath).Length;
         if (length > MultipartThreshold)
         {
-            return await UploadPartsAsync(key, localPath, length, cancellationToken);
+            return await UploadPartsAsync(key, localPath, length, beforeAttempt, cancellationToken);
         }
 
-        var response = await AttemptAsync(length, ct => _client.PutObjectAsync(Put(key, localPath, md5), ct), cancellationToken);
+        var response = await AttemptAsync(
+            key,
+            beforeAttempt,
+            (progress, ct) =>
+            {
+                var put = Put(key, localPath, md5);
+                put.StreamTransferProgress = progress;
+                return _client.PutObjectAsync(put, ct);
+            },
+            cancellationToken);
         return response.ETag?.Trim('"');
     }
 
@@ -211,49 +236,76 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
     internal int UploadAttempts { get; init; } = 3;
 
     /// <summary>
-    /// The least average rate an upload request may go at (256 KiB/s), after <see cref="AttemptGrace"/>: one slower is given
-    /// up and sent again, so a connection that stalls without closing can't hold a snapshot up for ever (the client
-    /// itself never gives up on one). A 128 MiB part has 13.5 minutes.
+    /// How long an upload request may go without sending a byte (<see cref="ArchiveOptions.StallTimeout"/>, 5 minutes by
+    /// default) before it is given up and sent again: a connection that stalls without closing can't hold a snapshot or
+    /// the archive job up for ever (the client itself never gives up on one), and a slow one that keeps sending, however
+    /// slowly, is never cut off. Measured from the start, from each progress report of the client (every 100 KiB sent),
+    /// and, once the body is sent, until the answer.
     /// </summary>
-    internal long MinBytesPerSecond { get; init; } = 256 << 10;
-
-    /// <summary>The time an upload request has besides its bytes at <see cref="MinBytesPerSecond"/>.</summary>
-    internal TimeSpan AttemptGrace { get; init; } = TimeSpan.FromMinutes(5);
+    internal TimeSpan StallTimeout { get; init; } = ArchiveOptions.DefaultStallTimeout;
 
     /// <summary>The wait before sending a request again, after the given failed attempt (1 s, then 4 s).</summary>
     internal Func<int, TimeSpan> RetryDelay { get; init; } = attempt => TimeSpan.FromSeconds(attempt * attempt);
 
+    /// <summary>How long aborting a failed multipart upload may take (it is best-effort): shutdown never waits longer on it.</summary>
+    internal TimeSpan AbortTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Upload requests sent again so far (a healthy service needs none).</summary>
+    internal int Retries => Volatile.Read(ref _retries);
+
+    private int _retries;
+
     /// <summary>
-    /// Sends an idempotent upload request of <paramref name="size"/> bytes, again (up to <see cref="UploadAttempts"/>) when
-    /// it fails in a way that may pass (<see cref="Transient"/>) or takes longer than its size allows. A request still too
-    /// slow the last time is a <see cref="TimeoutException"/>, never mistaken for the caller's cancellation.
+    /// Sends an idempotent upload request, again (up to <see cref="UploadAttempts"/>) when it fails in a way that may pass
+    /// (<see cref="Transient"/>) or sends nothing for <see cref="StallTimeout"/>, each retry logged as a warning.
+    /// <paramref name="beforeAttempt"/> runs before each attempt; what it throws ends the upload. A request still stalled
+    /// the last time is a <see cref="TimeoutException"/>, never mistaken for the caller's cancellation.
     /// </summary>
-    private async Task<T> AttemptAsync<T>(long size, Func<CancellationToken, Task<T>> send, CancellationToken cancellationToken)
+    private async Task<T> AttemptAsync<T>(
+        string key, Action? beforeAttempt, Func<EventHandler<StreamTransferProgressArgs>, CancellationToken, Task<T>> send, CancellationToken cancellationToken)
     {
-        var limit = AttemptGrace + TimeSpan.FromSeconds((double)size / MinBytesPerSecond);
         for (var attempt = 1; ; attempt++)
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(limit);
+            beforeAttempt?.Invoke();
+            using var stalled = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            stalled.CancelAfter(StallTimeout);
+            void Progress(object? sender, StreamTransferProgressArgs e)
+            {
+                try
+                {
+                    stalled.CancelAfter(StallTimeout);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // A report after the attempt ended.
+                }
+            }
+
+            string reason;
             try
             {
-                return await send(deadline.Token);
+                return await send(Progress, stalled.Token);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested
-                && (Transient(ex) || (ex is OperationCanceledException && deadline.IsCancellationRequested)))
+                && (Transient(ex) || (ex is OperationCanceledException && stalled.IsCancellationRequested)))
             {
+                var stall = ex is OperationCanceledException;
                 if (attempt >= UploadAttempts)
                 {
-                    if (ex is OperationCanceledException)
+                    if (stall)
                     {
                         throw new TimeoutException(
-                            $"An upload of {size} bytes was sent {attempt} times, and each took longer than {limit.TotalSeconds:F0} s.", ex);
+                            $"The upload of {key} was sent {attempt} times, and each time sent nothing for {StallTimeout}.", ex);
                     }
 
                     throw;
                 }
+
+                reason = stall ? $"sent nothing for {StallTimeout}" : $"failed ({ex.GetType().Name}: {ex.Message})";
             }
 
+            Interlocked.Increment(ref _retries);
+            _logger?.LogWarning("The upload of {Key} {Reason}: sending it again (attempt {Attempt} of {Attempts}).", key, reason, attempt + 1, UploadAttempts);
             await Task.Delay(RetryDelay(attempt), cancellationToken);
         }
     }
@@ -331,7 +383,7 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
     /// service only sees parts), and sent again when it fails in a way that may pass (<see cref="AttemptAsync"/>). An
     /// upload that fails is aborted, so no parts are left behind; the error that failed it is the one thrown.
     /// </summary>
-    private async Task<string?> UploadPartsAsync(string key, string localPath, long length, CancellationToken cancellationToken)
+    private async Task<string?> UploadPartsAsync(string key, string localPath, long length, Action? beforeAttempt, CancellationToken cancellationToken)
     {
         var upload = await _client.InitiateMultipartUploadAsync(
             new InitiateMultipartUploadRequest { BucketName = _bucket, Key = key, ContentType = ContentTypeOf(key) }, cancellationToken);
@@ -343,8 +395,9 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
             {
                 var md5 = await PartMd5Async(read, offset, size, cancellationToken);
                 var part = await AttemptAsync(
-                    size,
-                    ct => _client.UploadPartAsync(
+                    $"{key} (part {number})",
+                    beforeAttempt,
+                    (progress, ct) => _client.UploadPartAsync(
                         new UploadPartRequest
                         {
                             BucketName = _bucket,
@@ -356,6 +409,7 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
                             PartSize = size,
                             MD5Digest = Convert.ToBase64String(md5),
                             UseChunkEncoding = false,
+                            StreamTransferProgress = progress,
                         },
                         ct),
                     cancellationToken);
@@ -370,13 +424,16 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
         {
             try
             {
+                // Not the caller's token (it may be why the upload failed), but not for ever either: an unresponsive service
+                // can't hold shutdown up.
+                using var abort = new CancellationTokenSource(AbortTimeout);
                 await _client.AbortMultipartUploadAsync(
-                    new AbortMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = upload.UploadId }, CancellationToken.None);
+                    new AbortMultipartUploadRequest { BucketName = _bucket, Key = key, UploadId = upload.UploadId }, abort.Token);
             }
             catch (Exception)
             {
-                // Whatever went wrong aborting, the error that failed the upload is the one to report. The service deletes
-                // an abandoned upload's parts by its lifecycle rules, if any.
+                // Whatever went wrong aborting (timed out too), the error that failed the upload is the one to report. The
+                // service deletes an abandoned upload's parts by its lifecycle rules, if any.
             }
 
             throw;

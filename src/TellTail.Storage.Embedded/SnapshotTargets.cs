@@ -7,6 +7,12 @@ namespace TellTail.Storage.Embedded;
 /// Where event data snapshots are kept (<see cref="EventSnapshots"/>): a folder (<see cref="DirectorySnapshotTarget"/>)
 /// or a prefix in a bucket (<see cref="ObjectStorageSnapshotTarget"/>). Keys are relative to it, with forward slashes.
 /// </summary>
+/// <summary>
+/// A key a write would land on under another spelling (<see cref="ISnapshotTarget.AliasedAsync"/>): <paramref name="Stored"/>
+/// is what is there, as spelled on disk (a file, or a folder on the way, such as <c>files/Segments</c>).
+/// </summary>
+public sealed record SnapshotAlias(string Key, string Stored);
+
 public interface ISnapshotTarget
 {
     /// <summary>Where it is, for people (a folder's path, or <c>s3://bucket/prefix</c>); never holds credentials.</summary>
@@ -26,12 +32,12 @@ public interface ISnapshotTarget
     Task<bool> AnyAsync(string prefix, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Those of <paramref name="keys"/> (which <see cref="ListAsync"/> didn't list) where something is stored under another
+    /// Those of <paramref name="keys"/> (which <see cref="ListAsync"/> didn't list), with what is there, where something is stored under another
     /// spelling, which a write would replace or land in: in a folder on a file system that ignores case, <c>files/Segments/a</c>
     /// is where <c>files/segments/a</c> would be written, and an empty <c>files/Segments/</c> where it would go. Object storage
     /// keys are exact, so there are none.
     /// </summary>
-    Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken);
+    Task<IReadOnlyList<SnapshotAlias>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken);
 
     /// <summary>Bytes free where it stores objects, or <c>null</c> when that isn't known (object storage).</summary>
     long? AvailableBytes { get; }
@@ -43,6 +49,17 @@ public interface ISnapshotTarget
     /// <see cref="ListAsync"/> lists it, when known.
     /// </summary>
     Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// As <see cref="PutAsync(string, string, byte[], CancellationToken)"/>, calling <paramref name="beforeAttempt"/> before
+    /// each request it sends (object storage sends one again after a failure that may pass): a caller that must stop
+    /// meanwhile throws from it, and nothing more is sent.
+    /// </summary>
+    Task<string?> PutAsync(string key, string localPath, byte[]? md5, Action beforeAttempt, CancellationToken cancellationToken)
+    {
+        beforeAttempt();
+        return PutAsync(key, localPath, md5, cancellationToken);
+    }
 
     /// <summary>
     /// Stores the file as <paramref name="key"/> only if nothing is there (atomically: a rename that doesn't replace in a
@@ -163,39 +180,50 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
             .Any(f => Path.GetRelativePath(_root, f).Replace('\\', '/').StartsWith(prefix, StringComparison.Ordinal)));
     }
 
-    public Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken)
+    public Task<IReadOnlyList<SnapshotAlias>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken)
     {
-        // A key is spelled otherwise on disk when something is at its path, or one of its folders is there under another
-        // name (an empty Segments/ left where segments/ would be made: the file would go into it).
-        var folders = new Dictionary<string, bool>(StringComparer.Ordinal);
-        bool Misspelled(string folder)
+        // Each key from the top: the first of its parts found on disk under another name (a file, or a folder the write
+        // would go into: an empty Segments/ left where segments/ would be made) is the alias.
+        var stored = new Dictionary<string, string?>(StringComparer.Ordinal);
+        string? StoredOtherwise(string relative)
         {
-            if (!folders.TryGetValue(folder, out var misspelled))
+            if (!stored.TryGetValue(relative, out var otherwise))
             {
-                var path = PathOf(folder);
+                var path = PathOf(relative);
                 var name = Path.GetFileName(path);
-                misspelled = Directory.Exists(path)
-                    && !new DirectoryInfo(Path.GetDirectoryName(path)!)
-                        .EnumerateDirectories(name, new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, AttributesToSkip = 0 })
-                        .Any(d => d.Name == name);
-                folders[folder] = misspelled;
+                var names = new DirectoryInfo(Path.GetDirectoryName(path)!)
+                    .EnumerateFileSystemInfos(name, new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, AttributesToSkip = 0 })
+                    .Select(e => e.Name)
+                    .ToList();
+                otherwise = names.Count == 0 || names.Contains(name, StringComparer.Ordinal) ? null : relative[..^name.Length] + names[0];
+                stored[relative] = otherwise;
             }
 
-            return misspelled;
+            return otherwise;
         }
 
-        var aliased = new List<string>();
+        var aliased = new List<SnapshotAlias>();
         foreach (var key in keys)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var parts = key.Split('/');
-            if (Path.Exists(PathOf(key)) || Enumerable.Range(1, parts.Length - 1).Any(n => Misspelled(string.Join('/', parts[..n]))))
+            for (var n = 1; n <= parts.Length; n++)
             {
-                aliased.Add(key);
+                var relative = string.Join('/', parts[..n]);
+                if (!Path.Exists(PathOf(relative)))
+                {
+                    break;
+                }
+
+                if (StoredOtherwise(relative) is { } otherwise)
+                {
+                    aliased.Add(new SnapshotAlias(key, otherwise));
+                    break;
+                }
             }
         }
 
-        return Task.FromResult<IReadOnlyList<string>>(aliased);
+        return Task.FromResult<IReadOnlyList<SnapshotAlias>>(aliased);
     }
 
     public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken)
@@ -382,11 +410,14 @@ public sealed class ObjectStorageSnapshotTarget(ISegmentArchive client, string b
         return (await client.ListAsync(_prefix, cancellationToken)).Any(o => o.Key != _prefix);
     }
 
-    public Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<string>>([]);
+    public Task<IReadOnlyList<SnapshotAlias>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<SnapshotAlias>>([]);
 
     public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken) =>
         await client.UploadAsync(_prefix + key, localPath, md5 ?? await Md5Async(localPath, cancellationToken), cancellationToken);
+
+    public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, Action beforeAttempt, CancellationToken cancellationToken) =>
+        await client.UploadAsync(_prefix + key, localPath, md5 ?? await Md5Async(localPath, cancellationToken), beforeAttempt, cancellationToken);
 
     public async Task<bool> PutIfAbsentAsync(string key, string localPath, CancellationToken cancellationToken) =>
         await client.UploadIfAbsentAsync(_prefix + key, localPath, await Md5Async(localPath, cancellationToken), cancellationToken);

@@ -218,11 +218,18 @@ public static class EventSnapshots
                     // Nor a journal (an earlier run's with this id, the only record of what it left; or a file TellTail didn't
                     // write), under its name or, where the file system ignores case, another spelling: never replaced, nor
                     // deleted once this one is published.
-                    if ((await target.ListAsync(journalKey, cancellationToken)).Any(o => o.Key == journalKey)
-                        || (await target.AliasedAsync([journalKey], cancellationToken)).Count > 0)
+                    if ((await target.ListAsync(journalKey, cancellationToken)).Any(o => o.Key == journalKey))
                     {
                         throw new ArgumentException(
                             $"{target.Location} already holds {journalKey} (an earlier run's journal with this id, or a file TellTail didn't write): a snapshot id is never used twice.",
+                            nameof(options));
+                    }
+
+                    if ((await target.AliasedAsync([journalKey], cancellationToken)) is [var journalAlias, ..])
+                    {
+                        throw new ArgumentException(
+                            $"{target.Location} holds {journalAlias.Stored}, where this run's journal {journalKey} would go (spelled otherwise; the file system ignores case), which TellTail won't write over or into: a snapshot id is never used twice. "
+                            + "Give the snapshot another id, or move that out of the destination.",
                             nameof(options));
                     }
 
@@ -240,7 +247,7 @@ public static class EventSnapshots
                     {
                         throw new SnapshotException(
                             SnapshotError.NotOwner,
-                            $"{target.Location} holds a file or folder where the snapshot would write {alias}, spelled otherwise (the file system ignores case), which TellTail didn't make: the snapshot won't write over or into it. "
+                            $"{target.Location} holds {alias.Stored}, where the snapshot would write {alias.Key} (spelled otherwise; the file system ignores case), which TellTail didn't make: the snapshot won't write over or into it. "
                             + "Move it out of the destination (an empty folder too), then take the snapshot again.");
                     }
 
@@ -251,6 +258,7 @@ public static class EventSnapshots
                         journalKey,
                         new SnapshotJournal(id, options.Now, store.SnapshotStoreId, [.. copy.Where(f => !known.ContainsKey(f.Path) || verify.Contains(f.Path)).Select(f => FilesPrefix + f.Path), .. tableKeys, manifestKey]),
                         work,
+                        lease,
                         cancellationToken);
                     journalWritten = true;
 
@@ -325,7 +333,7 @@ public static class EventSnapshots
                                 }
 
                                 await BeforePutAsync(token);
-                                var version = await target.PutAsync(key, source, md5, token);
+                                var version = await target.PutAsync(key, source, md5, lease.ThrowIfLost, token);
                                 files[file.Path] = new SnapshotFile(file.Path, file.Bytes, sha, version, options.Now, sequence);
                                 Interlocked.Increment(ref copiedFiles);
                                 Interlocked.Add(ref copiedBytes, file.Bytes);
@@ -348,7 +356,7 @@ public static class EventSnapshots
                         var (sha, md5) = await HashAsync(table.Path, cancellationToken);
                         created.Push(key);
                         await BeforePutAsync(cancellationToken);
-                        await target.PutAsync(key, table.Path, md5, cancellationToken);
+                        await target.PutAsync(key, table.Path, md5, lease.ThrowIfLost, cancellationToken);
                         tables.Add(new SnapshotTable(table.Table, table.Kind, key, size, sha, table.Rows));
                     }
 
@@ -382,7 +390,7 @@ public static class EventSnapshots
                     created.Push(manifestKey);
                     try
                     {
-                        await target.PutAsync(manifestKey, manifestPath, null, cancellationToken);
+                        await target.PutAsync(manifestKey, manifestPath, null, lease.ThrowIfLost, cancellationToken);
                     }
                     catch (Exception ex)
                     {
@@ -618,6 +626,7 @@ public static class EventSnapshots
                     RunsPrefix + id + ManifestExtension,
                     new SnapshotJournal(id, retention.Now, store.SnapshotStoreId, [.. expired.SelectMany(Keys).Where(k => !referenced.Contains(k)).Distinct(StringComparer.Ordinal)]),
                     work,
+                    lease,
                     cancellationToken);
                 await DeleteFencedAsync(target, lease, [.. expired.Select(s => ManifestsPrefix + s.Id + ManifestExtension)], cancellationToken);
             }
@@ -884,6 +893,15 @@ public static class EventSnapshots
         {
             foreach (var name in StoreFiles)
             {
+                if (AttributesOf(Path.Combine(dataPath, name)) is not null && name == DuckDbEventStore.StoreIdFile)
+                {
+                    // The last checked: the store's database and log are gone.
+                    throw new SnapshotException(
+                        SnapshotError.NotEmpty,
+                        $"The data folder {dataPath} has no event store, but still holds {name}, an old store's id in snapshots: restored with it, this server would be that store, owner of its snapshot destination. "
+                        + $"Remove {name} if that store is gone (the restored one gets an id of its own), or restore into a new data folder.");
+                }
+
                 if (AttributesOf(Path.Combine(dataPath, name)) is not null)
                 {
                     throw new SnapshotException(
@@ -1488,7 +1506,7 @@ public static class EventSnapshots
             {
                 throw new SnapshotException(
                     SnapshotError.NotOwner,
-                    $"This server couldn't renew its lease in {_target.Location} for {LeaseHold.TotalMinutes} minutes, so it stopped: once a lease is stale, another server may take the destination over.");
+                    $"This server couldn't renew its lease in {_target.Location} for {LeaseHold.TotalMinutes} minutes (by its monotonic clock or its wall clock: the destination was unreachable, the machine was paused or suspended, or its clock was stepped forward), so it stopped: once a lease is stale, another server may take the destination over.");
             }
         }
 
@@ -1614,11 +1632,12 @@ public static class EventSnapshots
     }
 
     /// <summary>Writes <paramref name="journal"/> as <paramref name="key"/> (<c>runs/&lt;id&gt;.json</c>).</summary>
-    private static async Task WriteJournalAsync(ISnapshotTarget target, string key, SnapshotJournal journal, string work, CancellationToken cancellationToken)
+    private static async Task WriteJournalAsync(
+        ISnapshotTarget target, string key, SnapshotJournal journal, string work, Lease lease, CancellationToken cancellationToken)
     {
         var path = Path.Combine(work, "journal-" + Guid.NewGuid().ToString("N") + ManifestExtension);
         await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(journal, Json), cancellationToken);
-        await target.PutAsync(key, path, null, cancellationToken);
+        await target.PutAsync(key, path, null, lease.ThrowIfLost, cancellationToken);
         TryDelete(path);
     }
 
@@ -2043,8 +2062,25 @@ public static class EventSnapshots
         }
 
         Directory.CreateDirectory(folder);
-        using (new FileStream(Path.Combine(folder, WorkMarker), FileMode.CreateNew, FileAccess.Write))
+        try
         {
+            using (new FileStream(Path.Combine(folder, WorkMarker), FileMode.CreateNew, FileAccess.Write))
+            {
+            }
+        }
+        catch
+        {
+            // Unmarked, it would never be reclaimed: it is empty, so it goes now.
+            try
+            {
+                Directory.Delete(folder);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Empty, at least.
+            }
+
+            throw;
         }
 
         return folder;
@@ -2075,19 +2111,85 @@ public static class EventSnapshots
         }
     }
 
-    private static void DeleteFolder(string folder)
+    private static void DeleteFolder(string folder) => DeleteFolder(folder, MountPointsIn(folder));
+
+    /// <summary>
+    /// Deletes a work folder TellTail made: what is in it first, then its <see cref="WorkMarker"/>, then the folder, so one
+    /// whose deletion stops part-way (a file still held open, on Windows) keeps its mark and the next run reclaims it
+    /// (<see cref="ReclaimWorkFolders"/>). A link in it goes itself, never what it points to; a file system mounted in it
+    /// (one of <paramref name="mounts"/>: a bind mount, a mounted volume) is never entered, and the folder stays with it.
+    /// </summary>
+    internal static void DeleteFolder(string folder, IReadOnlySet<string> mounts)
     {
         try
         {
-            if (Directory.Exists(folder))
+            if (Directory.Exists(folder) && DeleteContents(new DirectoryInfo(folder), mounts, Path.Combine(folder, WorkMarker)))
             {
-                Directory.Delete(folder, recursive: true);
+                TryDelete(Path.Combine(folder, WorkMarker));
+                Directory.Delete(folder);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Still held (Windows): the next run deletes it.
+            // Left (marked) for the next run.
         }
+    }
+
+    /// <summary>Deletes what is in <paramref name="folder"/> but <paramref name="keep"/>: whether all of it went.</summary>
+    private static bool DeleteContents(DirectoryInfo folder, IReadOnlySet<string> mounts, string? keep)
+    {
+        var all = true;
+        foreach (var entry in folder.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false }))
+        {
+            try
+            {
+                if (keep is not null && string.Equals(entry.FullName, keep, DuckDbEventStore.PathComparison))
+                {
+                    continue;
+                }
+
+                if (entry is DirectoryInfo inner && inner.LinkTarget is null && (inner.Attributes & FileAttributes.ReparsePoint) == 0)
+                {
+                    if (mounts.Contains(Path.TrimEndingDirectorySeparator(inner.FullName)) || !DeleteContents(inner, mounts, null))
+                    {
+                        all = false;
+                        continue;
+                    }
+                }
+
+                // A file, an emptied folder, or a link (itself only).
+                entry.Delete();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                all = false;
+            }
+        }
+
+        return all;
+    }
+
+    /// <summary>The mount points inside <paramref name="folder"/> (Linux bind mounts, macOS volumes), none if they can't be listed.</summary>
+    private static IReadOnlySet<string> MountPointsIn(string folder)
+    {
+        var mounts = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        try
+        {
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                var root = Path.TrimEndingDirectorySeparator(drive.Name);
+                if (DuckDbEventStore.IsInside(folder, root) && !string.Equals(root, Path.TrimEndingDirectorySeparator(folder), DuckDbEventStore.PathComparison))
+                {
+                    mounts.Add(root);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // None known: links are still never followed.
+        }
+
+        return mounts;
     }
 
     private static void TryDelete(string path)

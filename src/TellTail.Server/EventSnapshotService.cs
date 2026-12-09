@@ -137,6 +137,7 @@ public static class SnapshotDestinations
         ForcePathStyle = archive.ForcePathStyle,
         AccessKeyId = archive.AccessKeyId,
         SecretAccessKey = archive.SecretAccessKey,
+        StallTimeout = archive.StallTimeout,
     };
 }
 
@@ -607,7 +608,8 @@ public static class EventSnapshotRegistration
         builder.Services.TryAddSingleton<SnapshotBucketClient>(sp =>
         {
             var archive = sp.GetRequiredService<IOptions<StorageOptions>>().Value.Archive;
-            return bucket => new S3SegmentArchive(SnapshotDestinations.Connection(archive, bucket));
+            var logger = sp.GetRequiredService<ILogger<S3SegmentArchive>>();
+            return bucket => new S3SegmentArchive(SnapshotDestinations.Connection(archive, bucket), logger);
         });
         builder.Services.AddSingleton<EventSnapshotService>();
         builder.Services.AddHostedService<SnapshotScheduler>();

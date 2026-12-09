@@ -120,6 +120,9 @@ public sealed class MinioSnapshotTests(MinioFixture minio) : IClassFixture<Minio
         var listed = Assert.Single(await archive.ListAsync("snaps/", Ct));
         Assert.Equal(etag, listed.ETag);
         Assert.Equal(bytes.Length, listed.Size);
+
+        // Against a healthy service nothing is sent twice (the retries mustn't hide a broken fixture).
+        Assert.Equal(0, archive.Retries);
     }
 
     [Fact]
@@ -145,7 +148,8 @@ public sealed class MinioSnapshotTests(MinioFixture minio) : IClassFixture<Minio
     public async Task A_snapshot_claims_the_prefix_and_restores()
     {
         var options = await minio.NewBucketAsync(Ct);
-        using var target = new ObjectStorageSnapshotTarget(new S3SegmentArchive(options), options.Bucket!, "snapshots");
+        var archive = new S3SegmentArchive(options);
+        using var target = new ObjectStorageSnapshotTarget(archive, options.Bucket!, "snapshots");
         var now = DateTimeOffset.UtcNow;
         IReadOnlyList<string> expected;
         using (var store = DuckDbEventStore.Open(Path.Combine(_folder, "data")))
@@ -174,5 +178,6 @@ public sealed class MinioSnapshotTests(MinioFixture minio) : IClassFixture<Minio
         await EventSnapshots.RestoreAsync(target, null, restorePath, null, Ct);
         using var restored = DuckDbEventStore.Open(restorePath);
         Assert.Equal(expected, await SnapshotStoreTests.Answers(restored));
+        Assert.Equal(0, archive.Retries);
     }
 }
