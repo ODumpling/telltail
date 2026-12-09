@@ -105,21 +105,26 @@ internal static class ClickHouseQueryLog
         AppendArtifact($"{title}\t\t{line}");
     }
 
-    /// <summary>A query that ran with the spill settings: whether it set the sort's too, and the parts it wrote to disk.</summary>
-    public readonly record struct Spill(bool SortSetting, long AggregationParts, long SortParts);
+    /// <summary>
+    /// A query that ran with the spill settings: the sort's byte limit it set (0 if none), whether it turned off the sort's
+    /// wait for a ratio of the server's memory (<c>max_bytes_ratio_before_external_sort</c> at 0), and the parts it wrote
+    /// to disk.
+    /// </summary>
+    public readonly record struct Spill(long SortBytes, bool SortRatioOff, long AggregationParts, long SortParts);
 
     /// <summary>
     /// The queries that finished on <paramref name="data"/> since <paramref name="since"/> with
-    /// <c>max_bytes_before_external_group_by</c> at 1 (a spill rerun's), from system.query_log; asserted by the spill
-    /// reruns, which compare results only and so would pass with the settings dropped or nothing spilled. Read again for
-    /// up to 10 seconds while there are fewer than <paramref name="expected"/>, since ClickHouse may answer a query
-    /// before it queues its log row.
+    /// <c>max_bytes_before_external_group_by</c> at <paramref name="spillBytes"/> (a spill rerun's), from
+    /// system.query_log; asserted by the spill reruns, which compare results only and so would pass with the settings
+    /// dropped or nothing spilled. Read again for up to 10 seconds while there are fewer than <paramref name="expected"/>,
+    /// since ClickHouse may answer a query before it queues its log row.
     /// </summary>
-    public static async Task<IReadOnlyList<Spill>> SpillsAsync(Dataset data, long since, int expected, CancellationToken cancellationToken)
+    public static async Task<IReadOnlyList<Spill>> SpillsAsync(Dataset data, long since, long spillBytes, int expected, CancellationToken cancellationToken)
     {
         using var client = Client(data);
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("since", since);
+        parameters.AddParameter("spill", spillBytes.ToString(CultureInfo.InvariantCulture));
         var waited = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
@@ -127,21 +132,24 @@ internal static class ClickHouseQueryLog
             var spills = new List<Spill>();
             using (var reader = await client.ExecuteReaderAsync(
                 """
-                SELECT Settings['max_bytes_before_external_sort'] = '1', ProfileEvents['ExternalAggregationWritePart'],
-                       ProfileEvents['ExternalSortWritePart']
+                SELECT toInt64OrZero(Settings['max_bytes_before_external_sort']),
+                       mapContains(Settings, 'max_bytes_ratio_before_external_sort')
+                           AND ifNull(toFloat64OrNull(Settings['max_bytes_ratio_before_external_sort']) = 0, false),
+                       ProfileEvents['ExternalAggregationWritePart'], ProfileEvents['ExternalSortWritePart']
                 FROM system.query_log
                 WHERE type = 'QueryFinish' AND current_database = currentDatabase()
                   AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
-                  AND Settings['max_bytes_before_external_group_by'] = '1'
+                  AND Settings['max_bytes_before_external_group_by'] = {spill:String}
                 """,
                 parameters, null, cancellationToken))
             {
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     spills.Add(new(
-                        Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture) == 1,
-                        Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture),
-                        Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture)));
+                        Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture),
+                        Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture) == 1,
+                        Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
+                        Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture)));
                 }
             }
 

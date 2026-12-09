@@ -115,7 +115,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query wrote
             // aggregation parts to disk.
-            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, expected: 1, Ct));
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
             Assert.True(spill.AggregationParts > 0, spill.ToString());
         }
     }
@@ -216,7 +216,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query wrote
             // aggregation parts to disk.
-            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, expected: 1, Ct));
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
             Assert.True(spill.AggregationParts > 0, spill.ToString());
         }
     }
