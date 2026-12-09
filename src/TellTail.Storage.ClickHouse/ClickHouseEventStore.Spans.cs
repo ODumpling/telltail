@@ -38,13 +38,13 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// heaviest (a % a % ... = b chains, 1.7 MB of SQL each) took up to 14.2 s and 1.8 GiB on ClickHouse 26.11, and over
     /// the 30 s timeout on 25.8; once, 5.7 s and 0.9 GiB on 26.11. Filters up to the limit that read each path once
     /// (aN = N, 257 KiB) are lighter, and keep the candidates' pruning; aN &gt; aN+1 (515.8 KiB) is past it. A filter
-    /// that reads its paths over and over (<see cref="ReadsPathsRepeatedly"/>) is heavy from
+    /// that reads its paths over and over (<see cref="RepeatedPathReads"/>) is heavy from
     /// <see cref="HeavyRepeatedTraceFilterSql"/>.
     /// </summary>
     internal const int HeavyTraceFilterSql = 512 * 1024;
 
     /// <summary>
-    /// From this many characters of SQL, a filter that reads its paths over and over (<see cref="ReadsPathsRepeatedly"/>)
+    /// From this many characters of SQL, a filter that reads its paths over and over (<see cref="RepeatedPathReads"/>)
     /// is heavy: ClickHouse 25.8's new analyzer took several times as long per character of SQL on those as on the
     /// others. Written twice on 25.8, 9 copies of a % a % ... = b (1,175 characters, 499 KiB) took 18.7 s, 5 copies
     /// (277 KiB) 10.3 s, and a = N up to the limit (318 KiB) 5.1 s. Smaller ones, such as `http.route` = @Name up to
@@ -54,33 +54,34 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
     /// <summary>
     /// How many times, on average, a filter reads each of its paths (<see cref="TqlTree.PathReads"/>) for its searches to
-    /// count as reading them over and over: a heavy one also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>;
-    /// before 26.9), which on 25.8 analysed such filters written once (a = b, a[*][?].b[*][?] = 1, a % a % ... = b, 585 to
-    /// 992 reads a path) 3.7, 7.5 and over 4.4 times as fast as the new one, and is slower on those that read most paths
-    /// once or twice (a0 &gt; a1, a0 = 0, a0[?] = b0: 1 to 4 reads a path). The translator's SQL keeps to what the old
-    /// analyzer binds right (no lambda reuses the name of one it sits inside).
+    /// count as reading them over and over (and so to be heavy from <see cref="HeavyRepeatedTraceFilterSql"/>).
     /// </summary>
     internal const int RepeatedPathReads = 8;
 
     /// <summary>
-    /// Whether <paramref name="filter"/> reads its attribute paths <see cref="RepeatedPathReads"/> times each or more, on
-    /// average.
+    /// A heavy filter that reads its paths over and over (<see cref="RepeatedPathReads"/>), and reads at most this many
+    /// different paths, also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>; before 26.9). On 25.8,
+    /// with the filter written once, the old analyzer was 3.7, 7.5 and over 4.4 times as fast as the new one on a = b,
+    /// a[*][?].b[*][?] = 1 and a % a % ... = b (2 to 5 paths, 585 to 992 reads a path), and turned the shapes this gate
+    /// made heavy from 5.1 to 18.7 s into 0.6 to 2.3 s. But its time grows with the different expressions a filter
+    /// repeats: a modulo chain over 17 paths (18 different chains) ran past 100 s on it, against 22.6 s on the new one,
+    /// and it was slower on filters that read most paths once or twice (a0 &gt; a1, a0 = 0, a0[?] = b0). Hence the
+    /// bound: the most paths of the shapes it was measured faster on (a[*][?].b[*][?]). The translator's SQL keeps to what
+    /// the old analyzer binds right (no lambda reuses the name of one it sits inside).
     /// </summary>
-    internal static bool ReadsPathsRepeatedly(TqlNode filter)
-    {
-        var (reads, paths) = filter.PathReads();
-        return paths > 0 && reads >= RepeatedPathReads * paths;
-    }
+    internal const int OldAnalyzerPaths = 5;
 
     /// <summary>
     /// Whether a trace filter (<paramref name="filter"/>, <paramref name="sqlLength"/> characters of SQL) is heavy
     /// (<see cref="HeavyTraceFilterSql"/>, <see cref="HeavyRepeatedTraceFilterSql"/>) and, if so, whether its search
-    /// asks for the old analyzer (<see cref="RepeatedPathReads"/>).
+    /// asks for the old analyzer (<see cref="OldAnalyzerPaths"/>).
     /// </summary>
     internal static (bool Heavy, bool OldAnalyzer) TraceFilterWeight(TqlNode filter, int sqlLength)
     {
-        var repeated = sqlLength >= HeavyRepeatedTraceFilterSql && ReadsPathsRepeatedly(filter);
-        return (sqlLength >= HeavyTraceFilterSql || repeated, repeated);
+        var (reads, paths) = filter.PathReads();
+        var repeated = paths > 0 && reads >= RepeatedPathReads * paths;
+        var heavy = sqlLength >= HeavyTraceFilterSql || (sqlLength >= HeavyRepeatedTraceFilterSql && repeated);
+        return (heavy, heavy && repeated && paths <= OldAnalyzerPaths);
     }
 
     // MEMORY_LIMIT_EXCEEDED.

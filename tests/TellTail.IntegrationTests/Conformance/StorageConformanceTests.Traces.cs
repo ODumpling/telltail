@@ -221,16 +221,22 @@ public abstract partial class StorageConformanceTests<TBackend>
         { UpToTheLimit(_ => "a=b"), "slow", true, true },
         { ModuloChains, "fast", true, true }, // every a % a % ... is 0
         { UpToTheLimit(_ => "a[*][?].b[*][?]=1"), "", true, true }, // a is no array
-        // Shorter modulo chains, 9 copies (1,175 characters, 499 KiB of SQL) and 5 (277 KiB); and one over 17 paths (a0 to
-        // a16, which the spans lack, 64 reads each) up to the limit.
+        // Shorter modulo chains, 9 copies (1,175 characters, 499 KiB of SQL) and 5 (277 KiB).
         { ModuloChainCopies(9), "fast", true, true },
         { ModuloChainCopies(5), "fast", true, true },
-        { UpToTheLimit(c => string.Join("%", Enumerable.Range(0, 63).Select(i => $"a{((c * 63) + i) % 17}")) + "=b"), "", true, true },
+        // Chains up to the limit over paths the spans lack, cycling so that copies differ: over 4 (5 paths with b, the most
+        // that asks for the old analyzer) and over 17 (past 100 s on the old analyzer on 25.8).
+        { ModuloChainsOver(4), "", true, true },
+        { ModuloChainsOver(17), "", true, false },
     };
 
     // copies of a % a % ... % a = b (63 reads each, as ModuloChains repeats up to the length limit).
     private static string ModuloChainCopies(int copies) =>
         string.Join(" or ", Enumerable.Repeat(string.Join("%", Enumerable.Repeat("a", 63)) + "=b", copies));
+
+    // a0 % a1 % ... = b chains (63 reads each) up to the length limit, cycling through paths a0 to a{paths - 1}.
+    private static string ModuloChainsOver(int paths) =>
+        UpToTheLimit(c => string.Join("%", Enumerable.Range(0, 63).Select(i => $"a{((c * 63) + i) % paths}")) + "=b");
 
     /// <summary>
     /// The server takes the old analyzer's setting, or refuses it in a way the trace search recognizes, and then runs the
@@ -296,7 +302,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     // A query timeout for the trace filters at the limits: they assert results, and report how long they took (on a
     // runner that varies about two-fold, the heaviest have taken over half of the default 30 seconds on ClickHouse 25.8).
-    private static readonly Dictionary<string, string> TraceLimitSettings = new() { ["Query:Timeout"] = "00:02:00" };
+    // Under the 100 s timeouts of the test's HTTP client and of the ClickHouse driver, so a search that runs too long is
+    // the server's 503.
+    private static readonly Dictionary<string, string> TraceLimitSettings = new() { ["Query:Timeout"] = "00:01:30" };
 
     /// <summary>
     /// A heavy trace filter (#210: on ClickHouse, written once, one at a time, and, if it reads its paths over and over, before 26.9 on the old

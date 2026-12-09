@@ -442,6 +442,22 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal(1, store.HeavyTraceSearchesFree);
     }
 
+    [Fact]
+    public async Task A_search_the_connection_timeout_cuts_off_is_a_query_timeout()
+    {
+        // The connection string's own Timeout (the driver's default is 100 s) shorter than Query:Timeout: a query
+        // timeout (a 503 at the endpoints), not the HTTP client's cancellation, which would be a server error.
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await FakeClickHouse.StartAsync((_, _, _) => null, _ => release.Task);
+        using var store = server.Connect(new ManualTime(), ";Timeout=1");
+
+        var timeout = await Assert.ThrowsAsync<QueryTimeoutException>(() => store.ListTracesAsync(HeavySearch, Ct));
+
+        Assert.Equal(TimeSpan.FromSeconds(1), timeout.Timeout);
+        Assert.Equal(1, store.HeavyTraceSearchesFree);
+        release.SetResult();
+    }
+
     /// <summary>A clock moved by hand: its monotonic timestamps only forward, its wall clock either way.</summary>
     private sealed class ManualTime : TimeProvider
     {
@@ -572,10 +588,10 @@ public sealed class ClickHouseSpillSettingsTests
             return server;
         }
 
-        public ClickHouseEventStore Connect(TimeProvider time)
+        public ClickHouseEventStore Connect(TimeProvider time, string extra = "")
         {
             var port = new Uri(_app.Urls.Single()).Port;
-            var store = ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={port};Protocol=http;Compression=false");
+            var store = ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={port};Protocol=http;Compression=false{extra}");
             store.Time = time;
             return store;
         }
