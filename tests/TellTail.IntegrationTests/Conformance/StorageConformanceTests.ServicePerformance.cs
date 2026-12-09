@@ -114,9 +114,11 @@ public abstract partial class StorageConformanceTests<TBackend>
             }
 
             // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query wrote
-            // aggregation parts to disk.
+            // aggregation parts to disk, and set the ranking sort's limit and ratio too (its limit is divided across the
+            // query's streams, so 1 byte is 0 in each, which is off: A_services_thousands_of_operations_rank_the_same_when_their_sort_spills
+            // checks that it spills).
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
-            Assert.True(spill.AggregationParts > 0, spill.ToString());
+            Assert.True(spill.AggregationParts > 0 && spill.SortBytes == 1 && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
         }
     }
 
@@ -215,9 +217,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             }
 
             // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query wrote
-            // aggregation parts to disk.
+            // aggregation parts to disk, and set the ranking sort's limit and ratio too.
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
-            Assert.True(spill.AggregationParts > 0, spill.ToString());
+            Assert.True(spill.AggregationParts > 0 && spill.SortBytes == 1 && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
         }
     }
 
@@ -276,7 +278,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             // without that setting, before ClickHouse 24.12, spills at the limit alone).
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: 1, Ct));
             Assert.True(spill.SortParts > 0, spill.ToString());
-            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone, spill.ToString());
+            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
             ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} service operations, ranking sort spilling", spill.ToString());
         }
     }

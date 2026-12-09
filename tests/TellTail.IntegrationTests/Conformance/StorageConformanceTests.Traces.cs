@@ -270,12 +270,52 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task A_trace_of_thousands_of_spans_is_the_same_when_its_waterfall_spills()
+    {
+        // One trace of 3,000 spans, every tenth sent again later with another start, duration and status: the waterfall
+        // shows the first copies, in order, also when its sort spills to disk.
+        var spans = Enumerable.Range(1, 3000).Select(i => Span(TraceA, i.ToString("x16", CultureInfo.InvariantCulture), T0.AddMilliseconds(i), 10,
+            parent: i == 1 ? null : "0000000000000001", name: $"step {i}")).ToArray();
+        var resent = spans.Where((_, k) => k % 10 == 9)
+            .Select(s => s with { IngestedAt = T0.AddMinutes(1), Start = s.Start.AddSeconds(-10), DurationNs = 5_000_000_000, Status = SpanStatuses.Error })
+            .ToArray();
+        var data = Backend.New();
+        await Backend.SeedAsync(data, spans, resent);
+
+        var trace = await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct);
+        Assert.Equal(spans.Select(SpanKey), trace.Select(SpanKey));
+
+        // ClickHouse: the same spans when the sort that keeps the first copies spills to disk (its limit divided across the
+        // query's streams, so 64 KiB rather than 1 byte; 3,300 rows of every column, some 600 KiB, pass it).
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            const long sortSpillBytes = 64 * 1024;
+            var spillBytes = clickHouse.TraceSpillBytes;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+            clickHouse.TraceSpillBytes = sortSpillBytes;
+            try
+            {
+                Assert.Equal(trace.Select(SpanKey), (await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct)).Select(SpanKey));
+            }
+            finally
+            {
+                clickHouse.TraceSpillBytes = spillBytes;
+            }
+
+            // The rerun wrote sort parts to disk, at its limit whatever the server's memory.
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: 1, Ct));
+            Assert.True(spill.SortParts > 0 && spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace waterfall, sort spilling", spill.ToString());
+        }
+    }
+
+    [Fact]
     public async Task The_trace_list_of_thousands_of_traces_is_the_same_when_it_spills()
     {
-        // 2,000 traces of three spans (one in seven failing below its root), every tenth with its root and child sent again
+        // 3,000 traces of three spans (one in three failing below its root), every tenth with its root and child sent again
         // later with another start, parent, service, name, duration and status: the first copies count, also when the
         // search spills to disk.
-        const int traces = 2000;
+        const int traces = 3000;
         var first = new List<Span>();
         var resent = new List<Span>();
         for (var i = 1; i <= traces; i++)
@@ -284,7 +324,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             var start = T0.AddMilliseconds(i);
             var root = Span(trace, "0000000000000001", start, 100 + (i % 50));
             var child = Span(trace, "0000000000000002", start.AddMilliseconds(1), 10, parent: root.SpanId, name: "SELECT orders",
-                service: "db", kind: SpanKinds.Client, status: i % 7 == 0 ? SpanStatuses.Error : SpanStatuses.Unset);
+                service: "db", kind: SpanKinds.Client, status: i % 3 == 0 ? SpanStatuses.Error : SpanStatuses.Unset);
             first.AddRange([root, child, Span(trace, "0000000000000003", start.AddMilliseconds(2), 5, parent: child.SpanId, name: "parse", service: "db")]);
             if (i % 10 == 0)
             {
@@ -296,7 +336,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = Backend.New();
         await Backend.SeedAsync(data, first.ToArray(), resent.ToArray());
         string Summary(int i) => string.Create(CultureInfo.InvariantCulture,
-            $"{i:x32} {T0.AddMilliseconds(i):O} {(100 + (i % 50)) * 1_000_000L} GET /orders api 3/{(i % 7 == 0 ? 1 : 0)} root");
+            $"{i:x32} {T0.AddMilliseconds(i):O} {(100 + (i % 50)) * 1_000_000L} GET /orders api 3/{(i % 3 == 0 ? 1 : 0)} root");
         var searches = new (string Filter, string Extra)[]
         {
             ("", "&limit=1000"),
@@ -314,24 +354,25 @@ public abstract partial class StorageConformanceTests<TBackend>
         // Newest first, the first 1,000.
         Assert.Equal(Enumerable.Range(1, traces).Reverse().Take(1000).Select(Summary), lists[0].Traces.Select(Summarized));
         Assert.True(lists[0].Truncated);
-        // Failed (one in seven, none by a resent copy), longest first.
+        // Failed (one in three, none by a resent copy), longest first: all 1,000.
         Assert.Equal(
-            Enumerable.Range(1, traces).Where(i => i % 7 == 0).OrderByDescending(i => i % 50).ThenBy(i => i).Select(Summary),
+            Enumerable.Range(1, traces).Where(i => i % 3 == 0).OrderByDescending(i => i % 50).ThenBy(i => i).Select(Summary),
             lists[1].Traces.Select(Summarized));
         // Whose leaf starts in the range: [T0 + 500 ms, T0 + 1500 ms) less its 2 ms after the trace.
         Assert.Equal(Enumerable.Range(498, 1000).Reverse().Take(TraceSearch.DefaultLimit).Select(Summary), lists[2].Traces.Select(Summarized));
 
         // ClickHouse: the same lists when the search's first-copy sort and its aggregation by trace spill to disk. The
         // sort's limit is divided across the query's streams (one per thread), so at 64 KiB each stream still has a limit
-        // (1 byte would be 0, which is off), and every search's candidate spans (over 3,000 rows of a dozen columns, well
-        // over 64 KiB) pass it in every stream that has them.
+        // (1 byte would be 0, which is off), and every search's candidate spans (9,600 rows without a filter, 4,200 for the
+        // failed traces and 3,200 in the range, of a dozen columns: some 300 KiB at least) pass it in every stream that
+        // has them.
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             const long sortSpillBytes = 64 * 1024;
-            var spillBytes = clickHouse.TraceSearchSpillBytes;
+            var spillBytes = clickHouse.TraceSpillBytes;
             var twoLevel = clickHouse.ForceTwoLevelAggregation;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
-            clickHouse.TraceSearchSpillBytes = sortSpillBytes;
+            clickHouse.TraceSpillBytes = sortSpillBytes;
             clickHouse.ForceTwoLevelAggregation = true;
             try
             {
@@ -342,7 +383,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             }
             finally
             {
-                clickHouse.TraceSearchSpillBytes = spillBytes;
+                clickHouse.TraceSpillBytes = spillBytes;
                 clickHouse.ForceTwoLevelAggregation = twoLevel;
             }
 
@@ -353,7 +394,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: searches.Length, Ct);
             Assert.Equal(searches.Length, spills.Count);
             Assert.All(spills, spill => Assert.True(
-                spill.SortParts > 0 && spill.AggregationParts > 0 && spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone, spill.ToString()));
+                spill.SortParts > 0 && spill.AggregationParts > 0 && spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString()));
             ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace search, sort spilling", string.Join("; ", spills));
         }
     }

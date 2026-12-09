@@ -27,7 +27,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// across its streams, and it spills whatever the server's free memory). Settable so tests run the spilling paths on
     /// a few spans.
     /// </summary>
-    internal long TraceSearchSpillBytes { get; set; } = 512L * 1024 * 1024;
+    internal long TraceSpillBytes { get; set; } = 512L * 1024 * 1024;
 
     public async Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
     {
@@ -80,7 +80,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        return await ReadAsync(sql, parameters, async reader =>
+        // A trace sent without end (a runaway loop) can have millions of spans, each with its attributes: the sort that keeps
+        // the first copies spills past TraceSpillBytes, whatever the server's free memory (ReadSpillingSortAsync).
+        var settings = new Dictionary<string, object> { ["max_bytes_before_external_sort"] = TraceSpillBytes };
+        return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var spans = new List<Span>();
             while (await reader.ReadAsync(cancellationToken))
@@ -109,7 +112,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             }
 
             return spans;
-        }, cancellationToken);
+        }, settings, cancellationToken);
     }
 
     // Which copy of a span stored more than once counts (the waterfall and the trace list agree): the first ingested;
@@ -123,8 +126,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once, as the
     /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range. That copy is kept by
     /// a sort of every span of the candidate traces (every span in range without a filter), which, with the aggregation
-    /// by trace, spills to disk past <see cref="TraceSearchSpillBytes"/>. (A GROUP BY with argMin, as the service map
-    /// keeps its copies, measured slower and about three times the memory, #317.) The query is killed on cancel.
+    /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
+    /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
+    /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The query is
+    /// killed on cancel.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
@@ -171,12 +176,12 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        // The first-copy sort spills once one of its streams holds more than its share of TraceSearchSpillBytes, whatever
+        // The first-copy sort spills once one of its streams holds more than its share of TraceSpillBytes, whatever
         // the server's free memory (ReadSpillingSortAsync); the outer ORDER BY keeps only the LIMIT's rows.
         var settings = new Dictionary<string, object>
         {
-            ["max_bytes_before_external_group_by"] = TraceSearchSpillBytes,
-            ["max_bytes_before_external_sort"] = TraceSearchSpillBytes,
+            ["max_bytes_before_external_group_by"] = TraceSpillBytes,
+            ["max_bytes_before_external_sort"] = TraceSpillBytes,
         };
         AddTwoLevelAggregation(settings);
         return await ReadSpillingSortAsync(sql, parameters, async reader =>

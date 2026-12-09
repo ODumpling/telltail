@@ -10,34 +10,51 @@ using TellTail.Storage.ClickHouse;
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// The sort setting (<see cref="ClickHouseEventStore.SortRatioSetting"/>, #296) of the service map and the service
-/// operations (#317) on a server that rejects it: an older one, or one whose settings profile forbids it. A local
-/// listener stands in for ClickHouse.
+/// The sort setting (<see cref="ClickHouseEventStore.SortRatioSetting"/>) of the queries whose sorts spill at their limit:
+/// the service map (#296), the trace search and waterfall, and the services list and operations (#317), on a server that
+/// rejects it: an older one, or one whose settings profile forbids it. A local listener stands in for ClickHouse.
 /// </summary>
-public sealed class ClickHouseServiceMapSettingsTests
+public sealed class ClickHouseSortRatioSettingTests
 {
-    // RowBinaryWithNamesAndTypes: one UInt64 column, `c`, and no rows (a map without nodes or edges).
+    // RowBinaryWithNamesAndTypes: one UInt64 column, `c`, and no rows (a map, list or trace without any).
     private static readonly byte[] NoRows = [1, 1, (byte)'c', 6, .. "UInt64"u8];
 
+    private const string Unknown =
+        "Setting max_bytes_ratio_before_external_sort is neither a builtin setting nor started with the prefix 'custom_' registered for user-defined settings. (UNKNOWN_SETTING)";
+
     private static readonly ServiceMapQuery Query = new() { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UnixEpoch.AddHours(1) };
+
+    private static readonly ServicePerformanceQuery Performance = new() { Service = "api", From = Query.From, To = Query.To };
+
+    // Each query that sends the setting, by name.
+    private static readonly Dictionary<string, Func<ClickHouseEventStore, Task>> Reads = new()
+    {
+        ["service map"] = store => store.GetServiceMapAsync(Query, Ct),
+        ["trace search"] = store => store.ListTracesAsync(new TraceSearch(), Ct),
+        ["trace"] = store => store.GetTraceAsync("4bf92f3577b34da6a3ce929d0e0e4736", cancellationToken: Ct),
+        ["services"] = store => store.GetServicesAsync(Performance with { Service = null }, Ct),
+        ["operations"] = store => store.GetOperationsAsync(Performance, Ct),
+    };
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task A_server_that_takes_the_setting_gets_it_at_0_on_every_map()
+    public async Task A_server_that_takes_the_setting_gets_it_at_0_on_every_query()
     {
         await using var server = await FakeClickHouse.StartAsync(_ => null);
         using var store = server.Connect(new ManualTime());
 
-        await store.GetServiceMapAsync(Query, Ct);
-        await store.GetServiceMapAsync(Query, Ct);
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
 
-        Assert.Equal(["0", "0"], server.MapQueries);
+        Assert.Equal(Enumerable.Repeat<string?>("0", Reads.Count), server.Queries);
     }
 
     [Theory]
     // A server before ClickHouse 24.12.
-    [InlineData(115, "Setting max_bytes_ratio_before_external_sort is neither a builtin setting nor started with the prefix 'custom_' registered for user-defined settings. (UNKNOWN_SETTING)")]
+    [InlineData(115, Unknown)]
     // A profile's constraints: its min, or const.
     [InlineData(452, "Setting max_bytes_ratio_before_external_sort shouldn't be less than 0.5. (SETTING_CONSTRAINT_VIOLATION)")]
     [InlineData(452, "Setting max_bytes_ratio_before_external_sort should not be changed. (SETTING_CONSTRAINT_VIOLATION)")]
@@ -52,29 +69,29 @@ public sealed class ClickHouseServiceMapSettingsTests
 
         // Rejected, then run again without it.
         Assert.Empty((await store.GetServiceMapAsync(Query, Ct)).Nodes);
-        Assert.Equal(["0", null], server.MapQueries);
+        Assert.Equal(["0", null], server.Queries);
 
         // Left out until the retry time, measured on the monotonic clock: setting the wall clock back changes nothing.
         time.Advance(ClickHouseEventStore.SortRatioRetryAfter - TimeSpan.FromSeconds(1));
         await store.GetServiceMapAsync(Query, Ct);
-        Assert.Equal(["0", null, null], server.MapQueries);
+        Assert.Equal(["0", null, null], server.Queries);
         time.SetWallClockBack(TimeSpan.FromHours(1));
         time.Advance(TimeSpan.FromSeconds(1));
 
         // Then sent again (an upgrade, or a changed profile, may take it by now): still rejected here, so left out
         // again from then on.
         await store.GetServiceMapAsync(Query, Ct);
-        Assert.Equal(["0", null, null, "0", null], server.MapQueries);
+        Assert.Equal(["0", null, null, "0", null], server.Queries);
         time.Advance(TimeSpan.FromSeconds(1));
         await store.GetServiceMapAsync(Query, Ct);
-        Assert.Equal(["0", null, null, "0", null, null], server.MapQueries);
+        Assert.Equal(["0", null, null, "0", null, null], server.Queries);
 
         // Once the server takes it, every map sends it.
         accepts = true;
         time.Advance(ClickHouseEventStore.SortRatioRetryAfter);
         await store.GetServiceMapAsync(Query, Ct);
         await store.GetServiceMapAsync(Query, Ct);
-        Assert.Equal(["0", null, null, "0", null, null, "0", "0"], server.MapQueries);
+        Assert.Equal(["0", null, null, "0", null, null, "0", "0"], server.Queries);
     }
 
     [Theory]
@@ -93,40 +110,112 @@ public sealed class ClickHouseServiceMapSettingsTests
 
         var error = await Assert.ThrowsAsync<ClickHouseServerException>(() => store.GetServiceMapAsync(Query, Ct));
         Assert.Equal(code, error.ErrorCode);
-        Assert.Equal(["0"], server.MapQueries);
+        Assert.Equal(["0"], server.Queries);
 
         // And the next map still sends the setting.
         await Assert.ThrowsAsync<ClickHouseServerException>(() => store.GetServiceMapAsync(Query, Ct));
-        Assert.Equal(["0", "0"], server.MapQueries);
+        Assert.Equal(["0", "0"], server.Queries);
+    }
+
+    [Theory]
+    [InlineData("service map")]
+    [InlineData("trace search")]
+    [InlineData("trace")]
+    [InlineData("services")]
+    [InlineData("operations")]
+    public async Task Whichever_query_the_server_rejects_the_setting_in_the_others_leave_it_out_until_the_retry_time(string first)
+    {
+        var accepts = false;
+        await using var server = await FakeClickHouse.StartAsync(sortRatio => sortRatio is not null && !accepts ? (115, Unknown) : null);
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+
+        // Rejected, then run again without it.
+        await Reads[first](store);
+        Assert.Equal(["0", null], server.Queries);
+
+        // A rejection is the server's, whichever query met it: every query leaves the setting out until the retry time.
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        Assert.Equal(["0", null, .. Enumerable.Repeat<string?>(null, Reads.Count)], server.Queries);
+
+        // Then one query tries it again and, taken, every query sends it.
+        accepts = true;
+        time.Advance(ClickHouseEventStore.SortRatioRetryAfter);
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        Assert.Equal(["0", null, .. Enumerable.Repeat<string?>(null, Reads.Count), .. Enumerable.Repeat<string?>("0", Reads.Count)], server.Queries);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task After_the_retry_time_one_query_tries_the_setting_while_the_others_leave_it_out(bool taken)
+    {
+        // Once the retry time has passed, the queries running at once don't all send the setting (and, on a server that
+        // still rejects it, all fail and run again): one does, and the rest leave it out until it settles.
+        var accepts = false;
+        var holding = false;
+        var probing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await FakeClickHouse.StartAsync(
+            sortRatio => sortRatio is not null && !accepts ? (115, Unknown) : null,
+            async sortRatio =>
+            {
+                if (sortRatio is not null && holding)
+                {
+                    probing.TrySetResult();
+                    await release.Task;
+                }
+            });
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+        await store.GetServiceMapAsync(Query, Ct);
+        Assert.Equal(["0", null], server.Queries);
+
+        // The probe is held on the server while the other queries run.
+        time.Advance(ClickHouseEventStore.SortRatioRetryAfter);
+        holding = true;
+        var probe = store.GetServiceMapAsync(Query, Ct);
+        await probing.Task.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        await Task.WhenAll(Reads.Values.Select(read => read(store)));
+        Assert.Equal(["0", null, "0", .. Enumerable.Repeat<string?>(null, Reads.Count)], server.Queries);
+
+        // Settled: taken, every query sends it again; still rejected, the probe runs again without it, and the rest
+        // leave it out until the next retry time.
+        accepts = taken;
+        holding = false;
+        release.SetResult();
+        await probe;
+        await store.GetServiceMapAsync(Query, Ct);
+        string?[] settled = taken ? ["0"] : [null, null];
+        Assert.Equal(["0", null, "0", .. Enumerable.Repeat<string?>(null, Reads.Count), .. settled], server.Queries);
     }
 
     [Fact]
-    public async Task Service_operations_and_trace_search_send_the_setting_too_and_share_the_maps_retry_time()
+    public async Task A_probe_that_fails_otherwise_leaves_the_next_query_to_try_again()
     {
-        // The operations' ranking sort and the trace search's first-copy sort spill at their limit the same way (#317).
-        var accepts = false;
-        await using var server = await FakeClickHouse.StartAsync(sortRatio => sortRatio is not null && !accepts
-            ? (115, "Setting max_bytes_ratio_before_external_sort is neither a builtin setting nor started with the prefix 'custom_' registered for user-defined settings. (UNKNOWN_SETTING)")
-            : null);
+        // The probe fails for another reason (the setting not named): that tells nothing, so the next query tries it.
+        var fails = false;
+        await using var server = await FakeClickHouse.StartAsync(sortRatio => sortRatio is null
+            ? null
+            : fails ? (241, "Memory limit (for query) exceeded. (MEMORY_LIMIT_EXCEEDED)") : (115, Unknown));
         var time = new ManualTime();
         using var store = server.Connect(time);
-        var operations = new ServicePerformanceQuery { Service = "api", From = Query.From, To = Query.To };
-
-        // Rejected, then run again without it.
-        Assert.Empty((await store.GetOperationsAsync(operations, Ct)).Operations);
-        Assert.Equal(["0", null], server.MapQueries);
-
-        // A rejection is the server's, whichever query met it: the map and the trace search leave the setting out too,
-        // until the retry time.
         await store.GetServiceMapAsync(Query, Ct);
-        Assert.Empty(await store.ListTracesAsync(new TraceSearch(), Ct));
-        Assert.Equal(["0", null, null, null], server.MapQueries);
-        accepts = true;
         time.Advance(ClickHouseEventStore.SortRatioRetryAfter);
-        await store.ListTracesAsync(new TraceSearch(), Ct);
-        await store.GetOperationsAsync(operations, Ct);
+
+        fails = true;
+        await Assert.ThrowsAsync<ClickHouseServerException>(() => store.GetServiceMapAsync(Query, Ct));
+        fails = false;
         await store.GetServiceMapAsync(Query, Ct);
-        Assert.Equal(["0", null, null, null, "0", "0", "0"], server.MapQueries);
+        Assert.Equal(["0", null, "0", "0", null], server.Queries);
     }
 
     /// <summary>A clock moved by hand: its monotonic timestamps only forward, its wall clock either way.</summary>
@@ -152,29 +241,29 @@ public sealed class ClickHouseServiceMapSettingsTests
 
     /// <summary>
     /// Answers each query as <c>reject</c> says, given the sort setting's value in it (null without it): an error (code,
-    /// message, with the HTTP status ClickHouse 25.8 gives it) or null for no rows. A kill (after a failed read) gets an
-    /// empty answer and isn't counted.
+    /// message, with the HTTP status ClickHouse 25.8 gives it) or null for no rows, after <c>hold</c> (if given) lets it.
+    /// A kill (after a failed read) gets an empty answer and isn't counted.
     /// </summary>
     private sealed class FakeClickHouse : IAsyncDisposable
     {
         private readonly WebApplication _app;
-        private readonly List<string?> _mapQueries = [];
+        private readonly List<string?> _queries = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
-        /// <summary>For each query but kills, in order, the sort setting's value in it (null without it).</summary>
-        public IReadOnlyList<string?> MapQueries
+        /// <summary>For each query but kills, in the order they arrived, the sort setting's value in it (null without it).</summary>
+        public IReadOnlyList<string?> Queries
         {
             get
             {
-                lock (_mapQueries)
+                lock (_queries)
                 {
-                    return [.. _mapQueries];
+                    return [.. _queries];
                 }
             }
         }
 
-        public static async Task<FakeClickHouse> StartAsync(Func<string?, (int Code, string Message)?> reject)
+        public static async Task<FakeClickHouse> StartAsync(Func<string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null)
         {
             var builder = WebApplication.CreateSlimBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -191,9 +280,14 @@ public sealed class ClickHouseServiceMapSettingsTests
                 }
 
                 var sortRatio = context.Request.Query.TryGetValue(ClickHouseEventStore.SortRatioSetting, out var value) ? value.ToString() : null;
-                lock (server._mapQueries)
+                lock (server._queries)
                 {
-                    server._mapQueries.Add(sortRatio);
+                    server._queries.Add(sortRatio);
+                }
+
+                if (hold is not null)
+                {
+                    await hold(sortRatio);
                 }
 
                 if (reject(sortRatio) is { } error)

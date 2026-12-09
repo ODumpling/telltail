@@ -22,22 +22,6 @@ public sealed partial class ClickHouseEventStore
     /// </summary>
     internal long ServiceMapSpillBytes { get; set; } = 512L * 1024 * 1024;
 
-    /// <summary>
-    /// Tests: makes the service map's, service performance's and trace search's aggregations two-level whatever their size. ClickHouse
-    /// spills only a two-level aggregation, which a few spans never become, so the spill settings alone don't spill them.
-    /// </summary>
-    internal bool ForceTwoLevelAggregation { get; set; }
-
-    // The settings that make an aggregation two-level from its first key when ForceTwoLevelAggregation is set.
-    private void AddTwoLevelAggregation(Dictionary<string, object> settings)
-    {
-        if (ForceTwoLevelAggregation)
-        {
-            settings["group_by_two_level_threshold"] = 1;
-            settings["group_by_two_level_threshold_bytes"] = 1;
-        }
-    }
-
     /// <inheritdoc />
     /// <remarks>
     /// Each span once (the first copy, as <see cref="GetTraceAsync"/>: a GROUP BY rather than a sort). Instead of joining
