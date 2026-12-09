@@ -13,7 +13,8 @@ namespace TellTail.IntegrationTests;
 /// Reports, never asserts, how long ClickHouse took over the filter searches of a test (#223: analysis time of filters
 /// at the length limit) or over its service maps, and other numbers a test measured there (<see cref="Note"/>). Each line goes to the test's output and, in GitHub Actions, to the
 /// job summary, since <c>dotnet test</c> shows no output of tests that pass. Also reads, for the spill reruns to assert,
-/// which of a test's queries spilled (<see cref="SpillsAsync"/>).
+/// which of a test's queries spilled (<see cref="SpillsAsync"/>), and for the trace filter tests, which trace searches ran
+/// on the old analyzer (<see cref="TraceSearchesOnTheOldAnalyzerAsync"/>).
 /// </summary>
 internal static class ClickHouseQueryLog
 {
@@ -74,6 +75,42 @@ internal static class ClickHouseQueryLog
     {
         var line = await ReadAsync(data, since, @"%SELECT trace\_id,%AS trace\_start%", cancellationToken);
         Note($"ClickHouse trace search: {Shape(filter)} ({filter.Length} characters)", line);
+    }
+
+    /// <summary>
+    /// Of each trace search that finished on <paramref name="data"/> since <paramref name="since"/>, whether it ran with
+    /// ClickHouse's old analyzer (<c>allow_experimental_analyzer</c> set to 0, #210); asserted by the trace filter tests.
+    /// Read again for up to 10 seconds while there are none, since ClickHouse may answer a query before it queues its log
+    /// row.
+    /// </summary>
+    public static async Task<IReadOnlyList<bool>> TraceSearchesOnTheOldAnalyzerAsync(Dataset data, long since, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("since", since);
+        parameters.AddParameter("like", @"%SELECT trace\_id,%AS trace\_start%");
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
+            var searches = new List<bool>();
+            using (var reader = await client.ExecuteReaderAsync(
+                $"SELECT Settings['allow_experimental_analyzer'] = '0' {Matching} AND type = 'QueryFinish' ORDER BY event_time_microseconds",
+                parameters, null, cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    searches.Add(Convert.ToBoolean(reader.GetValue(0), CultureInfo.InvariantCulture));
+                }
+            }
+
+            if (searches.Count > 0 || waited.Elapsed >= TimeSpan.FromSeconds(10))
+            {
+                return searches;
+            }
+
+            await Task.Delay(200, cancellationToken);
+        }
     }
 
     // The filter's first or term (cut at 60 characters) and how many there are.

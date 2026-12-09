@@ -29,6 +29,19 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// </summary>
     internal long TraceSpillBytes { get; set; } = 512L * 1024 * 1024;
 
+    /// <summary>
+    /// From this many characters of filter SQL, a trace search runs with ClickHouse's old analyzer
+    /// (<c>allow_experimental_analyzer = 0</c>). Trace search writes its filter twice, and at the length limit the new
+    /// analyzer spent longer analysing the SQL of some filters than the query timeout: on CI's ClickHouse 25.8,
+    /// <c>a = b or a = b or ...</c> (1.2 MB of SQL per copy) about 23 s and <c>a % a % ... = b</c> chains (1.8 MB)
+    /// about 74 s, which the old one ran in 5 and 10 s (#210). Ordinary filters, a few KiB of SQL, keep the new one:
+    /// there it costs nothing, and the old one raised the peak memory of a search over 1.2 million spans that doesn't
+    /// spill (361 to 436 MiB). About 80 attribute reads come to this size; every filter shape at the length limit the
+    /// tests run is at least 130 KiB. The translator's SQL keeps to what the old analyzer binds right (lambda names are
+    /// never reused in a statement).
+    /// </summary>
+    internal const int OldAnalyzerFilterSql = 64 * 1024;
+
     public async Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
     {
         if (spans.Count == 0)
@@ -129,19 +142,20 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
     /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
     /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The filter
-    /// is written twice, for the candidates and for each first copy, and the query runs with ClickHouse's old analyzer
-    /// (allow_experimental_analyzer = 0; the translator's SQL keeps to what it binds right): at the length limit, the
-    /// new analyzer's analysis of the filter's SQL was most of the time, past the query timeout (a = b or a = b or ...,
-    /// a % a % ... = b), and the old one runs those five to ten times faster (#210). The query is killed on cancel.
+    /// is written twice, for the candidates and for each first copy; a filter of at least
+    /// <see cref="OldAnalyzerFilterSql"/> characters of SQL runs with ClickHouse's old analyzer, which analyses one at the
+    /// length limit five to ten times faster (#210). The query is killed on cancel.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(search.From, search.To, parameters, "start");
+        var oldAnalyzer = false;
         if (search.Filter is not null)
         {
             var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans, now: search.Now);
             conditions.Add(tql.Sql);
+            oldAnalyzer = tql.Sql.Length >= OldAnalyzerFilterSql;
             AddParameters(parameters, tql.Parameters);
         }
 
@@ -185,9 +199,12 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         {
             ["max_bytes_before_external_group_by"] = TraceSpillBytes,
             ["max_bytes_before_external_sort"] = TraceSpillBytes,
-            // The old analyzer (#210): see the remarks.
-            ["allow_experimental_analyzer"] = 0,
         };
+        if (oldAnalyzer)
+        {
+            settings["allow_experimental_analyzer"] = 0;
+        }
+
         AddTwoLevelAggregation(settings);
         return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {

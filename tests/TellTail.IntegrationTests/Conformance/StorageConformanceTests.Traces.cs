@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Core.Traces;
 using TellTail.Query;
+using TellTail.Query.Sql;
 using TellTail.Server;
 using TellTail.Storage.ClickHouse;
 
@@ -189,17 +190,24 @@ public abstract partial class StorageConformanceTests<TBackend>
     public async Task Trace_filters_at_the_length_limit_run_on_the_store(string filter, string expected)
     {
         // The issue's shapes (#197), filled up to the length limit, and the heaviest ones (#210): a=b, which reads both
-        // attributes as every type, and modulo chains, the most syntax tree per character. On ClickHouse, the test
-        // output (and a GitHub Actions job summary) reports the time each took on the server.
+        // attributes as every type, and modulo chains, the most syntax tree per character. On ClickHouse they run on the
+        // old analyzer, whose analysis of them was five to ten times faster, and the test output (and a GitHub Actions
+        // job summary) reports the time each took on the server.
         Assert.True(filter.Length <= TqlParser.MaxLength);
         var data = await TraceLimitDatasetAsync();
         var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
 
-        var since = Backend is ClickHouseBackend ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+        var onClickHouse = Backend is ClickHouseBackend or MigratedBackend;
+        var since = onClickHouse ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
         var list = await ListTracesAsync(data, filter);
         if (Backend is ClickHouseBackend)
         {
             await ClickHouseQueryLog.ReportTracesAsync(data, since, filter, Ct);
+        }
+
+        if (onClickHouse)
+        {
+            Assert.Equal([true], await ClickHouseQueryLog.TraceSearchesOnTheOldAnalyzerAsync(data, since, Ct));
         }
 
         Assert.Equal(expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).Order(), list.Traces.Select(t => t.TraceId).Order());
@@ -216,8 +224,11 @@ public abstract partial class StorageConformanceTests<TBackend>
     };
 
     /// <summary>
-    /// Trace filters that read a path more than once, which ClickHouse reads from a column of the spans (#210): its value
-    /// as each type, in arithmetic, as null, exactly, in an array match's condition, beside other conditions.
+    /// A trace filter whose SQL is large runs on ClickHouse's old analyzer (#210): each filter here, alone and padded with
+    /// terms that match nothing past <see cref="ClickHouseEventStore.OldAnalyzerFilterSql"/> characters of SQL, finds the
+    /// same traces (on ClickHouse, the padded one on the old analyzer, the one alone on the new). Values as each type, in
+    /// arithmetic, as null, exactly, in arrays (lambdas, which the old analyzer binds wrongly when nested under one name),
+    /// patterns and extracts (bound once by a lambda).
     /// </summary>
     [Theory]
     [InlineData("a = b or b = a", "slow")]
@@ -230,16 +241,36 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("has(b) and b = 0 and b != a", "fast")]
     [InlineData("items[?] = a or a = 5", "slow")]
     [InlineData("items[*] = b and b != null", "fast")]
-    [InlineData("c = null and c = null", "fast,slow")]
+    [InlineData("items[*] > 0 and items[?] > 2", "slow")]
+    [InlineData("c = null and c in [1, null]", "fast,slow")]
     [InlineData("not (a = 1 or a = 2)", "")]
-    public async Task Trace_filters_reading_a_path_more_than_once_match_its_spans(string filter, string expected)
+    [InlineData("`http.route` like '/ord%' or `http.route` ci_contains 'HEALTH'", "fast,slow")]
+    [InlineData("extract(`http.route`, '/([a-z]+)') = 'health'", "fast")]
+    public async Task Trace_filters_with_large_sql_match_as_they_do_alone(string filter, string expected)
     {
         var data = await TraceLimitDatasetAsync();
         var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
+        var traces = expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).Order().ToList();
+        var padded = $"({filter}) or (z0 = 'x'";
+        for (var i = 1; SqlTranslator.Translate(TqlParser.Parse(padded + ")", TqlTarget.Spans), ClickHouseDialect.Instance, target: TqlTarget.Spans).Sql.Length < ClickHouseEventStore.OldAnalyzerFilterSql; i++)
+        {
+            padded += $" or z{i} = 'x'";
+        }
 
-        var list = await ListTracesAsync(data, filter);
+        padded += ")";
+        Assert.True(padded.Length <= TqlParser.MaxLength);
+        var onClickHouse = Backend is ClickHouseBackend or MigratedBackend;
 
-        Assert.Equal(expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).Order(), list.Traces.Select(t => t.TraceId).Order());
+        foreach (var (text, oldAnalyzer) in new[] { (filter, false), (padded, true) })
+        {
+            var since = onClickHouse ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+            var list = await ListTracesAsync(data, text);
+            Assert.Equal(traces, list.Traces.Select(t => t.TraceId).Order());
+            if (onClickHouse)
+            {
+                Assert.Equal([oldAnalyzer], await ClickHouseQueryLog.TraceSearchesOnTheOldAnalyzerAsync(data, since, Ct));
+            }
+        }
     }
 
     // a = b = 1 and items [1, 3] in the slow trace; a = 2, b = 0 and items [0] in the fast one.

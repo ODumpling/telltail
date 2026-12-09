@@ -14,6 +14,8 @@ A spilled sort is merged back from blocks of about 1 MiB (`prefer_external_sort_
 
 Some memory still grows with the spans even when the sorts spill: the ids of the matching traces, one key per span to keep only its first copy, and one block per spilled file while they're merged. A search over millions of spans can therefore still need up to about 1 GiB: 888 MiB for 4 million spans at the default limit, measured with 16 MiB blocks (922 MiB with 4 MiB blocks; 1.4 GiB without spilling).
 
+The list's query writes the filter twice: once to find the traces with a matching span, once to mark the matching spans. A filter that reads attributes many times can come to a megabyte of SQL or more near the 4096-character limit (`a = b or a = b or ...`, `a % a % ... = b`), and ClickHouse's analyzer then took longer than the [query timeout](/reference/configuration) to analyse it. So a filter whose SQL comes to 64 KiB or more (about 80 attribute reads; everyday filters are a few KiB) runs with ClickHouse's old analyzer (`allow_experimental_analyzer = 0`), which analyses those filters five to ten times faster: on ClickHouse 25.8, `a = b` up to the limit took 5 s rather than 23 s, and `a % a % ... = b` chains 10 s rather than 74 s. Analysing them can still take up to about 1.3 GiB of memory, whatever the number of spans. A settings profile that forbids changing `allow_experimental_analyzer` rejects those searches.
+
 The filter is TQL over **spans**: the shared built-ins (`@Timestamp` is the span's start, `@TraceId`, `@SpanId`, `@Service`, `@Environment`, `@Resource.<key>`), span attributes, and four span built-ins:
 
 | Built-in | Meaning |
