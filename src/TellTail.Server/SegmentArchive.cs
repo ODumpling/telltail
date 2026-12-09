@@ -200,8 +200,86 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
             return await UploadPartsAsync(key, localPath, length, cancellationToken);
         }
 
-        var response = await _client.PutObjectAsync(Put(key, localPath, md5), cancellationToken);
+        var response = await AttemptAsync(length, ct => _client.PutObjectAsync(Put(key, localPath, md5), ct), cancellationToken);
         return response.ETag?.Trim('"');
+    }
+
+    /// <summary>
+    /// How many times one upload request (a part, or a file in one request) is sent before its error is thrown, each time
+    /// after the client's own retries. Sending a part or a whole file again is harmless: it replaces what was there.
+    /// </summary>
+    internal int UploadAttempts { get; init; } = 3;
+
+    /// <summary>
+    /// The least average rate an upload request may go at (256 KiB/s), after <see cref="AttemptGrace"/>: one slower is given
+    /// up and sent again, so a connection that stalls without closing can't hold a snapshot up for ever (the client
+    /// itself never gives up on one). A 128 MiB part has 13.5 minutes.
+    /// </summary>
+    internal long MinBytesPerSecond { get; init; } = 256 << 10;
+
+    /// <summary>The time an upload request has besides its bytes at <see cref="MinBytesPerSecond"/>.</summary>
+    internal TimeSpan AttemptGrace { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>The wait before sending a request again, after the given failed attempt (1 s, then 4 s).</summary>
+    internal Func<int, TimeSpan> RetryDelay { get; init; } = attempt => TimeSpan.FromSeconds(attempt * attempt);
+
+    /// <summary>
+    /// Sends an idempotent upload request of <paramref name="size"/> bytes, again (up to <see cref="UploadAttempts"/>) when
+    /// it fails in a way that may pass (<see cref="Transient"/>) or takes longer than its size allows. A request still too
+    /// slow the last time is a <see cref="TimeoutException"/>, never mistaken for the caller's cancellation.
+    /// </summary>
+    private async Task<T> AttemptAsync<T>(long size, Func<CancellationToken, Task<T>> send, CancellationToken cancellationToken)
+    {
+        var limit = AttemptGrace + TimeSpan.FromSeconds((double)size / MinBytesPerSecond);
+        for (var attempt = 1; ; attempt++)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(limit);
+            try
+            {
+                return await send(deadline.Token);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                && (Transient(ex) || (ex is OperationCanceledException && deadline.IsCancellationRequested)))
+            {
+                if (attempt >= UploadAttempts)
+                {
+                    if (ex is OperationCanceledException)
+                    {
+                        throw new TimeoutException(
+                            $"An upload of {size} bytes was sent {attempt} times, and each took longer than {limit.TotalSeconds:F0} s.", ex);
+                    }
+
+                    throw;
+                }
+            }
+
+            await Task.Delay(RetryDelay(attempt), cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Whether an upload's failure may pass if it is sent again: the connection failed, or the service answered that it
+    /// couldn't take the request now (5xx, 408, 429) or that it lost it (499: the request was cancelled at its end, by a
+    /// restart say). Anything else (refused, a wrong MD5, no access, a missing file) fails the same way again.
+    /// </summary>
+    internal static bool Transient(Exception ex)
+    {
+        if (ex is AmazonServiceException { StatusCode: var status } && (int)status is 408 or 429 or 499 or >= 500)
+        {
+            return true;
+        }
+
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is HttpRequestException or System.Net.Sockets.SocketException
+                || (e is IOException && e is not FileNotFoundException and not DirectoryNotFoundException))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public async Task<bool> UploadIfAbsentAsync(string key, string localPath, byte[] md5, CancellationToken cancellationToken)
@@ -250,8 +328,8 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
 
     /// <summary>
     /// A multipart upload, each part checked in transit by its own Content-MD5 (the whole file's MD5 can't be: the
-    /// service only sees parts). An upload that fails is aborted, so no parts are left behind; the error that failed it
-    /// is the one thrown.
+    /// service only sees parts), and sent again when it fails in a way that may pass (<see cref="AttemptAsync"/>). An
+    /// upload that fails is aborted, so no parts are left behind; the error that failed it is the one thrown.
     /// </summary>
     private async Task<string?> UploadPartsAsync(string key, string localPath, long length, CancellationToken cancellationToken)
     {
@@ -264,19 +342,22 @@ internal sealed class S3SegmentArchive : ISegmentArchive, IDisposable
             foreach (var (number, offset, size) in PlanParts(length, PartSize))
             {
                 var md5 = await PartMd5Async(read, offset, size, cancellationToken);
-                var part = await _client.UploadPartAsync(
-                    new UploadPartRequest
-                    {
-                        BucketName = _bucket,
-                        Key = key,
-                        UploadId = upload.UploadId,
-                        PartNumber = number,
-                        FilePath = localPath,
-                        FilePosition = offset,
-                        PartSize = size,
-                        MD5Digest = Convert.ToBase64String(md5),
-                        UseChunkEncoding = false,
-                    },
+                var part = await AttemptAsync(
+                    size,
+                    ct => _client.UploadPartAsync(
+                        new UploadPartRequest
+                        {
+                            BucketName = _bucket,
+                            Key = key,
+                            UploadId = upload.UploadId,
+                            PartNumber = number,
+                            FilePath = localPath,
+                            FilePosition = offset,
+                            PartSize = size,
+                            MD5Digest = Convert.ToBase64String(md5),
+                            UseChunkEncoding = false,
+                        },
+                        ct),
                     cancellationToken);
                 parts.Add(new PartETag(number, part.ETag));
             }

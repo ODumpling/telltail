@@ -32,6 +32,12 @@ public sealed class MinioFixture : IAsyncLifetime
             _minio = new ContainerBuilder(Image)
                 .WithEnvironment("MINIO_ROOT_USER", User)
                 .WithEnvironment("MINIO_ROOT_PASSWORD", Password)
+
+                // Without it the image's setup starts a server of its own to configure its client and stops it once
+                // done, before starting the real one: the readiness check can pass on the setup server, and the first
+                // test then fails mid-request as it shuts down (499 "Client disconnected before response was ready").
+                // The tests make their own buckets, so the setup has nothing to do.
+                .WithEnvironment("MINIO_SKIP_CLIENT", "yes")
                 .WithPortBinding(Port, assignRandomHostPort: true)
                 .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(Port).ForPath("/minio/health/ready")))
                 .Build();

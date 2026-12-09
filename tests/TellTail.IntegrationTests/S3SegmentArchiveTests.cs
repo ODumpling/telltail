@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Reflection;
@@ -88,8 +89,90 @@ public sealed class S3SegmentArchiveTests : IDisposable
         var error = await Assert.ThrowsAsync<AmazonS3Exception>(() => archive.UploadAsync("snaps/files/big.parquet", path, MD5.HashData(bytes), Ct));
 
         Assert.Equal("The part was refused.", error.Message);
+        Assert.Single(fake.Requests.OfType<UploadPartRequest>(), p => Long(p.PartNumber) == 2);
         Assert.Equal("upload-1", Assert.Single(fake.Requests.OfType<AbortMultipartUploadRequest>()).UploadId);
         Assert.Empty(fake.Requests.OfType<CompleteMultipartUploadRequest>());
+    }
+
+    [Fact]
+    public async Task A_part_or_file_the_service_lost_or_couldnt_take_is_sent_again()
+    {
+        var (s3, fake) = FakeS3.Create();
+        var failures = new ConcurrentQueue<Exception>([
+            new AmazonS3Exception("Client disconnected before response was ready") { StatusCode = (HttpStatusCode)499, ErrorCode = "ClientDisconnected" },
+            new AmazonS3Exception("Slow down.") { StatusCode = HttpStatusCode.ServiceUnavailable, ErrorCode = "SlowDown" },
+        ]);
+        fake.FailPart = part => Long(part.PartNumber) == 2 && failures.TryDequeue(out var failure) ? failure : null;
+        var putFailures = 1;
+        fake.FailPut = _ => Interlocked.Decrement(ref putFailures) >= 0 ? new HttpRequestException("The connection was reset.", new IOException("reset")) : null;
+        using var archive = new S3SegmentArchive(s3, "bucket") { MultipartThreshold = 1000, PartSize = 400, RetryDelay = _ => TimeSpan.Zero };
+        var (path, bytes) = await FileOf(1200);
+        var (small, smallBytes) = await FileOf(10);
+
+        Assert.Equal("whole-3", await archive.UploadAsync("snaps/files/big.parquet", path, MD5.HashData(bytes), Ct));
+        Assert.NotNull(await archive.UploadAsync("snaps/files/small.parquet", small, MD5.HashData(smallBytes), Ct));
+
+        Assert.Equal([1L, 2L, 2L, 2L, 3L], fake.Requests.OfType<UploadPartRequest>().Select(p => Long(p.PartNumber)));
+        Assert.Equal(["\"etag-1\"", "\"etag-2\"", "\"etag-3\""], Assert.Single(fake.Requests.OfType<CompleteMultipartUploadRequest>()).PartETags.Select(p => p.ETag));
+        Assert.Empty(fake.Requests.OfType<AbortMultipartUploadRequest>());
+        Assert.Equal(2, fake.Requests.OfType<PutObjectRequest>().Count());
+        Assert.Equal(smallBytes, fake.Objects["snaps/files/small.parquet"]);
+    }
+
+    [Fact]
+    public async Task A_part_that_stalls_is_given_up_after_its_time_and_sent_again()
+    {
+        var (s3, fake) = FakeS3.Create();
+        var stalls = 1;
+        fake.StallPart = part => Long(part.PartNumber) == 1 && Interlocked.Decrement(ref stalls) >= 0;
+        using var archive = new S3SegmentArchive(s3, "bucket")
+        {
+            MultipartThreshold = 1000, PartSize = 400, AttemptGrace = TimeSpan.FromMilliseconds(200), RetryDelay = _ => TimeSpan.Zero,
+        };
+        var (path, bytes) = await FileOf(1200);
+
+        Assert.Equal("whole-3", await archive.UploadAsync("snaps/files/big.parquet", path, MD5.HashData(bytes), Ct));
+        Assert.Equal([1L, 1L, 2L, 3L], fake.Requests.OfType<UploadPartRequest>().Select(p => Long(p.PartNumber)));
+
+        // Stalled every time: a timeout once the attempts are spent (not a cancellation), and the upload aborted.
+        stalls = int.MaxValue;
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => archive.UploadAsync("snaps/files/big.parquet", path, MD5.HashData(bytes), Ct));
+        Assert.IsAssignableFrom<OperationCanceledException>(error.InnerException);
+        Assert.Equal(4 + 3, fake.Requests.OfType<UploadPartRequest>().Count());
+        Assert.Single(fake.Requests.OfType<AbortMultipartUploadRequest>());
+    }
+
+    [Fact]
+    public async Task A_cancelled_upload_is_not_sent_again()
+    {
+        var (s3, fake) = FakeS3.Create();
+        fake.StallPart = _ => true;
+        using var archive = new S3SegmentArchive(s3, "bucket") { MultipartThreshold = 1000, PartSize = 400, RetryDelay = _ => TimeSpan.Zero };
+        var (path, bytes) = await FileOf(1200);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        cancel.CancelAfter(TimeSpan.FromMilliseconds(200));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => archive.UploadAsync("snaps/files/big.parquet", path, MD5.HashData(bytes), cancel.Token));
+
+        Assert.Single(fake.Requests.OfType<UploadPartRequest>());
+    }
+
+    [Theory]
+    [InlineData(499, true)]
+    [InlineData(500, true)]
+    [InlineData(503, true)]
+    [InlineData(408, true)]
+    [InlineData(429, true)]
+    [InlineData(400, false)]
+    [InlineData(403, false)]
+    [InlineData(404, false)]
+    public void Only_failures_that_may_pass_are_sent_again(int status, bool transient)
+    {
+        Assert.Equal(transient, S3SegmentArchive.Transient(new AmazonS3Exception("x") { StatusCode = (HttpStatusCode)status }));
+        Assert.True(S3SegmentArchive.Transient(new HttpRequestException("reset", new System.Net.Sockets.SocketException())));
+        Assert.True(S3SegmentArchive.Transient(new IOException("The response ended prematurely.")));
+        Assert.False(S3SegmentArchive.Transient(new FileNotFoundException("gone")));
+        Assert.False(S3SegmentArchive.Transient(new InvalidOperationException("no")));
     }
 
     [Fact]
@@ -227,6 +310,9 @@ public sealed class S3SegmentArchiveTests : IDisposable
 
         public Func<PutObjectRequest, Exception?>? FailPut { get; set; }
 
+        /// <summary>Parts answered only by cancellation: a connection that stalls without closing.</summary>
+        public Func<UploadPartRequest, bool>? StallPart { get; set; }
+
         public Exception? AbortError { get; set; }
 
         public static (IAmazonS3 Client, FakeS3 Fake) Create()
@@ -251,6 +337,7 @@ public sealed class S3SegmentArchiveTests : IDisposable
             return request switch
             {
                 InitiateMultipartUploadRequest => Task.FromResult(new InitiateMultipartUploadResponse { UploadId = "upload-1" }),
+                UploadPartRequest part when StallPart?.Invoke(part) == true => Stall<UploadPartResponse>((CancellationToken)args![1]!),
                 UploadPartRequest part => FailPart?.Invoke(part) is { } failed
                     ? Task.FromException<UploadPartResponse>(failed)
                     : Task.FromResult(new UploadPartResponse { ETag = $"\"etag-{Long(part.PartNumber)}\"" }),
@@ -312,6 +399,12 @@ public sealed class S3SegmentArchiveTests : IDisposable
         {
             Objects.TryRemove(key, out _);
             return new DeleteObjectResponse();
+        }
+
+        private static async Task<T> Stall<T>(CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new UnreachableException();
         }
 
         private static AmazonS3Exception NotFound() => new("Not found.") { StatusCode = HttpStatusCode.NotFound, ErrorCode = "NoSuchKey" };
