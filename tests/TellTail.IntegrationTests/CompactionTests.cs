@@ -752,6 +752,21 @@ public sealed class SegmentCompactorTests
         await compactor.RunAsync(Ct);
         Assert.Equal(["0 still to do; 1 left as they are", "0 still to do; 2 left as they are"], Progress());
 
+        // A segment whose size the catalog lacks and whose file is gone: warned about, but no progress line on that alone.
+        var gone = await CompactionTests.SealProfiles(store, yesterday.AddDays(-2), 3);
+        using (var duck = new DuckDB.NET.Data.DuckDBConnection($"DataSource={Path.Combine(server.DataPath, DuckDbEventStore.FileName)}"))
+        {
+            await duck.OpenAsync(Ct);
+            await using var command = duck.CreateCommand();
+            command.CommandText = $"UPDATE profile_segments SET stack_bytes = NULL WHERE id = '{gone.Id}'";
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        File.Move(Path.Combine(server.DataPath, gone.Path), Path.Combine(server.DataPath, gone.Path) + ".gone");
+        await compactor.RunAsync(Ct);
+        Assert.Equal(2, Progress().Length);
+        Assert.Single(logs.Messages, m => m.Level == LogLevel.Warning && m.Text.Contains(gone.Path, StringComparison.Ordinal));
+
         string[] Progress() => [.. logs.Messages
             .Select(m => m.Text)
             .Where(t => t.StartsWith("Rewrote ", StringComparison.Ordinal) && t.Contains("frame ids", StringComparison.Ordinal))
