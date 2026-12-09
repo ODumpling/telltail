@@ -61,8 +61,15 @@ public static class EventSnapshots
     public const string RunsPrefix = "runs/";
     public const string LeasesPrefix = "leases/";
 
-    /// <summary>A snapshot's work folder in the data folder (exported tables, downloads), deleted when it ends.</summary>
+    /// <summary>
+    /// The start of the name of a snapshot's, retention's or take-over's work folder in the data folder (exported tables,
+    /// downloads): each makes a new one (<c>snapshot-tmp-&lt;random&gt;</c>, holding <see cref="WorkMarker"/>) and deletes only
+    /// it when it ends. One a crash left is deleted by the next of them (<see cref="ReclaimWorkFolders"/>).
+    /// </summary>
     public const string WorkFolder = "snapshot-tmp";
+
+    /// <summary>The empty file in a work folder that says TellTail made it, so a folder left by a crash is TellTail's to delete.</summary>
+    public const string WorkMarker = ".telltail-work";
 
     /// <summary>
     /// The start of a restore's work folder's name in the data folder (downloaded tables): each restore makes a new one
@@ -150,9 +157,7 @@ public static class EventSnapshots
         await store.SnapshotLock.WaitAsync(cancellationToken);
         try
         {
-            var work = Path.Combine(store.DataPath, WorkFolder);
-            DeleteFolder(work);
-            Directory.CreateDirectory(work);
+            var work = NewWorkFolder(store.DataPath);
             try
             {
                 // Before anything is written (or cleaned up): a destination this store doesn't own is left as it is.
@@ -210,6 +215,17 @@ public static class EventSnapshots
                         throw new ArgumentException($"{target.Location} already holds snapshot {id}.", nameof(options));
                     }
 
+                    // Nor a journal (an earlier run's with this id, the only record of what it left; or a file TellTail didn't
+                    // write), under its name or, where the file system ignores case, another spelling: never replaced, nor
+                    // deleted once this one is published.
+                    if ((await target.ListAsync(journalKey, cancellationToken)).Any(o => o.Key == journalKey)
+                        || (await target.AliasedAsync([journalKey], cancellationToken)).Count > 0)
+                    {
+                        throw new ArgumentException(
+                            $"{target.Location} already holds {journalKey} (an earlier run's journal with this id, or a file TellTail didn't write): a snapshot id is never used twice.",
+                            nameof(options));
+                    }
+
                     var writes = copy.Where(f => !known.ContainsKey(f.Path)).Select(f => FilesPrefix + f.Path).Concat(tableKeys).Append(manifestKey).ToList();
                     if (writes.FirstOrDefault(k => existing.Contains(k) && !referenced.Contains(k) && !journals.Keys.Contains(k)) is { } foreign)
                     {
@@ -224,8 +240,8 @@ public static class EventSnapshots
                     {
                         throw new SnapshotException(
                             SnapshotError.NotOwner,
-                            $"{target.Location} holds a file where the snapshot would write {alias}, spelled otherwise (the file system ignores case), which TellTail didn't write: the snapshot won't write over it. "
-                            + "Move it out of the destination, then take the snapshot again.");
+                            $"{target.Location} holds a file or folder where the snapshot would write {alias}, spelled otherwise (the file system ignores case), which TellTail didn't make: the snapshot won't write over or into it. "
+                            + "Move it out of the destination (an empty folder too), then take the snapshot again.");
                     }
 
                     // Every key it may write, recorded before it writes any: retention deletes only what TellTail wrote.
@@ -397,7 +413,7 @@ public static class EventSnapshots
                 catch when (!published)
                 {
                     // Its manifest only if it tried to write it: never one already there.
-                    if (await CleanUpAsync(target, lease, created, created.Contains(manifestKey) ? manifestKey : null) && journalWritten)
+                    if (await CleanUpAsync(target, lease, created, created.Contains(manifestKey) ? manifestKey : null) && journalWritten && lease.Holds)
                     {
                         await TryDeleteAsync(target, journalKey);
                     }
@@ -438,9 +454,7 @@ public static class EventSnapshots
         await store.SnapshotLock.WaitAsync(cancellationToken);
         try
         {
-            var work = Path.Combine(store.DataPath, WorkFolder);
-            DeleteFolder(work);
-            Directory.CreateDirectory(work);
+            var work = NewWorkFolder(store.DataPath);
             try
             {
                 SnapshotOwner? current;
@@ -458,7 +472,10 @@ public static class EventSnapshots
                     return null;
                 }
 
-                if (!options.Force && (await OtherLeasesAsync(target, store.SnapshotStoreId, options.Clock, cancellationToken)).Fresh is [var held, ..])
+                // A lease stored further ahead than a lease lasts may be a live server's whose clock (or the destination's) is
+                // off: refused too, the operator to say (--force) that its server is stopped.
+                if (!options.Force && await OtherLeasesAsync(target, store.SnapshotStoreId, options.Clock, cancellationToken) is var others
+                    && others.Fresh.Concat(others.Ahead).FirstOrDefault() is { } held)
                 {
                     throw InUse(target, held, options.Clock);
                 }
@@ -557,11 +574,10 @@ public static class EventSnapshots
         DuckDbEventStore store, ISnapshotTarget target, SnapshotRetention retention, CancellationToken cancellationToken)
     {
         await store.SnapshotLock.WaitAsync(cancellationToken);
-        var work = Path.Combine(store.DataPath, WorkFolder);
+        string? work = null;
         try
         {
-            DeleteFolder(work);
-            Directory.CreateDirectory(work);
+            work = NewWorkFolder(store.DataPath);
             var owner = await RequireOwnerAsync(store, target, cancellationToken);
             await using var lease = await Lease.AcquireAsync(target, owner, "applying retention", retention.Clock, work, cancellationToken);
             lease.Owner = await EnsureProbedAsync(target, lease.Owner, probed: false, lease.FenceAsync, work, cancellationToken);
@@ -645,7 +661,11 @@ public static class EventSnapshots
         }
         finally
         {
-            DeleteFolder(work);
+            if (work is not null)
+            {
+                DeleteFolder(work);
+            }
+
             store.SnapshotLock.Release();
         }
     }
@@ -843,17 +863,20 @@ public static class EventSnapshots
         }
     }
 
-    // What opening the store creates (DuckDB's database and write-ahead log): a restore needs a data folder without them.
-    private static readonly string[] StoreFiles = [DuckDbEventStore.FileName, DuckDbEventStore.FileName + ".wal"];
+    // What opening the store creates (DuckDB's database and write-ahead log), and the store's id in snapshots: a restore
+    // needs a data folder without them, so the restored store is new and gets an id of its own (an old server's would make
+    // it that server, owner of its destination).
+    private static readonly string[] StoreFiles = [DuckDbEventStore.FileName, DuckDbEventStore.FileName + ".wal", DuckDbEventStore.StoreIdFile];
 
     // The folder every signal's segments are in (segments/events, segments/spans, …).
     private const string SegmentsRoot = "segments";
 
     /// <summary>
     /// Refuses a data folder a restore can't safely open a new store in: one holding the store's database or write-ahead
-    /// log (which may be a hard link to another file), or a file anywhere in its segments folder (opening the store would
-    /// delete it), or a link where the restore or the store's open write (the segments folder and anything in it, the work
-    /// folder, the store's files). Nothing else in the folder is looked at; the data folder itself may be a link.
+    /// log (which may be a hard link to another file) or its snapshot id (an old server's), or a file anywhere in its
+    /// segments folder (opening the store would delete it), or a link where the restore or the store's open write (the
+    /// segments folder and anything in it, the lock file; the work folders are new). Nothing else in the folder is looked
+    /// at; the data folder itself may be a link.
     /// </summary>
     private static void CheckRestoreFolder(string dataPath)
     {
@@ -866,11 +889,11 @@ public static class EventSnapshots
                     throw new SnapshotException(
                         SnapshotError.NotEmpty,
                         $"The data folder {dataPath} already holds an event store ({name}): a snapshot restores only into a data folder without one, even an empty one. "
-                        + $"Restore into a new data folder; or, if the store there holds no event data you need, stop the server and remove {DuckDbEventStore.FileName}, {DuckDbEventStore.FileName}.wal and the {SegmentsRoot} folder first.");
+                        + $"Restore into a new data folder; or, if the store there holds no event data you need, stop the server and remove {DuckDbEventStore.FileName}, {DuckDbEventStore.FileName}.wal, {DuckDbEventStore.StoreIdFile} and the {SegmentsRoot} folder first.");
                 }
             }
 
-            foreach (var name in new[] { SegmentsRoot, WorkFolder, DuckDbEventStore.LockFileName, DuckDbEventStore.StoreIdFile })
+            foreach (var name in new[] { SegmentsRoot, DuckDbEventStore.LockFileName })
             {
                 CheckLink(dataPath, Path.Combine(dataPath, name));
             }
@@ -1323,12 +1346,15 @@ public static class EventSnapshots
     /// <summary>
     /// Other stores' leases in the destination (by key): those the destination stored less than <see cref="LeaseExpiry"/>
     /// from now, either way (its clock may be a little ahead of this one), with <see cref="SnapshotLease.HeartbeatAt"/>
-    /// set to when; and the stale ones TellTail wrote (retention deletes those).
+    /// set to when; those stored further ahead than that (no use for retention's drain, but a take-over is refused over
+    /// them: their server's clock may be off); and the stale ones TellTail wrote, those ahead included (retention deletes
+    /// them: a live server writes its lease again).
     /// </summary>
-    private static async Task<(List<SnapshotLease> Fresh, List<string> Stale)> OtherLeasesAsync(
+    private static async Task<(List<SnapshotLease> Fresh, List<SnapshotLease> Ahead, List<string> Stale)> OtherLeasesAsync(
         ISnapshotTarget target, string storeId, TimeProvider clock, CancellationToken cancellationToken)
     {
         var fresh = new List<SnapshotLease>();
+        var ahead = new List<SnapshotLease>();
         var stale = new List<string>();
         var now = clock.GetUtcNow();
         foreach (var entry in await target.ListAsync(LeasesPrefix, cancellationToken))
@@ -1354,31 +1380,44 @@ public static class EventSnapshots
             // recorded: a server whose clock ran ahead would otherwise hold the destination up until this one's caught up.
             // One stored further ahead than a lease lasts is no lease anyone renews.
             var renewed = entry.LastModified;
+            var found = lease is { StoreId.Length: > 0 }
+                ? lease with { HeartbeatAt = renewed }
+                : new SnapshotLease { StoreId = entry.Key[LeasesPrefix.Length..^ManifestExtension.Length], HeartbeatAt = renewed };
             if ((now - renewed).Duration() < LeaseExpiry)
             {
-                fresh.Add(lease is { StoreId.Length: > 0 }
-                    ? lease with { HeartbeatAt = renewed }
-                    : new SnapshotLease { StoreId = entry.Key[LeasesPrefix.Length..^ManifestExtension.Length], HeartbeatAt = renewed });
+                fresh.Add(found);
+                continue;
             }
-            else if (lease is not null && entry.Key == LeaseKey(lease.StoreId))
+
+            if (renewed > now)
+            {
+                ahead.Add(found);
+            }
+
+            if (lease is not null && entry.Key == LeaseKey(lease.StoreId))
             {
                 stale.Add(entry.Key);
             }
         }
 
-        return (fresh, stale);
+        return (fresh, ahead, stale);
     }
 
     private static string LeaseKey(string storeId) => LeasesPrefix + storeId + ManifestExtension;
 
     private static SnapshotException InUse(ISnapshotTarget target, SnapshotLease lease, TimeProvider clock)
     {
-        var ago = (int)(clock.GetUtcNow() - lease.HeartbeatAt).TotalMinutes;
+        var age = clock.GetUtcNow() - lease.HeartbeatAt;
+        var server = $"the server of store {lease.StoreId}{(lease.Host is null ? "" : $" on {lease.Host}")} is {lease.Operation ?? "writing"} there";
         return new SnapshotException(
             SnapshotError.InUse,
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"{target.Location} is in use: the server of store {lease.StoreId}{(lease.Host is null ? "" : $" on {lease.Host}")} is {lease.Operation ?? "writing"} there (its lease was renewed at {lease.HeartbeatAt:u}, {ago} minute(s) ago). Stop that server first: once its lease is {LeaseExpiry.TotalMinutes} minutes old (at {lease.HeartbeatAt + LeaseExpiry:u}), the destination can be taken over. Only if that server is stopped for sure, take over now with --force."));
+            age >= TimeSpan.Zero
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{target.Location} is in use: {server} (its lease was renewed at {lease.HeartbeatAt:u}, {(int)age.TotalMinutes} minute(s) ago). Stop that server first: once its lease is {LeaseExpiry.TotalMinutes} minutes old (at {lease.HeartbeatAt + LeaseExpiry:u}), the destination can be taken over. Only if that server is stopped for sure, take over now with --force.")
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{target.Location} may be in use: {server} (its lease was stored at {lease.HeartbeatAt:u}, {Math.Ceiling(-age.TotalMinutes)} minute(s) in the future: that server's clock, or the destination's, is off). Stop that server first; once it is stopped for sure, take over with --force."));
     }
 
     /// <summary>
@@ -1386,7 +1425,7 @@ public static class EventSnapshots
     /// it changes anything there: written when taken, renewed every <see cref="LeaseRenewal"/> (once the owner file shows the
     /// destination still the store's), deleted when let go. <see cref="FenceAsync"/>, before each write that matters or
     /// batch of deletes, stops the work once the destination was taken over, or once the lease couldn't be renewed for
-    /// <see cref="LeaseHold"/> (by this machine's monotonic clock): well before another server would take it to be stale.
+    /// <see cref="LeaseHold"/> (by this machine's monotonic clock, or its wall clock): well before another server would take it to be stale.
     /// </summary>
     private sealed class Lease : IAsyncDisposable
     {
@@ -1398,6 +1437,7 @@ public static class EventSnapshots
         private readonly DateTimeOffset _acquiredAt;
         private readonly CancellationTokenSource _stop = new();
         private long _renewed;
+        private long _renewedWallTicks;
         private volatile bool _lost;
         private Task _renewing = Task.CompletedTask;
 
@@ -1425,7 +1465,16 @@ public static class EventSnapshots
         }
 
         /// <summary>Whether it is still held (<see cref="ThrowIfLost"/> wouldn't refuse).</summary>
-        public bool Holds => !_lost && _clock.GetElapsedTime(Interlocked.Read(ref _renewed)) <= LeaseHold;
+        public bool Holds => !_lost && !Lapsed;
+
+        /// <summary>
+        /// Whether the lease went unrenewed for longer than <see cref="LeaseHold"/>, by the monotonic clock or by the wall
+        /// clock: where the monotonic clock doesn't count time suspended (a suspended Linux VM), the wall clock does. A wall
+        /// clock set forward only stops the work early; one set back is no lapse.
+        /// </summary>
+        private bool Lapsed =>
+            _clock.GetElapsedTime(Interlocked.Read(ref _renewed)) > LeaseHold
+            || _clock.GetUtcNow().UtcTicks - Interlocked.Read(ref _renewedWallTicks) > LeaseHold.Ticks;
 
         /// <summary>Refuses (<see cref="SnapshotError.NotOwner"/>) once the destination was found taken over, or the lease couldn't be renewed lately.</summary>
         public void ThrowIfLost()
@@ -1435,7 +1484,7 @@ public static class EventSnapshots
                 throw new SnapshotException(SnapshotError.NotOwner, $"{_target.Location} was taken over by another store while this server was writing there: it stopped.");
             }
 
-            if (_clock.GetElapsedTime(Interlocked.Read(ref _renewed)) > LeaseHold)
+            if (Lapsed)
             {
                 throw new SnapshotException(
                     SnapshotError.NotOwner,
@@ -1469,6 +1518,7 @@ public static class EventSnapshots
         private async Task WriteAsync(CancellationToken cancellationToken)
         {
             var started = _clock.GetTimestamp();
+            var startedWall = _clock.GetUtcNow().UtcTicks;
             var path = Path.Combine(_work, "lease-" + Guid.NewGuid().ToString("N") + ManifestExtension);
             try
             {
@@ -1483,6 +1533,7 @@ public static class EventSnapshots
                 };
                 await File.WriteAllBytesAsync(path, JsonSerializer.SerializeToUtf8Bytes(record, Json), cancellationToken);
                 await _target.PutAsync(_key, path, null, cancellationToken);
+                Interlocked.Exchange(ref _renewedWallTicks, startedWall);
                 Interlocked.Exchange(ref _renewed, started);
             }
             finally
@@ -1975,6 +2026,53 @@ public static class EventSnapshots
         }
 
         return (Convert.ToHexStringLower(sha.GetHashAndReset()), md5.GetHashAndReset());
+    }
+
+    /// <summary>
+    /// Makes a new work folder in <paramref name="dataPath"/> (<see cref="WorkFolder"/>-&lt;random&gt;, with
+    /// <see cref="WorkMarker"/>), after deleting those a crash left. Called under the store's snapshot lock, so none of
+    /// them is in use. A folder already there by its name is never taken or deleted.
+    /// </summary>
+    private static string NewWorkFolder(string dataPath)
+    {
+        ReclaimWorkFolders(dataPath);
+        var folder = Path.Combine(dataPath, WorkFolder + "-" + Guid.NewGuid().ToString("N"));
+        if (Path.Exists(folder))
+        {
+            throw new IOException($"{folder} is already there.");
+        }
+
+        Directory.CreateDirectory(folder);
+        using (new FileStream(Path.Combine(folder, WorkMarker), FileMode.CreateNew, FileAccess.Write))
+        {
+        }
+
+        return folder;
+    }
+
+    /// <summary>
+    /// Deletes the work folders a snapshot, retention or take-over left when its process stopped: named
+    /// <see cref="WorkFolder"/>-&lt;32 hex digits&gt;, not a link, holding <see cref="WorkMarker"/>. Anything else in the data
+    /// folder, whatever its name, is left.
+    /// </summary>
+    internal static void ReclaimWorkFolders(string dataPath)
+    {
+        try
+        {
+            foreach (var folder in new DirectoryInfo(dataPath).EnumerateDirectories(WorkFolder + "-*"))
+            {
+                var suffix = folder.Name[(WorkFolder.Length + 1)..];
+                if (suffix.Length == 32 && suffix.All(char.IsAsciiHexDigitLower) && folder.LinkTarget is null
+                    && (folder.Attributes & FileAttributes.ReparsePoint) == 0 && File.Exists(Path.Combine(folder.FullName, WorkMarker)))
+                {
+                    DeleteFolder(folder.FullName);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Left for the next run.
+        }
     }
 
     private static void DeleteFolder(string folder)

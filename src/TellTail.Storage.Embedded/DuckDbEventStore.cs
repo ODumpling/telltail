@@ -194,10 +194,11 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     {
         var dataPath = folder.DataPath;
         folder.BeginStore();
-        var connectionString = new DuckDBConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ConnectionString;
-        var keepAlive = new DuckDBConnection(connectionString);
+        DuckDBConnection? keepAlive = null;
         try
         {
+            var connectionString = new DuckDBConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ConnectionString;
+            keepAlive = new DuckDBConnection(connectionString);
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
             command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema;
@@ -223,8 +224,15 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         }
         catch
         {
-            keepAlive.Dispose();
-            folder.EndStore();
+            try
+            {
+                keepAlive?.Dispose();
+            }
+            finally
+            {
+                folder.EndStore();
+            }
+
             throw;
         }
     }
@@ -479,15 +487,22 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         }
 
         _disposed = true;
-        _keepAlive.Dispose();
-        _sealLock.Dispose();
-        _maintenanceLock.Dispose();
-        _snapshotLock.Dispose();
-        _reaper.DeleteUnreferenced();
-        _folder.EndStore();
-        if (_ownsFolder)
+        try
         {
-            _folder.Dispose();
+            _keepAlive.Dispose();
+            _sealLock.Dispose();
+            _maintenanceLock.Dispose();
+            _snapshotLock.Dispose();
+            _reaper.DeleteUnreferenced();
+        }
+        finally
+        {
+            // Whatever failed closing, the folder is let go: otherwise nothing in this process could open it again.
+            _folder.EndStore();
+            if (_ownsFolder)
+            {
+                _folder.Dispose();
+            }
         }
     }
 
@@ -553,8 +568,14 @@ public sealed class DataFolderLock : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _file.Dispose();
-            DuckDbEventStore.ReleaseFolder(DataPath);
+            try
+            {
+                _file.Dispose();
+            }
+            finally
+            {
+                DuckDbEventStore.ReleaseFolder(DataPath);
+            }
         }
     }
 }

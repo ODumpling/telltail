@@ -127,7 +127,10 @@ public sealed class S3SegmentArchiveTests : IDisposable
         fake.StallPart = part => Long(part.PartNumber) == 1 && Interlocked.Decrement(ref stalls) >= 0;
         using var archive = new S3SegmentArchive(s3, "bucket")
         {
-            MultipartThreshold = 1000, PartSize = 400, AttemptGrace = TimeSpan.FromMilliseconds(200), RetryDelay = _ => TimeSpan.Zero,
+            MultipartThreshold = 1000,
+            PartSize = 400,
+            AttemptGrace = TimeSpan.FromMilliseconds(200),
+            RetryDelay = _ => TimeSpan.Zero,
         };
         var (path, bytes) = await FileOf(1200);
 

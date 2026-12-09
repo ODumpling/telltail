@@ -27,8 +27,9 @@ public interface ISnapshotTarget
 
     /// <summary>
     /// Those of <paramref name="keys"/> (which <see cref="ListAsync"/> didn't list) where something is stored under another
-    /// spelling, which a write would replace: in a folder on a file system that ignores case, <c>files/Segments/a</c> is
-    /// where <c>files/segments/a</c> would be written. Object storage keys are exact, so there are none.
+    /// spelling, which a write would replace or land in: in a folder on a file system that ignores case, <c>files/Segments/a</c>
+    /// is where <c>files/segments/a</c> would be written, and an empty <c>files/Segments/</c> where it would go. Object storage
+    /// keys are exact, so there are none.
     /// </summary>
     Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken);
 
@@ -115,17 +116,21 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
         var files = slash >= 0 || prefix.Length == 0
             ? Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             : Directory.EnumerateFileSystemEntries(folder, prefix + "*").SelectMany(e => Directory.Exists(e) ? Directory.EnumerateFiles(e, "*", SearchOption.AllDirectories) : [e]);
+        var found = files.Select(file => (File: file, Key: Path.GetRelativePath(_root, file).Replace('\\', '/'))).ToList();
+        var spelled = found.Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
         var objects = new List<ArchiveObject>();
-        foreach (var file in files)
+        foreach (var (file, listed) in found)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var key = Path.GetRelativePath(_root, file).Replace('\\', '/');
+            var key = listed;
 
-            // On a file system that ignores case the prefix found a folder spelled otherwise (Files/ for files/): what is
-            // in it is at the prefix, so listed under it (a write there would replace it).
-            if (!key.StartsWith(prefix, StringComparison.Ordinal) && key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            // Where the file system ignores case, the prefix found a folder spelled otherwise (Files/ for files/): what is
+            // in it is at the prefix, so listed under it (a write there would replace it). Where it doesn't, the prefix's
+            // spelling names another file (or none), and this one isn't under it.
+            if (!key.StartsWith(prefix, StringComparison.Ordinal) && key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && prefix + key[prefix.Length..] is var respelled && !spelled.Contains(respelled) && File.Exists(PathOf(respelled)))
             {
-                key = prefix + key[prefix.Length..];
+                key = respelled;
             }
 
             if (key.StartsWith(prefix, StringComparison.Ordinal))
@@ -158,8 +163,40 @@ public sealed class DirectorySnapshotTarget(string root) : ISnapshotTarget
             .Any(f => Path.GetRelativePath(_root, f).Replace('\\', '/').StartsWith(prefix, StringComparison.Ordinal)));
     }
 
-    public Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<string>>([.. keys.Where(k => Path.Exists(PathOf(k)))]);
+    public Task<IReadOnlyList<string>> AliasedAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken)
+    {
+        // A key is spelled otherwise on disk when something is at its path, or one of its folders is there under another
+        // name (an empty Segments/ left where segments/ would be made: the file would go into it).
+        var folders = new Dictionary<string, bool>(StringComparer.Ordinal);
+        bool Misspelled(string folder)
+        {
+            if (!folders.TryGetValue(folder, out var misspelled))
+            {
+                var path = PathOf(folder);
+                var name = Path.GetFileName(path);
+                misspelled = Directory.Exists(path)
+                    && !new DirectoryInfo(Path.GetDirectoryName(path)!)
+                        .EnumerateDirectories(name, new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, AttributesToSkip = 0 })
+                        .Any(d => d.Name == name);
+                folders[folder] = misspelled;
+            }
+
+            return misspelled;
+        }
+
+        var aliased = new List<string>();
+        foreach (var key in keys)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var parts = key.Split('/');
+            if (Path.Exists(PathOf(key)) || Enumerable.Range(1, parts.Length - 1).Any(n => Misspelled(string.Join('/', parts[..n]))))
+            {
+                aliased.Add(key);
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<string>>(aliased);
+    }
 
     public async Task<string?> PutAsync(string key, string localPath, byte[]? md5, CancellationToken cancellationToken)
     {

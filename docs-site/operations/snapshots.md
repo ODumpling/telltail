@@ -49,7 +49,8 @@ A snapshot holds no lock that ingest, queries, seals, compaction, retention or a
 
 A first snapshot of a large store, tiered storage especially (each archived segment is downloaded, checked, and uploaded
 again), can take hours: at about 100 MB/s, 1 TB takes about three hours. Meanwhile only the segments it hasn't copied yet
-are kept from deletion, at most four archived segments are on local disk at once (in `snapshot-tmp` in the data folder),
+are kept from deletion, at most four archived segments are on local disk at once (in a new `snapshot-tmp-<random>` folder in the data folder,
+deleted when it ends; one a crash leaves is deleted by the next snapshot, retention pass or take-over),
 and every later snapshot copies only what is new.
 
 ## Incremental, and checked
@@ -117,7 +118,8 @@ crash leaves is deleted by a later retention pass.
 
 ### One server per destination
 
-Each store has an id (kept in `snapshot-store-id` in its data folder; a store restored from a snapshot gets a new one).
+Each store has an id (kept in `snapshot-store-id` in its data folder; a store restored from a snapshot gets a new one: a
+restore refuses a data folder that still holds an old one).
 The first snapshot into a destination claims it, writing that id to `telltail-snapshots.json` only if there is none: in
 a folder with a rename that doesn't replace, in object storage with a conditional write (`If-None-Match: *`), so of two
 servers claiming one at once, one wins. The storage service must support conditional writes (AWS S3 and most
@@ -153,8 +155,9 @@ While the owner changes anything in the destination (a snapshot, a retention pas
 `leases/<store id>.json`: which store, on which host, doing what, renewed every 5 minutes and deleted when it's done. A
 lease not renewed for 30 minutes is **stale**: its server is taken to be stopped. A lease's age is judged by when the
 destination stored it (the storage service's clock, or the file's last-written time), not by the time its server
-recorded, so a server whose clock ran ahead doesn't hold the destination up longer; one stored more than 30 minutes in
-the future is stale too. A take-over is refused (`InUse`,
+recorded, so a server whose clock ran ahead doesn't hold the destination up longer. One stored more than 30 minutes in
+the future doesn't hold retention up, but a take-over is refused over it too (`InUse`, without `--force`): its server's
+clock, or the destination's, is off, and that server may be running. A take-over is refused (`InUse`,
 naming the server, what it's doing and when its lease was last renewed) while another store's lease is fresh: stop that
 server, and once its lease is let go (it is when the server stops cleanly) or stale, take over. If the old server is
 stopped for sure but its lease isn't stale yet (it crashed, or its host is gone), `--force` takes over at once:
@@ -168,23 +171,25 @@ step, before it publishes anything: it reads the owner file again before it writ
 every 100 file writes, and before each batch of 100 deletes (retention, or cleaning up after a failed snapshot), and stops
 (`NotOwner`) once another store owns the destination. It also stops on its own once it couldn't renew its lease for 15
 minutes (half the time it takes to go stale, so clocks may disagree by a few minutes), before another server could take
-the destination over without `--force`: it looks before every file write and every delete, and before it deletes the
-journal and repair reports of a snapshot it published. While another store's lease is fresh, the new owner's retention deletes no file
+the destination over without `--force`: by the machine's monotonic clock or its wall clock, whichever has gone further
+(a suspended Linux VM's monotonic clock doesn't count the suspension; its wall clock does). It looks before every file
+write and every delete, and before it deletes the journal and repair reports of a snapshot it published or cleaned up after. While another store's lease is fresh, the new owner's retention deletes no file
 no snapshot names (the run shows a warning), and files written in the last hour never.
 
 What remains, by design rather than chance: a server paused longer than its lease lasts (a stopped process resumed), or
 one still running when `--force` was used, finishes **what it was doing** when it resumes before a check stops it: the
-writes under way (up to 4 at once) or one delete. Where the machine's monotonic clock doesn't count time suspended (a
-suspended Linux VM), a resumed server doesn't notice the pause itself, and goes on until its next look at the owner file
-or its next lease renewal finds the destination taken over: at most 100 file writes, or one batch of up to 100 deletes.
-Deletes can only be of files no snapshot it could read named, which the new owner may have just reused; the next snapshot checks every file it names is
+writes under way (up to 4 at once) or one delete. A wall clock set back during the pause hides it from that check;
+then the server goes on until its next look at the owner file or its next lease renewal finds the destination taken
+over: at most 100 file writes, or one batch of up to 100 deletes. Deletes can only be of files no snapshot it could read named, which the new owner may have just reused; the next snapshot checks every file it names is
 there before it is published, and a missing one makes it fail and copy it again. Stop the old server before taking over
 (without `--force`) and there is no window at all.
 
 Two writes of the owner file aren't conditional: a take-over's, and the one recording the check above. Two take-overs
 run at once, or a take-over landing between a server's last check of the owner file and its recording, can have one
-replace the other. That never deletes anything: the store the file names then owns the destination, and the other's
-next check refuses it (`NotOwner`), naming the owner, so you take over again.
+replace the other: a recording delayed past a take-over makes the old store the owner again. That never deletes
+anything: the store the file names then owns the destination, and the other's next check refuses it (`NotOwner`), naming
+the owner, so you stop that server and take over again. Replacing the file only if unchanged (`If-Match`) would close
+this, but S3-compatible services support it far less widely than the `If-None-Match` writes TellTail requires.
 
 ### What retention deletes
 
@@ -198,7 +203,9 @@ another tool's) is never deleted, whatever its name, even after a take-over of a
 `snapshot verify` lists those under `files/` and `snapshots/`. A snapshot never writes over such a file either: if
 one is just where a segment of the store would go (or would be, on a file system that ignores case, spelled otherwise:
 `Files/segments/…`), the snapshot fails (`NotOwner`), naming it, and goes ahead once it is moved away. Nor does it
-write over a snapshot of its own id (one given twice), nor does its cleanup delete one.
+write over a snapshot of its own id (one given twice), or a run journal of its id (an interrupted run's, the only record
+of what it left, or a file TellTail didn't write; spelled otherwise too where case is ignored), nor does its cleanup
+delete one.
 
 A failed snapshot deletes what it added that no snapshot names (read again after deleting its manifest, so if the
 manifest's write went through and deleting it failed, nothing it names is deleted). If the manifest's write fails but it
@@ -299,12 +306,13 @@ failed or refused, 2 bad arguments.
 4. Start the server on the folder. Unsealed rows are sealed by the next seal as usual.
 
 A restore is refused, changing nothing, when the data folder holds an event store (`hot.duckdb` or its write-ahead log,
-even an empty one, which could be a hard link to another file: if it holds nothing you need, stop the server and remove
-them and the `segments` folder) or files anywhere in its `segments` folder (any signal's: `events`, `spans`,
+even an empty one, which could be a hard link to another file, or `snapshot-store-id`, an old server's id, which would
+make the restored server that one, owner of its destination: if the store holds nothing you need, stop the server and
+remove them and the `segments` folder) or files anywhere in its `segments` folder (any signal's: `events`, `spans`,
 `metrics`, `profiles`; opening the store would delete them), when another restore or a server has the folder, when the snapshot isn't there, when its manifest has no format this server knows, lacks a table or a file's size or
 SHA-256, or names a file that isn't a plain path in the segments folder (`..`, `.`, empty parts, a part ending in a dot or
 space, a device name) or an impossible size, SHA-256 or sequence number, when the data folder has a link where the restore
-or the store writes (its `segments` folder itself or anything in it, the snapshot work folder, the store's files: a
+or the store writes (its `segments` folder itself or anything in it, the lock file `store.lock`: a
 symbolic link, junction or mounted folder), and when it was taken by a newer TellTail (a newer manifest format, or columns this
 server doesn't have): restore it with that version or newer. Only those paths are looked at: the data folder may itself
 be a link, or sit at a volume's root beside `lost+found` or other folders the server can't read. A restore holds the data folder from
