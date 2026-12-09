@@ -132,7 +132,7 @@ public sealed partial class DuckDbEventStore
                 }
 
                 await using var delete = connection.CreateCommand();
-                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes, bloom, archive_key";
+                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes, bloom, archive_key, {(signal.FramesTable is null ? "NULL::VARCHAR" : "frames")}";
                 delete.Parameters.Add(new DuckDBParameter("cutoff", cutoff.Value));
                 await using var reader = await delete.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
@@ -150,6 +150,11 @@ public sealed partial class DuckDbEventStore
                     if (!reader.IsDBNull(3))
                     {
                         files.Add(reader.GetString(3));
+                    }
+
+                    if (!reader.IsDBNull(5))
+                    {
+                        files.Add(reader.GetString(5));
                     }
                 }
             }

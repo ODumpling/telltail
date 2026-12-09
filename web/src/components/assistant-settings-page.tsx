@@ -12,15 +12,17 @@ import {
   type AssistantProvider,
   type AssistantSettings,
 } from '@/lib/api'
+import { useMounted } from '@/lib/use-mounted'
 
 /** Settings › Assistant (Admins): the language model endpoint, and whether the assistant and data sharing are on. */
 export function AssistantSettingsPage() {
   const { data, isPending, isError, refetch } = useQuery(assistantSettingsQuery)
   // Bumped to start the form again from the latest settings (after someone else saved them).
   const [generation, setGeneration] = useState(0)
+  const mounted = useMounted()
   const reload = async () => {
     await refetch()
-    setGeneration((g) => g + 1)
+    if (mounted()) setGeneration((g) => g + 1)
   }
 
   return (

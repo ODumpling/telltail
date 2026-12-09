@@ -6,6 +6,7 @@ using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Migration.Events;
 using TellTail.Server;
@@ -308,6 +309,84 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         }
     }
 
+    // #280: profile segments of both formats (stacks of names, and frame ids with a frames file beside them) reach ClickHouse
+    // as names, a stack that repeats a frame and an empty one included. A frames file is deleted only after its segment file
+    // (SegmentFileReaper), so one gone beside its segment file is lost (r3): its names are looked up in the other frames
+    // files (ids are hashes of names), and a segment they all name copies whole. One with a name found nowhere fails a
+    // backfill and a cutover, naming the file and the way out, rather than skip the segment and never finish; the command
+    // line's --unknown-frames placeholder copies it with that frame as <unknown frame …>. A segment whose segment file is
+    // gone too counts as deleted by retention.
+    [Fact]
+    public async Task Profile_segments_of_both_formats_migrate_as_names()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        SegmentInfo resolved, retired, deleted;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+            await store.AppendAsync([Profile(1, ["main", "f", "f", "leaf"]), Profile(2, [])], Ct);
+            await store.SealProfilesAsync(Ct);
+            store.WriteFormat = SegmentInfo.CurrentFormat;
+            await store.AppendAsync([Profile(4, ["main", "é\U0001F600", "é\U0001F600"]), Profile(8, [])], Ct);
+            await store.SealProfilesAsync(Ct);
+            await store.AppendAsync([Profile(32, ["main", "é\U0001F600"])], Ct);
+            resolved = (await store.SealProfilesAsync(Ct))!;
+            await store.AppendAsync([Profile(16, ["main", "retired"])], Ct);
+            retired = (await store.SealProfilesAsync(Ct))!;
+            await store.AppendAsync([Profile(64, ["main", "gone"])], Ct);
+            deleted = (await store.SealProfilesAsync(Ct))!;
+        }
+
+        File.Delete(Path.Combine(_dataPath, resolved.Frames!));
+        var frames = Path.Combine(_dataPath, retired.Frames!);
+        File.Delete(frames);
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            Assert.Equal(5, migration.State.Snapshot.Count);
+            // Retention deleted this one since the migration started: skipped as deleted.
+            File.Delete(Path.Combine(_dataPath, deleted.Path));
+            File.Delete(Path.Combine(_dataPath, deleted.Frames!));
+
+            var error = await Assert.ThrowsAsync<LostFrameNamesException>(() => migration.BackfillAsync(cancellationToken: Ct));
+            Assert.Equal(frames, error.FramesFile);
+            Assert.Contains($"has 1 frame id with no name (one: {ProfileSample.FrameId("retired"):x16}): its frames file {frames} is missing", error.Message);
+            Assert.Contains("This run didn't search the hot table", error.Message);
+            Assert.Contains($"Restore {frames} from a backup of the data folder", error.Message);
+            Assert.Contains("--unknown-frames placeholder", error.Message);
+            Assert.False(migration.State.Copied.ContainsKey(retired.Path));
+
+            using (var store = DuckDbEventStore.Open(_dataPath))
+            {
+                error = await Assert.ThrowsAsync<LostFrameNamesException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
+                Assert.Equal(frames, error.FramesFile);
+            }
+        }
+
+        // The command line: the same error without the option; with it, the segment is copied with a placeholder.
+        var (code, output) = await RunAsync("migrate", "events", "--to", "clickhouse");
+        Assert.Equal(1, code);
+        Assert.Contains("--unknown-frames placeholder", output);
+        (code, output) = await RunAsync("migrate", "events", "--to", "clickhouse", "--unknown-frames", "placeholder");
+        Assert.True(code == 0, output);
+        Assert.Contains($"{retired.Path}: 1 rows (0 already there), 1 lost frame names copied as <unknown frame …>", output);
+        var copied = EventMigrationState.Read(_dataPath)!.Copied;
+        Assert.Equal(4, copied.Count);
+        Assert.False(copied.ContainsKey(deleted.Path));
+
+        using var reader = await ch.ExecuteReaderAsync("SELECT arrayStringConcat(stack, ';'), value FROM profile_samples ORDER BY value", null, null, Ct);
+        var rows = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add($"{reader.GetString(0)} {Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)}");
+        }
+
+        Assert.Equal(
+            ["main;f;f;leaf 1", " 2", "main;é\U0001F600;é\U0001F600 4", " 8", $"main;<unknown frame {ProfileSample.FrameId("retired"):x16}> 16", "main;é\U0001F600 32"],
+            rows);
+    }
+
     [Fact]
     public async Task Refuses_a_target_with_data_and_bad_arguments()
     {
@@ -327,6 +406,9 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "postgres")).Code);
         Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "clickhouse")).Code);
         Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "clickhouse", "--overwrite")).Code);
+        Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "clickhouse", "--unknown-frames", "maybe")).Code);
+        Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "clickhouse", "--unknown-frames")).Code);
+        Assert.Equal(2, (await RunAsync("migrate", "metadata", "--to", "postgres", "--unknown-frames", "placeholder")).Code);
     }
 
     private const string TraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -343,6 +425,20 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         IngestedAt = start.AddSeconds(retry ? 2 : 0),
         Service = "checkout",
         Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonSerializer.SerializeToElement(1e300) },
+    };
+
+    private static ProfileSample Profile(long value, string[] stack) => new()
+    {
+        Timestamp = T0,
+        EndTime = T0,
+        Service = "checkout",
+        Type = "cpu",
+        Unit = "nanoseconds",
+        Stack = stack,
+        Value = value,
+        // One profile each: two empty stacks of one profile would share ClickHouse's dedup key (the value isn't in it).
+        ProfileId = "p" + value.ToString(CultureInfo.InvariantCulture),
+        IngestedAt = T0,
     };
 
     private static string Describe(LogEvent e) =>

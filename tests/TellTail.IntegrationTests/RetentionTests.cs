@@ -158,6 +158,31 @@ public sealed class RetentionStoreTests : IDisposable
         Assert.Equal(0, reaper.PendingCount);
     }
 
+    // #280 r2: a profile segment's frames file goes only after its segment file, the reverse of the order they're written
+    // in, so a segment file whose delete fails is never left without its names (an event migration would fail on it).
+    [Fact]
+    public void A_frames_file_waits_for_its_segment_file()
+    {
+        var segment = Path.Combine(_dataPath, "seg.parquet");
+        var frames = Path.Combine(_dataPath, "seg" + DuckDbEventStore.FramesExtension);
+        var other = Path.Combine(_dataPath, "other" + DuckDbEventStore.FramesExtension);
+        Directory.CreateDirectory(segment); // can't be deleted as a file, as above
+        File.WriteAllText(frames, "names");
+        File.WriteAllText(other, "names of an archived segment, whose segment file is long gone");
+        var reaper = new SegmentFileReaper(_dataPath);
+
+        reaper.Retire(["seg" + DuckDbEventStore.FramesExtension, "seg.parquet", "other" + DuckDbEventStore.FramesExtension]);
+
+        Assert.Equal(2, reaper.PendingCount);
+        Assert.True(File.Exists(frames));
+        Assert.False(File.Exists(other));
+
+        Directory.Delete(segment);
+        reaper.DeleteUnreferenced();
+        Assert.Equal(0, reaper.PendingCount);
+        Assert.False(File.Exists(frames));
+    }
+
     [Fact]
     public async Task Queries_and_seals_running_during_retention_never_fail_or_see_partial_segments()
     {

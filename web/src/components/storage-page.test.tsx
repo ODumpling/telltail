@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { renderApp, signedIn } from '@/test/render-app'
+import { renderApp, signedIn, signedInAs } from '@/test/render-app'
 import type { Segment, StorageUsage } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
 
@@ -85,6 +85,7 @@ const usage: StorageUsage = {
     segmentCount: 1,
     segmentRows: 8_000,
     segmentBytes: 64 * 1024,
+    missingFramesFiles: [],
     segments: [
       segment({
         id: 'p',
@@ -157,11 +158,12 @@ describe('Settings > Storage', () => {
     expect(within(profileSegments).getByRole('columnheader', { name: 'Samples' })).toBeInTheDocument()
     const [profileRow] = within(profileSegments).getAllByRole('row').slice(1)
     expect(within(profileRow).getAllByRole('cell')[1]).toHaveTextContent((8_000).toLocaleString())
+    expect(screen.queryByText(/missing their frames file/)).not.toBeInTheDocument()
   })
 
   it('shows zero metric data points and profile samples when there are none, like spans', async () => {
     const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
-    stubStorage({ ...usage, metrics: none, profiles: none })
+    stubStorage({ ...usage, metrics: none, profiles: { ...none, missingFramesFiles: [] } })
 
     renderApp('/settings/storage')
 
@@ -174,6 +176,37 @@ describe('Settings > Storage', () => {
     expect(stat('Profile samples')).toHaveTextContent(/^Profile samples0/)
     expect(screen.getByText('No sealed profile segments yet.')).toBeInTheDocument()
     expect(screen.getByText('No sealed metric segments yet.')).toBeInTheDocument()
+  })
+
+  const missing = ['segments/profiles/2026/12/03/seg-a.frames', 'segments/profiles/2026/12/04/seg-b.frames']
+
+  it('lists the frames files profile segments are missing', async () => {
+    stubStorage({ ...usage, profiles: { ...usage.profiles, missingFramesFiles: missing } })
+    renderApp('/settings/storage')
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(/^Profile segments missing their frames file: 2\. Their stacks show <unknown frame …>/)
+    expect(alert).toHaveTextContent('Restore each file below')
+    expect(alert).not.toHaveTextContent('Ask an admin')
+    const files = within(alert).getByRole('list', { name: 'Missing frames files' })
+    expect(within(files).getAllByRole('listitem').map((item) => item.textContent)).toEqual(missing)
+  })
+
+  it('asks a viewer to have an admin restore missing frames files', async () => {
+    const storage = { ...usage, profiles: { ...usage.profiles, missingFramesFiles: missing.slice(0, 1) } }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        if (String(input) === '/api/auth/state') return signedInAs('Viewer')
+        if (String(input) === '/api/admin/storage') return Response.json(storage)
+        return new Response(null, { status: 404 })
+      }),
+    )
+    renderApp('/settings/storage')
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Ask an admin to restore each file below')
+    expect(within(alert).getByRole('listitem')).toHaveTextContent(missing[0])
   })
 
   it('shows the last retention run', async () => {

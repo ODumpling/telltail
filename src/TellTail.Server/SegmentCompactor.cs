@@ -67,7 +67,7 @@ public sealed partial class SegmentCompactor(
     [LoggerMessage(LogLevel.Information, "Compacted {Merged} segments into {Written} ({BytesBefore} → {BytesAfter} bytes, {Dropped} expired rows dropped)")]
     private partial void LogCompacted(int merged, int written, long bytesBefore, long bytesAfter, long dropped);
 
-    [LoggerMessage(LogLevel.Warning, "Compaction left profile segment {Path} as it is: its stacks' sizes couldn't be read from the file ({Error})")]
+    [LoggerMessage(LogLevel.Warning, "Compaction left profile segment {Path} as it is: {Error}")]
     private partial void LogUnreadable(string path, string error);
 
     [LoggerMessage(LogLevel.Error, "Compaction pass failed; retrying in {Delay}")]

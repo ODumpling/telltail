@@ -7,7 +7,8 @@ namespace TellTail.Storage.Embedded;
 /// <param name="Format">
 /// Which columns the file holds: <see cref="CurrentFormat"/>, or an older format, whose missing columns read NULL
 /// (0: written before error grouping, without <c>error_group</c> or <c>pattern</c>; 1: written before log patterns, an
-/// event segment without <c>pattern</c>). Metric segments have the same columns in every format.
+/// event segment without <c>pattern</c>; 2 and older: a profile segment's stacks are lists of frame names, with no
+/// <see cref="Frames"/> file). Metric segments have the same columns in every format.
 /// </param>
 /// <param name="ArchiveKey">Its object's key when the segment is archived in object storage; <c>null</c> when it is local.</param>
 public sealed record SegmentInfo(
@@ -25,8 +26,25 @@ public sealed record SegmentInfo(
     int Format = SegmentInfo.CurrentFormat,
     string? ArchiveKey = null)
 {
-    /// <summary>The format segment files are written in: 2, with <c>error_group</c> and the event's <c>pattern</c>.</summary>
-    public const int CurrentFormat = 2;
+    /// <summary>
+    /// The format segment files are written in: 3, with <c>error_group</c>, the event's <c>pattern</c> and profile stacks
+    /// as frame ids (<see cref="FrameIdsFormat"/>).
+    /// </summary>
+    public const int CurrentFormat = 3;
+
+    /// <summary>
+    /// The first format whose profile segments store each stack as a list of frame ids
+    /// (<see cref="Core.Profiles.ProfileSample.FrameId"/>), their names in the segment's <see cref="Frames"/> file.
+    /// </summary>
+    public const int FrameIdsFormat = 3;
+
+    /// <summary>
+    /// Profile segments of <see cref="FrameIdsFormat"/> or later: their frame names file (<c>seg-&lt;id&gt;.frames</c>, a
+    /// Parquet file of <c>frame_id</c> and <c>name</c>, one row for each frame the segment's stacks hold), relative like
+    /// <see cref="Path"/>. It stays local when the segment is archived and goes with it. <c>null</c> for other signals and
+    /// older profile segments.
+    /// </summary>
+    public string? Frames { get; init; }
 
     /// <summary>
     /// Profile segments: their stacks' sizes summed (<c>stack_size</c>: frame names' UTF-8 bytes plus 32 a frame), which

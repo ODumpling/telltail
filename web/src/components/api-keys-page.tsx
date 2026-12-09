@@ -20,6 +20,7 @@ import {
 import { parseProperties } from '@/lib/properties'
 import { BrowserFields, BrowserSettings, BrowserSnippet } from '@/components/api-key-browser'
 import { emptyBrowserDraft, isBrowserAccess, parseBrowserDraft } from '@/lib/browser-access'
+import { useMounted } from '@/lib/use-mounted'
 
 export function ApiKeysPage() {
   const { data, isPending, isError } = useQuery(apiKeysQuery)
@@ -81,6 +82,7 @@ export function ApiKeysPage() {
 
 function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismiss: () => void }) {
   const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const mounted = useMounted()
   return (
     <div role="status" className="flex flex-col gap-3 rounded-md border border-primary/40 bg-primary/5 p-4">
       <p className="text-sm">
@@ -100,8 +102,12 @@ function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismis
             // The clipboard API is missing on plain-HTTP origins other than localhost.
             if (!navigator.clipboard) return setCopy('failed')
             navigator.clipboard.writeText(created.token).then(
-              () => setCopy('copied'),
-              () => setCopy('failed'),
+              () => {
+                if (mounted()) setCopy('copied')
+              },
+              () => {
+                if (mounted()) setCopy('failed')
+              },
             )
           }}
         >

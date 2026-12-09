@@ -31,6 +31,8 @@ Copies events and spans from the data folder into an empty ClickHouse database, 
 
 Only local segment files are copied: while any segment is in [object storage](/operations/tiered-storage), the migration refuses to start and to cut over.
 
+Profile segments store frame ids, with the names in a frames file beside each segment, and ClickHouse stores names. So the copy first writes each profile segment with its names put back to a temporary file in `migration/` in the data folder, one segment at a time, and deletes it once sent. Keep that much free space there: usually about the size of the segment and its frames file, but up to many times more for a segment of many distinct names that vary from stack to stack (at most about the total length of its stacks' frame names, before compression; a test segment of 2 million frames of 20,000 distinct names took 15 MB, against 0.7 MB for the segment and its frames file). A frames file missing beside its segment file, unreadable (cut short or damaged), or lacking a name the segment uses, is lost: the frames file is deleted only after its segment file. A frame's id is a hash of its name, so the copy first looks the missing names up in every other frames file in the data folder, and, when the copy runs in the server (the UI's copy, before the cutover), the hot table; if it finds them all the segment copies as usual. A command-line run can't read the hot table while the server runs, and the cutover seals it first, but each seal moves its names into a frames file: running the copy again after the server's next seal may find more. If some are named nowhere, the copy stops at that segment with an error naming its frames file, rather than leave frames out. Restore that file from a backup of the data folder and run the copy again, or, without a backup, copy the segment with those frames named `<unknown frame xxxxxxxxxxxxxxxx>` (the id in hex), as profile reads already show them: `--unknown-frames placeholder` on the command line, or **Resume with placeholders** in the UI (offered after that error). The choice holds for that run only, and covers every lost frames file the run reaches; the default stays to stop.
+
 ### From the UI
 
 Admins: **Settings › Storage › Move to ClickHouse**.
@@ -53,6 +55,8 @@ sudo -u telltail env Storage__DataPath=/var/lib/telltail \
 ```
 
 Then **stop the server** and run the same command with `--cutover`. It seals and copies the rest, compares row counts per segment and per day, and only if they match records the switch. Start the server: it now uses ClickHouse (an explicit `Storage__Provider` still wins). With the server already stopped, `--cutover` alone does everything in one go.
+
+Add `--unknown-frames placeholder` to copy a profile segment whose frames file is lost (see above) with the lost frame names as `<unknown frame …>`; the command lists each segment copied so, with the number of names lost.
 
 The UI and the command line share the same state file, so you can start in one and finish in the other.
 

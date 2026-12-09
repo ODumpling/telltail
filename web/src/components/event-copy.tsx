@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useRouter } from '@tanstack/react-router'
 import { Check, Copy, Link2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { useMounted } from '@/lib/use-mounted'
 
 type CopyState = { what: 'link' | 'json'; result: 'copied' | 'failed' } | null
 
@@ -12,6 +13,7 @@ type CopyState = { what: 'link' | 'json'; result: 'copied' | 'failed' } | null
 export function useEventCopy(id: string, json: string | undefined) {
   const router = useRouter()
   const [state, setState] = useState<CopyState>(null)
+  const mounted = useMounted()
 
   useEffect(() => {
     if (state?.result !== 'copied') return
@@ -24,8 +26,12 @@ export function useEventCopy(id: string, json: string | undefined) {
     // The clipboard API is missing on plain-HTTP origins other than localhost.
     if (!navigator.clipboard) return setState({ what, result: 'failed' })
     navigator.clipboard.writeText(text).then(
-      () => setState({ what, result: 'copied' }),
-      () => setState({ what, result: 'failed' }),
+      () => {
+        if (mounted()) setState({ what, result: 'copied' })
+      },
+      () => {
+        if (mounted()) setState({ what, result: 'failed' })
+      },
     )
   }
   const copied = (what: 'link' | 'json') => state?.what === what && state.result === 'copied'

@@ -77,6 +77,7 @@ public sealed partial class StorageMigration(
     private TaskCompletionSource _requestsDone = Done();
     private Task _copy = Task.CompletedTask;
     private string? _error;
+    private bool _lostFrameNames;
     private string? _current;
     private DateTimeOffset _runStartedAt;
     private long _runRows;
@@ -306,8 +307,11 @@ public sealed partial class StorageMigration(
         return null;
     });
 
-    /// <summary>Copies what is left (after a pause, a failure or a restart).</summary>
-    public Task<MigrationRefusal?> ResumeAsync(CancellationToken cancellationToken) => ExclusiveAsync(async () =>
+    /// <summary>
+    /// Copies what is left (after a pause, a failure or a restart). <paramref name="unknownFrames"/>, for this run only:
+    /// what the copy does with profile frame names lost with a frames file (<see cref="MigrationStatus.LostFrameNames"/>).
+    /// </summary>
+    public Task<MigrationRefusal?> ResumeAsync(UnknownFrameNames unknownFrames, CancellationToken cancellationToken) => ExclusiveAsync(async () =>
     {
         if (ReadState() is not { Phase: EventMigrationPhase.Backfilling } state)
         {
@@ -332,7 +336,7 @@ public sealed partial class StorageMigration(
         }
 
         File.Delete(PausedPath);
-        LaunchCopy(migration.Migration);
+        LaunchCopy(migration.Migration, unknownFrames);
         return null;
     });
 
@@ -374,6 +378,7 @@ public sealed partial class StorageMigration(
         using var migration = opened.Migration!;
         _stopRequested = false;
         _error = null;
+        _lostFrameNames = false;
         StartRun();
         var progress = new SyncProgress(p => OnCopied(p, pausable: false));
         try
@@ -420,6 +425,13 @@ public sealed partial class StorageMigration(
         catch (Exception e)
         {
             LogCutOverFailed(e);
+            if (e is LostFrameNamesException)
+            {
+                // Shown with the status, so the wizard offers resuming with placeholders (then cutting over again).
+                _error = Describe(e);
+                _lostFrameNames = true;
+            }
+
             return new MigrationRefusal(
                 StatusCodes.Status500InternalServerError, $"The cutover failed and nothing was switched: {Describe(e)}");
         }
@@ -480,7 +492,10 @@ public sealed partial class StorageMigration(
             [.. state.Copied.Values.OrderByDescending(c => c.CopiedAt).Take(20)],
             _error,
             _verification,
-            _cutOverHere);
+            _cutOverHere)
+        {
+            LostFrameNames = _lostFrameNames && _error is not null && !copying,
+        };
     }
 
     private EventMigrationState? ReadState() => EventMigrationState.Read(dataPath);
@@ -526,7 +541,7 @@ public sealed partial class StorageMigration(
     {
         try
         {
-            return (await ClickHouseMigration.OpenAsync(dataPath, connectionString, cancellationToken), null);
+            return (WithStore(await ClickHouseMigration.OpenAsync(dataPath, connectionString, cancellationToken)), null);
         }
         catch (EventMigrationException e)
         {
@@ -539,21 +554,30 @@ public sealed partial class StorageMigration(
     }
 
     // Called with the operations lock held (or at startup).
-    private void LaunchCopy(ClickHouseMigration? opened)
+    // Names a lost profile frames file held may be in the hot table, which this process has open.
+    private ClickHouseMigration WithStore(ClickHouseMigration migration)
+    {
+        migration.HotFrameNames = store.ReadHotFrameNamesAsync;
+        return migration;
+    }
+
+    private void LaunchCopy(ClickHouseMigration? opened, UnknownFrameNames unknownFrames = UnknownFrameNames.Fail)
     {
         _stopRequested = false;
         _error = null;
+        _lostFrameNames = false;
         StartRun();
         var cancellationToken = _stopping.Token;
-        _copy = Task.Run(() => CopyAsync(opened, cancellationToken), CancellationToken.None);
+        _copy = Task.Run(() => CopyAsync(opened, unknownFrames, cancellationToken), CancellationToken.None);
     }
 
-    private async Task CopyAsync(ClickHouseMigration? opened, CancellationToken cancellationToken)
+    private async Task CopyAsync(ClickHouseMigration? opened, UnknownFrameNames unknownFrames, CancellationToken cancellationToken)
     {
         ClickHouseMigration? migration = opened;
         try
         {
-            migration ??= await ClickHouseMigration.OpenAsync(dataPath, null, cancellationToken);
+            migration ??= WithStore(await ClickHouseMigration.OpenAsync(dataPath, null, cancellationToken));
+            migration.UnknownFrames = unknownFrames;
             var progress = new SyncProgress(p => OnCopied(p, pausable: true));
             await migration.BackfillAsync(progress, cancellationToken);
             ThrowIfStopRequested();
@@ -574,6 +598,7 @@ public sealed partial class StorageMigration(
         catch (Exception e)
         {
             _error = Describe(e);
+            _lostFrameNames = e is LostFrameNamesException;
             LogCopyFailed(e);
         }
         finally
@@ -596,6 +621,11 @@ public sealed partial class StorageMigration(
     {
         _runRows += progress.Rows;
         _current = progress.Path;
+        if (progress.UnknownFrames > 0)
+        {
+            LogUnknownFramesCopied(progress.Path, progress.UnknownFrames);
+        }
+
         if (pausable)
         {
             ThrowIfStopRequested();
@@ -635,6 +665,9 @@ public sealed partial class StorageMigration(
 
     [LoggerMessage(LogLevel.Information, "ClickHouse migration: every sealed segment is copied; ready to cut over")]
     private partial void LogCopied();
+
+    [LoggerMessage(LogLevel.Warning, "ClickHouse migration: copied profile segment {Path} with {Count} lost frame names as <unknown frame …>, as asked")]
+    private partial void LogUnknownFramesCopied(string path, int count);
 
     [LoggerMessage(LogLevel.Error, "ClickHouse migration: copying failed; resume it from Settings › Storage")]
     private partial void LogCopyFailed(Exception exception);
@@ -698,4 +731,11 @@ public sealed record MigrationStatus(
     IReadOnlyList<SegmentCheckpoint> RecentSegments,
     string? Error,
     MigrationVerification? Verification,
-    bool RestartRequired);
+    bool RestartRequired)
+{
+    /// <summary>
+    /// The copy stopped at a profile segment whose frames file is lost, some of its frame names nowhere else (<see cref="Error"/>
+    /// names the file): resuming with <c>unknownFrames=placeholder</c> copies them as <c>&lt;unknown frame …&gt;</c>.
+    /// </summary>
+    public bool LostFrameNames { get; init; }
+}

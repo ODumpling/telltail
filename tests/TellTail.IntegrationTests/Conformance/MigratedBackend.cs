@@ -9,13 +9,15 @@ namespace TellTail.IntegrationTests;
 /// keeps query results identical. The first checkpoint (after sealing) starts the migration and backfills, so later
 /// batches are dual-written by the running server; after the last batch the server stops, the migration cuts over
 /// (sealing and copying the rest, rows already dual-written skipped) and a server on the same data folder, with no
-/// provider configured, comes up on ClickHouse. A data set written without seeding stays embedded.
+/// provider configured, comes up on ClickHouse. A data set written without seeding stays embedded. Every other seal
+/// writes the format from before profile frame ids (stacks of names), so the migration sends both.
 /// </summary>
 public sealed class MigratedBackend : StorageBackend
 {
     private readonly ClickHouseBackend _clickHouse = new();
     private readonly Dictionary<TellTailFactory, (IReadOnlyDictionary<string, string> Settings, Action<IServiceCollection> Services)> _embedded = [];
     private readonly List<string> _folders = [];
+    private int _seals;
 
     public override ValueTask InitializeAsync() => _clickHouse.InitializeAsync();
 
@@ -36,6 +38,7 @@ public sealed class MigratedBackend : StorageBackend
             return;
         }
 
+        store.WriteFormat = Interlocked.Increment(ref _seals) % 2 == 0 ? SegmentInfo.CurrentFormat : SegmentInfo.FrameIdsFormat - 1;
         await store.SealAsync(TestContext.Current.CancellationToken);
         await store.SealSpansAsync(TestContext.Current.CancellationToken);
         await store.SealMetricsAsync(TestContext.Current.CancellationToken);

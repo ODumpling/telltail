@@ -1,6 +1,8 @@
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
+using TellTail.Data.Users;
 using TellTail.Storage.Embedded;
 using static TellTail.Server.StorageAdminEndpoints;
 
@@ -30,6 +32,35 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Equal(storage.HotBytes, storage.TotalBytes);
         Assert.Equal((0L, 0L, 0), (storage.Spans.TotalRows, storage.Spans.HotRows, storage.Spans.SegmentCount));
         Assert.Empty(storage.Spans.Segments);
+    }
+
+    // #280 r3, r4: a profile segment's frames file deleted by hand (its frames read as unknown) is listed where an operator
+    // looks, by its path, and no longer once restored. A viewer sees it too.
+    [Fact]
+    public async Task Lists_the_frames_files_profile_segments_are_missing()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var at = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var segments = new List<SegmentInfo>();
+        foreach (var name in new[] { "a", "b" })
+        {
+            await store.AppendAsync([Profile(at, name)], Ct);
+            segments.Add((await store.SealProfilesAsync(Ct))!);
+        }
+
+        var storage = await Get(client);
+        Assert.Equal(2, storage.Profiles.SegmentCount);
+        Assert.Empty(storage.Profiles.MissingFramesFiles);
+
+        var frames = Path.Combine(_dataPath, segments[1].Frames!);
+        File.Move(frames, frames + ".away");
+        Assert.Equal([segments[1].Frames!], (await Get(client)).Profiles.MissingFramesFiles);
+        Assert.Equal([segments[1].Frames!], (await Get(server.CreateAuthenticatedClient(Role.Viewer))).Profiles.MissingFramesFiles);
+
+        File.Move(frames + ".away", frames);
+        Assert.Empty((await Get(client)).Profiles.MissingFramesFiles);
     }
 
     [Fact]
@@ -102,6 +133,19 @@ public sealed class StorageAdminTests : IDisposable
         DurationNs = 1000,
         Status = SpanStatuses.Unset,
         // Now, not a fixed date: the background sealer seals hot rows ingested more than Storage:Seal:Interval ago.
+        IngestedAt = DateTimeOffset.UtcNow,
+    };
+
+    private static ProfileSample Profile(DateTimeOffset at, string frame) => new()
+    {
+        Timestamp = at,
+        EndTime = at,
+        Service = "checkout",
+        Type = "cpu",
+        Unit = "nanoseconds",
+        Stack = ["main", frame],
+        Value = 1,
+        ProfileId = frame,
         IngestedAt = DateTimeOffset.UtcNow,
     };
 

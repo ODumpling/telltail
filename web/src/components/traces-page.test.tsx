@@ -32,7 +32,6 @@ function stubApi(list: (url: URL) => Response) {
     if (url === '/api/auth/state') return signedIn()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
     if (url.startsWith('/api/traces?')) return list(new URL(url, 'http://localhost'))
-    if (url.startsWith('/api/traces/')) return Response.json({ traceId: slow.traceId, spans: [], truncated: false })
     return new Response(null, { status: 404 })
   })
   vi.stubGlobal('fetch', fetchMock)

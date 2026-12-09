@@ -42,7 +42,8 @@ function errorsFrom(error: Error, fallback: string): Record<string, string> {
 export function UsersPage() {
   const { data, isPending, isError } = useQuery(usersQuery)
   const { data: auth } = useQuery(authStateQuery)
-  const [creating, setCreating] = useState(false)
+  // A token per opened add form, so an add that finishes late closes only its own form.
+  const [creating, setCreating] = useState<object | null>(null)
   const [resetting, setResetting] = useState<User | null>(null)
   const [tokensOf, setTokensOf] = useState<User | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -65,7 +66,7 @@ export function UsersPage() {
             onClick={() => {
               setNotice(null)
               setResetting(null)
-              setCreating(true)
+              setCreating({})
             }}
           >
             <Plus aria-hidden />
@@ -82,9 +83,9 @@ export function UsersPage() {
 
       {creating && (
         <CreateUserForm
-          onCancel={() => setCreating(false)}
+          onCancel={() => setCreating(null)}
           onCreated={(user) => {
-            setCreating(false)
+            setCreating((open) => (open === creating ? null : open))
             setNotice(`Added ${user.userName}. Share the password with them securely.`)
           }}
         />
@@ -95,9 +96,11 @@ export function UsersPage() {
           key={resetting.id}
           user={resetting}
           onCancel={() => setResetting(null)}
-          onDone={() => {
-            setResetting(null)
-            setNotice(`Password for ${resetting.userName} changed. They were signed out everywhere.`)
+          onDone={(done) => {
+            // Close only the form this save came from: a form opened since (another user's, or the same user's
+            // again, with its own save maybe in flight) stays open. Each opening is its own object.
+            setResetting((open) => (open === done ? null : open))
+            setNotice(`Password for ${done.userName} changed. They were signed out everywhere.`)
           }}
         />
       )}
@@ -132,8 +135,8 @@ export function UsersPage() {
                 directoryPassword={Boolean(auth?.ldap && user.ldap)}
                 onResetPassword={() => {
                   setNotice(null)
-                  setCreating(false)
-                  setResetting(user)
+                  setCreating(null)
+                  setResetting({ ...user })
                 }}
                 onShowTokens={() => setTokensOf(user)}
               />
@@ -285,13 +288,14 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
   )
 }
 
-function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: () => void; onDone: () => void }) {
+function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: () => void; onDone: (user: User) => void }) {
   const id = useId()
   const [password, setPassword] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
   const reset = useMutation({
     mutationFn: () => resetPassword(user.id, password),
-    onSuccess: onDone,
+    // Runs even if this form went away meanwhile (another user's opened): the page still says it's done.
+    onSuccess: () => onDone(user),
     onError: (error) => setErrors(errorsFrom(error, 'Couldn’t change the password. Try again.')),
   })
 

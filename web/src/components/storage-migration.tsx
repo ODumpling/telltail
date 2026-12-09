@@ -325,10 +325,22 @@ function Progress({ status }: { status: MigrationStatus }) {
         )}
         {(status.phase === 'paused' || status.phase === 'stopped' || status.phase === 'failed') && (
           <Button variant="outline" disabled={change.isPending} onClick={() => change.mutate('resume')}>
-            {change.isPending ? 'Resuming…' : 'Resume'}
+            {change.isPending && change.variables === 'resume' ? 'Resuming…' : 'Resume'}
+          </Button>
+        )}
+        {status.phase === 'failed' && status.lostFrameNames && (
+          <Button variant="outline" disabled={change.isPending} onClick={() => change.mutate('resume-placeholders')}>
+            {change.isPending && change.variables === 'resume-placeholders' ? 'Resuming…' : 'Resume with placeholders'}
           </Button>
         )}
       </div>
+      {status.phase === 'failed' && status.lostFrameNames && (
+        <p className="max-w-prose text-sm text-muted-foreground">
+          Resume with placeholders copies frames whose names are lost as &lt;unknown frame …&gt;, as profile reads show
+          them now, for every lost frames file this run reaches, not only the one named above; nothing else of those
+          segments is lost. Restoring the frames files from a backup of the data folder, then resuming, keeps the names.
+        </p>
+      )}
     </div>
   )
 }
