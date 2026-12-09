@@ -13,7 +13,7 @@ namespace TellTail.Query.Sql;
 /// holes it keeps as they are: <c>SqlFragment sql = $"toFloat64({expression})";</c>. Text converts to one.
 /// </summary>
 /// <remarks>
-/// Don't add to a fragment once another holds it (its length is counted there as it was). Where SQL that holds a
+/// A fragment another holds can't be added to (that one counted its length): it throws. Where SQL that holds a
 /// fragment is typed as text instead (an interpolated string given to a <c>string</c> or <c>var</c>, a <c>?:</c> whose
 /// branches are both interpolated strings, the result of a lambda without a declared type, <c>+</c>,
 /// <c>string.Join</c>), the fragment is copied there: the same SQL, at the cost this type saves.
@@ -27,11 +27,17 @@ public sealed class SqlFragment : ISpanFormattable
     private object[] _parts;
     private int _count;
 
+    // Held by another fragment, which counted its length: no longer to be added to.
+    private bool _held;
+
     /// <summary>An empty fragment, to add to (<see cref="AppendLiteral"/>, <see cref="AppendFormatted(SqlFragment?)"/>).</summary>
     public SqlFragment() => _parts = [];
 
     /// <summary>A fragment written as an interpolated string (the compiler calls this, then the Append methods in turn).</summary>
     public SqlFragment(int literalLength, int formattedCount) => _parts = new object[2 * formattedCount + 1];
+
+    /// <summary>An empty fragment with room for <paramref name="parts"/> parts (texts and fragments) before it grows.</summary>
+    public SqlFragment(int parts) => _parts = new object[parts];
 
     private SqlFragment(string text)
     {
@@ -92,6 +98,11 @@ public sealed class SqlFragment : ISpanFormattable
 
     public void AppendFormatted(SqlFragment? value)
     {
+        if (value is not null)
+        {
+            value._held = true;
+        }
+
         if (value is { Length: > 0 })
         {
             // A fragment of one part is held as that part.
@@ -103,12 +114,20 @@ public sealed class SqlFragment : ISpanFormattable
     public void AppendFormatted<T>(T value) =>
         AppendFormatted(value is IFormattable formattable ? formattable.ToString(null, null) : value?.ToString());
 
-    public override string ToString() => Length == 0 ? "" : string.Create(Length, this, static (destination, sql) => sql.CopyTo(destination));
+    public override string ToString() =>
+        _text ?? (Length == 0 ? "" : string.Create(Length, this, static (destination, sql) => sql.CopyTo(destination)));
 
-    string IFormattable.ToString(string? format, IFormatProvider? formatProvider) => ToString();
+    string IFormattable.ToString(string? format, IFormatProvider? formatProvider) =>
+        string.IsNullOrEmpty(format) ? ToString() : throw new FormatException($"SQL has no format; got \"{format}\".");
 
+    // SQL has no formats: a hole with one ($"{sql:x}") is a mistake, refused rather than ignored.
     bool ISpanFormattable.TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format, IFormatProvider? provider)
     {
+        if (!format.IsEmpty)
+        {
+            throw new FormatException($"SQL has no format; got \"{format}\".");
+        }
+
         if (destination.Length < Length)
         {
             charsWritten = 0;
@@ -158,6 +177,11 @@ public sealed class SqlFragment : ISpanFormattable
 
     private void Add(object part, int length)
     {
+        if (_held)
+        {
+            throw new InvalidOperationException("A fragment another holds can't be added to: that one counted its length already. Build a new fragment instead.");
+        }
+
         if (_text is not null)
         {
             (_parts, _count, _text) = ([_text, null!, null!, null!], 1, null);

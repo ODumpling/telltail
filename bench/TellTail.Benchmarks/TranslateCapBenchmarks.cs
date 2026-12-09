@@ -18,7 +18,7 @@ public class TranslateCapBenchmarks
     private Predicate _filter = null!;
     private ISqlDialect _dialect = null!;
 
-    [Params("% chain", "nested if", "a = b", "array match")]
+    [Params("% chain", "nested if", "a = b", "a = 1", "array match")]
     public string Shape { get; set; } = "";
 
     [Params("ClickHouse", "DuckDB")]
@@ -40,6 +40,7 @@ public class TranslateCapBenchmarks
         "% chain" => i => string.Join(" % ", Enumerable.Repeat("a", 61)) + $" = b{i}",
         "nested if" => _ => Nested(20, "upper(a)", e => $"if {e} = b then upper(a) else lower(b)") + " = c",
         "a = b" => i => $"a{i} = b{i}",
+        "a = 1" => i => $"a{i} = {i}",
         "array match" => i => $"a{i}[*][?].b[*][?] = 1",
         _ => throw new ArgumentOutOfRangeException(nameof(shape), shape, null),
     };

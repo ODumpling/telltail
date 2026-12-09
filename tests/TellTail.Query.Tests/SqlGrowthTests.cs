@@ -115,9 +115,9 @@ public sealed class SqlGrowthTests
             string.Join("; ", measured.Select(m => $"{m.Dialect}: {m.Allocated:N0} bytes allocated for {m.Length:N0} characters of SQL ({m.Ratio:F1} times)")));
     }
 
-    // Bytes allocated per byte of SQL (two per character) a translation may take. These shapes take 3.2 to 5.3: 1 is the
-    // SQL itself, most of the rest the text of each JSON read and the values each node binds. Copying at each level took
-    // 35 to 127.
+    // Bytes allocated per byte of SQL (two per character) a translation may take. These shapes take up to about 5.4 (in
+    // Debug and Release): 1 is the SQL itself, most of the rest the text of each JSON read and the values each node
+    // binds. Copying at each level took 35 to 127.
     private const double MaxAllocationPerSqlByte = 8;
 
     // The shapes that nest (the others repeat a term, or lengthen a path), and a % chain.
@@ -133,6 +133,26 @@ public sealed class SqlGrowthTests
         "if compared with an if",
         "negated nested if",
     ];
+
+    /// <summary>
+    /// A run of 10,000 <c>or</c>s (the term cap; built here, past the parser's depth limit, as combined signals are),
+    /// nested to the left or the right, translates as one flat list without recursing per term: the translator and
+    /// <see cref="SqlFragment"/> would otherwise overflow the stack.
+    /// </summary>
+    [Fact]
+    public void A_run_of_ten_thousand_ors_translates_flat()
+    {
+        var terms = Enumerable.Range(0, 10_000).Select(i => TqlParser.Parse($"a{i} = b{i}")).ToList();
+        var left = terms.Aggregate((either, term) => new OrPredicate(either, term, default));
+        var right = Enumerable.Reverse(terms).Aggregate((either, term) => new OrPredicate(term, either, default));
+        foreach (var dialect in new ISqlDialect[] { ClickHouseDialect.Instance, DuckDbDialect.Instance })
+        {
+            var (fromLeft, fromRight) = (SqlTranslator.Translate(left, dialect), SqlTranslator.Translate(right, dialect));
+            Assert.Equal(fromLeft.Sql, fromRight.Sql);
+            Assert.Equal(20_000, fromLeft.Parameters.Count); // each term's two paths
+            Assert.StartsWith("(", fromLeft.Sql, StringComparison.Ordinal);
+        }
+    }
 
     /// <summary><c>first</c> and <c>last</c> write their argument once.</summary>
     [Fact]

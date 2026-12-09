@@ -35,6 +35,45 @@ public sealed class SqlFragmentTests
     }
 
     [Fact]
+    public void A_fragment_another_holds_cant_be_added_to()
+    {
+        // The parent counted the child's length when it took it: adding to the child after would make the parent's
+        // text and length disagree.
+        var child = new SqlFragment();
+        child.AppendLiteral("a");
+        child.AppendLiteral("b");
+        SqlFragment parent = $"f({child})";
+        Assert.Throws<InvalidOperationException>(() => child.AppendLiteral("c"));
+        Assert.Throws<InvalidOperationException>(() => child.AppendFormatted("c"));
+        Assert.Throws<InvalidOperationException>(() => child.AppendFormatted((SqlFragment)"c"));
+        Assert.Throws<InvalidOperationException>(() => child.AppendFormatted(1));
+        Assert.Equal("f(ab)", parent.ToString());
+
+        // Held as a part too (one text, or empty); and never by itself.
+        SqlFragment text = "t";
+        var empty = new SqlFragment();
+        _ = SqlFragment.Join(", ", [text, empty]);
+        Assert.Throws<InvalidOperationException>(() => text.AppendLiteral("u"));
+        Assert.Throws<InvalidOperationException>(() => empty.AppendLiteral("u"));
+        var self = new SqlFragment(4);
+        self.AppendLiteral("s");
+        Assert.Throws<InvalidOperationException>(() => self.AppendFormatted(self));
+
+        // Held fragments are still read and held again freely.
+        Assert.Equal("f(ab) f(ab)", $"{parent} {parent}");
+        Assert.Equal("[f(ab)][f(ab)]", ((SqlFragment)$"[{parent}][{parent}]").ToString());
+    }
+
+    [Fact]
+    public void Sql_has_no_formats()
+    {
+        SqlFragment sql = $"f({"a"})";
+        Assert.Throws<FormatException>(() => $"{sql:x}");
+        Assert.Throws<FormatException>(() => ((IFormattable)sql).ToString("x", null));
+        Assert.Equal("f(a)", ((IFormattable)sql).ToString(null, null));
+    }
+
+    [Fact]
     public void Join_is_string_join()
     {
         SqlFragment a = $"({"a"})";

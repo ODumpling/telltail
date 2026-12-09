@@ -602,7 +602,7 @@ public static partial class SqlTranslator
             }
 
             var separator = op == "AND" ? " AND " : " OR ";
-            var sql = new SqlFragment(0, operands.Count); // room for the operands, the operators between and the parentheses
+            var sql = new SqlFragment(2 * operands.Count + 1); // the operands, the operators between, the parentheses
             sql.AppendLiteral("(");
             for (var i = 0; i < operands.Count; i++)
             {
@@ -800,6 +800,8 @@ public static partial class SqlTranslator
                 }
 
                 var bound = string.Join(", ", values.Select(v => Value(v).Value).Select(x => Bind(x is 0.0 ? 0.0 : x, type)));
+                // Both branches interpolated strings: this ?: is text, fine for a property and its values (a size of their
+                // own), but where a fragment of any size flows in, cast a branch to SqlFragment (see TextMatch).
                 terms.Add(nullable ? $"coalesce({expression} IN ({bound}), false)" : $"({expression} IN ({bound}))");
             }
 

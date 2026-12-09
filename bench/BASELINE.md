@@ -201,17 +201,25 @@ itself while within the 10,000-term cap (`SignalFilter.MaxCombinedSize`); one tr
 
 | Shape | Terms | SQL (ClickHouse / DuckDB) | ClickHouse before | ClickHouse after | DuckDB before | DuckDB after |
 |---|--:|--:|--:|--:|--:|--:|
-| `a % a % … = b` (60 deep) | 9,919 | 4.4M / 1.0M chars | 295 ms, 318 MB | **8.2 ms, 27 MB** | 4.1 ms, 72 MB | **2.2 ms, 6.4 MB** |
-| nested `if` (20 deep) `= c` | 9,424 | 3.0M / 0.5M | 79 ms, 272 MB | **8.5 ms, 20 MB** | 2.8 ms, 45 MB | **1.6 ms, 5.1 MB** |
-| `a = b` | 9,215 | 4.6M / 1.9M | 21 ms, 74 MB | **13 ms, 40 MB** | 6.0 ms, 30 MB | 6.9 ms, **17 MB** |
-| `a[*][?].b[*][?] = 1` | 8,049 | 1.6M / 0.3M | 3.5 ms, 37 MB | **2.4 ms, 9.4 MB** | 0.84 ms, 6.4 MB | **0.58 ms, 1.9 MB** |
-| `QueryBenchmarks` filter (everyday) | 23 | 3,271 / 629 | 3.5 µs, 50 KB | **2.7 µs, 32 KB** | 1.28 µs, 10.3 KB | 1.33 µs, **8.8 KB** |
+| `a % a % … = b` (60 deep) | 9,919 | 4.4M / 1.0M chars | 260 ms, 318 MB | **8.8 ms, 27 MB** | 8.3 ms, 72 MB | **2.2 ms, 6.5 MB** |
+| nested `if` (20 deep) `= c` | 9,424 | 3.0M / 0.5M | 78 ms, 272 MB | **8.7 ms, 20 MB** | 2.6 ms, 45 MB | **1.6 ms, 5.1 MB** |
+| `a = b` | 9,215 | 4.6M / 1.9M | 21 ms, 74 MB | **12 ms, 41 MB** | 5.3 ms, 30 MB | 6.9 ms, **17 MB** |
+| `a{i} = {i}` | 9,855 | 2.1M / 0.4M | 8.5 ms, 30 MB | 9.3 ms, **22 MB** | 0.98 ms, 5.7 MB | 1.09 ms, **5.0 MB** |
+| `a[*][?].b[*][?] = 1` | 8,049 | 1.6M / 0.3M | 2.9 ms, 37 MB | **2.4 ms, 9.4 MB** | 0.73 ms, 6.4 MB | **0.59 ms, 1.9 MB** |
+| `QueryBenchmarks` filter (everyday) | 23 | 3,271 / 629 | 3.6 µs, 50 KB | **2.9 µs, 32 KB** | 1.30 µs, 10.3 KB | 1.33 µs, **8.9 KB** |
 
 Before, each level of the SQL copied the text of the levels inside it, so a translation allocated its SQL's size
 times its depth (38 times the SQL for the `%` chain); after, SQL is built from `SqlFragment`s that hold their parts and
-is copied once, 3 to 5 times the SQL in all. DuckDB's `a = b` and everyday filter are within this run's noise: a
-stopwatch harness run alternately (best of 5) had `a = b` at 5.8–7.2 ms before and 5.0–5.6 ms after, and the everyday
-filter at 1.3 µs before and 1.3–1.4 µs after.
+is copied once, about 3 to 6 times the SQL in all for SQL of this size. Small SQL costs more per byte, since a
+translation has costs of its own: the everyday filter allocates about 7 times its SQL on DuckDB (8.4 before), 5 on
+ClickHouse (7.9 before).
+
+Flat runs of comparisons copied little before, so the gain there is allocation, not time, and the times are within
+this machine's run-to-run variance, which goes both ways. ClickHouse `a{i} = {i}` was 9% slower above (7.6 → 8.3 ms in the
+reviewers' run), but at parity or faster in a stopwatch harness run alternately with `main` three times (best of 5;
+5.6 ms before, 5.4–5.5 ms after). DuckDB `a = b` was slower above; in that harness it has
+been slower (5.9–6.7 ms before, 6.0–7.1 after) and faster (5.8–7.2 before, 5.0–5.6 after), and the reviewers
+measured it faster. The everyday DuckDB filter is 1.3 µs before, 1.3–1.4 µs after.
 
 ### Against the plan's targets
 
