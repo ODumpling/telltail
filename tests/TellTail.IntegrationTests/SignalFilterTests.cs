@@ -1,3 +1,4 @@
+using System.Globalization;
 using TellTail.Core.Events;
 using TellTail.Data.Signals;
 using TellTail.Query;
@@ -123,23 +124,53 @@ public sealed class SignalFilterTests
     /// </summary>
     [Theory]
     [MemberData(nameof(StorageConformanceTests<EmbeddedBackend>.ExtremeExpressions), MemberType = typeof(StorageConformanceTests<EmbeddedBackend>))]
+    [MemberData(nameof(CapShapes.Heavy), MemberType = typeof(CapShapes))]
     public void What_the_size_cap_lets_run_fits_in_a_ClickHouse_read(string shape)
     {
-        var own = TqlParser.Parse(shape);
-        var signals = new List<Signal>();
-        var combined = own;
-        while (signals.Count < SignalLimits.MaxSelected
-            && SignalFilter.Combine([.. signals, Signal(signals.Count + 1, "Shape", shape, null)], own) is { TooLarge: false } next)
+        var (combined, signals) = CapShapes.AtTheCap(shape);
+
+        foreach (var dialect in new ISqlDialect[] { ClickHouseDialect.Instance, DuckDbDialect.Instance })
         {
-            Assert.Null(next.Error);
-            signals.Add(Signal(signals.Count + 1, "Shape", shape, null));
-            combined = next.Filter!;
+            var sql = SqlTranslator.Translate(combined, dialect).Sql;
+            TestContext.Current.TestOutputHelper?.WriteLine(
+                $"{dialect.GetType().Name}: {signals} signals, {combined.Size():N0} terms, {sql.Length:N0} characters ({sql.Length / combined.Size()} per term)");
+            Assert.True(
+                sql.Length <= ClickHouseEventStore.MaxReadQuerySize / 2,
+                $"{signals} signals and the filter, {combined.Size():N0} terms: {sql.Length:N0} characters of SQL");
+        }
+    }
+
+    /// <summary>
+    /// An aggregate query's select counts with the signals (<see cref="SignalFilter.Narrow"/>), and what the cap lets run
+    /// fits as filters do: <c>first</c> of ifs at the length limit, with as many signals at the length limit as fit.
+    /// </summary>
+    [Fact]
+    public void An_aggregate_query_counts_with_its_signals_and_what_fits_fits_in_a_ClickHouse_read()
+    {
+        var query = TqlParser.ParseAggregate(CapShapes.FirstOfIfs(), CapShapes.Fields);
+        var atTheLimit = UpToTheLimit(i => $"s{i} = {i}", SignalLimits.MaxFilterLength);
+        var signals = new List<Signal>();
+        AggregateQuery narrowed = query;
+        while (SignalFilter.Narrow([.. signals, Signal(signals.Count + 1, "Large", atTheLimit, null)], query, CapShapes.Fields) is { Query: { } next })
+        {
+            signals.Add(Signal(signals.Count + 1, "Large", atTheLimit, null));
+            narrowed = next;
         }
 
-        var sql = SqlTranslator.Translate(combined, ClickHouseDialect.Instance).Sql;
-        Assert.True(
-            sql.Length <= ClickHouseEventStore.MaxReadQuerySize / 2,
-            $"{signals.Count} signals and the filter, {combined.Size():N0} terms: {sql.Length:N0} characters of SQL");
+        // One more is refused, the select counted with the signals (ANDed: one node between each two).
+        Assert.InRange(signals.Count, 1, SignalLimits.MaxSelected - 1);
+        var oneMore = signals.Append(Signal(signals.Count + 1, "Large", atTheLimit, null)).ToList();
+        var (refused, error, tooLarge) = SignalFilter.Narrow(oneMore, query, CapShapes.Fields);
+        Assert.Null(refused);
+        Assert.True(tooLarge);
+        var size = query.Size() + oneMore.Sum(s => TqlParser.Parse(s.Filter).Size()) + oneMore.Count - 1;
+        Assert.Equal(
+            $"The selected signals and the query are too large to run together: {size.ToString("N0", CultureInfo.InvariantCulture)} terms, at most 10,000. "
+            + "Select fewer signals, or shorten their filters or your query.",
+            error);
+
+        var sql = SqlTranslator.TranslateAggregate(narrowed, ClickHouseDialect.Instance, "events", [], "100").Sql;
+        Assert.True(sql.Length <= ClickHouseEventStore.MaxReadQuerySize / 2, $"{narrowed.Size():N0} terms: {sql.Length:N0} characters of SQL");
     }
 
     [Fact]

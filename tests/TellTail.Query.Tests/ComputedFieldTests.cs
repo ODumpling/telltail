@@ -296,9 +296,10 @@ public sealed class ComputedFieldTests
         },
         {
             "$user in ['a', 'b']",
-            "(coalesce(if(match(message, {tql0:String}), extract(message, {tql0:String}), NULL) = {tql1:String}, false) OR "
-            + "coalesce(if(match(message, {tql2:String}), extract(message, {tql2:String}), NULL) = {tql3:String}, false))",
-            [@"(?-s)\b\B|(?:user=(\w+))", "a", @"(?-s)\b\B|(?:user=(\w+))", "b"]
+            // The extract written once for both values (#206).
+            "arrayMap(tql_l1 -> (coalesce(tql_l1 = {tql1:String}, false) OR coalesce(tql_l1 = {tql2:String}, false)), "
+            + "[if(match(message, {tql0:String}), extract(message, {tql0:String}), NULL)])[1]",
+            [@"(?-s)\b\B|(?:user=(\w+))", "a", "b"]
         },
     };
 

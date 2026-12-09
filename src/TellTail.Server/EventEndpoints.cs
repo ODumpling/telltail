@@ -359,7 +359,7 @@ public static class EventEndpoints
             return (null, tooWide);
         }
 
-        var (combined, signalError, tooLarge) = await signalService.CombineAsync(signalIds, predicate, computed, cancellationToken);
+        var (combined, signalError, tooLarge) = await signalService.CombineAsync(signalIds, predicate, computed, cancellationToken: cancellationToken);
         return signalError is null ? (combined, null)
             : tooLarge ? (null, QueryLimits.SignalsTooLarge(signalError))
             : (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] }));

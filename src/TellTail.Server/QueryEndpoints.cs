@@ -22,7 +22,7 @@ public static class QueryEndpoints
     /// <c>errors.query</c> says what is wrong and whose <c>position</c>/<c>length</c> say where. <c>Query:*</c> limits
     /// apply (<see cref="QueryLimits"/>). <c>signals</c> (ids) narrows by those saved filters (OR within a group, AND
     /// across groups; <see cref="SignalFilter.Combine"/>), ANDed with the query's <c>where</c>;
-    /// unknown ids are ignored; signals and a <c>where</c> too large to run together are a 400
+    /// unknown ids are ignored; signals and a query too large to run together are a 400
     /// (<see cref="QueryLimits.SignalsTooLarge"/>).
     /// A metric query (<c>metric rate(http.server.requests) group by time(1m)</c>; <see cref="MetricQuery"/>) returns the
     /// same shape; it takes no <c>signals</c> or <c>filters</c>.
@@ -102,8 +102,8 @@ public static class QueryEndpoints
         }
 
         // The signals' own filter, for the drilldown (written into its where when it uses now()), then ANDed before the
-        // query's where as SignalService.CombineAsync does.
-        var (signalFilter, signalError, signalsTooLarge) = await signals.CombineAsync(signalIds, null, computed, cancellationToken);
+        // query's where as SignalService.CombineAsync does; measured with the whole query.
+        var (signalFilter, signalError, signalsTooLarge) = await signals.CombineAsync(signalIds, null, computed, query, cancellationToken);
         if (signalError is not null)
         {
             return signalsTooLarge
@@ -114,12 +114,6 @@ public static class QueryEndpoints
         var where = signalFilter is null ? query.Where
             : query.Where is null ? signalFilter
             : new AndPredicate(signalFilter, query.Where, query.Where.Span);
-
-        // The signals with the where they narrow, as CombineAsync measures them with a filter.
-        if (signalFilter is not null && SignalFilter.TooLarge(where!) is { } tooLarge)
-        {
-            return QueryLimits.SignalsTooLarge(tooLarge);
-        }
 
         var result = await events.AggregateAsync(
             new EventAggregation

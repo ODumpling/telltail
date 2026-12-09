@@ -122,13 +122,14 @@ public static class StorageAdminEndpoints
 
         if (group == UsageGroup.Filter)
         {
-            // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals
-            // and on their filters' text with the computed field definitions they use written out, which keeps the query
-            // within the size a store takes), are skipped.
+            // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals,
+            // on their filters' text with the computed field definitions they use written out, and on their terms, as for
+            // signals selected together: SignalFilter.MaxCombinedSize), which keep the query within the size a store takes,
+            // are skipped.
             var computed = await signals.ComputedFieldsAsync(cancellationToken);
             var counted = new List<Signal>();
             var filters = new List<Predicate>();
-            var (skipped, text) = (0, 0);
+            var (skipped, text, terms) = (0, 0, 0);
             foreach (var signal in await signals.ListAsync(cancellationToken))
             {
                 Predicate filter;
@@ -143,7 +144,9 @@ public static class StorageAdminEndpoints
                 }
 
                 var length = signal.Filter.Length + computed.Expansion(signal.Filter);
-                if (filters.Count == EventUsageQuery.MaxFilters || text + length > EventUsageQuery.MaxFilterText)
+                var size = filter.Size();
+                if (filters.Count == EventUsageQuery.MaxFilters || text + length > EventUsageQuery.MaxFilterText
+                    || terms + size > SignalFilter.MaxCombinedSize)
                 {
                     skipped++;
                     continue;
@@ -152,6 +155,7 @@ public static class StorageAdminEndpoints
                 counted.Add(signal);
                 filters.Add(filter);
                 text += length;
+                terms += size;
             }
 
             // Nothing to count: no scan (the total stays 0).

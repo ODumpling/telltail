@@ -96,8 +96,10 @@ public interface ISqlDialect
     /// value of a TQL pattern with <paramref name="groups"/> capturing groups) extracts from text
     /// <paramref name="expression"/>: of its first match, the TQL pattern's first capturing group (empty text when that
     /// group didn't take part), or the whole match when it has none; NULL when it doesn't match or the text is NULL.
+    /// It must read <paramref name="expression"/> once (see <see cref="NullIfZero"/>); names it binds start with
+    /// <paramref name="name"/>, which no other call around it uses.
     /// </summary>
-    string Extract(string expression, string pattern, int groups);
+    string Extract(string expression, string pattern, int groups, string name);
 
     /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as canonical JSON text,
@@ -130,8 +132,10 @@ public interface ISqlDialect
     /// <summary>
     /// SQL aggregate: <paramref name="value"/> of the row with the smallest (<paramref name="last"/>: largest)
     /// <paramref name="order"/> (a row of values, compared in turn) among those where it isn't NULL; NULL when there are none.
+    /// It must read <paramref name="value"/> once (see <see cref="NullIfZero"/>); a name it binds is <paramref name="name"/>,
+    /// which nothing else in the statement uses.
     /// </summary>
-    string FirstValue(string value, string order, bool last);
+    string FirstValue(string value, string order, bool last, string name);
 
     /// <summary>
     /// SQL window expression: <paramref name="expression"/> in the previous row of the window partitioned by
@@ -276,6 +280,14 @@ public interface ISqlDialect
     /// call around the body uses.
     /// </summary>
     string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body);
+
+    /// <summary>
+    /// SQL expression: <paramref name="body"/>'s value, given <paramref name="value"/> (an expression of the row, which may
+    /// be NULL) read once, as <paramref name="name"/>: where the body would otherwise write it more than once, a nested
+    /// or repeated expression would grow exponentially (#206). No other call around the body uses the name. A column or
+    /// a parameter is given to the body as it is.
+    /// </summary>
+    string Let(string value, string name, Func<string, string> body);
 
     /// <summary>
     /// SQL condition: whether the value at <paramref name="path"/> in <paramref name="column"/> is a JSON array with an

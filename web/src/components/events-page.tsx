@@ -251,6 +251,7 @@ export function EventsPage() {
           {live && (
             <LiveStatusLine
               status={feed.status}
+              reason={feed.reason}
               filtered={Boolean(liveFilter) || signals.ids.length > 0}
               paused={paused}
               waiting={feed.waiting}
@@ -469,6 +470,7 @@ export function EventsPage() {
 
 function LiveStatusLine({
   status,
+  reason,
   filtered,
   paused,
   waiting,
@@ -476,6 +478,7 @@ function LiveStatusLine({
   dropped,
 }: {
   status: LiveStatus
+  reason?: string
   filtered: boolean
   paused: boolean
   waiting: number
@@ -484,7 +487,9 @@ function LiveStatusLine({
 }) {
   const text =
     status === 'error'
-      ? 'Live updates stopped. Check that the server is running, then turn live mode off and on.'
+      ? reason
+        ? `Live updates stopped: ${reason}`
+        : 'Live updates stopped. Check that the server is running, then turn live mode off and on.'
       : status === 'reconnecting'
         ? 'Connection lost, reconnecting…'
         : status === 'connecting'

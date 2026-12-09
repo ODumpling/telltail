@@ -953,4 +953,19 @@ describe('Alerts', () => {
     const section = await screen.findByRole('region', { name: 'Value and baseline' })
     expect(within(section).getByText(/learned from the last 6 days only\./)).toBeInTheDocument()
   })
+
+  it('says why the baseline chart can’t be drawn when the rule’s signals have grown too large', async () => {
+    const actor = userEvent.setup()
+    const reason = 'The selected signals and the query are too large to run together: 10,412 terms, at most 10,000.'
+    stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([rule({ window: '1h', anomaly: anomaly() })]),
+      'GET /api/alerts/1/history': () => Response.json(history),
+      'GET /api/alerts/1/anomaly?days=3': () =>
+        Response.json({ title: 'Signals and filter too large', detail: reason, code: 'signals_too_large', errors: { signals: [reason] } }, { status: 400 }),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Error spike' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason)
+  })
 })

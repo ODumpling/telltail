@@ -75,6 +75,9 @@ public sealed class ClickHouseDialect : ISqlDialect
         return $"arrayMap({lambda} -> {body(read)}, {string.Join(", ", arrays.Select(a => $"[{a}]"))})[1]";
     }
 
+    public string Let(string value, string name, Func<string, string> body) =>
+        SqlText.IsSimple(value) ? body(value) : $"arrayMap({name} -> {body(name)}, [{value}])[1]";
+
     public string MapValue(string column, string key) => $"if(mapContains({column}, {key}), {column}[{key}], NULL)";
 
     // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's (but not an Overflowed number's).
@@ -97,9 +100,9 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 
     // extract takes the first capturing group, or the whole match without one (RegexPattern adds no group); it gives ''
-    // when nothing matches, so whether it matches is tested first.
-    public string Extract(string expression, string pattern, int groups) =>
-        $"if(match({expression}, {pattern}), extract({expression}, {pattern}), NULL)";
+    // when nothing matches, so whether it matches is tested first, on the text read once.
+    public string Extract(string expression, string pattern, int groups, string name) =>
+        Let(expression, name, text => $"if(match({text}, {pattern}), extract({text}, {pattern}), NULL)");
 
     // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
     // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.
@@ -128,9 +131,11 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Double(string expression) => $"toFloat64({expression})";
 
-    // toNullable: over no rows, -If gives NULL only for a Nullable value (else the type's default, such as '').
-    public string FirstValue(string value, string order, bool last) =>
-        $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)";
+    // toNullable: over no rows, -If gives NULL only for a Nullable value (else the type's default, such as ''). An
+    // expression is read once, as an alias the condition uses.
+    public string FirstValue(string value, string order, bool last, string name) => SqlText.IsSimple(value)
+        ? $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)"
+        : $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}) AS {name}, {order}, {name} IS NOT NULL)";
 
     // lagInFrame reads within the frame, so the frame is the partition up to this row.
     public string Previous(string expression, string partition, string order) =>

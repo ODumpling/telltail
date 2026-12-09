@@ -103,7 +103,7 @@ public static partial class QueryLimits
 
     /// <summary>
     /// The 400 for selected signals and a filter that are too large to run together
-    /// (<see cref="Data.Signals.SignalFilter.TooLarge"/>): code <see cref="SignalsCode"/>, the reason as its
+    /// (<see cref="Data.Signals.SignalFilter.Combine"/>): code <see cref="SignalsCode"/>, the reason as its
     /// <c>detail</c> and, as for the other signal errors, <c>errors.signals</c>.
     /// </summary>
     public static IResult SignalsTooLarge(string reason) =>

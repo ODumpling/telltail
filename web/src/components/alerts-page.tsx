@@ -25,6 +25,7 @@ import {
   deleteAlertGroup,
   errorsFrom,
   previewAlert,
+  queryErrorMessage,
   setAlertGroupMuted,
   setAlertMuted,
   signalsQuery,
@@ -516,13 +517,13 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
 function AnomalySection({ rule }: { rule: AlertRule }) {
   const [group, setGroup] = useState<string | null>(null)
   const [days, setDays] = useState(3)
-  const { data, isPending, isError } = useQuery(alertAnomalyQuery(rule.id, group, days))
+  const { data, isPending, isError, error } = useQuery(alertAnomalyQuery(rule.id, group, days))
 
   return isPending ? (
     <p className="text-sm text-muted-foreground">Loading the baseline…</p>
   ) : isError ? (
     <p role="alert" className="text-sm text-destructive">
-      Couldn’t load the baseline chart.
+      {queryErrorMessage(error, 'Couldn’t load the baseline chart.')}
     </p>
   ) : (
     <AnomalyChartView chart={data} title="Value and baseline" days={days} onDays={setDays} onGroup={setGroup} />

@@ -227,8 +227,9 @@ public sealed class AggregateClauseTests
 
         var result = SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "$limit");
 
-        // last(): by time then id, of the events where the value isn't null.
-        Assert.Contains(" END, (timestamp, id)) FILTER (WHERE CASE json_type(attributes, $tql1) ", result.Sql, StringComparison.Ordinal);
+        // last(): by time then id, of the events where the value isn't null (arg_max skips those where it is).
+        Assert.Contains(", arg_max(CASE json_type(attributes, $tql1) ", result.Sql, StringComparison.Ordinal);
+        Assert.Contains(" END, (timestamp, id)) AS a1 FROM events ", result.Sql, StringComparison.Ordinal);
 
         // A selected aggregate from its column; one that isn't, computed.
         Assert.Contains(

@@ -136,7 +136,12 @@ public sealed class ApiClient : IDisposable
                             var messages = field.Value.ValueKind == JsonValueKind.Array
                                 ? string.Join(" ", field.Value.EnumerateArray().Select(m => m.ToString()))
                                 : field.Value.ToString();
-                            details.Add($"{field.Name}: {messages}");
+
+                            // A field error that is the detail itself (signals too large) is said once, in the message.
+                            if (messages != detail)
+                            {
+                                details.Add($"{field.Name}: {messages}");
+                            }
                         }
                     }
 

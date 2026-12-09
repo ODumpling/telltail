@@ -174,7 +174,7 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
     /// the filters may use, as the user's own was parsed with.
     /// </summary>
     public async Task<(Predicate? Filter, string? Error, bool TooLarge)> CombineAsync(
-        IReadOnlyCollection<int> ids, Predicate? filter, ComputedFields computed, CancellationToken cancellationToken = default)
+        IReadOnlyCollection<int> ids, Predicate? filter, ComputedFields computed, AggregateQuery? query = null, CancellationToken cancellationToken = default)
     {
         if (ids.Count == 0)
         {
@@ -182,7 +182,7 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         }
 
         var signals = await db.Signals.AsNoTracking().Where(s => ids.Contains(s.Id)).ToListAsync(cancellationToken);
-        return SignalFilter.Combine(signals, filter, computed);
+        return SignalFilter.Combine(signals, filter, computed, query);
     }
 
     /// <summary>

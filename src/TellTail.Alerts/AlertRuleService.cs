@@ -459,7 +459,7 @@ public sealed class AlertRuleService(
             errors["signalIds"] = [AlertQuery.MetricSignalsError];
         }
         else if (signals.Count > 0 && !errors.ContainsKey("query")
-            && SignalFilter.Combine(signals, AlertQuery.Parse(query, computed).Where, computed) is { TooLarge: true, Error: { } tooLarge })
+            && SignalFilter.Narrow(signals, AlertQuery.Parse(query, computed), computed) is { TooLarge: true, Error: { } tooLarge })
         {
             // Combined as the evaluator will; a signal edited larger later fails the rule's evaluations instead.
             errors["signalIds"] = [tooLarge];

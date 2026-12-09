@@ -254,6 +254,50 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Created, (await _client.PostAsJsonAsync("/api/alerts", Rule(signals: [.. large[..2]]), Ct)).StatusCode);
     }
 
+    /// <summary>
+    /// A rule whose signals are edited past the size cap after it was saved (#206): each evaluation fails saying what to
+    /// do (on the rule and once in its history), and the rule can't be saved again until they are trimmed.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_whose_signals_grew_past_the_size_cap_fails_saying_so_until_they_are_trimmed()
+    {
+        var signals = new List<Server.SignalEndpoints.SignalDto>();
+        for (var n = 1; n <= 3; n++)
+        {
+            signals.Add(await SignalTests.CreateAsync(_client, $"Small {n}", "@Service = 'api'"));
+        }
+
+        var id = await Create(Rule(signals: [.. signals.Select(s => s.Id)]));
+        await Errors(4, T0.AddSeconds(-10));
+
+        // Each edit is allowed (a signal is checked on its own); together they are now past the cap.
+        var dense = SignalFilterTests.UpToTheLimit(_ => "a[*][?].b[*][?]=1", Signal.MaxFilterLength);
+        foreach (var signal in signals)
+        {
+            var edited = await _client.PutAsJsonAsync($"/api/signals/{signal.Id}", new { title = signal.Title, filter = dense }, Ct);
+            Assert.Equal(HttpStatusCode.OK, edited.StatusCode);
+        }
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        var state = await State(id);
+        Assert.Equal("ok", state.GetProperty("status").GetString());
+        var lastError = state.GetProperty("lastError").GetString();
+        Assert.StartsWith("The selected signals and the query are too large to run together: ", lastError, StringComparison.Ordinal);
+        Assert.EndsWith("Select fewer signals, or shorten their filters or your query.", lastError, StringComparison.Ordinal);
+        var history = await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct);
+        var entry = Assert.Single(history.EnumerateArray());
+        Assert.Equal(("error", lastError), (entry.GetProperty("kind").GetString(), entry.GetProperty("detail").GetString()));
+
+        // Saving it again, for any change, is refused until the signals are trimmed; then it evaluates again.
+        var resaved = await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(threshold: 2, signals: [.. signals.Select(s => s.Id)]), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, resaved.StatusCode);
+        Assert.Equal(lastError, (await resaved.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("signalIds")[0].GetString());
+        Assert.Equal(HttpStatusCode.OK, (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(threshold: 2, signals: [signals[0].Id]), Ct)).StatusCode);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
+        Assert.Equal(JsonValueKind.Null, (await State(id)).GetProperty("lastError").ValueKind);
+    }
+
     [Fact]
     public async Task Now_in_the_query_is_the_evaluation_time()
     {

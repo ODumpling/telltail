@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Query;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -73,6 +74,27 @@ public sealed class StorageUsageTests : IAsyncDisposable
         Assert.Equal(8, result.GetProperty("groups").GetArrayLength());
         Assert.Equal(1, result.GetProperty("skipped").GetInt32());
         Assert.DoesNotContain(result.GetProperty("groups").EnumerateArray(), g => g.GetProperty("label").GetString() == "long 8");
+    }
+
+    [Fact]
+    public async Task Skips_signals_past_the_term_cap()
+    {
+        var client = _server.CreateAuthenticatedClient();
+        // Each filter is 4,000 characters of the densest terms: two add up to under 10,000 terms, the third doesn't
+        // (though the three come to 12,000 characters, under the text cap).
+        var filter = SignalFilterTests.UpToTheLimit(_ => "a[*][*][*][*]=1", Data.Signals.Signal.MaxFilterLength);
+        Assert.InRange(TqlParser.Parse(filter).Size(), Data.Signals.SignalFilter.MaxCombinedSize / 3 + 1, Data.Signals.SignalFilter.MaxCombinedSize / 2);
+        for (var i = 0; i < 3; i++)
+        {
+            var created = await client.PostAsJsonAsync("/api/signals", new { title = $"dense {i}", filter }, Ct);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        }
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/admin/storage/usage?by=signal", Ct);
+
+        Assert.Equal(2, result.GetProperty("groups").GetArrayLength());
+        Assert.Equal(1, result.GetProperty("skipped").GetInt32());
+        Assert.DoesNotContain(result.GetProperty("groups").EnumerateArray(), g => g.GetProperty("label").GetString() == "dense 2");
     }
 
     [Fact]

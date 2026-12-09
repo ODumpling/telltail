@@ -15,13 +15,16 @@ public static class SignalFilter
     public static readonly StringComparer GroupComparer = StringComparer.OrdinalIgnoreCase;
 
     /// <summary>
-    /// Most nodes (<see cref="TqlTree.Size"/>, "terms" to users) selected signals and the filter with them may come to
-    /// together; more is refused (<see cref="TooLarge"/>), on every store alike, before it runs. Each filter is at most
+    /// Most nodes (<see cref="TqlTree.Size"/>, "terms" to users) selected signals and the filter (or whole aggregate
+    /// query) with them may come to together; more is refused (<see cref="Combine"/>), on every store alike, before it
+    /// runs. Each filter is at most
     /// <see cref="TqlParser.MaxLength"/> characters, but up to <see cref="Signal.MaxSelected"/> signals and the filter
     /// would otherwise reach a store as one: on ClickHouse, past the query size and syntax tree limits its reads allow
-    /// (#206). The densest filter at the length limit has about 4,300 nodes, so two such (a filter and a signal) fit, as
-    /// do dozens of everyday signals; no filter at the limit comes to more than about 500 bytes of SQL per node, so the
-    /// most this allows is about 5 MB, a third of ClickHouse's <c>max_query_size</c> for reads.
+    /// (#206). The densest filter at the length limit has about 4,900 nodes (<c>a[*][?].b[*][?]=1</c>), so two such (a
+    /// filter and a signal) fit unless computed fields add to them, as do dozens of everyday signals. The SQL of any
+    /// filter is linear in its nodes, at most about 500 bytes per node (<c>a=b</c> on ClickHouse; SqlGrowthTests), so
+    /// the most this allows is about 5 MB (4.7 MB measured), under a third of ClickHouse's <c>max_query_size</c> for
+    /// reads.
     /// </summary>
     public const int MaxCombinedSize = 10_000;
 
@@ -51,9 +54,11 @@ public static class SignalFilter
     /// The signals' combined filter with <paramref name="filter"/> ANDed on the end (just <paramref name="filter"/>
     /// if there are none, never refused for its size). Error = a stored filter no longer parses, or (<c>TooLarge</c>) the
     /// signals and <paramref name="filter"/> together are past <see cref="MaxCombinedSize"/>. <paramref name="computed"/>:
-    /// the computed fields the filters may use (none if null).
+    /// the computed fields the filters may use (none if null). <paramref name="query"/>: the aggregate query they narrow
+    /// (ANDed before its own <c>where</c>), measured whole with them.
     /// </summary>
-    public static (Predicate? Filter, string? Error, bool TooLarge) Combine(IEnumerable<Signal> signals, Predicate? filter, ComputedFields? computed = null)
+    public static (Predicate? Filter, string? Error, bool TooLarge) Combine(
+        IEnumerable<Signal> signals, Predicate? filter, ComputedFields? computed = null, AggregateQuery? query = null)
     {
         Predicate? combined = null;
         foreach (var (_, members) in Arrange(signals))
@@ -78,22 +83,49 @@ public static class SignalFilter
         }
 
         var result = And(combined, filter);
-        return combined is not null && TooLarge(result!) is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
+        if (combined is null)
+        {
+            return (result, null, false);
+        }
+
+        var size = query is null ? result!.Size() : (query with { Where = And(result, query.Where) }).Size();
+        return TooLarge(size, query is null ? "filter" : "query") is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
     }
 
     /// <summary>
-    /// Why selected signals and the filter with them (<paramref name="combined"/>, ANDed) can't run together: they come
-    /// to more than <see cref="MaxCombinedSize"/> nodes. Null if they can.
+    /// <paramref name="query"/> narrowed by the signals' combined filter (ANDed before its <c>where</c>), as
+    /// <see cref="Combine"/> measures and refuses it.
     /// </summary>
-    public static string? TooLarge(Predicate combined)
+    public static (AggregateQuery? Query, string? Error, bool TooLarge) Narrow(
+        IEnumerable<Signal> signals, AggregateQuery query, ComputedFields? computed = null)
     {
-        var size = combined.Size();
-        return size <= MaxCombinedSize
-            ? null
-            : string.Create(
-                CultureInfo.InvariantCulture,
-                $"The selected signals and the filter are too large to run together: {size:N0} terms, at most {MaxCombinedSize:N0}. Select fewer signals, or shorten their filters or your own.");
+        var (filter, error, tooLarge) = Combine(signals, null, computed, query);
+        return error is not null ? (null, error, tooLarge)
+            : filter is null ? (query, null, false)
+            : (query with { Where = query.Where is null ? filter : new AndPredicate(filter, query.Where, query.Where.Span) }, null, false);
     }
+
+    /// <summary>
+    /// <see cref="Narrow"/>'s query, or its error thrown: <see cref="SignalsTooLargeException"/> when the signals and the
+    /// query are too large to run together, else <see cref="InvalidOperationException"/>.
+    /// </summary>
+    public static AggregateQuery NarrowOrThrow(IEnumerable<Signal> signals, AggregateQuery query, ComputedFields? computed = null) =>
+        Narrow(signals, query, computed) switch
+        {
+            ({ } narrowed, _, _) => narrowed,
+            (_, var error, true) => throw new SignalsTooLargeException(error!),
+            (_, var error, _) => throw new InvalidOperationException(error),
+        };
+
+    /// <summary>
+    /// Why selected signals and the filter or query they run in (<paramref name="what"/>), <paramref name="size"/> nodes
+    /// together, can't run: more than <see cref="MaxCombinedSize"/>. Null if they can.
+    /// </summary>
+    private static string? TooLarge(int size, string what) => size <= MaxCombinedSize
+        ? null
+        : string.Create(
+            CultureInfo.InvariantCulture,
+            $"The selected signals and the {what} are too large to run together: {size:N0} terms, at most {MaxCombinedSize:N0}. Select fewer signals, or shorten their filters or your {what}.");
 
     /// <summary>
     /// The combination in words, for status lines and alert messages: <c>Errors · Level: Error or Warning · Service: api</c>
@@ -115,3 +147,6 @@ public static class SignalFilter
     private static Predicate? And(Predicate? left, Predicate? right) =>
         left is null ? right : right is null ? left : new AndPredicate(left, right, Empty);
 }
+
+/// <summary>Selected signals and the query they narrow are too large to run together (<see cref="SignalFilter.Combine"/>).</summary>
+public sealed class SignalsTooLargeException(string message) : InvalidOperationException(message);

@@ -1,13 +1,14 @@
 namespace TellTail.Query;
 
-/// <summary>Walks the nodes a filter or expression is made of.</summary>
+/// <summary>Walks the nodes a filter, expression or aggregate query is made of.</summary>
 public static class TqlTree
 {
     /// <summary>
-    /// How many nodes <paramref name="node"/> (a filter or an expression) is made of as it runs: each property, value,
-    /// comparison, <c>and</c>, <c>or</c>, <c>not</c>, operator, function call and <c>if</c> counts one, and a computed
-    /// field its definition's nodes at each use, as the SQL writes the definition out there. A store-independent measure
-    /// of how much SQL the node becomes: at most a few hundred bytes per node on any store.
+    /// How many nodes <paramref name="node"/> (a filter, an expression or an aggregate query) is made of as it runs: each
+    /// property, value, comparison, <c>and</c>, <c>or</c>, <c>not</c>, operator, function call, <c>if</c>, aggregate,
+    /// group key and order key counts one, an attribute path one per key, and a computed field its definition's nodes at
+    /// each use, as the SQL writes the definition out there. A store-independent measure of how much SQL the node becomes:
+    /// at most a few hundred bytes per node on any store.
     /// </summary>
     public static int Size(this TqlNode node)
     {
@@ -17,7 +18,13 @@ public static class TqlTree
         pending.Push(node);
         while (pending.TryPop(out var next))
         {
-            size++;
+            size += next switch
+            {
+                // ClickHouse passes each key of a path read as an exact integer to JSONType as an argument of its own.
+                AttributeProperty a => Math.Max(1, a.Path.Count),
+                ElementProperty e => 1 + e.Path.Count,
+                _ => 1,
+            };
             foreach (var child in Children(next))
             {
                 pending.Push(child);
@@ -28,9 +35,9 @@ public static class TqlTree
     }
 
     /// <summary>
-    /// The nodes a filter or expression is made of, as it runs: an <c>if</c>'s condition partly on an All variable is its
-    /// <see cref="AllVariablePart.Rest"/> (one of its sides, so walking both as well would visit each level twice, 2^n
-    /// nodes for a run of n).
+    /// The nodes a filter, expression or aggregate query is made of, as it runs: an <c>if</c>'s condition partly on an All
+    /// variable is its <see cref="AllVariablePart.Rest"/> (one of its sides, so walking both as well would visit each
+    /// level twice, 2^n nodes for a run of n).
     /// </summary>
     internal static IEnumerable<TqlNode> Children(TqlNode node) => node switch
     {
@@ -52,6 +59,14 @@ public static class TqlTree
         Negation n => [n.Operand],
         Conditional c => [c.Condition, c.Then, c.Else],
         FunctionCall f => f.Arguments,
+        AggregateQuery q => [.. q.Aggregates, .. Optional(q.Where), .. q.GroupBy, .. Optional(q.Having), .. q.OrderBy],
+        Aggregate a => Optional(a.Argument),
+        AggregateValue v => [v.Aggregate],
+        OrderKey k => [k.Key],
+        PropertyGroup g => [g.Property],
+        ExpressionGroup g => [g.Expression],
         _ => [],
     };
+
+    private static IEnumerable<TqlNode> Optional(TqlNode? node) => node is null ? [] : [node];
 }

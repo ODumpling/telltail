@@ -10,6 +10,7 @@ using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Signals;
 using TellTail.Data.Users;
+using TellTail.Query;
 using TellTail.Server;
 using static TellTail.Server.SignalEndpoints;
 
@@ -344,5 +345,29 @@ public sealed class SignalTests : IAsyncDisposable
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("signals", out _));
+    }
+
+    /// <summary>
+    /// <c>/api/query</c> measures the signals with the whole query, its select included (#206): signals that fit with a
+    /// plain count are refused with a select that adds hundreds of terms, saying how many they come to together.
+    /// </summary>
+    [Fact]
+    public async Task A_query_counts_its_select_with_the_signals()
+    {
+        var editor = _server.CreateAuthenticatedClient();
+        var dense = SignalFilterTests.UpToTheLimit(_ => "a[*][?].b[*][?]=1", Signal.MaxFilterLength);
+        var ids = new[] { (await CreateAsync(editor, "Dense 1", dense)).Id, (await CreateAsync(editor, "Dense 2", dense)).Id };
+
+        var plain = await editor.PostAsJsonAsync("/api/query", new { query = "select count(*)", signals = ids }, Ct);
+        Assert.Equal(HttpStatusCode.OK, plain.StatusCode);
+
+        var heavy = "select count(*), " + string.Join(", ", Enumerable.Range(1, 15).Select(i => $"sum({string.Join(" + ", Enumerable.Repeat($"b{i}", 30))})"));
+        var refused = await editor.PostAsJsonAsync("/api/query", new { query = heavy, signals = ids }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        var size = (2 * TqlParser.Parse(dense).Size()) + 1 + TqlParser.ParseAggregate(heavy).Size();
+        Assert.Equal(
+            $"The selected signals and the query are too large to run together: {size.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} terms, at most 10,000. "
+            + "Select fewer signals, or shorten their filters or your query.",
+            (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("detail").GetString());
     }
 }

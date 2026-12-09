@@ -84,7 +84,7 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
 
     private object Rule(
         string query = "@Service = 'api'", string window = "1h", double sensitivity = 3, string direction = "both", string minHistory = "7d",
-        double minDeviation = 0) => new
+        double minDeviation = 0, int[]? signals = null) => new
         {
             title = "Unusual traffic",
             query,
@@ -93,6 +93,7 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
             suppressFor = "0s",
             channelIds = new[] { _hook },
             anomaly = new { sensitivity, direction, minHistory, minDeviation },
+            signalIds = signals ?? [],
         };
 
     private async Task<int> Create(object rule)
@@ -129,6 +130,39 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
             upper = points.GetProperty("upper")[i],
             anomaly = points.GetProperty("anomalies")[i].GetBoolean(),
         });
+    }
+
+    /// <summary>
+    /// An anomaly rule whose signals are edited past the size cap (#206): its baselines can't be learned (the refresh's
+    /// error says why, on the rule) and its chart is the same 400 a search gets (<c>signals_too_large</c>).
+    /// </summary>
+    [Fact]
+    public async Task A_rule_whose_signals_grew_past_the_size_cap_says_so_on_its_baselines_and_chart()
+    {
+        var signals = new List<Server.SignalEndpoints.SignalDto>();
+        for (var n = 1; n <= 3; n++)
+        {
+            signals.Add(await SignalTests.CreateAsync(_client, $"Small {n}", "@Service = 'api'"));
+        }
+
+        var id = await Create(Rule(signals: [.. signals.Select(s => s.Id)]));
+
+        var dense = SignalFilterTests.UpToTheLimit(_ => "a[*][?].b[*][?]=1", Data.Signals.Signal.MaxFilterLength);
+        foreach (var signal in signals)
+        {
+            Assert.Equal(HttpStatusCode.OK, (await _client.PutAsJsonAsync($"/api/signals/{signal.Id}", new { title = signal.Title, filter = dense }, Ct)).StatusCode);
+        }
+
+        await Learn(id, Day);
+        var baseline = (await Get(id)).GetProperty("anomaly").GetProperty("baseline");
+        Assert.Equal("error", baseline.GetProperty("status").GetString());
+        var error = baseline.GetProperty("error").GetString();
+        Assert.StartsWith("The selected signals and the query are too large to run together: ", error, StringComparison.Ordinal);
+
+        var chart = await _client.GetAsync($"/api/alerts/{id}/anomaly", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, chart.StatusCode);
+        var problem = await chart.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(("signals_too_large", error), (problem.GetProperty("code").GetString(), problem.GetProperty("detail").GetString()));
     }
 
     [Fact]

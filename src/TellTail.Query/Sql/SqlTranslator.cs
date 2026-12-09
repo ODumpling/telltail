@@ -297,7 +297,8 @@ public static partial class SqlTranslator
                     return dialect.FirstValue(
                         KeyValue(aggregate.Argument),
                         $"({Column(BuiltIn.Timestamp).Column}, {dialect.UuidOrder(Column(BuiltIn.Id).Column)})",
-                        aggregate.Function == AggregateFunction.Last);
+                        aggregate.Function == AggregateFunction.Last,
+                        NextName());
             }
 
             // The parser only lets attributes and number expressions through to numeric aggregates.
@@ -375,6 +376,29 @@ public static partial class SqlTranslator
             return read.Count > 0 ? ReadEach(read, exact: false, Terms) : Terms();
         }
 
+        // body, with operand written as type once for it (see ISqlDialect.Let): Typed gives the bound name.
+        private string WithValue(Operand operand, SqlType type, Func<string> body)
+        {
+            var value = Typed(operand, type) ?? (type == SqlType.Number ? "CAST(NULL AS DOUBLE)" : "NULL");
+            return Let(value, name =>
+            {
+                _values.Add(operand, (type, name));
+                try
+                {
+                    return body();
+                }
+                finally
+                {
+                    _values.Remove(operand);
+                }
+            });
+        }
+
+        // dialect.Let with a name nothing else in the statement uses.
+        private string Let(string value, Func<string, string> body) => dialect.Let(value, NextName(), body);
+
+        private string NextName() => "tql_l" + _names++;
+
         // The operand as a number, NULL when it has none: arithmetic that isn't a number (inf - inf) is NULL here, at
         // its use, rather than at each step, where checking would read every step twice. Skipped when NaN can't arise.
         private string Number(Operand operand)
@@ -424,6 +448,11 @@ public static partial class SqlTranslator
         // The operand's value as `type` (NULL when missing, null or of another type); null when it can never be one.
         private string? Typed(Operand operand, SqlType type)
         {
+            if (_values.TryGetValue(operand, out var bound) && bound.Type == type)
+            {
+                return bound.Name;
+            }
+
             switch (operand)
             {
                 case ComputedProperty c:
@@ -534,7 +563,7 @@ public static partial class SqlTranslator
                     {
                         var pattern = ((StringLiteral)arguments[1]).Value;
                         var groups = TqlRegex.CompileExtract(pattern).Groups;
-                        return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), groups);
+                        return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), groups, NextName());
                     }
                 default:
                     throw new NotSupportedException($"Unsupported function {f.Function}.");
@@ -684,10 +713,16 @@ public static partial class SqlTranslator
                     return InList(list with { Property = alias });
                 }
 
-                // The OR of the expression = each value.
-                var terms = list.Comparisons.Select(Comparison).ToList();
-                var any = terms.Count == 1 ? terms[0] : $"({string.Join(" OR ", terms)})";
-                return list.Negated ? $"(NOT {any})" : any;
+                // The OR of the expression = each value, with the expression (a number or text) written once for them all.
+                string Any()
+                {
+                    var terms = list.Comparisons.Select(Comparison).ToList();
+                    var any = terms.Count == 1 ? terms[0] : $"({string.Join(" OR ", terms)})";
+                    return list.Negated ? $"(NOT {any})" : any;
+                }
+
+                return list.Values.Count < 2 ? Any()
+                    : WithValue(computed.Value, computed.Value.Types() == ValueTypes.Number ? SqlType.Number : SqlType.String, Any);
             }
 
             _listKeys = [];
@@ -849,6 +884,13 @@ public static partial class SqlTranslator
 
         // The property a computed field stands for, when it is one; else the operand itself.
         private static Operand Resolve(Operand operand) => operand is ComputedProperty { Alias: { } alias } ? alias : operand;
+
+        // Operands written once as a type, as the name they are bound to (see WithValue).
+        private readonly Dictionary<Operand, (SqlType Type, string Name)> _values = new(ReferenceEqualityComparer.Instance);
+
+        // Names bound so far (see NextName): never reused in a statement, since ClickHouse's old analyzer binds a lambda
+        // inside one of the same name wrongly.
+        private int _names;
 
         // The columns ArrayMatch conditions read their elements from, innermost on top.
         private readonly Stack<string> _elements = new();

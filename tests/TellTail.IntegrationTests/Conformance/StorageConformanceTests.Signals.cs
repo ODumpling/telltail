@@ -1,9 +1,15 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using ClickHouse.Driver.ADO.Parameters;
+using ClickHouse.Driver.Utility;
 using TellTail.Core.Events;
 using TellTail.Data.Signals;
 using TellTail.Query;
+using TellTail.Query.Sql;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -73,8 +79,10 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>
     /// Signals at the length limit, each reading hundreds of attributes, run together on the store with a filter, as many
-    /// as the size cap allows (about 2 MB of SQL on ClickHouse), and match what live tail matches; one more is a 400
-    /// saying what to do (<c>signals_too_large</c>) on search, export and aggregate queries, not the store's error (#206).
+    /// as the size cap allows, and match what live tail matches; one more is a 400 saying what to do
+    /// (<c>signals_too_large</c>) on search, export and aggregate queries, not the store's error (#206). The search at the
+    /// cap runs on the store itself, without the API's query timeout (its time on ClickHouse is reported, not asserted:
+    /// CI machines vary); the API runs a lighter selection.
     /// </summary>
     [Fact]
     public async Task Signals_at_the_length_limit_run_together_up_to_the_size_cap()
@@ -95,28 +103,40 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var fit = signals[..^1];
         Assert.True(fit.Count >= 2, $"{fit.Count} signals at the length limit fit");
-
-        var since = Backend is ClickHouseBackend ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
-        var page = await data.Client.GetFromJsonAsync<JsonElement>(
-            $"/api/events?limit=1000&signals={string.Join(',', fit.Select(s => s.Id))}&filter={Uri.EscapeDataString(filter)}", Ct);
-        if (Backend is ClickHouseBackend)
-        {
-            await ClickHouseQueryLog.ReportAsync(data, since, $"{fit.Count} signals at the length limit and {filter}", Ct);
-        }
-
         var (combined, error, _) = SignalFilter.Combine(fit, own);
         Assert.Null(error);
+
+        var clickHouse = data.Traces is ClickHouseEventStore;
+        var since = clickHouse ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+        using (var generous = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            generous.CancelAfter(TimeSpan.FromMinutes(5));
+            var stored = await data.Query.SearchAsync(new EventSearch { Filter = combined, Limit = EventSearch.MaxLimit }, generous.Token);
+            Assert.Equal(["e"], stored.Select(e => e.Message));
+        }
+
+        if (clickHouse)
+        {
+            var sql = SqlTranslator.Translate(combined!, ClickHouseDialect.Instance).Sql.Length;
+            await ClickHouseQueryLog.ReportAsync(
+                data, since, $"{fit.Count} signals, {combined!.Size():N0} terms, WHERE {sql / 1024:N0} KiB", Ct);
+        }
+
         var live = data.Committed.ToArray().Where(EventPredicate.Compile(combined!, await data.Query.CaseMappingAsync(Ct)));
         Assert.Equal(["e"], live.Select(e => e.Message));
+
+        // Through the API, as the Events page asks: two of them with the filter.
+        var page = await data.Client.GetFromJsonAsync<JsonElement>(
+            $"/api/events?limit=1000&signals={fit[0].Id},{fit[1].Id}&filter={Uri.EscapeDataString(filter)}", Ct);
         Assert.Equal(["e"], page.GetProperty("events").EnumerateArray().Select(e => e.GetProperty("message").GetString()));
 
         // One more: refused before reaching the store, everywhere signals are taken. (Aggregate queries combine the same
-        // way, so the one heavy query above is enough: each takes seconds on a store.)
+        // way, so the one heavy search above is enough: each takes seconds on a store.)
         var ids = string.Join(',', signals.Select(s => s.Id));
         foreach (var refused in new[]
         {
             await data.Client.GetAsync($"/api/events?signals={ids}&filter={Uri.EscapeDataString(filter)}", Ct),
-            await data.Client.GetAsync($"/api/events/export?format=json&signals={ids}", Ct),
+            await data.Client.GetAsync($"/api/events/export?format=json&signals={ids}&filter={Uri.EscapeDataString(filter)}", Ct),
             await data.Client.PostAsJsonAsync("/api/query", new { query = $"select count(*) where {filter}", signals = signals.Select(s => s.Id) }, Ct),
         })
         {
@@ -126,5 +146,54 @@ public abstract partial class StorageConformanceTests<TBackend>
             Assert.Contains("Select fewer signals", problem.GetProperty("detail").GetString(), StringComparison.Ordinal);
             Assert.Equal(problem.GetProperty("detail").GetString(), problem.GetProperty("errors").GetProperty("signals")[0].GetString());
         }
+    }
+
+    /// <summary>
+    /// The filters whose SQL is largest at the size cap (each as the filter with as many signals of itself as the cap lets
+    /// run, <see cref="CapShapes.AtTheCap"/>) parse within ClickHouse's read settings: <c>EXPLAIN AST</c> runs its parser
+    /// and syntax tree limits (<c>max_query_size</c>, <c>max_ast_elements</c>, <c>max_parser_backtracks</c>) without
+    /// running the query (#206). Other stores parse no differently with more SQL, so this runs on ClickHouse only.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(LargestAtTheCap))]
+    public async Task The_largest_filters_at_the_size_cap_parse_on_ClickHouse(string shape)
+    {
+        var data = await Backend.DatasetAsync("aggregate", AggregateData);
+        if (data.Traces is not ClickHouseEventStore store)
+        {
+            return;
+        }
+
+        var (combined, signals) = CapShapes.AtTheCap(shape);
+        var tql = SqlTranslator.Translate(combined, ClickHouseDialect.Instance);
+        var parameters = new ClickHouseParameterCollection();
+        foreach (var parameter in tql.Parameters)
+        {
+            parameters.AddParameter(parameter.Name, parameter.Value);
+        }
+
+        var watch = Stopwatch.StartNew();
+        var lines = await store.ReadAsync(
+            $"SELECT count() FROM (EXPLAIN AST SELECT id FROM events WHERE {tql.Sql})",
+            parameters,
+            async reader => await reader.ReadAsync(Ct) ? Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture) : 0,
+            Ct);
+        ClickHouseQueryLog.Note(
+            $"EXPLAIN AST at the size cap (#206): {(shape.Length > 40 ? shape[..40] + "…" : shape)}",
+            $"{signals} signals and the filter, {combined.Size():N0} terms, WHERE {tql.Sql.Length / 1024:N0} KiB: {lines:N0} AST lines in {watch.ElapsedMilliseconds:N0} ms");
+        Assert.True(lines > combined.Size(), $"{lines} AST lines for {combined.Size()} terms");
+    }
+
+    // a = b (the most SQL per term), remainder chains and #223's array matches (the slowest on ClickHouse at the length
+    // limit), then CapShapes.Heavy.
+    public static TheoryData<string> LargestAtTheCap()
+    {
+        var shapes = new TheoryData<string> { UpToTheLimit(_ => "a=b"), ModuloChains, UpToTheLimit(_ => "a[*][?].b[*][?]=1") };
+        foreach (var shape in CapShapes.Heavy())
+        {
+            shapes.Add(shape.Data);
+        }
+
+        return shapes;
     }
 }

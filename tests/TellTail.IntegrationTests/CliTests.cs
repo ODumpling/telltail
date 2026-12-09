@@ -588,6 +588,26 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task A_field_error_that_is_the_detail_is_printed_once()
+    {
+        var error = new StringWriter();
+        var host = new CliHost
+        {
+            Out = TextWriter.Null,
+            Error = error,
+            GetEnvironmentVariable = name => _environment.GetValueOrDefault(name),
+            DefaultConfigPath = ConfigPath,
+            CreateHandler = () => new ProblemHandler(
+                """{"title":"Signals and filter too large","detail":"Too large: select fewer.","code":"signals_too_large","errors":{"signals":["Too large: select fewer."],"other":["Else."]}}"""),
+        };
+
+        Assert.Equal(ExitCodes.Invalid, await CliApp.RunAsync(["signals", "list", "--token", "ttu_x"], host, Ct));
+        var text = error.ToString();
+        Assert.Equal(2, text.Split("Too large: select fewer.").Length);
+        Assert.Contains("other: Else.", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Login_with_a_user_ignores_the_token_environment_and_asks_for_a_token_on_a_terminal()
     {
         await _admin.PostAsJsonAsync("/api/users", new { userName = "cli-env", password = TellTailFactory.AdminPassword, role = Role.Viewer }, Ct);

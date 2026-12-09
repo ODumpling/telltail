@@ -10,6 +10,7 @@ using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
 using TellTail.Data.Computed;
+using TellTail.Data.Signals;
 using TellTail.Query;
 
 namespace TellTail.Server;
@@ -107,6 +108,10 @@ public static class AlertEndpoints
         try
         {
             query = AnomalyQuery.Resolve(rule.Query, rule.Signals, computed);
+        }
+        catch (SignalsTooLargeException ex)
+        {
+            return QueryLimits.SignalsTooLarge(ex.Message);
         }
         catch (Exception ex) when (ex is TqlException or InvalidOperationException)
         {
