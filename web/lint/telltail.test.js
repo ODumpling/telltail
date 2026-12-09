@@ -30,8 +30,8 @@ new RuleTester({ languageOptions: { parserOptions: { lang: 'ts' } } }).run('muta
     component(`useMutation({ mutationFn, onError: (e) => { if (!mounted()) { log(e) } else { setError(e) } } })`),
     component(`useMutation({ mutationFn, onSettled: () => { if (mounted() && ready) setError(null) } })`),
     component(`useMutation({ mutationFn, onError: async (e) => { await reload(); if (mounted()) setError(e) } })`),
-    // An await in a branch that returns never comes before the setter.
-    component(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; if (gone) { await reload(); return } setError(e) } })`),
+    // An await before the guard's own call doesn't break it.
+    component(`useMutation({ mutationFn, onError: async (e) => { if ((await check(e)) && mounted()) setError(e) } })`),
     // A form's parent hands it \`stillOpen()\`, which checks the parent's own \`mounted()\`.
     component(`useMutation({ mutationFn, onError: (e) => { if (!stillOpen()) return onDone(e); setError(e) } })`),
     // Setters by binding: renamed and \`useReducer\`'s dispatch, guarded.
@@ -46,6 +46,20 @@ new RuleTester({ languageOptions: { parserOptions: { lang: 'ts' } } }).run('muta
   useMutation({ mutationFn, onError: (e) => { if (mounted()) show(e) } })`),
     component(`const fail = useCallback((e) => { if (mounted()) setError(e) }, [])
   useMutation({ mutationFn, onError: fail })`),
+    // Overloads and declared functions: only the implementation has a body.
+    component(`function show(e: Error): void
+  function show(e: unknown) { if (mounted()) setError(e) }
+  useMutation({ mutationFn, onError: (e) => show(e) })`),
+    `declare function report(e: Error): void
+${component(`useMutation({ mutationFn, onError: (e) => report(e) })`)}`,
+    // Helpers calling each other end.
+    component(`function a(e) { b(e) }
+  function b(e) { a(e) }
+  useMutation({ mutationFn, onError: (e) => a(e) })`),
+    // Not values that run: types, keys, member names, labels.
+    component(`useMutation({ mutationFn, onError: (e) => { type T = typeof setError; const o = { setError: 1 }; x.setError(); setError: for (;;) break setError } })`),
+    // A helper behind a type assertion is still checked where it's called.
+    component(`useMutation({ mutationFn, onError: (e) => { const fn = ((x) => setError(x)) as Handler; if (mounted()) fn(e) } })`),
     // onSuccess (and onMutate): a throw there runs onError, and mutate() swallows the rest.
     component(`useMutation({ mutationFn, onSuccess: setError, onMutate: () => setError(null) })`),
     // Callbacks passed to mutate() run only while the component is subscribed, so only while it's mounted.
@@ -87,6 +101,29 @@ new RuleTester({ languageOptions: { parserOptions: { lang: 'ts' } } }).run('muta
     invalid(`useMutation({ mutationFn, onError: async (e) => { if (mounted()) { await reload(); setError(e) } } })`),
     invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; setError(await format(e)) } })`),
     invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; for await (const line of lines) setError(line) } })`),
+    // An await in a guard's own test, after the guard call, breaks it.
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (mounted() && (await check(e))) setError(e) } })`),
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted() || (await check(e))) return; setError(e) } })`),
+    invalid(`useMutation({ mutationFn, onError: async (e) => mounted() && (await check(e)) && setError(e) })`),
+    invalid(`useMutation({ mutationFn, onError: async (e) => (mounted() && (await check(e)) ? setError(e) : undefined) })`),
+    // Any await between the guard and the setter breaks it, also one in a branch that returns (not covered).
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; try { await reload(); return } catch { setError(e) } } })`),
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; try { return await reload() } catch { setError(e) } } })`),
+    invalid(`useMutation({ mutationFn, onError: async (e) => { if (!mounted()) return; if (gone) { await reload(); return } setError(e) } })`),
+    // Reported once: a shorthand property, and an alias called later.
+    invalid(`useMutation({ mutationFn, onError: (e) => { if (mounted()) report({ setError }) } })`, passed()),
+    invalid(`useMutation({ mutationFn, onError: (e) => { const s = setError; s(e) } })`),
+    // An overloaded helper is followed to its implementation.
+    invalid(`function show(e: Error): void
+  function show(e: unknown) { setError(e) }
+  useMutation({ mutationFn, onError: (e) => show(e) })`),
+    // A helper cycle is followed once per guard state.
+    invalid(`function a(e) { b(e) }
+  function b(e) { setError(e); a(e) }
+  useMutation({ mutationFn, onError: (e) => a(e) })`),
+    // A guarded helper that calls itself again after an await is no longer guarded then.
+    invalid(`async function retry(e, n) { setError(e); if (n > 0) { await reload(); retry(e, n - 1) } }
+  useMutation({ mutationFn, onError: (e) => { if (mounted()) void retry(e, 1) } })`),
     // …including inside a helper called under a guard.
     invalid(`async function handle(e) { await reload(); setError(e) }
   useMutation({ mutationFn, onError: (e) => { if (mounted()) void handle(e) } })`),
