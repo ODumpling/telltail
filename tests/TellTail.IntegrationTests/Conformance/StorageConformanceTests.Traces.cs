@@ -190,9 +190,9 @@ public abstract partial class StorageConformanceTests<TBackend>
     public async Task Trace_filters_at_the_length_limit_run_on_the_store(string filter, string expected)
     {
         // The issue's shapes (#197), filled up to the length limit, and the heaviest ones (#210): a=b, which reads both
-        // attributes as every type, and modulo chains, the most syntax tree per character. On ClickHouse they run on the
-        // old analyzer, whose analysis of them was five to ten times faster, and the test output (and a GitHub Actions
-        // job summary) reports the time each took on the server.
+        // attributes as every type, modulo chains, the most syntax tree per character, and nested array matches. On
+        // ClickHouse they run on the old analyzer, whose analysis of them was five to ten times faster, and the test
+        // output (and a GitHub Actions job summary) reports the time each took on the server.
         Assert.True(filter.Length <= TqlParser.MaxLength);
         var data = await TraceLimitDatasetAsync();
         var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
@@ -221,6 +221,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         { UpToTheLimit(_ => "`http.route`!=@Name"), "fast,slow" },
         { UpToTheLimit(_ => "a=b"), "slow" },
         { ModuloChains, "fast" }, // every a % a % ... is 0
+        { UpToTheLimit(_ => "a[*][?].b[*][?]=1"), "" }, // a is no array
     };
 
     /// <summary>
