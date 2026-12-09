@@ -593,7 +593,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
     // the levels placing it in its list, most where stacks are short. Sized from the bits of the count less one alone, each
     // of these was written as one row group over its budget (scaled down here, RowGroupIdBytes, to keep the data small). None
     // of the files has 2,049 to 4,095 rows: DuckDB writes a file of more rows than the size asked for but fewer than 2,048 more
-    // as one row group, which the size chosen avoids unless it is 2,048, the least (#315).
+    // as one row group, which the size chosen avoids, or at 2,048, the least, the way the file is written (#315, below).
     [Theory]
     [InlineData(16_384, 256, 8_594, 4_000_000)] // at the dictionary's limit: 4.4 MB in one group
     [InlineData(2, 1_024, 4_200, 1_000_000)] // two frames, 2-bit indices: 1.2 MB
@@ -614,11 +614,12 @@ public sealed class ProfileFrameIdsTests : IDisposable
 
     // #303 council r2: DuckDB (1.5.6, sorting on several threads) writes a file of more rows than the row group size asked for
     // but fewer than 2,048 more as one row group: 8,100 rows asked for in groups of 6,144 came out as one, over its budget.
-    // Such a file is asked for one vector fewer (4,096), which splits it. (Where DuckDB sorts on one thread, it splits anyway.)
+    // Such a file is asked for one vector fewer (4,096), which splits it. Here on 4 threads (on one, DuckDB splits it anyway).
     [Fact]
     public async Task A_profile_segment_just_over_a_row_group_is_still_cut()
     {
         using var store = DuckDbEventStore.Open(_dataPath);
+        using var threads = Threads(_dataPath, 4);
         store.RowGroupIdBytes = 980_000; // 399,495 frames at 17 bits, the dictionary's page aside: 3 runs of 2,048 stacks of 64
         await AppendAsync(store, Deep(0, 8_100, 64, DuckDbEventStore.ProfileDictionaryLimit, Now));
         var segment = (await store.SealProfilesAsync(Ct))!;
@@ -627,6 +628,92 @@ public sealed class ProfileFrameIdsTests : IDisposable
         var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
         Assert.Equal(("PLAIN_DICTIONARY", 2), (Assert.Single(encodings), rowGroups));
         Assert.InRange(largest, 1, 980_000);
+    }
+
+    // #315: at 2,048 rows per group, the least, DuckDB (1.5.6, sorting on several threads) wrote a segment of 2,049 to 4,095
+    // rows as one row group: 3,000 stacks of 900 frames, more distinct than a dictionary takes, were one group of 21.6 MB of
+    // plain ids. It's written as its first 2,048 rows, then the rest, still in order, each row once. Here on 4 threads,
+    // whatever the machine has (on one, DuckDB splits it anyway). The bounds, in a budget of 1,843,636 frames (2,048 stacks of
+    // 900, not 2,049): 2,049 rows are written in two parts (2,048 + 1); 4,096, two whole groups, as one, which DuckDB splits as
+    // asked (written in two parts, the file would be the same: the step says which way it went).
+    [Theory]
+    [InlineData(2_049, 15_210_000, true)]
+    [InlineData(2_200, DuckDbEventStore.MaxRowGroupIdBytes, true)]
+    [InlineData(3_000, DuckDbEventStore.MaxRowGroupIdBytes, true)]
+    [InlineData(4_095, DuckDbEventStore.MaxRowGroupIdBytes, true)]
+    [InlineData(4_096, 15_210_000, false)]
+    public async Task A_profile_segment_of_up_to_two_smallest_row_groups_of_deep_stacks_is_cut_in_two(int rows, long budget, bool split)
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        using var threads = Threads(_dataPath, 4);
+        store.RowGroupIdBytes = budget;
+        var steps = new List<string>();
+        store.SegmentWriteStep = steps.Add;
+        await AppendAsync(store, Deep(0, rows, 900, Names.Length, Now));
+        var segment = (await store.SealProfilesAsync(Ct))!;
+
+        Assert.Equal(rows, segment.Rows);
+        Assert.Equal(split, steps.Contains("split"));
+        var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
+        Assert.Equal(2, rowGroups);
+        Assert.Contains("PLAIN", encodings); // and a dictionary for a group of few rows
+        Assert.InRange(largest, 1, budget);
+        var groupRows = await RowGroupRowsAsync(Local(segment.Path));
+        Assert.Equal([2_048, rows - 2_048], groupRows);
+        await AssertSortedOnceAsync(Local(segment.Path), rows);
+    }
+
+    // #315: a segment of 4,097 to 6,143 rows sized at 4,096 is asked for 2,048 (#303 council r2), which DuckDB splits as asked;
+    // it isn't also written in two parts, the second of which (2,049 rows or more) would be one group.
+    [Fact]
+    public async Task A_profile_segment_asked_for_the_smallest_row_groups_from_larger_ones_is_cut_in_all_of_them()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        using var threads = Threads(_dataPath, 4);
+        store.RowGroupIdBytes = 900_000; // 109,090 frames of plain ids: two runs of 2,048 stacks of 24 (98,304), not 5,000 (120,000)
+        var steps = new List<string>();
+        store.SegmentWriteStep = steps.Add;
+        await AppendAsync(store, Deep(0, 5_000, 24, 20_000, Now));
+        var segment = (await store.SealProfilesAsync(Ct))!;
+
+        var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
+        Assert.Equal(3, rowGroups);
+        Assert.Contains("PLAIN", encodings); // the last group holds few enough distinct frames for a dictionary
+        Assert.InRange(largest, 1, 900_000);
+        var groupRows = await RowGroupRowsAsync(Local(segment.Path));
+        Assert.Equal([2_048, 2_048, 904], groupRows);
+        Assert.DoesNotContain("split", steps);
+        await AssertSortedOnceAsync(Local(segment.Path), 5_000);
+    }
+
+    // #315: a merge's output is cut so too, counting only the rows it keeps (3,200 of 3,300; 100 expired), in a smaller budget.
+    [Fact]
+    public async Task A_merge_of_under_two_smallest_row_groups_of_deep_stacks_is_still_cut()
+    {
+        var policy = new RetentionPolicy(null, null) { Profiles = TimeSpan.FromDays(10) };
+        var day = Now.AddDays(-2);
+        using var store = DuckDbEventStore.Open(_dataPath);
+        using var threads = Threads(_dataPath, 4);
+        store.RowGroupIdBytes = 500_000; // 60,606 frames of plain ids: one run of 2,048 stacks of 24 (49,152), not 3,200 (76,800)
+        var steps = new List<string>();
+        store.SegmentWriteStep = steps.Add;
+        await AppendAsync(store, [.. Deep(5_000, 100, 24, 20_000, Now.AddDays(-20)), .. Deep(0, 1_600, 24, 20_000, day)]);
+        await store.SealProfilesAsync(Ct);
+        await AppendAsync(store, Deep(1_600, 1_600, 24, 20_000, day));
+        await store.SealProfilesAsync(Ct);
+
+        var merged = await store.CompactAsync(policy, Now, 1_000_000, Ct);
+
+        Assert.Equal((2, 1, 100L), (merged.SegmentsMerged, merged.SegmentsWritten, merged.RowsDropped));
+        var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+        var (rowGroups, largest, encodings) = await StackChunksAsync(Local(segment.Path));
+        Assert.Equal(2, rowGroups);
+        Assert.Contains("PLAIN", encodings); // the first group's; the second holds few enough distinct frames for a dictionary
+        Assert.InRange(largest, 1, 500_000);
+        var groupRows = await RowGroupRowsAsync(Local(segment.Path));
+        Assert.Equal([2_048, 1_152], groupRows);
+        Assert.Contains("split", steps);
+        await AssertSortedOnceAsync(Local(segment.Path), 3_200);
     }
 
     // #303 council, at full size: 8,704 stacks of 1,024 frames, 16,384 distinct, were written as one row group of 17.2 MB, which
@@ -674,7 +761,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
             Assert.InRange(largest, 1, DuckDbEventStore.MaxRowGroupIdBytes);
         }
 
-        // Written as names (slowly), so shallower, in a smaller budget; not 2,049 to 4,095 rows, as above.
+        // Written as names (slowly), so shallower, in a smaller budget.
         var older = Path.Combine(_dataPath, "older");
         using (var store = DuckDbEventStore.Open(older))
         {
@@ -1270,6 +1357,44 @@ public sealed class ProfileFrameIdsTests : IDisposable
         return ((int)reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2).Split(','));
     }
 
+    /// <summary>The rows of each row group of a Parquet file (a full path), in order.</summary>
+    private static async Task<long[]> RowGroupRowsAsync(string file)
+    {
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        await using var command = duck.CreateCommand();
+        command.CommandText = $"SELECT DISTINCT row_group_id, row_group_num_rows FROM parquet_metadata('{file}') ORDER BY row_group_id";
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        var rows = new List<long>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add(reader.GetInt64(1));
+        }
+
+        return [.. rows];
+    }
+
+    /// <summary>
+    /// Asserts that a profile segment file (a full path) of <see cref="Deep"/> rows at one time, valued 1 to
+    /// <paramref name="rows"/>, holds each once, in the sort key's order (by <c>stack_id</c>, the rest being the same).
+    /// </summary>
+    private static async Task AssertSortedOnceAsync(string file, int rows)
+    {
+        using var duck = new DuckDBConnection("DataSource=:memory:");
+        await duck.OpenAsync(Ct);
+        await using var command = duck.CreateCommand();
+        command.CommandText =
+            $"""
+            SELECT count(*), count(DISTINCT value), min(value), max(value),
+                   list(stack_id ORDER BY file_row_number) = list(stack_id ORDER BY service, profile_type, unit, timestamp, stack_id),
+                   count(DISTINCT (service, profile_type, unit, timestamp))
+            FROM read_parquet('{file}', file_row_number = true)
+            """;
+        await using var reader = await command.ExecuteReaderAsync(Ct);
+        Assert.True(await reader.ReadAsync(Ct));
+        Assert.Equal((rows, rows, 1L, rows, true, 1L), (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetBoolean(4), reader.GetInt64(5)));
+    }
+
     /// <summary>The names in a frames file (a full path).</summary>
     private static async Task<string[]> NamesAsync(string file)
     {
@@ -1353,6 +1478,22 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
 
         command.CommandText = $"SET GLOBAL memory_limit = '{megabytes}MB'; SET GLOBAL threads = 1";
+        command.ExecuteNonQuery();
+        return new Limited(duck, before);
+    }
+
+    /// <summary>
+    /// Runs the DuckDB of the store in <paramref name="dataPath"/> (shared per file in this process) on
+    /// <paramref name="count"/> threads until disposed.
+    /// </summary>
+    private static Limited Threads(string dataPath, int count)
+    {
+        var duck = new DuckDBConnection($"DataSource={Path.Combine(dataPath, DuckDbEventStore.FileName)}");
+        duck.Open();
+        using var command = duck.CreateCommand();
+        command.CommandText = "SELECT current_setting('threads')::VARCHAR";
+        var before = $"SET GLOBAL threads = {command.ExecuteScalar()}";
+        command.CommandText = $"SET GLOBAL threads = {count}";
         command.ExecuteNonQuery();
         return new Limited(duck, before);
     }

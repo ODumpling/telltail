@@ -406,12 +406,14 @@ public sealed partial class DuckDbEventStore
         {
             // Sized for frame ids only: a file of an older format (tests) is written as such files were.
             int? rowGroupRows = null;
+            var splitFirstGroup = false;
             if (framesPath is not null)
             {
                 var (counts, distinct) = frameCounts ??
                     ($"(SELECT {signal.SortKey}, {FramesSql} AS p_frames FROM {source})",
                         async () => await CountDistinctFramesAsync(connection, frames!, cancellationToken));
-                rowGroupRows = await ProfileRowGroupRowsAsync(connection, signal, counts, distinct, RowGroupIdBytes, where, parameters, cancellationToken);
+                (rowGroupRows, splitFirstGroup) =
+                    await ProfileRowGroupRowsAsync(connection, signal, counts, distinct, RowGroupIdBytes, where, parameters, cancellationToken);
             }
 
             if (signal.FramesTable is not null && framesPath is null)
@@ -427,8 +429,16 @@ public sealed partial class DuckDbEventStore
             await using (var copy = connection.CreateCommand())
             {
                 var shredColumns = ShredColumns(shredded);
+                var select = $"SELECT {signal.FileColumns(format)}{shredColumns.Sql}";
+                var filter = where is null ? "" : " WHERE " + where;
+                var rows = splitFirstGroup ? SplitFirstGroupSql(select, source, filter, signal.SortKey) : $"{select} FROM {source}{filter} ORDER BY {signal.SortKey}";
+                if (splitFirstGroup)
+                {
+                    SegmentWriteStep?.Invoke("split");
+                }
+
                 copy.CommandText =
-                    $"COPY (SELECT {signal.FileColumns(format)}{shredColumns.Sql} FROM {source}{(where is null ? "" : " WHERE " + where)} ORDER BY {signal.SortKey}) " +
+                    $"COPY ({rows}) " +
                     $"TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd{(rowGroupRows is { } rowGroup ? $", ROW_GROUP_SIZE {rowGroup}" : "")}{(framesPath is null ? "" : $", DICTIONARY_SIZE_LIMIT {ProfileDictionaryLimit}")})";
                 foreach (var parameter in parameters)
                 {
@@ -477,8 +487,9 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>
-    /// For tests: called with each step's name as <see cref="WriteSegmentFileAsync"/> reaches it (<c>frames</c>: a
-    /// profile segment's frames file published, its segment file not yet); throwing stops the write there.
+    /// For tests: called with each step's name as <see cref="WriteSegmentFileAsync"/> reaches it (<c>split</c>: a profile
+    /// segment about to be written in two parts, <see cref="SplitFirstGroupSql"/>; <c>frames</c>: a profile segment's
+    /// frames file published, its segment file not yet); throwing stops the write there.
     /// </summary>
     internal Action<string>? SegmentWriteStep { get; set; }
 
@@ -661,10 +672,11 @@ public sealed partial class DuckDbEventStore
     /// stack (<see cref="ProfileSignal"/>'s sort key). Deep stacks gathered in one part of a segment (one service's, say) set
     /// the size for the whole file. A run of 2,048 rows over the budget gets a 2,048-row group, DuckDB's least, over it.
     /// DuckDB (1.5.6, sorting on several threads) writes a file of more rows than the size asked for but fewer than 2,048
-    /// more as one row group, so such a file is asked for 2,048 rows fewer, which splits it; at 2,048 rows, the least,
-    /// one of 2,049 to 4,095 rows stays one group.
+    /// more as one row group, so such a file is asked for 2,048 rows fewer, which splits it. At 2,048 rows, the least, a
+    /// file of 2,049 to 4,095 rows is instead written as its first 2,048 rows and then the rest
+    /// (<c>SplitFirstGroup</c>, <see cref="SplitFirstGroupSql"/>, #315).
     /// </summary>
-    private static async Task<int?> ProfileRowGroupRowsAsync(
+    private static async Task<(int? Size, bool SplitFirstGroup)> ProfileRowGroupRowsAsync(
         DuckDBConnection connection, Signal signal, string frameCounts, Func<Task<long?>> distinctFrames, long budget, string? where,
         IReadOnlyList<SqlParameter> parameters, CancellationToken cancellationToken)
     {
@@ -686,26 +698,57 @@ public sealed partial class DuckDbEventStore
         // The fewest a group holds: plain ids, or a dictionary of as many as it takes (less in a budget of under 200 kB).
         if (total <= Math.Min(RowGroupFrames(null, budget), RowGroupFrames(ProfileDictionaryLimit, budget)))
         {
-            return null;
+            return (null, false);
         }
 
         var maxFrames = RowGroupFrames(await distinctFrames(), budget);
         if (total <= maxFrames)
         {
-            return null;
+            return (null, false);
         }
 
         command.CommandText =
             $"SELECT coalesce(max(p_run), 0)::BIGINT FROM (SELECT sum(p_frames) OVER (ORDER BY {signal.SortKey} ROWS BETWEEN {RowGroupGranularity - 1} PRECEDING AND CURRENT ROW) AS p_run FROM {rows})";
         var densest = Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
         var size = Math.Min(DefaultRowGroupRows, Math.Max(1, maxFrames / Math.Max(1, densest)) * RowGroupGranularity);
-        if (rowCount > size && rowCount < size + RowGroupGranularity && size > RowGroupGranularity)
+        if (rowCount > size && rowCount < size + RowGroupGranularity)
         {
+            if (size == RowGroupGranularity)
+            {
+                return ((int)size, true);
+            }
+
             size -= RowGroupGranularity;
         }
 
-        return size >= DefaultRowGroupRows ? null : (int)size;
+        return (size >= DefaultRowGroupRows ? null : (int)size, false);
     }
+
+    /// <summary>
+    /// The query of a profile segment file's rows (<paramref name="select"/>, its <c>SELECT</c> list, from
+    /// <paramref name="source"/> with <paramref name="filter"/>, empty or a <c>WHERE</c> clause) sorted by
+    /// <paramref name="sortKey"/>, as its first <see cref="RowGroupGranularity"/> rows and then the rest, for a file of
+    /// 2,049 to 4,095 rows written in groups of 2,048 (#315). DuckDB (1.5.6) writes such a file, sorted on several threads,
+    /// as one row group. Each part of a <c>UNION ALL</c> reaching the writer apart, in order, as a group of its own, is
+    /// DuckDB 1.5.6's behavior as measured (2 to 16 threads, ties, <c>preserve_insertion_order</c> on or off), not
+    /// documented: a later DuckDB that lost it would write one group again, or the parts out of order (looser min/max
+    /// statistics), never wrong or missing rows.
+    /// Measured on 16 threads, none of these split it: a sorted temp table or file copied without an <c>ORDER BY</c>,
+    /// <c>preserve_insertion_order</c> off, <c>ROW_GROUP_SIZE_BYTES</c>. One thread does, but <c>threads</c> is a setting of
+    /// the whole database, so other queries would get one thread too. The rows are numbered by one sort, and
+    /// <c>MATERIALIZED</c> keeps that numbering for both parts (it must stay: a CTE inlined into each part could number
+    /// them twice, differently), so a row tied with others on the sort key is in exactly one part; two sorts cut by
+    /// <c>LIMIT</c> and <c>OFFSET</c> could put it in both, or neither. The numbered rows are kept until the second part is
+    /// written: in a 4,000-row segment of 1,000-frame stacks, written plain, a copy that a plain sort ran in 112 MB needed
+    /// up to 160 MB (about 1.4 times; documented in the profiles feature page).
+    /// </summary>
+    private static string SplitFirstGroupSql(string select, string source, string filter, string sortKey) =>
+        $"""
+        WITH p_sorted AS MATERIALIZED ({select}, row_number() OVER (ORDER BY {sortKey}) AS p_row FROM {source}{filter})
+        (SELECT * EXCLUDE (p_row) FROM p_sorted WHERE p_row <= {RowGroupGranularity} ORDER BY p_row)
+        UNION ALL
+        (SELECT * EXCLUDE (p_row) FROM p_sorted WHERE p_row > {RowGroupGranularity} ORDER BY p_row)
+        """;
 
     /// <summary>
     /// SQL for <see cref="Core.Profiles.ProfileSample.FrameId"/> of the name <paramref name="name"/>: the first 16 hex

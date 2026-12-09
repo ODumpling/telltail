@@ -50,9 +50,7 @@ public static partial class SqlTranslator
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, target, columns, now ?? DateTimeOffset.UtcNow);
-        var sql = new StringBuilder();
-        context.Write(filter, sql);
-        return new SqlFilter(sql.ToString(), context.Parameters);
+        return new SqlFilter(context.Condition(filter).ToString(), context.Parameters);
     }
 
     /// <summary>
@@ -93,9 +91,7 @@ public static partial class SqlTranslator
         var where = new List<string>(conditions);
         if (query.Where is not null)
         {
-            var filter = new StringBuilder();
-            context.Write(query.Where, filter);
-            where.Add(filter.ToString());
+            where.Add(context.Condition(query.Where).ToString());
         }
 
         var sql = new StringBuilder("SELECT ").AppendJoin(", ", select).Append(" FROM ").Append(source);
@@ -190,9 +186,9 @@ public static partial class SqlTranslator
             {
                 GroupKey g => ($"g{_query!.GroupBy.ToList().IndexOf(g)}", g.Type),
                 Aggregate { Type: ColumnType.Number, Function: not (AggregateFunction.Count or AggregateFunction.CountDistinct) } a =>
-                    (Number(new AggregateValue(a, a.Span)), ColumnType.Number),
+                    (Number(new AggregateValue(a, a.Span)).ToString(), ColumnType.Number),
                 Aggregate a => (AggregateAliases[a.ToString()], a.Type),
-                _ => (Number((Operand)key.Key), ColumnType.Number),
+                _ => (Number((Operand)key.Key).ToString(), ColumnType.Number),
             };
 
             if (type == ColumnType.Json)
@@ -203,51 +199,42 @@ public static partial class SqlTranslator
             yield return $"{column} {direction}";
         }
 
-        public void Write(Predicate predicate, StringBuilder sql)
+        public void Write(Predicate predicate, StringBuilder sql) => Condition(predicate).WriteTo(sql);
+
+        // The predicate's SQL. Like every SQL that can hold an expression or condition, it is a fragment that holds the
+        // fragments it is made of, so nesting doesn't copy them (#322).
+        public SqlFragment Condition(Predicate predicate)
         {
             switch (predicate)
             {
                 case AndPredicate and:
-                    Binary(and.Left, "AND", and.Right, sql);
-                    break;
+                    return Binary(and.Left, "AND", and.Right);
                 case OrPredicate or:
-                    Binary(or.Left, "OR", or.Right, sql);
-                    break;
+                    return Binary(or.Left, "OR", or.Right);
                 case NotPredicate not:
-                    sql.Append("(NOT ");
-                    Write(not.Operand, sql);
-                    sql.Append(')');
-                    break;
+                    return $"(NOT {Condition(not.Operand)})";
                 case Comparison comparison:
-                    sql.Append(Comparison(comparison));
-                    break;
+                    return Comparison(comparison);
                 case TextMatch match:
-                    sql.Append(TextMatch(match));
-                    break;
+                    return TextMatch(match);
                 case InList list:
-                    sql.Append(InList(list));
-                    break;
+                    return InList(list);
                 case ValueComparison comparison:
-                    sql.Append(ValueComparison(comparison));
-                    break;
+                    return ValueComparison(comparison);
                 case AllVariableCondition:
                     // A comparison on a dashboard variable set to All, where the parser kept it (the condition of an
                     // if): no filter (see QueryVariables).
-                    sql.Append("true");
-                    break;
+                    return "true";
                 case AllVariablePart part:
                     // An if's condition joined with such a comparison: the rest of it.
-                    Write(part.Rest, sql);
-                    break;
+                    return Condition(part.Rest);
                 case HasPredicate has:
-                    sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
-                    break;
+                    return Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span));
                 case TextTest test:
                     {
                         var (text, affix) = (Text(test.Text), Text(test.Affix));
                         var condition = test.Operator == TextTestOperator.StartsWith ? dialect.StartsWith(text, affix) : dialect.EndsWith(text, affix);
-                        sql.Append("coalesce(").Append(condition).Append(", false)");
-                        break;
+                        return $"coalesce({condition}, false)";
                     }
 
                 case ArrayMatch match:
@@ -257,13 +244,11 @@ public static partial class SqlTranslator
                         var (column, path, _) = Json(match.Array);
                         var element = "tql_e" + _elements.Count;
                         _elements.Push(element);
-                        var condition = new StringBuilder();
-                        Write(match.Condition, condition);
+                        var condition = Condition(match.Condition);
                         _elements.Pop();
-                        sql.Append(match.Quantifier == Quantifier.Any
-                            ? dialect.AnyElement(column, path, element, condition.ToString())
-                            : dialect.EveryElement(column, path, element, condition.ToString()));
-                        break;
+                        return match.Quantifier == Quantifier.Any
+                            ? dialect.AnyElement(column, path, element, condition)
+                            : dialect.EveryElement(column, path, element, condition);
                     }
 
                 default:
@@ -271,7 +256,7 @@ public static partial class SqlTranslator
             }
         }
 
-        public string GroupKey(GroupKey key) => key switch
+        public SqlFragment GroupKey(GroupKey key) => key switch
         {
             TimeBucket bucket => dialect.TimeBucket(Column(BuiltIn.Timestamp).Column, Bind((long)bucket.Width.TotalMilliseconds, SqlType.Integer)),
             PropertyGroup group => Value(group.Property),
@@ -279,7 +264,7 @@ public static partial class SqlTranslator
             _ => throw new NotSupportedException($"Unsupported group key {key.GetType().Name}."),
         };
 
-        public string Aggregate(Aggregate aggregate)
+        public SqlFragment Aggregate(Aggregate aggregate)
         {
             if (aggregate.Argument is null)
             {
@@ -303,19 +288,25 @@ public static partial class SqlTranslator
 
             // The parser only lets attributes and number expressions through to numeric aggregates.
             var number = Number(aggregate.Argument);
-            return aggregate.Function switch
+            switch (aggregate.Function)
             {
-                AggregateFunction.Sum => $"sum({number})",
-                AggregateFunction.Avg => $"avg({number})",
-                AggregateFunction.Min => $"min({number})",
-                AggregateFunction.Max => $"max({number})",
-                AggregateFunction.Percentile => dialect.Percentile(number, Bind(aggregate.Percentile!.Value / 100, SqlType.Number)),
-                _ => throw new NotSupportedException($"Unsupported aggregate {aggregate.Function}."),
-            };
+                case AggregateFunction.Sum:
+                    return $"sum({number})";
+                case AggregateFunction.Avg:
+                    return $"avg({number})";
+                case AggregateFunction.Min:
+                    return $"min({number})";
+                case AggregateFunction.Max:
+                    return $"max({number})";
+                case AggregateFunction.Percentile:
+                    return dialect.Percentile(number, Bind(aggregate.Percentile!.Value / 100, SqlType.Number));
+                default:
+                    throw new NotSupportedException($"Unsupported aggregate {aggregate.Function}.");
+            }
         }
 
         // A property's value to group or count by: the column, or the attribute's JSON text; NULL when missing or null.
-        private string Value(Property property) => property switch
+        private SqlFragment Value(Property property) => property switch
         {
             ComputedProperty c => KeyValue(c.Value),
             BuiltInProperty b => Column(b.Field).Column,
@@ -326,15 +317,20 @@ public static partial class SqlTranslator
 
         // A property's value or an expression's (a finite number with -0 as 0, or text), to group, count or count
         // distinct by. A non-finite number is NULL, as results hold no infinity.
-        private string KeyValue(Operand operand) => operand switch
+        private SqlFragment KeyValue(Operand operand)
         {
-            Property property => Value(property),
-            _ when operand.Types() == ValueTypes.Number => $"({dialect.NullIfNotFinite(Typed(operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)")} + 0)",
-            _ => Typed(operand, SqlType.String) ?? throw new NotSupportedException($"Can't group by {operand}."),
-        };
+            if (operand is Property property)
+            {
+                return Value(property);
+            }
+
+            return operand.Types() == ValueTypes.Number
+                ? $"({dialect.NullIfNotFinite(Typed(operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)")} + 0)"
+                : Typed(operand, SqlType.String) ?? throw new NotSupportedException($"Can't group by {operand}.");
+        }
 
         // Both sides as each type they can share (numbers, text, booleans): true when one of them compares true.
-        private string ValueComparison(ValueComparison c)
+        private SqlFragment ValueComparison(ValueComparison c)
         {
             if (c.Operator == ComparisonOperator.NotEqual)
             {
@@ -351,24 +347,19 @@ public static partial class SqlTranslator
                     ValueTypes.Boolean => Typed(other, SqlType.Boolean),
                     _ => null,
                 };
-                return value is null ? "true" : $"({value} IS NULL)";
+                return value is null ? "true" : (SqlFragment)$"({value} IS NULL)";
             }
 
             var types = new[] { (ValueTypes.String, SqlType.String), (ValueTypes.Number, SqlType.Number), (ValueTypes.Boolean, SqlType.Boolean) }
                 .Where(t => (c.Types & t.Item1) != 0).Select(t => t.Item2).ToList();
-            string Terms()
+            SqlFragment Terms()
             {
-                var terms = types.Select(type =>
+                var terms = types.Select(SqlFragment (type) =>
                 {
                     var (left, right) = type == SqlType.Number ? (Number(c.Left), Number(c.Right)) : (Typed(c.Left, type)!, Typed(c.Right, type)!);
                     return $"coalesce({left} {Symbol(c.Operator)} {right}, false)";
                 }).ToList();
-                return terms.Count switch
-                {
-                    0 => "false",
-                    1 => terms[0],
-                    _ => $"({string.Join(" OR ", terms)})",
-                };
+                return Any(terms);
             }
 
             // A property compared as more than one type (a = b: text, number and boolean) is read once for all of them.
@@ -376,9 +367,17 @@ public static partial class SqlTranslator
             return read.Count > 0 ? ReadEach(read, exact: false, Terms) : Terms();
         }
 
+        // The OR of terms: false for none.
+        private static SqlFragment Any(List<SqlFragment> terms) => terms.Count switch
+        {
+            0 => "false",
+            1 => terms[0],
+            _ => (SqlFragment)$"({SqlFragment.Join(" OR ", terms)})",
+        };
+
         // body, with operand written as type once for it (see ISqlDialect.Let): Typed gives the bound name. A number is
         // bound as Number writes it, NULL if NaN, so its uses don't check again.
-        private string WithValue(Operand operand, SqlType type, Func<string> body)
+        private SqlFragment WithValue(Operand operand, SqlType type, Func<SqlFragment> body)
         {
             var value = type == SqlType.Number ? Number(operand) : Typed(operand, type) ?? "NULL";
             return Let(value, name =>
@@ -396,13 +395,13 @@ public static partial class SqlTranslator
         }
 
         // dialect.Let with a name nothing else in the statement uses.
-        private string Let(string value, Func<string, string> body) => dialect.Let(value, NextName(), body);
+        private SqlFragment Let(SqlFragment value, Func<string, SqlFragment> body) => dialect.Let(value, NextName(), body);
 
         private string NextName() => "tql_l" + _names++;
 
         // The operand as a number, NULL when it has none: arithmetic that isn't a number (inf - inf) is NULL here, at
         // its use, rather than at each step, where checking would read every step twice. Skipped when NaN can't arise.
-        private string Number(Operand operand)
+        private SqlFragment Number(Operand operand)
         {
             var value = Typed(operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
             return MayBeNaN(operand) && !BoundNumber(operand) ? dialect.NullIfNaN(value) : value;
@@ -451,7 +450,7 @@ public static partial class SqlTranslator
         };
 
         // The operand's value as `type` (NULL when missing, null or of another type); null when it can never be one.
-        private string? Typed(Operand operand, SqlType type)
+        private SqlFragment? Typed(Operand operand, SqlType type)
         {
             if (_values.TryGetValue(operand, out var bound) && bound.Type == type)
             {
@@ -500,11 +499,7 @@ public static partial class SqlTranslator
                     // A selected aggregate from its column; finite or NULL, as the result holds it.
                     return dialect.NullIfNotFinite(dialect.Double(AggregateAliases.GetValueOrDefault(a.Aggregate.ToString()) ?? Aggregate(a.Aggregate)));
                 case Conditional c when (c.Types() & Flag(type)) != 0:
-                    {
-                        var condition = new StringBuilder();
-                        Write(c.Condition, condition);
-                        return $"CASE WHEN {condition} THEN {Typed(c.Then, type) ?? "NULL"} ELSE {Typed(c.Else, type) ?? "NULL"} END";
-                    }
+                    return $"CASE WHEN {Condition(c.Condition)} THEN {Typed(c.Then, type) ?? "NULL"} ELSE {Typed(c.Else, type) ?? "NULL"} END";
 
                 default:
                     return null;
@@ -520,7 +515,7 @@ public static partial class SqlTranslator
         }
 
         // A function's value: text or a double; NULL when a text argument has no text.
-        private string Function(FunctionCall f)
+        private SqlFragment Function(FunctionCall f)
         {
             var arguments = f.Arguments;
             switch (f.Function)
@@ -576,11 +571,11 @@ public static partial class SqlTranslator
         }
 
         // A text argument (the parser only lets operands that can hold text through).
-        private string Text(Operand operand) => Typed(operand, SqlType.String) ?? throw new NotSupportedException($"{operand} has no text.");
+        private SqlFragment Text(Operand operand) => Typed(operand, SqlType.String) ?? throw new NotSupportedException($"{operand} has no text.");
 
         // A run of the same operator is written flat, (a OR b OR c) rather than ((a OR b) OR c): a filter at the length
         // limit can chain hundreds of terms, and nested parentheses would pass ClickHouse's max_parser_depth.
-        private void Binary(Predicate left, string op, Predicate right, StringBuilder sql)
+        private SqlFragment Binary(Predicate left, string op, Predicate right)
         {
             var operands = new List<Predicate>();
             var pending = new Stack<Predicate>(new[] { right, left });
@@ -606,21 +601,24 @@ public static partial class SqlTranslator
                 }
             }
 
-            sql.Append('(');
+            var separator = op == "AND" ? " AND " : " OR ";
+            var sql = new SqlFragment(2 * operands.Count + 1); // the operands, the operators between, the parentheses
+            sql.AppendLiteral("(");
             for (var i = 0; i < operands.Count; i++)
             {
                 if (i > 0)
                 {
-                    sql.Append(' ').Append(op).Append(' ');
+                    sql.AppendLiteral(separator);
                 }
 
-                Write(operands[i], sql);
+                sql.AppendFormatted(Condition(operands[i]));
             }
 
-            sql.Append(')');
+            sql.AppendLiteral(")");
+            return sql;
         }
 
-        private string Comparison(Comparison c)
+        private SqlFragment Comparison(Comparison c)
         {
             if (c.Property is ComputedProperty computed)
             {
@@ -689,9 +687,10 @@ public static partial class SqlTranslator
             {
                 // template_hash is an unsigned 32-bit column: a number it can't hold (negative, fractional, too large)
                 // would be converted to the column's type (an error, or rounded), so compare both as doubles, like live tail.
-                (expression, bound) = (dialect.Double(expression), dialect.Double(bound));
+                (expression, bound) = (dialect.Double(expression).ToString(), dialect.Double(bound).ToString());
             }
 
+            // A property and a value: SQL of a size of its own, cheaper written as text than as fragments.
             var comparison = $"{expression} {Symbol(c.Operator)} {bound}";
             if (c.Property is AttributeProperty or ElementProperty && c.Value is NumberLiteral { IsBeyondDouble: true, Integer: { } integer })
             {
@@ -709,7 +708,7 @@ public static partial class SqlTranslator
         // Exactly the OR of property = value for each value: values of one type share one IN list over the same
         // expression (one JSON extraction for an attribute, and short SQL for a long list); null and a type with one
         // value are plain comparisons. Resource values are text, so other types can't match.
-        private string InList(InList list)
+        private SqlFragment InList(InList list)
         {
             if (list.Property is ComputedProperty computed)
             {
@@ -719,15 +718,14 @@ public static partial class SqlTranslator
                 }
 
                 // The OR of the expression = each value, with the expression (a number or text) written once for them all.
-                string Any()
+                SqlFragment Either()
                 {
-                    var terms = list.Comparisons.Select(Comparison).ToList();
-                    var any = terms.Count == 1 ? terms[0] : $"({string.Join(" OR ", terms)})";
+                    var any = Any([.. list.Comparisons.Select(Comparison)]);
                     return list.Negated ? $"(NOT {any})" : any;
                 }
 
-                return list.Values.Count < 2 ? Any()
-                    : WithValue(computed.Value, computed.Value.Types() == ValueTypes.Number ? SqlType.Number : SqlType.String, Any);
+                return list.Values.Count < 2 ? Either()
+                    : WithValue(computed.Value, computed.Value.Types() == ValueTypes.Number ? SqlType.Number : SqlType.String, Either);
             }
 
             _listKeys = [];
@@ -753,9 +751,9 @@ public static partial class SqlTranslator
             }
         }
 
-        private string InListTerms(InList list)
+        private SqlFragment InListTerms(InList list)
         {
-            var terms = new List<string>();
+            var terms = new List<SqlFragment>();
             IReadOnlyList<Literal> listed = list.Values;
             if (list.Property is BuiltInProperty { Field: BuiltIn.EventType })
             {
@@ -802,19 +800,16 @@ public static partial class SqlTranslator
                 }
 
                 var bound = string.Join(", ", values.Select(v => Value(v).Value).Select(x => Bind(x is 0.0 ? 0.0 : x, type)));
+                // Both branches interpolated strings: this ?: is text, fine for a property and its values (a size of their
+                // own), but where a fragment of any size flows in, cast a branch to SqlFragment (see TextMatch).
                 terms.Add(nullable ? $"coalesce({expression} IN ({bound}), false)" : $"({expression} IN ({bound}))");
             }
 
-            var any = terms.Count switch
-            {
-                0 => "false",
-                1 => terms[0],
-                _ => $"({string.Join(" OR ", terms)})",
-            };
+            var any = Any(terms);
             return list.Negated ? $"(NOT {any})" : any;
         }
 
-        private string TextMatch(TextMatch m)
+        private SqlFragment TextMatch(TextMatch m)
         {
             if (m.Property is ComputedProperty { Alias: { } alias })
             {
@@ -836,7 +831,7 @@ public static partial class SqlTranslator
                 TextMatchOperator.Matches => dialect.Matches(expression, Bind(dialect.RegexPattern(m.Pattern.Value), SqlType.String)),
                 _ => dialect.ContainsIgnoreCase(expression, Bind(m.Pattern.Value, SqlType.String)),
             };
-            return nullable ? $"coalesce({condition}, false)" : $"({condition})";
+            return nullable ? (SqlFragment)$"coalesce({condition}, false)" : $"({condition})";
         }
 
         // Severity rank of the level column; NULL for a level outside LevelsBySeverity. Names are ours, not query text.
@@ -908,7 +903,7 @@ public static partial class SqlTranslator
 
         // body, with each of the JSON properties read once for it (see ISqlDialect.ReadEach); exact: also read with JsonInteger.
         // A node can be in the list twice: every reference to a computed field shares its parsed definition ($p = $p).
-        private string ReadEach(IReadOnlyList<Property> properties, bool exact, Func<string> body)
+        private SqlFragment ReadEach(IReadOnlyList<Property> properties, bool exact, Func<SqlFragment> body)
         {
             properties = [.. properties.Where(p => !_read.ContainsKey(p)).Distinct(ReferenceEqualityComparer.Instance).Cast<Property>()];
             if (properties.Count == 0)
