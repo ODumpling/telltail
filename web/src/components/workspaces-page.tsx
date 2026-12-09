@@ -25,8 +25,8 @@ import {
   type Workspace,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
-import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
 import { useMounted } from '@/lib/use-mounted'
+import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
 
 const kinds: { kind: SavedQueryKind; label: string }[] = [
   { kind: 'events', label: 'Events filter' },

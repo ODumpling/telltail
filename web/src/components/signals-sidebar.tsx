@@ -20,8 +20,8 @@ import {
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { arrangeSignals, describeSignals, groupNames, maxSelectedSignals } from '@/lib/signals'
-import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
 import { useMounted } from '@/lib/use-mounted'
+import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
 
 /**
  * Saved, shared filters beside the Events list, ungrouped ones first, then under each group's heading. Checking several

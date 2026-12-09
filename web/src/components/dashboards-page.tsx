@@ -9,8 +9,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { addToWorkspace, ApiError, authStateQuery, createDashboard, dashboardsQuery, workspacesQuery } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { describeTimeRange } from '@/lib/time-range'
-import { useWorkspace } from '@/lib/workspaces'
 import { useMounted } from '@/lib/use-mounted'
+import { useWorkspace } from '@/lib/workspaces'
 
 /**
  * Every dashboard, or the current workspace's; Editors create new ones here (then add panels on the dashboard itself).

@@ -7,11 +7,5 @@
     "react/rules-of-hooks": "error",
     "react/only-export-components": ["warn", { "allowConstantExport": true }],
     "telltail/mutation-callback-setters": "error"
-  },
-  "overrides": [
-    {
-      "files": ["src/components/users-page.tsx"],
-      "rules": { "telltail/mutation-callback-setters": "off" }
-    }
-  ]
+  }
 }

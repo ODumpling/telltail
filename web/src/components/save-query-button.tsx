@@ -6,8 +6,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { addToWorkspace, errorsFrom, maxSavedQueries, maxSavedQueryTitle, workspacesQuery, type SavedQueryKind } from '@/lib/api'
-import { useWorkspace } from '@/lib/workspaces'
 import { useMounted } from '@/lib/use-mounted'
+import { useWorkspace } from '@/lib/workspaces'
 
 /**
  * Saves the applied query (with the selected `signalIds`, on the Events page) to the current workspace under a title.
