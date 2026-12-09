@@ -1434,8 +1434,11 @@ export type StorageUsage = {
   spans: SpanStorage
   /** Metric data points, like `spans` (always sent; zero without any). */
   metrics: SpanStorage
-  /** Profile samples, like `spans` (always sent; zero without any). */
-  profiles: SpanStorage
+  /**
+   * Profile samples, like `spans` (always sent; zero without any). `missingFramesFiles`: embedded profile segments whose
+   * frames file is missing (deleted by hand), their frames read as unknown until it is restored.
+   */
+  profiles: SpanStorage & { missingFramesFiles: string[] }
   /** Since the server started; `null` until the first pass. */
   lastRetentionRun: RetentionRun | null
 }
@@ -1548,6 +1551,11 @@ export type MigrationStatus = {
   verification: { passed: boolean; at: string; days: DayCount[]; message: string | null } | null
   /** This server cut over: new events go to ClickHouse, reads move at the next restart. */
   restartRequired: boolean
+  /**
+   * The copy stopped at a profile segment whose frames file is lost (`error` names it), some frame names nowhere else:
+   * resuming with `unknownFrames: 'placeholder'` copies those frames as `<unknown frame …>`.
+   */
+  lostFrameNames: boolean
 }
 
 /** `unavailable`: `clickHouse` (already there) or `scaled`. `providerOverride`: `Storage:Provider` as configured. */
@@ -1571,8 +1579,14 @@ export async function startStorageMigration(connection: ClickHouseConnection): P
   await send('POST', '/api/admin/storage/migration', connection)
 }
 
-export async function changeStorageMigration(action: 'pause' | 'resume' | 'cutover'): Promise<void> {
-  await send('POST', `/api/admin/storage/migration/${action}`)
+/** `resume-placeholders`: resume, copying profile frame names lost with a frames file as `<unknown frame …>` (this run only). */
+export async function changeStorageMigration(action: 'pause' | 'resume' | 'resume-placeholders' | 'cutover'): Promise<void> {
+  await send(
+    'POST',
+    action === 'resume-placeholders'
+      ? '/api/admin/storage/migration/resume?unknownFrames=placeholder'
+      : `/api/admin/storage/migration/${action}`,
+  )
 }
 
 /**

@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
@@ -286,16 +287,23 @@ public sealed class BloomEmbeddedBackend : EmbeddedBackend
 
 /// <summary>
 /// Embedded DuckDB with every batch sealed, the seals shredding all, none, one, then two properties in turn: queries read
-/// segments with typed columns, without, and with different ones at once.
+/// segments with typed columns, without, and with different ones at once. Each server's seals alternate between the
+/// format from before profile frame ids (stacks of names), first, and the current one, so profile reads mix both, and a
+/// data set's first batch is in the older format whatever ran before it.
 /// </summary>
 public sealed class ShreddedEmbeddedBackend : EmbeddedBackend
 {
     private static readonly int[] Shredded = [int.MaxValue, 0, 1, 2];
+    private readonly ConditionalWeakTable<TellTailFactory, StrongBox<int>> _serverSeals = [];
     private int _seals;
 
     public override Task CheckpointAsync(TellTailFactory server)
     {
-        server.Services.GetRequiredService<DuckDbEventStore>().ShreddedProperties = Shredded[Interlocked.Increment(ref _seals) % Shredded.Length];
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        store.ShreddedProperties = Shredded[Interlocked.Increment(ref _seals) % Shredded.Length];
+        store.WriteFormat = Interlocked.Increment(ref _serverSeals.GetOrCreateValue(server).Value) % 2 == 0
+            ? SegmentInfo.CurrentFormat
+            : SegmentInfo.FrameIdsFormat - 1;
         return base.CheckpointAsync(server);
     }
 
@@ -304,14 +312,25 @@ public sealed class ShreddedEmbeddedBackend : EmbeddedBackend
 
 /// <summary>
 /// Embedded DuckDB with every batch sealed, then compacted as if days had passed: reads come from merged segments (the
-/// data sets span days, so several), each written through the same rewrite path compaction uses.
+/// data sets span days, so several), each written through the same rewrite path compaction uses. Every other seal writes
+/// the format from before profile frame ids, so merges turn stacks of names into frame ids beside ones already so.
 /// </summary>
 public sealed class CompactedEmbeddedBackend : EmbeddedBackend
 {
+    private int _seals;
+
+    public override Task CheckpointAsync(TellTailFactory server)
+    {
+        server.Services.GetRequiredService<DuckDbEventStore>().WriteFormat =
+            Interlocked.Increment(ref _seals) % 2 == 0 ? SegmentInfo.CurrentFormat : SegmentInfo.FrameIdsFormat - 1;
+        return base.CheckpointAsync(server);
+    }
+
     protected override async Task FinishAsync(Dataset dataset)
     {
         await CheckpointAsync(dataset.Server);
         var store = dataset.Server.Services.GetRequiredService<DuckDbEventStore>();
+        store.WriteFormat = SegmentInfo.CurrentFormat;
         var before = await store.ListSegmentsAsync(TestContext.Current.CancellationToken);
         var result = await store.CompactAsync(
             Core.Storage.RetentionPolicy.KeepForever, DateTimeOffset.UtcNow.AddYears(50), long.MaxValue, TestContext.Current.CancellationToken);

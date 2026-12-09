@@ -8,7 +8,9 @@ namespace TellTail.Storage.Embedded;
 /// files (after their catalog rows are gone) starts a new epoch: the files are deleted once every query
 /// that entered in an earlier epoch, and so may have listed them, has exited. Later queries can't list
 /// them. A delete that fails (on Windows a file open elsewhere can't be deleted) is retried on the next
-/// exit or retire; files still left at shutdown are uncataloged, so the next open deletes them.
+/// exit or retire; files still left at shutdown are uncataloged, so the next open deletes them. A profile segment's
+/// frames file is deleted only once its segment file is gone (the reverse of the order they're written in), so no
+/// segment file is ever left without its names.
 /// Archived segments (in object storage, DuckDbEventStore.Archive.cs) retire the same way, by their path: once no
 /// query can be reading one, <c>archivedDue</c> is called with it (the object itself is deleted by the archive job,
 /// which finds it in the <c>archive_deletes</c> table).
@@ -86,7 +88,13 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
             archivedDue?.Invoke(path);
         }
 
-        var failed = due.Where(r => !TryDelete(r.Path)).ToList();
+        // Segment files first, then the frames files whose segment file is gone: a delete of a segment file that fails
+        // (retried later) never leaves it without its names, for a reader of segment files (an event migration).
+        // An archived segment's leftover local segment file (archived after a crash, its delete at open failing as the file
+        // was held) keeps its frames file here too, until an open deletes both: harmless, a small uncataloged file that
+        // nothing reads, and the order still holds.
+        var failed = due.Where(r => !IsFramesFile(r.Path) && !TryDelete(r.Path)).ToList();
+        failed.AddRange(due.Where(r => IsFramesFile(r.Path) && (Path.Exists(Path.ChangeExtension(r.Path, ".parquet")) || !TryDelete(r.Path))));
         if (failed.Count > 0)
         {
             lock (_gate)
@@ -108,6 +116,8 @@ internal sealed class SegmentFileReaper(string dataPath, Action<string>? archive
 
         DeleteUnreferenced();
     }
+
+    private static bool IsFramesFile(string path) => path.EndsWith(DuckDbEventStore.FramesExtension, StringComparison.Ordinal);
 
     private static bool TryDelete(string path)
     {

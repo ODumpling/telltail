@@ -7,6 +7,7 @@ using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using TellTail.Core.Events;
+using TellTail.Core.Profiles;
 using TellTail.Data.Audit;
 using TellTail.Migration.Events;
 using TellTail.Server;
@@ -345,6 +346,69 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Contains(AuditActions.StorageCutOver, audit);
         Assert.Contains("can't be read", audit);
     }
+
+    // #280 r3, r4: profile segments whose frames files were lost by hand: one deleted, its names all in the hot table (which the
+    // server's copy looks in): copied whole. The other's damaged, its "lost" named nowhere: the copy stops there, says which file,
+    // why and how to go on, and the wizard offers placeholders; resumed with them, it copies "lost" as <unknown frame …>.
+    [Fact]
+    public async Task Lost_profile_frame_names_come_from_the_hot_table_or_as_placeholders_once_asked()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await store.AppendAsync([Profile(1, "main", "hot")], Ct);
+        var hot = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(2, "main", "lost")], Ct);
+        var lost = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(4, "main", "hot")], Ct);
+        File.Delete(Path.Combine(_dataPath, hot.Frames!));
+        await File.WriteAllTextAsync(Path.Combine(_dataPath, lost.Frames!), "not a frames file", Ct);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        MigrationStatus failed;
+        for (var deadline = DateTime.UtcNow.AddSeconds(60); (failed = (await StatusAsync(admin)).Status).Phase != MigrationPhases.Failed; await Task.Delay(100, Ct))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"Still {failed.Phase}");
+        }
+
+        Assert.True(failed.LostFrameNames);
+        Assert.Contains($"its frames file {Path.Combine(_dataPath, lost.Frames!)} can't be read (", failed.Error);
+        Assert.DoesNotContain("didn't search the hot table", failed.Error);
+        Assert.Contains("--unknown-frames placeholder", failed.Error);
+        Assert.Contains("Resume with placeholders", failed.Error);
+
+        var invalid = await admin.PostAsync($"{Api}/resume?unknownFrames=maybe", null, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Contains("\"unknownFrames\"", await invalid.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        Assert.False((await WaitForAsync(admin, MigrationPhases.Ready)).LostFrameNames);
+
+        using var reader = await ch.ExecuteReaderAsync("SELECT arrayStringConcat(stack, ';'), value FROM profile_samples ORDER BY value", null, null, Ct);
+        var rows = new List<string>();
+        while (await reader.ReadAsync(Ct))
+        {
+            rows.Add($"{reader.GetString(0)} {Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)}");
+        }
+
+        Assert.Equal(["main;hot 1", $"main;<unknown frame {ProfileSample.FrameId("lost"):x16}> 2"], rows);
+        Assert.Contains("lost profile frame names as placeholders", await admin.GetStringAsync("/api/audit?action=storage", Ct));
+    }
+
+    // Ingested now, so the background sealer leaves the hot one hot.
+    private static ProfileSample Profile(long value, params string[] stack) => new()
+    {
+        Timestamp = T0,
+        EndTime = T0,
+        Service = "checkout",
+        Type = "cpu",
+        Unit = "nanoseconds",
+        Stack = stack,
+        Value = value,
+        ProfileId = "p" + value.ToString(CultureInfo.InvariantCulture),
+        IngestedAt = DateTimeOffset.UtcNow,
+    };
 
     private (ConnectionRequest Request, string Database) Connection()
     {

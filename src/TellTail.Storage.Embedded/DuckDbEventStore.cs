@@ -120,6 +120,12 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     /// <summary>Approximate number of events in the hot table (not yet sealed).</summary>
     public long HotRowCount => Interlocked.Read(ref _hotRows);
 
+    /// <summary>
+    /// The hot profile samples this open converted from a table written before frame ids (stacks of names); <c>null</c>
+    /// when there was nothing to convert.
+    /// </summary>
+    public long? UpgradedHotProfileRows { get; private set; }
+
     /// <summary>Opens (creating if needed) the hot database in <paramref name="dataPath"/>.</summary>
     /// <exception cref="DataFolderInUseException">Another store (in this or another process) has the folder open.</exception>
     public static DuckDbEventStore Open(string dataPath)
@@ -160,6 +166,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema;
             command.ExecuteNonQuery();
 
+            var upgradedProfileRows = UpgradeHotProfileStacks(keepAlive);
             RemoveUncommittedSegmentFiles(keepAlive, dataPath);
 
             command.CommandText = "SELECT count(*) FROM events";
@@ -173,6 +180,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             command.CommandText = "SELECT coalesce(sum(stack_size), 0)::BIGINT FROM profile_samples";
             var hotProfileStackBytes = Convert.ToInt64(command.ExecuteScalar());
             var store = new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows, hotMetricRows, hotProfileRows, hotProfileStackBytes);
+            store.UpgradedHotProfileRows = upgradedProfileRows;
             store.LoadArchived();
             return store;
         }

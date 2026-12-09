@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
 using TellTail.Core.Storage;
 using TellTail.Data.Audit;
+using TellTail.Migration.Events;
 
 namespace TellTail.Server;
 
@@ -74,8 +75,30 @@ public static partial class StorageMigrationEndpoints
     private static Task<IResult> Pause([FromServices] StorageMigration? migration, IAuditLog audit) =>
         RunAsync(AuditActions.StorageMigrationPause, null, migration, audit, "Paused copying", m => m.PauseAsync());
 
-    private static Task<IResult> Resume([FromServices] StorageMigration? migration, IAuditLog audit, CancellationToken cancellationToken) =>
-        RunAsync(AuditActions.StorageMigrationResume, null, migration, audit, "Resumed copying", m => m.ResumeAsync(cancellationToken));
+    // unknownFrames=placeholder: for this run, profile frame names lost with a frames file are copied as <unknown frame …>.
+    private static async Task<IResult> Resume(
+        [FromQuery] string? unknownFrames, [FromServices] StorageMigration? migration, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        UnknownFrameNames frames;
+        if (unknownFrames is null || string.Equals(unknownFrames, "fail", StringComparison.OrdinalIgnoreCase))
+        {
+            frames = UnknownFrameNames.Fail;
+        }
+        else if (string.Equals(unknownFrames, "placeholder", StringComparison.OrdinalIgnoreCase))
+        {
+            frames = UnknownFrameNames.Placeholder;
+        }
+        else
+        {
+            return TypedResults.ValidationProblem(
+                new Dictionary<string, string[]> { ["unknownFrames"] = ["Use fail (the default) or placeholder."] }, title: "Check the options");
+        }
+
+        return await RunAsync(
+            AuditActions.StorageMigrationResume, null, migration, audit,
+            frames == UnknownFrameNames.Placeholder ? "Resumed copying, lost profile frame names as placeholders" : "Resumed copying",
+            m => m.ResumeAsync(frames, cancellationToken));
+    }
 
     // Runs to the end even if the admin closes the page; the outcome is audited either way.
     private static Task<IResult> CutOver([FromServices] StorageMigration? migration, IAuditLog audit) =>

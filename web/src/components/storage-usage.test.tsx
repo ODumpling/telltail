@@ -25,7 +25,7 @@ const storage: StorageUsage = {
   segments: [],
   spans: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
   metrics: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
-  profiles: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+  profiles: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [], missingFramesFiles: [] },
   lastRetentionRun: null,
 }
 

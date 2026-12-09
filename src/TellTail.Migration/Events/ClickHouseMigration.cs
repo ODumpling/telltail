@@ -13,7 +13,18 @@ using TellTail.Storage.Embedded;
 namespace TellTail.Migration.Events;
 
 /// <summary>Progress after each copied segment.</summary>
-public sealed record EventMigrationProgress(string Signal, string Path, int Done, int Total, long Rows, long Inserted);
+/// <param name="UnknownFrames">Profile frame ids with no name anywhere, copied as <c>&lt;unknown frame …&gt;</c> (<see cref="UnknownFrameNames.Placeholder"/>).</param>
+public sealed record EventMigrationProgress(string Signal, string Path, int Done, int Total, long Rows, long Inserted, int UnknownFrames = 0);
+
+/// <summary>What the copy does with a profile segment's frame ids whose names are lost (its frames file lost, and no other has them).</summary>
+public enum UnknownFrameNames
+{
+    /// <summary>Stop at the segment with an error naming its frames file (<see cref="LostFrameNamesException"/>).</summary>
+    Fail,
+
+    /// <summary>Copy the frames as <c>&lt;unknown frame xxxxxxxxxxxxxxxx&gt;</c> (the id in hex), as embedded reads show them.</summary>
+    Placeholder,
+}
 
 /// <summary>A summary of the persisted state, for status displays.</summary>
 public sealed record EventMigrationStatus(
@@ -34,7 +45,17 @@ public sealed record DayCount(string Signal, DateOnly Day, long Embedded, long C
 }
 
 /// <summary>The migration can't go on; the message says why and what to do (it never quotes the connection string).</summary>
-public sealed class EventMigrationException(string message) : Exception(message);
+public class EventMigrationException(string message) : Exception(message);
+
+/// <summary>
+/// A profile segment's frames file is lost and some of its frame ids are named nowhere else: the message names the file
+/// and the way out (<see cref="UnknownFrameNames.Placeholder"/>).
+/// </summary>
+public sealed class LostFrameNamesException(string message, string framesFile) : EventMigrationException(message)
+{
+    /// <summary>The frames file (full path).</summary>
+    public string FramesFile { get; } = framesFile;
+}
 
 /// <summary>
 /// ClickHouse's rows per day, counted by <see cref="ClickHouseMigration.PrepareCutOverAsync"/> once <see cref="Segments"/>
@@ -168,6 +189,21 @@ public sealed class ClickHouseMigration : IDisposable
     }
 
     public EventMigrationState State => _state;
+
+    /// <summary>
+    /// What the copies of this instance do with profile frame ids whose names are lost: by default they fail at the
+    /// segment (<see cref="LostFrameNamesException"/>). The choice is the caller's for each run; it isn't saved.
+    /// </summary>
+    public UnknownFrameNames UnknownFrames { get; set; }
+
+    /// <summary>
+    /// The hot table's names of the given frame ids, when the embedded store is open in this process (the server's
+    /// wizard): where the copy also looks for names a lost frames file held, after the other frames files. Only a copy
+    /// before the cutover can find any there: <see cref="CutOverAsync"/> seals the hot table first (the names move to
+    /// the new segment's frames file, where the folder search finds them), and a command-line run can't open it at all
+    /// while the server runs.
+    /// </summary>
+    public Func<IReadOnlyCollection<ulong>, CancellationToken, Task<IReadOnlyDictionary<ulong, string>>>? HotFrameNames { get; set; }
 
     /// <summary>
     /// Starts the migration to <paramref name="connectionString"/> (empty target required) or resumes the one in
@@ -396,7 +432,8 @@ public sealed class ClickHouseMigration : IDisposable
         _lock.Dispose();
     }
 
-    private async Task<int> CopyAsync(IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress, CancellationToken cancellationToken)
+    private async Task<int> CopyAsync(
+        IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress, CancellationToken cancellationToken)
     {
         var copied = 0;
         for (var i = 0; i < paths.Count; i++)
@@ -404,21 +441,25 @@ public sealed class ClickHouseMigration : IDisposable
             var path = paths[i];
             var signal = Signals.Single(s => path.StartsWith(s.Folder + "/", StringComparison.Ordinal));
             SegmentCheckpoint checkpoint;
+            int unknownFrames;
             try
             {
-                checkpoint = await CopySegmentAsync(signal, path, cancellationToken);
+                (checkpoint, unknownFrames) = await CopySegmentAsync(signal, path, cancellationToken);
             }
             catch (Exception e) when (e is not OperationCanceledException && !File.Exists(Path.Combine(_dataPath, path)))
             {
                 // Deleted while listed (opening it, or DuckDB counting its rows, failed): by retention, or replaced by a rewrite the server committed just before the
                 // migration started (its rows are in the replacement, copied later). Its staging table is dropped at cutover.
+                // A profile segment's frames file is deleted only after its segment file (SegmentFileReaper), so one missing
+                // beside its segment file is lost: its names are looked up elsewhere, and if some are named nowhere, it fails
+                // the copy (LostFrameNamesException) unless UnknownFrames says placeholders.
                 continue;
             }
 
             copied++;
             _state = _state with { Copied = new Dictionary<string, SegmentCheckpoint>(_state.Copied) { [path] = checkpoint } };
             _state.Write(_dataPath);
-            progress?.Report(new EventMigrationProgress(signal.Name, path, i + 1, paths.Count, checkpoint.Rows, checkpoint.Inserted));
+            progress?.Report(new EventMigrationProgress(signal.Name, path, i + 1, paths.Count, checkpoint.Rows, checkpoint.Inserted, unknownFrames));
         }
 
         return copied;
@@ -429,7 +470,7 @@ public sealed class ClickHouseMigration : IDisposable
     /// there exactly once. The staging table is recreated on a retry, so a half-done earlier attempt doesn't matter,
     /// once it has stopped (<see cref="StopEarlierCopyAsync"/>).
     /// </summary>
-    private async Task<SegmentCheckpoint> CopySegmentAsync(Signal signal, string path, CancellationToken cancellationToken)
+    private async Task<(SegmentCheckpoint Checkpoint, int UnknownFrames)> CopySegmentAsync(Signal signal, string path, CancellationToken cancellationToken)
     {
         var file = Path.Combine(_dataPath, path);
         var staging = StagingTable(signal, path);
@@ -441,8 +482,41 @@ public sealed class ClickHouseMigration : IDisposable
         await CheckColumnsAsync(signal, path, file, cancellationToken);
         var select = string.Join(", ", signal.ColumnList.Select(c => signal.Conversions.TryGetValue(c, out var e) ? $"{e} AS {c}" : c));
         var insert = $"INSERT INTO {staging} ({signal.Columns}) SELECT {select} FROM input({Literal(signal.ParquetStructure)}) FORMAT Parquet";
-        await using (var stream = File.OpenRead(file))
+
+        // Profile segments store stacks as frame ids with the names in a frames file beside them; ClickHouse stores the
+        // names (as LowCardinality, its own dictionary), so the file sent has them put back. Older files hold names already.
+        // A lost frames file's names are looked up in the other frames files and the hot table (HotFrameNames; ids are
+        // hashes of names).
+        var named = signal.Table == "profile_samples" ? Path.Combine(Path.GetDirectoryName(EventMigrationState.PathIn(_dataPath))!, staging + ".parquet") : null;
+        var unknownFrames = 0;
+        try
         {
+            if (named is not null)
+            {
+                var lost = new LostFrameNames(
+                    Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, UnknownFrames == UnknownFrameNames.Placeholder);
+                try
+                {
+                    var written = await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(_parquet, file, named, lost, cancellationToken);
+                    unknownFrames = written ?? 0;
+                    named = written is null ? null : named;
+                }
+                catch (MissingFrameNamesException e)
+                {
+                    // A command-line run can't read the hot table while the server runs; the server's next seal moves its
+                    // names into a frames file, where a later run finds them.
+                    var hot = HotFrameNames is null
+                        ? " This run didn't search the hot table (the server holds it): running it again after the server's next seal may find more."
+                        : "";
+                    throw new LostFrameNamesException(
+                        $"{e.Message}{hot} Restore {e.FramesFile} from a backup of the data folder, or copy the segment with those frames " +
+                        "named <unknown frame …>, as reads show them: run migrate events with --unknown-frames placeholder, or Resume " +
+                        "with placeholders in Settings › Storage.",
+                        e.FramesFile);
+                }
+            }
+
+            await using var stream = File.OpenRead(named ?? file);
             using var response = await _client.PostStreamAsync(insert, stream, isCompressed: false, cancellationToken, new QueryOptions
             {
                 QueryId = queryId + "load",
@@ -450,6 +524,13 @@ public sealed class ClickHouseMigration : IDisposable
                 // signal's MayBeMissing columns can be (CheckColumnsAsync), so nothing else is silently left NULL.
                 CustomSettings = new Dictionary<string, object> { ["input_format_parquet_allow_missing_columns"] = 1 },
             });
+        }
+        finally
+        {
+            if (named is not null)
+            {
+                File.Delete(named);
+            }
         }
 
         var fileDays = await CountParquetDaysAsync(signal, [file], cancellationToken);
@@ -484,8 +565,9 @@ public sealed class ClickHouseMigration : IDisposable
         }
 
         await _client.ExecuteNonQueryAsync($"DROP TABLE {staging}", null, null, cancellationToken);
-        return new SegmentCheckpoint(
-            signal.Name, path, staged, after - before, DateTimeOffset.UtcNow, [.. fileDays.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))]);
+        return (new SegmentCheckpoint(
+            signal.Name, path, staged, after - before, DateTimeOffset.UtcNow, [.. fileDays.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))]),
+            unknownFrames);
     }
 
     /// <summary>

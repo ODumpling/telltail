@@ -21,6 +21,12 @@ public sealed record StorageUsage(
     /// <summary>Cataloged profile segments, newest data first.</summary>
     public IReadOnlyList<SegmentInfo> ProfileSegments { get; init; } = [];
 
+    /// <summary>
+    /// The frames files (relative paths, as cataloged) of profile segments that are missing: deleted by hand (one is
+    /// deleted only after its segment file), so those segments' frame names are lost until each is restored.
+    /// </summary>
+    public IReadOnlyList<string> ProfileFramesMissing { get; init; } = [];
+
     public long SegmentRows => Segments.Sum(s => s.Rows);
 
     public long SegmentBytes => Segments.Sum(s => s.Bytes);

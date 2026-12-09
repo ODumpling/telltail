@@ -209,7 +209,7 @@ public static class StorageAdminEndpoints
             {
                 Spans = new SpanStorageDto(spanRows, spanBytes, 0, 0, 0, 0, []),
                 Metrics = new MetricStorageDto(metricRows, metricBytes, 0, 0, 0, 0, []),
-                Profiles = new MetricStorageDto(profileRows, profileBytes, 0, 0, 0, 0, []),
+                Profiles = new ProfileStorageDto(profileRows, profileBytes, 0, 0, 0, 0, []),
             });
         }
 
@@ -234,9 +234,12 @@ public static class StorageAdminEndpoints
             Metrics = new MetricStorageDto(
                 usage.TotalMetricRows, usage.MetricSegmentBytes, usage.MetricHotRows, metricSegments.Count, usage.MetricSegmentRows, usage.MetricSegmentBytes,
                 metricSegments),
-            Profiles = new MetricStorageDto(
+            Profiles = new ProfileStorageDto(
                 usage.TotalProfileRows, usage.ProfileSegmentBytes, usage.ProfileHotRows, profileSegments.Count, usage.ProfileSegmentRows,
-                usage.ProfileSegmentBytes, profileSegments),
+                usage.ProfileSegmentBytes, profileSegments)
+            {
+                MissingFramesFiles = usage.ProfileFramesMissing,
+            },
         });
     }
 
@@ -258,7 +261,7 @@ public static class StorageAdminEndpoints
         public MetricStorageDto Metrics { get; init; } = new(0, 0, 0, 0, 0, 0, []);
 
         /// <summary>Profile samples, like <see cref="Metrics"/>.</summary>
-        public MetricStorageDto Profiles { get; init; } = new(0, 0, 0, 0, 0, 0, []);
+        public ProfileStorageDto Profiles { get; init; } = new(0, 0, 0, 0, 0, 0, []);
     }
 
     /// <summary>Spans: hot rows (embedded; their bytes are in the hot database) and span segments.</summary>
@@ -282,6 +285,24 @@ public static class StorageAdminEndpoints
         long SegmentRows,
         long SegmentBytes,
         IReadOnlyList<SegmentInfo> Segments);
+
+    /// <summary>Profile samples: hot rows (embedded; their bytes are in the hot database) and profile segments.</summary>
+    /// <param name="TotalBytes">Profile segment files (embedded) or the profile samples table (ClickHouse).</param>
+    public sealed record ProfileStorageDto(
+        long TotalRows,
+        long TotalBytes,
+        long HotRows,
+        int SegmentCount,
+        long SegmentRows,
+        long SegmentBytes,
+        IReadOnlyList<SegmentInfo> Segments)
+    {
+        /// <summary>
+        /// Embedded: the frames files (the names of their stacks' frame ids; paths relative to the data folder) of profile
+        /// segments that are missing, deleted by hand: those segments' frames read as unknown until each is restored.
+        /// </summary>
+        public IReadOnlyList<string> MissingFramesFiles { get; init; } = [];
+    }
 
     /// <summary>A usage breakdown (<c>GET /api/admin/storage/usage</c>).</summary>
     /// <param name="Total">Every event in the range.</param>

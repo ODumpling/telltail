@@ -47,7 +47,7 @@ A segment is archived once its **newest** row is older than `Storage:Archive:Aft
 
 Whatever happens in between (a crash, a restart, the network failing), each segment is either local or archived, never neither or both: a pass stopped before step 3 leaves the segment local, and the next pass deletes the partial upload first; one stopped after it leaves a local file that the next startup deletes. Nothing is lost or read twice.
 
-The segment's **catalog entry stays local**: its time range, row count, services, and its sidecar files (the [token filter](/reference/configuration#storage) text searches use; for span segments, a filter of their trace ids written when they are archived; for event segments, the range of their event ids). Those let queries skip archived segments without downloading them.
+The segment's **catalog entry stays local**: its time range, row count, services, and its sidecar files (the [token filter](/reference/configuration#storage) text searches use; for span segments, a filter of their trace ids written when they are archived; for event segments, the range of their event ids). Those let queries skip archived segments without downloading them. A profile segment's frames file (the names of its stacks' [frame ids](/features/profiles#how-samples-are-stored)) stays local too, and is never uploaded: the local disk, and backups of the data folder, hold the only copy of those names, so an archived profile segment can't be read without it.
 
 A segment is archived as it is: compaction has normally merged it into one segment per day long before, and compaction leaves archived segments alone. Passes are skipped while a [migration to ClickHouse](/operations/migration) copies segments, and while retention is paused for a cutover.
 
