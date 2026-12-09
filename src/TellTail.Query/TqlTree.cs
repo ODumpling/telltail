@@ -36,11 +36,19 @@ public static class TqlTree
 
     /// <summary>
     /// How many different attribute paths <paramref name="node"/> reads, as it runs: each attribute path, and each path
-    /// inside an array's elements (<c>a[*].b</c>), once however often it is read.
+    /// inside an array's elements (<c>a[*].b</c>), once however often it is read (<c>a[?].b</c> is the same path).
     /// </summary>
-    public static int DistinctPaths(this TqlNode node)
+    public static int DistinctPaths(this TqlNode node) => node.PathReads().Distinct;
+
+    /// <summary>
+    /// How many times <paramref name="node"/> reads an attribute path as it runs (<see cref="Reads"/>: each attribute
+    /// property, and each property of an array's elements, inside a computed field's definition at each use), and how
+    /// many different paths those are (as <see cref="DistinctPaths"/>).
+    /// </summary>
+    public static (int Reads, int Distinct) PathReads(this TqlNode node)
     {
         ArgumentNullException.ThrowIfNull(node);
+        var reads = 0;
         var paths = new HashSet<string>(StringComparer.Ordinal);
         var pending = new Stack<TqlNode>();
         pending.Push(node);
@@ -48,7 +56,8 @@ public static class TqlTree
         {
             if (next is AttributeProperty or ElementProperty)
             {
-                paths.Add(next.ToString()!);
+                reads++;
+                paths.Add(PathKey((Property)next));
             }
 
             foreach (var child in Children(next))
@@ -57,8 +66,17 @@ public static class TqlTree
             }
         }
 
-        return paths.Count;
+        return (reads, paths.Count);
     }
+
+    // A path read, whichever quantifier picks the array's elements (a[*].b and a[?].b read the same path); a key may hold
+    // any printable character, so keys are separated by control characters.
+    private static string PathKey(Property property) => property switch
+    {
+        AttributeProperty a => string.Join('\0', a.Path),
+        ElementProperty e => PathKey(e.Array) + "\u0001" + string.Join('\0', e.Path),
+        _ => property.ToString()!,
+    };
 
     /// <summary>
     /// The nodes a filter, expression or aggregate query is made of, as it runs: an <c>if</c>'s condition partly on an All

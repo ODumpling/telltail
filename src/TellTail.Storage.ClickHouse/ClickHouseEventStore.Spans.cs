@@ -50,6 +50,17 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// </summary>
     internal const int OldAnalyzerPaths = 16;
 
+    /// <summary>
+    /// Whether a trace filter (<paramref name="filter"/>, <paramref name="sqlLength"/> characters of SQL) is heavy
+    /// (<see cref="HeavyTraceFilterSql"/>) and, if so, whether its search asks for the old analyzer
+    /// (<see cref="OldAnalyzerPaths"/>).
+    /// </summary>
+    internal static (bool Heavy, bool OldAnalyzer) TraceFilterWeight(TqlNode filter, int sqlLength)
+    {
+        var heavy = sqlLength >= HeavyTraceFilterSql;
+        return (heavy, heavy && filter.DistinctPaths() <= OldAnalyzerPaths);
+    }
+
     // MEMORY_LIMIT_EXCEEDED.
     private const int MemoryLimitExceeded = 241;
 
@@ -175,8 +186,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         {
             var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans, now: search.Now);
             conditions.Add(tql.Sql);
-            heavy = tql.Sql.Length >= HeavyTraceFilterSql;
-            oldAnalyzer = heavy && search.Filter.DistinctPaths() <= OldAnalyzerPaths;
+            (heavy, oldAnalyzer) = TraceFilterWeight(search.Filter, tql.Sql.Length);
             if (!heavy)
             {
                 candidates.Add(tql.Sql);

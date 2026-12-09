@@ -177,17 +177,26 @@ public sealed partial class ClickHouseEventStore
 
     // Which of the settings sent a rejection names (itself, not a setting whose name starts with it, before any hint), or
     // -1 for none.
-    private static int Rejected(ClickHouseServerException e, List<(SpillSetting Setting, object Value, long Seen)> sending)
+    private static int Rejected(ClickHouseServerException e, List<(SpillSetting Setting, object Value, long Seen)> sending) =>
+        sending.FindIndex(s => Rejects(e, s.Setting.Pattern));
+
+    /// <summary>
+    /// Tests: whether <paramref name="e"/> is a server's refusal of <see cref="OldAnalyzerSetting"/>, which the trace search
+    /// then runs again without (checked against a real server's answer).
+    /// </summary>
+    internal static bool RejectsOldAnalyzer(ClickHouseServerException e) => Rejects(e, OldAnalyzerName());
+
+    // Whether e is a rejection of the setting named by pattern (itself, before any hint).
+    private static bool Rejects(ClickHouseServerException e, Regex pattern)
     {
         if (!SettingRejections.Contains(e.ErrorCode))
         {
-            return -1;
+            return false;
         }
 
         var message = e.Message;
         var hint = message.IndexOf(SettingHint, StringComparison.Ordinal);
-        var named = hint < 0 ? message : message[..hint];
-        return sending.FindIndex(s => s.Setting.Pattern.IsMatch(named));
+        return pattern.IsMatch(hint < 0 ? message : message[..hint]);
     }
 
     [GeneratedRegex($"(?<![A-Za-z0-9_]){SortRatioSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]

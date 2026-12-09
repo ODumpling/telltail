@@ -156,11 +156,14 @@ public abstract class StorageBackend : IAsyncLifetime
     }
 
     /// <summary>The data set <paramref name="name"/>, seeded with <paramref name="batches"/> on first use.</summary>
-    public async Task<Dataset> DatasetAsync(string name, params Batch[] batches)
+    public Task<Dataset> DatasetAsync(string name, params Batch[] batches) => DatasetAsync(name, null, batches);
+
+    /// <summary>The data set <paramref name="name"/>, on a server with <paramref name="settings"/>, seeded with <paramref name="batches"/> on first use.</summary>
+    public async Task<Dataset> DatasetAsync(string name, IReadOnlyDictionary<string, string>? settings, params Batch[] batches)
     {
         if (!_datasets.TryGetValue(name, out var dataset))
         {
-            dataset = New();
+            dataset = New(settings);
             await SeedAsync(dataset, batches);
             _datasets[name] = dataset;
         }
@@ -455,5 +458,5 @@ public sealed class ArchivedEmbeddedBackend : EmbeddedBackend
 /// </summary>
 public sealed class CurrentClickHouseBackend : ClickHouseBackend
 {
-    protected override string Image => "clickhouse/clickhouse-server:26.11.1.2942";
+    protected override string Image => "clickhouse/clickhouse-server:26.9.51.8"; // TEMPORARY (#210 council r2): 26.9 once
 }

@@ -6,6 +6,7 @@ using ClickHouse.Driver.Utility;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Migration.Events;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -69,13 +70,32 @@ internal static class ClickHouseQueryLog
 
     /// <summary>
     /// Writes the server-side time of the trace search with id <paramref name="queryId"/> on <paramref name="data"/>
-    /// (#210), as <see cref="ReportAsync"/> does for event searches, as a line under the filter's shape and the server's
-    /// version.
+    /// (#210), as <see cref="ReportAsync"/> does for event searches, as a line under the filter's shape, the server's
+    /// version and what the search ran <paramref name="over"/> (when it says).
     /// </summary>
-    public static async Task ReportTraceSearchAsync(Dataset data, string queryId, string filter, CancellationToken cancellationToken)
+    public static async Task ReportTraceSearchAsync(Dataset data, string queryId, string filter, CancellationToken cancellationToken, string? over = null)
     {
         var line = await ReadAsync(data, 0, "%", cancellationToken, queryId);
-        Note($"ClickHouse {await VersionAsync(data, cancellationToken)} trace search: {Shape(filter)} ({filter.Length} characters)", line);
+        Note($"ClickHouse {await VersionAsync(data, cancellationToken)} trace search{(over is null ? "" : " " + over)}: {Shape(filter)} ({filter.Length} characters)", line);
+    }
+
+    /// <summary>
+    /// How the server answers a query that asks for ClickHouse's old analyzer (<see cref="ClickHouseEventStore.OldAnalyzerSetting"/>
+    /// at 0, #210): null when it takes it, else its error.
+    /// </summary>
+    public static async Task<ClickHouseServerException?> OldAnalyzerRefusalAsync(Dataset data, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        try
+        {
+            await client.ExecuteScalarAsync("SELECT 1", null,
+                new QueryOptions { CustomSettings = new Dictionary<string, object> { [ClickHouseEventStore.OldAnalyzerSetting] = 0 } }, cancellationToken);
+            return null;
+        }
+        catch (ClickHouseServerException e)
+        {
+            return e;
+        }
     }
 
     /// <summary>The server's ClickHouse version (of <c>version()</c>, its first two numbers).</summary>
