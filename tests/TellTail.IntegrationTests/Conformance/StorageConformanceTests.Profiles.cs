@@ -414,25 +414,6 @@ public abstract partial class StorageConformanceTests<TBackend>
         // thousand stacks spill at 1 byte).
         if (data.Profiles is ClickHouseEventStore clickHouse)
         {
-            // Samples ingested after the read starts (here, stamped an hour ahead) count in neither the top stacks nor
-            // the total: every read of the samples stops at the same ingest time, and asks for one snapshot of the
-            // table (#320; sent again without it where the server refuses it).
-            await ((IProfileStore)clickHouse).AppendAsync([Sample("c", Pr0, 1_000_000, "main;late") with { IngestedAt = DateTimeOffset.UtcNow.AddHours(1) }], Ct);
-            var sent = new List<IReadOnlyDictionary<string, object>>();
-            clickHouse.ProfileStacksSent = (_, settings) => sent.Add(settings);
-            try
-            {
-                Assert.Equal(JsonSerializer.Serialize(stacks), JsonSerializer.Serialize(await data.Profiles.ReadStacksAsync(filter, maxStacks: 100, FlameGraph.MaxStackSize, Ct)));
-            }
-            finally
-            {
-                clickHouse.ProfileStacksSent = null;
-            }
-
-            Assert.Equal(1, Assert.IsType<int>(sent[0][ClickHouseEventStore.SharedSnapshotSetting]));
-            Assert.True(sent.Count == 1 || (sent.Count == 2 && !sent[1].ContainsKey(ClickHouseEventStore.SharedSnapshotSetting)), string.Join("; ", sent.Select(s => string.Join(", ", s.Keys))));
-            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} flame graph, shared snapshot", sent.Count == 1 ? "taken" : "refused");
-
             var spillBytes = clickHouse.ProfileSpillBytes;
             var twoLevel = clickHouse.ForceTwoLevelAggregation;
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
@@ -451,6 +432,37 @@ public abstract partial class StorageConformanceTests<TBackend>
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
             Assert.True(spill.AggregationParts > 0, spill.ToString());
             ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} flame graph, aggregations spilling", spill.ToString());
+
+            // Every read of the samples sees one snapshot of the table (#320), so a sample stamped an hour ahead counts in
+            // the stacks and the total alike. Where the server refuses the snapshot, the query is sent again without it,
+            // reading only the samples ingested by the time it started: that sample counts in neither.
+            await ((IProfileStore)clickHouse).AppendAsync([Sample("c", Pr0, 1_000_000, "main;late") with { IngestedAt = DateTimeOffset.UtcNow.AddHours(1) }], Ct);
+            var sent = new List<IReadOnlyDictionary<string, object>>();
+            clickHouse.ProfileStacksSent = (_, settings) => sent.Add(settings);
+            ProfileStacks late;
+            try
+            {
+                late = await data.Profiles.ReadStacksAsync(filter, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+            }
+            finally
+            {
+                clickHouse.ProfileStacksSent = null;
+            }
+
+            Assert.Equal(1, Assert.IsType<int>(sent[0][ClickHouseEventStore.SharedSnapshotSetting]));
+            Assert.True(sent.Count == 1 || (sent.Count == 2 && !sent[1].ContainsKey(ClickHouseEventStore.SharedSnapshotSetting)), string.Join("; ", sent.Select(s => string.Join(", ", s.Keys))));
+            if (sent.Count == 1)
+            {
+                Assert.Equal((stacks.Total + 1_000_000, stacks.StackCount + 1, "main;late 1000000"),
+                    (late.Total, late.StackCount, $"{string.Join(";", late.Stacks[0].Stack)} {late.Stacks[0].Value}"));
+                Assert.Equal(stacks.Stacks.Take(99).Select(s => s.Value), late.Stacks.Skip(1).Select(s => s.Value));
+            }
+            else
+            {
+                Assert.Equal(JsonSerializer.Serialize(stacks), JsonSerializer.Serialize(late));
+            }
+
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} flame graph, shared snapshot", sent.Count == 1 ? "taken" : "refused");
         }
     }
 

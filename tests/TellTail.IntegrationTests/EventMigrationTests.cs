@@ -45,8 +45,9 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             var spans = server.Services.GetRequiredService<ISpanStore>();
 
             // Three event segments over two days (one with attributes ClickHouse's JSON functions can't parse as
-            // sent), two span segments (one span stored twice by a client retry, one sent twice in one request, one
-            // stored twice at the same instant with another kind, a copy in each segment: #320), then rows left hot.
+            // sent), two span segments (one span stored twice by a client retry, one sent twice in one request, and, at
+            // one instant (#320): one stored twice with another kind and one with another name, a copy in each segment,
+            // and one twice in one segment with attributes ClickHouse can't parse, each its own), then rows left hot.
             for (var i = 0; i < 3; i++)
             {
                 var at = T0.AddDays(i / 2).AddMinutes(i);
@@ -54,11 +55,17 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
                 await store.SealAsync(Ct);
             }
 
-            await spans.AppendAsync([Span("s1", T0), Span("s2", T0.AddSeconds(1)), Span("s5", T0.AddSeconds(2))], Ct);
+            static Span Big(Span span, string value) => span with
+            {
+                Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonDocument.Parse(value).RootElement.Clone() },
+            };
+            await spans.AppendAsync(
+                [Span("s1", T0), Span("s2", T0.AddSeconds(1)), Span("s5", T0.AddSeconds(2)), Span("s7", T0.AddSeconds(4)),
+                    Big(Span("s6", T0.AddSeconds(3)), "123456789012345678901234567890"), Big(Span("s6", T0.AddSeconds(3)), "987654321098765432109876543210")], Ct);
             await store.SealSpansAsync(Ct);
             await spans.AppendAsync(
                 [Span("s2", T0.AddSeconds(1), retry: true), Span("s3", T0.AddDays(1)), Span("s4", T0), Span("s4", T0),
-                    Span("s5", T0.AddSeconds(2)) with { Kind = SpanKinds.Client }], Ct);
+                    Span("s5", T0.AddSeconds(2)) with { Kind = SpanKinds.Client }, Span("s7", T0.AddSeconds(4)) with { Name = "op s7 again" }], Ct);
             await store.SealSpansAsync(Ct);
             await PostAsync(server, """[{ "message": "hot before the migration" }]""");
 
@@ -108,9 +115,12 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         Assert.Equal(EventMigrationPhase.CutOver, EventMigrationState.Read(_dataPath)!.Phase);
 
         Assert.Equal(new long[] { embedded.Count, embedded.Count }, await Counts(ch, "SELECT count(), uniqExact(id) FROM events"));
-        // s5's copies, stored at the same instant, are both copied (s4's, alike in every column, too).
-        Assert.Equal(new long[] { 8, 6 }, await Counts(ch, "SELECT count(), uniqExact(trace_id, span_id, ingested_at) FROM spans"));
+        // s5's and s7's copies, stored at the same instant, are both copied (s4's, alike in every column, too), and s6's
+        // each with its own attributes, rewritten as ClickHouse stores them.
+        Assert.Equal(new long[] { 12, 8 }, await Counts(ch, "SELECT count(), uniqExact(trace_id, span_id, ingested_at) FROM spans"));
         Assert.Equal(2L, await Count(ch, "SELECT uniqExact(kind) FROM spans WHERE span_id = 's5'"));
+        Assert.Equal(2L, await Count(ch, "SELECT uniqExact(name) FROM spans WHERE span_id = 's7'"));
+        Assert.Equal(new long[] { 2, 2, 2 }, await Counts(ch, "SELECT count(), uniqExact(attributes), countIf(isValidJSON(attributes)) FROM spans WHERE span_id = 's6'"));
         // Staging tables are gone; a table that only looks like one isn't touched.
         Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%' AND name != 'migration_events_leftover'"));
         Assert.Equal(1L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = 'migration_events_leftover'"));
@@ -312,6 +322,42 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             Assert.Equal([(DateOnly.FromDateTime(T0.UtcDateTime), 1L), (DateOnly.FromDateTime(T0.UtcDateTime).AddDays(1), 1L)], days.Select(d => (d.Day, d.Rows)));
             Assert.All(await migration.CutOverAsync(store, cancellationToken: Ct, baseline: baseline), d => Assert.Equal((1L, 1L), (d.Embedded, d.ClickHouse)));
         }
+    }
+
+    // #320: a checkpoint's distinct counts made with the row identity before #320 (the light key alone: two spans stored
+    // at one instant, differing in kind, counted as one row stored twice) would let an extra copy in ClickHouse pass as
+    // that one. A checkpoint of another key version is counted again from its file, so the extra copy fails the cutover.
+    [Fact]
+    public async Task Checkpoints_counted_with_another_row_identity_are_counted_again()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            await server.Services.GetRequiredService<ISpanStore>().AppendAsync([Span("s1", T0), Span("s1", T0) with { Kind = SpanKinds.Client }], Ct);
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealSpansAsync(Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            await migration.BackfillAsync(cancellationToken: Ct);
+        }
+
+        var copied = Assert.Single(EventMigrationState.Read(_dataPath)!.Copied.Values);
+        Assert.Equal((ClickHouseMigration.KeyVersion, 2L), (copied.KeyVersion, Assert.Single(copied.Days!).Unique));
+
+        // As the checkpoint was written before #320; then a copy of one of the rows, stored twice.
+        var old = EventMigrationState.Read(_dataPath)!;
+        (old with { Copied = old.Copied.ToDictionary(c => c.Key, c => c.Value with { KeyVersion = 0, Days = [.. c.Value.Days!.Select(d => d with { Unique = d.Rows - 1 })] }) })
+            .Write(_dataPath);
+        await ch.ExecuteNonQueryAsync("INSERT INTO spans SELECT * FROM spans WHERE kind = 'Server'", null, null, Ct);
+
+        using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var failed = await Assert.ThrowsAsync<VerificationFailedException>(() => reopened.CutOverAsync(store, cancellationToken: Ct));
+        var day = Assert.Single(failed.Days, d => d.Signal == "spans");
+        Assert.Equal((2L, 3L, 1L), (day.Embedded, day.ClickHouse, day.Duplicates));
     }
 
     // #280: profile segments of both formats (stacks of names, and frame ids with a frames file beside them) reach ClickHouse

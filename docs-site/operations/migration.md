@@ -62,6 +62,8 @@ The UI and the command line share the same state file, so you can start in one a
 
 The server keeps compacting and rewriting segments (retention rules) until the command records its start; there is no lock between the two processes, so one such rewrite may commit just after the command lists the segments to copy. That is safe: the copy skips the segments the rewrite replaced (unless a search still holds one open, then it copies it), the cutover copies the new segment (every cataloged segment not copied yet), rows already in ClickHouse aren't inserted twice, and the per-day verification has the final word. At worst, events a retention rule had just removed end up in ClickHouse too; the verification then notes more rows in ClickHouse for their days. After that, rewrites wait until the cutover.
 
+A row is already in ClickHouse when one there is alike in every column: an event has an id of its own, and a span, metric point or profile sample is told apart by its ids and ingest time, then a hash of the rest. So every copy of a span sent twice (a client retry) is copied, also two stored at the same instant that differ in any other column; copies alike in every column are one row, as reads can't tell them apart. The per-day verification counts distinct rows the same way on both sides; a migration started with an earlier version of TellTail counts its copied segments again at the cutover, as their recorded counts were made another way.
+
 The embedded store locks its data folder (`store.lock`), so `--cutover` refuses to start while a server has the folder open.
 
 ### Afterwards

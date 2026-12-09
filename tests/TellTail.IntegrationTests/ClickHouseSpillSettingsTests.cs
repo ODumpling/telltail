@@ -99,6 +99,8 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ReadStacksAsync(Flames, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
         Assert.Equal(["1", null, null], server.Snapshots);
         Assert.Equal(["1", "-", "-"], sent);
+        // Without the snapshot, the query reads only the samples ingested by the time it started (p_snapshot 0).
+        Assert.Equal(["1", "0", "0"], server.SnapshotParameters);
 
         // After the retry time, asked for again.
         time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
@@ -540,6 +542,7 @@ public sealed class ClickHouseSpillSettingsTests
         private readonly List<string?> _blocks = [];
         private readonly List<string?> _analyzers = [];
         private readonly List<string?> _snapshots = [];
+        private readonly List<string?> _snapshotParameters = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
@@ -593,6 +596,18 @@ public sealed class ClickHouseSpillSettingsTests
             }
         }
 
+        /// <summary>For each query but kills, its p_snapshot parameter (the flame graph's; null without it).</summary>
+        public IReadOnlyList<string?> SnapshotParameters
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _snapshotParameters];
+                }
+            }
+        }
+
         /// <summary>Answers a query with an error, given the shared snapshot setting in it, before <c>reject</c> is asked.</summary>
         public Func<string?, (int Code, string Message)?>? RejectSnapshot { get; set; }
 
@@ -631,6 +646,7 @@ public sealed class ClickHouseSpillSettingsTests
                     server._blocks.Add(blocks);
                     server._analyzers.Add(analyzer);
                     server._snapshots.Add(snapshot);
+                    server._snapshotParameters.Add(Setting("param_p_snapshot"));
                 }
 
                 if (hold is not null)

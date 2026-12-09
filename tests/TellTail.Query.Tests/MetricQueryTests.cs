@@ -116,12 +116,12 @@ public sealed class MetricQueryTests
             + "min(m_min) AS tql_min, max(m_max) AS tql_max FROM (SELECT ",
             result.Sql);
         Assert.Contains(
-            "lagInFrame(bucket_counts, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at, start_time, hist_count, hist_sum, bounds ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_pbc",
+            "lagInFrame(bucket_counts, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_pbc",
             result.Sql,
             StringComparison.Ordinal);
         // The row numbers in the same window (the same frame), which holds a series' previous point and no more (#320).
         Assert.Contains(
-            "row_number() OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at, start_time, hist_count, hist_sum, bounds ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_rn",
+            "row_number() OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_rn",
             result.Sql,
             StringComparison.Ordinal);
         Assert.EndsWith(" GROUP BY g0, m_b) ORDER BY g0 ASC NULLS LAST, r1 ASC LIMIT {limit:UInt32}", result.Sql);
@@ -205,7 +205,7 @@ public sealed class MetricQueryTests
             TqlParser.ParseMetric("metric last(cpu)"), MetricType.Gauge, ClickHouseDialect.Instance, "metric_points", [], "{limit:UInt32}");
 
         Assert.Equal(
-            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, argMaxIf(toNullable(value), (timestamp, ingested_at, value), value IS NOT NULL) AS m_last "
+            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, argMaxIf(toNullable(value), (timestamp, ingested_at, start_time, value), value IS NOT NULL) AS m_last "
             + "FROM metric_points WHERE name = {tql0:String} AND type = {tql1:String} GROUP BY m_series) LIMIT {limit:UInt32}",
             result.Sql);
     }

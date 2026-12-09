@@ -242,6 +242,135 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
         Assert.True(spill.Spill.MemoryBytes <= free.Spill.MemoryBytes * 11 / 10, $"without the limit: {free.Spill}; with: {spill.Spill}");
     }
 
+    [Fact]
+    public async Task A_metric_increase_grouped_by_an_attribute_of_200_000_values_is_measured_with_and_without_its_aggregation_limit()
+    {
+        // 200,000 series (one route each) of ten points: a query of increases grouped by route has as many groups, and
+        // keeps its aggregation limit (#320). Reported, not asserted: its peak and time without the limit, with it, and
+        // the same query grouped by time alone (no aggregation limit) beside them.
+        const int series = 200_000;
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        foreach (var batch in Enumerable.Range(0, series).Chunk(2_500))
+        {
+            await store.AppendAsync(batch.SelectMany(s => Enumerable.Range(0, 10).Select(i => new MetricPoint
+            {
+                Name = "requests",
+                Type = MetricType.Sum,
+                Temporality = MetricTemporalities.Cumulative,
+                Monotonic = true,
+                Timestamp = T0.AddSeconds(i * 10),
+                StartTime = T0.AddDays(-1),
+                Value = i,
+                Attributes = new Dictionary<string, JsonElement> { ["route"] = JsonSerializer.SerializeToElement($"/r/{s:D6}") },
+                IngestedAt = T0,
+            })).ToList(), Ct);
+        }
+
+        MetricAggregation Query(string text) => new() { Query = TqlParser.ParseMetric(text), Type = MetricType.Sum, From = T0.AddHours(-1), To = T0.AddDays(1), Limit = series };
+        var byRoute = Query("metric increase(requests) group by route");
+        store.MetricSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, () => store.QueryMetricAsync(byRoute, Ct));
+        store.MetricSpillBytes = SpillBytes;
+        var spill = await RunAsync(connectionString, SpillBytes, () => store.QueryMetricAsync(byRoute, Ct));
+        var byTime = await RunAsync(connectionString, SpillBytes, () => store.QueryMetricAsync(Query("metric increase(requests) group by time(1m)"), Ct));
+
+        ClickHouseQueryLog.Note(
+            $"ClickHouse metric increase by an attribute of {series} values, without and with a {SpillBytes / (1024 * 1024)} MiB limit, and by time alone",
+            $"{free.Spill} | {spill.Spill} | {byTime.Spill}");
+        Assert.Equal(free.Result, spill.Result);
+        Assert.Equal((NoSpillBytes, SpillBytes, 0L), (free.Spill.GroupByBytes, spill.Spill.GroupByBytes, byTime.Spill.GroupByBytes));
+    }
+
+    [Fact]
+    public async Task Migrating_wide_spans_of_overlapping_segments_is_measured()
+    {
+        // Two span segments over the same minute, 40,000 spans each with about 2 KB of attributes, the second's spans
+        // copies of the first's ingested later (a retry), but 2,000 at the same instant with another kind (#320).
+        // Copying the second checks its staged rows against the first's, already in ClickHouse: the light key picks the
+        // candidates before the key's heavy columns are read. Reported, not asserted: each move's and count's peak and
+        // time (from query_log), and the whole backfill's.
+        const int spans = 40_000;
+        var dataPath = Path.Combine(Path.GetTempPath(), "telltail-migration-measure-" + Guid.NewGuid().ToString("N"));
+        var database = "s" + Guid.NewGuid().ToString("N");
+        var connectionString = fixture.ConnectionString(database);
+        try
+        {
+            var padding = new string('p', 2_000);
+            Span Wide(int i, DateTimeOffset ingested) => new()
+            {
+                TraceId = (i / 10).ToString("x32", CultureInfo.InvariantCulture),
+                SpanId = i.ToString("x16", CultureInfo.InvariantCulture),
+                Name = "op",
+                Kind = SpanKinds.Server,
+                Start = T0.AddMilliseconds(i),
+                DurationNs = 1_000,
+                Status = SpanStatuses.Ok,
+                Service = "api",
+                Attributes = new Dictionary<string, JsonElement>
+                {
+                    ["i"] = JsonSerializer.SerializeToElement(i),
+                    ["pad"] = JsonSerializer.SerializeToElement(padding),
+                },
+                IngestedAt = ingested,
+            };
+            using (var embedded = Storage.Embedded.DuckDbEventStore.Open(dataPath))
+            {
+                foreach (var batch in Enumerable.Range(0, spans).Chunk(10_000))
+                {
+                    await embedded.AppendAsync(batch.Select(i => Wide(i, T0)).ToList(), Ct);
+                }
+
+                await embedded.SealSpansAsync(Ct);
+                foreach (var batch in Enumerable.Range(0, spans).Chunk(10_000))
+                {
+                    await embedded.AppendAsync(batch.Select(i => i % 20 == 0 ? Wide(i, T0) with { Kind = SpanKinds.Client } : Wide(i, T0.AddMinutes(1))).ToList(), Ct);
+                }
+
+                await embedded.SealSpansAsync(Ct);
+            }
+
+            var since = await ClickHouseQueryLog.NowAsync(new ClickHouse.Driver.ClickHouseClient(connectionString), Ct);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            using (var migration = await Migration.Events.ClickHouseMigration.OpenAsync(dataPath, connectionString, Ct))
+            {
+                Assert.Equal(2, await migration.BackfillAsync(cancellationToken: Ct));
+            }
+
+            watch.Stop();
+            using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
+            Assert.Equal(2L * spans, Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM spans", null, null, Ct), CultureInfo.InvariantCulture));
+            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+            var parameters = new ClickHouse.Driver.ADO.Parameters.ClickHouseParameterCollection();
+            parameters.AddParameter("since", since);
+            var lines = new List<string>();
+            using (var reader = await client.ExecuteReaderAsync(
+                """
+                SELECT if(endsWith(query_id, 'move'), 'move', if(query LIKE 'SELECT count() FROM spans WHERE%', 'present', 'other')) AS kind,
+                       formatReadableSize(memory_usage), query_duration_ms, formatReadableSize(read_bytes)
+                FROM system.query_log
+                WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
+                  AND (endsWith(query_id, 'move') OR query LIKE 'SELECT count() FROM spans WHERE%')
+                ORDER BY event_time_microseconds
+                """, parameters, null, Ct))
+            {
+                while (await reader.ReadAsync(Ct))
+                {
+                    lines.Add($"{reader.GetString(0)}: {reader.GetString(1)}, {reader.GetValue(2)} ms, read {reader.GetString(3)}");
+                }
+            }
+
+            ClickHouseQueryLog.Note($"ClickHouse migration of two overlapping segments of {spans} wide spans ({watch.ElapsedMilliseconds} ms in all)", string.Join("; ", lines));
+        }
+        finally
+        {
+            if (Directory.Exists(dataPath))
+            {
+                Directory.Delete(dataPath, recursive: true);
+            }
+        }
+    }
+
     // Runs sql with settings (and parameters) and returns its first value, as text.
     private static async Task<string> ScalarAsync(
         string connectionString, string sql, Dictionary<string, object> settings, IReadOnlyDictionary<string, object>? parameters = null)

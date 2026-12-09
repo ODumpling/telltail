@@ -99,9 +99,11 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
     public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        // The samples ingested by the time the read starts, in every read of the table below (#320): see the end.
-        var where = ProfileConditions(filter, overlapping: true, parameters) + " AND ingested_at <= {p_cutoff:DateTime64(6, 'UTC')}";
+        // Every read of the table below sees one snapshot of it, or, where the server refuses that, the samples ingested
+        // by the time the query started (#320): see the end. p_snapshot says which, per attempt (sending, below).
+        var where = ProfileConditions(filter, overlapping: true, parameters) + " AND ({p_snapshot:UInt8} OR ingested_at <= {p_cutoff:DateTime64(6, 'UTC')})";
         parameters.AddParameter("p_cutoff", Microseconds(Time.GetUtcNow()));
+        parameters.AddParameter("p_snapshot", (byte)0);
 
         parameters.AddParameter("limit", Math.Max(1, maxStacks));
         parameters.AddParameter("max_size", Math.Max(0, maxSize));
@@ -118,9 +120,12 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         // than windows over every stack (OVER (), one partition), which held a row per stack in memory, spilled or not.
         // The table is read three times (the top twice, the total once), and rows inserted between the reads could make
         // them disagree, a stack then over the total. So every read sees one snapshot of the table (SharedSnapshotSetting)
-        // on a server that takes it, and on any server only the samples ingested by the time the read started: a sample
-        // in flight to ClickHouse with an earlier ingest time can still land between the reads where the setting isn't
-        // taken, and one from a node whose clock runs ahead shows once that time has come.
+        // on a server that takes it: exact, whatever the clocks. A server that refuses it (or doesn't know it) gets the
+        // query again with only the samples ingested by the time it started, by this node's clock: a sample still in
+        // flight to ClickHouse with an earlier ingest time can land between the reads all the same, and one stamped by a
+        // node whose clock runs ahead of this one is left out until this one's clock passes its ingest time (delayed, not
+        // lost). (WITH TOTALS would sum every stack in the top's own read, but ClickHouse doesn't send totals in the
+        // RowBinary format this client reads, and the stack count would still need a read of its own.)
         var top =
             $$"""
             SELECT p_id, p_sum, p_size,
@@ -171,7 +176,11 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             }
 
             return (result, all, distinct);
-        }, ProfileSettings(), smallSortBlocks: false, cancellationToken, sending: ProfileStacksSent, sortByBytes: false, sharedSnapshot: true);
+        }, ProfileSettings(), smallSortBlocks: false, cancellationToken, sending: (id, sent) =>
+        {
+            parameters["p_snapshot"].Value = (byte)(sent.ContainsKey(SharedSnapshotSetting) ? 1 : 0);
+            ProfileStacksSent?.Invoke(id, sent);
+        }, sortByBytes: false, sharedSnapshot: true);
 
         return new ProfileStacks(stacks, total, count);
     }

@@ -140,11 +140,11 @@ public static partial class SqlTranslator
     private static string Plain(string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where, string aggregate) =>
         $"SELECT {Select(keys, aggregate)} FROM {source}{Where(where)}{GroupBy(groups)}";
 
-    // Each series' latest value in the group (by time, then ingest time, then the larger value: points alike in both
-    // are told apart as the windows below tell them), added up over the series.
+    // Each series' latest value in the group (by time, then ingest time, then start time, then the larger value: as the
+    // windows below order a series' points), added up over the series.
     private static string Last(ISqlDialect dialect, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where) =>
         $"SELECT {Select(groups, "sum(m_last) AS r0")} FROM ("
-        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at, value)", last: true, "m_value")} AS m_last")} "
+        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at, start_time, value)", last: true, "m_value")} AS m_last")} "
         + $"FROM {source}{Where(where)}{GroupBy(groups, "m_series")}"
         + $"){GroupBy(groups)}";
 
@@ -155,15 +155,16 @@ public static partial class SqlTranslator
     // row_number() ignores its frame: it takes ISqlDialect.PreviousFrame so that, on ClickHouse, it is one window with
     // the previous values' (one pass over the sorted points), whose frame lets it release the rows before it.
     // A series' points at one time are in ingest order; those ingested together too are in order of start time, then
-    // value (a histogram's count, sum and bounds), smaller first, as a counter's would be (#320): any order is a guess,
-    // but one guess on every store, so a query's result doesn't hang on the order the rows were read in.
+    // value (a histogram's count, sum, bounds, then bucket counts), smaller first, as a counter's would be (#320): any order
+    // is a guess, but one guess on every store, so a query's result doesn't hang on the order the rows were read in.
+    // Arrays compare element by element on both (a prefix first).
     private static (string Sql, MetricRawShape Shape) Windowed(
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
         IReadOnlyList<string> where, string? inRange, string? started)
     {
         const string Partition = "series_id";
         var order = type == MetricType.Histogram
-            ? "timestamp, ingested_at, start_time, hist_count, hist_sum, bounds"
+            ? "timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts"
             : "timestamp, ingested_at, start_time, value";
         string Previous(string column) => dialect.Previous(column, Partition, order);
         var columns = new List<string>(keys)
