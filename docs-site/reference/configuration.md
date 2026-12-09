@@ -43,7 +43,15 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:Archive:CacheBytes` | `10737418240` | Archived segments downloaded for queries are kept in `<data>/archive-cache` up to this many bytes (10 GiB), least recently used dropped first; emptied at startup |
 | `Storage:Archive:StallTimeout` | `00:05:00` | An upload to the bucket (an archived segment, a file of an [event data snapshot](/operations/snapshots) in object storage, or a part of either) that sends nothing for this long is given up and sent again, up to 3 times in all, each retry logged as a warning. A slow upload that keeps sending is never cut off. At least `00:00:10` |
 | `Storage:Archive:MaxQueryBytes` | — | Most bytes of archived segments one query may read (downloaded, or already cached); a query needing more is refused (`400`, `range_too_large`) before downloading what would take it past. Unset: `CacheBytes`, but at least 10 GiB (`10737418240`), so a small or zero cache doesn't refuse every query. Per-filter retention isn't limited by it |
-| `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection (ClickHouse 24.3 or later), e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
+| `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection (ClickHouse 24.3 or later, see [supported versions](#supported-clickhouse-versions)), e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
+
+### Supported ClickHouse versions
+
+ClickHouse 24.3 or later. For every change, CI runs the storage conformance suite (every kind of query the store answers, checked against the embedded store and live tail) on ClickHouse 25.8, 26.9 and 26.11.
+
+- **26.1 and later** refuse a request of 1,000 fields or more (`http_max_fields`, a server setting). Each value a filter compares with, and each property path it reads, is a field of its own, so past about 980 of them TellTail sends the values the filter reads least in arrays, a few to each, still bound (never written into the query text). A filter and [selected signals](/features/live-tail-signals#size-limit) of the most different values the term cap allows (about 10,000) take arrays of 16.
+- **26.9 and later** refuse to turn off the analyzer (and 26.10 removed the old one). Heavy [trace searches](/features/traces#trace-list) that ask for it are run again without it.
+- A whole number of 2^64 to 1e21 in size in an attribute (such as `1e20`) is a number on every version: up to 25.x ClickHouse reads it back as text it can't parse, from 26.x as an integer type of its own, and TellTail reads both as the number.
 
 ## Metadata
 

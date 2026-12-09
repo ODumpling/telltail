@@ -13,7 +13,7 @@ public sealed class ClickHouseTranslatorTests
         + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k))])[1], JSONExtract({tql0:String}, 'Array(String)'), attributes)";
     // A value read once (tql_r) from the walk.
     private const string Num = "arrayMap(tql_r -> multiIf(JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat(tql_r), "
-        + "JSONType(tql_r) = 'Null' AND match(tql_r, '^-?[0-9]+$'), toFloat64OrNull(tql_r), NULL), [" + Raw + "])[1]";
+        + "JSONType(tql_r) NOT IN ('Int64', 'UInt64') AND match(tql_r, '^-?[0-9]+$'), toFloat64OrNull(tql_r), NULL), [" + Raw + "])[1]";
     private const string IsNull = "arrayMap(tql_r -> JSONType(tql_r) = 'Null' AND NOT match(tql_r, '^-?[0-9]+$'), [" + Raw + "])[1]";
     // The leaf's text, and its type read from the column (JSONExtractRaw writes a whole double without its decimal
     // point) with the position of each key's value in its parent, from one walk of the path.
@@ -32,7 +32,7 @@ public sealed class ClickHouseTranslatorTests
     // A value read once for a whole comparison (ReadEach), as v: the raw text, or tupleElement(v, 1) of an exact read.
     private static string StrOf(string v) => $"if(JSONType({v}) = 'String', JSONExtractString({v}), NULL)";
     private static string NumOf(string v) =>
-        $"multiIf(JSONType({v}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({v}), JSONType({v}) = 'Null' AND match({v}, '^-?[0-9]+$'), toFloat64OrNull({v}), NULL)";
+        $"multiIf(JSONType({v}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({v}), JSONType({v}) NOT IN ('Int64', 'UInt64') AND match({v}, '^-?[0-9]+$'), toFloat64OrNull({v}), NULL)";
     private static string BoolOf(string v) => $"if(JSONType({v}) = 'Bool', JSONExtractBool({v}) = 1, NULL)";
     private static string IsNullOf(string v) => $"JSONType({v}) = 'Null' AND NOT match({v}, '^-?[0-9]+$')";
     private static string RawOf(int parameter) => Raw.Replace("{tql0:String}", $"{{tql{parameter}:String}}", StringComparison.Ordinal);
@@ -164,7 +164,7 @@ public sealed class ClickHouseTranslatorTests
             + $"{d} = trunc({d}) AND {d} >= -9.223372036854775808e18 AND {d} < 9.223372036854775808e18, toString(toInt64({d})), "
             + $"{d} = trunc({d}) AND {d} >= 0 AND {d} < 1.8446744073709551616e19, toString(toUInt64({d})), toString({d}))";
         var status = $"arrayMap(tql_r -> multiIf(JSONType(tql_r) = 'Double', {Key("JSONExtractFloat(tql_r)")}, "
-            + $"JSONType(tql_r) = 'Null' AND match(tql_r, '^-?[0-9]+$'), {Key("toFloat64OrNull(tql_r)")}, "
+            + $"JSONType(tql_r) NOT IN ('Int64', 'UInt64') AND match(tql_r, '^-?[0-9]+$'), {Key("toFloat64OrNull(tql_r)")}, "
             + $"JSONType(tql_r) = 'Null', NULL, JSONType(tql_r) = 'Int64', toString(JSONExtractInt(tql_r)), tql_r), [{Raw}])[1]";
         Assert.Equal(
             $"SELECT {status} AS g0, if(mapContains(resource, {{tql1:String}}), resource[{{tql1:String}}], NULL) AS g1, "

@@ -492,9 +492,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         // run, and disposing the registration then drops it.
         using var registration = cancellationToken.Register(Kill);
         ClickHouseHttp.ReadBodiesWith(cancellationToken);
+        var custom = ReadSettings(settings);
+        (sql, parameters) = WithinFieldLimit(sql, parameters, custom.Count);
         try
         {
-            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = ReadSettings(settings) }, cancellationToken);
+            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = custom }, cancellationToken);
             return await read(reader);
         }
         catch

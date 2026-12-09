@@ -25,8 +25,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     /// sends them by default (as form data the SQL itself would be capped at <c>http_max_field_value_size</c>, 128 KiB):
     /// <c>&amp;param_name=value</c>, text escaped (backslash, quote, newline, tab) then form-URL-encoded, so a byte of text
     /// takes up to 12 characters (a backslash in a <c>LIKE</c> pattern, escaped there first) and most non-ASCII bytes 3.
-    /// At least what is sent: a time counts the most a DateTime64 takes. ClickHouse refuses a URL over 1 MiB
-    /// (<c>http_max_uri_size</c>). Throws for a value of a kind the translator doesn't bind.
+    /// At least what is sent: a time counts the most a DateTime64 takes, and values the store packs into arrays past
+    /// ClickHouse's field limit (<see cref="ClickHouseParameters.Pack"/>) take fewer characters than this counts for them.
+    /// ClickHouse refuses a URL over 1 MiB (<c>http_max_uri_size</c>). Throws for a value of a kind the translator
+    /// doesn't bind.
     /// </summary>
     public static long UrlLength(IEnumerable<SqlParameter> parameters)
     {
@@ -51,7 +53,12 @@ public sealed class ClickHouseDialect : ISqlDialect
         double or float or long or int or short or byte or ulong or uint or ushort or sbyte or decimal or Int128 or UInt128 =>
             ((IFormattable)value).ToString(null, CultureInfo.InvariantCulture),
         System.Collections.IEnumerable items =>
-            "[" + string.Join(",", items.Cast<object?>().Select(i => i is string t ? $"'{Escaped(t)}'" : Written(i))) + "]",
+            "[" + string.Join(",", items.Cast<object?>().Select(i => i switch
+            {
+                string t => $"'{Escaped(t)}'",
+                Guid => $"'{Written(i)}'",
+                _ => Written(i),
+            })) + "]",
         _ => throw new ArgumentException($"A parameter value of type {value.GetType()} isn't one the translator binds.", nameof(value)),
     };
 
@@ -237,9 +244,10 @@ public sealed class ClickHouseDialect : ISqlDialect
         $"multiIf(JSONType({r}) = 'Double', {NumberKey($"JSONExtractFloat({r})")}, {Overflowed(r)}, {NumberKey($"toFloat64OrNull({r})")}, "
         + $"JSONType({r}) = 'Null', NULL, JSONType({r}) = 'Int64', toString(JSONExtractInt({r})), {r})");
 
-    // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that JSONType can't read ('Null'); missing
-    // values and JSON null are never digits.
-    private static string Overflowed(string raw) => $"JSONType({raw}) = 'Null' AND match({raw}, '^-?[0-9]+$')";
+    // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that no 64-bit integer holds: JSONType reads
+    // them as 'Null' up to ClickHouse 25.x, and as a type of its own from 26.x (#327), so they are told by their digits and
+    // by not being one of its 64-bit integers. Missing values and JSON null are never digits.
+    private static string Overflowed(string raw) => $"JSONType({raw}) NOT IN ('Int64', 'UInt64') AND match({raw}, '^-?[0-9]+$')";
 
     // Millisecond intervals are counted from the Unix epoch.
     public string TimeBucket(string timestamp, string widthMilliseconds) =>

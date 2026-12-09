@@ -971,7 +971,7 @@ public static partial class SqlTranslator
         // A value is bound once and its placeholder placed wherever it recurs: a filter at the length limit repeats its
         // values and paths hundreds of times (a = b or a = b or ...), and current ClickHouse releases (26.11, measured)
         // refuse a request with 1000 query parameters or more (http_max_fields, read before the query's own settings,
-        // #210). A filter of 1000 different values or more still meets that limit (#327).
+        // #210). Past that, the ClickHouse store packs the rest into arrays (ClickHouseParameters, #327).
         private string Bind(object value, SqlType type)
         {
             var same = SameValue(value);
