@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using TellTail.Core.Traces;
+using TellTail.Query;
 using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
@@ -332,6 +333,62 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal(["0", null, "0", "0", "0"], server.Queries);
     }
 
+    // A trace filter that is heavy on ClickHouse (HeavyTraceFilterSql): a=b up to the length limit.
+    private static readonly TraceSearch HeavySearch = new() { Filter = TqlParser.Parse(string.Join(" or ", Enumerable.Repeat("a=b", 585)), TqlTarget.Spans) };
+
+    [Theory]
+    // ClickHouse 26.9, which still has the old analyzer but no longer lets a query turn the new one off.
+    [InlineData(452, "Setting 'allow_experimental_analyzer' cannot be disabled: the old analyzer is deprecated and will be removed. (SETTING_CONSTRAINT_VIOLATION)")]
+    // A profile's const, naming the setting's alias.
+    [InlineData(452, "Setting enable_analyzer should not be changed. (SETTING_CONSTRAINT_VIOLATION)")]
+    // A readonly user whose profile lets it change the other settings.
+    [InlineData(164, "Cannot modify 'allow_experimental_analyzer' setting in readonly mode. (READONLY)")]
+    public async Task A_server_that_rejects_the_old_analyzer_gets_heavy_trace_searches_without_it_until_the_retry_time(int code, string message)
+    {
+        await using var server = await FakeClickHouse.StartAsync((_, _, analyzer) => analyzer is not null ? (code, message) : null);
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+
+        // A light search never asks for it. A heavy one does: rejected, it runs again without it (the spill settings
+        // kept), and the next heavy one leaves it out.
+        await store.ListTracesAsync(new TraceSearch { Filter = TqlParser.Parse("a = b", TqlTarget.Spans) }, Ct);
+        Assert.Empty(await store.ListTracesAsync(HeavySearch, Ct));
+        Assert.Empty(await store.ListTracesAsync(HeavySearch, Ct));
+        Assert.Equal([null, "0", null, null], server.Analyzers);
+        Assert.Equal(["0", "0", "0", "0"], server.Queries);
+        Assert.Equal(Enumerable.Repeat<string?>(SmallBlocks, 4), server.Blocks);
+
+        // After the retry time, asked for again.
+        time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
+        Assert.Empty(await store.ListTracesAsync(HeavySearch, Ct));
+        Assert.Equal([null, "0", null, null, "0", null], server.Analyzers);
+    }
+
+    [Fact]
+    public async Task A_server_that_takes_the_old_analyzer_gets_it_on_every_heavy_trace_search()
+    {
+        // ClickHouse before 26.9; and from 26.10, which takes and ignores it.
+        await using var server = await FakeClickHouse.StartAsync((_, _, _) => null);
+        using var store = server.Connect(new ManualTime());
+
+        await store.ListTracesAsync(HeavySearch, Ct);
+        await store.ListTracesAsync(new TraceSearch(), Ct);
+        await store.ListTracesAsync(HeavySearch, Ct);
+        Assert.Equal(["0", null, "0"], server.Analyzers);
+    }
+
+    [Fact]
+    public async Task A_heavy_trace_search_over_the_memory_limit_is_too_large_and_a_light_one_a_server_error()
+    {
+        // Analysing a heavy filter can take over a GiB, whatever the spans: a server short of it says so as a 400.
+        await using var server = await FakeClickHouse.StartAsync((_, _, _) => (241, "Memory limit (for query) exceeded: would use 1.30 GiB, maximum: 1.00 GiB. (MEMORY_LIMIT_EXCEEDED)"));
+        using var store = server.Connect(new ManualTime());
+
+        await Assert.ThrowsAsync<Core.Events.QueryTooLargeException>(() => store.ListTracesAsync(HeavySearch, Ct));
+        var light = await Assert.ThrowsAsync<ClickHouseServerException>(() => store.ListTracesAsync(new TraceSearch(), Ct));
+        Assert.Equal(241, light.ErrorCode);
+    }
+
     /// <summary>A clock moved by hand: its monotonic timestamps only forward, its wall clock either way.</summary>
     private sealed class ManualTime : TimeProvider
     {
@@ -363,6 +420,7 @@ public sealed class ClickHouseSpillSettingsTests
         private readonly WebApplication _app;
         private readonly List<string?> _queries = [];
         private readonly List<string?> _blocks = [];
+        private readonly List<string?> _analyzers = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
@@ -392,10 +450,25 @@ public sealed class ClickHouseSpillSettingsTests
             }
         }
 
-        public static Task<FakeClickHouse> StartAsync(Func<string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null) =>
-            StartAsync((sortRatio, _) => reject(sortRatio), hold);
+        /// <summary>For each query but kills, the old analyzer setting in it (null without it).</summary>
+        public IReadOnlyList<string?> Analyzers
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _analyzers];
+                }
+            }
+        }
 
-        public static async Task<FakeClickHouse> StartAsync(Func<string?, string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null)
+        public static Task<FakeClickHouse> StartAsync(Func<string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null) =>
+            StartAsync((sortRatio, _, _) => reject(sortRatio), hold);
+
+        public static Task<FakeClickHouse> StartAsync(Func<string?, string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null) =>
+            StartAsync((sortRatio, blocks, _) => reject(sortRatio, blocks), hold);
+
+        public static async Task<FakeClickHouse> StartAsync(Func<string?, string?, string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null)
         {
             var builder = WebApplication.CreateSlimBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -414,10 +487,12 @@ public sealed class ClickHouseSpillSettingsTests
                 string? Setting(string name) => context.Request.Query.TryGetValue(name, out var value) ? value.ToString() : null;
                 var blocks = Setting(ClickHouseEventStore.SortBlockSetting);
                 var sortRatio = Setting(ClickHouseEventStore.SortRatioSetting);
+                var analyzer = Setting(ClickHouseEventStore.OldAnalyzerSetting);
                 lock (server._queries)
                 {
                     server._queries.Add(sortRatio);
                     server._blocks.Add(blocks);
+                    server._analyzers.Add(analyzer);
                 }
 
                 if (hold is not null)
@@ -425,7 +500,7 @@ public sealed class ClickHouseSpillSettingsTests
                     await hold(sortRatio);
                 }
 
-                if (reject(sortRatio, blocks) is { } error)
+                if (reject(sortRatio, blocks, analyzer) is { } error)
                 {
                     // UNKNOWN_SETTING is a 404; the others here are 500s.
                     context.Response.StatusCode = error.Code == 115 ? StatusCodes.Status404NotFound : StatusCodes.Status500InternalServerError;

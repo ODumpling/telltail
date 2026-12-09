@@ -188,4 +188,22 @@ public sealed class ClickHouseTranslatorTests
             statement.Sql);
         Assert.Equal([300_000L, "[\"Elapsed\"]", 0.95], statement.Parameters.Select(p => p.Value));
     }
+
+    /// <summary>
+    /// A value that recurs is bound once, its placeholder placed at each use: ClickHouse from 26.1 refuses a request with
+    /// 1000 query parameters or more, and a=b up to the length limit had 1170 (#210). Values of different types stay
+    /// apart.
+    /// </summary>
+    [Fact]
+    public void A_value_that_recurs_is_bound_once()
+    {
+        var filter = SqlTranslator.Translate(TqlParser.Parse("a = b or b = a or a = 1 or a = '1' or b = 1"), ClickHouseDialect.Instance);
+
+        Assert.Equal(["[\"a\"]", "[\"b\"]", 1.0, "1"], filter.Parameters.Select(p => p.Value));
+        Assert.Equal(4, filter.Sql.Split("{tql0:String}").Length - 1);
+        Assert.Equal(2, filter.Sql.Split("{tql2:Float64}").Length - 1);
+
+        var limit = string.Join(" or ", Enumerable.Repeat("a=b", 585));
+        Assert.Equal(2, SqlTranslator.Translate(TqlParser.Parse(limit), ClickHouseDialect.Instance).Parameters.Count);
+    }
 }

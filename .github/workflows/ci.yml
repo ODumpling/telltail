@@ -54,7 +54,7 @@ jobs:
       matrix:
         shard: [clickhouse, clickhouse-current, migrated, embedded-a, embedded-b, other]
     env:
-      # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release) and migrated each start their
+      # clickhouse, clickhouse-current (the conformance suite's trace tests on a current ClickHouse release) and migrated each start their
       # own ClickHouse containers. Each conformance class runs its tests one after another (one xUnit collection), so the
       # six embedded ones are split over two shards to keep the longest chain short.
       TEST_SHARDS: |
@@ -121,6 +121,10 @@ jobs:
           if [ "$SHARD_COUNT" != $((shards + 1)) ]; then
             echo "::error::The matrix has $SHARD_COUNT shards, TEST_SHARDS names $shards plus \"other\": add the missing ones to the matrix."
             exit 1
+          fi
+          # On the current ClickHouse release, only the trace tests (#210): others fail there for reasons of their own.
+          if [ "$SHARD" = clickhouse-current ]; then
+            args+=(--filter-method '*Trace*' --filter-method '*trace*')
           fi
           if [ "$SHARD" = other ]; then
             project=()

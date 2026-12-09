@@ -13,8 +13,8 @@ namespace TellTail.IntegrationTests;
 /// Reports, never asserts, how long ClickHouse took over the filter searches of a test (#223: analysis time of filters
 /// at the length limit) or over its service maps, and other numbers a test measured there (<see cref="Note"/>). Each line goes to the test's output and, in GitHub Actions, to the
 /// job summary, since <c>dotnet test</c> shows no output of tests that pass. Also reads, for the spill reruns to assert,
-/// which of a test's queries spilled (<see cref="SpillsAsync"/>), and for the trace filter tests, which trace searches ran
-/// on the old analyzer (<see cref="TraceSearchesOnTheOldAnalyzerAsync"/>).
+/// which of a test's queries spilled (<see cref="SpillsAsync"/>), and for the trace filter tests, whether a trace search ran
+/// on the old analyzer (<see cref="RanOnTheOldAnalyzerAsync"/>).
 /// </summary>
 internal static class ClickHouseQueryLog
 {
@@ -68,47 +68,49 @@ internal static class ClickHouseQueryLog
     }
 
     /// <summary>
-    /// Writes the server-side time of the trace searches run on <paramref name="data"/> since <paramref name="since"/>
-    /// (#210), as <see cref="ReportAsync"/> does for event searches, as a line under the filter's shape.
+    /// Writes the server-side time of the trace search with id <paramref name="queryId"/> on <paramref name="data"/>
+    /// (#210), as <see cref="ReportAsync"/> does for event searches, as a line under the filter's shape and the server's
+    /// version.
     /// </summary>
-    public static async Task ReportTracesAsync(Dataset data, long since, string filter, CancellationToken cancellationToken)
+    public static async Task ReportTraceSearchAsync(Dataset data, string queryId, string filter, CancellationToken cancellationToken)
     {
-        var line = await ReadAsync(data, since, @"%SELECT trace\_id,%AS trace\_start%", cancellationToken);
-        Note($"ClickHouse trace search: {Shape(filter)} ({filter.Length} characters)", line);
+        var line = await ReadAsync(data, 0, "%", cancellationToken, queryId);
+        Note($"ClickHouse {await VersionAsync(data, cancellationToken)} trace search: {Shape(filter)} ({filter.Length} characters)", line);
+    }
+
+    /// <summary>The server's ClickHouse version (of <c>version()</c>, its first two numbers).</summary>
+    public static async Task<Version> VersionAsync(Dataset data, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        var text = (string)(await client.ExecuteScalarAsync("SELECT version()", null, null, cancellationToken))!;
+        var numbers = text.Split('.');
+        return new Version(int.Parse(numbers[0], CultureInfo.InvariantCulture), int.Parse(numbers[1], CultureInfo.InvariantCulture));
     }
 
     /// <summary>
-    /// Of each trace search that finished on <paramref name="data"/> since <paramref name="since"/>, whether it ran with
-    /// ClickHouse's old analyzer (<c>allow_experimental_analyzer</c> set to 0, #210); asserted by the trace filter tests.
-    /// Read again for up to 10 seconds while there are none, since ClickHouse may answer a query before it queues its log
-    /// row.
+    /// Whether the query with id <paramref name="queryId"/>, finished on <paramref name="data"/>, ran on ClickHouse's old
+    /// analyzer: <c>allow_experimental_analyzer</c> or its alias <c>enable_analyzer</c> at 0 in its settings as the server logged them (ClickHouse 26.10 and
+    /// later log the analyzer that ran, whatever was asked, #210). Read again for up to 10 seconds while its row is
+    /// missing, since ClickHouse may answer a query before it queues its log row.
     /// </summary>
-    public static async Task<IReadOnlyList<bool>> TraceSearchesOnTheOldAnalyzerAsync(Dataset data, long since, CancellationToken cancellationToken)
+    public static async Task<bool> RanOnTheOldAnalyzerAsync(Dataset data, string queryId, CancellationToken cancellationToken)
     {
         using var client = Client(data);
         var parameters = new ClickHouseParameterCollection();
-        parameters.AddParameter("since", since);
-        parameters.AddParameter("like", @"%SELECT trace\_id,%AS trace\_start%");
+        parameters.AddParameter("id", queryId);
         var waited = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
             await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
-            var searches = new List<bool>();
-            using (var reader = await client.ExecuteReaderAsync(
-                $"SELECT Settings['allow_experimental_analyzer'] = '0' {Matching} AND type = 'QueryFinish' ORDER BY event_time_microseconds",
-                parameters, null, cancellationToken))
+            var old = await client.ExecuteScalarAsync(
+                "SELECT any(Settings['allow_experimental_analyzer'] = '0' OR Settings['enable_analyzer'] = '0') FROM system.query_log WHERE query_id = {id:String} AND type = 'QueryFinish' HAVING count() > 0",
+                parameters, null, cancellationToken);
+            if (old is not null and not DBNull)
             {
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    searches.Add(Convert.ToBoolean(reader.GetValue(0), CultureInfo.InvariantCulture));
-                }
+                return Convert.ToBoolean(old, CultureInfo.InvariantCulture);
             }
 
-            if (searches.Count > 0 || waited.Elapsed >= TimeSpan.FromSeconds(10))
-            {
-                return searches;
-            }
-
+            Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10), $"No finished query {queryId} in system.query_log.");
             await Task.Delay(200, cancellationToken);
         }
     }
@@ -267,16 +269,17 @@ internal static class ClickHouseQueryLog
         WHERE type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing') AND current_database = currentDatabase()
           AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
           AND query LIKE {like:String} AND query NOT LIKE '%system.query_log%' AND query NOT LIKE '%processors_profile_log%'
+          AND ({id:String} = '' OR query_id = {id:String})
         """;
 
-    // Of each query matching like that finished or failed since since: query_duration_ms, the SQL's length (the log keeps
-    // at most log_queries_cut_to_length of it, said cut when within 1 KiB of that, as it cuts a little short: a whole
-    // query that close is said cut too), memory, the ProfileEvents above and, from system.processors_profile_log
-    // (log_processors_profiles is on by default), how long the pipeline ran (its longest-lived processor, so what is left
-    // of the duration went to parsing, analysis and planning), the processors' summed busy time and the three busiest; or
-    // why they couldn't be read. Read again for up to 10 seconds while there are none, since ClickHouse may answer a
-    // query before it queues its log row.
-    private static async Task<string> ReadAsync(Dataset data, long since, string like, CancellationToken cancellationToken)
+    // Of each query matching like (and with id queryId, when given) that finished or failed since since: query_duration_ms,
+    // the SQL's length (the log keeps at most log_queries_cut_to_length of it, said cut when within 1 KiB of that, as it
+    // cuts a little short: a whole query that close is said cut too), memory, the ProfileEvents above and, from
+    // system.processors_profile_log (log_processors_profiles is on by default), how long the pipeline ran (its
+    // longest-lived processor, so what is left of the duration went to parsing, analysis and planning), the processors'
+    // summed busy time and the three busiest; or why they couldn't be read. Read again for up to 10 seconds while there
+    // are none, since ClickHouse may answer a query before it queues its log row.
+    private static async Task<string> ReadAsync(Dataset data, long since, string like, CancellationToken cancellationToken, string? queryId = null)
     {
         try
         {
@@ -284,6 +287,7 @@ internal static class ClickHouseQueryLog
             var parameters = new ClickHouseParameterCollection();
             parameters.AddParameter("since", since);
             parameters.AddParameter("like", like);
+            parameters.AddParameter("id", queryId ?? "");
             var rows = new List<(string Id, long Duration, string Line)>();
             var waited = System.Diagnostics.Stopwatch.StartNew();
             while (rows.Count == 0)
