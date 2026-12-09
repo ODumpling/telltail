@@ -176,10 +176,10 @@ internal static class ClickHouseQueryLog
         """;
 
     // Of each query matching like that finished or failed since since: query_duration_ms, the SQL's length (the log keeps
-    // at most log_queries_cut_to_length of it, said when cut), memory, the ProfileEvents above and, from
-    // system.processors_profile_log (log_processors_profiles is on by default), how long the pipeline ran (its
-    // longest-lived processor, so what is left of the duration went to parsing, analysis and planning), the processors'
-    // summed busy time and the three busiest; or why they couldn't be read. Read again for up to 10 seconds while there
+    // at most log_queries_cut_to_length of it, said when cut: it cuts a little short of that), memory, the ProfileEvents
+    // above and, from system.processors_profile_log (log_processors_profiles is on by default), how long the pipeline
+    // ran (its longest-lived processor, so what is left of the duration went to parsing, analysis and planning), the
+    // processors' summed busy time and the three busiest; or why they couldn't be read. Read again for up to 10 seconds while there
     // are none, since ClickHouse may answer a query before it queues its log row.
     private static async Task<string> ReadAsync(Dataset data, long since, string like, CancellationToken cancellationToken)
     {
@@ -198,7 +198,7 @@ internal static class ClickHouseQueryLog
                     $$"""
                     SELECT query_id, query_duration_ms, type = 'QueryFinish', length(query), memory_usage,
                            arrayStringConcat(arrayMap((k, v) -> concat(k, '=', toString(v)), mapKeys(e), mapValues(e)), ', '),
-                           length(query) >= getSetting('log_queries_cut_to_length')
+                           length(query) >= getSetting('log_queries_cut_to_length') - 1024
                     FROM (
                         SELECT query_id, query_duration_ms, type, query, memory_usage, event_time_microseconds,
                                mapFilter((k, v) -> v > 0 AND has({{Events}}, k), ProfileEvents) AS e

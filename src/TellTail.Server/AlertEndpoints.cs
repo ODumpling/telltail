@@ -111,7 +111,7 @@ public static class AlertEndpoints
         }
         catch (SignalsTooLargeException ex)
         {
-            return QueryLimits.SignalsTooLarge(ex.Message);
+            return QueryLimits.SignalsTooLarge(ex.Message, query: true);
         }
         catch (Exception ex) when (ex is TqlException or InvalidOperationException)
         {

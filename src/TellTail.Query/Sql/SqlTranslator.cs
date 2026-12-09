@@ -376,10 +376,11 @@ public static partial class SqlTranslator
             return read.Count > 0 ? ReadEach(read, exact: false, Terms) : Terms();
         }
 
-        // body, with operand written as type once for it (see ISqlDialect.Let): Typed gives the bound name.
+        // body, with operand written as type once for it (see ISqlDialect.Let): Typed gives the bound name. A number is
+        // bound as Number writes it, NULL if NaN, so its uses don't check again.
         private string WithValue(Operand operand, SqlType type, Func<string> body)
         {
-            var value = Typed(operand, type) ?? (type == SqlType.Number ? "CAST(NULL AS DOUBLE)" : "NULL");
+            var value = type == SqlType.Number ? Number(operand) : Typed(operand, type) ?? "NULL";
             return Let(value, name =>
             {
                 _values.Add(operand, (type, name));
@@ -404,8 +405,12 @@ public static partial class SqlTranslator
         private string Number(Operand operand)
         {
             var value = Typed(operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
-            return MayBeNaN(operand) ? dialect.NullIfNaN(value) : value;
+            return MayBeNaN(operand) && !BoundNumber(operand) ? dialect.NullIfNaN(value) : value;
         }
+
+        // Whether operand (or the computed field it reads) is bound as a number by WithValue: NaN is already NULL there.
+        private bool BoundNumber(Operand operand) =>
+            _values.TryGetValue(operand, out var bound) ? bound.Type == SqlType.Number : operand is ComputedProperty c && BoundNumber(c.Value);
 
         // Whether the number operand can be NaN. Attributes can be infinite (1e400) but never NaN; columns are finite.
         private static bool MayBeNaN(Operand operand) => operand switch

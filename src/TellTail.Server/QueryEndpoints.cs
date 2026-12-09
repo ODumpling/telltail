@@ -107,7 +107,7 @@ public static class QueryEndpoints
         if (signalError is not null)
         {
             return signalsTooLarge
-                ? QueryLimits.SignalsTooLarge(signalError)
+                ? QueryLimits.SignalsTooLarge(signalError, query: true)
                 : TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
         }
 

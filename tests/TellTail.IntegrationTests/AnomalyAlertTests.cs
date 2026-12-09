@@ -162,7 +162,9 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         var chart = await _client.GetAsync($"/api/alerts/{id}/anomaly", Ct);
         Assert.Equal(HttpStatusCode.BadRequest, chart.StatusCode);
         var problem = await chart.Content.ReadFromJsonAsync<JsonElement>(Ct);
-        Assert.Equal(("signals_too_large", error), (problem.GetProperty("code").GetString(), problem.GetProperty("detail").GetString()));
+        Assert.Equal(
+            ("signals_too_large", "Signals and query too large", error),
+            (problem.GetProperty("code").GetString(), problem.GetProperty("title").GetString(), problem.GetProperty("detail").GetString()));
     }
 
     [Fact]

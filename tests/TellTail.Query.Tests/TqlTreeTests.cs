@@ -1,6 +1,6 @@
 namespace TellTail.Query.Tests;
 
-/// <summary><see cref="TqlTree.Size"/>: the nodes a filter or aggregate query is made of as it runs.</summary>
+/// <summary><see cref="TqlTree.Size"/>: the nodes a filter or aggregate query is made of as it runs; <see cref="TqlTree.TextBytes"/>: the text it binds.</summary>
 public sealed class TqlTreeTests
 {
     private static readonly ComputedFields Fields = new([("kb", "Bytes / 1024")]);
@@ -24,6 +24,15 @@ public sealed class TqlTreeTests
     [InlineData("select sum(Bytes), first(a.b) where a = 1 group by time(5m), @Service having count(*) > 1 order by sum(Bytes) desc", 19)]
     public void Size_counts_an_aggregate_querys_select_group_by_having_and_order_by(string query, int size) =>
         Assert.Equal(size, TqlParser.ParseAggregate(query).Size());
+
+    [Theory]
+    [InlineData("@Level = 'Error'", 5)] // the value only: built-in fields are columns
+    [InlineData("@Message like '界'", 3)] // UTF-8
+    [InlineData("a.bb.c = 'x' or `é`[*].f in ['ab', 1]", 12)] // each path key and string; the array's with the match and the element (as Size counts it)
+    [InlineData("@Resource.host.name = 1", 9)] // a resource key, as one
+    [InlineData("$name = $name", 8)] // a computed field's text at each use
+    public void TextBytes_counts_the_text_bound_as_parameters(string filter, int bytes) =>
+        Assert.Equal(bytes, TqlParser.Parse(filter, computed: new ComputedFields([("name", "lower(Name)")])).TextBytes());
 
     [Fact]
     public void Size_grows_with_the_filter_not_its_text()

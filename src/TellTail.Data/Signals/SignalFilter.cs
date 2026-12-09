@@ -29,6 +29,19 @@ public static class SignalFilter
     public const int MaxCombinedSize = 10_000;
 
     /// <summary>
+    /// Most bytes of text (<see cref="TqlTree.TextBytes"/>: quoted values and attribute names, UTF-8) selected signals and
+    /// the filter or query with them may bind together; more is refused (<see cref="Combine"/>) like
+    /// <see cref="MaxCombinedSize"/>. ClickHouse's driver sends bound values in the request URL, escaped and
+    /// percent-encoded, and ClickHouse refuses a URL over 1 MiB (<c>http_max_uri_size</c>); sending them as form data
+    /// instead would cap the SQL itself at 128 KiB (<c>http_max_field_value_size</c>, set only in a server profile). A
+    /// byte of text takes at most 12 characters there (a backslash in a <c>like</c> pattern: escaped for the pattern, again
+    /// by the driver, then percent-encoded; three for most bytes) and a term about 20: the two caps reached at once, the
+    /// worst way, come to about 570,000 characters (SignalFilterTests). It fits four signals at the length limit written in
+    /// three-byte characters, a dozen in ASCII, beside everyday ones.
+    /// </summary>
+    public const int MaxCombinedText = 48 * 1024;
+
+    /// <summary>
     /// A group's name, wherever its signals' spellings could differ (saving re-spells them alike, but a race can leave
     /// two): the spelling of its lowest-id signal. Null if none has a group. The web app's <c>arrangeSignals</c> agrees.
     /// </summary>
@@ -53,7 +66,7 @@ public static class SignalFilter
     /// <summary>
     /// The signals' combined filter with <paramref name="filter"/> ANDed on the end (just <paramref name="filter"/>
     /// if there are none, never refused for its size). Error = a stored filter no longer parses, or (<c>TooLarge</c>) the
-    /// signals and <paramref name="filter"/> together are past <see cref="MaxCombinedSize"/>. <paramref name="computed"/>:
+    /// signals and <paramref name="filter"/> together are past <see cref="MaxCombinedSize"/> or <see cref="MaxCombinedText"/>. <paramref name="computed"/>:
     /// the computed fields the filters may use (none if null). <paramref name="query"/>: the aggregate query they narrow
     /// (ANDed before its own <c>where</c>), measured whole with them.
     /// </summary>
@@ -88,8 +101,8 @@ public static class SignalFilter
             return (result, null, false);
         }
 
-        var size = query is null ? result!.Size() : (query with { Where = And(result, query.Where) }).Size();
-        return TooLarge(size, query is null ? "filter" : "query") is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
+        TqlNode measured = query is null ? result! : query with { Where = And(result, query.Where) };
+        return TooLarge(measured, query is null ? "filter" : "query") is { } tooLarge ? (null, tooLarge, true) : (result, null, false);
     }
 
     /// <summary>
@@ -118,14 +131,22 @@ public static class SignalFilter
         };
 
     /// <summary>
-    /// Why selected signals and the filter or query they run in (<paramref name="what"/>), <paramref name="size"/> nodes
-    /// together, can't run: more than <see cref="MaxCombinedSize"/>. Null if they can.
+    /// Why selected signals and the filter or query they run in (<paramref name="what"/>), <paramref name="combined"/>
+    /// together, can't run: more than <see cref="MaxCombinedSize"/> nodes or <see cref="MaxCombinedText"/> bytes of text.
+    /// Null if they can.
     /// </summary>
-    private static string? TooLarge(int size, string what) => size <= MaxCombinedSize
-        ? null
-        : string.Create(
-            CultureInfo.InvariantCulture,
-            $"The selected signals and the {what} are too large to run together: {size:N0} terms, at most {MaxCombinedSize:N0}. Select fewer signals, or shorten their filters or your {what}.");
+    private static string? TooLarge(TqlNode combined, string what)
+    {
+        var size = combined.Size();
+        var text = combined.TextBytes();
+        var over = size > MaxCombinedSize ? string.Create(CultureInfo.InvariantCulture, $"{size:N0} terms, at most {MaxCombinedSize:N0}")
+            : text > MaxCombinedText ? string.Create(CultureInfo.InvariantCulture, $"{Kilobytes(text):N0} KB of quoted text and names, at most {MaxCombinedText / 1024:N0} KB")
+            : null;
+        return over is null ? null : $"The selected signals and the {what} are too large to run together: {over}. Select fewer signals, or shorten their filters or your {what}.";
+    }
+
+    // Rounded up, so just over the cap never reads as at it.
+    private static int Kilobytes(int bytes) => (bytes + 1023) / 1024;
 
     /// <summary>
     /// The combination in words, for status lines and alert messages: <c>Errors · Level: Error or Warning · Service: api</c>

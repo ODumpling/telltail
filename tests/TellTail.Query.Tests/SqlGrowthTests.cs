@@ -83,15 +83,18 @@ public sealed class SqlGrowthTests
     [Fact]
     public void First_and_last_write_their_argument_once()
     {
-        foreach (var n in new[] { 1, 4, 16 })
+        foreach (var function in new[] { "first", "last" })
         {
-            var query = TqlParser.ParseAggregate($"select first({Nested(n, "upper(a)", e => $"if {e} = b then upper(a) else lower(b)")})", Fields);
-            var single = TqlParser.ParseAggregate($"select max({Nested(n, "length(a)", e => $"if {e} = b then length(a) else length(b)")})", Fields);
-            foreach (var dialect in new ISqlDialect[] { ClickHouseDialect.Instance, DuckDbDialect.Instance })
+            foreach (var n in new[] { 1, 4, 16 })
             {
-                var sql = SqlTranslator.TranslateAggregate(query, dialect, "events", [], "100").Sql;
-                var max = SqlTranslator.TranslateAggregate(single, dialect, "events", [], "100").Sql;
-                Assert.True(sql.Length <= max.Length + 400, $"{dialect.GetType().Name}, n = {n}: first {sql.Length:N0}, max {max.Length:N0} characters");
+                var query = TqlParser.ParseAggregate($"select {function}({Nested(n, "upper(a)", e => $"if {e} = b then upper(a) else lower(b)")})", Fields);
+                var single = TqlParser.ParseAggregate($"select max({Nested(n, "length(a)", e => $"if {e} = b then length(a) else length(b)")})", Fields);
+                foreach (var dialect in new ISqlDialect[] { ClickHouseDialect.Instance, DuckDbDialect.Instance })
+                {
+                    var sql = SqlTranslator.TranslateAggregate(query, dialect, "events", [], "100").Sql;
+                    var max = SqlTranslator.TranslateAggregate(single, dialect, "events", [], "100").Sql;
+                    Assert.True(sql.Length <= max.Length + 400, $"{dialect.GetType().Name}, {function}, n = {n}: {sql.Length:N0}, max {max.Length:N0} characters");
+                }
             }
         }
     }

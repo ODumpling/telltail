@@ -102,15 +102,15 @@ public static partial class QueryLimits
     }
 
     /// <summary>
-    /// The 400 for selected signals and a filter that are too large to run together
-    /// (<see cref="Data.Signals.SignalFilter.Combine"/>): code <see cref="SignalsCode"/>, the reason as its
+    /// The 400 for selected signals and a filter (or, <paramref name="query"/>, an aggregate query) that are too large to
+    /// run together (<see cref="Data.Signals.SignalFilter.Combine"/>): code <see cref="SignalsCode"/>, the reason as its
     /// <c>detail</c> and, as for the other signal errors, <c>errors.signals</c>.
     /// </summary>
-    public static IResult SignalsTooLarge(string reason) =>
+    public static IResult SignalsTooLarge(string reason, bool query = false) =>
         TypedResults.ValidationProblem(
             new Dictionary<string, string[]> { ["signals"] = [reason] },
             detail: reason,
-            title: "Signals and filter too large",
+            title: query ? "Signals and query too large" : "Signals and filter too large",
             extensions: new Dictionary<string, object?> { ["code"] = SignalsCode });
 
     /// <summary><paramref name="limit"/> capped at <c>Query:MaxRows</c>.</summary>

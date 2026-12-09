@@ -125,7 +125,8 @@ public static class StorageAdminEndpoints
             // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals,
             // on their filters' text with the computed field definitions they use written out, and on their terms, as for
             // signals selected together: SignalFilter.MaxCombinedSize), which keep the query within the size a store takes,
-            // are skipped.
+            // are skipped. The text cap also keeps what they bind under SignalFilter.MaxCombinedText: each is written
+            // once, at most three bytes (UTF-8) a character.
             var computed = await signals.ComputedFieldsAsync(cancellationToken);
             var counted = new List<Signal>();
             var filters = new List<Predicate>();

@@ -314,6 +314,19 @@ public sealed class ComputedFieldTests
     }
 
     [Fact]
+    public void A_number_that_may_be_NaN_in_a_list_is_checked_once_for_all_its_values()
+    {
+        // a - b is NaN for inf - inf: NULL instead, checked as the value is bound, not at each comparison (#206).
+        var fields = new ComputedFields([("d", "a - b")]);
+        foreach (ISqlDialect dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            int Checks(string tql) => SqlTranslator.Translate(TqlParser.Parse(tql, computed: fields), dialect).Sql.ToLowerInvariant().Split("isnan(").Length - 1;
+            Assert.Equal(1, Checks("$d = 1"));
+            Assert.Equal(1, Checks("$d in [1, 2, 3]"));
+        }
+    }
+
+    [Fact]
     public void Refuses_an_extract_pattern_in_a_filter_built_without_the_parser()
     {
         var parsed = (ValueComparison)TqlParser.Parse("extract(@Message, 'user=(\\w+)') = 'bob'");
