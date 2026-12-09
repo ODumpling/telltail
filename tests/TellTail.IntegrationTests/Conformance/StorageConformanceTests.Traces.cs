@@ -247,32 +247,6 @@ public abstract partial class StorageConformanceTests<TBackend>
         new[] { Span(TraceA, "0000000000000001", T0, 400) with { Attributes = Attributes(("http.route", "/orders"), ("a", 1), ("b", 1), ("items", new[] { 1, 3 })) } },
         new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2) with { Attributes = Attributes(("http.route", "/health"), ("a", 2), ("b", 0), ("items", new[] { 0 })) } });
 
-    // TEMPORARY (#210 measurements, removed before review): the trace list's server time on ClickHouse through the
-    // store, without the request's timeout.
-    [Theory]
-    [MemberData(nameof(TraceSearchTimes))]
-    public async Task Trace_search_time_on_ClickHouse(string filter)
-    {
-        if (Backend is not ClickHouseBackend)
-        {
-            return;
-        }
-
-        var data = await TraceLimitDatasetAsync();
-        var since = await ClickHouseQueryLog.NowAsync(data, Ct);
-        await data.Traces.ListTracesAsync(new TraceSearch { Filter = TqlParser.Parse(filter, TqlTarget.Spans) }, Ct);
-        await ClickHouseQueryLog.ReportTracesAsync(data, since, "store: " + filter, Ct);
-    }
-
-    public static TheoryData<string> TraceSearchTimes() => new()
-    {
-        UpToTheLimit(_ => "a=b"),
-        ModuloChains,
-        UpToTheLimit(_ => "a[*][?].b[*][?]=1"),
-        UpToTheLimit(i => $"a{i} = {i}"),
-        "@Status = 'Error' and `http.route` = '/orders'",
-    };
-
     [Fact]
     public async Task Trace_list_sorts_by_duration_and_honors_the_time_range_and_limit()
     {
