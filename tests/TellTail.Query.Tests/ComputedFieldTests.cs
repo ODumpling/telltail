@@ -277,6 +277,24 @@ public sealed class ComputedFieldTests
         }
     }
 
+    /// <summary>
+    /// An in list with no values (which the parser refuses, but a filter built in code can hold) is false, on a computed
+    /// field as on a property, not <c>()</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("$kb in [1, 2]")]
+    [InlineData("$user in ['a']")]
+    [InlineData("Bytes in [1, 2]")]
+    public void An_in_list_without_values_is_false(string tql)
+    {
+        var list = Assert.IsType<InList>(TqlParser.Parse(tql, computed: Fields));
+        foreach (ISqlDialect dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            Assert.Equal("false", SqlTranslator.Translate(list with { Values = [] }, dialect).Sql);
+            Assert.Equal("(NOT false)", SqlTranslator.Translate(list with { Values = [], Negated = true }, dialect).Sql);
+        }
+    }
+
     [Theory]
     [MemberData(nameof(DuckDb))]
     public void Translates_to_duckdb(string tql, string sql, object[] values)

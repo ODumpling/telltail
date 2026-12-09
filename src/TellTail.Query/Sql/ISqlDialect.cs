@@ -22,6 +22,11 @@ public sealed record JsonRead(string Column, string Path, IReadOnlyList<string>?
 /// The backend-specific SQL that <see cref="SqlTranslator"/> needs. Everything else (boolean structure,
 /// comparison semantics, the column layout of the logical event schema) is shared.
 /// </summary>
+/// <remarks>
+/// SQL that can hold a TQL expression or condition, of any size, is a <see cref="SqlFragment"/> (as an argument, and
+/// the result of a method that takes one), so the SQL of a filter is copied once rather than at each level it nests
+/// (#322). Names, placeholders, values to bind and other SQL are text.
+/// </remarks>
 public interface ISqlDialect
 {
     /// <summary>Placeholder for the bound parameter <paramref name="name"/> holding a <paramref name="type"/> value.</summary>
@@ -74,10 +79,10 @@ public interface ISqlDialect
     string LikePattern(string pattern);
 
     /// <summary>SQL condition: text <paramref name="expression"/> matches <paramref name="pattern"/>, a placeholder bound to a <see cref="LikePattern"/> value; case-sensitive.</summary>
-    string Like(string expression, string pattern);
+    SqlFragment Like(SqlFragment expression, string pattern);
 
     /// <summary>SQL condition: text <paramref name="expression"/> contains the text bound at <paramref name="text"/>, ignoring case; no wildcards.</summary>
-    string ContainsIgnoreCase(string expression, string text);
+    SqlFragment ContainsIgnoreCase(SqlFragment expression, string text);
 
     /// <summary>
     /// The value to bind for a TQL <c>matches</c> pattern (RE2 syntax already checked by <see cref="TqlRegex"/>), set up
@@ -89,7 +94,7 @@ public interface ISqlDialect
     /// SQL condition: the RE2 regular expression bound at <paramref name="pattern"/> (a <see cref="RegexPattern"/> value)
     /// matches somewhere in text <paramref name="expression"/>.
     /// </summary>
-    string Matches(string expression, string pattern);
+    SqlFragment Matches(SqlFragment expression, string pattern);
 
     /// <summary>
     /// SQL expression: what the RE2 regular expression bound at <paramref name="pattern"/> (a <see cref="RegexPattern"/>
@@ -99,7 +104,7 @@ public interface ISqlDialect
     /// It must read <paramref name="expression"/> once (see <see cref="NullIfZero"/>); names it binds start with
     /// <paramref name="name"/>, which no other call around it uses.
     /// </summary>
-    string Extract(string expression, string pattern, int groups, string name);
+    SqlFragment Extract(SqlFragment expression, string pattern, int groups, string name);
 
     /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as canonical JSON text,
@@ -127,7 +132,7 @@ public interface ISqlDialect
     /// SQL aggregate: the <paramref name="fraction"/> (a placeholder bound to a 0-1 <see cref="SqlType.Number"/>)
     /// quantile of numeric <paramref name="expression"/>, interpolated linearly between values; NULLs are skipped.
     /// </summary>
-    string Percentile(string expression, string fraction);
+    SqlFragment Percentile(SqlFragment expression, string fraction);
 
     /// <summary>
     /// SQL aggregate: <paramref name="value"/> of the row with the smallest (<paramref name="last"/>: largest)
@@ -135,7 +140,7 @@ public interface ISqlDialect
     /// It must read <paramref name="value"/> once (see <see cref="NullIfZero"/>); a name it binds is <paramref name="name"/>,
     /// which nothing else in the statement uses.
     /// </summary>
-    string FirstValue(string value, string order, bool last, string name);
+    SqlFragment FirstValue(SqlFragment value, string order, bool last, string name);
 
     /// <summary>
     /// SQL window expression: <paramref name="expression"/> in the previous row of the window partitioned by
@@ -165,7 +170,7 @@ public interface ISqlDialect
     string JsonTextNumber(string text);
 
     /// <summary>SQL expression: numeric <paramref name="expression"/> as a 64-bit float (DOUBLE / Float64).</summary>
-    string Double(string expression);
+    SqlFragment Double(SqlFragment expression);
 
     /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as an exact 128-bit integer
@@ -182,25 +187,25 @@ public interface ISqlDialect
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is 0 (a divisor). It must read
     /// <paramref name="expression"/> once: a repeated one grows exponentially with nesting.
     /// </summary>
-    string NullIfZero(string expression);
+    SqlFragment NullIfZero(SqlFragment expression);
 
     /// <summary>
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is NaN. It must read
     /// <paramref name="expression"/> once (see <see cref="NullIfZero"/>).
     /// </summary>
-    string NullIfNaN(string expression);
+    SqlFragment NullIfNaN(SqlFragment expression);
 
     /// <summary>
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is NaN or infinite (a group or count
     /// key, which results can't hold). It must read <paramref name="expression"/> once (see <see cref="NullIfZero"/>).
     /// </summary>
-    string NullIfNotFinite(string expression);
+    SqlFragment NullIfNotFinite(SqlFragment expression);
 
     /// <summary>
     /// SQL expression: <c>l - r * trunc(l / r)</c> on doubles, reading each side once; NaN for a zero or infinite
     /// divisor or an infinite <paramref name="left"/>.
     /// </summary>
-    string Remainder(string left, string right);
+    SqlFragment Remainder(SqlFragment left, SqlFragment right);
 
     /// <summary>
     /// SQL expression that orders like the UUID <paramref name="expression"/>'s bytes (its canonical text), for
@@ -212,13 +217,13 @@ public interface ISqlDialect
     /// SQL expression: <paramref name="text"/> lower-cased one code point at a time, as <see cref="ContainsIgnoreCase"/>
     /// lower-cases it (<c>lower()</c>).
     /// </summary>
-    string ToLower(string text);
+    SqlFragment ToLower(SqlFragment text);
 
     /// <summary>SQL expression: <paramref name="text"/> upper-cased one code point at a time (<c>upper()</c>).</summary>
-    string ToUpper(string text);
+    SqlFragment ToUpper(SqlFragment text);
 
     /// <summary>SQL expression: the number of code points in <paramref name="text"/>, as a double; NULL for NULL.</summary>
-    string Length(string text);
+    SqlFragment Length(SqlFragment text);
 
     /// <summary>
     /// SQL expression: the size of <paramref name="text"/> in bytes as UTF-8 (a JSON column's text too), as a 64-bit
@@ -237,19 +242,19 @@ public interface ISqlDialect
     /// <see cref="SqlType.Integer"/> of 1 or more; 1 is the first), at most <paramref name="length"/> of them (an
     /// <see cref="SqlType.Integer"/> placeholder of 0 or more; all the rest when null); empty past the end.
     /// </summary>
-    string Substring(string text, string start, string? length);
+    SqlFragment Substring(SqlFragment text, string start, string? length);
 
     /// <summary>
     /// SQL expression: where <paramref name="search"/> first starts in <paramref name="text"/>, in code points from 0, as
     /// a double; -1 when it doesn't; 0 for an empty <paramref name="search"/>; NULL when either is NULL.
     /// </summary>
-    string IndexOf(string text, string search);
+    SqlFragment IndexOf(SqlFragment text, SqlFragment search);
 
     /// <summary>SQL condition: <paramref name="text"/> starts with <paramref name="prefix"/> (case-sensitive; NULL for NULL).</summary>
-    string StartsWith(string text, string prefix);
+    SqlFragment StartsWith(SqlFragment text, SqlFragment prefix);
 
     /// <summary>SQL condition: <paramref name="text"/> ends with <paramref name="suffix"/> (case-sensitive; NULL for NULL).</summary>
-    string EndsWith(string text, string suffix);
+    SqlFragment EndsWith(SqlFragment text, SqlFragment suffix);
 
     /// <summary>SQL expression: the hour (0 to 23) of <paramref name="timestamp"/> in UTC, as a double.</summary>
     string HourOfDay(string timestamp);
@@ -279,7 +284,7 @@ public interface ISqlDialect
     /// the values as they are. Names the backend gives the values start with <paramref name="name"/>, which no other
     /// call around the body uses.
     /// </summary>
-    string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body);
+    SqlFragment ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, SqlFragment> body);
 
     /// <summary>
     /// SQL expression: <paramref name="body"/>'s value, given <paramref name="value"/> (an expression of the row, which may
@@ -287,7 +292,7 @@ public interface ISqlDialect
     /// or repeated expression would grow exponentially (#206). No other call around the body uses the name. A column or
     /// a parameter is given to the body as it is.
     /// </summary>
-    string Let(string value, string name, Func<string, string> body);
+    SqlFragment Let(SqlFragment value, string name, Func<string, SqlFragment> body);
 
     /// <summary>
     /// SQL condition: whether the value at <paramref name="path"/> in <paramref name="column"/> is a JSON array with an
@@ -296,12 +301,12 @@ public interface ISqlDialect
     /// into it like an attribute's, as <see cref="JsonValue"/> and the other JSON functions take one. It may read other
     /// columns and parameters too.
     /// </summary>
-    string AnyElement(string column, string path, string element, string condition);
+    SqlFragment AnyElement(string column, string path, string element, SqlFragment condition);
 
     /// <summary>
     /// SQL condition: whether the value at <paramref name="path"/> in <paramref name="column"/> is a JSON array whose every
     /// element makes <paramref name="condition"/> true (an empty array does); false when it isn't an array. The condition
     /// reads the element as in <see cref="AnyElement"/>.
     /// </summary>
-    string EveryElement(string column, string path, string element, string condition);
+    SqlFragment EveryElement(string column, string path, string element, SqlFragment condition);
 }
