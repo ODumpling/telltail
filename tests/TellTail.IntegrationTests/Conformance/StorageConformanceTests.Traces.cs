@@ -185,24 +185,66 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Theory]
-    [InlineData("a{i} = {i}", "")]
-    [InlineData("a{i} in [0, 1, null]", "fast,slow")] // null matches the missing attributes
-    [InlineData("`http.route`=@Name", "")]
-    [InlineData("`http.route`!=@Name", "fast,slow")]
-    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string term, string expected)
+    [MemberData(nameof(TraceFiltersAtTheLimit))]
+    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string filter, string expected)
     {
-        // The trace list writes the filter twice in its SQL (#197): the issue's shapes, filled up to the length limit. The
-        // heaviest shapes (a=b, modulo chains) run on events only (Expressions_at_the_limits): twice over, ClickHouse
-        // takes longer than the query timeout to analyse them (#210).
-        var data = await Backend.DatasetAsync("trace-limit",
-            new[] { Span(TraceA, "0000000000000001", T0, 400) },
-            new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, route: "/health") });
+        // The issue's shapes (#197), filled up to the length limit, and the heaviest ones (#210): a=b, which reads both
+        // attributes as every type, and modulo chains, the most syntax tree per character. On ClickHouse, the test
+        // output (and a GitHub Actions job summary) reports the time each took on the server.
+        Assert.True(filter.Length <= TqlParser.MaxLength);
+        var data = await TraceLimitDatasetAsync();
         var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
 
-        var list = await ListTracesAsync(data, UpToTheLimit(i => term.Replace("{i}", i.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)));
+        var since = Backend is ClickHouseBackend ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+        var list = await ListTracesAsync(data, filter);
+        if (Backend is ClickHouseBackend)
+        {
+            await ClickHouseQueryLog.ReportTracesAsync(data, since, filter, Ct);
+        }
 
         Assert.Equal(expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).Order(), list.Traces.Select(t => t.TraceId).Order());
     }
+
+    public static TheoryData<string, string> TraceFiltersAtTheLimit() => new()
+    {
+        { UpToTheLimit(i => $"a{i} = {i}"), "" },
+        { UpToTheLimit(i => $"a{i} in [0, 1, null]"), "fast,slow" }, // null matches the missing attributes
+        { UpToTheLimit(_ => "`http.route`=@Name"), "" },
+        { UpToTheLimit(_ => "`http.route`!=@Name"), "fast,slow" },
+        { UpToTheLimit(_ => "a=b"), "slow" },
+        { ModuloChains, "fast" }, // every a % a % ... is 0
+    };
+
+    // a = b = 1 in the slow trace; a = 2 and b = 0 in the fast one.
+    private Task<Dataset> TraceLimitDatasetAsync() => Backend.DatasetAsync("trace-limit",
+        new[] { Span(TraceA, "0000000000000001", T0, 400) with { Attributes = Attributes(("http.route", "/orders"), ("a", 1), ("b", 1)) } },
+        new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2) with { Attributes = Attributes(("http.route", "/health"), ("a", 2), ("b", 0)) } });
+
+    // TEMPORARY (#210 measurements, removed before review): the trace list's server time on ClickHouse through the
+    // store, without the request's timeout.
+    [Theory]
+    [MemberData(nameof(TraceSearchTimes))]
+    public async Task Trace_search_time_on_ClickHouse(string filter)
+    {
+        if (Backend is not ClickHouseBackend)
+        {
+            return;
+        }
+
+        var data = await TraceLimitDatasetAsync();
+        var since = await ClickHouseQueryLog.NowAsync(data, Ct);
+        await data.Traces.ListTracesAsync(new TraceSearch { Filter = TqlParser.Parse(filter, TqlTarget.Spans) }, Ct);
+        await ClickHouseQueryLog.ReportTracesAsync(data, since, "store: " + filter, Ct);
+    }
+
+    public static TheoryData<string> TraceSearchTimes() => new()
+    {
+        UpToTheLimit(_ => "a=b"),
+        ModuloChains,
+        UpToTheLimit(_ => "a[*][?].b[*][?]=1"),
+        UpToTheLimit(i => $"a{i} = {i}"),
+        "@Status = 'Error' and `http.route` = '/orders'",
+    };
 
     [Fact]
     public async Task Trace_list_sorts_by_duration_and_honors_the_time_range_and_limit()

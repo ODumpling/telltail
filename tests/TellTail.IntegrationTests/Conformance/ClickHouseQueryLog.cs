@@ -41,13 +41,7 @@ internal static class ClickHouseQueryLog
     /// </summary>
     public static async Task ReportAsync(Dataset data, long since, string filter, CancellationToken cancellationToken)
     {
-        var terms = filter.Split(" or ");
-        var shape = terms[0].Length > 60 ? terms[0][..60] + "…" : terms[0];
-        if (terms.Length > 1)
-        {
-            shape += $" (or ×{terms.Length})";
-        }
-
+        var shape = Shape(filter);
         var line = await ReadAsync(data, since, "SELECT % FROM events WHERE %", cancellationToken);
         TestContext.Current.TestOutputHelper?.WriteLine($"ClickHouse: {shape}: {line}");
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
@@ -70,6 +64,24 @@ internal static class ClickHouseQueryLog
 
         // Also a file the CI job uploads as an artifact (job summaries can't be read through the API).
         AppendArtifact($"{shape}\t{filter.Length}\t{line}");
+    }
+
+    /// <summary>
+    /// Writes the server-side time of the trace searches run on <paramref name="data"/> since <paramref name="since"/>
+    /// (#210), as <see cref="ReportAsync"/> does for event searches, as a line under the filter's shape.
+    /// </summary>
+    public static async Task ReportTracesAsync(Dataset data, long since, string filter, CancellationToken cancellationToken)
+    {
+        var line = await ReadAsync(data, since, @"%AS is\_match%", cancellationToken);
+        Note($"ClickHouse trace search: {Shape(filter)} ({filter.Length} characters)", line);
+    }
+
+    // The filter's first or term (cut at 60 characters) and how many there are.
+    private static string Shape(string filter)
+    {
+        var terms = filter.Split(" or ");
+        var shape = terms[0].Length > 60 ? terms[0][..60] + "…" : terms[0];
+        return terms.Length > 1 ? shape + $" (or ×{terms.Length})" : shape;
     }
 
     /// <summary>
