@@ -963,6 +963,23 @@ public static class FilterCases
         { "Ns[2] = 'n'", ["a8"] },
         { "Ns[?] = 1733425000000000000", ["a8"] },
         { "Ns[1] = -1733425000000000000", ["a8"] },
+
+        // Whole numbers of 2^64 to 1e21 in size, nested and read in each way: never as text (ClickHouse 26.x reads the digits
+        // it writes them as as a string, #327).
+        { "Big[0] = 1e20", ["a8"] },
+        { "Big[2].a = 1e20", ["a8"] },
+        { "Big[3][0] = -1e19", ["a8"] },
+        { "Obj.c[0] = 1e20", ["a8"] },
+        { "Tri[?] = 2e20", ["a8"] },
+        { "Tri[*] != 0", ["a8"] },
+        { "typeof(Obj.a) = 'number'", ["a8"] },
+        { "typeof(Big[0]) = 'number'", ["a8"] },
+        { "typeof(Neg[1]) = 'number'", ["a8"] },
+        { "Obj.a = '100000000000000000000'", [] },
+        { "Big[?] = '100000000000000000000'", [] },
+        { "Obj.a like '1%' or Big[0] ci_contains '0'", [] },
+        { "Obj.a > 9e19 and Obj.a < 2e20", ["a8"] },
+        { "length(Obj.a) = null", ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"] },
     };
 
     /// <summary>

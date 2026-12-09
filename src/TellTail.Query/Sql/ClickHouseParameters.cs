@@ -7,8 +7,8 @@ namespace TellTail.Query.Sql;
 /// The .NET driver sends each parameter as a field of its own (<c>param_name=value</c> in the request URL), next to a few
 /// fields of its own and the query's settings, and ClickHouse 26.1 and later refuse a request of more than
 /// <see cref="MaxFields"/> (<c>http_max_fields</c>, a server setting read before the query's own: "HTML Form
-/// Exception: Too many form fields"). A filter of 1,000 different values or more (four <c>in</c> lists of 250 numbers,
-/// fifty signals of their own values) would reach that (#327).
+/// Exception: Too many form fields"). A filter of about 1,000 different values or more (four <c>in</c> lists of 250
+/// numbers, fifty signals of their own values) would reach that (#327).
 /// </summary>
 /// <remarks>
 /// Past the limit, <see cref="Pack"/> sends the values the SQL reads least in arrays, one array parameter per few
@@ -21,14 +21,14 @@ namespace TellTail.Query.Sql;
 public static partial class ClickHouseParameters
 {
     /// <summary>
-    /// Most fields of a request ClickHouse 26.1 and later take: 1,000 or more are refused (measured on 26.9 and 26.11,
-    /// <c>ClickHouseFieldLimitTests</c>). Earlier releases take far more.
+    /// Most fields of a request ClickHouse 26.1 and later take: 1,001 or more are refused (measured on 26.9 and 26.11 by
+    /// the conformance test <c>The_field_limit_is_past_what_the_store_sends</c>; 25.8 takes 4,000 and more).
     /// </summary>
-    public const int MaxFields = 999;
+    public const int MaxFields = 1000;
 
     /// <summary>
     /// Fields the driver may send besides parameters and settings: compression, format, database, query id, JSON mode,
-    /// session, execution time and a role, rounded up.
+    /// session, execution time and a role (6 as the store sends a read), rounded up.
     /// </summary>
     public const int DriverFields = 10;
 

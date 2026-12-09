@@ -170,7 +170,7 @@ public sealed class ClickHouseDialect : ISqlDialect
     // Each of these reads the value's raw text once (ReadOnce), and tests it as r.
     public string JsonValue(string column, string path, SqlType type) => ReadOnce(column, path, r => type switch
     {
-        SqlType.String => $"if(JSONType({r}) = 'String', JSONExtractString({r}), NULL)",
+        SqlType.String => $"if(JSONType({r}) = 'String' AND startsWith({r}, '\"'), JSONExtractString({r}), NULL)",
         SqlType.Number => $"multiIf(JSONType({r}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({r}), {Overflowed(r)}, toFloat64OrNull({r}), NULL)",
         SqlType.Boolean => $"if(JSONType({r}) = 'Bool', JSONExtractBool({r}) = 1, NULL)",
         _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
@@ -245,8 +245,9 @@ public sealed class ClickHouseDialect : ISqlDialect
         + $"JSONType({r}) = 'Null', NULL, JSONType({r}) = 'Int64', toString(JSONExtractInt({r})), {r})");
 
     // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that no 64-bit integer holds: JSONType reads
-    // them as 'Null' up to ClickHouse 25.x, and as a type of its own from 26.x (#327), so they are told by their digits and
-    // by not being one of its 64-bit integers. Missing values and JSON null are never digits.
+    // them as 'Null' up to ClickHouse 25.x, and as 'String' from 26.x (#327), so they are told by their digits and by
+    // not being one of its 64-bit integers (JsonValue reads a string only from text that starts with a quote). Missing
+    // values and JSON null are never digits.
     private static string Overflowed(string raw) => $"JSONType({raw}) NOT IN ('Int64', 'UInt64') AND match({raw}, '^-?[0-9]+$')";
 
     // Millisecond intervals are counted from the Unix epoch.
@@ -417,13 +418,15 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // JSONExtractRaw (and JSONExtractArrayRaw) re-serialize what they return, and write a whole double from 2^64 to
     // 1e21 in size as plain digits (1e20 → 100000000000000000000; below -2^63, from -1e21), which their JSON parser
-    // can't read back: an object or array holding one reads as nothing, so a path through it finds nothing (#218).
-    // Such a number in an object or array gets a fraction (100000000000000000000.0), which reads as the same double;
-    // strings (from a quote to the next unescaped quote, as ClickHouse writes them) and every other number are kept.
-    // Only an object or array that JSONType can't read ('Null') is split up: exactly those holding such a number, as
-    // ClickHouse wrote them valid otherwise. A bare number is left as it is, for Overflowed.
+    // doesn't read back as that number: up to ClickHouse 25.x an object or array holding one reads as nothing, so a path
+    // through it finds nothing (#218); from 26.x it reads, but the number reads as a string ("100000000000000000000"
+    // once extracted again, #327). Such a number in an object or array gets a fraction (100000000000000000000.0), which
+    // reads as the same double on both; strings (from a quote to the next unescaped quote, as ClickHouse writes them) and
+    // every other number are kept. Only an object or array with 19 digits in a row is split up: every one holding such
+    // a number, and few others (digits in a string, a 64-bit integer of 19 or 20 digits), which come out as they went in.
+    // A bare number is left as it is, for Overflowed.
     private static string Repair(string json) =>
-        $$"""if(JSONType({{json}}) = 'Null' AND match({{json}}, '^[\\[{]'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
+        $$"""if(match({{json}}, '^[\\[{]') AND match({{json}}, '[0-9]{19}'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
 
     // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
     // functions take an index as a 32-bit int (no array has that many elements).

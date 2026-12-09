@@ -6,7 +6,7 @@ namespace TellTail.Query.Tests;
 public sealed class ClickHouseTranslatorTests
 {
     // Each step's JSON with a fraction on the whole doubles ClickHouse writes as digits it can't read back (#218).
-    internal const string Repair = """if(JSONType(tql_x) = 'Null' AND match(tql_x, '^[\\[{]'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND """
+    internal const string Repair = """if(match(tql_x, '^[\\[{]') AND match(tql_x, '[0-9]{19}'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND """
         + """isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), """
         + """extractAll(tql_x, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), tql_x)""";
     internal const string Raw = "arrayFold((acc, k) -> arrayMap(tql_x -> " + Repair + ", [if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
@@ -26,11 +26,11 @@ public sealed class ClickHouseTranslatorTests
         + $"toInt128OrNull(tupleElement(t, 1)), NULL)), [{Walk}])[1]";
     private const string IndexExact = "arrayMap(t -> (tupleElement(t, 1), if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1], tupleElement(t, 2)[2]))) "
         + $"IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL)), [{Walk}])[1]";
-    private const string Str = "arrayMap(tql_r -> if(JSONType(tql_r) = 'String', JSONExtractString(tql_r), NULL), [" + Raw + "])[1]";
+    private const string Str = "arrayMap(tql_r -> if(JSONType(tql_r) = 'String' AND startsWith(tql_r, '\"'), JSONExtractString(tql_r), NULL), [" + Raw + "])[1]";
     private const string Bool = "arrayMap(tql_r -> if(JSONType(tql_r) = 'Bool', JSONExtractBool(tql_r) = 1, NULL), [" + Raw + "])[1]";
 
     // A value read once for a whole comparison (ReadEach), as v: the raw text, or tupleElement(v, 1) of an exact read.
-    private static string StrOf(string v) => $"if(JSONType({v}) = 'String', JSONExtractString({v}), NULL)";
+    private static string StrOf(string v) => $"if(JSONType({v}) = 'String' AND startsWith({v}, '\"'), JSONExtractString({v}), NULL)";
     private static string NumOf(string v) =>
         $"multiIf(JSONType({v}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({v}), JSONType({v}) NOT IN ('Int64', 'UInt64') AND match({v}, '^-?[0-9]+$'), toFloat64OrNull({v}), NULL)";
     private static string BoolOf(string v) => $"if(JSONType({v}) = 'Bool', JSONExtractBool({v}) = 1, NULL)";
@@ -191,7 +191,7 @@ public sealed class ClickHouseTranslatorTests
 
     /// <summary>
     /// A value that recurs is bound once, its placeholder placed at each use: current ClickHouse releases (measured on
-    /// 26.11) refuse a request with 1000 query parameters or more, and a=b up to the length limit had 1170 (#210).
+    /// 26.11) refuse a request of more than 1000 query parameters, and a=b up to the length limit had 1170 (#210).
     /// Values of different types stay apart.
     /// </summary>
     [Fact]

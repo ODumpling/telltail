@@ -16,7 +16,7 @@ using static TellTail.IntegrationTests.FilterCases;
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// Filters of many different values: ClickHouse 26.1 and later refuse a request of 1,000 fields or more, and each bound
+/// Filters of many different values: ClickHouse 26.1 and later refuse a request of more than 1,000 fields, and each bound
 /// value is one, so past that the store packs values into arrays (<see cref="ClickHouseParameters"/>, #327). Every store
 /// runs these alike.
 /// </summary>
@@ -216,7 +216,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>
     /// Where the server refuses a request for its fields (#327): measured with the driver as the store uses it, reported
-    /// per release (ClickHouse 26.1 and later refuse 1,000 or more, earlier ones far more), and never within what the
+    /// per release (ClickHouse 26.1 and later refuse more than 1,000, earlier ones far more), and never within what the
     /// store sends (<see cref="ClickHouseParameters.MaxFields"/>, of which the driver's own fields take at most
     /// <see cref="ClickHouseParameters.DriverFields"/>).
     /// </summary>
