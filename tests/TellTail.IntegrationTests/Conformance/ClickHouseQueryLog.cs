@@ -72,7 +72,7 @@ internal static class ClickHouseQueryLog
     /// </summary>
     public static async Task ReportTracesAsync(Dataset data, long since, string filter, CancellationToken cancellationToken)
     {
-        var line = await ReadAsync(data, since, @"%AS is\_match%", cancellationToken);
+        var line = await ReadAsync(data, since, @"%SELECT trace\_id,%AS trace\_start%", cancellationToken);
         Note($"ClickHouse trace search: {Shape(filter)} ({filter.Length} characters)", line);
     }
 
