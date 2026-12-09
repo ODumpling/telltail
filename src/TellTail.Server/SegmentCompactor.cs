@@ -9,7 +9,8 @@ namespace TellTail.Server;
 /// <summary>
 /// Merges small segments (<see cref="DuckDbEventStore.CompactAsync"/>) at startup and every
 /// <see cref="CompactionOptions.Interval"/>, dropping rows the saved retention policy has expired. Leader-only like the
-/// other singleton jobs. Pauses (the store refuses rewrites) while an event migration copies segments.
+/// other singleton jobs. Pauses (the store refuses rewrites) while an event migration copies segments. Each pass also
+/// rewrites a few profile segments written before frame ids (<see cref="DuckDbEventStore.UpgradeProfileSegmentsAsync"/>).
 /// </summary>
 public sealed partial class SegmentCompactor(
     DuckDbEventStore store, IServiceScopeFactory scopes, ILeaderElection leadership, IOptions<StorageOptions> options, TimeProvider time,
@@ -27,8 +28,8 @@ public sealed partial class SegmentCompactor(
         }
 
         var compaction = options.Value.Compaction;
-        var result = await store.CompactAsync(
-            RetentionRunner.ToPolicy(settings), time.GetUtcNow(), compaction.MaxRows, compaction.MaxProfileStackBytes, cancellationToken);
+        var policy = RetentionRunner.ToPolicy(settings);
+        var result = await store.CompactAsync(policy, time.GetUtcNow(), compaction.MaxRows, compaction.MaxProfileStackBytes, cancellationToken);
         foreach (var unreadable in result.Unreadable)
         {
             LogUnreadable(unreadable.Path, unreadable.Error);
@@ -39,7 +40,34 @@ public sealed partial class SegmentCompactor(
             LogCompacted(result.SegmentsMerged, result.SegmentsWritten, result.BytesBefore, result.BytesAfter, result.RowsDropped);
         }
 
+        if (!result.Paused)
+        {
+            await UpgradeProfileSegmentsAsync(policy, cancellationToken);
+        }
+
         return result;
+    }
+
+    /// <summary>How many profile segments of an older format a pass rewrites with frame ids, at most.</summary>
+    public const int ProfileUpgradesPerPass = 4;
+
+    /// <summary>
+    /// Profile segments written before frame ids (#303): a few rewritten with them per pass, so the old ones compaction
+    /// leaves alone (big enough already) are read at the new cost too, without one pass holding the store for long. Each
+    /// is rewritten whole, as a merge of it alone would be.
+    /// </summary>
+    private async Task UpgradeProfileSegmentsAsync(RetentionPolicy policy, CancellationToken cancellationToken)
+    {
+        var upgrade = await store.UpgradeProfileSegmentsAsync(policy, time.GetUtcNow(), ProfileUpgradesPerPass, cancellationToken);
+        foreach (var unreadable in upgrade.Unreadable)
+        {
+            LogUnreadable(unreadable.Path, unreadable.Error);
+        }
+
+        if (upgrade.Upgraded > 0)
+        {
+            LogUpgraded(upgrade.Upgraded, upgrade.BytesBefore, upgrade.BytesAfter, upgrade.Remaining);
+        }
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
@@ -66,6 +94,9 @@ public sealed partial class SegmentCompactor(
 
     [LoggerMessage(LogLevel.Information, "Compacted {Merged} segments into {Written} ({BytesBefore} → {BytesAfter} bytes, {Dropped} expired rows dropped)")]
     private partial void LogCompacted(int merged, int written, long bytesBefore, long bytesAfter, long dropped);
+
+    [LoggerMessage(LogLevel.Information, "Rewrote {Upgraded} profile segments with frame ids ({BytesBefore} → {BytesAfter} bytes, frames files included); {Remaining} still to do")]
+    private partial void LogUpgraded(int upgraded, long bytesBefore, long bytesAfter, int remaining);
 
     [LoggerMessage(LogLevel.Warning, "Compaction left profile segment {Path} as it is: {Error}")]
     private partial void LogUnreadable(string path, string error);

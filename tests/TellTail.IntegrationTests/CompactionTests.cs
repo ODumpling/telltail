@@ -681,6 +681,25 @@ public sealed class SegmentCompactorTests
         Assert.Equal(20, (await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Count);
     }
 
+    // #303: a pass also rewrites, with frame ids, a profile segment written before them that compaction leaves alone (alone in
+    // its day here).
+    [Fact]
+    public async Task A_pass_rewrites_a_profile_segment_from_before_frame_ids()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string>());
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var older = await CompactionTests.SealProfiles(store, new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero), 3);
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+
+        var result = await server.Services.GetRequiredService<TellTail.Server.SegmentCompactor>().RunAsync(Ct);
+
+        Assert.Equal(0, result.SegmentsMerged);
+        var segment = Assert.Single(await store.ListProfileSegmentsAsync(Ct));
+        Assert.Equal((SegmentInfo.FrameIdsFormat, older.Rows), (segment.Format, segment.Rows));
+        Assert.NotNull(segment.Frames);
+    }
+
     // The server passes Storage:Compaction:MaxProfileStackBytes through: at 0 a pass merges no profile segments.
     [Fact]
     public async Task The_configured_stack_byte_limit_reaches_the_server_pass()

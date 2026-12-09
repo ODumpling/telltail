@@ -498,6 +498,55 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
     }
 
+    // #303: profile segments written before frame ids that compaction leaves alone are rewritten with them, a few per call, newest
+    // first, with what retention expired dropped; archived ones stay as they are, a failed rewrite doesn't stop the others, and
+    // nothing is rewritten while rewrites aren't allowed (an event migration).
+    [Fact]
+    public async Task Profile_segments_from_before_frame_ids_are_rewritten_with_them_a_few_at_a_time()
+    {
+        var archive = new FakeSegmentArchive();
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.UseArchive(archive, "p/", ArchiveOptions.DefaultCacheBytes);
+        store.WriteFormat = SegmentInfo.FrameIdsFormat - 1;
+        var archived = (await SealAsync(store, Sample(Now.AddDays(-20), 1, "main;archived")))!;
+        Assert.Equal(1, (await store.ArchiveAsync(Now.AddDays(-10), RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+        var oldest = (await SealAsync(store, Sample(Now.AddDays(-5), 2, "main;oldest"), Sample(Now.AddDays(-4), 3, "main;expiring")))!;
+        var next = (await SealAsync(store, Sample(Now.AddDays(-3), 4, "main;next")))!;
+        var broken = (await SealAsync(store, Sample(Now.AddDays(-2), 5, "main;broken")))!;
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        var current = (await SealAsync(store, Sample(Now.AddDays(-1), 6, "main;current")))!;
+        var before = await StacksAsync(store);
+        var saved = Local(broken.Path) + ".saved";
+        File.Move(Local(broken.Path), saved);
+
+        store.RewritesAllowed = () => false;
+        var paused = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 10, Ct);
+        Assert.Equal((0, 3, true), (paused.Upgraded, paused.Remaining, paused.Paused));
+        store.RewritesAllowed = () => true;
+
+        // The newest first, one this time: the broken one is reported, and doesn't count.
+        var first = await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 1, Ct);
+        Assert.Equal((1, 2, false), (first.Upgraded, first.Remaining, first.Paused));
+        Assert.Equal(broken.Path, Assert.Single(first.Unreadable).Path);
+        Assert.DoesNotContain(next.Id, (await store.ListProfileSegmentsAsync(Ct)).Select(s => s.Id));
+        Assert.True(first.BytesAfter > 0);
+
+        // Then the rest, with the rows the policy has expired dropped (the segment's oldest), once its file is back.
+        File.Move(saved, Local(broken.Path));
+        var rest = await store.UpgradeProfileSegmentsAsync(new RetentionPolicy(null, null) { Profiles = TimeSpan.FromDays(4.5) }, Now, 10, Ct);
+        Assert.Equal((2, 0, 1L), (rest.Upgraded, rest.Remaining, rest.RowsDropped));
+        Assert.Empty(rest.Unreadable);
+
+        var segments = await store.ListProfileSegmentsAsync(Ct);
+        Assert.Equal(5, segments.Count);
+        Assert.Equal(archived.Id, Assert.Single(segments, s => s.Format < SegmentInfo.FrameIdsFormat).Id);
+        Assert.Contains(current.Id, segments.Select(s => s.Id));
+        Assert.All(segments.Where(s => s.ArchiveKey is null), s => Assert.True(File.Exists(Local(s.Frames!))));
+        Assert.DoesNotContain(oldest.Id, segments.Select(s => s.Id));
+        Assert.Equal(before.Where(s => s != "main;oldest 2"), await StacksAsync(store));
+        Assert.Equal(0, (await store.UpgradeProfileSegmentsAsync(RetentionPolicy.KeepForever, Now, 10, Ct)).Remaining);
+    }
+
     // #303: a profile segment's row groups are cut so that none holds more than about MaxRowGroupIdBytes of frame ids, sized by
     // the densest part of the file (here one service's deep stacks, sorted together), and only when the segment needs it. With
     // more distinct frames than a dictionary takes, ids are 8 bytes; with fewer, a few bits each, so the same rows fit one group.
