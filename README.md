@@ -21,7 +21,7 @@ Needs Docker. There is no published image yet, so build it:
 ```sh
 git clone https://github.com/ODumpling/telltail.git
 cd telltail
-docker build -t telltail .
+docker build --pull -t telltail .
 docker run -d --name telltail -p 5341:80 -p 4317:4317 -v telltail:/data telltail
 ```
 
