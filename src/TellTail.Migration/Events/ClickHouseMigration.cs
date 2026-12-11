@@ -548,7 +548,7 @@ public sealed class ClickHouseMigration : IDisposable
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("fixes", await AttributeFixesAsync(signal, staging, cancellationToken));
         var columns = signal.Columns.Replace(
-            "attributes", "if(isValidJSON(attributes), attributes, {fixes:Map(String, String)}[" + signal.FixKey + "]) AS attributes", StringComparison.Ordinal);
+            "attributes", $"if({AttributesToFix}, {{fixes:Map(String, String)}}[{signal.FixKey}], attributes) AS attributes", StringComparison.Ordinal);
         var move =
             $"""
             INSERT INTO {signal.Table} ({signal.Columns})
@@ -602,8 +602,16 @@ public sealed class ClickHouseMigration : IDisposable
         }
     }
 
+    // Attributes the ClickHouse store writes differently on ingest (AttributesJson): those holding an integer beyond 64
+    // bits or a number beyond the double range. Up to 25.x ClickHouse's JSON functions can't parse them; from 26.x they
+    // can, reading such an integer as a string, so they are also told by a number of that many digits or a 3-digit
+    // exponent (#327). The few others that match (a UInt64 of 20 digits, 1e100, such text in a string) are written as
+    // ingest writes them too.
+    private const string AttributesToFix =
+        @"(NOT isValidJSON(attributes) OR match(attributes, '[:,\\[]\\s*(?:-[0-9]{19}|[0-9]{20}|-?[0-9][0-9.]*[eE]\\+?[0-9]{3})'))";
+
     /// <summary>
-    /// Attributes ClickHouse's JSON functions can't parse (an integer beyond 64 bits, a number beyond the double range),
+    /// Attributes holding a number ClickHouse's JSON functions don't read as one (<see cref="AttributesToFix"/>),
     /// rewritten as the ClickHouse store writes them on ingest, keyed by row. Usually none.
     /// </summary>
     private async Task<Dictionary<string, string>> AttributeFixesAsync(Signal signal, string staging, CancellationToken cancellationToken)
@@ -615,7 +623,7 @@ public sealed class ClickHouseMigration : IDisposable
         }
 
         using var reader = await _client.ExecuteReaderAsync(
-            $"SELECT {signal.FixKey}, attributes FROM {staging} WHERE NOT isValidJSON(attributes)", null, null, cancellationToken);
+            $"SELECT {signal.FixKey}, attributes FROM {staging} WHERE {AttributesToFix}", null, null, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             var attributes = reader.GetString(1);
