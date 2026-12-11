@@ -217,18 +217,20 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     {
         var server = fixture.Server(out _);
         var store = server.Services.GetRequiredService<ClickHouseEventStore>();
-        var now = DateTimeOffset.Parse("2026-12-10T12:00:00Z", CultureInfo.InvariantCulture);
+        // A month ahead, at noon: the TTL this retention sets runs on the server's clock, so a row that is "7 days and an
+        // hour old" here must not be past it in real time, or a TTL merge removes it before the counts below.
+        var now = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(30).AddHours(12), TimeSpan.Zero);
         await store.AppendAsync([Event(now.AddDays(-9)), Event(now.AddDays(-8)), Event(now.AddDays(-8)), Event(now.AddDays(-7).AddHours(-1)), Event(now)], Ct);
         await store.AppendAsync([Span(now.AddDays(-3), "0000000000000001"), Span(now.AddDays(-2), "0000000000000002"), Span(now, "0000000000000003")], Ct);
 
         var result = await store.ApplyRetentionAsync(new RetentionPolicy(TimeSpan.FromDays(7), null), now, Ct);
 
-        // 12-01 and 12-02 go; 12-03 holds 11:00 (expired) but the day reaches past the 12:00 cutoff, so it stays.
+        // The days 9 and 8 days back go; 7 days back holds 11:00 (expired) but the day reaches past the 12:00 cutoff, so it stays.
         Assert.Equal((now.AddDays(-7), 2, 3L, (DateTimeOffset?)null), (result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.SpansCutoff));
         Assert.Equal(2, (await store.SearchAsync(new EventSearch(), Ct)).Count);
         Assert.Equal(3, (await store.GetTraceAsync(TraceId, cancellationToken: Ct)).Count);
 
-        // Spans go by their own cutoff: the day of 12-07 only.
+        // Spans go by their own cutoff: the day 3 days back only.
         result = await store.ApplyRetentionAsync(new RetentionPolicy(null, TimeSpan.FromDays(2)), now, Ct);
         Assert.Equal(((DateTimeOffset?)null, 1, 1L, now.AddDays(-2)), (result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.SpansCutoff));
         Assert.Equal((0L, 1L), (result.EventsDeleted, result.SpansDeleted));
