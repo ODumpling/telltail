@@ -17,11 +17,12 @@ Every method serves the UI, the API and HTTP ingest on one port (`5341` unless y
 There is no published image yet; build it from the repository root:
 
 ```sh
-docker build -t telltail .
+docker build --pull -t telltail .
 docker run -d --name telltail --restart unless-stopped \
   -p 5341:80 -p 4317:4317 -v telltail:/data telltail
 ```
 
+- Build with `--pull` so the image gets the current .NET runtime patches, not a cached base image. To upgrade, rebuild it with `--pull` and run it under a new tag (for example `telltail:2026-12-11`): a cluster that pulls `IfNotPresent` (the Helm default) keeps an image it already has under the same tag.
 - The container listens on port 80 (`ASPNETCORE_HTTP_PORTS=80`) and stores everything under `/data` (`Storage__DataPath=/data`). Keep `/data` on a volume.
 - It runs as a non-root user (uid 1654). A bind-mounted host folder must be writable by that user.
 - Configure it with environment variables (`-e Name=value`); see [Configuration](/reference/configuration).

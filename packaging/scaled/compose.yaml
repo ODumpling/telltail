@@ -9,6 +9,8 @@ services:
   telltail:
     build:
       context: ../..
+      # Always fetch the current base images, so a rebuild picks up .NET runtime patches.
+      pull: true
     image: ${TELLTAIL_IMAGE:-telltail:local}
     deploy:
       replicas: ${TELLTAIL_NODES:-3}

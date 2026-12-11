@@ -10,7 +10,7 @@ with a personal [access token](/operations/security#access-tokens) (or an API ke
 - **Single file** (no .NET needed): each [release](https://github.com/ODumpling/telltail/releases) has
   `telltail-cli-<version>-<rid>` for `linux-x64`, `linux-arm64`, `osx-arm64` (`.tar.gz`) and `win-x64` (`.zip`). Extract it
   and put `telltail` (`telltail.exe`) on your `PATH`.
-- **.NET tool** (needs the .NET 10 runtime): download `TellTail.Cli.<version>.nupkg` from the release into a folder, then
+- **.NET tool** (needs the .NET Runtime 10.0.16 or later): download `TellTail.Cli.<version>.nupkg` from the release into a folder, then
   `dotnet tool install --global TellTail.Cli --add-source <folder>`.
 
 `telltail --help` lists the commands; `telltail <command> --help` shows a command's options.

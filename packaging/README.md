@@ -114,7 +114,7 @@ Each node needs `Cluster__Enabled=true`, `Cluster__Redis=<host:port>`, `Storage_
 
 ## Kubernetes (Helm)
 
-[`helm/telltail`](helm/telltail) runs either mode. Build the image and push it where the cluster can pull it (`docker build -t <registry>/telltail:<tag> .`), then:
+[`helm/telltail`](helm/telltail) runs either mode. Build the image and push it where the cluster can pull it (`docker build --pull -t <registry>/telltail:<tag> .`; use a new tag for each build, as the chart pulls `IfNotPresent`), then:
 
 ```sh
 # Single node: embedded store on a persistent volume.

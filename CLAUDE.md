@@ -34,7 +34,7 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 - Bench (outside `dotnet test`): `dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job short`; see `bench/BASELINE.md`
 - Docs site: `pnpm -C docs-site dev` · `pnpm -C docs-site build && pnpm -C docs-site check-links`
 - Service packages: `packaging/publish.sh <linux-x64|linux-arm64|win-x64>` (agent: `packaging/publish-agent.sh <rid>`; CLI: `packaging/publish-cli.sh <rid>`, also `osx-arm64`; .NET tool: `dotnet pack src/TellTail.Cli -c Release -o artifacts`)
-- Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail`
+- Docker: `docker build --pull -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail`
 - New metadata migration (both providers; `PostgresMetadataTests` fails if either is missing): `for p in Sqlite Postgres; do dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context ${p}MetadataDbContext --output-dir Migrations/$p; done`
 - A migration that moves, renames, splits or rewrites existing data (or whose new columns need values other than the model's defaults): set `MetadataBackup.RestorableFrom` to it, or older backups restore with data lost.
 

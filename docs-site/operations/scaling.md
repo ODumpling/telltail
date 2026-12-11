@@ -58,7 +58,7 @@ POSTGRES_PASSWORD=... CLICKHOUSE_PASSWORD=... docker compose -f packaging/scaled
 
 ## Kubernetes (Helm)
 
-The chart runs either mode. Each release publishes it to `oci://ghcr.io/odumpling/charts/telltail` and attaches the `.tgz` to the GitHub release; `packaging/helm/telltail` in the repository is the same chart. (Releasing from a fork: GitHub creates the `charts/telltail` package private, so make it public once in the package's settings, or install from the attached `.tgz`.) Build the image and push it where the cluster can pull it (`docker build -t <registry>/telltail:<tag> .`), then:
+The chart runs either mode. Each release publishes it to `oci://ghcr.io/odumpling/charts/telltail` and attaches the `.tgz` to the GitHub release; `packaging/helm/telltail` in the repository is the same chart. (Releasing from a fork: GitHub creates the `charts/telltail` package private, so make it public once in the package's settings, or install from the attached `.tgz`.) Build the image and push it where the cluster can pull it (`docker build --pull -t <registry>/telltail:<tag> .`; use a new tag for each build, as the chart pulls `IfNotPresent`), then:
 
 ```sh
 # Single node: embedded store on a persistent volume.

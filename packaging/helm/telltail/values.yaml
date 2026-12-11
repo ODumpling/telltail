@@ -20,7 +20,7 @@ podDisruptionBudget:
   maxUnavailable: 1
 
 image:
-  # Build it from the repository root (`docker build -t <registry>/telltail:<tag> .`) and push it where the cluster can pull.
+  # Build it from the repository root (`docker build --pull -t <registry>/telltail:<tag> .`, a new tag for each build) and push it where the cluster can pull.
   repository: telltail
   # Defaults to the chart's appVersion.
   tag: ""

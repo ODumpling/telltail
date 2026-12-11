@@ -2,7 +2,7 @@
 
 # The log shipping agent. Settings come from environment variables (Agent__Server__Url, Agent__Inputs__0__Type, ...)
 # or a mounted file (--config); buffer and checkpoints in the /data volume.
-#   docker build -f Dockerfile.agent -t telltail-agent .
+#   docker build --pull -f Dockerfile.agent -t telltail-agent .
 #   docker run -v telltail-agent:/data -v /var/log:/host/var/log:ro \
 #     -e Agent__Server__Url=http://telltail:5341 -e Agent__Server__ApiKey=... \
 #     -e Agent__Inputs__0__Type=file -e Agent__Inputs__0__Paths__0='/host/var/log/*.log' telltail-agent

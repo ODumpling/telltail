@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Embedded mode: one process, all data under the /data volume.
-#   docker build -t telltail .
+#   docker build --pull -t telltail .
 #   docker run -p 5341:80 -p 4317:4317 -v telltail:/data telltail   (4317 = OTLP/gRPC)
 
 # 1. Web: build the SPA into the server's wwwroot. Its output is the same for every architecture, so it builds on the
