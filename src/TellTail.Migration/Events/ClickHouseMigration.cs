@@ -643,9 +643,9 @@ public sealed class ClickHouseMigration : IDisposable
     /// round the largest double's own text past it (25.8). A number that rounds to the largest double counts too; ingest
     /// writes it as the largest double either way.
     /// </summary>
-    private const string BeyondDouble =
+    internal const string BeyondDouble =
         @"arrayMap(tql_p -> arrayMap(tql_d -> replaceRegexpOne(replaceRegexpOne(tql_d, '^0+', ''), '0+$', '') != '' " +
-        @"AND arrayMap(tql_e -> tql_e > 308 OR (tql_e = 308 AND replaceRegexpOne(replaceRegexpOne(tql_d, '^0+', ''), '0+$', '') > '" + LargestDoubleDigits + "')), " +
+        @"AND arrayMap(tql_e -> tql_e > 308 OR (tql_e = 308 AND replaceRegexpOne(replaceRegexpOne(tql_d, '^0+', ''), '0+$', '') > '" + LargestDoubleDigits + "'), " +
         @"[toInt64(length(splitByChar('.', tql_p[1])[1])) - 1 - (toInt64(length(tql_d)) - toInt64(length(replaceRegexpOne(tql_d, '^0+', '')))) " +
         @"+ toInt64OrZero(replaceOne(tql_p[2], '+', ''))])[1], [replaceOne(tql_p[1], '.', '')])[1], " +
         @"[splitByRegexp('[eE]', if(startsWith(tql_n, '-'), substring(tql_n, 2), tql_n))])[1]";
