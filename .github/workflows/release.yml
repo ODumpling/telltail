@@ -10,6 +10,7 @@ on:
     paths:
       - packaging/**
       - .github/workflows/release.yml
+      - global.json
       - src/TellTail.Server/Program.cs
       - src/TellTail.Server/TellTail.Server.csproj
       - src/TellTail.Agent/Program.cs
