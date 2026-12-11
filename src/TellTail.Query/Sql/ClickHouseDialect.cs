@@ -178,11 +178,13 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // The member's name itself: the JSON functions take a key as an argument and find the first member of that name, as
     // JSONExtractRaw does in a path's walk (Raw). A string has nothing for Repair to change, and a column that isn't an
-    // object (or that the parser can't read) has no member ('Null'), where the walk finds nothing ('').
+    // object (or that the parser can't read) has no member ('Null'), where the walk finds nothing (''). As in JsonValue,
+    // a string is read only from text that starts with a quote: ClickHouse 26.x calls a whole number too large for 64 bits
+    // a string (#327).
     public string JsonMember(string key) => key;
 
     public string JsonMemberString(string column, string member) =>
-        $"if(JSONType({column}, {member}) = 'String', JSONExtractString({column}, {member}), NULL)";
+        $"if(JSONType({column}, {member}) = 'String' AND startsWith(JSONExtractRaw({column}, {member}), '\"'), JSONExtractString({column}, {member}), NULL)";
 
     // expression of the raw text at path in column, walked once (a filter at the length limit repeats paths hundreds of
     // times) as tql_r; a value ReadEach read is walked already.

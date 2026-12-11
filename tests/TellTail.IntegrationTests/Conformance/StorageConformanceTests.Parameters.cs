@@ -9,6 +9,7 @@ using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Events;
+using TellTail.Core.Traces;
 using TellTail.Data.Signals;
 using TellTail.Query;
 using TellTail.Query.Sql;
@@ -205,6 +206,49 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
 
         Assert.Empty(differ);
+    }
+
+    /// <summary>
+    /// A heavy trace search that asks for the old analyzer finds with all its values packed what it finds sent one by
+    /// one, and still runs on the old analyzer where the server has it (25.8): packed values read the same there too (#327).
+    /// </summary>
+    [Fact]
+    public async Task A_trace_search_on_the_old_analyzer_with_its_values_packed_finds_what_it_does_alone()
+    {
+        var data = await TraceLimitDatasetAsync();
+        if (data.Traces is not ClickHouseEventStore clickHouse)
+        {
+            Assert.Skip("ClickHouse only: the other stores take any number of values.");
+            return;
+        }
+
+        var filter = UpToTheLimit(i => $"a = {i}");
+        Assert.Equal((true, true), TraceFilterWeight(filter));
+        var search = new TraceSearch { Filter = TqlParser.Parse(filter, TqlTarget.Spans) };
+        var alone = await data.Traces.ListTracesAsync(search, Ct);
+
+        var sent = new List<(string Id, IReadOnlyDictionary<string, object> Settings)>();
+        clickHouse.TraceSearchSent = (id, settings) =>
+        {
+            lock (sent)
+            {
+                sent.Add((id, settings));
+            }
+        };
+        IReadOnlyList<TraceSummary> packed;
+        try
+        {
+            packed = await PackedAsync(() => data.Traces.ListTracesAsync(search, Ct));
+        }
+        finally
+        {
+            clickHouse.TraceSearchSent = null;
+        }
+
+        Assert.Equal(new[] { TraceA, TraceB }.Order(), packed.Select(t => t.TraceId).Order());
+        Assert.Equal(JsonSerializer.Serialize(alone), JsonSerializer.Serialize(packed));
+        await AssertTraceSearchSentAsync(data, filter, sent);
+        Assert.Contains("{" + ClickHouseParameters.ArrayPrefix, await ClickHouseQueryLog.QueryTextAsync(data, sent[^1].Id, Ct));
     }
 
     // What read returns with the store packing every value it can (ClickHouseEventStore.PackAllParameters), in a flow

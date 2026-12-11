@@ -389,8 +389,10 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
 
     /// <summary>
     /// Attributes the copy rewrites as ingest writes them (<see cref="ClickHouseMigration.AttributesToFix"/>, #327): two
-    /// versions of a span sent in one batch (one key) keep their own values, and a segment whose rewrites come to megabytes,
-    /// more than a request field takes, is copied whole.
+    /// versions of a span sent in one batch (one key) keep their own values; a segment of integers beyond 64 bits whose
+    /// rewrites come to megabytes, more than a request field takes, is copied whole; and one of 64-bit ids of 19 and 20
+    /// digits (negative Int64, UInt64) is copied as it is, none of it rewritten. Rows a build from before copied as plain
+    /// digits are rewritten by the statement the docs give.
     /// </summary>
     [Fact]
     public async Task Attributes_to_rewrite_keep_their_own_values_however_many_there_are()
@@ -400,6 +402,7 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         using var ch = clickHouse.Client(database);
         const int events = 3000;
         const ulong id = 12_345_678_901_234_567_890;
+        const long negative = -1_000_000_000_000_000_000;
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
             await store.AppendAsync(
@@ -409,26 +412,20 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             ], Ct);
             await store.SealSpansAsync(Ct);
 
-            // Each with a 64-bit integer of 20 digits, which the copy rewrites (as it is), and text of its own.
-            await store.AppendAsync(
-            [
-                .. Enumerable.Range(0, events).Select(i => new LogEvent
-                {
-                    Id = Guid.NewGuid(),
-                    Timestamp = T0.AddMilliseconds(i),
-                    IngestedAt = T0,
-                    Level = LogLevels.Information,
-                    Message = "id",
-                    MessageTemplate = "id",
-                    TemplateHash = 1,
-                    Attributes = new Dictionary<string, JsonElement>
-                    {
-                        ["id"] = JsonDocument.Parse((id + (ulong)i).ToString(CultureInfo.InvariantCulture)).RootElement,
-                        ["text"] = JsonSerializer.SerializeToElement(new string('x', 400) + i.ToString(CultureInfo.InvariantCulture)),
-                    },
-                    Resource = new Dictionary<string, string>(),
-                }),
-            ], Ct);
+            // Integers beyond 64 bits, each event with text of its own.
+            await store.AppendAsync(Events(0, i => new()
+            {
+                ["big"] = JsonDocument.Parse((System.Numerics.BigInteger.Pow(2, 64) + i).ToString(CultureInfo.InvariantCulture)).RootElement,
+                ["text"] = JsonSerializer.SerializeToElement(new string('x', 400) + i.ToString(CultureInfo.InvariantCulture)),
+            }), Ct);
+            await store.SealAsync(Ct);
+
+            // 64-bit ids of 19 and 20 digits: as they are.
+            await store.AppendAsync(Events(1, i => new()
+            {
+                ["neg"] = JsonDocument.Parse((negative - i).ToString(CultureInfo.InvariantCulture)).RootElement,
+                ["id"] = JsonDocument.Parse((id + (ulong)i).ToString(CultureInfo.InvariantCulture)).RootElement,
+            }), Ct);
             await store.SealAsync(Ct);
         }
 
@@ -449,11 +446,67 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         }
 
         Assert.Equal(
-            new long[] { events, events, (long)(id % 1_000_000), (long)(id % 1_000_000) + events - 1 },
-            await Counts(ch, "SELECT count(), uniqExact(JSONExtractUInt(attributes, 'id')), min(JSONExtractUInt(attributes, 'id') % 1000000), max(JSONExtractUInt(attributes, 'id') % 1000000) FROM events"));
-        Assert.True(await Count(ch, "SELECT sum(length(attributes)) FROM events") > 1024 * 1024);
+            new long[] { events, events },
+            await Counts(ch, "SELECT countIf(JSONType(attributes, 'big') = 'Double'), uniqExact(JSONExtractString(attributes, 'text')) FROM events WHERE has(JSONExtractKeys(attributes), 'big')"));
+        Assert.True(await Count(ch, "SELECT sum(length(attributes)) FROM events WHERE has(JSONExtractKeys(attributes), 'big')") > 1024 * 1024);
+        Assert.Equal(
+            new long[] { events, events, negative - events + 1, negative, (long)(id % 1_000_000), (long)(id % 1_000_000) + events - 1 },
+            await Counts(ch, """
+                SELECT countIf(JSONType(attributes, 'neg') = 'Int64'), countIf(JSONType(attributes, 'id') = 'UInt64'),
+                       min(JSONExtractInt(attributes, 'neg')), max(JSONExtractInt(attributes, 'neg')),
+                       min(JSONExtractUInt(attributes, 'id') % 1000000), max(JSONExtractUInt(attributes, 'id') % 1000000)
+                FROM events WHERE has(JSONExtractKeys(attributes), 'neg')
+                """));
+
+        // Rewritten: the two spans and the integers beyond 64 bits, not the ids. (The log may lag the inserts a little.)
+        const string Rewritten = """
+            SELECT sum(written_rows) FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
+              AND arrayExists(t -> endsWith(t, '_fixes'), tables) AND NOT query ILIKE '%SELECT%'
+            """;
+        for (var waited = System.Diagnostics.Stopwatch.StartNew(); ; await Task.Delay(200, Ct))
+        {
+            await ch.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+            var rewritten = await Count(ch, Rewritten);
+            if (rewritten == 2 + events || waited.Elapsed > TimeSpan.FromSeconds(10))
+            {
+                Assert.Equal(2L + events, rewritten);
+                break;
+            }
+        }
+
         Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
+
+        // A row a build from before copied as plain digits, rewritten by the statement in the docs.
+        await ch.ExecuteNonQueryAsync(
+            $"INSERT INTO events (timestamp, ingested_at, id, level, message_template, message, template_hash, attributes, resource) VALUES (now64(6), now64(6), generateUUIDv4(), 'Information', 'old', 'old', 1, '{{\"big\":18446744073709551616,\"s\":\"a\\\\\":123456789012345678901\",\"ok\":-9223372036854775808}}', map())",
+            null, null, Ct);
+        var docs = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "docs-site", "reference", "configuration.md"));
+        var start = docs.IndexOf("ALTER TABLE events UPDATE", StringComparison.Ordinal);
+        var update = docs[start..docs.IndexOf('\n', start)].Trim();
+        await ch.ExecuteNonQueryAsync(update, null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["mutations_sync"] = 1 } }, Ct);
+        Assert.Equal(
+            """{"big":18446744073709551616.0,"s":"a\":123456789012345678901","ok":-9223372036854775808}""",
+            (string)(await ch.ExecuteScalarAsync("SELECT attributes FROM events WHERE message = 'old'", null, null, Ct))!);
+        Assert.Equal(new long[] { 1, 1 }, await Counts(ch, "SELECT JSONType(attributes, 'big') = 'Double', JSONExtractFloat(attributes, 'big') = 18446744073709551616 FROM events WHERE message = 'old'"));
     }
+
+    // count events of attributes(i), a millisecond apart from the start of day (and minute) n.
+    private static LogEvent[] Events(int n, Func<int, Dictionary<string, JsonElement>> attributes) =>
+    [
+        .. Enumerable.Range(0, 3000).Select(i => new LogEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = T0.AddDays(n).AddMilliseconds(i),
+            IngestedAt = T0,
+            Level = LogLevels.Information,
+            Message = "n" + n.ToString(CultureInfo.InvariantCulture),
+            MessageTemplate = "n",
+            TemplateHash = 1,
+            Attributes = attributes(i),
+            Resource = new Dictionary<string, string>(),
+        }),
+    ];
 
     [Fact]
     public async Task Refuses_a_target_with_data_and_bad_arguments()

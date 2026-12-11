@@ -542,12 +542,13 @@ public sealed class ClickHouseMigration : IDisposable
         var present = $"SELECT count() FROM {signal.Table} WHERE {range} AND {signal.Key} IN (SELECT {signal.Key} FROM {staging})";
         var before = await CountAsync(_client, present, cancellationToken);
 
-        // Attributes to fix are joined with their rewrites (FixesTable), by their text.
+        // Attributes to fix are joined with their rewrites (FixesTable), by their text. INSERT ... SELECT fills the columns
+        // in order, so the rewritten column takes a name of its own (the condition reads the staged attributes).
         var columns = signal.Columns;
         var from = staging;
         if (await WriteAttributeFixesAsync(signal, path, staging, cancellationToken))
         {
-            columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS attributes", StringComparison.Ordinal);
+            columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS tql_attributes", StringComparison.Ordinal);
             from = $"{staging} LEFT ANY JOIN {FixesTable(staging)} AS tql_fix ON {staging}.attributes = tql_fix.original";
         }
 
@@ -609,22 +610,29 @@ public sealed class ClickHouseMigration : IDisposable
     /// Whether a staged row's attributes (the <c>attributes</c> column) are to be rewritten as the ClickHouse store writes
     /// them on ingest (<see cref="ClickHouseEventStore.AttributesJson"/>), as an SQL condition: those holding an integer
     /// beyond 64 bits or a number beyond the double range. Up to ClickHouse 25.x its JSON functions can't parse them
-    /// (<c>isValidJSON</c>); from 26.x they can, reading such an integer as a string, so they are also told by a number
-    /// (after <c>:</c>, <c>,</c> or <c>[</c>) of 20 digits, <c>-</c> and 19, or a 3-digit exponent (#327). The few others
-    /// that match (a UInt64 of 20 digits, <c>1e100</c>, such text inside a string) are written as ingest writes them too:
-    /// the same values. Every copy that rewrites attributes picks its rows with this alone.
+    /// (<c>isValidJSON</c>); from 26.x they can, reading such an integer as a string (#327), so they are also told by
+    /// their numbers: a pattern picks the rows that may hold one (a number of 20 digits, or <c>-</c> and 19, or with a
+    /// 3-digit exponent, after <c>:</c>, <c>,</c> or <c>[</c>), and of those, the ones holding an integer of 19 digits or
+    /// more that no Int64 (negative) or UInt64 holds, or a number that is no finite double. Ids and hashes logged as
+    /// 64-bit integers aren't picked. Such text inside a string may pick a row, rewritten to the same values. Every
+    /// copy that rewrites attributes picks its rows with this alone, and finds their rewrites by their text
+    /// (<see cref="FixesTable"/>).
     /// </summary>
     internal const string AttributesToFix =
-        @"(NOT isValidJSON(attributes) OR match(attributes, '[:,\\[]\\s*(?:-[0-9]{19}|[0-9]{20}|-?[0-9][0-9.]*[eE]\\+?[0-9]{3})'))";
+        @"(NOT isValidJSON(attributes) OR (match(attributes, '[:,\\[]\\s*(?:-[0-9]{19}|[0-9]{20}|-?[0-9][0-9.]*[eE]\\+?[0-9]{3})') " +
+        @"AND arrayExists(tql_n -> (match(tql_n, '^-?[0-9]{19,}$') AND if(startsWith(tql_n, '-'), isNull(toInt64OrNull(tql_n)), isNull(toUInt64OrNull(tql_n)))) " +
+        @"OR (match(tql_n, '[eE]\\+?[0-9]{3}') AND NOT ifNull(isFinite(toFloat64OrNull(tql_n)), 0)), " +
+        @"extractAll(attributes, '[:,\\[]\\s*(-?[0-9][0-9.eE+-]*)'))))";
 
-    // Rows of fixes sent in one insert (the request body): a few MB of attributes at most, mostly.
-    private const int FixesPerInsert = 1000;
+    // Text (UTF-16 characters, originals and rewrites) of the fixes sent in one insert: what the migration holds at once.
+    private const int FixCharsPerInsert = 4 * 1024 * 1024;
 
     /// <summary>
     /// Writes the rewrites of the staged attributes to fix (<see cref="AttributesToFix"/>) to the staging table's
     /// <see cref="FixesTable"/>, keyed by the attributes' text, of which the rewrite is a function (two rows with one key,
-    /// a span sent twice in one batch, may differ in attributes). Each text is rewritten once, and sent in the request
-    /// body, however many there are. Throws if a row to fix has no rewrite there. False when there's none to fix (usually).
+    /// a span sent twice in one batch, may differ in attributes). Each text is rewritten once, and sent as read, a few
+    /// MB to an insert (in the request body), however many there are. Throws if a row to fix has no rewrite there. False
+    /// when there's none to fix (usually).
     /// </summary>
     private async Task<bool> WriteAttributeFixesAsync(Signal signal, string path, string staging, CancellationToken cancellationToken)
     {
@@ -633,7 +641,25 @@ public sealed class ClickHouseMigration : IDisposable
             return false;
         }
 
-        var fixes = new List<object[]>();
+        var table = FixesTable(staging);
+        var created = false;
+        var batch = new List<object[]>();
+        var chars = 0L;
+        async Task InsertAsync()
+        {
+            if (!created)
+            {
+                // In memory, as the copy's join holds it anyway; no parts to merge.
+                await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
+                await _client.ExecuteNonQueryAsync($"CREATE TABLE {table} (original String, fixed String) ENGINE = Memory", null, null, cancellationToken);
+                created = true;
+            }
+
+            await _client.InsertBinaryAsync(table, ["original", "fixed"], batch, new InsertOptions { BatchSize = batch.Count }, cancellationToken);
+            batch.Clear();
+            chars = 0;
+        }
+
         using (var reader = await _client.ExecuteReaderAsync(
             $"SELECT DISTINCT attributes FROM {staging} WHERE {AttributesToFix}", null, null, cancellationToken))
         {
@@ -650,19 +676,26 @@ public sealed class ClickHouseMigration : IDisposable
                     fixedText = attributes;
                 }
 
-                fixes.Add([attributes, fixedText]);
+                batch.Add([attributes, fixedText]);
+                chars += attributes.Length + fixedText.Length;
+                if (chars >= FixCharsPerInsert)
+                {
+                    await InsertAsync();
+                }
             }
         }
 
-        if (fixes.Count == 0)
+        if (batch.Count > 0)
+        {
+            await InsertAsync();
+        }
+
+        if (!created)
         {
             return false;
         }
 
-        var table = FixesTable(staging);
-        await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
-        await _client.ExecuteNonQueryAsync($"CREATE TABLE {table} (original String, fixed String) ENGINE = MergeTree ORDER BY tuple()", null, null, cancellationToken);
-        await _client.InsertBinaryAsync(table, ["original", "fixed"], fixes, new InsertOptions { BatchSize = FixesPerInsert }, cancellationToken);
+        // Keyed as the copy's join is: a row to fix that the join would find no rewrite for stops the copy.
         var unmatched = await CountAsync(
             _client, $"SELECT count() FROM {staging} WHERE {AttributesToFix} AND attributes NOT IN (SELECT original FROM {table})", cancellationToken);
         if (unmatched != 0)

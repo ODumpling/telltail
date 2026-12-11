@@ -135,6 +135,20 @@ internal static class ClickHouseQueryLog
         }
     }
 
+    /// <summary>
+    /// The text (as <c>system.query_log</c> keeps it, cut at the server's <c>log_queries_cut_to_length</c>) of the query
+    /// with id <paramref name="queryId"/>, finished on <paramref name="data"/> and already in the log (as after
+    /// <see cref="RanOnTheOldAnalyzerAsync"/>).
+    /// </summary>
+    public static async Task<string> QueryTextAsync(Dataset data, string queryId, CancellationToken cancellationToken)
+    {
+        using var client = Client(data);
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("id", queryId);
+        return (string)(await client.ExecuteScalarAsync(
+            "SELECT any(query) FROM system.query_log WHERE query_id = {id:String} AND type = 'QueryFinish'", parameters, null, cancellationToken))!;
+    }
+
     // The filter's first or term (cut at 60 characters) and how many there are.
     private static string Shape(string filter)
     {
