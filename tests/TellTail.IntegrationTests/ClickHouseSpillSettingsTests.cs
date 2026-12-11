@@ -5,6 +5,8 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Query;
 using TellTail.Storage.ClickHouse;
@@ -15,7 +17,8 @@ namespace TellTail.IntegrationTests;
 /// The sort settings of the queries whose sorts spill at their limit: <see cref="ClickHouseEventStore.SortRatioSetting"/>
 /// in the service map (#296), the trace search and waterfall, and the services list and operations (#317), and
 /// <see cref="ClickHouseEventStore.SortBlockSetting"/> in all but the map; on a server that rejects either: an older one,
-/// or one whose settings profile forbids it. A local listener stands in for ClickHouse.
+/// or one whose settings profile forbids it; and <see cref="ClickHouseEventStore.SharedSnapshotSetting"/> in the flame
+/// graph (#320). A local listener stands in for ClickHouse.
 /// </summary>
 public sealed class ClickHouseSpillSettingsTests
 {
@@ -55,6 +58,101 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal(Enumerable.Repeat<string?>("0", Reads.Count), server.Queries);
         // The small blocks in all but the service map.
         Assert.Equal([null, SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks], server.Blocks);
+    }
+
+    private static readonly ProfileFilter Flames = new() { Type = "cpu", Unit = "nanoseconds", From = Query.From, To = Query.To };
+
+    [Fact]
+    public async Task A_flame_graph_asks_for_one_snapshot_of_its_samples_and_neither_sort_setting()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+
+        await store.ReadStacksAsync(Flames, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // The flame graph's reads of its samples see the same parts (#320); it sorts nothing big, so it sends no
+        // sort setting. The other queries read each table once and don't ask for the snapshot.
+        Assert.Equal(["1", .. Enumerable.Repeat<string?>(null, Reads.Count)], server.Snapshots);
+        Assert.Null(server.Queries[0]);
+        Assert.Null(server.Blocks[0]);
+    }
+
+    [Theory]
+    // A server that doesn't know it.
+    [InlineData(115, "Setting enable_shared_storage_snapshot_in_query is neither a builtin setting nor started with the prefix 'custom_' registered for user-defined settings. (UNKNOWN_SETTING)")]
+    // A profile's const.
+    [InlineData(452, "Setting enable_shared_storage_snapshot_in_query should not be changed. (SETTING_CONSTRAINT_VIOLATION)")]
+    public async Task A_server_that_rejects_the_shared_snapshot_gets_flame_graphs_without_it_until_the_retry_time(int code, string message)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.RejectSnapshot = snapshot => snapshot is not null ? (code, message) : null;
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+        var sent = new List<string>();
+        store.ProfileStacksSent = (_, settings) => sent.Add(settings.TryGetValue(ClickHouseEventStore.SharedSnapshotSetting, out var value) ? $"{value}" : "-");
+
+        // Rejected, then run again without it; the next leaves it out.
+        await store.ReadStacksAsync(Flames, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+        await store.ReadStacksAsync(Flames, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+        Assert.Equal(["1", null, null], server.Snapshots);
+        Assert.Equal(["1", "-", "-"], sent);
+        // Without the snapshot, the same query: its total, stack count and ranking come from one read either way.
+        Assert.Single(server.Sql.Distinct());
+
+        // After the retry time, asked for again.
+        time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
+        await store.ReadStacksAsync(Flames, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+        Assert.Equal(["1", null, null, "1", null], server.Snapshots);
+    }
+
+    [Theory]
+    // Increases by time alone, or not at all: a few numbers per group, no limit.
+    [InlineData("metric increase(requests) group by time(1m)", MetricType.Sum, false)]
+    [InlineData("metric rate(requests)", MetricType.Sum, false)]
+    [InlineData("metric count(latency) group by time(1s)", MetricType.Histogram, false)]
+    // A histogram percentile's bucket counts per time bucket, increases by a key, and every other aggregation: the limit.
+    [InlineData("metric percentile(latency, 99) group by time(1s)", MetricType.Histogram, true)]
+    [InlineData("metric percentile(latency, 99)", MetricType.Histogram, true)]
+    [InlineData("metric increase(requests) group by time(1m), route", MetricType.Sum, true)]
+    [InlineData("metric last(memory) group by time(1m)", MetricType.Gauge, true)]
+    [InlineData("metric avg(memory) group by time(1m)", MetricType.Gauge, true)]
+    public async Task A_metric_query_has_the_group_by_limit_unless_its_increases_keep_a_few_numbers_per_time_bucket(string query, MetricType type, bool limited)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.MetricSpillBytes = 12345;
+
+        await store.QueryMetricAsync(new MetricAggregation { Query = TqlParser.ParseMetric(query), Type = type, From = Query.From, To = Query.To, Limit = 100 }, Ct);
+
+        Assert.Equal(limited ? "12345" : null, Assert.Single(server.GroupByLimits));
+    }
+
+    [Theory]
+    // An hour of 1s buckets (with the lookback, 4,202 at most), and 100 days of 1m ones (144,012): the range bounds them.
+    [InlineData("metric increase(requests) group by time(1s)", 1, false)]
+    [InlineData("metric increase(requests) group by time(1m)", 24 * 100, true)]
+    // A year of 1s buckets: room for 31.6 million groups, which nothing else caps (#320, council r7).
+    [InlineData("metric increase(requests) group by time(1s)", 24 * 366, true)]
+    [InlineData("metric rate(requests) group by time(1s)", 24 * 366, true)]
+    // Not grouped: one group, whatever the range.
+    [InlineData("metric increase(requests)", 24 * 366, false)]
+    public async Task An_increase_by_time_alone_has_the_group_by_limit_when_its_range_has_room_for_many_buckets(string query, int hours, bool limited)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.MetricSpillBytes = 12345;
+
+        var from = DateTimeOffset.UnixEpoch.AddDays(1);
+        await store.QueryMetricAsync(new MetricAggregation { Query = TqlParser.ParseMetric(query), Type = MetricType.Sum, From = from, To = from.AddHours(hours), Limit = 100 }, Ct);
+        // An open range has room for any number.
+        await store.QueryMetricAsync(new MetricAggregation { Query = TqlParser.ParseMetric(query), Type = MetricType.Sum, To = from.AddHours(hours), Limit = 100 }, Ct);
+
+        var open = query.Contains("time(", StringComparison.Ordinal) ? "12345" : null;
+        Assert.Equal([limited ? "12345" : null, open], server.GroupByLimits);
     }
 
     [Theory]
@@ -490,6 +588,9 @@ public sealed class ClickHouseSpillSettingsTests
         private readonly List<string?> _queries = [];
         private readonly List<string?> _blocks = [];
         private readonly List<string?> _analyzers = [];
+        private readonly List<string?> _snapshots = [];
+        private readonly List<string> _sql = [];
+        private readonly List<string?> _groupByLimits = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
@@ -531,6 +632,45 @@ public sealed class ClickHouseSpillSettingsTests
             }
         }
 
+        /// <summary>For each query but kills, the shared snapshot setting in it (null without it).</summary>
+        public IReadOnlyList<string?> Snapshots
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _snapshots];
+                }
+            }
+        }
+
+        /// <summary>For each query but kills, its group-by limit (null without it).</summary>
+        public IReadOnlyList<string?> GroupByLimits
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _groupByLimits];
+                }
+            }
+        }
+
+        /// <summary>For each query but kills, its SQL.</summary>
+        public IReadOnlyList<string> Sql
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _sql];
+                }
+            }
+        }
+
+        /// <summary>Answers a query with an error, given the shared snapshot setting in it, before <c>reject</c> is asked.</summary>
+        public Func<string?, (int Code, string Message)?>? RejectSnapshot { get; set; }
+
         public static Task<FakeClickHouse> StartAsync(Func<string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null) =>
             StartAsync((sortRatio, _, _) => reject(sortRatio), hold);
 
@@ -559,11 +699,15 @@ public sealed class ClickHouseSpillSettingsTests
                 var blocks = Setting(ClickHouseEventStore.SortBlockSetting);
                 var sortRatio = Setting(ClickHouseEventStore.SortRatioSetting);
                 var analyzer = Setting(ClickHouseEventStore.OldAnalyzerSetting);
+                var snapshot = Setting(ClickHouseEventStore.SharedSnapshotSetting);
                 lock (server._queries)
                 {
                     server._queries.Add(sortRatio);
                     server._blocks.Add(blocks);
                     server._analyzers.Add(analyzer);
+                    server._snapshots.Add(snapshot);
+                    server._sql.Add(sql);
+                    server._groupByLimits.Add(Setting("max_bytes_before_external_group_by"));
                 }
 
                 if (hold is not null)
@@ -571,7 +715,7 @@ public sealed class ClickHouseSpillSettingsTests
                     await hold(sortRatio);
                 }
 
-                if (reject(sortRatio, blocks, analyzer) is { } error)
+                if ((server.RejectSnapshot?.Invoke(snapshot) ?? reject(sortRatio, blocks, analyzer)) is { } error)
                 {
                     // UNKNOWN_SETTING is a 404; the others here are 500s.
                     context.Response.StatusCode = error.Code == 115 ? StatusCodes.Status404NotFound : StatusCodes.Status500InternalServerError;

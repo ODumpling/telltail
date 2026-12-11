@@ -9,6 +9,7 @@ using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
 using TellTail.Data.Signals;
 using TellTail.Query;
@@ -471,6 +472,75 @@ public abstract partial class StorageConformanceTests<TBackend>
             await client.ExecuteNonQueryAsync($"DROP USER IF EXISTS {name}", null, null, CancellationToken.None);
             await client.ExecuteNonQueryAsync($"DROP ROLE IF EXISTS {name}_reader", null, null, CancellationToken.None);
         }
+    }
+
+    /// <summary>
+    /// A metric query sends spill settings of its own (#320: the sort's and the aggregation's limits, the sort's ratio and
+    /// block size, two-level aggregation), each a field of the request, so its budget is smaller than a plain read's: at
+    /// it, a filter's values go as they are, in a request within the fields ClickHouse takes; one past it, they are packed.
+    /// Both count what live matching counts.
+    /// </summary>
+    [Fact]
+    public async Task A_metric_filter_at_the_field_budget_with_its_spill_settings_sends_values_as_they_are_and_one_past_it_packs()
+    {
+        var t0 = DateTimeOffset.Parse("2026-12-03T10:00:00Z", CultureInfo.InvariantCulture);
+        int[] numbers = [0, 1, 249, 250, 500, 998, 999, 1000];
+        var points = numbers.Select((n, i) => new MetricPoint
+        {
+            Name = "cpu",
+            Type = MetricType.Gauge,
+            Timestamp = t0.AddSeconds(i),
+            Value = 1,
+            Attributes = new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(n) },
+            IngestedAt = t0,
+        }).Append(new MetricPoint { Name = "cpu", Type = MetricType.Gauge, Timestamp = t0.AddSeconds(-1), Value = 1, IngestedAt = t0 }).ToArray();
+        var data = await Backend.DatasetAsync("metric-fields", points);
+        if (data.Query is not ClickHouseEventStore)
+        {
+            Assert.Skip("ClickHouse only: the other stores take any number of values.");
+        }
+
+        var requests = new ConcurrentQueue<string>();
+        using var store = ClickHouseEventStore.Connect(ClickHouseQueryLog.ConnectionString(data), request => requests.Enqueue(request.RequestUri!.Query));
+        IReadOnlyDictionary<string, object>? sent = null;
+        store.MetricQuerySent = (_, settings) => sent = settings;
+        store.MetricSpillBytes = 64 * 1024;
+        store.ForceTwoLevelAggregation = true;
+
+        // The count of points whose n is 0 to count - 1 (in lists of 250, within TQL's list and length limits), the
+        // request's fields and its parameters.
+        async Task<(string[] Fields, string[] Parameters)> CountAsync(int count)
+        {
+            var query = TqlParser.ParseMetric(
+                "metric count(cpu) where " + string.Join(" or ", Enumerable.Range(0, count).Chunk(250).Select(l => $"n in [{string.Join(',', l)}]")));
+            requests.Clear();
+            var result = await store.QueryMetricAsync(new MetricAggregation { Query = query, Type = MetricType.Gauge, From = t0.AddMinutes(-1), To = t0.AddMinutes(1) }, Ct);
+            var expected = numbers.Count(n => n < count);
+            Assert.Equal(expected, Convert.ToInt32(Assert.Single(Assert.Single(result.Rows)), CultureInfo.InvariantCulture));
+            var fields = requests.Select(q => q.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)).MaxBy(f => f.Length)!;
+            Assert.InRange(fields.Length, 1, ClickHouseParameters.MaxFields);
+            return (fields, [.. fields.Where(f => f.StartsWith("param_", StringComparison.Ordinal))]);
+        }
+
+        // The parameters besides the values (the store's own), and the budget with the settings the query sent.
+        var others = (await CountAsync(1)).Parameters.Length - 1;
+        Assert.NotNull(sent);
+        Assert.Contains("max_bytes_before_external_sort", sent.Keys);
+        Assert.Contains("max_bytes_before_external_group_by", sent.Keys);
+        var budget = store.ParameterBudget(sent);
+        Assert.True(budget < store.ParameterBudget(), $"{budget} with the spill settings, {store.ParameterBudget()} without");
+
+        var at = await CountAsync(budget - others);
+        Assert.Equal(budget, at.Parameters.Length);
+        Assert.DoesNotContain(at.Parameters, p => p.StartsWith("param_" + ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal));
+
+        var past = await CountAsync(budget - others + 1);
+        Assert.Contains(past.Parameters, p => p.StartsWith("param_" + ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal));
+        Assert.True(past.Parameters.Length <= budget, $"{past.Parameters.Length} parameters");
+
+        ClickHouseQueryLog.Note(
+            $"Metric request fields at the parameter budget with spill settings on ClickHouse {await ClickHouseQueryLog.VersionAsync(data, Ct)} (#320)",
+            $"budget {budget} (a plain read's {store.ParameterBudget()}): {at.Fields.Length} fields at it, {past.Fields.Length} one past it (packed)");
     }
 
     /// <summary>

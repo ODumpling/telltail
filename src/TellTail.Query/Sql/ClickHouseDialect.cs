@@ -274,9 +274,10 @@ public sealed class ClickHouseDialect : ISqlDialect
         ? (SqlFragment)$"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)"
         : $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}) AS {name}, {order}, {name} IS NOT NULL)";
 
-    // lagInFrame reads within the frame, so the frame is the partition up to this row.
+    // lagInFrame reads within the frame, so the frame holds the previous row: that row and this one, no more. A frame from
+    // the partition's start would keep every row of the partition (a series' points) in memory until its end (#320).
     public string Previous(string expression, string partition, string order) =>
-        $"lagInFrame({expression}, 1) OVER (PARTITION BY {partition} ORDER BY {order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+        $"lagInFrame({expression}, 1) OVER (PARTITION BY {partition} ORDER BY {order} {ISqlDialect.PreviousFrame})";
 
     // Past the end an index reads the type's default, 0.
     public string SubtractArrays(string left, string right) =>
@@ -323,6 +324,8 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.
     public SqlFragment NullIfNaN(SqlFragment expression) => $"arrayFilter(v -> NOT isNaN(v), [toNullable({expression})])[1]";
+
+    public SqlFragment IsNaN(SqlFragment expression) => $"isNaN({expression})";
 
     public SqlFragment NullIfNotFinite(SqlFragment expression) => $"arrayFilter(v -> isFinite(v), [toNullable({expression})])[1]";
 

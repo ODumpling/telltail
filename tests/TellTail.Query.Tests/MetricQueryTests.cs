@@ -94,7 +94,7 @@ public sealed class MetricQueryTests
             "SELECT g0, g1, sum(CASE WHEN m_temp <> 'Cumulative' THEN m_v WHEN m_st >= m_ts THEN NULL WHEN m_rn = 1 THEN NULL "
             + "WHEN m_st <> m_pst OR (m_mono AND m_v < m_pv) THEN m_v ELSE m_v - m_pv END) AS r0 FROM (SELECT ",
             result.Sql);
-        Assert.Contains("lag(value) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at) AS m_pv", result.Sql, StringComparison.Ordinal);
+        Assert.Contains("lag(value) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at, start_time, value) AS m_pv", result.Sql, StringComparison.Ordinal);
         Assert.Contains(" FROM metric_points WHERE timestamp >= $from AND name = $tql1 AND type = $tql2 AND ", result.Sql, StringComparison.Ordinal);
         Assert.EndsWith(" GROUP BY g0, g1 ORDER BY g0 ASC, g1 ASC NULLS LAST LIMIT $limit", result.Sql);
         Assert.Equal([60000L, "requests", "Sum", "/route", "/a"], result.Parameters.Select(p => p.Value));
@@ -116,7 +116,12 @@ public sealed class MetricQueryTests
             + "min(m_min) AS tql_min, max(m_max) AS tql_max FROM (SELECT ",
             result.Sql);
         Assert.Contains(
-            "lagInFrame(bucket_counts, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m_pbc",
+            "lagInFrame(bucket_counts, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_pbc",
+            result.Sql,
+            StringComparison.Ordinal);
+        // The row numbers in the same window (the same frame), which holds a series' previous point and no more (#320).
+        Assert.Contains(
+            "row_number() OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m_rn",
             result.Sql,
             StringComparison.Ordinal);
         Assert.EndsWith(" GROUP BY g0, m_b) ORDER BY g0 ASC NULLS LAST, r1 ASC LIMIT {limit:UInt32}", result.Sql);
@@ -200,8 +205,20 @@ public sealed class MetricQueryTests
             TqlParser.ParseMetric("metric last(cpu)"), MetricType.Gauge, ClickHouseDialect.Instance, "metric_points", [], "{limit:UInt32}");
 
         Assert.Equal(
-            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, argMaxIf(toNullable(value), (timestamp, ingested_at), value IS NOT NULL) AS m_last "
+            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, argMaxIf(toNullable(value), (timestamp, ingested_at, start_time, isNaN(value), value), value IS NOT NULL) AS m_last "
             + "FROM metric_points WHERE name = {tql0:String} AND type = {tql1:String} GROUP BY m_series) LIMIT {limit:UInt32}",
+            result.Sql);
+    }
+
+    [Fact]
+    public void Last_on_DuckDB_orders_NaN_above_every_number_as_on_ClickHouse()
+    {
+        var result = SqlTranslator.TranslateMetric(
+            TqlParser.ParseMetric("metric last(cpu)"), MetricType.Gauge, DuckDbDialect.Instance, "metric_points", [], "$limit");
+
+        Assert.Equal(
+            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, arg_max(value, (timestamp, ingested_at, start_time, isnan(value), value)) AS m_last "
+            + "FROM metric_points WHERE name = $tql0 AND type = $tql1 GROUP BY m_series) LIMIT $limit",
             result.Sql);
     }
 

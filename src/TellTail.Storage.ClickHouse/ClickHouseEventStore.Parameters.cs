@@ -21,6 +21,12 @@ public sealed partial class ClickHouseEventStore
     internal int ParameterBudget() => ParameterBudget(_client.Settings, ReadSettings());
 
     /// <summary>
+    /// The most parameters a read of this store with its own <paramref name="settings"/> (as sent, such as a query's spill
+    /// settings) sends as they are: fewer than <see cref="ParameterBudget()"/> by each of them the read settings lack.
+    /// </summary>
+    internal int ParameterBudget(IReadOnlyDictionary<string, object> settings) => ParameterBudget(_client.Settings, ReadSettings(settings));
+
+    /// <summary>
     /// The most parameters a read through a client on <paramref name="client"/> with <paramref name="settings"/> sends
     /// as they are, within the fields ClickHouse takes in a request (<see cref="ClickHouseParameters.MaxFields"/>): what
     /// is left of them after the driver's own (<see cref="ClickHouseParameters.DriverFields"/>), one per setting the

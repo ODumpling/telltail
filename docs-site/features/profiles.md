@@ -159,6 +159,17 @@ A small request can describe a great deal: a stack can refer to the same locatio
 
 To keep the page fast, a flame graph has at most 2048 frames: smaller call paths are left out, and the page says so. A left-out call still counts in its caller's total but not in its self, so it shows as unlabelled space under its caller, next to the caller's self; hovering the caller shows how much was left out. Merging reads at most 50,000 distinct stacks (or `Query:MaxRows` when lower), the largest first, and stops before the stack that would take it past 64 MiB (each stack counting its names' UTF-8 bytes plus 32 a frame, so at most about 2 million frames); the rest count in the root's self. Stacks past that are left out before their frames are read. The stacks read are merged into a call tree of at most 262,144 (256 Ki) frames before the 2048 are picked: a stack that would add one more stops at its last frame in the tree, its value counted in that frame's total but not its self, like a left-out call, and the page says the graph is cut. **Top functions** likewise counts at most 262,144 distinct function names, the first read (so those of the largest stacks): a name read after that isn't counted, and the graph is cut.
 
+To pick the largest stacks, a flame graph sums the samples of every distinct stack in the range. On ClickHouse, those sums spill to disk past 512 MiB rather than hold one row per stack in memory, so a range of millions of distinct stacks fits a server with less memory to give it, at a cost in time. Measured over a million distinct stacks with a 32 MiB limit, across two runs each:
+
+| ClickHouse | With the limit | Without it | Earlier versions' query, with the limit |
+| --- | --- | --- | --- |
+| 25.8 | 841–1,226 ms, 79.6–82.5 MiB | 683–892 ms, 117.3 MiB | 576–645 ms, 103.6–104.9 MiB |
+| 26.11 | 918–942 ms, 59.7–64.1 MiB | 525–555 ms, 65.3–77.7 MiB | 696 ms, 69.3 MiB (one run) |
+
+The query of earlier versions held a row per stack in memory whatever the limit. So the flame graph takes up to about twice the time, for memory that stays bounded. ClickHouse 26.11 needs less memory for the same flame graph, so there the limit saves little at this size; it is expected to matter past a few million stacks, which hasn't been measured.
+
+The total, the stack count and the largest stacks come from one read of the samples, so they always agree, even with samples arriving as it runs. The largest stacks' frames are read after it: where the server takes one snapshot of the table for the whole query (`enable_shared_storage_snapshot_in_query`), that read sees the same samples. A server that rejects the setting gets the query again without it; there, a sample arriving between the two reads can leave one of the largest stacks without its frames, shown as part of the root and the graph marked as truncated, until the next refresh.
+
 The service, type and range are kept in the page's URL, so a link opens the same view. Anyone who can sign in can see profiles; a [read API key](/ingest/#api-keys) can call the profile API.
 
 ## From a trace

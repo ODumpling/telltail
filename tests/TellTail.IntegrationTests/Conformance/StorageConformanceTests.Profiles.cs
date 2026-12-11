@@ -6,6 +6,7 @@ using TellTail.Core.Events;
 using TellTail.Core.Profiles;
 using TellTail.Core.Storage;
 using TellTail.Server;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -389,6 +390,83 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((max, 3L), (stacks.Total, stacks.StackCount));
         // Ordered by the unclamped sums, then stack id: big (3 × Int64.MaxValue) before other (2^53).
         Assert.Equal([$"main;big {max}", $"main;other {max}", "main;small 5"], stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+    }
+
+    [Fact]
+    public async Task A_flame_graph_of_thousands_of_stacks_is_the_same_when_it_spills()
+    {
+        // 3,000 stacks, stack n sampled twice (in two batches) for n in all, the top 100 read: the total and the stack
+        // count are every stack's, also when the aggregations by stack spill to disk (#320).
+        const int count = 3000;
+        ProfileSample[] Samples(string profile) =>
+            [.. Enumerable.Range(1, count).Select(n => Sample(profile, Pr0, n, $"main;f{n:D4}"))];
+        var data = Backend.New();
+        await Backend.SeedAsync(data, Samples("a"), Samples("b"));
+        var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+
+        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+
+        Assert.Equal(((long)count * (count + 1), (long)count), (stacks.Total, stacks.StackCount));
+        Assert.Equal(Enumerable.Range(count - 99, 100).Reverse().Select(n => $"main;f{n:D4} {2 * n}"),
+            stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+
+        // ClickHouse: the same stacks when every aggregation by stack spills (two-level from its first key, so a few
+        // thousand stacks spill at 1 byte).
+        if (data.Profiles is ClickHouseEventStore clickHouse)
+        {
+            var spillBytes = clickHouse.ProfileSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+            clickHouse.ProfileSpillBytes = 1;
+            clickHouse.ForceTwoLevelAggregation = true;
+            try
+            {
+                Assert.Equal(JsonSerializer.Serialize(stacks), JsonSerializer.Serialize(await data.Profiles.ReadStacksAsync(filter, maxStacks: 100, FlameGraph.MaxStackSize, Ct)));
+            }
+            finally
+            {
+                clickHouse.ProfileSpillBytes = spillBytes;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
+            Assert.True(spill.AggregationParts > 0, spill.ToString());
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} flame graph, aggregations spilling", spill.ToString());
+
+            // The total, the stack count and the ranking come from one read of the samples (#320), with the server's one
+            // snapshot of the table or without it (as for a server that refuses it): a sample stamped an hour ahead counts
+            // in the stacks, the total and the count alike either way.
+            await ((IProfileStore)clickHouse).AppendAsync([Sample("c", Pr0, 1_000_000, "main;late") with { IngestedAt = DateTimeOffset.UtcNow.AddHours(1) }], Ct);
+            foreach (var snapshot in new[] { true, false })
+            {
+                var sent = new List<IReadOnlyDictionary<string, object>>();
+                clickHouse.ProfileStacksSent = (_, settings) => sent.Add(settings);
+                clickHouse.AskForSharedSnapshot = snapshot;
+                ProfileStacks late;
+                try
+                {
+                    late = await data.Profiles.ReadStacksAsync(filter, maxStacks: 100, FlameGraph.MaxStackSize, Ct);
+                }
+                finally
+                {
+                    clickHouse.ProfileStacksSent = null;
+                    clickHouse.AskForSharedSnapshot = true;
+                }
+
+                // Asked for: taken (one query), or refused and sent again without it. Not asked for: never sent.
+                var refused = sent.Count == 2;
+                Assert.True(snapshot
+                    ? Equals(sent[0].GetValueOrDefault(ClickHouseEventStore.SharedSnapshotSetting), 1) && (sent.Count == 1 || !sent[1].ContainsKey(ClickHouseEventStore.SharedSnapshotSetting))
+                    : sent.Count == 1 && !sent[0].ContainsKey(ClickHouseEventStore.SharedSnapshotSetting), string.Join("; ", sent.Select(s => string.Join(", ", s.Keys))));
+                Assert.Equal((stacks.Total + 1_000_000, stacks.StackCount + 1, "main;late 1000000"),
+                    (late.Total, late.StackCount, $"{string.Join(";", late.Stacks[0].Stack)} {late.Stacks[0].Value}"));
+                Assert.Equal(stacks.Stacks.Take(99).Select(s => s.Value), late.Stacks.Skip(1).Select(s => s.Value));
+                if (snapshot)
+                {
+                    ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} flame graph, shared snapshot", refused ? "refused" : "taken");
+                }
+            }
+        }
     }
 
     private static string Q(DateTimeOffset time) => Uri.EscapeDataString(time.ToString("O", CultureInfo.InvariantCulture));

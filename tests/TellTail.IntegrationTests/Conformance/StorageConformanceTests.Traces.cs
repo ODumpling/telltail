@@ -610,6 +610,102 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Single((await ListTracesAsync(data, "@Name = 'child'")).Traces);
     }
 
+    /// <summary>
+    /// Of a trace's parentless spans that start together (or, without one, of its spans that start first), the root is
+    /// the one with the lowest span id, whichever was stored first and whatever its name (#320): on every store, and on
+    /// every path of the search: without a filter, with one and, on ClickHouse, with a heavy one (written once, #210).
+    /// </summary>
+    [Fact]
+    public async Task The_root_of_a_trace_among_spans_that_start_together_is_the_lowest_span_id()
+    {
+        const string tied = "a1000000000000000000000000000001"; // two roots, the higher id stored first
+        const string stored = "a1000000000000000000000000000002"; // two roots, the lower id (named last) stored first
+        const string orphans = "a1000000000000000000000000000003"; // no root: two orphans start first
+        var data = Backend.New(TraceLimitSettings);
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                Span(tied, "00000000000000b2", T0, 10, name: "second", service: "b"),
+                Span(stored, "00000000000000c1", T0.AddSeconds(1), 10, name: "z first", service: null),
+                Span(orphans, "00000000000000d2", T0.AddSeconds(2), 10, parent: "00000000000000ff", name: "orphan two", service: "two"),
+            },
+            new[]
+            {
+                Span(tied, "00000000000000b1", T0, 10, name: "first", service: "a"),
+                Span(tied, "00000000000000b3", T0.AddMilliseconds(1), 5, parent: "00000000000000b2", name: "child", service: "a"),
+                Span(stored, "00000000000000c2", T0.AddSeconds(1), 10, name: "a second", service: "a"),
+                Span(orphans, "00000000000000d1", T0.AddSeconds(2), 10, parent: "00000000000000fe", name: "orphan one", service: "one"),
+                Span(orphans, "00000000000000d0", T0.AddSeconds(2).AddMilliseconds(1), 10, parent: "00000000000000fe", name: "orphan later"),
+            });
+        var expected = new Dictionary<string, (string, string?, bool)>
+        {
+            [tied] = ("first", "a", true),
+            [stored] = ("z first", null, true),
+            [orphans] = ("orphan one", "one", false),
+        };
+        const string filter = "@Duration > 1";
+        var filters = new List<string> { "", filter };
+        if (data.Traces is ClickHouseEventStore)
+        {
+            var padded = $"({filter}) or (z=y";
+            while (!IsHeavyTraceFilter(padded + ")"))
+            {
+                padded += " or z=y";
+            }
+
+            filters.Add(padded + ")");
+            Assert.False(IsHeavyTraceFilter(filter));
+        }
+
+        foreach (var search in filters)
+        {
+            var list = await ListTracesAsync(data, search);
+            Assert.Equal(expected.OrderBy(e => e.Key, StringComparer.Ordinal),
+                list.Traces.Select(t => KeyValuePair.Create(t.TraceId, (t.RootName, t.RootService, t.HasRoot))).OrderBy(e => e.Key, StringComparer.Ordinal));
+        }
+    }
+
+    /// <summary>
+    /// Of a span's copies alike in every column that picks the first copy (ingested together, with the same start,
+    /// duration, status, parent, name and service), the waterfall shows the same one on every store, whichever was
+    /// stored first (#320): the copies differ in kind, status message, environment, API key, error group, attributes,
+    /// events, links or resource. Attributes are compared as stored: "&lt;" is stored escaped (<c>\u003C</c>), so after "=".
+    /// </summary>
+    [Fact]
+    public async Task Of_span_copies_alike_but_for_the_columns_after_the_first_copy_order_the_trace_waterfall_shows_the_same()
+    {
+        Assert.SkipWhen(Backend is MigratedBackend, "Main's migration refuses segments holding rows that share a key (#334).");
+        Span At(int i) => Span(TraceA, i.ToString("x16", CultureInfo.InvariantCulture), T0.AddMilliseconds(i), 10, parent: i == 1 ? null : "0000000000000001");
+        static Dictionary<string, JsonElement> None() => [];
+        var pairs = new (Span Shown, Span Other)[]
+        {
+            (At(1) with { Kind = SpanKinds.Client }, At(1) with { Kind = SpanKinds.Server }),
+            (At(2) with { StatusMessage = "a" }, At(2) with { StatusMessage = null }),
+            (At(3) with { StatusMessage = "a" }, At(3) with { StatusMessage = "b" }),
+            (At(4) with { Environment = "prod" }, At(4) with { Environment = "test" }),
+            (At(5) with { ApiKeyId = 3 }, At(5) with { ApiKeyId = null }),
+            (At(6) with { ApiKeyId = 1 }, At(6) with { ApiKeyId = 2 }),
+            (At(7) with { ErrorGroup = "a" }, At(7) with { ErrorGroup = "b" }),
+            (Span(TraceA, "0000000000000008", T0.AddMilliseconds(8), 10, parent: "0000000000000001", route: "/a"),
+                Span(TraceA, "0000000000000008", T0.AddMilliseconds(8), 10, parent: "0000000000000001", route: "/b")),
+            (At(9) with { Events = [new SpanEvent("a", T0, None())] }, At(9) with { Events = [new SpanEvent("b", T0, None())] }),
+            (At(10) with { Links = [new SpanLink(TraceB, "000000000000000a", None())] }, At(10) with { Links = [new SpanLink(TraceB, "000000000000000b", None())] }),
+            (Span(TraceA, "000000000000000b", T0.AddMilliseconds(11), 10, parent: "0000000000000001", host: "a"),
+                Span(TraceA, "000000000000000b", T0.AddMilliseconds(11), 10, parent: "0000000000000001", host: "b")),
+            (Span(TraceA, "000000000000000c", T0.AddMilliseconds(12), 10, parent: "0000000000000001", route: "="),
+                Span(TraceA, "000000000000000c", T0.AddMilliseconds(12), 10, parent: "0000000000000001", route: "<")),
+        };
+        // Half the shown copies stored first, half last.
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            pairs.Select((p, i) => i % 2 == 0 ? p.Shown : p.Other).ToArray(),
+            pairs.Select((p, i) => i % 2 == 0 ? p.Other : p.Shown).ToArray());
+
+        var trace = await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct);
+
+        Assert.Equal(pairs.Select(p => (SpanKey(p.Shown), p.Shown.ErrorGroup)), trace.Select(s => (SpanKey(s), s.ErrorGroup)));
+    }
+
     [Fact]
     public async Task A_trace_of_thousands_of_spans_is_the_same_when_its_waterfall_spills()
     {

@@ -8,6 +8,7 @@ using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
 using TellTail.Query;
 using TellTail.Server;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -428,6 +429,79 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(1, value / expected, 12);
     }
 
+    [Theory]
+    [InlineData("metric increase(tied)", "10")]
+    [InlineData("metric last(tied)", "20")]
+    [InlineData("metric last(tied_start)", "5")]
+    [InlineData("metric last(tied_nan)", "null")]
+    [InlineData("metric last(tied_nan_after)", "null")]
+    [InlineData("metric increase(tied_hist)", "3")]
+    [InlineData("metric percentile(tied_buckets, 50)", "-1")]
+    [InlineData("metric percentile(tied_buckets, 90)", "1.8")]
+    public async Task A_series_points_at_one_time_ingested_together_are_taken_smaller_first(string query, string expected)
+    {
+        Assert.SkipWhen(Backend is MigratedBackend, "Main's migration refuses segments holding rows that share a key (#334).");
+        // A counter at 10 (the baseline), then two points at one time ingested together, 20 stored before 12; a histogram
+        // the same, counts 2, then 5 and 3. Smaller first, as a counter's would be (#320): 12 then 20 is an increase of
+        // 10 (20 then 12 would be a reset, 22), and the latest value is 20, whichever order the store reads them in. And
+        // a histogram whose tied points differ only in their bucket counts ([2, 0, 2] stored before [0, 4, 0], from none):
+        // the smaller array first (#320), so the buckets' increases add up to [2, 0, 2] rather than [0, 4, 0]. Start time
+        // comes before value: of two tied points, 30 started an hour before and 5 half an hour before, 5 is the latest. NaN
+        // is above every number, on both stores (council r7): of 7 and NaN, tied in all but value, NaN is the latest (and
+        // a sum with it is no number), stored before 7 or after it in the same batch. Behaviour only: both stores' maximums
+        // already order NaN above every number, so these pass without the order's isNaN(value) too (the SQL goldens in
+        // MetricQueryTests pin that); they fail if a store's order or a translation stops putting NaN last.
+        MetricPoint Sum(int seconds, double value, string name = "tied", int startMinutes = -60) => new()
+        {
+            Name = name,
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            Timestamp = M0.AddSeconds(seconds),
+            StartTime = M0.AddMinutes(startMinutes),
+            Value = value,
+            IngestedAt = M0.AddSeconds(seconds),
+        };
+        MetricPoint Histogram(int seconds, long count) => new()
+        {
+            Name = "tied_hist",
+            Type = MetricType.Histogram,
+            Temporality = MetricTemporalities.Cumulative,
+            Timestamp = M0.AddSeconds(seconds),
+            StartTime = M0.AddHours(-1),
+            Count = count,
+            Sum = count * 5,
+            Bounds = [10],
+            BucketCounts = [count, 0],
+            IngestedAt = M0.AddSeconds(seconds),
+        };
+        MetricPoint Buckets(int seconds, long[] buckets) => new()
+        {
+            Name = "tied_buckets",
+            Type = MetricType.Histogram,
+            Temporality = MetricTemporalities.Cumulative,
+            Timestamp = M0.AddSeconds(seconds),
+            StartTime = M0.AddHours(-1),
+            Count = buckets.Sum(),
+            Sum = 0,
+            Min = -2,
+            Max = 2,
+            Bounds = [-1, 1],
+            BucketCounts = buckets,
+            IngestedAt = M0.AddSeconds(seconds),
+        };
+        var data = await Backend.DatasetAsync(
+            "metric-ties",
+            new[] { Sum(-30, 10), Histogram(-30, 2), Buckets(-30, [0, 0, 0]), Sum(30, 20), Histogram(30, 5), Buckets(30, [2, 0, 2]), Sum(30, 30, "tied_start"), Sum(30, double.NaN, "tied_nan"), Sum(30, 7, "tied_nan_after"), Sum(30, double.NaN, "tied_nan_after") },
+            new[] { Sum(30, 12), Histogram(30, 3), Buckets(30, [0, 4, 0]), Sum(30, 5, "tied_start", startMinutes: -30), Sum(30, 7, "tied_nan") });
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from = M0, to = M0.AddMinutes(5) }, Ct);
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(expected, string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell)))));
+    }
+
     private static List<MetricPoint> EdgePoints()
     {
         var before = M0.AddHours(-1);
@@ -565,6 +639,121 @@ public abstract partial class StorageConformanceTests<TBackend>
                 BucketCounts = [i + 3, 0],
                 IngestedAt = at,
             };
+        }
+    }
+
+    [Fact]
+    public async Task Metric_queries_over_thousands_of_points_are_the_same_when_they_spill()
+    {
+        // Three cumulative series of 3,000 points a second (route /a counting by 1, /b by 2, /c by 3), each started before
+        // the range (its first point a baseline), in two batches: increases read every point by series and time, last()
+        // aggregates by series, count() by group. The same results when those aggregations spill to disk (#320).
+        const int points = 3000;
+        MetricPoint Point(int i, string route, int step) => new()
+        {
+            Name = "spill.requests",
+            Type = MetricType.Sum,
+            Temporality = MetricTemporalities.Cumulative,
+            Monotonic = true,
+            Timestamp = M0.AddSeconds(i),
+            StartTime = M0.AddHours(-2),
+            Value = i * step,
+            Attributes = Attributes(("route", route)),
+            IngestedAt = M0,
+        };
+        var series = new[] { ("/a", 1), ("/b", 2), ("/c", 3) };
+        // And a delta histogram, a point a second: its percentiles by time aggregate the buckets by time alone (r4).
+        MetricPoint Histogram(int i) => new()
+        {
+            Name = "spill.latency",
+            Type = MetricType.Histogram,
+            Temporality = MetricTemporalities.Delta,
+            Timestamp = M0.AddSeconds(i),
+            StartTime = M0.AddSeconds(i - 1),
+            Count = 3,
+            Sum = 30 + (i % 50),
+            Bounds = [10, 100],
+            BucketCounts = [2, i % 2, 1 - (i % 2)],
+            IngestedAt = M0,
+        };
+        var all = series.SelectMany(s => Enumerable.Range(0, points).Select(i => Point(i, s.Item1, s.Item2)))
+            .Concat(Enumerable.Range(0, points).Select(Histogram)).ToList();
+        var data = Backend.New();
+        await Backend.SeedAsync(data, all.Where((_, k) => k % 2 == 0).ToArray(), all.Where((_, k) => k % 2 == 1).ToArray());
+        // Whether the query aggregates with a spill limit: a query of increases only when grouped by a key, or by time
+        // over a range with room for many buckets (the wide one: 60 days of 1s buckets), not by time alone over a narrower
+        // one, or not at all (see MetricGroupByLimit).
+        // (A null result: whatever the query returns without spilling, on every backend.)
+        var queries = new (string Query, string? Expected, bool Aggregates, bool Wide)[]
+        {
+            ("metric increase(spill.requests)", "17994", false, false),
+            ("metric increase(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true, false),
+            ("metric last(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true, false),
+            ("metric count(spill.requests) group by time(10m)", "12:00:00 1800; 12:10:00 1800; 12:20:00 1800; 12:30:00 1800; 12:40:00 1800", true, false),
+            ("metric percentile(spill.latency, 90) group by time(10m)", null, true, false),
+            // 3,000 distinct time buckets, each a few numbers (council r7): with a spill limit only over the wide range.
+            ("metric increase(spill.requests) group by time(1s)", null, false, false),
+            ("metric increase(spill.requests) group by time(1s)", null, true, true),
+        };
+
+        async Task<string> RunAsync(string query, bool wide)
+        {
+            var from = wide ? M0.AddDays(-60) : M0.AddHours(-1);
+            var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from, to = M0.AddHours(1), limit = 5000 }, Ct);
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+            var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            return string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell))));
+        }
+
+        static string Key(string query, bool wide) => wide ? query + " (wide)" : query;
+        var results = new Dictionary<string, string>();
+        foreach (var (query, expected, _, wide) in queries)
+        {
+            results[Key(query, wide)] = await RunAsync(query, wide);
+            Assert.Equal(expected ?? results[Key(query, wide)], results[Key(query, wide)]);
+        }
+
+        Assert.Equal(5, results["metric percentile(spill.latency, 90) group by time(10m)"].Split("; ").Length);
+        // A row a second, the same over either range but the first: the series' start (two hours before its first point)
+        // is in the wide range, so that point counts in full; in the narrow one it is only a baseline.
+        var narrowRows = results["metric increase(spill.requests) group by time(1s)"].Split("; ");
+        var wideRows = results[Key("metric increase(spill.requests) group by time(1s)", true)].Split("; ");
+        Assert.Equal((3000, 3000, "12:00:00 null", "12:00:00 0"), (narrowRows.Length, wideRows.Length, narrowRows[0], wideRows[0]));
+        Assert.Equal(narrowRows.Skip(1), wideRows.Skip(1));
+
+        // ClickHouse: the same with the aggregations spilling at 64 KiB, two-level from their first key, and the sort's
+        // limit (a guard) at 64 KiB too.
+        if (data.Metrics is ClickHouseEventStore clickHouse)
+        {
+            const long spillBytes = 64 * 1024;
+            var limit = clickHouse.MetricSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            clickHouse.MetricSpillBytes = spillBytes;
+            clickHouse.ForceTwoLevelAggregation = true;
+            var spills = new List<ClickHouseQueryLog.Spill>();
+            try
+            {
+                foreach (var (query, _, aggregates, wide) in queries)
+                {
+                    var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+                    Assert.Equal(results[Key(query, wide)], await RunAsync(query, wide));
+                    var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes, expected: 1, Ct));
+                    // Sent with the sort's limit, at it whatever the server's memory, in small blocks. (No sort part is
+                    // asserted: ClickHouse reads the points in the order of the table's key, by name, series and time,
+                    // and has little left to sort.) The aggregations by series or group spill parts; a query of
+                    // increases by time alone has no aggregation limit.
+                    Assert.True(spill.SortBytes == spillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
+                    Assert.True(aggregates ? spill.GroupByBytes == spillBytes && spill.AggregationParts > 0 : spill.GroupByBytes == 0, $"{query}: {spill}");
+                    spills.Add(spill);
+                }
+            }
+            finally
+            {
+                clickHouse.MetricSpillBytes = limit;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} metric queries, spilling", string.Join("; ", spills));
         }
     }
 

@@ -140,10 +140,13 @@ public static partial class SqlTranslator
     private static string Plain(string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where, string aggregate) =>
         $"SELECT {Select(keys, aggregate)} FROM {source}{Where(where)}{GroupBy(groups)}";
 
-    // Each series' latest value in the group (by time, then ingest time), added up over the series.
+    // Each series' latest value in the group (by time, then ingest time, then start time, then the larger value, NaN
+    // above every number: as the windows below order a series' points, where both stores sort NaN last), added up over
+    // the series. IsNaN comes before the value to make that order explicit rather than leave it to each store's
+    // comparison of tuples (both already put NaN above every number), so the two stores agree by construction.
     private static string Last(ISqlDialect dialect, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where) =>
         $"SELECT {Select(groups, "sum(m_last) AS r0")} FROM ("
-        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at)", last: true, "m_value")} AS m_last")} "
+        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", $"(timestamp, ingested_at, start_time, {dialect.IsNaN("value")}, value)", last: true, "m_value")} AS m_last")} "
         + $"FROM {source}{Where(where)}{GroupBy(groups, "m_series")}"
         + $"){GroupBy(groups)}";
 
@@ -151,16 +154,24 @@ public static partial class SqlTranslator
     // (aliases m_*, which no column of the source has), the outer one adds up what the function needs. With inRange,
     // the inner query also reads the points before the range (baselines), which the outer one leaves out. A series'
     // first point read counts in full when started (a condition) says the series started after reading starts.
+    // row_number() ignores its frame: it takes ISqlDialect.PreviousFrame so that, on ClickHouse, it is one window with
+    // the previous values' (one pass over the sorted points), whose frame lets it release the rows before it.
+    // A series' points at one time are in ingest order; those ingested together too are in order of start time, then
+    // value (a histogram's count, sum, bounds, then bucket counts), smaller first, as a counter's would be (#320): any order
+    // is a guess, but one guess on every store, so a query's result doesn't hang on the order the rows were read in.
+    // Arrays compare element by element on both (a prefix first).
     private static (string Sql, MetricRawShape Shape) Windowed(
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
         IReadOnlyList<string> where, string? inRange, string? started)
     {
         const string Partition = "series_id";
-        const string Order = "timestamp, ingested_at";
-        string Previous(string column) => dialect.Previous(column, Partition, Order);
+        var order = type == MetricType.Histogram
+            ? "timestamp, ingested_at, start_time, hist_count, hist_sum, bounds, bucket_counts"
+            : "timestamp, ingested_at, start_time, value";
+        string Previous(string column) => dialect.Previous(column, Partition, order);
         var columns = new List<string>(keys)
         {
-            $"row_number() OVER (PARTITION BY {Partition} ORDER BY {Order}) AS m_rn",
+            $"row_number() OVER (PARTITION BY {Partition} ORDER BY {order} {ISqlDialect.PreviousFrame}) AS m_rn",
             "temporality AS m_temp",
             "timestamp AS m_ts",
             "start_time AS m_st",

@@ -150,6 +150,12 @@ public interface ISqlDialect
     string Previous(string expression, string partition, string order);
 
     /// <summary>
+    /// The frame of a metric query's windows over a series' points (<see cref="Previous"/> on ClickHouse, and the row
+    /// numbers beside it): the previous row and this one, so a window holds no more of a series in memory.
+    /// </summary>
+    const string PreviousFrame = "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
+
+    /// <summary>
     /// SQL expression: integer array <paramref name="left"/> minus <paramref name="right"/> element by element, as long
     /// as <paramref name="left"/>; an element <paramref name="right"/> doesn't have counts 0. Each side is a column.
     /// </summary>
@@ -194,6 +200,12 @@ public interface ISqlDialect
     /// <paramref name="expression"/> once (see <see cref="NullIfZero"/>).
     /// </summary>
     SqlFragment NullIfNaN(SqlFragment expression);
+
+    /// <summary>
+    /// SQL expression: whether the double <paramref name="expression"/> is NaN (NULL for NULL), to order NaN above every
+    /// number explicitly rather than by each store's own comparison of tuples (#320).
+    /// </summary>
+    SqlFragment IsNaN(SqlFragment expression);
 
     /// <summary>
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is NaN or infinite (a group or count

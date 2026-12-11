@@ -32,6 +32,17 @@ public sealed partial class ClickHouseEventStore
     internal const string OldAnalyzerSetting = "allow_experimental_analyzer";
 
     /// <summary>
+    /// The setting that has every read of a table in one query see the same parts (1): a flame graph reads its samples
+    /// three times (the top stacks with the total, then the top again and the frames of its stacks, #320), and without it
+    /// rows inserted between the reads can leave a top stack without frames. Off by default (ClickHouse 25.8); a server before it doesn't know it, and a
+    /// settings profile may forbid it: such a server gets the query again without it, as for the spill settings.
+    /// </summary>
+    internal const string SharedSnapshotSetting = "enable_shared_storage_snapshot_in_query";
+
+    /// <summary>Tests: false sends flame graphs without <see cref="SharedSnapshotSetting"/>, as to a server that refuses it.</summary>
+    internal bool AskForSharedSnapshot { get; set; } = true;
+
+    /// <summary>
     /// How long the queries leave out <see cref="SortRatioSetting"/> or <see cref="SortBlockSetting"/> after the server
     /// rejected it, before one query sends it again: an upgrade, a changed profile or another replica may take it by then.
     /// Each setting has its own: a server from 24.5 to 24.11 takes the block size but not the ratio. (Behind a load
@@ -42,7 +53,7 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// The size of the blocks a spilled sort writes (prefer_external_sort_block_bytes; 16 MiB by default, and at least
     /// 128 rows a block either way) in the queries that ask for small ones (trace search and waterfall, the ranked service
-    /// performance lists). Its merge of the files back holds one block per file, which is the whole file when its share of
+    /// performance lists, metric queries). Its merge of the files back holds one block per file, which is the whole file when its share of
     /// the limit (the limit divided among the query's threads) is under the block size: at 16 MiB, a trace search spilling
     /// at 32 MiB on four threads peaked above the same search without spilling (444 against 361 MiB; 287 MiB in 1 MiB
     /// blocks, #317). Smaller blocks make the query slower when it spills (2.8 times as long as in 16 MiB blocks, measured
@@ -68,14 +79,15 @@ public sealed partial class ClickHouseEventStore
     private readonly SpillSetting _sortRatio = new(SortRatioSetting, SortRatioName());
     private readonly SpillSetting _sortBlocks = new(SortBlockSetting, SortBlockName());
     private readonly SpillSetting _oldAnalyzer = new(OldAnalyzerSetting, OldAnalyzerName());
+    private readonly SpillSetting _sharedSnapshot = new(SharedSnapshotSetting, SharedSnapshotName());
 
     /// <summary>Tests: the clock (its monotonic timestamps) that times <see cref="SpillSettingsRetryAfter"/>.</summary>
     internal TimeProvider Time { get; set; } = TimeProvider.System;
 
     /// <summary>
-    /// Tests: makes the service map's, service performance's and the trace reads' aggregations two-level whatever their
-    /// size. ClickHouse spills only a two-level aggregation, which a few spans never become, so the spill settings alone
-    /// don't spill them.
+    /// Tests: makes the service map's, service performance's, the trace reads', the metric queries' and the flame graphs'
+    /// aggregations two-level whatever their size. ClickHouse spills only a two-level aggregation, which a few rows never
+    /// become, so the spill settings alone don't spill them.
     /// </summary>
     internal bool ForceTwoLevelAggregation { get; set; }
 
@@ -100,21 +112,30 @@ public sealed partial class ClickHouseEventStore
     /// again without that one, and the queries leave it out for <see cref="SpillSettingsRetryAfter"/>; then one query tries
     /// it again. (An aggregation spills at the lower of its byte limit and that ratio's, so it needs no such setting.) With
     /// <paramref name="oldAnalyzer"/>, the query also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>),
-    /// with the same fallback. Each query sent is announced to <paramref name="sending"/> (its id and settings) first.
+    /// with the same fallback, and with <paramref name="sharedSnapshot"/> for one snapshot of each table it reads
+    /// (<see cref="SharedSnapshotSetting"/>). A query whose sorts aren't to spill by bytes (<paramref name="sortByBytes"/>
+    /// false) sends neither sort setting. Each query sent is announced to <paramref name="sending"/> (its id and settings)
+    /// first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
         Dictionary<string, object> settings, bool smallSortBlocks, CancellationToken cancellationToken,
-        bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null)
+        bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null,
+        bool sortByBytes = true, bool sharedSnapshot = false)
     {
         // The settings this query sends, each with the state it saw (see SpillSetting.ToSend).
-        var optional = new List<(SpillSetting Setting, object Value, long Seen)>(3);
-        if (_sortRatio.ToSend(Time) is { } ratio)
+        var optional = new List<(SpillSetting Setting, object Value, long Seen)>(4);
+        if (sortByBytes && _sortRatio.ToSend(Time) is { } ratio)
         {
             optional.Add((_sortRatio, 0, ratio));
         }
 
-        if (smallSortBlocks && _sortBlocks.ToSend(Time) is { } blocks)
+        if (sharedSnapshot && _sharedSnapshot.ToSend(Time) is { } snapshot)
+        {
+            optional.Add((_sharedSnapshot, 1, snapshot));
+        }
+
+        if (sortByBytes && smallSortBlocks && _sortBlocks.ToSend(Time) is { } blocks)
         {
             optional.Add((_sortBlocks, SpilledSortBlockBytes, blocks));
         }
@@ -204,6 +225,9 @@ public sealed partial class ClickHouseEventStore
 
     [GeneratedRegex($"(?<![A-Za-z0-9_]){SortBlockSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex SortBlockName();
+
+    [GeneratedRegex($"(?<![A-Za-z0-9_]){SharedSnapshotSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex SharedSnapshotName();
 
     // The old analyzer's setting under either of its names (enable_analyzer from ClickHouse 24.7).
     [GeneratedRegex($"(?<![A-Za-z0-9_])(?:{OldAnalyzerSetting}|enable_analyzer)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
