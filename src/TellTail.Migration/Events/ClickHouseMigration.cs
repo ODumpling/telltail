@@ -412,8 +412,8 @@ public sealed class ClickHouseMigration : IDisposable
         // Left by interrupted copies (of segments since deleted by retention; others were recopied).
         var ours = _state.Snapshot.Concat(_state.Copied.Keys)
             .Select(p => StagingTable(Signals.Single(s => p.StartsWith(s.Folder + "/", StringComparison.Ordinal)), p))
-            .SelectMany(t => new[] { t, FixesTable(t) }).ToHashSet();
-        foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(ours.Contains))
+            .ToHashSet();
+        foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(t => ours.Contains(StagingOf(t))))
         {
             await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
         }
@@ -556,10 +556,10 @@ public sealed class ClickHouseMigration : IDisposable
             // reads the staged attributes).
             var columns = signal.Columns;
             var from = staging;
-            if (await WriteAttributeFixesAsync(signal, path, staging, inPart, $"{queryId}fix{part}-", cancellationToken))
+            if (await WriteAttributeFixesAsync(signal, path, staging, part, inPart, $"{queryId}fix{part}-", cancellationToken))
             {
                 columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS tql_attributes", StringComparison.Ordinal);
-                from = $"{staging} LEFT ANY JOIN {FixesTable(staging)} AS tql_fix ON {staging}.attributes = tql_fix.original";
+                from = $"{staging} LEFT ANY JOIN {FixesTable(staging, part)} AS tql_fix ON {staging}.attributes = tql_fix.original";
             }
 
             var move =
@@ -570,7 +570,7 @@ public sealed class ClickHouseMigration : IDisposable
                 SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
                 """;
             await _client.ExecuteNonQueryAsync(move, null, new QueryOptions { QueryId = queryId + "move" + (parts == 1 ? "" : part.ToString(CultureInfo.InvariantCulture)) }, cancellationToken);
-            await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {FixesTable(staging)}", null, null, cancellationToken);
+            await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {FixesTable(staging, part)}", null, null, cancellationToken);
         }
 
         var after = await CountAsync(_client, present, cancellationToken);
@@ -624,16 +624,35 @@ public sealed class ClickHouseMigration : IDisposable
     /// (<c>isValidJSON</c>); from 26.x they can, reading such an integer as a string (#327), so they are also told by
     /// their numbers: a pattern picks the rows that may hold one (a number of 20 digits, or <c>-</c> and 19, or with a
     /// 3-digit exponent, after <c>:</c>, <c>,</c> or <c>[</c>), and of those, the ones holding an integer of 19 digits or
-    /// more that no Int64 (negative) or UInt64 holds, or a decimal or exponent number that is no finite double (such as
-    /// <c>1e400</c>, or 309 digits and more before a point). Ids and hashes logged as 64-bit integers aren't picked. Such
-    /// text inside a string may pick a row, rewritten to the same values. Every copy that rewrites attributes picks its
-    /// rows with this alone, and finds their rewrites by their text (<see cref="FixesTable"/>).
+    /// more that no Int64 (negative) or UInt64 holds, or a number beyond the largest double (<see cref="BeyondDouble"/>:
+    /// such as <c>1e400</c>, or 309 digits and more before a point). Ids and hashes logged as 64-bit integers aren't
+    /// picked, nor is the largest double as ingest writes it. Such text inside a string may pick a row, rewritten to the
+    /// same values. Every copy that rewrites attributes picks its rows with this alone, and finds their rewrites by their
+    /// text (<see cref="FixesTable"/>).
     /// </summary>
     internal const string AttributesToFix =
         @"(NOT isValidJSON(attributes) OR (match(attributes, '[:,\\[]\\s*(?:-[0-9]{19}|[0-9]{20}|-?[0-9][0-9.]*[eE]\\+?[0-9]{3})') " +
         @"AND arrayExists(tql_n -> (match(tql_n, '^-?[0-9]{19,}$') AND if(startsWith(tql_n, '-'), isNull(toInt64OrNull(tql_n)), isNull(toUInt64OrNull(tql_n)))) " +
-        @"OR (match(tql_n, '[.eE]') AND NOT ifNull(isFinite(toFloat64OrNull(tql_n)), 0)), " +
+        "OR " + BeyondDouble + ", " +
         @"extractAll(attributes, '[:,\\[]\\s*(-?[0-9][0-9.eE+-]*)'))))";
+
+    /// <summary>
+    /// Whether the number <c>tql_n</c> (JSON number text) is beyond the largest double, by its digits alone: the power of
+    /// ten of its first significant digit is past 308, or 308 with significant digits past the largest double's (compared
+    /// as text). Not by parsing it as a float: ClickHouse's default float parsing (<c>precise_float_parsing = 0</c>) may
+    /// round the largest double's own text past it (25.8). A number that rounds to the largest double counts too; ingest
+    /// writes it as the largest double either way.
+    /// </summary>
+    private const string BeyondDouble =
+        @"arrayMap(tql_p -> arrayMap(tql_d -> replaceRegexpOne(replaceRegexpOne(tql_d, '^0+', ''), '0+$', '') != '' " +
+        @"AND arrayMap(tql_e -> tql_e > 308 OR (tql_e = 308 AND replaceRegexpOne(replaceRegexpOne(tql_d, '^0+', ''), '0+$', '') > '" + LargestDoubleDigits + "')), " +
+        @"[toInt64(length(splitByChar('.', tql_p[1])[1])) - 1 - (toInt64(length(tql_d)) - toInt64(length(replaceRegexpOne(tql_d, '^0+', '')))) " +
+        @"+ toInt64OrZero(replaceOne(tql_p[2], '+', ''))])[1], [replaceOne(tql_p[1], '.', '')])[1], " +
+        @"[splitByRegexp('[eE]', if(startsWith(tql_n, '-'), substring(tql_n, 2), tql_n))])[1]";
+
+    // The largest double's 309 digits (it ends in 8: none to strip).
+    private const string LargestDoubleDigits =
+        "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
 
     /// <summary>
     /// Text (UTF-16 characters, originals and rewrites) of the fixes sent in one insert: what the migration holds at once.
@@ -668,20 +687,21 @@ public sealed class ClickHouseMigration : IDisposable
     /// attributes' text, of which the rewrite is a function (two rows with one key, a span sent twice in one batch, may
     /// differ in attributes). Each text is rewritten once, and sent as read, a few MB to an insert (in the request body),
     /// however many there are. Throws if a row to fix has no rewrite there. False when there's none to fix (usually).
-    /// Its queries' ids start with <paramref name="queryId"/>, so a redo stops them too (<see cref="StopEarlierCopyAsync"/>).
+    /// Its read and check carry ids that start with <paramref name="queryId"/>, so a redo stops them too
+    /// (<see cref="StopEarlierCopyAsync"/>); the driver gives each insert an id of its own (it doesn't take one), and the
+    /// redo drops and makes the table again before inserting.
     /// </summary>
-    private async Task<bool> WriteAttributeFixesAsync(Signal signal, string path, string staging, string inPart, string queryId, CancellationToken cancellationToken)
+    private async Task<bool> WriteAttributeFixesAsync(Signal signal, string path, string staging, int part, string inPart, string queryId, CancellationToken cancellationToken)
     {
         if (!signal.ColumnList.Contains("attributes"))
         {
             return false;
         }
 
-        var table = FixesTable(staging);
+        var table = FixesTable(staging, part);
         var created = false;
         var batch = new List<object[]>();
         var chars = 0L;
-        var inserts = 0;
         async Task InsertAsync()
         {
             if (!created)
@@ -693,7 +713,7 @@ public sealed class ClickHouseMigration : IDisposable
                 created = true;
             }
 
-            await _client.InsertBinaryAsync(table, ["original", "fixed"], batch, new InsertOptions { BatchSize = batch.Count, QueryId = queryId + (inserts++).ToString(CultureInfo.InvariantCulture) }, cancellationToken);
+            await _client.InsertBinaryAsync(table, ["original", "fixed"], batch, new InsertOptions { BatchSize = batch.Count }, cancellationToken);
             batch.Clear();
             chars = 0;
         }
@@ -745,8 +765,16 @@ public sealed class ClickHouseMigration : IDisposable
         return true;
     }
 
-    // The rewrites of a staging table's attributes (WriteAttributeFixesAsync), which its copy joins by their text.
-    private static string FixesTable(string staging) => staging + "_fixes";
+    // The rewrites of the attributes in one part of a staging table's move (WriteAttributeFixesAsync), which the part's
+    // move joins by their text.
+    private static string FixesTable(string staging, int part) => staging + "_fixes" + part.ToString(CultureInfo.InvariantCulture);
+
+    // The staging table a table of the migration's is, or holds fixes of (FixesTable).
+    private static string StagingOf(string table)
+    {
+        var at = table.LastIndexOf("_fixes", StringComparison.Ordinal);
+        return at > 0 && table.AsSpan(at + "_fixes".Length).IndexOfAnyExceptInRange('0', '9') < 0 ? table[..at] : table;
+    }
 
     /// <summary>
     /// Per-day rows in the cataloged segments (hot is empty after the seal), from their checkpoints; files of older

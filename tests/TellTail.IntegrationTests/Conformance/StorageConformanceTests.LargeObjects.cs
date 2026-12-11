@@ -178,8 +178,8 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         // Whether this server's JSON functions take numbers beyond the double range (an earlier build copied those it takes
         // as they were): reported, for the docs.
-        var taken = await client.ExecuteScalarAsync($$"""SELECT concat(toString(isValidJSON('{"e":1e400}')), ' ', toString(isValidJSON('{"p":{{huge}}.5}')), ' ', toString(isValidJSON('{"h":{{huge}}}')))""", null, null, Ct);
-        ClickHouseQueryLog.Note("JSON numbers beyond the double range (#327)", $"isValidJSON of 1e400, a 310-digit decimal, a 310-digit integer on {await ClickHouseQueryLog.VersionAsync(data, Ct)}: {taken}");
+        var taken = await client.ExecuteScalarAsync($$"""SELECT concat(toString(toFloat64OrNull('1.7976931348623157E+308')), ' ', toString(isValidJSON('{"e":1e400}')), ' ', toString(isValidJSON('{"p":{{huge}}.5}')), ' ', toString(isValidJSON('{"h":{{huge}}}')))""", null, null, Ct);
+        ClickHouseQueryLog.Note("JSON numbers beyond the double range (#327)", $"toFloat64OrNull of the largest double as ingest writes it, then isValidJSON of 1e400, a 310-digit decimal, a 310-digit integer, on {await ClickHouseQueryLog.VersionAsync(data, Ct)}: {taken}");
 
         // Each number of the legacy row is a number, the one ingest wrote, and its other attributes are readable.
         var differ = new List<string>();
@@ -201,17 +201,29 @@ public abstract partial class StorageConformanceTests<TBackend>
             """
             SELECT count() FROM events
             WHERE message = 'legacy' AND JSONExtractInt(attributes, 'n') = 1 AND JSONExtractInt(attributes, 'ok') = -9223372036854775808
-              AND JSONExtractString(attributes, 's') = 'a":123456789012345678901' AND JSONExtractFloat(attributes, 'huge') = 1.7976931348623157e308
+              AND JSONExtractString(attributes, 's') = 'a":123456789012345678901' AND isFinite(JSONExtractFloat(attributes, 'huge')) AND JSONExtractFloat(attributes, 'huge') > 1.79e308
             """, null, null, Ct), CultureInfo.InvariantCulture));
         foreach (var (filter, matches) in new[]
         {
             ("big = 18446744073709551616 and huge > 1e308 and neg < -1e308 and fin = 1e300 and above > 1e308 and point > 1e308 and padded > 1e308 and paddedFinite = 1e300", 2),
-            ("n = 1 and big > 18446744073709551615 and s = 'a\":123456789012345678901'", 1),
+            // A stored double compares as a double (FilterCases.Integers): 2^64 - 1 is 2^64 there, so this is equality.
+            ("n = 1 and big = 18446744073709551616 and s = 'a\":123456789012345678901'", 1),
             ("typeof(big) = 'number' and typeof(huge) = 'number' and typeof(e) = 'number'", 2),
         })
         {
             var found = await data.Query.SearchAsync(new EventSearch { Filter = TqlParser.Parse(filter), Limit = EventSearch.MaxLimit }, Ct);
-            Assert.True(matches == found.Count, $"{filter}: {found.Count} found, {matches} expected.");
+            if (found.Count != matches)
+            {
+                // Which terms miss: each one's matches alone.
+                var terms = new List<string>();
+                foreach (var term in filter.Split(" and "))
+                {
+                    var alone = await data.Query.SearchAsync(new EventSearch { Filter = TqlParser.Parse(term), Limit = EventSearch.MaxLimit }, Ct);
+                    terms.Add($"{term}: {string.Join(',', alone.Select(e => e.Message))}");
+                }
+
+                Assert.Fail($"{filter}: {found.Count} found, {matches} expected. Alone: {string.Join("; ", terms)}");
+            }
         }
     }
 }

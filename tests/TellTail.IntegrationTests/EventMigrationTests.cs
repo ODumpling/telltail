@@ -391,8 +391,9 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
     /// Attributes the copy rewrites as ingest writes them (<see cref="ClickHouseMigration.AttributesToFix"/>, #327): two
     /// versions of a span sent in one batch (one key) keep their own values; a segment of integers beyond 64 bits whose
     /// rewrites come to megabytes, more than a request field takes, is copied whole; and one of 64-bit ids of 19 and 20
-    /// digits (negative Int64, UInt64) is copied as it is, none of it rewritten. With parts and inserts made small, the
-    /// segments to rewrite move in several parts of their keys (the two versions of a span in one), each of several inserts.
+    /// digits (negative Int64, UInt64) and the largest double as ingest writes it is copied as it is, none of it
+    /// rewritten. With parts and inserts made small, the segments to rewrite move in several parts of their keys (the two
+    /// versions of a span in one), each of several inserts.
     /// </summary>
     [Fact]
     public async Task Attributes_to_rewrite_keep_their_own_values_however_many_there_are()
@@ -429,11 +430,12 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             }), Ct);
             await store.SealAsync(Ct);
 
-            // 64-bit ids of 19 and 20 digits: as they are.
+            // 64-bit ids of 19 and 20 digits, and the largest double as ingest writes it: as they are.
             await store.AppendAsync(Events(1, i => new()
             {
                 ["neg"] = JsonDocument.Parse((negative - i).ToString(CultureInfo.InvariantCulture)).RootElement,
                 ["id"] = JsonDocument.Parse((id + (ulong)i).ToString(CultureInfo.InvariantCulture)).RootElement,
+                ["max"] = JsonDocument.Parse(i % 2 == 0 ? "1.7976931348623157E+308" : "-1.7976931348623157E+308").RootElement,
             }), Ct);
             await store.SealAsync(Ct);
         }
@@ -472,11 +474,12 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             await Counts(ch, "SELECT countIf(JSONType(attributes, 'big') = 'Double'), uniqExact(JSONExtractString(attributes, 'text')) FROM events WHERE has(JSONExtractKeys(attributes), 'big')"));
         Assert.True(await Count(ch, "SELECT sum(length(attributes)) FROM events WHERE has(JSONExtractKeys(attributes), 'big')") > 1024 * 1024);
         Assert.Equal(
-            new long[] { events, events, negative - events + 1, negative, (long)(id % 1_000_000), (long)(id % 1_000_000) + events - 1 },
+            new long[] { events, events, negative - events + 1, negative, (long)(id % 1_000_000), (long)(id % 1_000_000) + events - 1, events },
             await Counts(ch, """
                 SELECT countIf(JSONType(attributes, 'neg') = 'Int64'), countIf(JSONType(attributes, 'id') = 'UInt64'),
                        min(JSONExtractInt(attributes, 'neg')), max(JSONExtractInt(attributes, 'neg')),
-                       min(JSONExtractUInt(attributes, 'id') % 1000000), max(JSONExtractUInt(attributes, 'id') % 1000000)
+                       min(JSONExtractUInt(attributes, 'id') % 1000000), max(JSONExtractUInt(attributes, 'id') % 1000000),
+                       countIf(isFinite(JSONExtractFloat(attributes, 'max')) AND abs(JSONExtractFloat(attributes, 'max')) > 1.79e308)
                 FROM events WHERE has(JSONExtractKeys(attributes), 'neg')
                 """));
 
@@ -485,7 +488,7 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         const string FixInserts = """
             SELECT sum(written_rows), count() FROM system.query_log
             WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
-              AND arrayExists(t -> endsWith(t, '_fixes'), tables) AND NOT query ILIKE '%SELECT%'
+              AND arrayExists(t -> match(t, '_fixes[0-9]+$'), tables) AND NOT query ILIKE '%SELECT%'
             """;
         for (var waited = System.Diagnostics.Stopwatch.StartNew(); ; await Task.Delay(200, Ct))
         {
@@ -509,18 +512,23 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         Assert.True(moves[0] >= 2 && moves[1] >= 2, $"Parts moved: {moves[0]} of spans, {moves[1]} of events.");
         Assert.Equal(1L, moves[2]); // the ids' segment: one move, nothing to fix
 
-        // Every part of the segments to rewrite (each row has a number to fix) wrote its fixes in more than one insert
-        // (their ids: the segment's, then fix, the part and a counter).
-        var perPart = await Counts(ch, """
-            SELECT count(), min(inserts), max(inserts) FROM (
-                SELECT replaceRegexpOne(query_id, '-[0-9]+$', '') AS part, count() AS inserts FROM system.query_log
-                WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
-                  AND match(query_id, ':migration_(spans|events)_[0-9a-f]+:fix[0-9]+-[0-9]+$')
-                GROUP BY part
-            )
-            """);
-        Assert.True(perPart[0] == moves[0] + moves[1] && perPart[1] >= 2, $"{moves[0] + moves[1]} parts moved, {perPart[0]} with fixes, {perPart[1]} to {perPart[2]} inserts each.");
-        Assert.Equal(inserts[1], await Count(ch, "SELECT count() FROM system.query_log WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert' AND match(query_id, ':fix[0-9]+-[0-9]+$')"));
+        // Every part of the segments to rewrite (each row has a number to fix) wrote its fixes, to a table of its own (the
+        // staging table's name, _fixes and the part), in more than one insert.
+        const string FixTables = """
+            SELECT arrayJoin(arrayFilter(t -> match(t, '\\.migration_(spans|events)_[0-9a-f]+_fixes[0-9]+$'), tables)) AS part, count() AS inserts,
+                   groupArray(query_id) AS ids
+            FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert' AND NOT query ILIKE '%SELECT%'
+            GROUP BY part
+            """;
+        var perPart = await Counts(ch, $"SELECT count(), min(inserts), max(inserts), sum(inserts) FROM ({FixTables})");
+        if (perPart[0] != moves[0] + moves[1] || perPart[1] < 2 || perPart[3] != inserts[1])
+        {
+            var ids = await ch.ExecuteScalarAsync(
+                "SELECT toString(groupArray(20)((query_id, tables))) FROM system.query_log WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'",
+                null, null, Ct);
+            Assert.Fail($"{moves[0] + moves[1]} parts moved, {perPart[0]} fixes tables, {perPart[1]} to {perPart[2]} inserts each, {perPart[3]} of {inserts[1]} inserts of fixes. Inserts: {ids}");
+        }
 
         Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
     }
