@@ -184,7 +184,18 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     const verification = {
       passed: true,
       at: '2026-12-03T10:00:00Z',
-      days: [{ signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 10, duplicates: 0, missingCopies: 0 }],
+      days: [
+        {
+          signal: 'events',
+          day: '2026-12-02',
+          embedded: 10,
+          clickHouse: 10,
+          duplicates: 0,
+          missing: 0,
+          inserted: 2,
+          samples: ['0192f: 2 in the segments, 0 in ClickHouse'],
+        },
+      ],
       message: null,
     }
     const calls = stub([
@@ -206,6 +217,8 @@ describe('Settings > Storage > Move to ClickHouse', () => {
       'Until the server restarts, searches, traces, dashboards and alerts still read the embedded store',
     )
     expect(screen.getByText('Every segment and every day matches.')).toBeInTheDocument()
+    expect(screen.getByText('2 copied by the check')).toBeInTheDocument()
+    expect(screen.getByText('e.g. 0192f: 2 in the segments, 0 in ClickHouse')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Cut over to ClickHouse' })).not.toBeInTheDocument()
   })
 
@@ -214,9 +227,18 @@ describe('Settings > Storage > Move to ClickHouse', () => {
       passed: false,
       at: '2026-12-03T10:00:00Z',
       days: [
-        { signal: 'events', day: '2026-12-01', embedded: 5, clickHouse: 5, duplicates: 0, missingCopies: 0 },
-        { signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 7, duplicates: 0, missingCopies: 0 },
-        { signal: 'spans', day: '2026-12-03', embedded: 4, clickHouse: 4, duplicates: 0, missingCopies: 1 },
+        { signal: 'events', day: '2026-12-01', embedded: 5, clickHouse: 5, duplicates: 0, missing: 0, inserted: 0 },
+        { signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 7, duplicates: 0, missing: 0, inserted: 0 },
+        {
+          signal: 'spans',
+          day: '2026-12-03',
+          embedded: 4,
+          clickHouse: 5,
+          duplicates: 2,
+          missing: 1,
+          inserted: 0,
+          samples: ['span 7: 2 in the segments, 1 in ClickHouse', 'span 9: 1 in the segments, 3 in ClickHouse'],
+        },
       ],
       message: 'Verification failed on 2 day(s); nothing was switched.',
     }
@@ -231,7 +253,9 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     expect(await screen.findByText(/2 days differ/)).toBeInTheDocument()
     const rows = screen.getAllByRole('row').filter((row) => within(row).queryByText(/^2026-12-0/))
     expect(within(rows[0]).getByText('3 missing')).toBeInTheDocument()
-    expect(within(rows[1]).getByText('1 copy of a row missing')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('1 missing; 2 stored twice')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('e.g. span 9: 1 in the segments, 3 in ClickHouse')).toBeInTheDocument()
+    expect(screen.getByText(/Rows stored twice or differently stay so/)).toHaveTextContent('delete migration/clickhouse.json')
     expect(within(rows[2]).getByText('Match')).toBeInTheDocument()
 
     await user.click(screen.getByLabelText(/I understand ingest pauses/))

@@ -57,11 +57,11 @@ jobs:
       # clickhouse, clickhouse-current (the conformance suite's trace tests on a current ClickHouse release, and on 26.9, which
       # refuses the old analyzer) and migrated each start their own ClickHouse containers. Each conformance class runs its
       # tests one after another (one xUnit collection), so the six embedded ones are split over two shards to keep the
-      # longest chain short.
+      # longest chain short. The migrated shard also runs the migration tests on a current ClickHouse release (#320).
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests
-        migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
+        migrated: MigratedConformanceTests EventMigrationTests CurrentClickHouseEventMigrationTests StorageMigrationTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
     steps:

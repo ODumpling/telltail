@@ -334,9 +334,10 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
             }
 
             // The migration creates the database when it opens, so the clock is read through it only after that. After the
-            // backfill, the cutover's baseline (PrepareCutOverAsync): ClickHouse's rows per day and the comparison of
-            // copies of rows sharing a light key, whose aggregation by light key has a spill limit; then the same
-            // comparison made to spill (council r4: two-level from the first key, at 1 MiB), which must agree.
+            // backfill, the cutover's baseline (PrepareCutOverAsync): each day's rows and fingerprint on both sides, which
+            // match. Then, with the copies at the same instant (another kind) deleted in ClickHouse, the baseline again,
+            // made to spill (council r4, r5: two-level from the first key, at 1 MiB): the day's fingerprints differ, so it
+            // is checked row by row, an aggregation by row identity with a spill limit, and the missing rows copied again.
             const long ForcedSpillBytes = 1024 * 1024;
             using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
             long since;
@@ -353,47 +354,48 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
                 watch.Stop();
                 baseline = await migration.PrepareCutOverAsync([], cancellationToken: Ct, store: embedded);
 
-                await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
-                var parameters = new ClickHouse.Driver.ADO.Parameters.ClickHouseParameterCollection();
-                parameters.AddParameter("since", since);
-                using (var reader = await client.ExecuteReaderAsync(
-                    """
-                    SELECT multiIf(endsWith(query_id, 'move'), 'move', endsWith(query_id, 'copies'), 'copies',
-                                   query LIKE 'SELECT count() FROM spans WHERE%', 'present', 'compare') AS kind,
-                           formatReadableSize(memory_usage), query_duration_ms, formatReadableSize(read_bytes), Settings['max_bytes_before_external_group_by']
-                    FROM system.query_log
-                    WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
-                      AND (endsWith(query_id, 'move') OR endsWith(query_id, 'copies') OR query LIKE 'SELECT count() FROM spans WHERE%'
-                           OR (query LIKE '%FROM spans%' AND query LIKE '%HAVING c_count > 1%'))
-                    ORDER BY event_time_microseconds
-                    """, parameters, null, Ct))
-                {
-                    while (await reader.ReadAsync(Ct))
-                    {
-                        lines.Add($"{reader.GetString(0)}: {reader.GetString(1)}, {reader.GetValue(2)} ms, read {reader.GetString(3)}");
-                        if (reader.GetString(0) == "compare")
-                        {
-                            Assert.Equal("536870912", reader.GetString(4));
-                        }
-                    }
-                }
-
+                await client.ExecuteNonQueryAsync("ALTER TABLE spans DELETE WHERE kind = 'Client' SETTINGS mutations_sync = 1", null, null, Ct);
                 var forcedSince = await ClickHouseQueryLog.NowAsync(client, Ct);
                 migration.ForceTwoLevelCount = true;
                 migration.CountSpillBytes = ForcedSpillBytes;
                 forced = await migration.PrepareCutOverAsync([], cancellationToken: Ct, store: embedded);
-                spills = await ClickHouseQueryLog.SpillsAsync(client, forcedSince, ForcedSpillBytes, expected: 4, Ct, dispose: false);
+                spills = await ClickHouseQueryLog.SpillsAsync(client, forcedSince, ForcedSpillBytes, expected: 3, Ct, dispose: false);
+
+                await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+                var parameters = new ClickHouse.Driver.ADO.Parameters.ClickHouseParameterCollection();
+                parameters.AddParameter("since", since);
+                using var reader = await client.ExecuteReaderAsync(
+                    """
+                    SELECT multiIf(endsWith(query_id, 'move'), 'move', endsWith(query_id, 'copies'), 'copies', endsWith(query_id, 'verdict'), 'check',
+                                   endsWith(query_id, 'repair'), 'repair', endsWith(query_id, 'verdict-after'), 'check again',
+                                   query LIKE 'SELECT count() FROM spans WHERE%', 'present', 'fingerprints') AS kind,
+                           formatReadableSize(memory_usage), query_duration_ms, formatReadableSize(read_bytes)
+                    FROM system.query_log
+                    WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
+                      AND (endsWith(query_id, 'move') OR endsWith(query_id, 'copies') OR endsWith(query_id, 'verdict') OR endsWith(query_id, 'repair')
+                           OR endsWith(query_id, 'verdict-after') OR query LIKE 'SELECT count() FROM spans WHERE%'
+                           OR (query LIKE '%sumWithOverflow(sipHash64%' AND query LIKE '%FROM spans WHERE%'))
+                    ORDER BY event_time_microseconds
+                    """, parameters, null, Ct);
+                while (await reader.ReadAsync(Ct))
+                {
+                    lines.Add($"{reader.GetString(0)}: {reader.GetString(1)}, {reader.GetValue(2)} ms, read {reader.GetString(3)}");
+                }
             }
 
-            // The retries are other rows (ingested later), and so are the copies at the same instant (another kind): two
-            // rows to a light key on both sides, no copy missing or extra.
-            Assert.Equal(2L * spans, baseline.ClickHouse["spans"].Values.Sum());
-            Assert.All(baseline.Copies!.Values.SelectMany(c => c.Values), c => Assert.Equal((0L, 0L), c));
-            Assert.Equal(JsonSerializer.Serialize(baseline.Copies), JsonSerializer.Serialize(forced.Copies));
-            Assert.Equal(4, spills.Count); // one comparison per signal
+            // The retries are other rows (ingested later), and so are the copies at the same instant (another kind): the
+            // day's fingerprints match, nothing to check. Made to differ, the check finds the deleted copies and copies them
+            // again, spilling (its count, the repair's keys and the count again).
+            var day = DateOnly.FromDateTime(T0.UtcDateTime);
+            Assert.Equal(2L * spans, baseline.ClickHouse["spans"].Values.Sum(p => p.Rows));
+            Assert.Empty(baseline.CheckedDays!["spans"]);
+            var verdict = Assert.Single(forced.CheckedDays!["spans"]).Value.Verdict;
+            Assert.Equal((day, 2L * spans, 2L * spans, 0L, 0L, spans / 20L), (verdict.Day, verdict.Embedded, verdict.ClickHouse, verdict.Duplicates, verdict.Missing, verdict.Inserted));
+            Assert.Equal(3, spills.Count);
             Assert.True(spills.Sum(s => s.AggregationParts) > 0, string.Join("; ", spills));
             Assert.Equal(2L * spans, Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM spans", null, null, Ct), CultureInfo.InvariantCulture));
-            Assert.Contains(lines, l => l.StartsWith("compare:", StringComparison.Ordinal));
+            Assert.Contains(lines, l => l.StartsWith("fingerprints:", StringComparison.Ordinal));
+            Assert.Contains(lines, l => l.StartsWith("repair:", StringComparison.Ordinal));
 
             ClickHouseQueryLog.Note($"ClickHouse migration of two overlapping segments of {spans} wide spans ({watch.ElapsedMilliseconds} ms in all)", string.Join("; ", lines));
         }

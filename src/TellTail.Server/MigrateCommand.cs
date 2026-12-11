@@ -167,6 +167,12 @@ public static class MigrateCommand
             await output.WriteLineAsync($"Copied {copied} segment(s) sealed before the migration started.");
             if (!cutover)
             {
+                // While the server runs, so the cutover (server stopped) needn't.
+                if (await migration.FingerprintAsync(cancellationToken) is > 0 and var fingerprinted)
+                {
+                    await output.WriteLineAsync($"Fingerprinted {fingerprinted} segment(s) copied by an earlier version, for the cutover's check.");
+                }
+
                 await output.WriteLineAsync(
                     "While the migration is in progress the server writes new events and spans to ClickHouse too. To finish: stop the server, "
                     + "run this again with --cutover, then start it.");
@@ -199,7 +205,7 @@ public static class MigrateCommand
         catch (VerificationFailedException e)
         {
             await WriteDaysAsync(error, e.Days);
-            await error.WriteLineAsync($"{e.Message} Run again to retry.");
+            await error.WriteLineAsync($"Verification failed on {e.Days.Count(d => d.Failed)} day(s); nothing was switched. {e.Recovery}");
             return 1;
         }
         catch (EventMigrationException e)
@@ -224,15 +230,37 @@ public static class MigrateCommand
         await writer.WriteLineAsync("Rows per day (embedded / ClickHouse):");
         foreach (var day in days)
         {
-            var copies = string.Join("; ", new[]
+            var notes = new List<string>();
+            if (day.Missing > 0 || day.ClickHouse < day.Embedded)
             {
-                day.Duplicates > 0 ? $"{day.Duplicates} stored twice" : null,
-                day.MissingCopies > 0 ? $"{day.MissingCopies} copies of a row missing" : null,
-            }.OfType<string>());
-            var note = copies.Length > 0 ? "  " + copies
-                : day.ClickHouse < day.Embedded ? "  MISSING"
-                : day.ClickHouse > day.Embedded ? "  more in ClickHouse (e.g. deleted by retention since copied)" : "";
-            await writer.WriteLineAsync($"  {day.Signal} {day.Day:yyyy-MM-dd}: {day.Embedded} / {day.ClickHouse}{note}");
+                notes.Add(day.Missing > 0 ? $"{day.Missing} MISSING" : "MISSING");
+            }
+
+            if (day.Changed > 0)
+            {
+                notes.Add($"{day.Changed} stored differently (ClickHouse has other rows with their ids and ingest time)");
+            }
+
+            if (day.Duplicates > 0)
+            {
+                notes.Add($"{day.Duplicates} stored twice");
+            }
+
+            if (day.Inserted > 0)
+            {
+                notes.Add($"{day.Inserted} copied by the cutover's check");
+            }
+
+            if (day.ClickHouse - day.Duplicates > day.Embedded)
+            {
+                notes.Add("more in ClickHouse (e.g. deleted by retention since copied)");
+            }
+
+            await writer.WriteLineAsync($"  {day.Signal} {day.Day:yyyy-MM-dd}: {day.Embedded} / {day.ClickHouse}{(notes.Count > 0 ? "  " + string.Join("; ", notes) : "")}");
+            foreach (var sample in (day.Failed || day.Inserted > 0 ? day.Samples : null) ?? [])
+            {
+                await writer.WriteLineAsync($"    e.g. {sample}");
+            }
         }
     }
 

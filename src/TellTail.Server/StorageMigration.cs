@@ -413,7 +413,7 @@ public sealed partial class StorageMigration(
         catch (VerificationFailedException e)
         {
             _verification = new MigrationVerification(false, time.GetUtcNow(), e.Days, e.Message);
-            return Conflict($"{e.Message} Ingest has resumed; fix the cause and try again.");
+            return Conflict($"{e.Message} Ingest has resumed. {e.Recovery}");
         }
         catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
         {
