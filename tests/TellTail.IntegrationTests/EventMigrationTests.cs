@@ -440,8 +440,10 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             await store.SealAsync(Ct);
         }
 
-        // About 600 KB of span attributes to fix, and 1.3 MB of events: parts of 256 KB, inserts of 64K characters.
-        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        // About 600 KB of span attributes to fix, and 1.3 MB of events: parts of 256 KB, inserts of 64K characters. In a
+        // session (a connection string may ask for one), which runs one query at a time: the fixes are read and inserted
+        // outside it.
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection + ";UseSession=true", Ct))
         {
             migration.FixBytesPerPart = 256 * 1024;
             migration.FixCharsPerInsert = 64 * 1024;

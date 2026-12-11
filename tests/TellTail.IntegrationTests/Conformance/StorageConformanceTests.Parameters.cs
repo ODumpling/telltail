@@ -301,7 +301,7 @@ public abstract partial class StorageConformanceTests<TBackend>
                 .ToList();
             var scalars = parameters.Where(p => p.Name.StartsWith("tql", StringComparison.Ordinal) && p.Name.AsSpan(3).IndexOfAnyExceptInRange('0', '9') < 0).Select(p => p.Name).ToList();
             var arrays = parameters.Where(p => p.Name.StartsWith(ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal))
-                .Select(p => (p.Name, Values: p.Value.Trim('[', ']').Length == 0 ? 0 : p.Value.Count(c => c == ',') + 1)) // numbers: no commas of their own
+                .Select(p => (p.Name, Values: ArrayLength(p.Value)))
                 .ToList();
             if (scalars.Count + arrays.Count > 0)
             {
@@ -312,6 +312,50 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(sent.Select(s => s.Id), requests.Select(r => r.Id));
         return (traces, sent, requests, store.ParameterBudget());
+    }
+
+    [Theory]
+    [InlineData("[]", 0)]
+    [InlineData("[1]", 1)]
+    [InlineData("[0,1.5,-2e300]", 3)]
+    [InlineData("['a,b','c\\',d','']", 3)]
+    [InlineData("['\\\\',']',[1,2]]", 3)]
+    public void Array_parameters_count_their_elements(string array, int elements) =>
+        Assert.Equal(elements, ArrayLength(array));
+
+    // The elements of an array parameter as the driver sends it (ClickHouse's array text): commas at its top level, outside
+    // quoted strings (in which a backslash escapes the next character).
+    private static int ArrayLength(string array)
+    {
+        Assert.True(array.StartsWith('[') && array.EndsWith(']'), $"Not an array: {array}");
+        var (depth, commas, any) = (0, 0, false);
+        for (var i = 1; i < array.Length - 1; i++)
+        {
+            var c = array[i];
+            if (c == '\'')
+            {
+                for (i++; i < array.Length - 1 && array[i] != '\''; i++)
+                {
+                    i += array[i] == '\\' ? 1 : 0;
+                }
+            }
+            else if (c is '[' or '(')
+            {
+                depth++;
+            }
+            else if (c is ']' or ')')
+            {
+                depth--;
+            }
+            else if (c == ',' && depth == 0)
+            {
+                commas++;
+            }
+
+            any |= !char.IsWhiteSpace(c);
+        }
+
+        return any ? commas + 1 : 0;
     }
 
     // What read returns with the store packing every value it can (ClickHouseEventStore.PackAllParameters), in a flow

@@ -149,6 +149,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             ("eNeg", "-1e400", "-" + Largest),
             ("padded", "1e+0400", Largest),
             ("paddedFinite", "1e+0300", "1e+0300"),
+            ("eHuge", "1e99999999999999999999", Largest), // an exponent past Int64
+            ("eHugeNeg", "-1e+99999999999999999999", "-" + Largest),
+            ("eLong", "1e+00000000000000000000400", Largest), // 400, after its zeros
         };
         string Json(Func<(string Key, string Legacy, string Rewritten), string> value, string rest) =>
             "{" + string.Join(",", numbers.Select(n => $"\"{n.Key}\":{value(n)}")) + rest + "}";
@@ -205,7 +208,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             """, null, null, Ct), CultureInfo.InvariantCulture));
         foreach (var (filter, matches) in new[]
         {
-            ("big = 18446744073709551616 and huge > 1e308 and neg < -1e308 and fin = 1e300 and above > 1e308 and point > 1e308 and padded > 1e308 and paddedFinite = 1e300", 2),
+            ("big = 18446744073709551616 and huge > 1e308 and neg < -1e308 and fin = 1e300 and above > 1e308 and point > 1e308 and padded > 1e308 and paddedFinite = 1e300 and eHuge > 1e308 and eHugeNeg < -1e308 and eLong > 1e308", 2),
             // A stored double compares as a double (FilterCases.Integers): 2^64 - 1 is 2^64 there, so this is equality.
             ("n = 1 and big = 18446744073709551616 and s = 'a\":123456789012345678901'", 1),
             ("typeof(big) = 'number' and typeof(huge) = 'number' and typeof(e) = 'number'", 2),
