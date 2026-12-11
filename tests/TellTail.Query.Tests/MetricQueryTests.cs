@@ -211,6 +211,18 @@ public sealed class MetricQueryTests
     }
 
     [Fact]
+    public void Last_on_DuckDB_orders_NaN_above_every_number_as_on_ClickHouse()
+    {
+        var result = SqlTranslator.TranslateMetric(
+            TqlParser.ParseMetric("metric last(cpu)"), MetricType.Gauge, DuckDbDialect.Instance, "metric_points", [], "$limit");
+
+        Assert.Equal(
+            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, arg_max(value, (timestamp, ingested_at, start_time, isnan(value), value)) AS m_last "
+            + "FROM metric_points WHERE name = $tql0 AND type = $tql1 GROUP BY m_series) LIMIT $limit",
+            result.Sql);
+    }
+
+    [Fact]
     public void Histogram_averages_divide_the_sum_by_the_count()
     {
         var result = SqlTranslator.TranslateMetric(

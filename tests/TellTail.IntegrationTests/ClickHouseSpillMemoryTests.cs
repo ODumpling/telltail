@@ -15,10 +15,16 @@ namespace TellTail.IntegrationTests;
 /// conformance spill reruns check results and spill counters on a few spans; these need more rows than every backend
 /// should seed, so they run on ClickHouse alone: the oldest release the conformance suite runs on here.
 /// </summary>
-public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ClickHouseSpillMemoryTests<ClickHouseBackend>(fixture);
+public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ClickHouseSpillMemoryTests<ClickHouseBackend>(fixture)
+{
+    protected override bool FlameGraphPeaksWellAboveTheLimit => true;
+}
 
 /// <summary>The same on a current ClickHouse release (see <see cref="CurrentClickHouseBackend"/>; #320).</summary>
-public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend fixture) : ClickHouseSpillMemoryTests<CurrentClickHouseBackend>(fixture);
+public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend fixture) : ClickHouseSpillMemoryTests<CurrentClickHouseBackend>(fixture)
+{
+    protected override bool FlameGraphPeaksWellAboveTheLimit => false;
+}
 
 /// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
 public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : IClassFixture<TBackend>
@@ -34,6 +40,14 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-03T12:00:00Z", CultureInfo.InvariantCulture);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>
+    /// Whether this release's flame graph of a million stacks peaks well above the spill limit without it (over 3×), so
+    /// that the limit must lower the peak: 25.8 does (117 to 133 MiB against 32), 26.11 doesn't (65 to 78 MiB). Fixed
+    /// per release rather than read from the measurement, so a drift across the line fails with its numbers instead of
+    /// quietly asserting less.
+    /// </summary>
+    protected abstract bool FlameGraphPeaksWellAboveTheLimit { get; }
 
     [Fact]
     public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_default_blocks()
@@ -151,10 +165,14 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         // What the limit guarantees, where the query without it peaks well above the limit (25.8: 117 to 133 MiB): it peaks
         // well below that (measured 80 to 107 MiB, #320), and about as the query before #320 (104 against 106 MiB, either
         // way by a percent or two between runs: its windows hold a row per stack, which only shows past millions of
-        // stacks), so that comparison allows a tenth. A server that needs little more than the limit anyway (26.11: 65.3
-        // MiB without it, 64.1 MiB with it, in 1,024 parts) has little to lower: there the limit only mustn't raise the
-        // peak. Durations are reported, not asserted.
-        if (free.Spill.MemoryBytes > 3 * SpillBytes)
+        // stacks), so that comparison allows a tenth. A server that needs little more than the limit anyway (26.11: 65 to
+        // 78 MiB without it, 60 to 64 MiB with it, in 1,024 parts) has little to lower: there the limit only mustn't raise
+        // the peak. Which of the two a release is, is fixed (FlameGraphPeaksWellAboveTheLimit) and checked here. Durations
+        // are reported, not asserted.
+        Assert.True(
+            free.Spill.MemoryBytes > 3 * SpillBytes == FlameGraphPeaksWellAboveTheLimit,
+            $"expected the flame graph without the limit to peak {(FlameGraphPeaksWellAboveTheLimit ? "above" : "at most")} 3 × {SpillBytes / (1024 * 1024)} MiB on this release: {free.Spill}");
+        if (FlameGraphPeaksWellAboveTheLimit)
         {
             Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes * 9 / 10, $"without spilling: {free.Spill}; with: {spill.Spill}");
             Assert.True(spill.Spill.MemoryBytes <= previous.Spill.MemoryBytes * 11 / 10, $"before #320: {previous.Spill}; now: {spill.Spill}");
