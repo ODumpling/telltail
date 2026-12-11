@@ -625,7 +625,7 @@ public sealed class ClickHouseMigration : IDisposable
     /// their numbers: a pattern picks the rows that may hold one (a number of 20 digits, or <c>-</c> and 19, or with a
     /// 3-digit exponent, after <c>:</c>, <c>,</c> or <c>[</c>), and of those, the ones holding an integer of 19 digits or
     /// more that no Int64 (negative) or UInt64 holds, or a number beyond the largest double (<see cref="BeyondDouble"/>:
-    /// such as <c>1e400</c>, or more than 309 digits before a point, or 309 digits above the largest double's). Ids and
+    /// such as <c>1e400</c>, or more than 309 digits before a point, or of 309 digits and above the largest double). Ids and
     /// hashes logged as 64-bit integers aren't picked, nor is the largest double as ingest writes it. Such text inside a
     /// string may pick a row, rewritten to the same values. Every copy that rewrites attributes picks its rows with this
     /// alone, and finds their rewrites by their text (<see cref="FixesTable"/>).
@@ -641,14 +641,15 @@ public sealed class ClickHouseMigration : IDisposable
     /// ten of its first significant digit is past 308, or 308 with significant digits past the largest double's (compared
     /// as text). Not by parsing it as a float: ClickHouse's default float parsing (<c>precise_float_parsing = 0</c>) may
     /// round the largest double's own text past it (25.8). A number that rounds to the largest double counts too; ingest
-    /// writes it as the largest double either way. An exponent of more than 18 digits (after leading zeros) is past any
-    /// bound (no Int64 holds it), its sign telling which way.
+    /// writes it as the largest double either way. An exponent of more than 18 digits (after leading zeros) counts as 10^18,
+    /// its sign kept: a shortcut for the comparison, as a number with such an exponent is far past the double range either
+    /// way (a mantissa would need some 10^18 digits to bring it back).
     /// </summary>
     internal const string BeyondDouble =
         @"arrayMap(tql_p -> arrayMap(tql_d -> replaceRegexpOne(replaceRegexpOne(tql_d, '^0+', ''), '0+$', '') != '' " +
         @"AND arrayMap(tql_e -> tql_e > 308 OR (tql_e = 308 AND replaceRegexpOne(replaceRegexpOne(tql_d, '^0+', ''), '0+$', '') > '" + LargestDoubleDigits + "'), " +
         @"[toInt64(length(splitByChar('.', tql_p[1])[1])) - 1 - (toInt64(length(tql_d)) - toInt64(length(replaceRegexpOne(tql_d, '^0+', '')))) " +
-        @"+ if(length(replaceRegexpOne(tql_p[2], '^[+-]?0*', '')) > 18, 1000000, toInt64OrZero(replaceRegexpOne(tql_p[2], '^[+-]?0*', ''))) * if(startsWith(tql_p[2], '-'), -1, 1)])[1], [replaceOne(tql_p[1], '.', '')])[1], " +
+        @"+ if(length(replaceRegexpOne(tql_p[2], '^[+-]?0*', '')) > 18, 1000000000000000000, toInt64OrZero(replaceRegexpOne(tql_p[2], '^[+-]?0*', ''))) * if(startsWith(tql_p[2], '-'), -1, 1)])[1], [replaceOne(tql_p[1], '.', '')])[1], " +
         @"[splitByRegexp('[eE]', if(startsWith(tql_n, '-'), substring(tql_n, 2), tql_n))])[1]";
 
     // The largest double's 309 digits (it ends in 8: none to strip).
@@ -710,8 +711,8 @@ public sealed class ClickHouseMigration : IDisposable
                 // In memory, as the copy's join holds it anyway; no parts to merge. A Memory table lives on the server
                 // that made it alone: TellTail supports one ClickHouse server (not replicas), which runs every statement here.
                 // Outside any session, as the inserts are (the read below holds a session's lock while they run).
-                await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, OutsideSession, cancellationToken);
-                await _client.ExecuteNonQueryAsync($"CREATE TABLE {table} (original String, fixed String) ENGINE = Memory", null, OutsideSession, cancellationToken);
+                await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, new QueryOptions { UseSession = false }, cancellationToken);
+                await _client.ExecuteNonQueryAsync($"CREATE TABLE {table} (original String, fixed String) ENGINE = Memory", null, new QueryOptions { UseSession = false }, cancellationToken);
                 created = true;
             }
 
@@ -768,8 +769,6 @@ public sealed class ClickHouseMigration : IDisposable
 
         return true;
     }
-
-    private static readonly QueryOptions OutsideSession = new() { UseSession = false };
 
     // The rewrites of the attributes in one part of a staging table's move (WriteAttributeFixesAsync), which the part's
     // move joins by their text.

@@ -244,12 +244,17 @@ public abstract partial class StorageConformanceTests<TBackend>
             Assert.Equal(values, r.Scalars);
         });
 
-        // Packed: arrays in every query, holding each value not sent as it is, within the budget.
+        // Packed: arrays in every query, which with the values still sent as they are hold the same values (as many
+        // times each), within the budget.
+        var expected = values.Select(v => v.Value).Order(StringComparer.Ordinal).ToList();
         Assert.All(packed.Requests, r =>
         {
             Assert.NotEmpty(r.Arrays);
-            Assert.Subset(values.ToHashSet(StringComparer.Ordinal), r.Scalars.ToHashSet(StringComparer.Ordinal));
-            Assert.Equal(values.Count - r.Scalars.Count, r.Arrays.Sum(a => a.Values));
+            Assert.Subset(values.Select(v => v.Name).ToHashSet(StringComparer.Ordinal), r.Scalars.Select(v => v.Name).ToHashSet(StringComparer.Ordinal));
+            var held = r.Scalars.Select(v => v.Value).Concat(r.Arrays.SelectMany(a => a.Values)).Order(StringComparer.Ordinal).ToList();
+            Assert.True(expected.SequenceEqual(held, StringComparer.Ordinal),
+                $"Query {r.Id}: {held.Count} values for {expected.Count}; missing [{string.Join(", ", expected.Except(held))}], " +
+                $"extra [{string.Join(", ", held.Except(expected))}].");
             Assert.True(r.Parameters <= packed.Budget, $"{r.Parameters} parameters, budget {packed.Budget}.");
         });
     }
@@ -257,13 +262,14 @@ public abstract partial class StorageConformanceTests<TBackend>
     /// <summary>
     /// Lists traces on a store of its own on <paramref name="data"/>'s server, with every value packed when
     /// <paramref name="packed"/> (<see cref="PackedAsync"/>): the traces, the trace search queries it sent (as
-    /// <c>TraceSearchSent</c> announces them), and the request each sent with the translator's values: its scalar values'
-    /// names, its arrays' names and lengths, and its parameters in all. A request is the query announced last before it.
+    /// <c>TraceSearchSent</c> announces them), and the request each sent with the translator's values: its scalar
+    /// values' names and values, its arrays' names and elements (<see cref="ArrayElements"/>), and its parameters in
+    /// all. A request belongs to the announced query whose id it sends as <c>query_id</c>.
     /// </summary>
     private static async Task<(
         IReadOnlyList<TraceSummary> Traces,
         List<(string Id, IReadOnlyDictionary<string, object> Settings)> Sent,
-        List<(string Id, List<string> Scalars, List<(string Name, int Values)> Arrays, int Parameters)> Requests,
+        List<(string Id, List<(string Name, string Value)> Scalars, List<(string Name, List<string> Values)> Arrays, int Parameters)> Requests,
         int Budget)> TraceSearchRequestsAsync(Dataset data, TraceSearch search, bool packed)
     {
         var log = new List<(string? Id, IReadOnlyDictionary<string, object>? Settings, string? Query)>();
@@ -284,29 +290,31 @@ public abstract partial class StorageConformanceTests<TBackend>
         var traces = packed ? await PackedAsync(() => store.ListTracesAsync(search, Ct)) : await store.ListTracesAsync(search, Ct);
 
         var sent = new List<(string Id, IReadOnlyDictionary<string, object> Settings)>();
-        var requests = new List<(string Id, List<string> Scalars, List<(string Name, int Values)> Arrays, int Parameters)>();
-        string? last = null;
+        var requests = new List<(string Id, List<(string Name, string Value)> Scalars, List<(string Name, List<string> Values)> Arrays, int Parameters)>();
         foreach (var (id, settings, query) in log)
         {
             if (id is not null)
             {
                 sent.Add((id, settings!));
-                last = id;
                 continue;
             }
 
-            var parameters = query!.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
-                .Where(f => f.StartsWith("param_", StringComparison.Ordinal))
-                .Select(f => (Name: f[6..f.IndexOf('=', StringComparison.Ordinal)], Value: Uri.UnescapeDataString(f[(f.IndexOf('=', StringComparison.Ordinal) + 1)..])))
+            var fields = query!.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
+                .Select(f => f.IndexOf('=', StringComparison.Ordinal) is var at and >= 0
+                    ? (Name: Uri.UnescapeDataString(f[..at]), Value: Uri.UnescapeDataString(f[(at + 1)..]))
+                    : (Name: Uri.UnescapeDataString(f), Value: ""))
                 .ToList();
-            var scalars = parameters.Where(p => p.Name.StartsWith("tql", StringComparison.Ordinal) && p.Name.AsSpan(3).IndexOfAnyExceptInRange('0', '9') < 0).Select(p => p.Name).ToList();
+            var parameters = fields.Where(f => f.Name.StartsWith("param_", StringComparison.Ordinal)).Select(f => (Name: f.Name[6..], f.Value)).ToList();
+            var scalars = parameters.Where(p => p.Name.StartsWith("tql", StringComparison.Ordinal) && p.Name.AsSpan(3).IndexOfAnyExceptInRange('0', '9') < 0).ToList();
             var arrays = parameters.Where(p => p.Name.StartsWith(ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal))
-                .Select(p => (p.Name, Values: ArrayLength(p.Value)))
+                .Select(p => (p.Name, Values: ArrayElements(p.Value)))
                 .ToList();
             if (scalars.Count + arrays.Count > 0)
             {
-                Assert.True(last is not null, "A request of the translator's values before any trace search query.");
-                requests.Add((last!, scalars, arrays, parameters.Count));
+                var queryId = fields.Where(f => f.Name == "query_id").Select(f => f.Value).SingleOrDefault();
+                Assert.True(queryId is not null && sent.Any(s => s.Id == queryId),
+                    $"A request of the translator's values with query_id {queryId ?? "(none)"}, not a trace search query announced before it.");
+                requests.Add((queryId!, scalars, arrays, parameters.Count));
             }
         }
 
@@ -315,47 +323,63 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Theory]
-    [InlineData("[]", 0)]
-    [InlineData("[1]", 1)]
-    [InlineData("[0,1.5,-2e300]", 3)]
-    [InlineData("['a,b','c\\',d','']", 3)]
-    [InlineData("['\\\\',']',[1,2]]", 3)]
-    public void Array_parameters_count_their_elements(string array, int elements) =>
-        Assert.Equal(elements, ArrayLength(array));
+    [InlineData("[]", "")]
+    [InlineData("[1]", "1")]
+    [InlineData("[0,1.5,-2e300]", "0|1.5|-2e300")]
+    [InlineData("['a,b','c\\',d','']", "a,b|c',d|")]
+    [InlineData("['\\\\',']',[1,'2,\\'3']]", "\\|]|[1,'2,\\'3']")]
+    public void Array_parameters_hold_their_elements(string array, string elements) =>
+        Assert.Equal(elements, string.Join('|', ArrayElements(array)));
 
-    // The elements of an array parameter as the driver sends it (ClickHouse's array text): commas at its top level, outside
-    // quoted strings (in which a backslash escapes the next character).
-    private static int ArrayLength(string array)
+    // The elements of an array parameter as the driver sends it (ClickHouse's array text), each as a scalar parameter
+    // sends it: split at the commas at its top level, outside quoted strings (in which a backslash escapes the next
+    // character), with a quoted string unquoted. A nested array or tuple stays as its text.
+    private static List<string> ArrayElements(string array)
     {
         Assert.True(array.StartsWith('[') && array.EndsWith(']'), $"Not an array: {array}");
-        var (depth, commas, any) = (0, 0, false);
+        var elements = new List<string>();
+        var element = new System.Text.StringBuilder();
+        var (depth, any) = (0, false);
         for (var i = 1; i < array.Length - 1; i++)
         {
             var c = array[i];
+            any |= !char.IsWhiteSpace(c);
             if (c == '\'')
             {
+                // At the top level the string is the element, unquoted; nested, it stays as its text.
+                var nested = depth > 0;
+                element.Append(nested ? "'" : "");
                 for (i++; i < array.Length - 1 && array[i] != '\''; i++)
                 {
-                    i += array[i] == '\\' ? 1 : 0;
+                    if (array[i] == '\\')
+                    {
+                        element.Append(nested ? "\\" : "");
+                        i++;
+                    }
+
+                    element.Append(array[i]);
                 }
-            }
-            else if (c is '[' or '(')
-            {
-                depth++;
-            }
-            else if (c is ']' or ')')
-            {
-                depth--;
+
+                element.Append(nested ? "'" : "");
             }
             else if (c == ',' && depth == 0)
             {
-                commas++;
+                elements.Add(element.ToString().Trim());
+                element.Clear();
             }
-
-            any |= !char.IsWhiteSpace(c);
+            else
+            {
+                depth += c is '[' or '(' ? 1 : c is ']' or ')' ? -1 : 0;
+                element.Append(c);
+            }
         }
 
-        return any ? commas + 1 : 0;
+        if (any)
+        {
+            elements.Add(element.ToString().Trim());
+        }
+
+        return elements;
     }
 
     // What read returns with the store packing every value it can (ClickHouseEventStore.PackAllParameters), in a flow
