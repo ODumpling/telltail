@@ -393,7 +393,7 @@ public sealed partial class StorageMigration(
             {
             }
 
-            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken, store);
+            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken);
             TimeSpan held;
             using (await writes.HoldWritesAsync(cancellationToken))
             {
@@ -413,7 +413,7 @@ public sealed partial class StorageMigration(
         catch (VerificationFailedException e)
         {
             _verification = new MigrationVerification(false, time.GetUtcNow(), e.Days, e.Message);
-            return Conflict($"{e.Message} Ingest has resumed. {e.Recovery}");
+            return Conflict($"{e.Message} Ingest has resumed; fix the cause and try again.");
         }
         catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
         {

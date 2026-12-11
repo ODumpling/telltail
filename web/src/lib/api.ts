@@ -1539,22 +1539,7 @@ export type MigrationPhase =
   | 'cutOver'
 
 /** Rows of one signal on one UTC day, in each store. */
-export type DayCount = {
-  signal: string
-  day: string
-  embedded: number
-  clickHouse: number
-  /** Copies of rows ClickHouse has more of than the embedded store (found when the day was checked row by row). */
-  duplicates: number
-  /** Copies of rows the embedded store has and ClickHouse still lacks after the check. */
-  missing: number
-  /** Copies of rows the check copied because ClickHouse lacked them. */
-  inserted: number
-  /** Of the missing, rows ClickHouse holds another row with the same ids and ingest time of: stored differently. */
-  changed?: number
-  /** A few of the rows that differ: light key, then the copies in each store. */
-  samples?: string[] | null
-}
+export type DayCount = { signal: string; day: string; embedded: number; clickHouse: number; duplicates: number }
 
 export type SegmentCheckpoint = { signal: string; path: string; rows: number; inserted: number; copiedAt: string }
 
