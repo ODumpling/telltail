@@ -30,7 +30,7 @@ A folder is refused when it, its manifest or the program it starts is a symbolic
 
 ### The webhook plugin
 
-The repository has a webhook plugin, `plugins/webhook`: it posts alert notifications (the [built-in webhook channel's](/features/dashboards-alerts#webhook-payload) body and signature, byte for byte) and forwarded events (newline-delimited CLEF) to a URL. It runs with `dotnet`, so the host needs the .NET 10 runtime on its `PATH`: the Docker image has it; the service packages are self-contained, so install the runtime next to them. Build it into the plugins folder:
+The repository has a webhook plugin, `plugins/webhook`: it posts alert notifications (the [built-in webhook channel's](/features/dashboards-alerts#webhook-payload) body and signature, byte for byte) and forwarded events (newline-delimited CLEF) to a URL. It runs with `dotnet`, so the host needs the .NET Runtime 10.0.16 or later on its `PATH`: the Docker image has it; the service packages are self-contained, so install the runtime next to them. Build it into the plugins folder:
 
 ```sh
 dotnet publish plugins/webhook -c Release -o /data/plugins/webhook
