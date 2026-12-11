@@ -387,6 +387,74 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             rows);
     }
 
+    /// <summary>
+    /// Attributes the copy rewrites as ingest writes them (<see cref="ClickHouseMigration.AttributesToFix"/>, #327): two
+    /// versions of a span sent in one batch (one key) keep their own values, and a segment whose rewrites come to megabytes,
+    /// more than a request field takes, is copied whole.
+    /// </summary>
+    [Fact]
+    public async Task Attributes_to_rewrite_keep_their_own_values_however_many_there_are()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        const int events = 3000;
+        const ulong id = 12_345_678_901_234_567_890;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync(
+            [
+                Span("s1", T0) with { Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonDocument.Parse("18446744073709551616").RootElement } },
+                Span("s1", T0) with { Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonDocument.Parse("36893488147419103232").RootElement } },
+            ], Ct);
+            await store.SealSpansAsync(Ct);
+
+            // Each with a 64-bit integer of 20 digits, which the copy rewrites (as it is), and text of its own.
+            await store.AppendAsync(
+            [
+                .. Enumerable.Range(0, events).Select(i => new LogEvent
+                {
+                    Id = Guid.NewGuid(),
+                    Timestamp = T0.AddMilliseconds(i),
+                    IngestedAt = T0,
+                    Level = LogLevels.Information,
+                    Message = "id",
+                    MessageTemplate = "id",
+                    TemplateHash = 1,
+                    Attributes = new Dictionary<string, JsonElement>
+                    {
+                        ["id"] = JsonDocument.Parse((id + (ulong)i).ToString(CultureInfo.InvariantCulture)).RootElement,
+                        ["text"] = JsonSerializer.SerializeToElement(new string('x', 400) + i.ToString(CultureInfo.InvariantCulture)),
+                    },
+                    Resource = new Dictionary<string, string>(),
+                }),
+            ], Ct);
+            await store.SealAsync(Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            await migration.BackfillAsync(cancellationToken: Ct);
+        }
+
+        using (var reader = await ch.ExecuteReaderAsync("SELECT JSONExtractFloat(attributes, 'big') FROM spans ORDER BY 1", null, null, Ct))
+        {
+            var bigs = new List<double>();
+            while (await reader.ReadAsync(Ct))
+            {
+                bigs.Add(reader.GetDouble(0));
+            }
+
+            Assert.Equal([18446744073709551616.0, 36893488147419103232.0], bigs);
+        }
+
+        Assert.Equal(
+            new long[] { events, events, (long)(id % 1_000_000), (long)(id % 1_000_000) + events - 1 },
+            await Counts(ch, "SELECT count(), uniqExact(JSONExtractUInt(attributes, 'id')), min(JSONExtractUInt(attributes, 'id') % 1000000), max(JSONExtractUInt(attributes, 'id') % 1000000) FROM events"));
+        Assert.True(await Count(ch, "SELECT sum(length(attributes)) FROM events") > 1024 * 1024);
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
+    }
+
     [Fact]
     public async Task Refuses_a_target_with_data_and_bad_arguments()
     {

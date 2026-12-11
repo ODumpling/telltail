@@ -109,7 +109,6 @@ public sealed class ClickHouseMigration : IDisposable
             DuckDbEventStore.SegmentsFolder,
             "timestamp",
             "id",
-            "toString(id)",
             "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group, pattern",
             "timestamp DateTime64(6, 'UTC'), ingested_at DateTime64(6, 'UTC'), id FixedString(16), level String, message_template String, " +
             "message String, template_hash UInt32, exception Nullable(String), service Nullable(String), environment Nullable(String), " +
@@ -126,7 +125,6 @@ public sealed class ClickHouseMigration : IDisposable
             "start",
             // A span sent twice (client retry) is stored twice, ingested at different times; reads show it once.
             "(trace_id, span_id, ingested_at)",
-            "concat(trace_id, '/', span_id, '/', toString(ingested_at))",
             "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id, error_group",
             "trace_id String, span_id String, parent_span_id Nullable(String), name String, kind String, start DateTime64(6, 'UTC'), " +
             "duration_ns Int64, status String, status_message Nullable(String), attributes String, events String, links String, " +
@@ -140,7 +138,6 @@ public sealed class ClickHouseMigration : IDisposable
             "timestamp",
             // Like spans: a point sent twice is stored twice, ingested at different times.
             "(series_id, timestamp, ingested_at)",
-            "concat(toString(series_id), '/', toString(timestamp), '/', toString(ingested_at))",
             "timestamp, start_time, name, description, unit, type, temporality, monotonic, series_id, value, hist_count, hist_sum, hist_min, hist_max, " +
             "bounds, bucket_counts, service, environment, attributes, resource, scope_name, scope_version, ingested_at, api_key_id",
             "timestamp DateTime64(6, 'UTC'), start_time DateTime64(6, 'UTC'), name String, description Nullable(String), unit Nullable(String), " +
@@ -159,7 +156,6 @@ public sealed class ClickHouseMigration : IDisposable
             // (ProfileSample.Merge), so no two rows of a profile share this key. Its start is in it too: two OTLP profiles may be sent
             // with the same profile_id.
             "(profile_id, timestamp, profile_type, unit, stack_id, coalesce(trace_id, ''), coalesce(span_id, ''), labels, ingested_at)",
-            "concat(profile_id, '/', profile_type, '/', unit, '/', toString(stack_id), '/', toString(ingested_at))",
             "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, stack_size, value, trace_id, span_id, labels, resource, profile_id, ingested_at, api_key_id",
             "timestamp DateTime64(6, 'UTC'), end_time DateTime64(6, 'UTC'), service Nullable(String), environment Nullable(String), " +
             "profile_type String, unit String, stack_id UInt64, stack Array(String), stack_size UInt32, value Int64, trace_id Nullable(String), span_id Nullable(String), " +
@@ -414,7 +410,8 @@ public sealed class ClickHouseMigration : IDisposable
 
         // Left by interrupted copies (of segments since deleted by retention; others were recopied).
         var ours = _state.Snapshot.Concat(_state.Copied.Keys)
-            .Select(p => StagingTable(Signals.Single(s => p.StartsWith(s.Folder + "/", StringComparison.Ordinal)), p)).ToHashSet();
+            .Select(p => StagingTable(Signals.Single(s => p.StartsWith(s.Folder + "/", StringComparison.Ordinal)), p))
+            .SelectMany(t => new[] { t, FixesTable(t) }).ToHashSet();
         foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(ours.Contains))
         {
             await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
@@ -545,18 +542,23 @@ public sealed class ClickHouseMigration : IDisposable
         var present = $"SELECT count() FROM {signal.Table} WHERE {range} AND {signal.Key} IN (SELECT {signal.Key} FROM {staging})";
         var before = await CountAsync(_client, present, cancellationToken);
 
-        var parameters = new ClickHouseParameterCollection();
-        parameters.AddParameter("fixes", await AttributeFixesAsync(signal, staging, cancellationToken));
-        var columns = signal.Columns.Replace(
-            "attributes", $"if({AttributesToFix}, {{fixes:Map(String, String)}}[{signal.FixKey}], attributes) AS attributes", StringComparison.Ordinal);
+        // Attributes to fix are joined with their rewrites (FixesTable), by their text.
+        var columns = signal.Columns;
+        var from = staging;
+        if (await WriteAttributeFixesAsync(signal, path, staging, cancellationToken))
+        {
+            columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS attributes", StringComparison.Ordinal);
+            from = $"{staging} LEFT ANY JOIN {FixesTable(staging)} AS tql_fix ON {staging}.attributes = tql_fix.original";
+        }
+
         var move =
             $"""
             INSERT INTO {signal.Table} ({signal.Columns})
-            SELECT {columns} FROM {staging}
+            SELECT {columns} FROM {from}
             WHERE {signal.Key} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {range})
-            SETTINGS max_partitions_per_insert_block = 0
+            SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
             """;
-        await _client.ExecuteNonQueryAsync(move, parameters, new QueryOptions { QueryId = queryId + "move" }, cancellationToken);
+        await _client.ExecuteNonQueryAsync(move, null, new QueryOptions { QueryId = queryId + "move" }, cancellationToken);
 
         var after = await CountAsync(_client, present, cancellationToken);
         if (after != staged)
@@ -565,6 +567,7 @@ public sealed class ClickHouseMigration : IDisposable
         }
 
         await _client.ExecuteNonQueryAsync($"DROP TABLE {staging}", null, null, cancellationToken);
+        await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {FixesTable(staging)}", null, null, cancellationToken);
         return (new SegmentCheckpoint(
             signal.Name, path, staged, after - before, DateTimeOffset.UtcNow, [.. fileDays.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))]),
             unknownFrames);
@@ -602,44 +605,76 @@ public sealed class ClickHouseMigration : IDisposable
         }
     }
 
-    // Attributes the ClickHouse store writes differently on ingest (AttributesJson): those holding an integer beyond 64
-    // bits or a number beyond the double range. Up to 25.x ClickHouse's JSON functions can't parse them; from 26.x they
-    // can, reading such an integer as a string, so they are also told by a number of that many digits or a 3-digit
-    // exponent (#327). The few others that match (a UInt64 of 20 digits, 1e100, such text in a string) are written as
-    // ingest writes them too.
-    private const string AttributesToFix =
+    /// <summary>
+    /// Whether a staged row's attributes (the <c>attributes</c> column) are to be rewritten as the ClickHouse store writes
+    /// them on ingest (<see cref="ClickHouseEventStore.AttributesJson"/>), as an SQL condition: those holding an integer
+    /// beyond 64 bits or a number beyond the double range. Up to ClickHouse 25.x its JSON functions can't parse them
+    /// (<c>isValidJSON</c>); from 26.x they can, reading such an integer as a string, so they are also told by a number
+    /// (after <c>:</c>, <c>,</c> or <c>[</c>) of 20 digits, <c>-</c> and 19, or a 3-digit exponent (#327). The few others
+    /// that match (a UInt64 of 20 digits, <c>1e100</c>, such text inside a string) are written as ingest writes them too:
+    /// the same values. Every copy that rewrites attributes picks its rows with this alone.
+    /// </summary>
+    internal const string AttributesToFix =
         @"(NOT isValidJSON(attributes) OR match(attributes, '[:,\\[]\\s*(?:-[0-9]{19}|[0-9]{20}|-?[0-9][0-9.]*[eE]\\+?[0-9]{3})'))";
 
+    // Rows of fixes sent in one insert (the request body): a few MB of attributes at most, mostly.
+    private const int FixesPerInsert = 1000;
+
     /// <summary>
-    /// Attributes holding a number ClickHouse's JSON functions don't read as one (<see cref="AttributesToFix"/>),
-    /// rewritten as the ClickHouse store writes them on ingest, keyed by row. Usually none.
+    /// Writes the rewrites of the staged attributes to fix (<see cref="AttributesToFix"/>) to the staging table's
+    /// <see cref="FixesTable"/>, keyed by the attributes' text, of which the rewrite is a function (two rows with one key,
+    /// a span sent twice in one batch, may differ in attributes). Each text is rewritten once, and sent in the request
+    /// body, however many there are. Throws if a row to fix has no rewrite there. False when there's none to fix (usually).
     /// </summary>
-    private async Task<Dictionary<string, string>> AttributeFixesAsync(Signal signal, string staging, CancellationToken cancellationToken)
+    private async Task<bool> WriteAttributeFixesAsync(Signal signal, string path, string staging, CancellationToken cancellationToken)
     {
-        var fixes = new Dictionary<string, string>(StringComparer.Ordinal);
         if (!signal.ColumnList.Contains("attributes"))
         {
-            return fixes;
+            return false;
         }
 
-        using var reader = await _client.ExecuteReaderAsync(
-            $"SELECT {signal.FixKey}, attributes FROM {staging} WHERE {AttributesToFix}", null, null, cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        var fixes = new List<object[]>();
+        using (var reader = await _client.ExecuteReaderAsync(
+            $"SELECT DISTINCT attributes FROM {staging} WHERE {AttributesToFix}", null, null, cancellationToken))
         {
-            var attributes = reader.GetString(1);
-            try
+            while (await reader.ReadAsync(cancellationToken))
             {
-                var parsed = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(attributes)!;
-                fixes[reader.GetString(0)] = ClickHouseEventStore.AttributesJson(parsed);
-            }
-            catch (JsonException)
-            {
-                fixes[reader.GetString(0)] = attributes;
+                var attributes = reader.GetString(0);
+                string fixedText;
+                try
+                {
+                    fixedText = ClickHouseEventStore.AttributesJson(JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(attributes)!);
+                }
+                catch (JsonException)
+                {
+                    fixedText = attributes;
+                }
+
+                fixes.Add([attributes, fixedText]);
             }
         }
 
-        return fixes;
+        if (fixes.Count == 0)
+        {
+            return false;
+        }
+
+        var table = FixesTable(staging);
+        await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
+        await _client.ExecuteNonQueryAsync($"CREATE TABLE {table} (original String, fixed String) ENGINE = MergeTree ORDER BY tuple()", null, null, cancellationToken);
+        await _client.InsertBinaryAsync(table, ["original", "fixed"], fixes, new InsertOptions { BatchSize = FixesPerInsert }, cancellationToken);
+        var unmatched = await CountAsync(
+            _client, $"SELECT count() FROM {staging} WHERE {AttributesToFix} AND attributes NOT IN (SELECT original FROM {table})", cancellationToken);
+        if (unmatched != 0)
+        {
+            throw new EventMigrationException($"Segment {path}: {unmatched} rows' attributes to rewrite have no rewrite.");
+        }
+
+        return true;
     }
+
+    // The rewrites of a staging table's attributes (WriteAttributeFixesAsync), which its copy joins by their text.
+    private static string FixesTable(string staging) => staging + "_fixes";
 
     /// <summary>
     /// Per-day rows in the cataloged segments (hot is empty after the seal), from their checkpoints; files of older
@@ -771,11 +806,10 @@ public sealed class ClickHouseMigration : IDisposable
     private static string Literal(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
 
     /// <param name="Key">Identifies a row: dedupes the copy against rows already there.</param>
-    /// <param name="FixKey">The key as text, for attribute fixes.</param>
     /// <param name="ParquetStructure">The segment file's columns as ClickHouse reads them.</param>
     /// <param name="MayBeMissing">Columns an older segment file may not have (they read NULL); every other one must be there.</param>
     private sealed record Signal(
-        string Name, string Folder, string Time, string Key, string FixKey, string Columns, string ParquetStructure,
+        string Name, string Folder, string Time, string Key, string Columns, string ParquetStructure,
         IReadOnlyDictionary<string, string> Conversions, IReadOnlyList<string> MayBeMissing)
     {
         public string Table => Name;

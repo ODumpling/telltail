@@ -36,8 +36,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         foreach (var (shape, filter) in new[]
         {
             ("ids alone", $"Ids.`{key}`.n = {LargeObjectKeys / 2}"),
+            ("ids alone, 19-digit integer", $"Ids.`{key}`.ts = {1_733_425_000_000_000_000L + (LargeObjectKeys / 2)}"),
             ("ids alone, escaped string", $"Ids.`{key}`.q = 'a\"b\\c {LargeObjectKeys / 2}'"),
             ("with a huge number", $"Huge.`{key}`.n = {LargeObjectKeys / 2}"),
+            ("with a huge number, 19-digit integer", $"Huge.`{key}`.ts = {1_733_425_000_000_000_000L + (LargeObjectKeys / 2)}"),
             ("with a huge number, escaped string", $"Huge.`{key}`.q = 'a\"b\\c {LargeObjectKeys / 2}'"),
         })
         {
@@ -85,15 +87,15 @@ public abstract partial class StorageConformanceTests<TBackend>
         }),
     ];
 
-    // An object of LargeObjectKeys entries, each a 19-digit id holding a string id, a number and a string with an escaped
-    // quote and backslash; with huge, 1e20 beside them.
+    // An object of LargeObjectKeys entries, each a 19-digit id holding a string id, a number, a 19-digit Int64 and a string
+    // with an escaped quote and backslash; with huge, 1e20 beside them.
     private static string LargeObject(bool huge)
     {
         var text = new StringBuilder("{");
         for (var j = 0; j < LargeObjectKeys; j++)
         {
             text.Append(CultureInfo.InvariantCulture, $$"""
-                "{{LargeObjectKey(j)}}":{"id":"{{1_876_543_210_987_600_000L + j}}","n":{{j}},"q":"a\"b\\c {{j}}"},
+                "{{LargeObjectKey(j)}}":{"id":"{{1_876_543_210_987_600_000L + j}}","n":{{j}},"ts":{{1_733_425_000_000_000_000L + j}},"q":"a\"b\\c {{j}}"},
                 """);
         }
 
