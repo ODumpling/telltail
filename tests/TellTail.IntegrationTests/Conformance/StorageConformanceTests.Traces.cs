@@ -674,6 +674,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [Fact]
     public async Task Of_span_copies_alike_but_for_the_columns_after_the_first_copy_order_the_trace_waterfall_shows_the_same()
     {
+        Assert.SkipWhen(Backend is MigratedBackend, "Main's migration refuses segments holding rows that share a key (#334).");
         Span At(int i) => Span(TraceA, i.ToString("x16", CultureInfo.InvariantCulture), T0.AddMilliseconds(i), 10, parent: i == 1 ? null : "0000000000000001");
         static Dictionary<string, JsonElement> None() => [];
         var pairs = new (Span Shown, Span Other)[]

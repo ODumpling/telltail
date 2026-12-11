@@ -109,7 +109,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     }
 
     [Fact]
-    public async Task A_flame_graph_of_a_million_stacks_that_spills_peaks_below_the_same_flame_graph_without_spilling()
+    public async Task A_flame_graph_of_a_million_stacks_spills_without_peaking_above_the_same_flame_graph_unspilled()
     {
         // A million stacks, one sample each: the aggregations by stack (the top's, twice, and the totals') hold a row per
         // stack. Measured beside them, at the same limit: the query as it was before #320, whose total and stack count were
