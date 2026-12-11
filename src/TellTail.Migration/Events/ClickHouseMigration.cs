@@ -94,9 +94,10 @@ public sealed class VerificationFailedException(IReadOnlyList<DayCount> days)
 /// copies every cataloged segment not copied yet, verifies per-segment and per-day counts, then marks the state cut
 /// over, which makes the server use ClickHouse. The embedded files stay as they are.</item>
 /// </list>
-/// Each segment is copied with a native Parquet insert into a staging table, then moved into the real table minus
-/// rows already there (dual-written, or copied before an interruption), so any step can be rerun: a crash mid-segment
-/// redoes that segment, nothing is stored twice. ClickHouse keeps running a query whose client went away (shutdown,
+/// Each segment is copied with a native Parquet insert into a staging table, then moved into the real table (a part of
+/// its keys at a time when it has many attributes to rewrite, each key in one part) minus rows already there
+/// (dual-written, or copied before an interruption), so any step can be rerun: a crash mid-segment redoes that segment,
+/// nothing is stored twice. ClickHouse keeps running a query whose client went away (shutdown,
 /// timeout), so a segment's inserts have fixed query ids, and a redo first stops any still running. A segment's
 /// checkpoint is written once its rows are all verified present. One migration at a time per data folder (a lock file).
 /// </summary>
@@ -542,24 +543,35 @@ public sealed class ClickHouseMigration : IDisposable
         var present = $"SELECT count() FROM {signal.Table} WHERE {range} AND {signal.Key} IN (SELECT {signal.Key} FROM {staging})";
         var before = await CountAsync(_client, present, cancellationToken);
 
-        // Attributes to fix are joined with their rewrites (FixesTable), by their text. INSERT ... SELECT fills the columns
-        // in order, so the rewritten column takes a name of its own (the condition reads the staged attributes).
-        var columns = signal.Columns;
-        var from = staging;
-        if (await WriteAttributeFixesAsync(signal, path, staging, cancellationToken))
+        // Attributes to fix are joined with their rewrites (FixesTable), by their text. The rows move a part of their keys at
+        // a time, as many parts as keep each one's rewrites to about FixBytesPerPart (one when there are none to fix), so the
+        // server holds one part's rewrites, and the keys it skips, at once. Rows of one key are in one part, so a key in the
+        // table is one moved before, or copied before this run (and skipped as a whole on a redo).
+        var parts = await FixPartsAsync(signal, staging, cancellationToken);
+        for (var part = 0; part < parts; part++)
         {
-            columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS tql_attributes", StringComparison.Ordinal);
-            from = $"{staging} LEFT ANY JOIN {FixesTable(staging)} AS tql_fix ON {staging}.attributes = tql_fix.original";
-        }
+            var inPart = parts == 1 ? "1" : $"sipHash64({signal.Key}) % {parts} = {part}";
 
-        var move =
-            $"""
-            INSERT INTO {signal.Table} ({signal.Columns})
-            SELECT {columns} FROM {from}
-            WHERE {signal.Key} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {range})
-            SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
-            """;
-        await _client.ExecuteNonQueryAsync(move, null, new QueryOptions { QueryId = queryId + "move" }, cancellationToken);
+            // INSERT ... SELECT fills the columns in order, so the rewritten column takes a name of its own (the condition
+            // reads the staged attributes).
+            var columns = signal.Columns;
+            var from = staging;
+            if (await WriteAttributeFixesAsync(signal, path, staging, inPart, $"{queryId}fix{part}-", cancellationToken))
+            {
+                columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS tql_attributes", StringComparison.Ordinal);
+                from = $"{staging} LEFT ANY JOIN {FixesTable(staging)} AS tql_fix ON {staging}.attributes = tql_fix.original";
+            }
+
+            var move =
+                $"""
+                INSERT INTO {signal.Table} ({signal.Columns})
+                SELECT {columns} FROM {from}
+                WHERE {inPart} AND {signal.Key} NOT IN (SELECT {signal.Key} FROM {signal.Table} WHERE {range} AND {inPart})
+                SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
+                """;
+            await _client.ExecuteNonQueryAsync(move, null, new QueryOptions { QueryId = queryId + "move" + (parts == 1 ? "" : part.ToString(CultureInfo.InvariantCulture)) }, cancellationToken);
+            await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {FixesTable(staging)}", null, null, cancellationToken);
+        }
 
         var after = await CountAsync(_client, present, cancellationToken);
         if (after != staged)
@@ -568,7 +580,6 @@ public sealed class ClickHouseMigration : IDisposable
         }
 
         await _client.ExecuteNonQueryAsync($"DROP TABLE {staging}", null, null, cancellationToken);
-        await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {FixesTable(staging)}", null, null, cancellationToken);
         return (new SegmentCheckpoint(
             signal.Name, path, staged, after - before, DateTimeOffset.UtcNow, [.. fileDays.OrderBy(d => d.Key).Select(d => new SegmentDay(d.Key, d.Value.Rows, d.Value.Unique))]),
             unknownFrames);
@@ -613,28 +624,53 @@ public sealed class ClickHouseMigration : IDisposable
     /// (<c>isValidJSON</c>); from 26.x they can, reading such an integer as a string (#327), so they are also told by
     /// their numbers: a pattern picks the rows that may hold one (a number of 20 digits, or <c>-</c> and 19, or with a
     /// 3-digit exponent, after <c>:</c>, <c>,</c> or <c>[</c>), and of those, the ones holding an integer of 19 digits or
-    /// more that no Int64 (negative) or UInt64 holds, or a number that is no finite double. Ids and hashes logged as
-    /// 64-bit integers aren't picked. Such text inside a string may pick a row, rewritten to the same values. Every
-    /// copy that rewrites attributes picks its rows with this alone, and finds their rewrites by their text
-    /// (<see cref="FixesTable"/>).
+    /// more that no Int64 (negative) or UInt64 holds, or a decimal or exponent number that is no finite double (such as
+    /// <c>1e400</c>, or 309 digits and more before a point). Ids and hashes logged as 64-bit integers aren't picked. Such
+    /// text inside a string may pick a row, rewritten to the same values. Every copy that rewrites attributes picks its
+    /// rows with this alone, and finds their rewrites by their text (<see cref="FixesTable"/>).
     /// </summary>
     internal const string AttributesToFix =
         @"(NOT isValidJSON(attributes) OR (match(attributes, '[:,\\[]\\s*(?:-[0-9]{19}|[0-9]{20}|-?[0-9][0-9.]*[eE]\\+?[0-9]{3})') " +
         @"AND arrayExists(tql_n -> (match(tql_n, '^-?[0-9]{19,}$') AND if(startsWith(tql_n, '-'), isNull(toInt64OrNull(tql_n)), isNull(toUInt64OrNull(tql_n)))) " +
-        @"OR (match(tql_n, '[eE]\\+?[0-9]{3}') AND NOT ifNull(isFinite(toFloat64OrNull(tql_n)), 0)), " +
+        @"OR (match(tql_n, '[.eE]') AND NOT ifNull(isFinite(toFloat64OrNull(tql_n)), 0)), " +
         @"extractAll(attributes, '[:,\\[]\\s*(-?[0-9][0-9.eE+-]*)'))))";
 
-    // Text (UTF-16 characters, originals and rewrites) of the fixes sent in one insert: what the migration holds at once.
-    private const int FixCharsPerInsert = 4 * 1024 * 1024;
+    /// <summary>
+    /// Text (UTF-16 characters, originals and rewrites) of the fixes sent in one insert: what the migration holds at once.
+    /// Settable for tests.
+    /// </summary>
+    internal int FixCharsPerInsert { get; set; } = 4 * 1024 * 1024;
 
     /// <summary>
-    /// Writes the rewrites of the staged attributes to fix (<see cref="AttributesToFix"/>) to the staging table's
-    /// <see cref="FixesTable"/>, keyed by the attributes' text, of which the rewrite is a function (two rows with one key,
-    /// a span sent twice in one batch, may differ in attributes). Each text is rewritten once, and sent as read, a few
-    /// MB to an insert (in the request body), however many there are. Throws if a row to fix has no rewrite there. False
-    /// when there's none to fix (usually).
+    /// Bytes of staged attributes to fix (counted before rows of one text are taken once) that one part of a segment's
+    /// move rewrites: the server holds about twice that in the fixes table, and the same again to join it. Settable for tests.
     /// </summary>
-    private async Task<bool> WriteAttributeFixesAsync(Signal signal, string path, string staging, CancellationToken cancellationToken)
+    internal long FixBytesPerPart { get; set; } = 128L * 1024 * 1024;
+
+    /// <summary>
+    /// How many parts of its keys a staging table moves in (<see cref="FixBytesPerPart"/>): one when it has no attributes
+    /// to fix (usually), or no attributes.
+    /// </summary>
+    private async Task<int> FixPartsAsync(Signal signal, string staging, CancellationToken cancellationToken)
+    {
+        if (!signal.ColumnList.Contains("attributes"))
+        {
+            return 1;
+        }
+
+        var bytes = await CountAsync(_client, $"SELECT sum(length(attributes)) FROM {staging} WHERE {AttributesToFix}", cancellationToken);
+        return (int)Math.Clamp((bytes + FixBytesPerPart - 1) / FixBytesPerPart, 1, int.MaxValue);
+    }
+
+    /// <summary>
+    /// Writes the rewrites of the staged attributes to fix (<see cref="AttributesToFix"/>) of the rows in one part of the
+    /// move (<paramref name="inPart"/>, a condition) to the staging table's <see cref="FixesTable"/>, keyed by the
+    /// attributes' text, of which the rewrite is a function (two rows with one key, a span sent twice in one batch, may
+    /// differ in attributes). Each text is rewritten once, and sent as read, a few MB to an insert (in the request body),
+    /// however many there are. Throws if a row to fix has no rewrite there. False when there's none to fix (usually).
+    /// Its queries' ids start with <paramref name="queryId"/>, so a redo stops them too (<see cref="StopEarlierCopyAsync"/>).
+    /// </summary>
+    private async Task<bool> WriteAttributeFixesAsync(Signal signal, string path, string staging, string inPart, string queryId, CancellationToken cancellationToken)
     {
         if (!signal.ColumnList.Contains("attributes"))
         {
@@ -645,23 +681,25 @@ public sealed class ClickHouseMigration : IDisposable
         var created = false;
         var batch = new List<object[]>();
         var chars = 0L;
+        var inserts = 0;
         async Task InsertAsync()
         {
             if (!created)
             {
-                // In memory, as the copy's join holds it anyway; no parts to merge.
+                // In memory, as the copy's join holds it anyway; no parts to merge. A Memory table lives on the server
+                // that made it alone: TellTail supports one ClickHouse server (not replicas), which runs every statement here.
                 await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
                 await _client.ExecuteNonQueryAsync($"CREATE TABLE {table} (original String, fixed String) ENGINE = Memory", null, null, cancellationToken);
                 created = true;
             }
 
-            await _client.InsertBinaryAsync(table, ["original", "fixed"], batch, new InsertOptions { BatchSize = batch.Count }, cancellationToken);
+            await _client.InsertBinaryAsync(table, ["original", "fixed"], batch, new InsertOptions { BatchSize = batch.Count, QueryId = queryId + (inserts++).ToString(CultureInfo.InvariantCulture) }, cancellationToken);
             batch.Clear();
             chars = 0;
         }
 
         using (var reader = await _client.ExecuteReaderAsync(
-            $"SELECT DISTINCT attributes FROM {staging} WHERE {AttributesToFix}", null, null, cancellationToken))
+            $"SELECT DISTINCT attributes FROM {staging} WHERE {inPart} AND {AttributesToFix}", null, new QueryOptions { QueryId = queryId + "read" }, cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
             {
@@ -697,7 +735,8 @@ public sealed class ClickHouseMigration : IDisposable
 
         // Keyed as the copy's join is: a row to fix that the join would find no rewrite for stops the copy.
         var unmatched = await CountAsync(
-            _client, $"SELECT count() FROM {staging} WHERE {AttributesToFix} AND attributes NOT IN (SELECT original FROM {table})", cancellationToken);
+            _client, $"SELECT count() FROM {staging} WHERE {inPart} AND {AttributesToFix} AND attributes NOT IN (SELECT original FROM {table})",
+            cancellationToken, queryId: queryId + "check");
         if (unmatched != 0)
         {
             throw new EventMigrationException($"Segment {path}: {unmatched} rows' attributes to rewrite have no rewrite.");
@@ -812,8 +851,8 @@ public sealed class ClickHouseMigration : IDisposable
     }
 
     private static async Task<long> CountAsync(
-        ClickHouseClient client, string sql, CancellationToken cancellationToken, ClickHouseParameterCollection? parameters = null) =>
-        Convert.ToInt64(await client.ExecuteScalarAsync(sql, parameters, null, cancellationToken), CultureInfo.InvariantCulture);
+        ClickHouseClient client, string sql, CancellationToken cancellationToken, ClickHouseParameterCollection? parameters = null, string? queryId = null) =>
+        Convert.ToInt64(await client.ExecuteScalarAsync(sql, parameters, queryId is null ? null : new QueryOptions { QueryId = queryId }, cancellationToken), CultureInfo.InvariantCulture);
 
     /// <summary>The signal's segment files on disk, relative to the data folder, oldest first (names are UUIDv7).</summary>
     private static IEnumerable<string> ListSegmentFiles(string dataPath, Signal signal)

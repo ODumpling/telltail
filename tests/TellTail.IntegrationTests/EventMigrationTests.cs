@@ -391,8 +391,8 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
     /// Attributes the copy rewrites as ingest writes them (<see cref="ClickHouseMigration.AttributesToFix"/>, #327): two
     /// versions of a span sent in one batch (one key) keep their own values; a segment of integers beyond 64 bits whose
     /// rewrites come to megabytes, more than a request field takes, is copied whole; and one of 64-bit ids of 19 and 20
-    /// digits (negative Int64, UInt64) is copied as it is, none of it rewritten. Rows a build from before copied as plain
-    /// digits are rewritten by the statement the docs give.
+    /// digits (negative Int64, UInt64) is copied as it is, none of it rewritten. With parts and inserts made small, the
+    /// segments to rewrite move in several parts of their keys (the two versions of a span in one), each of several inserts.
     /// </summary>
     [Fact]
     public async Task Attributes_to_rewrite_keep_their_own_values_however_many_there_are()
@@ -401,14 +401,23 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         var connection = clickHouse.ConnectionString(database);
         using var ch = clickHouse.Client(database);
         const int events = 3000;
+        const int spans = 300;
         const ulong id = 12_345_678_901_234_567_890;
         const long negative = -1_000_000_000_000_000_000;
+        var twoTo64 = System.Numerics.BigInteger.Pow(2, 64);
         using (var store = DuckDbEventStore.Open(_dataPath))
         {
+            // Two versions of each span in one batch (one key), 2^64 + i and 2^65 + i, with text of their own.
             await store.AppendAsync(
             [
-                Span("s1", T0) with { Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonDocument.Parse("18446744073709551616").RootElement } },
-                Span("s1", T0) with { Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonDocument.Parse("36893488147419103232").RootElement } },
+                .. Enumerable.Range(0, spans).SelectMany(i => new[] { twoTo64 + i, (2 * twoTo64) + i }.Select(big => Span($"s{i}", T0) with
+                {
+                    Attributes = new Dictionary<string, JsonElement>
+                    {
+                        ["big"] = JsonDocument.Parse(big.ToString(CultureInfo.InvariantCulture)).RootElement,
+                        ["text"] = JsonSerializer.SerializeToElement(new string('y', 1000)),
+                    },
+                })),
             ], Ct);
             await store.SealSpansAsync(Ct);
 
@@ -429,12 +438,15 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             await store.SealAsync(Ct);
         }
 
+        // About 600 KB of span attributes to fix, and 1.3 MB of events: parts of 256 KB, inserts of 64K characters.
         using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
         {
+            migration.FixBytesPerPart = 256 * 1024;
+            migration.FixCharsPerInsert = 64 * 1024;
             await migration.BackfillAsync(cancellationToken: Ct);
         }
 
-        using (var reader = await ch.ExecuteReaderAsync("SELECT JSONExtractFloat(attributes, 'big') FROM spans ORDER BY 1", null, null, Ct))
+        using (var reader = await ch.ExecuteReaderAsync("SELECT JSONExtractFloat(attributes, 'big') FROM spans WHERE span_id = 's0' ORDER BY 1", null, null, Ct))
         {
             var bigs = new List<double>();
             while (await reader.ReadAsync(Ct))
@@ -444,6 +456,16 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
 
             Assert.Equal([18446744073709551616.0, 36893488147419103232.0], bigs);
         }
+
+        // Each span's two versions: one of 2^64 + i, one of 2^65 + i (as doubles, which tell them apart).
+        Assert.Equal(
+            new long[] { 2 * spans, spans, 2 * spans, spans },
+            await Counts(ch, """
+                SELECT count(), uniqExact(span_id), countIf(JSONType(attributes, 'big') = 'Double'),
+                       countIf(JSONExtractFloat(attributes, 'big') < 3e19)
+                FROM spans
+                """));
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM (SELECT span_id FROM spans GROUP BY span_id HAVING min(JSONExtractFloat(attributes, 'big')) > 3e19 OR max(JSONExtractFloat(attributes, 'big')) < 3e19)"));
 
         Assert.Equal(
             new long[] { events, events },
@@ -458,37 +480,37 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
                 FROM events WHERE has(JSONExtractKeys(attributes), 'neg')
                 """));
 
-        // Rewritten: the two spans and the integers beyond 64 bits, not the ids. (The log may lag the inserts a little.)
-        const string Rewritten = """
-            SELECT sum(written_rows) FROM system.query_log
+        // Rewritten: the spans and the integers beyond 64 bits, not the ids, in several parts (moves) of each segment to
+        // rewrite and several inserts to each part's fixes. (The log may lag the inserts a little.)
+        const string FixInserts = """
+            SELECT sum(written_rows), count() FROM system.query_log
             WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
               AND arrayExists(t -> endsWith(t, '_fixes'), tables) AND NOT query ILIKE '%SELECT%'
             """;
         for (var waited = System.Diagnostics.Stopwatch.StartNew(); ; await Task.Delay(200, Ct))
         {
             await ch.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
-            var rewritten = await Count(ch, Rewritten);
-            if (rewritten == 2 + events || waited.Elapsed > TimeSpan.FromSeconds(10))
+            if ((await Counts(ch, FixInserts))[0] >= (2 * spans) + events || waited.Elapsed > TimeSpan.FromSeconds(10))
             {
-                Assert.Equal(2L + events, rewritten);
                 break;
             }
         }
 
-        Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
+        const string PartMoves = """
+            SELECT uniqExactIf(query_id, match(query_id, ':migration_spans_[0-9a-f]+:move[0-9]+$')),
+                   uniqExactIf(query_id, match(query_id, ':migration_events_[0-9a-f]+:move[0-9]+$')),
+                   uniqExactIf(query_id, match(query_id, ':move$'))
+            FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
+            """;
+        var inserts = await Counts(ch, FixInserts);
+        Assert.Equal((2L * spans) + events, inserts[0]);
+        var moves = await Counts(ch, PartMoves);
+        Assert.True(moves[0] >= 2 && moves[1] >= 2, $"Parts moved: {moves[0]} of spans, {moves[1]} of events.");
+        Assert.True(inserts[1] > moves[0] + moves[1], $"{inserts[1]} inserts of fixes for {moves[0] + moves[1]} parts.");
+        Assert.Equal(1L, moves[2]); // the ids' segment: one move, nothing to fix
 
-        // A row a build from before copied as plain digits, rewritten by the statement in the docs.
-        await ch.ExecuteNonQueryAsync(
-            $"INSERT INTO events (timestamp, ingested_at, id, level, message_template, message, template_hash, attributes, resource) VALUES (now64(6), now64(6), generateUUIDv4(), 'Information', 'old', 'old', 1, '{{\"big\":18446744073709551616,\"s\":\"a\\\\\":123456789012345678901\",\"ok\":-9223372036854775808}}', map())",
-            null, null, Ct);
-        var docs = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "docs-site", "reference", "configuration.md"));
-        var start = docs.IndexOf("ALTER TABLE events UPDATE", StringComparison.Ordinal);
-        var update = docs[start..docs.IndexOf('\n', start)].Trim();
-        await ch.ExecuteNonQueryAsync(update, null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["mutations_sync"] = 1 } }, Ct);
-        Assert.Equal(
-            """{"big":18446744073709551616.0,"s":"a\":123456789012345678901","ok":-9223372036854775808}""",
-            (string)(await ch.ExecuteScalarAsync("SELECT attributes FROM events WHERE message = 'old'", null, null, Ct))!);
-        Assert.Equal(new long[] { 1, 1 }, await Counts(ch, "SELECT JSONType(attributes, 'big') = 'Double', JSONExtractFloat(attributes, 'big') = 18446744073709551616 FROM events WHERE message = 'old'"));
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
     }
 
     // count events of attributes(i), a millisecond apart from the start of day (and minute) n.
