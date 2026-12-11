@@ -655,17 +655,34 @@ public abstract partial class StorageConformanceTests<TBackend>
             IngestedAt = M0,
         };
         var series = new[] { ("/a", 1), ("/b", 2), ("/c", 3) };
-        var all = series.SelectMany(s => Enumerable.Range(0, points).Select(i => Point(i, s.Item1, s.Item2))).ToList();
+        // And a delta histogram, a point a second: its percentiles by time aggregate the buckets by time alone (r4).
+        MetricPoint Histogram(int i) => new()
+        {
+            Name = "spill.latency",
+            Type = MetricType.Histogram,
+            Temporality = MetricTemporalities.Delta,
+            Timestamp = M0.AddSeconds(i),
+            StartTime = M0.AddSeconds(i - 1),
+            Count = 3,
+            Sum = 30 + (i % 50),
+            Bounds = [10, 100],
+            BucketCounts = [2, i % 2, 1 - (i % 2)],
+            IngestedAt = M0,
+        };
+        var all = series.SelectMany(s => Enumerable.Range(0, points).Select(i => Point(i, s.Item1, s.Item2)))
+            .Concat(Enumerable.Range(0, points).Select(Histogram)).ToList();
         var data = Backend.New();
         await Backend.SeedAsync(data, all.Where((_, k) => k % 2 == 0).ToArray(), all.Where((_, k) => k % 2 == 1).ToArray());
         // Whether the query aggregates with a spill limit: a query of increases only when grouped by a key, not by time
         // alone or not at all (see QueryMetricAsync).
-        var queries = new (string Query, string Expected, bool Aggregates)[]
+        // (A null result: whatever the query returns without spilling, on every backend.)
+        var queries = new (string Query, string? Expected, bool Aggregates)[]
         {
             ("metric increase(spill.requests)", "17994", false),
             ("metric increase(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true),
             ("metric last(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true),
             ("metric count(spill.requests) group by time(10m)", "12:00:00 1800; 12:10:00 1800; 12:20:00 1800; 12:30:00 1800; 12:40:00 1800", true),
+            ("metric percentile(spill.latency, 90) group by time(10m)", null, true),
         };
 
         async Task<string> RunAsync(string query)
@@ -676,10 +693,14 @@ public abstract partial class StorageConformanceTests<TBackend>
             return string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell))));
         }
 
+        var results = new Dictionary<string, string>();
         foreach (var (query, expected, _) in queries)
         {
-            Assert.Equal(expected, await RunAsync(query));
+            results[query] = await RunAsync(query);
+            Assert.Equal(expected ?? results[query], results[query]);
         }
+
+        Assert.Equal(5, results["metric percentile(spill.latency, 90) group by time(10m)"].Split("; ").Length);
 
         // ClickHouse: the same with the aggregations spilling at 64 KiB, two-level from their first key, and the sort's
         // limit (a guard) at 64 KiB too.
@@ -693,10 +714,10 @@ public abstract partial class StorageConformanceTests<TBackend>
             var spills = new List<ClickHouseQueryLog.Spill>();
             try
             {
-                foreach (var (query, expected, aggregates) in queries)
+                foreach (var (query, _, aggregates) in queries)
                 {
                     var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
-                    Assert.Equal(expected, await RunAsync(query));
+                    Assert.Equal(results[query], await RunAsync(query));
                     var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes, expected: 1, Ct));
                     // Sent with the sort's limit, at it whatever the server's memory, in small blocks. (No sort part is
                     // asserted: ClickHouse reads the points in the order of the table's key, by name, series and time,

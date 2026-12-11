@@ -184,7 +184,7 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     const verification = {
       passed: true,
       at: '2026-12-03T10:00:00Z',
-      days: [{ signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 10, duplicates: 0 }],
+      days: [{ signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 10, duplicates: 0, missingCopies: 0 }],
       message: null,
     }
     const calls = stub([
@@ -214,10 +214,11 @@ describe('Settings > Storage > Move to ClickHouse', () => {
       passed: false,
       at: '2026-12-03T10:00:00Z',
       days: [
-        { signal: 'events', day: '2026-12-01', embedded: 5, clickHouse: 5, duplicates: 0 },
-        { signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 7, duplicates: 0 },
+        { signal: 'events', day: '2026-12-01', embedded: 5, clickHouse: 5, duplicates: 0, missingCopies: 0 },
+        { signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 7, duplicates: 0, missingCopies: 0 },
+        { signal: 'spans', day: '2026-12-03', embedded: 4, clickHouse: 4, duplicates: 0, missingCopies: 1 },
       ],
-      message: 'Verification failed on 1 day(s); nothing was switched.',
+      message: 'Verification failed on 2 day(s); nothing was switched.',
     }
     stub([migration({ phase: 'ready', target, verification })], {
       '/api/admin/storage/migration/cutover': () =>
@@ -227,10 +228,11 @@ describe('Settings > Storage > Move to ClickHouse', () => {
 
     renderApp('/settings/storage')
 
-    expect(await screen.findByText(/1 day differs/)).toBeInTheDocument()
+    expect(await screen.findByText(/2 days differ/)).toBeInTheDocument()
     const rows = screen.getAllByRole('row').filter((row) => within(row).queryByText(/^2026-12-0/))
     expect(within(rows[0]).getByText('3 missing')).toBeInTheDocument()
-    expect(within(rows[1]).getByText('Match')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('1 copy of a row missing')).toBeInTheDocument()
+    expect(within(rows[2]).getByText('Match')).toBeInTheDocument()
 
     await user.click(screen.getByLabelText(/I understand ingest pauses/))
     await user.click(screen.getByRole('button', { name: 'Cut over to ClickHouse' }))

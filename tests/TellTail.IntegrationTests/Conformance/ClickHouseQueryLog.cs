@@ -217,11 +217,12 @@ internal static class ClickHouseQueryLog
 
     /// <summary>
     /// The spill reruns' queries, as <see cref="SpillsAsync(Dataset, long, long, int, CancellationToken)"/>, in the database
-    /// <paramref name="client"/> connects to (disposed).
+    /// <paramref name="client"/> connects to (disposed, unless <paramref name="dispose"/> is false).
     /// </summary>
-    public static async Task<IReadOnlyList<Spill>> SpillsAsync(ClickHouseClient client, long since, long spillBytes, int expected, CancellationToken cancellationToken)
+    public static async Task<IReadOnlyList<Spill>> SpillsAsync(
+        ClickHouseClient client, long since, long spillBytes, int expected, CancellationToken cancellationToken, bool dispose = true)
     {
-        using var owned = client;
+        using var owned = dispose ? client : null;
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("since", since);
         parameters.AddParameter("spill", spillBytes.ToString(CultureInfo.InvariantCulture));

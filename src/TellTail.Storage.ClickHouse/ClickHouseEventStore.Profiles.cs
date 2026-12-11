@@ -117,19 +117,28 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         // theirs (left out, as above), and not even that on a server that takes one snapshot of the table for the whole
         // query (SharedSnapshotSetting). A server that refuses it gets the same query again without it.
         var limit = Math.Max(1, maxStacks).ToString(CultureInfo.InvariantCulture);
+        // Each stack is one UInt256, ordered as (sum descending, stack_id, size): 2^127 - sum (a sum of Int64 values, well
+        // within Int128), then the id, then the size (UInt32), in bits 96 and up, 32 to 95 and below 32. groupArraySorted
+        // keeps numbers in an array of their own; a tuple it keeps as generic values, compared one by one, which made the
+        // flame graph three times slower than windows over every stack at a million stacks (#320).
+        const string Offset = "toInt256('170141183460469231731687303715884105728')";
+        const string Shift96 = "toUInt256('79228162514264337593543950336')";
+        const string Shift32 = "toUInt256(4294967296)";
         var top =
             $$"""
-            SELECT p_all, p_stacks, tupleElement(p_entry, 2) AS p_id, negate(tupleElement(p_entry, 1)) AS p_sum,
-                   tupleElement(p_entry, 3) AS p_size, p_read
+            SELECT p_all, p_stacks, toUInt64(intDiv(p_entry, {{Shift32}}) % toUInt256('18446744073709551616')) AS p_id,
+                   toInt128({{Offset}} - toInt256(intDiv(p_entry, {{Shift96}}))) AS p_sum,
+                   toUInt64(p_entry % {{Shift32}}) AS p_size, p_read
             FROM (
                 SELECT sum(p_part) AS p_all, count() AS p_stacks,
-                       groupArraySorted({{limit}})((negate(p_part), p_part_id, p_part_size)) AS p_list
+                       groupArraySorted({{limit}})(
+                           toUInt256({{Offset}} - toInt256(p_part)) * {{Shift96}} + toUInt256(p_part_id) * {{Shift32}} + toUInt256(p_part_size)) AS p_list
                 FROM (
                     SELECT stack_id AS p_part_id, sum(toInt128(value)) AS p_part, toUInt64(max(stack_size)) AS p_part_size
                     FROM profile_samples WHERE {{where}} GROUP BY stack_id
                 )
             )
-            ARRAY JOIN p_list AS p_entry, arrayCumSum(arrayMap(p_e -> tupleElement(p_e, 3), p_list)) AS p_read
+            ARRAY JOIN p_list AS p_entry, arrayCumSum(arrayMap(p_e -> toUInt64(p_e % {{Shift32}}), p_list)) AS p_read
             """;
         var sql =
             $$"""

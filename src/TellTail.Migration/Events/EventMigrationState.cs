@@ -20,23 +20,11 @@ public enum EventMigrationPhase
 /// <param name="Rows">Rows in the segment file.</param>
 /// <param name="Inserted">Rows the copy added (the others were already there: dual-written or copied before a crash).</param>
 /// <param name="Days">The file's rows per UTC day, so the cutover's per-day check needn't read it again (<c>null</c> in older checkpoints).</param>
-/// <param name="KeyVersion">
-/// The row identity <paramref name="Days"/>' distinct counts were made with (ClickHouseMigration.KeyVersion; 0 in older
-/// checkpoints): a checkpoint of another version has them counted again from the file, as one without them.
-/// </param>
 public sealed record SegmentCheckpoint(
-    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int KeyVersion = 0)
-{
-    /// <summary>Its per-day counts, when made with the current row identity; null when they must be counted again.</summary>
-    [JsonIgnore]
-    public IReadOnlyList<SegmentDay>? CurrentDays => KeyVersion == ClickHouseMigration.KeyVersion ? Days : null;
-}
+    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null);
 
-/// <summary>
-/// Rows of one segment file on one UTC day; <paramref name="Unique"/> counts distinct rows (as ClickHouse tells them apart),
-/// less those a segment copied before holds too.
-/// </summary>
-public sealed record SegmentDay(DateOnly Day, long Rows, long Unique);
+/// <summary>Rows of one segment file on one UTC day.</summary>
+public sealed record SegmentDay(DateOnly Day, long Rows);
 
 /// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment

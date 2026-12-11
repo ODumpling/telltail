@@ -141,9 +141,12 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
             $"{free.Spill} | {spill.Spill} | {previous.Spill}");
         Assert.Equal(free.Result, spill.Result);
         Assert.True(spill.Spill.AggregationParts > 0, spill.Spill.ToString());
-        // Measured: 95.3 MiB spilling against 123.9 MiB without (#320).
+        // What the limit guarantees: the query peaks well below itself without it (measured 95 to 107 against 124 to 133
+        // MiB, #320). Beside the query before #320 at this size it peaks about the same (104 against 106 MiB, either way by
+        // a percent or two between runs): its windows hold a row per stack, which only shows past millions of stacks, so
+        // that comparison allows a tenth. Durations are reported, not asserted.
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes * 9 / 10, $"without spilling: {free.Spill}; with: {spill.Spill}");
-        Assert.True(spill.Spill.MemoryBytes < previous.Spill.MemoryBytes, $"before #320: {previous.Spill}; now: {spill.Spill}");
+        Assert.True(spill.Spill.MemoryBytes <= previous.Spill.MemoryBytes * 11 / 10, $"before #320: {previous.Spill}; now: {spill.Spill}");
     }
 
     // The flame graph's query before #320, whole (filter, limits and the frames' join as ReadStacksAsync sent them), counted
@@ -331,56 +334,66 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
             }
 
             // The migration creates the database when it opens, so the clock is read through it only after that. After the
-            // backfill, the per-day count of ClickHouse's rows (PrepareCutOverAsync), whose aggregation by light key has a
-            // spill limit (council r3).
+            // backfill, the cutover's baseline (PrepareCutOverAsync): ClickHouse's rows per day and the comparison of
+            // copies of rows sharing a light key, whose aggregation by light key has a spill limit; then the same
+            // comparison made to spill (council r4: two-level from the first key, at 1 MiB), which must agree.
+            const long ForcedSpillBytes = 1024 * 1024;
+            using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
             long since;
             System.Diagnostics.Stopwatch watch;
-            Migration.Events.CutOverBaseline baseline;
+            Migration.Events.CutOverBaseline baseline, forced;
+            IReadOnlyList<ClickHouseQueryLog.Spill> spills;
+            var lines = new List<string>();
             using (var migration = await Migration.Events.ClickHouseMigration.OpenAsync(dataPath, connectionString, Ct))
+            using (var embedded = Storage.Embedded.DuckDbEventStore.Open(dataPath))
             {
-                using (var clock = new ClickHouse.Driver.ClickHouseClient(connectionString))
-                {
-                    since = await ClickHouseQueryLog.NowAsync(clock, Ct);
-                }
-
+                since = await ClickHouseQueryLog.NowAsync(client, Ct);
                 watch = System.Diagnostics.Stopwatch.StartNew();
                 Assert.Equal(2, await migration.BackfillAsync(cancellationToken: Ct));
                 watch.Stop();
-                baseline = await migration.PrepareCutOverAsync([], cancellationToken: Ct);
-            }
+                baseline = await migration.PrepareCutOverAsync([], cancellationToken: Ct, store: embedded);
 
-            // The retries are other rows (ingested later), and so are the copies at the same instant (another kind).
-            var counted = baseline.ClickHouse["spans"].Values;
-            Assert.Equal((2L * spans, 2L * spans), (counted.Sum(d => d.Rows), counted.Sum(d => d.Unique)));
-            using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
-            Assert.Equal(2L * spans, Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM spans", null, null, Ct), CultureInfo.InvariantCulture));
-            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
-            var parameters = new ClickHouse.Driver.ADO.Parameters.ClickHouseParameterCollection();
-            parameters.AddParameter("since", since);
-            var lines = new List<string>();
-            using (var reader = await client.ExecuteReaderAsync(
-                """
-                SELECT multiIf(endsWith(query_id, 'move'), 'move', endsWith(query_id, 'copies'), 'copies', endsWith(query_id, 'earlier'), 'earlier',
-                               query LIKE 'SELECT count() FROM spans WHERE%', 'present', 'count') AS kind,
-                       formatReadableSize(memory_usage), query_duration_ms, formatReadableSize(read_bytes), Settings['max_bytes_before_external_group_by']
-                FROM system.query_log
-                WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
-                  AND (endsWith(query_id, 'move') OR endsWith(query_id, 'copies') OR endsWith(query_id, 'earlier')
-                       OR query LIKE 'SELECT count() FROM spans WHERE%' OR (query LIKE '%FROM spans%' AND query LIKE '%HAVING count() > 1%'))
-                ORDER BY event_time_microseconds
-                """, parameters, null, Ct))
-            {
-                while (await reader.ReadAsync(Ct))
+                await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+                var parameters = new ClickHouse.Driver.ADO.Parameters.ClickHouseParameterCollection();
+                parameters.AddParameter("since", since);
+                using (var reader = await client.ExecuteReaderAsync(
+                    """
+                    SELECT multiIf(endsWith(query_id, 'move'), 'move', endsWith(query_id, 'copies'), 'copies',
+                                   query LIKE 'SELECT count() FROM spans WHERE%', 'present', 'compare') AS kind,
+                           formatReadableSize(memory_usage), query_duration_ms, formatReadableSize(read_bytes), Settings['max_bytes_before_external_group_by']
+                    FROM system.query_log
+                    WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
+                      AND (endsWith(query_id, 'move') OR endsWith(query_id, 'copies') OR query LIKE 'SELECT count() FROM spans WHERE%'
+                           OR (query LIKE '%FROM spans%' AND query LIKE '%HAVING c_count > 1%'))
+                    ORDER BY event_time_microseconds
+                    """, parameters, null, Ct))
                 {
-                    lines.Add($"{reader.GetString(0)}: {reader.GetString(1)}, {reader.GetValue(2)} ms, read {reader.GetString(3)}");
-                    if (reader.GetString(0) == "count")
+                    while (await reader.ReadAsync(Ct))
                     {
-                        Assert.Equal("536870912", reader.GetString(4));
+                        lines.Add($"{reader.GetString(0)}: {reader.GetString(1)}, {reader.GetValue(2)} ms, read {reader.GetString(3)}");
+                        if (reader.GetString(0) == "compare")
+                        {
+                            Assert.Equal("536870912", reader.GetString(4));
+                        }
                     }
                 }
+
+                var forcedSince = await ClickHouseQueryLog.NowAsync(client, Ct);
+                migration.ForceTwoLevelCount = true;
+                migration.CountSpillBytes = ForcedSpillBytes;
+                forced = await migration.PrepareCutOverAsync([], cancellationToken: Ct, store: embedded);
+                spills = await ClickHouseQueryLog.SpillsAsync(client, forcedSince, ForcedSpillBytes, expected: 4, Ct, dispose: false);
             }
 
-            Assert.Contains(lines, l => l.StartsWith("count:", StringComparison.Ordinal));
+            // The retries are other rows (ingested later), and so are the copies at the same instant (another kind): two
+            // rows to a light key on both sides, no copy missing or extra.
+            Assert.Equal(2L * spans, baseline.ClickHouse["spans"].Values.Sum());
+            Assert.All(baseline.Copies!.Values.SelectMany(c => c.Values), c => Assert.Equal((0L, 0L), c));
+            Assert.Equal(JsonSerializer.Serialize(baseline.Copies), JsonSerializer.Serialize(forced.Copies));
+            Assert.Equal(4, spills.Count); // one comparison per signal
+            Assert.True(spills.Sum(s => s.AggregationParts) > 0, string.Join("; ", spills));
+            Assert.Equal(2L * spans, Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM spans", null, null, Ct), CultureInfo.InvariantCulture));
+            Assert.Contains(lines, l => l.StartsWith("compare:", StringComparison.Ordinal));
 
             ClickHouseQueryLog.Note($"ClickHouse migration of two overlapping segments of {spans} wide spans ({watch.ElapsedMilliseconds} ms in all)", string.Join("; ", lines));
         }
@@ -418,10 +431,10 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
     // Runs the read and returns its result (as JSON) and its query_log row, found by its spill limit.
     private static async Task<(string Result, ClickHouseQueryLog.Spill Spill)> RunAsync<T>(string connectionString, long spillBytes, Func<Task<T>> read)
     {
-        var since = await ClickHouseQueryLog.NowAsync(new ClickHouse.Driver.ClickHouseClient(connectionString), Ct);
+        using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
+        var since = await ClickHouseQueryLog.NowAsync(client, Ct);
         var result = JsonSerializer.Serialize(await read());
-        var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(new ClickHouse.Driver.ClickHouseClient(connectionString), since, spillBytes, expected: 1, Ct));
-        return (result, spill);
+        return (result, Assert.Single(await ClickHouseQueryLog.SpillsAsync(client, since, spillBytes, expected: 1, Ct, dispose: false)));
     }
 
     private async Task<(ClickHouseEventStore Store, string ConnectionString)> OpenAsync()

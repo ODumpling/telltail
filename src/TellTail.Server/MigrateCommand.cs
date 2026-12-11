@@ -224,7 +224,12 @@ public static class MigrateCommand
         await writer.WriteLineAsync("Rows per day (embedded / ClickHouse):");
         foreach (var day in days)
         {
-            var note = day.Duplicates > 0 ? $"  {day.Duplicates} stored twice"
+            var copies = string.Join("; ", new[]
+            {
+                day.Duplicates > 0 ? $"{day.Duplicates} stored twice" : null,
+                day.MissingCopies > 0 ? $"{day.MissingCopies} copies of a row missing" : null,
+            }.OfType<string>());
+            var note = copies.Length > 0 ? "  " + copies
                 : day.ClickHouse < day.Embedded ? "  MISSING"
                 : day.ClickHouse > day.Embedded ? "  more in ClickHouse (e.g. deleted by retention since copied)" : "";
             await writer.WriteLineAsync($"  {day.Signal} {day.Day:yyyy-MM-dd}: {day.Embedded} / {day.ClickHouse}{note}");

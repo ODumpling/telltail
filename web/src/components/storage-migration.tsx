@@ -11,6 +11,7 @@ import {
   storageMigrationQuery,
   testClickHouseConnection,
   type ClickHouseConnection,
+  type DayCount,
   type MigrationStatus,
   type StorageMigration,
 } from '@/lib/api'
@@ -437,8 +438,20 @@ function Done({ status, overridden }: { status: MigrationStatus; overridden: boo
   )
 }
 
+// What a day's comparison of copies of rows found: copies stored twice, or missing.
+function copiesResult(day: DayCount) {
+  return [
+    day.duplicates > 0 ? `${formatCount(day.duplicates)} stored twice` : null,
+    day.missingCopies > 0
+      ? `${formatCount(day.missingCopies)} ${day.missingCopies === 1 ? 'copy' : 'copies'} of a row missing`
+      : null,
+  ]
+    .filter(Boolean)
+    .join('; ')
+}
+
 function Verification({ verification }: { verification: NonNullable<MigrationStatus['verification']> }) {
-  const failed = verification.days.filter((d) => d.clickHouse < d.embedded || d.duplicates > 0)
+  const failed = verification.days.filter((d) => d.clickHouse < d.embedded || d.duplicates > 0 || d.missingCopies > 0)
   return (
     <div className="flex max-w-3xl flex-col gap-2">
       <h4 className="text-sm font-semibold">Verification, {new Date(verification.at).toLocaleString()}</h4>
@@ -467,8 +480,8 @@ function Verification({ verification }: { verification: NonNullable<MigrationSta
               <TableCell className="text-right tabular-nums">{formatCount(day.embedded)}</TableCell>
               <TableCell className="text-right tabular-nums">{formatCount(day.clickHouse)}</TableCell>
               <TableCell className={failed.includes(day) ? 'text-destructive' : 'text-muted-foreground'}>
-                {day.duplicates > 0
-                  ? `${formatCount(day.duplicates)} stored twice`
+                {day.duplicates > 0 || day.missingCopies > 0
+                  ? copiesResult(day)
                   : day.clickHouse < day.embedded
                     ? `${formatCount(day.embedded - day.clickHouse)} missing`
                     : day.clickHouse > day.embedded

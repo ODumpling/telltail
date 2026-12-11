@@ -393,7 +393,7 @@ public sealed partial class StorageMigration(
             {
             }
 
-            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken);
+            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken, store);
             TimeSpan held;
             using (await writes.HoldWritesAsync(cancellationToken))
             {

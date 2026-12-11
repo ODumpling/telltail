@@ -1539,7 +1539,16 @@ export type MigrationPhase =
   | 'cutOver'
 
 /** Rows of one signal on one UTC day, in each store. */
-export type DayCount = { signal: string; day: string; embedded: number; clickHouse: number; duplicates: number }
+export type DayCount = {
+  signal: string
+  day: string
+  embedded: number
+  clickHouse: number
+  /** Copies of rows ClickHouse has more of than the embedded store. */
+  duplicates: number
+  /** Copies of rows ClickHouse has fewer of. */
+  missingCopies: number
+}
 
 export type SegmentCheckpoint = { signal: string; path: string; rows: number; inserted: number; copiedAt: string }
 
