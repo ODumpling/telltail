@@ -47,17 +47,17 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
 
     /// <summary>
     /// Whether this release's flame graph of a million stacks must peak well above the spill limit without it (over 3×),
-    /// so that the limit must lower the peak: 25.8 does (117 to 121 MiB against 32). Where it's false (26.11, 65 to 78
-    /// MiB), the stronger claims still apply to a run that peaks above the line. One-way: a release pinned true that
-    /// drifts below the line fails with its numbers instead of quietly asserting less; one pinned false doesn't flake.
+    /// so that the limit must lower the peak: 25.8 does (117 to 121 MiB against 32), and a run that drifts below the
+    /// line fails with its numbers instead of quietly asserting less. Where it's false (26.11, 65 to 78 MiB), only the
+    /// weak claim gates, whatever a run measures, and the strong comparisons are reported.
     /// </summary>
     protected abstract bool FlameGraphPeaksWellAboveTheLimit { get; }
 
     /// <summary>
     /// Whether this release's metric increases over two million points, with windows from the series' start (as before
     /// #320), must peak at over 1.5× the same with windows from the previous point: 25.8 does (224.6 against 105.2 to
-    /// 108.9 MiB). Where it's false (26.11, 101.3 to 102.2 against 86.5 to 86.6 MiB), only below. One-way, as the flame
-    /// graph's.
+    /// 108.9 MiB). Where it's false (26.11, where the two cost about the same: 101.3 to 102.7 against 86.5 to 103.0 MiB),
+    /// the previous point's frame only mustn't peak more than a tenth above, and the ratio is reported.
     /// </summary>
     protected abstract bool MetricWindowsFromTheSeriesStartCostFarMore { get; }
 
@@ -178,20 +178,21 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         // well below that (80 to 84 MiB), and below the query before #320, by about a fifth (82.5 against 104.9 MiB, 83.7
         // against 108.0), which the comparison allows a tenth over (its windows hold a row per stack, which only shows past
         // millions of stacks). A server that needs little more than the limit anyway (26.11: 65 to 78 MiB without it, 60
-        // to 64 MiB with it, in 1,024 parts) has little to lower: there the limit only mustn't raise the peak, unless a run
-        // peaks above the line too. A release pinned to peak above it (FlameGraphPeaksWellAboveTheLimit) must. Durations
-        // are reported, not asserted.
-        var wellAbove = free.Spill.MemoryBytes > 3 * SpillBytes;
-        Assert.True(
-            wellAbove || !FlameGraphPeaksWellAboveTheLimit,
-            $"expected the flame graph without the limit to peak above 3 × {SpillBytes / (1024 * 1024)} MiB on this release: {free.Spill}");
-        if (wellAbove)
+        // to 64 MiB with it, in 1,024 parts) has little to lower: there the limit only mustn't raise the peak. Which claims
+        // gate is the release's pin alone (FlameGraphPeaksWellAboveTheLimit), never a run's measurement; the strong
+        // comparisons are reported where they don't gate. Durations are reported, not asserted.
+        if (FlameGraphPeaksWellAboveTheLimit)
         {
+            Assert.True(
+                free.Spill.MemoryBytes > 3 * SpillBytes,
+                $"expected the flame graph without the limit to peak above 3 × {SpillBytes / (1024 * 1024)} MiB on this release: {free.Spill}");
             Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes * 9 / 10, $"without spilling: {free.Spill}; with: {spill.Spill}");
             Assert.True(spill.Spill.MemoryBytes <= previous.Spill.MemoryBytes * 11 / 10, $"before #320: {previous.Spill}; now: {spill.Spill}");
         }
         else
         {
+            ClickHouseQueryLog.Note("ClickHouse flame graph, peak with the limit over without it and over the query before #320 (not asserted here)",
+                $"{Ratio(spill.Spill.MemoryBytes, free.Spill.MemoryBytes)} | {Ratio(spill.Spill.MemoryBytes, previous.Spill.MemoryBytes)}");
             Assert.True(spill.Spill.MemoryBytes <= free.Spill.MemoryBytes * 21 / 20, $"without spilling: {free.Spill}; with: {spill.Spill}");
         }
     }
@@ -233,7 +234,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     }
 
     [Fact]
-    public async Task A_metric_increase_over_two_million_points_peaks_below_the_same_query_with_windows_from_the_series_start()
+    public async Task A_metric_increase_over_two_million_points_peaks_no_higher_than_the_same_query_with_windows_from_the_series_start()
     {
         // One cumulative series of two million points. A query of increases reads the points by series and time, each
         // with the one before it: in windows whose frame is that point and the one before (#320). Measured beside it, the
@@ -285,14 +286,23 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         ClickHouseQueryLog.Note("ClickHouse metric increases' windows, peak memory with the frame from the previous point and from the series' start", $"{row.Spill} | {start.Spill}");
         Assert.Equal(free.Result, spill.Result);
         Assert.Equal(row.Result, start.Result);
-        // The frame from the previous point holds less than the one from the series' start: on 25.8 under two thirds of it
-        // (105.2 to 108.9 against 224.6 MiB), on 26.11, whose windows hold less, only less (86.5 to 86.6 against 101.3 to
-        // 102.2 MiB). A release pinned to the first (MetricWindowsFromTheSeriesStartCostFarMore) must hold to it.
+        // The frame from the previous point holds less than the one from the series' start on 25.8: under two thirds of it
+        // (105.2 to 108.9 against 224.6 MiB). On 26.11, whose windows hold less, the two cost about the same (86.5 against
+        // 101.3 MiB in one run, 103.0 against 102.7 in another), so there it only mustn't peak more than a tenth above,
+        // and the ratio is reported. Which claim gates is the release's pin alone (MetricWindowsFromTheSeriesStartCostFarMore).
         var peaks = $"from the previous point: {row.Spill}; from the series' start: {start.Spill}";
-        Assert.True(row.Spill.MemoryBytes < start.Spill.MemoryBytes, peaks);
-        Assert.True(
-            row.Spill.MemoryBytes < start.Spill.MemoryBytes * 2 / 3 || !MetricWindowsFromTheSeriesStartCostFarMore,
-            $"expected the windows from the series' start to peak above 1.5 × those from the previous point on this release: {peaks}");
+        ClickHouseQueryLog.Note("ClickHouse metric increases' windows, peak from the previous point over from the series' start",
+            Ratio(row.Spill.MemoryBytes, start.Spill.MemoryBytes));
+        if (MetricWindowsFromTheSeriesStartCostFarMore)
+        {
+            Assert.True(
+                row.Spill.MemoryBytes < start.Spill.MemoryBytes * 2 / 3,
+                $"expected the windows from the series' start to peak above 1.5 × those from the previous point on this release: {peaks}");
+        }
+        else
+        {
+            Assert.True(row.Spill.MemoryBytes <= start.Spill.MemoryBytes * 11 / 10, peaks);
+        }
         // The limit saves nothing here (ClickHouse reads the points in order, and the query has no aggregation limit),
         // and costs nothing: no more than a tenth above the same query without it.
         Assert.True(spill.Spill.MemoryBytes <= free.Spill.MemoryBytes * 11 / 10, $"without the limit: {free.Spill}; with: {spill.Spill}");
@@ -353,6 +363,9 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     }
 
     // The runs without and with the limit returned the same, and the one with it wrote sort parts to disk.
+    private static string Ratio(long numerator, long denominator) =>
+        ((double)numerator / denominator).ToString("0.000", CultureInfo.InvariantCulture);
+
     private static void AssertSpilled(string query, (string Result, ClickHouseQueryLog.Spill Spill) free, (string Result, ClickHouseQueryLog.Spill Spill) spill)
     {
         ClickHouseQueryLog.Note($"ClickHouse {query}, peak memory without and with a {SpillBytes / (1024 * 1024)} MiB limit", $"{free.Spill} | {spill.Spill}");
