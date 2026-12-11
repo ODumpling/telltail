@@ -362,10 +362,11 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         return Convert.ToString(await client.ExecuteScalarAsync(sql, bound, new ClickHouse.Driver.QueryOptions { CustomSettings = settings }, Ct), CultureInfo.InvariantCulture)!;
     }
 
-    // The runs without and with the limit returned the same, and the one with it wrote sort parts to disk.
+    // A ratio of two peaks, to three places, for the measurements reported rather than asserted.
     private static string Ratio(long numerator, long denominator) =>
         ((double)numerator / denominator).ToString("0.000", CultureInfo.InvariantCulture);
 
+    // The runs without and with the limit returned the same, and the one with it wrote sort parts to disk.
     private static void AssertSpilled(string query, (string Result, ClickHouseQueryLog.Spill Spill) free, (string Result, ClickHouseQueryLog.Spill Spill) spill)
     {
         ClickHouseQueryLog.Note($"ClickHouse {query}, peak memory without and with a {SpillBytes / (1024 * 1024)} MiB limit", $"{free.Spill} | {spill.Spill}");
