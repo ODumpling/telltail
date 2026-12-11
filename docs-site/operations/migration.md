@@ -11,6 +11,10 @@ TellTail.Server migrate events --to clickhouse [--connection <connection string>
 
 It reads the same configuration as the server (environment variables, `appsettings.json`), so `Storage__DataPath` must point at the data folder. `--connection` works but puts the password in your shell history; prefer the environment variable. Exit code: 0 success, 1 failed or refused, 2 bad arguments. In Docker, run it with the server's image and volume (`docker run --rm -v telltail:/data -e ... telltail migrate ...`).
 
+To move a single-node server to another host or volume while staying on the embedded store, restore an
+[event data snapshot](/operations/snapshots#restore) into the new data folder (the same binary's `snapshot restore`
+command) and a [metadata backup](/operations/backup) into the new server.
+
 ## Metadata to PostgreSQL
 
 Users, API keys, settings, alerts, dashboards, signals and the audit log live in `telltail.db` (SQLite) in the data folder by default. To move them, **stop the server** and copy them (ids are kept):

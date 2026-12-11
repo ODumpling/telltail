@@ -39,6 +39,9 @@ public sealed class AuditTests : IAsyncDisposable
             ["Plugins:Path"] = Path.Combine(AppContext.BaseDirectory, "TestPlugins"),
             ["Assistant:AllowLoopback"] = "true",
 
+            // A destination, so the snapshot recipe takes one (in the temp data folder).
+            ["Snapshots:Destination"] = Path.Combine(Path.GetTempPath(), "telltail-audit-snapshots-" + Guid.NewGuid().ToString("N")),
+
             // SAML on, so its assertion consumer (mapped only then) is among the endpoints checked.
             ["Auth:Saml:IdpEntityId"] = FakeSamlIdp.EntityId,
             ["Auth:Saml:IdpSsoUrl"] = FakeSamlIdp.SsoUrl,
@@ -321,6 +324,9 @@ public sealed class AuditTests : IAsyncDisposable
             }),
             // The backup just taken: the same users and stamps, so both clients stay signed in.
             ("RestoreBackup", AuditActions.BackupRestore, () => BackupTests.RestoreAsync(admin, backup)),
+
+            // Taken in the background (to the default folder in the data folder); the request records who asked.
+            ("CreateSnapshot", AuditActions.SnapshotCreate, () => admin.PostAsync("/api/admin/snapshots", null, Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
 

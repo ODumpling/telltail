@@ -88,6 +88,7 @@ export default defineConfig({
           { text: 'Tiered storage', link: '/operations/tiered-storage' },
           { text: 'Event forwarding', link: '/operations/forwarding' },
           { text: 'Backup and restore', link: '/operations/backup' },
+          { text: 'Event data snapshots', link: '/operations/snapshots' },
           { text: 'Security', link: '/operations/security' },
           { text: 'Scaling', link: '/operations/scaling' },
           { text: 'Migration', link: '/operations/migration' },

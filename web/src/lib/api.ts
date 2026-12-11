@@ -1717,6 +1717,80 @@ export async function restoreBackup(archive: File, passphrase: string): Promise<
   return (await (await send('POST', '/api/admin/backup/restore', form)).json()) as RestoredBackup
 }
 
+/** Scheduled event data snapshots (`Snapshots:*` settings); `maxAgeSeconds` 0 keeps them by count only. */
+export type SnapshotSchedule = { enabled: boolean; intervalSeconds: number; retain: number; maxAgeSeconds: number }
+
+/** This node's last snapshot since it started; `error` says why it failed, `warning` why old ones weren't deleted. */
+export type SnapshotRun = {
+  at: string
+  succeeded: boolean
+  scheduled: boolean
+  id: string | null
+  files: number
+  copiedFiles: number
+  copiedBytes: number
+  snapshotsDeleted: number
+  error: string | null
+  warning: string | null
+}
+
+/**
+ * A complete snapshot; `bytes` is what a restore downloads, `copiedFiles` what it didn't share with earlier ones.
+ * `scheduled`: taken by the schedule (retention keeps scheduled and on-request ones apart); `own`: taken by this server's
+ * store, not by one whose destination it took over.
+ */
+export type EventSnapshot = {
+  id: string
+  createdAt: string
+  serverVersion: string | null
+  scheduled: boolean
+  own: boolean
+  segments: number
+  hotRows: number
+  files: number
+  bytes: number
+  copiedFiles: number
+  copiedBytes: number
+  missingFiles: string[]
+}
+
+/**
+ * `supported` is false on ClickHouse (nothing else is set then); `configured` false without a destination
+ * (`Snapshots:Destination`). `currentId`: the snapshot being taken now. `snapshots`: complete ones in the destination,
+ * newest first; `snapshotsError`: why it couldn't be listed; `unreadable`: manifests that couldn't be read; `recentRuns`:
+ * this node's last 20 runs, newest first.
+ */
+export type SnapshotStatus = {
+  supported: boolean
+  configured: boolean
+  destination: string | null
+  schedule: SnapshotSchedule
+  running: boolean
+  currentId: string | null
+  lastRun: SnapshotRun | null
+  lastSuccessAt: string | null
+  nextRunAt: string | null
+  snapshots: EventSnapshot[]
+  unreadable: string[]
+  snapshotsError: string | null
+  recentRuns: SnapshotRun[]
+}
+
+export const snapshotStatusQuery = queryOptions({
+  queryKey: ['snapshots'],
+  queryFn: () => getJson<SnapshotStatus>('/api/admin/snapshots'),
+  // Follow a snapshot being taken until it ends.
+  refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
+})
+
+/**
+ * Starts a snapshot in the background; its `id` is followed in the status (`currentId`, then `lastRun`). A refusal (one is
+ * already running, no destination, ClickHouse) is an {@link ApiError}.
+ */
+export async function createSnapshot(): Promise<{ id: string; destination: string }> {
+  return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string }
+}
+
 /** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */
 export type User = {
   id: string

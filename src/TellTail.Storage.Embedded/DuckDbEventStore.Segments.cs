@@ -593,7 +593,69 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    private string FullPath(string relativePath) => Path.GetFullPath(relativePath, _dataPath);
+    /// <summary>How paths in the data folder compare: without case on Windows.</summary>
+    public static readonly StringComparison PathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    /// <summary>
+    /// Whether the full path <paramref name="path"/> is <paramref name="folder"/> (a full path) or inside it, also when
+    /// the folder is a file system's root (<c>/</c>, <c>C:\</c>).
+    /// </summary>
+    public static bool IsInside(string folder, string path)
+    {
+        folder = Path.TrimEndingDirectorySeparator(folder);
+        path = Path.TrimEndingDirectorySeparator(path);
+        if (string.Equals(folder, path, PathComparison))
+        {
+            return true;
+        }
+
+        var prefix = Path.EndsInDirectorySeparator(folder) ? folder : folder + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, PathComparison);
+    }
+
+    /// <summary>
+    /// Whether anything on the way from <paramref name="folder"/> to <paramref name="path"/> (inside it), the folder
+    /// excluded and <paramref name="path"/> included where it exists, is a link (a symbolic link, a junction, any reparse
+    /// point): a file there is never written or deleted, as it may be somewhere else.
+    /// </summary>
+    public static bool HasLink(string folder, string path)
+    {
+        var stop = Path.TrimEndingDirectorySeparator(folder);
+        for (var current = Path.TrimEndingDirectorySeparator(path);
+            current.Length > stop.Length && IsInside(stop, current);
+            current = Path.GetDirectoryName(current) ?? stop)
+        {
+            try
+            {
+                // The entry itself, not what it points to (a broken link too).
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // Not there (yet): nothing to follow.
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Can't tell: treat it as one.
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The full path of a file the catalog names, which must be inside the data folder.</summary>
+    /// <exception cref="InvalidDataException">It isn't (a damaged or crafted catalog): never read or deleted.</exception>
+    private string FullPath(string relativePath)
+    {
+        var path = Path.GetFullPath(relativePath, _dataPath);
+        return IsInside(_dataPath, path) && !string.Equals(Path.TrimEndingDirectorySeparator(path), Path.TrimEndingDirectorySeparator(_dataPath), PathComparison)
+            ? path
+            : throw new InvalidDataException($"The catalog names a file outside the data folder ({relativePath}).");
+    }
 
     private static string Literal(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
 

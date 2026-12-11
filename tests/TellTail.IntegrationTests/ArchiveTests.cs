@@ -762,6 +762,7 @@ public sealed class ArchiveServerTests
     [InlineData("Enabled", "true", "Storage:Archive:Enabled needs Storage:Archive:Bucket.")]
     [InlineData("After", "00:30:00", "Storage:Archive:After must be at least 01:00:00.")]
     [InlineData("Interval", "00:00:00", "Storage:Archive:Interval must be positive.")]
+    [InlineData("StallTimeout", "00:00:05", "Storage:Archive:StallTimeout must be at least 00:00:10.")]
     [InlineData("CacheBytes", "-1", "Storage:Archive:CacheBytes can't be negative.")]
     [InlineData("ServiceUrl", "ftp://storage.internal", "Storage:Archive:ServiceUrl must be an http or https URL.")]
     [InlineData("ServiceUrl", "https://key:secret@storage.internal:9000", "Storage:Archive:ServiceUrl must not hold a user name or password")]

@@ -10,7 +10,7 @@ with a personal [access token](/operations/security#access-tokens) (or an API ke
 - **Single file** (no .NET needed): each [release](https://github.com/ODumpling/telltail/releases) has
   `telltail-cli-<version>-<rid>` for `linux-x64`, `linux-arm64`, `osx-arm64` (`.tar.gz`) and `win-x64` (`.zip`). Extract it
   and put `telltail` (`telltail.exe`) on your `PATH`.
-- **.NET tool** (needs the .NET 10 runtime): download `TellTail.Cli.<version>.nupkg` from the release into a folder, then
+- **.NET tool** (needs the .NET Runtime 10.0.16 or later): download `TellTail.Cli.<version>.nupkg` from the release into a folder, then
   `dotnet tool install --global TellTail.Cli --add-source <folder>`.
 
 `telltail --help` lists the commands; `telltail <command> --help` shows a command's options.
@@ -219,6 +219,20 @@ writes the file the server names (`telltail-metadata-<time>.ttbackup`) in the cu
 refuses to overwrite a file without `--force`, and writes it readable by you only. `restore` replaces everything on the
 server, so it asks you to type `restore` first; in scripts, pass `--yes`. Afterwards your profile's access token works
 only if it is in the backup: if not, `telltail login` again.
+
+## Snapshots
+
+Snapshots of the server's event data (Admin; embedded store; see [Event data snapshots](/operations/snapshots)), taken
+by the server into its configured destination:
+
+```sh
+telltail admin snapshot create          # starts one in the background
+telltail admin snapshot create --wait   # ... and waits for that snapshot (found by its id), failing if it fails
+telltail admin snapshot status          # settings, the last run, the snapshots in the destination (scheduled or on request)
+```
+
+The server needs `Snapshots:Destination` set first (`status` says so otherwise). Restoring isn't done through the API: run the server binary's `snapshot restore` with the server stopped (see
+[Restore](/operations/snapshots#restore)).
 
 ## Exit codes
 

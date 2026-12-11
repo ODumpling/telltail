@@ -44,12 +44,14 @@ Unblock-File .\install.ps1, .\uninstall.ps1   # if downloaded from the internet
 ### Container
 
 ```sh
-docker build -f Dockerfile.agent -t telltail-agent .
+docker build --pull -f Dockerfile.agent -t telltail-agent .
 docker run -d --name telltail-agent -v telltail-agent:/data -v /srv/app/logs:/logs:ro \
   -e Agent__Server__Url=http://telltail:5341 -e Agent__Server__ApiKey=tt_... \
   -e Agent__Inputs__0__Type=file -e 'Agent__Inputs__0__Paths__0=/logs/*.log' -e Agent__Inputs__0__Service=shop \
   telltail-agent
 ```
+
+Build with `--pull` so the image gets the current .NET runtime patches; to upgrade, rebuild with `--pull` and run it under a new tag.
 
 The buffer and checkpoints live in the `/data` volume: keep it, or a new container starts over. The image runs as a non-root user (uid 1654), which needs read access to the mounted logs. To read the host's journal, mount it, give the container the host's `systemd-journal` group (the journal files are `root:systemd-journal`, mode `0640`) and point a journal input at it: `-v /var/log/journal:/host/journal:ro -v /etc/machine-id:/etc/machine-id:ro --group-add "$(getent group systemd-journal | cut -d: -f3)"` with `Agent__Inputs__1__Type=journal` and `Agent__Inputs__1__Directory=/host/journal`.
 

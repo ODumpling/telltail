@@ -41,6 +41,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:Archive:AccessKeyId` | — | With `SecretAccessKey`; unset: the usual credential sources (environment, profile, instance or pod role) |
 | `Storage:Archive:SecretAccessKey` | — | Never logged; prefer an environment variable or a secret store over `appsettings.json` |
 | `Storage:Archive:CacheBytes` | `10737418240` | Archived segments downloaded for queries are kept in `<data>/archive-cache` up to this many bytes (10 GiB), least recently used dropped first; emptied at startup |
+| `Storage:Archive:StallTimeout` | `00:05:00` | An upload to the bucket (an archived segment, a file of an [event data snapshot](/operations/snapshots) in object storage, or a part of either) that sends nothing for this long is given up and sent again, up to 3 times in all, each retry logged as a warning. A slow upload that keeps sending is never cut off. At least `00:00:10` |
 | `Storage:Archive:MaxQueryBytes` | — | Most bytes of archived segments one query may read (downloaded, or already cached); a query needing more is refused (`400`, `range_too_large`) before downloading what would take it past. Unset: `CacheBytes`, but at least 10 GiB (`10737418240`), so a small or zero cache doesn't refuse every query. Per-filter retention isn't limited by it |
 | `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection (ClickHouse 24.3 or later), e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
 
@@ -390,6 +391,19 @@ Scheduled, encrypted [metadata backups](/operations/backup). Read at startup.
 | `Backup:MaxAge` | `00:00:00` | Also delete backups older than this (never the one just written); `00:00:00` keeps them by count only |
 | `Backup:Passphrase` | — | Passphrase backups are encrypted with, at least 12 characters. Never logged |
 | `Backup:PassphraseFile` | — | A file whose first line is the passphrase (relative to the content root), read before each backup; used instead of `Passphrase` |
+
+## Snapshots
+
+[Event data snapshots](/operations/snapshots) of the embedded store. Read at startup.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Snapshots:Enabled` | `false` | Take a snapshot every `Interval`. Embedded store only: the server refuses to start with it on ClickHouse, or without a `Destination` |
+| `Snapshots:Destination` | — | Where snapshots go; none are taken until it is set. An absolute folder path (best on another volume), neither inside the data folder nor holding it, or `s3://bucket/prefix`, reached with the `Storage:Archive` connection settings (`ServiceUrl`, `Region`, `ForcePathStyle`, `AccessKeyId`, `SecretAccessKey`). In the tiered storage bucket, its prefix and `Storage:Archive:Prefix` must not overlap. The first snapshot claims it for this server's store (object storage must support conditional writes, `If-None-Match`); another store's snapshots there are refused until it is taken over (`snapshot take-over`, refused while the owner's server holds a fresh lease there unless `--force`) |
+| `Snapshots:Interval` | `1.00:00:00` | Time between snapshots, from `00:01:00` to `30.00:00:00`; the first is due an interval after the newest scheduled snapshot in the destination |
+| `Snapshots:Retain` | `7` | Scheduled snapshots kept, newest first, after each snapshot, and apart from them as many taken on request; files no snapshot in the destination needs are deleted |
+| `Snapshots:VerifyPercent` | `10` | Share (0 to 100) of the reused files each snapshot downloads and checks against their SHA-256, rounded up, those checked longest ago first (each at least every `100 / VerifyPercent` snapshots); a damaged file is copied again |
+| `Snapshots:MaxAge` | `00:00:00` | Also delete snapshots older than this (never the one just taken); `00:00:00` keeps them by count only |
 
 ## Plugins
 

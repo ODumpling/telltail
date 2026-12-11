@@ -142,6 +142,7 @@ public static class AuditActions
     public const string PluginInstanceRestart = "plugin_instance.restart";
     public const string BackupCreate = "backup.create";
     public const string BackupRestore = "backup.restore";
+    public const string SnapshotCreate = "snapshot.create";
     public const string AssistantUpdate = "assistant.update";
     public const string AssistantExplain = "assistant.explain";
 }
