@@ -448,8 +448,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         // the smaller array first (#320), so the buckets' increases add up to [2, 0, 2] rather than [0, 4, 0]. Start time
         // comes before value: of two tied points, 30 started an hour before and 5 half an hour before, 5 is the latest. NaN
         // is above every number, on both stores (council r7): of 7 and NaN, tied in all but value, NaN is the latest (and
-        // a sum with it is no number), stored before 7 or after it in the same batch (a maximum that compared NaN as
-        // neither larger nor smaller would keep whichever it read first, 7 there).
+        // a sum with it is no number), stored before 7 or after it in the same batch. Behaviour only: both stores' maximums
+        // already order NaN above every number, so these pass without the order's isNaN(value) too (the SQL goldens in
+        // MetricQueryTests pin that); they fail if a store's order or a translation stops putting NaN last.
         MetricPoint Sum(int seconds, double value, string name = "tied", int startMinutes = -60) => new()
         {
             Name = name,

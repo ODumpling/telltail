@@ -203,8 +203,7 @@ public interface ISqlDialect
 
     /// <summary>
     /// SQL expression: whether the double <paramref name="expression"/> is NaN (NULL for NULL), to order NaN above every
-    /// number where the stores' own comparisons disagree: ClickHouse's argMax takes NaN as neither greater nor smaller,
-    /// DuckDB's arg_max as the largest (#320).
+    /// number explicitly rather than by each store's own comparison of tuples (#320).
     /// </summary>
     SqlFragment IsNaN(SqlFragment expression);
 

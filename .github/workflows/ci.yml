@@ -54,11 +54,11 @@ jobs:
       matrix:
         shard: [clickhouse, clickhouse-current, migrated, embedded-a, embedded-b, browser, other]
     env:
-      # clickhouse, clickhouse-current (the conformance suite's trace and flame graph tests and #320's metric tie, spill and
-      # memory tests, on a current ClickHouse release and on 26.9, which refuses the old analyzer; the filter is below) and
-      # migrated each start their own ClickHouse containers. Each conformance class runs its
-      # tests one after another (one xUnit collection), so the six embedded ones are split over two shards to keep the
-      # longest chain short.
+      # clickhouse, clickhouse-current (the conformance suite's trace and flame graph tests, #320's metric tie, spill and
+      # memory tests and the service operations memory test, on a current ClickHouse release and on 26.9, which refuses
+      # the old analyzer; the filter is below) and migrated each start their own ClickHouse containers. Each conformance
+      # class runs its tests one after another (one xUnit collection), so the six embedded ones are split over two
+      # shards to keep the longest chain short.
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests

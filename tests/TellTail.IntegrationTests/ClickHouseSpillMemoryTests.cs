@@ -18,12 +18,16 @@ namespace TellTail.IntegrationTests;
 public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ClickHouseSpillMemoryTests<ClickHouseBackend>(fixture)
 {
     protected override bool FlameGraphPeaksWellAboveTheLimit => true;
+
+    protected override bool MetricWindowsFromTheSeriesStartCostFarMore => true;
 }
 
 /// <summary>The same on a current ClickHouse release (see <see cref="CurrentClickHouseBackend"/>; #320).</summary>
 public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend fixture) : ClickHouseSpillMemoryTests<CurrentClickHouseBackend>(fixture)
 {
     protected override bool FlameGraphPeaksWellAboveTheLimit => false;
+
+    protected override bool MetricWindowsFromTheSeriesStartCostFarMore => false;
 }
 
 /// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
@@ -48,6 +52,13 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// quietly asserting less.
     /// </summary>
     protected abstract bool FlameGraphPeaksWellAboveTheLimit { get; }
+
+    /// <summary>
+    /// Whether this release's metric increases over two million points, with windows from the series' start (as before
+    /// #320), peak at over 1.5× the same with windows from the previous point: 25.8 does (224.6 against 108.9 MiB), 26.11
+    /// doesn't (101.3 to 102.2 against 86.5 to 86.6 MiB). Fixed per release and checked, as the flame graph's.
+    /// </summary>
+    protected abstract bool MetricWindowsFromTheSeriesStartCostFarMore { get; }
 
     [Fact]
     public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_default_blocks()
@@ -272,8 +283,14 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         ClickHouseQueryLog.Note("ClickHouse metric increases' windows, peak memory with the frame from the previous point and from the series' start", $"{row.Spill} | {start.Spill}");
         Assert.Equal(free.Result, spill.Result);
         Assert.Equal(row.Result, start.Result);
-        // Measured over two series of a million points: 66.7 against 89.3 MiB (#320); one series holds twice as many.
-        Assert.True(row.Spill.MemoryBytes < start.Spill.MemoryBytes * 85 / 100, $"from the previous point: {row.Spill}; from the series' start: {start.Spill}");
+        // The frame from the previous point holds less than the one from the series' start: on 25.8 under two thirds of it
+        // (108.9 against 224.6 MiB; over two series of a million points, 66.7 against 89.3 MiB, #320), on 26.11, whose
+        // windows hold less, only less (86.5 against 101.3 MiB). Which is fixed per release and checked here.
+        var peaks = $"from the previous point: {row.Spill}; from the series' start: {start.Spill}";
+        Assert.True(
+            row.Spill.MemoryBytes < start.Spill.MemoryBytes * 2 / 3 == MetricWindowsFromTheSeriesStartCostFarMore,
+            $"expected the windows from the series' start to peak {(MetricWindowsFromTheSeriesStartCostFarMore ? "above" : "at most")} 1.5 × those from the previous point on this release: {peaks}");
+        Assert.True(row.Spill.MemoryBytes < start.Spill.MemoryBytes, peaks);
         // The limit saves nothing here (ClickHouse reads the points in order, and the query has no aggregation limit),
         // and costs nothing: no more than a tenth above the same query without it.
         Assert.True(spill.Spill.MemoryBytes <= free.Spill.MemoryBytes * 11 / 10, $"without the limit: {free.Spill}; with: {spill.Spill}");
