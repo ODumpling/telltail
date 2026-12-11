@@ -314,6 +314,8 @@ public sealed class ClickHouseDialect : ISqlDialect
     // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.
     public SqlFragment NullIfNaN(SqlFragment expression) => $"arrayFilter(v -> NOT isNaN(v), [toNullable({expression})])[1]";
 
+    public SqlFragment IsNaN(SqlFragment expression) => $"isNaN({expression})";
+
     public SqlFragment NullIfNotFinite(SqlFragment expression) => $"arrayFilter(v -> isFinite(v), [toNullable({expression})])[1]";
 
     // The same steps as the other backends, rather than ClickHouse's own %.

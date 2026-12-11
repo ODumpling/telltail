@@ -125,10 +125,12 @@ jobs:
             echo "::error::The matrix has $SHARD_COUNT shards, TEST_SHARDS names $shards plus \"other\": add the missing ones to the matrix."
             exit 1
           fi
-          # On the current ClickHouse release and 26.9, only the trace and flame graph tests (#210, #320): others fail there for
-          # reasons of their own.
+          # On the current ClickHouse release and 26.9, only the trace and flame graph tests (#210, #320), and #320's metric
+          # tie, spill and memory tests and the service operations memory test: others fail there for reasons of their own.
           if [ "$SHARD" = clickhouse-current ]; then
             args+=(--filter-method '*Trace*' --filter-method '*trace*' --filter-method '*Flame_graph*' --filter-method '*flame_graph*')
+            args+=(--filter-method '*taken_smaller_first*' --filter-method '*Metric_queries_over_thousands_of_points*'
+              --filter-method '*metric_increase*' --filter-method '*service_operations_ranking*')
           fi
           if [ "$SHARD" = other ]; then
             project=()

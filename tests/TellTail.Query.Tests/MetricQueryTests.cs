@@ -205,7 +205,7 @@ public sealed class MetricQueryTests
             TqlParser.ParseMetric("metric last(cpu)"), MetricType.Gauge, ClickHouseDialect.Instance, "metric_points", [], "{limit:UInt32}");
 
         Assert.Equal(
-            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, argMaxIf(toNullable(value), (timestamp, ingested_at, start_time, value), value IS NOT NULL) AS m_last "
+            "SELECT sum(m_last) AS r0 FROM (SELECT series_id AS m_series, argMaxIf(toNullable(value), (timestamp, ingested_at, start_time, isNaN(value), value), value IS NOT NULL) AS m_last "
             + "FROM metric_points WHERE name = {tql0:String} AND type = {tql1:String} GROUP BY m_series) LIMIT {limit:UInt32}",
             result.Sql);
     }

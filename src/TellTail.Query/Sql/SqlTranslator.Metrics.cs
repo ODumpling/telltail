@@ -140,11 +140,12 @@ public static partial class SqlTranslator
     private static string Plain(string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where, string aggregate) =>
         $"SELECT {Select(keys, aggregate)} FROM {source}{Where(where)}{GroupBy(groups)}";
 
-    // Each series' latest value in the group (by time, then ingest time, then start time, then the larger value: as the
-    // windows below order a series' points), added up over the series.
+    // Each series' latest value in the group (by time, then ingest time, then start time, then the larger value, NaN
+    // above every number: as the windows below order a series' points, where both stores sort NaN last), added up over
+    // the series. NaN is ordered by IsNaN first: ClickHouse's argMax compares it as neither greater nor smaller.
     private static string Last(ISqlDialect dialect, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups, IReadOnlyList<string> where) =>
         $"SELECT {Select(groups, "sum(m_last) AS r0")} FROM ("
-        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", "(timestamp, ingested_at, start_time, value)", last: true, "m_value")} AS m_last")} "
+        + $"SELECT {Select(keys, $"series_id AS m_series, {dialect.FirstValue("value", $"(timestamp, ingested_at, start_time, {dialect.IsNaN("value")}, value)", last: true, "m_value")} AS m_last")} "
         + $"FROM {source}{Where(where)}{GroupBy(groups, "m_series")}"
         + $"){GroupBy(groups)}";
 

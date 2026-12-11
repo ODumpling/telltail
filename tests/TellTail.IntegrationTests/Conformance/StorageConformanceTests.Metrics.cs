@@ -433,6 +433,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("metric increase(tied)", "10")]
     [InlineData("metric last(tied)", "20")]
     [InlineData("metric last(tied_start)", "5")]
+    [InlineData("metric last(tied_nan)", "null")]
     [InlineData("metric increase(tied_hist)", "3")]
     [InlineData("metric percentile(tied_buckets, 50)", "-1")]
     [InlineData("metric percentile(tied_buckets, 90)", "1.8")]
@@ -443,7 +444,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         // 10 (20 then 12 would be a reset, 22), and the latest value is 20, whichever order the store reads them in. And
         // a histogram whose tied points differ only in their bucket counts ([2, 0, 2] stored before [0, 4, 0], from none):
         // the smaller array first (#320), so the buckets' increases add up to [2, 0, 2] rather than [0, 4, 0]. Start time
-        // comes before value: of two tied points, 30 started an hour before and 5 half an hour before, 5 is the latest.
+        // comes before value: of two tied points, 30 started an hour before and 5 half an hour before, 5 is the latest. NaN
+        // is above every number, on both stores (council r7): of 7 and NaN, tied in all but value, NaN is the latest (and
+        // a sum with it is no number).
         MetricPoint Sum(int seconds, double value, string name = "tied", int startMinutes = -60) => new()
         {
             Name = name,
@@ -485,8 +488,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         };
         var data = await Backend.DatasetAsync(
             "metric-ties",
-            new[] { Sum(-30, 10), Histogram(-30, 2), Buckets(-30, [0, 0, 0]), Sum(30, 20), Histogram(30, 5), Buckets(30, [2, 0, 2]), Sum(30, 30, "tied_start") },
-            new[] { Sum(30, 12), Histogram(30, 3), Buckets(30, [0, 4, 0]), Sum(30, 5, "tied_start", startMinutes: -30) });
+            new[] { Sum(-30, 10), Histogram(-30, 2), Buckets(-30, [0, 0, 0]), Sum(30, 20), Histogram(30, 5), Buckets(30, [2, 0, 2]), Sum(30, 30, "tied_start"), Sum(30, double.NaN, "tied_nan") },
+            new[] { Sum(30, 12), Histogram(30, 3), Buckets(30, [0, 4, 0]), Sum(30, 5, "tied_start", startMinutes: -30), Sum(30, 7, "tied_nan") });
 
         var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from = M0, to = M0.AddMinutes(5) }, Ct);
 

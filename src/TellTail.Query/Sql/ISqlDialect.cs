@@ -202,6 +202,13 @@ public interface ISqlDialect
     SqlFragment NullIfNaN(SqlFragment expression);
 
     /// <summary>
+    /// SQL expression: whether the double <paramref name="expression"/> is NaN (NULL for NULL), to order NaN above every
+    /// number where the stores' own comparisons disagree: ClickHouse's argMax takes NaN as neither greater nor smaller,
+    /// DuckDB's arg_max as the largest (#320).
+    /// </summary>
+    SqlFragment IsNaN(SqlFragment expression);
+
+    /// <summary>
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is NaN or infinite (a group or count
     /// key, which results can't hold). It must read <paramref name="expression"/> once (see <see cref="NullIfZero"/>).
     /// </summary>

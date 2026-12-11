@@ -116,6 +116,8 @@ public sealed class DuckDbDialect : ISqlDialect
     // DuckDB orders NaN above every number and equal to itself; isnan(NULL) is NULL, which the filter drops too.
     public SqlFragment NullIfNaN(SqlFragment expression) => $"list_filter([{expression}], lambda v: NOT isnan(v))[1]";
 
+    public SqlFragment IsNaN(SqlFragment expression) => $"isnan({expression})";
+
     public SqlFragment NullIfNotFinite(SqlFragment expression) => $"list_filter([{expression}], lambda v: isfinite(v))[1]";
 
     public SqlFragment Remainder(SqlFragment left, SqlFragment right) => $"list_transform([[{left}, {right}]], lambda p: p[1] - p[2] * trunc(p[1] / p[2]))[1]";
