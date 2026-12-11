@@ -311,7 +311,7 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ICla
     private static async Task<(string Result, ClickHouseQueryLog.Spill Spill)> RunAsync<T>(string connectionString, long spillBytes, Func<Task<T>> read)
     {
         using var client = new ClickHouse.Driver.ClickHouseClient(connectionString);
-        var since = await ClickHouseQueryLog.NowAsync(client, Ct);
+        var since = await ClickHouseQueryLog.NowAsync(client, Ct, dispose: false);
         var result = JsonSerializer.Serialize(await read());
         return (result, Assert.Single(await ClickHouseQueryLog.SpillsAsync(client, since, spillBytes, expected: 1, Ct, dispose: false)));
     }

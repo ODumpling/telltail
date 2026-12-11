@@ -25,13 +25,14 @@ internal static class ClickHouseQueryLog
     /// <summary>The server's time (microseconds since the epoch), to pass to <see cref="ReportAsync"/>, <see cref="ReportServiceMapAsync"/> or <see cref="SpillsAsync"/> after the queries.</summary>
     public static Task<long> NowAsync(Dataset data, CancellationToken cancellationToken) => NowAsync(Client(data), cancellationToken);
 
-    /// <summary>The server's time, as <see cref="NowAsync(Dataset, CancellationToken)"/>, through <paramref name="client"/> (disposed).</summary>
-    public static async Task<long> NowAsync(ClickHouseClient client, CancellationToken cancellationToken)
+    /// <summary>
+    /// The server's time, as <see cref="NowAsync(Dataset, CancellationToken)"/>, through <paramref name="client"/> (disposed,
+    /// unless <paramref name="dispose"/> is false: a caller that reads the log through it after its queries keeps it).
+    /// </summary>
+    public static async Task<long> NowAsync(ClickHouseClient client, CancellationToken cancellationToken, bool dispose = true)
     {
-        using (client)
-        {
-            return Convert.ToInt64(await client.ExecuteScalarAsync("SELECT toUnixTimestamp64Micro(now64(6))", null, null, cancellationToken), CultureInfo.InvariantCulture);
-        }
+        using var owned = dispose ? client : null;
+        return Convert.ToInt64(await client.ExecuteScalarAsync("SELECT toUnixTimestamp64Micro(now64(6))", null, null, cancellationToken), CultureInfo.InvariantCulture);
     }
 
     /// <summary>
