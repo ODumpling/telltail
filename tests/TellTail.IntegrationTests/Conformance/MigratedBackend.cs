@@ -9,15 +9,27 @@ namespace TellTail.IntegrationTests;
 /// keeps query results identical. The first checkpoint (after sealing) starts the migration and backfills, so later
 /// batches are dual-written by the running server; after the last batch the server stops, the migration cuts over
 /// (sealing and copying the rest, rows already dual-written skipped) and a server on the same data folder, with no
-/// provider configured, comes up on ClickHouse. A data set written without seeding stays embedded. Every other seal
-/// writes the format from before profile frame ids (stacks of names), so the migration sends both.
+/// provider configured, comes up on ClickHouse (25.8; 26.11 for <see cref="CurrentMigratedBackend"/>). A data set
+/// written without seeding stays embedded. Every other seal writes the format from before profile frame ids (stacks of
+/// names), so the migration sends both.
 /// </summary>
-public sealed class MigratedBackend : StorageBackend
+public class MigratedBackend : StorageBackend
 {
-    private readonly ClickHouseBackend _clickHouse = new();
+    private readonly ClickHouseBackend _clickHouse;
     private readonly Dictionary<TellTailFactory, (IReadOnlyDictionary<string, string> Settings, Action<IServiceCollection> Services)> _embedded = [];
     private readonly List<string> _folders = [];
     private int _seals;
+
+    public MigratedBackend()
+        : this(new ClickHouseBackend())
+    {
+    }
+
+    /// <summary>Migrating to <paramref name="clickHouse"/>'s server.</summary>
+    protected MigratedBackend(ClickHouseBackend clickHouse)
+    {
+        _clickHouse = clickHouse;
+    }
 
     public override ValueTask InitializeAsync() => _clickHouse.InitializeAsync();
 
@@ -84,3 +96,9 @@ public sealed class MigratedBackend : StorageBackend
             dataPath, _clickHouse.ConnectionString("t" + Path.GetFileName(dataPath).Replace("-", "", StringComparison.Ordinal)),
             TestContext.Current.CancellationToken);
 }
+
+/// <summary>
+/// <see cref="MigratedBackend"/> on a current ClickHouse release (26.11, <see cref="CurrentClickHouseBackend"/>): the
+/// migration and every query after it on the releases TellTail supports now (#327).
+/// </summary>
+public sealed class CurrentMigratedBackend() : MigratedBackend(new CurrentClickHouseBackend());

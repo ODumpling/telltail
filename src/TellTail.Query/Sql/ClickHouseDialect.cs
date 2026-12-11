@@ -25,8 +25,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     /// sends them by default (as form data the SQL itself would be capped at <c>http_max_field_value_size</c>, 128 KiB):
     /// <c>&amp;param_name=value</c>, text escaped (backslash, quote, newline, tab) then form-URL-encoded, so a byte of text
     /// takes up to 12 characters (a backslash in a <c>LIKE</c> pattern, escaped there first) and most non-ASCII bytes 3.
-    /// At least what is sent: a time counts the most a DateTime64 takes. ClickHouse refuses a URL over 1 MiB
-    /// (<c>http_max_uri_size</c>). Throws for a value of a kind the translator doesn't bind.
+    /// At least what is sent: a time counts the most a DateTime64 takes, and values the store packs into arrays past
+    /// ClickHouse's field limit (<see cref="ClickHouseParameters.Pack"/>) take fewer characters than this counts for them.
+    /// ClickHouse refuses a URL over 1 MiB (<c>http_max_uri_size</c>). Throws for a value of a kind the translator
+    /// doesn't bind.
     /// </summary>
     public static long UrlLength(IEnumerable<SqlParameter> parameters)
     {
@@ -51,7 +53,12 @@ public sealed class ClickHouseDialect : ISqlDialect
         double or float or long or int or short or byte or ulong or uint or ushort or sbyte or decimal or Int128 or UInt128 =>
             ((IFormattable)value).ToString(null, CultureInfo.InvariantCulture),
         System.Collections.IEnumerable items =>
-            "[" + string.Join(",", items.Cast<object?>().Select(i => i is string t ? $"'{Escaped(t)}'" : Written(i))) + "]",
+            "[" + string.Join(",", items.Cast<object?>().Select(i => i switch
+            {
+                string t => $"'{Escaped(t)}'",
+                Guid => $"'{Written(i)}'",
+                _ => Written(i),
+            })) + "]",
         _ => throw new ArgumentException($"A parameter value of type {value.GetType()} isn't one the translator binds.", nameof(value)),
     };
 
@@ -163,7 +170,7 @@ public sealed class ClickHouseDialect : ISqlDialect
     // Each of these reads the value's raw text once (ReadOnce), and tests it as r.
     public string JsonValue(string column, string path, SqlType type) => ReadOnce(column, path, r => type switch
     {
-        SqlType.String => $"if(JSONType({r}) = 'String', JSONExtractString({r}), NULL)",
+        SqlType.String => $"if(JSONType({r}) = 'String' AND startsWith({r}, '\"'), JSONExtractString({r}), NULL)",
         SqlType.Number => $"multiIf(JSONType({r}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({r}), {Overflowed(r)}, toFloat64OrNull({r}), NULL)",
         SqlType.Boolean => $"if(JSONType({r}) = 'Bool', JSONExtractBool({r}) = 1, NULL)",
         _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
@@ -171,11 +178,13 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // The member's name itself: the JSON functions take a key as an argument and find the first member of that name, as
     // JSONExtractRaw does in a path's walk (Raw). A string has nothing for Repair to change, and a column that isn't an
-    // object (or that the parser can't read) has no member ('Null'), where the walk finds nothing ('').
+    // object (or that the parser can't read) has no member ('Null'), where the walk finds nothing (''). As in JsonValue,
+    // a string is read only from text that starts with a quote: ClickHouse 26.x calls a whole number too large for 64 bits
+    // a string (#327).
     public string JsonMember(string key) => key;
 
     public string JsonMemberString(string column, string member) =>
-        $"if(JSONType({column}, {member}) = 'String', JSONExtractString({column}, {member}), NULL)";
+        $"if(JSONType({column}, {member}) = 'String' AND startsWith(JSONExtractRaw({column}, {member}), '\"'), JSONExtractString({column}, {member}), NULL)";
 
     // expression of the raw text at path in column, walked once (a filter at the length limit repeats paths hundreds of
     // times) as tql_r; a value ReadEach read is walked already.
@@ -237,9 +246,11 @@ public sealed class ClickHouseDialect : ISqlDialect
         $"multiIf(JSONType({r}) = 'Double', {NumberKey($"JSONExtractFloat({r})")}, {Overflowed(r)}, {NumberKey($"toFloat64OrNull({r})")}, "
         + $"JSONType({r}) = 'Null', NULL, JSONType({r}) = 'Int64', toString(JSONExtractInt({r})), {r})");
 
-    // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that JSONType can't read ('Null'); missing
+    // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that no 64-bit integer holds: JSONType reads
+    // them as 'Null' up to ClickHouse 25.x, and as 'String' from 26.x (#327), so they are told by their digits and by
+    // not being one of its 64-bit integers (JsonValue reads a string only from text that starts with a quote). Missing
     // values and JSON null are never digits.
-    private static string Overflowed(string raw) => $"JSONType({raw}) = 'Null' AND match({raw}, '^-?[0-9]+$')";
+    private static string Overflowed(string raw) => $"JSONType({raw}) NOT IN ('Int64', 'UInt64') AND match({raw}, '^-?[0-9]+$')";
 
     // Millisecond intervals are counted from the Unix epoch.
     public string TimeBucket(string timestamp, string widthMilliseconds) =>
@@ -409,13 +420,16 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // JSONExtractRaw (and JSONExtractArrayRaw) re-serialize what they return, and write a whole double from 2^64 to
     // 1e21 in size as plain digits (1e20 → 100000000000000000000; below -2^63, from -1e21), which their JSON parser
-    // can't read back: an object or array holding one reads as nothing, so a path through it finds nothing (#218).
-    // Such a number in an object or array gets a fraction (100000000000000000000.0), which reads as the same double;
-    // strings (from a quote to the next unescaped quote, as ClickHouse writes them) and every other number are kept.
-    // Only an object or array that JSONType can't read ('Null') is split up: exactly those holding such a number, as
-    // ClickHouse wrote them valid otherwise. A bare number is left as it is, for Overflowed.
+    // doesn't read back as that number: up to ClickHouse 25.x an object or array holding one reads as nothing, so a path
+    // through it finds nothing (#218); from 26.x it reads, but the number reads as a string ("100000000000000000000"
+    // once extracted again, #327). Such a number in an object or array gets a fraction (100000000000000000000.0), which
+    // reads as the same double on both; strings (from a quote to the next unescaped quote, as ClickHouse writes them) and
+    // every other number are kept. Only an object or array where a value starts (after ':', ',' or '[', as the text is
+    // compact) with 20 digits, or '-' and 19, is split up: every one holding such a number, and few others (a UInt64 of
+    // 20 digits or an Int64 of -19, such text inside a string), which come out as they went in. Ids of 19 digits, as
+    // strings, keys or 64-bit integers, aren't. A bare number is left as it is, for Overflowed.
     private static string Repair(string json) =>
-        $$"""if(JSONType({{json}}) = 'Null' AND match({{json}}, '^[\\[{]'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
+        $$"""if(match({{json}}, '^[\\[{]') AND match({{json}}, '[:,\\[](?:-[0-9]{19}|[0-9]{20})'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
 
     // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
     // functions take an index as a 32-bit int (no array has that many elements).

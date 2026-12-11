@@ -363,6 +363,8 @@ public class ClickHouseBackend : StorageBackend
             _container = new ClickHouseBuilder(Image)
                 .WithUsername(Username)
                 .WithPassword(Password)
+                // SQL access management, for tests that read as a user of their own (with a role).
+                .WithEnvironment("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
                 .Build();
             await _container.StartAsync(TestContext.Current.CancellationToken);
         }
@@ -462,8 +464,8 @@ public sealed class CurrentClickHouseBackend : ClickHouseBackend
 }
 
 /// <summary>
-/// ClickHouse 26.9, the release that refuses to turn the analyzer off (#210): the trace tests on it check, on a real
-/// server, that heavy trace searches that ask for the old analyzer are run again without it.
+/// ClickHouse 26.9, the release that refuses to turn the analyzer off (#210): the conformance suite on it, whose trace tests
+/// check, on a real server, that heavy trace searches that ask for the old analyzer are run again without it (#327).
 /// </summary>
 public sealed class ClickHouse269Backend : ClickHouseBackend
 {

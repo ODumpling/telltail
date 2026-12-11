@@ -28,8 +28,11 @@ internal static class ClickHouseHttp
 {
     private static readonly AsyncLocal<CancellationToken> ReadToken = new();
 
-    /// <summary>An <see cref="HttpClient"/> for <paramref name="settings"/>; the caller disposes it after the driver's client.</summary>
-    public static HttpClient CreateClient(ClickHouseClientSettings settings)
+    /// <summary>
+    /// An <see cref="HttpClient"/> for <paramref name="settings"/>; the caller disposes it after the driver's client.
+    /// <paramref name="sending"/> (tests) sees each request before it is sent.
+    /// </summary>
+    public static HttpClient CreateClient(ClickHouseClientSettings settings, Action<HttpRequestMessage>? sending = null)
     {
         var handler = new SocketsHttpHandler
         {
@@ -41,7 +44,7 @@ internal static class ClickHouseHttp
             handler.SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = static (_, _, _, _) => true };
         }
 
-        return new HttpClient(new BodyCancellation(handler), disposeHandler: true) { Timeout = settings.Timeout };
+        return new HttpClient(new BodyCancellation(handler, sending), disposeHandler: true) { Timeout = settings.Timeout };
     }
 
     /// <summary>
@@ -51,10 +54,11 @@ internal static class ClickHouseHttp
     /// </summary>
     public static void ReadBodiesWith(CancellationToken cancellationToken) => ReadToken.Value = cancellationToken;
 
-    private sealed class BodyCancellation(HttpMessageHandler inner) : DelegatingHandler(inner)
+    private sealed class BodyCancellation(HttpMessageHandler inner, Action<HttpRequestMessage>? sending) : DelegatingHandler(inner)
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            sending?.Invoke(request);
             var token = ReadToken.Value;
             var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (token.CanBeCanceled)

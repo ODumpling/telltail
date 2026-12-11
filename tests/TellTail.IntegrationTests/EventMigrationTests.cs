@@ -387,6 +387,171 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
             rows);
     }
 
+    /// <summary>
+    /// Attributes the copy rewrites as ingest writes them (<see cref="ClickHouseMigration.AttributesToFix"/>, #327): two
+    /// versions of a span sent in one batch (one key) keep their own values; a segment of integers beyond 64 bits whose
+    /// rewrites come to megabytes, more than a request field takes, is copied whole; and one of 64-bit ids of 19 and 20
+    /// digits (negative Int64, UInt64) and the largest double as ingest writes it is copied as it is, none of it
+    /// rewritten. With parts and inserts made small, the segments to rewrite move in several parts of their keys (the two
+    /// versions of a span in one), each of several inserts.
+    /// </summary>
+    [Fact]
+    public async Task Attributes_to_rewrite_keep_their_own_values_however_many_there_are()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        const int events = 3000;
+        const int spans = 300;
+        const ulong id = 12_345_678_901_234_567_890;
+        const long negative = -1_000_000_000_000_000_000;
+        var twoTo64 = System.Numerics.BigInteger.Pow(2, 64);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            // Two versions of each span in one batch (one key), 2^64 + i and 2^65 + i, with text of their own.
+            await store.AppendAsync(
+            [
+                .. Enumerable.Range(0, spans).SelectMany(i => new[] { twoTo64 + i, (2 * twoTo64) + i }.Select(big => Span($"s{i}", T0) with
+                {
+                    Attributes = new Dictionary<string, JsonElement>
+                    {
+                        ["big"] = JsonDocument.Parse(big.ToString(CultureInfo.InvariantCulture)).RootElement,
+                        ["text"] = JsonSerializer.SerializeToElement(new string('y', 1000)),
+                    },
+                })),
+            ], Ct);
+            await store.SealSpansAsync(Ct);
+
+            // Integers beyond 64 bits, each event with text of its own.
+            await store.AppendAsync(Events(0, i => new()
+            {
+                ["big"] = JsonDocument.Parse((System.Numerics.BigInteger.Pow(2, 64) + i).ToString(CultureInfo.InvariantCulture)).RootElement,
+                ["text"] = JsonSerializer.SerializeToElement(new string('x', 400) + i.ToString(CultureInfo.InvariantCulture)),
+            }), Ct);
+            await store.SealAsync(Ct);
+
+            // 64-bit ids of 19 and 20 digits, and the largest double as ingest writes it: as they are.
+            await store.AppendAsync(Events(1, i => new()
+            {
+                ["neg"] = JsonDocument.Parse((negative - i).ToString(CultureInfo.InvariantCulture)).RootElement,
+                ["id"] = JsonDocument.Parse((id + (ulong)i).ToString(CultureInfo.InvariantCulture)).RootElement,
+                ["max"] = JsonDocument.Parse(i % 2 == 0 ? "1.7976931348623157E+308" : "-1.7976931348623157E+308").RootElement,
+            }), Ct);
+            await store.SealAsync(Ct);
+        }
+
+        // About 600 KB of span attributes to fix, and 1.3 MB of events: parts of 256 KB, inserts of 64K characters. In a
+        // session (a connection string may ask for one), which runs one query at a time: the fixes are read and inserted
+        // outside it.
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection + ";UseSession=true", Ct))
+        {
+            migration.FixBytesPerPart = 256 * 1024;
+            migration.FixCharsPerInsert = 64 * 1024;
+            await migration.BackfillAsync(cancellationToken: Ct);
+        }
+
+        using (var reader = await ch.ExecuteReaderAsync("SELECT JSONExtractFloat(attributes, 'big') FROM spans WHERE span_id = 's0' ORDER BY 1", null, null, Ct))
+        {
+            var bigs = new List<double>();
+            while (await reader.ReadAsync(Ct))
+            {
+                bigs.Add(reader.GetDouble(0));
+            }
+
+            Assert.Equal([18446744073709551616.0, 36893488147419103232.0], bigs);
+        }
+
+        // Each span's two versions: one of 2^64 + i, one of 2^65 + i (as doubles, which tell them apart).
+        Assert.Equal(
+            new long[] { 2 * spans, spans, 2 * spans, spans },
+            await Counts(ch, """
+                SELECT count(), uniqExact(span_id), countIf(JSONType(attributes, 'big') = 'Double'),
+                       countIf(JSONExtractFloat(attributes, 'big') < 3e19)
+                FROM spans
+                """));
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM (SELECT span_id FROM spans GROUP BY span_id HAVING min(JSONExtractFloat(attributes, 'big')) > 3e19 OR max(JSONExtractFloat(attributes, 'big')) < 3e19)"));
+
+        Assert.Equal(
+            new long[] { events, events },
+            await Counts(ch, "SELECT countIf(JSONType(attributes, 'big') = 'Double'), uniqExact(JSONExtractString(attributes, 'text')) FROM events WHERE has(JSONExtractKeys(attributes), 'big')"));
+        Assert.True(await Count(ch, "SELECT sum(length(attributes)) FROM events WHERE has(JSONExtractKeys(attributes), 'big')") > 1024 * 1024);
+        Assert.Equal(
+            new long[] { events, events, negative - events + 1, negative, (long)(id % 1_000_000), (long)(id % 1_000_000) + events - 1, events },
+            await Counts(ch, """
+                SELECT countIf(JSONType(attributes, 'neg') = 'Int64'), countIf(JSONType(attributes, 'id') = 'UInt64'),
+                       min(JSONExtractInt(attributes, 'neg')), max(JSONExtractInt(attributes, 'neg')),
+                       min(JSONExtractUInt(attributes, 'id') % 1000000), max(JSONExtractUInt(attributes, 'id') % 1000000),
+                       countIf(isFinite(JSONExtractFloat(attributes, 'max')) AND abs(JSONExtractFloat(attributes, 'max')) > 1.79e308)
+                FROM events WHERE has(JSONExtractKeys(attributes), 'neg')
+                """));
+
+        // Rewritten: the spans and the integers beyond 64 bits, not the ids, in several parts (moves) of each segment to
+        // rewrite and several inserts to each part's fixes. (The log may lag the inserts a little.)
+        const string FixInserts = """
+            SELECT sum(written_rows), count() FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
+              AND arrayExists(t -> match(t, '_fixes[0-9]+$'), tables) AND NOT query ILIKE '%SELECT%'
+            """;
+        for (var waited = System.Diagnostics.Stopwatch.StartNew(); ; await Task.Delay(200, Ct))
+        {
+            await ch.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+            if ((await Counts(ch, FixInserts))[0] >= (2 * spans) + events || waited.Elapsed > TimeSpan.FromSeconds(10))
+            {
+                break;
+            }
+        }
+
+        const string PartMoves = """
+            SELECT uniqExactIf(query_id, match(query_id, ':migration_spans_[0-9a-f]+:move[0-9]+$')),
+                   uniqExactIf(query_id, match(query_id, ':migration_events_[0-9a-f]+:move[0-9]+$')),
+                   uniqExactIf(query_id, match(query_id, ':move$'))
+            FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
+            """;
+        var inserts = await Counts(ch, FixInserts);
+        Assert.Equal((2L * spans) + events, inserts[0]);
+        var moves = await Counts(ch, PartMoves);
+        Assert.True(moves[0] >= 2 && moves[1] >= 2, $"Parts moved: {moves[0]} of spans, {moves[1]} of events.");
+        Assert.Equal(1L, moves[2]); // the ids' segment: one move, nothing to fix
+
+        // Every part of the segments to rewrite (each row has a number to fix) wrote its fixes, to a table of its own (the
+        // staging table's name, _fixes and the part), in more than one insert.
+        const string FixTables = """
+            SELECT arrayJoin(arrayFilter(t -> match(t, '\\.migration_(spans|events)_[0-9a-f]+_fixes[0-9]+$'), tables)) AS part, count() AS inserts,
+                   groupArray(query_id) AS ids
+            FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert' AND NOT query ILIKE '%SELECT%'
+            GROUP BY part
+            """;
+        var perPart = await Counts(ch, $"SELECT count(), min(inserts), max(inserts), sum(inserts) FROM ({FixTables})");
+        if (perPart[0] != moves[0] + moves[1] || perPart[1] < 2 || perPart[3] != inserts[1])
+        {
+            var ids = await ch.ExecuteScalarAsync(
+                "SELECT toString(groupArray(20)((query_id, tables))) FROM system.query_log WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'",
+                null, null, Ct);
+            Assert.Fail($"{moves[0] + moves[1]} parts moved, {perPart[0]} fixes tables, {perPart[1]} to {perPart[2]} inserts each, {perPart[3]} of {inserts[1]} inserts of fixes. Inserts: {ids}");
+        }
+
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
+    }
+
+    // count events of attributes(i), a millisecond apart from the start of day (and minute) n.
+    private static LogEvent[] Events(int n, Func<int, Dictionary<string, JsonElement>> attributes) =>
+    [
+        .. Enumerable.Range(0, 3000).Select(i => new LogEvent
+        {
+            Id = Guid.NewGuid(),
+            Timestamp = T0.AddDays(n).AddMilliseconds(i),
+            IngestedAt = T0,
+            Level = LogLevels.Information,
+            Message = "n" + n.ToString(CultureInfo.InvariantCulture),
+            MessageTemplate = "n",
+            TemplateHash = 1,
+            Attributes = attributes(i),
+            Resource = new Dictionary<string, string>(),
+        }),
+    ];
+
     [Fact]
     public async Task Refuses_a_target_with_data_and_bad_arguments()
     {

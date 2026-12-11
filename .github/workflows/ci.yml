@@ -52,17 +52,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [clickhouse, clickhouse-current, migrated, embedded-a, embedded-b, browser, other]
+        shard: [clickhouse, clickhouse-current, migrated, migrated-current, embedded-a, embedded-b, browser, other]
     env:
-      # clickhouse, clickhouse-current (the conformance suite's trace tests on a current ClickHouse release, and on 26.9, which
-      # refuses the old analyzer) and migrated each start their own ClickHouse containers. Each conformance class runs its
-      # tests one after another (one xUnit collection), so the six embedded ones are split over two shards to keep the
-      # longest chain short.
+      # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release, and on 26.9, which refuses the old
+      # analyzer: #210, #327), migrated and migrated-current (the migrated suite on that current release, #327) each start
+      # their own ClickHouse containers. Each conformance class runs its tests one after another (one xUnit collection), so
+      # the six embedded ones are split over two shards to keep the longest chain short.
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
+        migrated-current: CurrentMigratedConformanceTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
         browser: BrowserIngestTests MinioSnapshotTests
@@ -124,10 +125,6 @@ jobs:
           if [ "$SHARD_COUNT" != $((shards + 1)) ]; then
             echo "::error::The matrix has $SHARD_COUNT shards, TEST_SHARDS names $shards plus \"other\": add the missing ones to the matrix."
             exit 1
-          fi
-          # On the current ClickHouse release and 26.9, only the trace tests (#210): others fail there for reasons of their own.
-          if [ "$SHARD" = clickhouse-current ]; then
-            args+=(--filter-method '*Trace*' --filter-method '*trace*')
           fi
           if [ "$SHARD" = other ]; then
             project=()
