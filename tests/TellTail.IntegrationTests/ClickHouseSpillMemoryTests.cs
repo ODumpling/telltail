@@ -13,9 +13,16 @@ namespace TellTail.IntegrationTests;
 /// <summary>
 /// That a spill limit lowers what a ClickHouse query holds in memory (#317), not only that it writes parts to disk. The
 /// conformance spill reruns check results and spill counters on a few spans; these need more rows than every backend
-/// should seed, so they run on ClickHouse alone.
+/// should seed, so they run on ClickHouse alone: the oldest release the conformance suite runs on here.
 /// </summary>
-public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : IClassFixture<ClickHouseBackend>
+public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : ClickHouseSpillMemoryTests<ClickHouseBackend>(fixture);
+
+/// <summary>The same on a current ClickHouse release (see <see cref="CurrentClickHouseBackend"/>; #320).</summary>
+public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend fixture) : ClickHouseSpillMemoryTests<CurrentClickHouseBackend>(fixture);
+
+/// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
+public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : IClassFixture<TBackend>
+    where TBackend : ClickHouseBackend
 {
     // The limit of the runs that spill: well below what the queries hold without one. (A sort's limit is divided among
     // the query's threads, one per core by default, so its files are smaller on a larger server.)

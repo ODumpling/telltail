@@ -61,7 +61,7 @@ jobs:
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests
-        clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests
+        clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests

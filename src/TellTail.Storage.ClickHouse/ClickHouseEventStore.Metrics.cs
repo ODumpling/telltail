@@ -197,18 +197,29 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
         return MetricResults.Build(aggregation, statement.Shape, raw);
     }
 
+    /// <summary>
+    /// Time buckets a query of increases by time alone may have without the group-by limit: its range (from where it
+    /// reads) over the bucket width, plus one at each end. Each holds a few numbers, so this many take a few MiB. Nothing
+    /// else caps them: <c>time()</c> takes 1s to 366d, <c>Query:MaxRange</c> is unset by default, and the row limit comes
+    /// after the aggregation.
+    /// </summary>
+    internal const double FewTimeBuckets = 100_000;
+
     // Whether a metric query's aggregations spill past MetricSpillBytes. Every query's do, but those of a rate, increase,
-    // or histogram count, sum or avg grouped by time alone (or not at all): each group (a time bucket) holds a few numbers,
-    // and ClickHouse compares an aggregation's limit with the whole query's memory, which the windows' pipeline takes most
-    // of, so an aggregation of a few rows spilled hundreds of parts and took twice as long, for no less memory (two million
-    // points, 32 MiB: 162.6 MiB and 1.1 s against 158.5 MiB and 0.5 s without, #320). A histogram percentile sums each
-    // bucket's bucket counts as an array (and per bucket layout), which can be large for every one of many time buckets,
-    // and a query grouped by an attribute or resource key has any number of groups: both keep the limit. Near it, an
-    // aggregation of increases may spill early: slower, never wrong.
+    // or histogram count, sum or avg not grouped at all, or grouped by time alone over a range with room for at most
+    // FewTimeBuckets buckets: each group holds a few numbers, and ClickHouse compares an aggregation's limit with the whole
+    // query's memory, which the windows' pipeline takes most of, so an aggregation of a few rows spilled hundreds of parts
+    // and took twice as long, for no less memory (two million points, 32 MiB: 162.6 MiB and 1.1 s against 158.5 MiB and
+    // 0.5 s without, #320). Over a wider or open range, time(1s) has room for any number of buckets (a year: 31 million),
+    // so the limit stays. A histogram percentile sums each bucket's bucket counts as an array (and per bucket layout),
+    // which can be large for every one of many time buckets, and a query grouped by an attribute or resource key has any
+    // number of groups: both keep the limit. Near it, an aggregation of increases may spill early: slower, never wrong.
     internal static bool MetricGroupByLimit(MetricAggregation aggregation) =>
         !aggregation.Query.UsesIncreases(aggregation.Type)
         || aggregation.Query.Function == MetricFunction.Percentile
-        || aggregation.Query.GroupBy.Any(g => g is not TimeBucket);
+        || aggregation.Query.GroupBy.Any(g => g is not TimeBucket)
+        || (aggregation.Query.GroupBy.OfType<TimeBucket>().FirstOrDefault() is { } bucket
+            && !(aggregation.ReadFrom is { } from && aggregation.To is { } to && (to - from) / bucket.Width + 2 <= FewTimeBuckets));
 
     /// <summary>Rows and bytes on disk of the metric points table (active parts).</summary>
     public Task<(long Rows, long Bytes)> GetMetricUsageAsync(CancellationToken cancellationToken = default) => GetUsageAsync("metric_points", cancellationToken);

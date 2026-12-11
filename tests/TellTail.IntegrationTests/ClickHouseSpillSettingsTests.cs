@@ -132,6 +132,30 @@ public sealed class ClickHouseSpillSettingsTests
     }
 
     [Theory]
+    // An hour of 1s buckets (with the lookback, 4,202 at most), and 100 days of 1m ones (144,012): the range bounds them.
+    [InlineData("metric increase(requests) group by time(1s)", 1, false)]
+    [InlineData("metric increase(requests) group by time(1m)", 24 * 100, true)]
+    // A year of 1s buckets: room for 31.6 million groups, which nothing else caps (#320, council r7).
+    [InlineData("metric increase(requests) group by time(1s)", 24 * 366, true)]
+    [InlineData("metric rate(requests) group by time(1s)", 24 * 366, true)]
+    // Not grouped: one group, whatever the range.
+    [InlineData("metric increase(requests)", 24 * 366, false)]
+    public async Task An_increase_by_time_alone_has_the_group_by_limit_when_its_range_has_room_for_many_buckets(string query, int hours, bool limited)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.MetricSpillBytes = 12345;
+
+        var from = DateTimeOffset.UnixEpoch.AddDays(1);
+        await store.QueryMetricAsync(new MetricAggregation { Query = TqlParser.ParseMetric(query), Type = MetricType.Sum, From = from, To = from.AddHours(hours), Limit = 100 }, Ct);
+        // An open range has room for any number.
+        await store.QueryMetricAsync(new MetricAggregation { Query = TqlParser.ParseMetric(query), Type = MetricType.Sum, To = from.AddHours(hours), Limit = 100 }, Ct);
+
+        var open = query.Contains("time(", StringComparison.Ordinal) ? "12345" : null;
+        Assert.Equal([limited ? "12345" : null, open], server.GroupByLimits);
+    }
+
+    [Theory]
     // A server before ClickHouse 24.12.
     [InlineData(115, Unknown)]
     // A profile's constraints: its min, or const.

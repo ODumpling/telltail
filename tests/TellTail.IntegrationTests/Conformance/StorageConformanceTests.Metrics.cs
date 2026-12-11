@@ -673,34 +673,46 @@ public abstract partial class StorageConformanceTests<TBackend>
             .Concat(Enumerable.Range(0, points).Select(Histogram)).ToList();
         var data = Backend.New();
         await Backend.SeedAsync(data, all.Where((_, k) => k % 2 == 0).ToArray(), all.Where((_, k) => k % 2 == 1).ToArray());
-        // Whether the query aggregates with a spill limit: a query of increases only when grouped by a key, not by time
-        // alone or not at all (see QueryMetricAsync).
+        // Whether the query aggregates with a spill limit: a query of increases only when grouped by a key, or by time
+        // over a range with room for many buckets (the wide one: 60 days of 1s buckets), not by time alone over a narrower
+        // one, or not at all (see MetricGroupByLimit).
         // (A null result: whatever the query returns without spilling, on every backend.)
-        var queries = new (string Query, string? Expected, bool Aggregates)[]
+        var queries = new (string Query, string? Expected, bool Aggregates, bool Wide)[]
         {
-            ("metric increase(spill.requests)", "17994", false),
-            ("metric increase(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true),
-            ("metric last(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true),
-            ("metric count(spill.requests) group by time(10m)", "12:00:00 1800; 12:10:00 1800; 12:20:00 1800; 12:30:00 1800; 12:40:00 1800", true),
-            ("metric percentile(spill.latency, 90) group by time(10m)", null, true),
+            ("metric increase(spill.requests)", "17994", false, false),
+            ("metric increase(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true, false),
+            ("metric last(spill.requests) group by route", "/a 2999; /b 5998; /c 8997", true, false),
+            ("metric count(spill.requests) group by time(10m)", "12:00:00 1800; 12:10:00 1800; 12:20:00 1800; 12:30:00 1800; 12:40:00 1800", true, false),
+            ("metric percentile(spill.latency, 90) group by time(10m)", null, true, false),
+            // 3,000 distinct time buckets, each a few numbers (council r7): with a spill limit only over the wide range.
+            ("metric increase(spill.requests) group by time(1s)", null, false, false),
+            ("metric increase(spill.requests) group by time(1s)", null, true, true),
         };
 
-        async Task<string> RunAsync(string query)
+        async Task<string> RunAsync(string query, bool wide)
         {
-            var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from = M0.AddHours(-1), to = M0.AddHours(1) }, Ct);
+            var from = wide ? M0.AddDays(-60) : M0.AddHours(-1);
+            var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from, to = M0.AddHours(1), limit = 5000 }, Ct);
             Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
             var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
             return string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell))));
         }
 
+        static string Key(string query, bool wide) => wide ? query + " (wide)" : query;
         var results = new Dictionary<string, string>();
-        foreach (var (query, expected, _) in queries)
+        foreach (var (query, expected, _, wide) in queries)
         {
-            results[query] = await RunAsync(query);
-            Assert.Equal(expected ?? results[query], results[query]);
+            results[Key(query, wide)] = await RunAsync(query, wide);
+            Assert.Equal(expected ?? results[Key(query, wide)], results[Key(query, wide)]);
         }
 
         Assert.Equal(5, results["metric percentile(spill.latency, 90) group by time(10m)"].Split("; ").Length);
+        // A row a second, the same over either range but the first: the series' start (two hours before its first point)
+        // is in the wide range, so that point counts in full; in the narrow one it is only a baseline.
+        var narrowRows = results["metric increase(spill.requests) group by time(1s)"].Split("; ");
+        var wideRows = results[Key("metric increase(spill.requests) group by time(1s)", true)].Split("; ");
+        Assert.Equal((3000, 3000, "12:00:00 null", "12:00:00 0"), (narrowRows.Length, wideRows.Length, narrowRows[0], wideRows[0]));
+        Assert.Equal(narrowRows.Skip(1), wideRows.Skip(1));
 
         // ClickHouse: the same with the aggregations spilling at 64 KiB, two-level from their first key, and the sort's
         // limit (a guard) at 64 KiB too.
@@ -714,10 +726,10 @@ public abstract partial class StorageConformanceTests<TBackend>
             var spills = new List<ClickHouseQueryLog.Spill>();
             try
             {
-                foreach (var (query, _, aggregates) in queries)
+                foreach (var (query, _, aggregates, wide) in queries)
                 {
                     var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
-                    Assert.Equal(results[query], await RunAsync(query));
+                    Assert.Equal(results[Key(query, wide)], await RunAsync(query, wide));
                     var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes, expected: 1, Ct));
                     // Sent with the sort's limit, at it whatever the server's memory, in small blocks. (No sort part is
                     // asserted: ClickHouse reads the points in the order of the table's key, by name, series and time,

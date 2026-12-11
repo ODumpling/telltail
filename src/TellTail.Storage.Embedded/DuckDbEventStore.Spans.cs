@@ -324,11 +324,13 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         }
 
         await using var command = connection.CreateCommand();
-        // Candidates: traces with a matching span in range (any copy). Then their spans, each once (the copy the
-        // waterfall shows), and the traces where one of those still matches. The root is the parentless span, else the
-        // earliest; of those that start together, the lowest span id (each span is there once, #320): arg_min over (has
-        // parent, start, span id), as ClickHouse's. One struct so a root without a service doesn't take a child's
-        // (arg_min skips null args). Durations are summed in 128 bits: nanoseconds after 2262 overflow 64.
+        // Candidates: traces with a matching span in range (any copy). Then their spans, each once (first by
+        // FirstCopyOrder: the copy the waterfall shows, but of copies tied on it, any one, which summarizes the same but
+        // may differ in what the filter tests, such as attributes), and the traces where one of those still matches. The
+        // root is the parentless span, else the earliest; of those that start together, the lowest span id (each span is
+        // there once, #320): arg_min over (has parent, start, span id), as ClickHouse's. One struct so a root without a
+        // service doesn't take a child's (arg_min skips null args). Durations are summed in 128 bits: nanoseconds after
+        // 2262 overflow 64.
         command.CommandText =
             $"""
             WITH candidates AS (

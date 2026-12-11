@@ -247,11 +247,12 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         parameters.AddParameter("limit", search.Limit);
         var order = search.Sort == TraceSort.Duration ? "trace_duration DESC, trace_id" : "trace_start DESC, trace_id DESC";
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
-        // Candidates: traces with a matching span in range (any copy). Then their spans, each once (the copy the
-        // waterfall shows), and the traces where one of those still matches. The root is the parentless span, else the
-        // earliest; of those that start together, the lowest span id (each span is there once, #320): argMin over (has
-        // parent, start, span id), as the embedded store's; a tuple value, so a root without a service doesn't take a
-        // child's. Durations are summed in 128 bits, then capped to 64.
+        // Candidates: traces with a matching span in range (any copy). Then their spans, each once (first by
+        // FirstCopyOrder: the copy the waterfall shows, but of copies tied on it, any one, which summarizes the same but
+        // may differ in what the filter tests, such as attributes), and the traces where one of those still matches. The
+        // root is the parentless span, else the earliest; of those that start together, the lowest span id (each span is
+        // there once, #320): argMin over (has parent, start, span id), as the embedded store's; a tuple value, so a root
+        // without a service doesn't take a child's. Durations are summed in 128 bits, then capped to 64.
         var sql =
             $$"""
             SELECT trace_id,
