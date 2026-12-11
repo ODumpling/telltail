@@ -52,18 +52,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [clickhouse, clickhouse-current, migrated, embedded-a, embedded-b, browser, other]
+        shard: [clickhouse, clickhouse-current, migrated, migrated-current, embedded-a, embedded-b, browser, other]
     env:
-      # clickhouse, clickhouse-current (the conformance suite's trace and flame graph tests, #320's metric tie, spill and
-      # memory tests and the service operations memory test, on a current ClickHouse release and on 26.9, which refuses
-      # the old analyzer; the filter is below) and migrated each start their own ClickHouse containers. Each conformance
-      # class runs its tests one after another (one xUnit collection), so the six embedded ones are split over two
-      # shards to keep the longest chain short.
+      # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release, and on 26.9, which refuses the old
+      # analyzer: #210, #327; and the spill memory tests on the current release, #320), migrated and migrated-current (the
+      # migrated suite on that current release, #327) each start their own ClickHouse containers. Each conformance class
+      # runs its tests one after another (one xUnit collection), so the six embedded ones are split over two shards to keep
+      # the longest chain short.
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
+        migrated-current: CurrentMigratedConformanceTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
         browser: BrowserIngestTests MinioSnapshotTests
@@ -125,13 +126,6 @@ jobs:
           if [ "$SHARD_COUNT" != $((shards + 1)) ]; then
             echo "::error::The matrix has $SHARD_COUNT shards, TEST_SHARDS names $shards plus \"other\": add the missing ones to the matrix."
             exit 1
-          fi
-          # On the current ClickHouse release and 26.9, only the trace and flame graph tests (#210, #320), and #320's metric
-          # tie, spill and memory tests and the service operations memory test: others fail there for reasons of their own.
-          if [ "$SHARD" = clickhouse-current ]; then
-            args+=(--filter-method '*Trace*' --filter-method '*trace*' --filter-method '*Flame_graph*' --filter-method '*flame_graph*')
-            args+=(--filter-method '*taken_smaller_first*' --filter-method '*Metric_queries_over_thousands_of_points*'
-              --filter-method '*metric_increase*' --filter-method '*service_operations_ranking*')
           fi
           if [ "$SHARD" = other ]; then
             project=()

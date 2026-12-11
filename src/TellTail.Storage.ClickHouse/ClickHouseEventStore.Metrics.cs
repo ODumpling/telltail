@@ -30,6 +30,12 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
     /// </summary>
     internal long MetricSpillBytes { get; set; } = 512L * 1024 * 1024;
 
+    /// <summary>
+    /// Tests: called with each metric query's id and settings as it is sent (more than one per query when the server
+    /// refuses a setting). Internal, and unset outside tests.
+    /// </summary>
+    internal Action<string, IReadOnlyDictionary<string, object>>? MetricQuerySent { get; set; }
+
     public async Task AppendAsync(IReadOnlyList<MetricPoint> points, CancellationToken cancellationToken = default)
     {
         if (points.Count == 0)
@@ -192,7 +198,7 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
             }
 
             return rows;
-        }, settings, smallSortBlocks: true, cancellationToken);
+        }, settings, smallSortBlocks: true, cancellationToken, sending: MetricQuerySent);
 
         return MetricResults.Build(aggregation, statement.Shape, raw);
     }

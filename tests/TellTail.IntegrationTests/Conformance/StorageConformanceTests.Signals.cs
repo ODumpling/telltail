@@ -229,14 +229,16 @@ public abstract partial class StorageConformanceTests<TBackend>
         if (Backend is ClickHouseBackend)
         {
             // As many as could be selected, each its own text (a value that recurs is sent once), run without the cap:
-            // ClickHouse refuses the URL (an empty 400).
+            // ClickHouse refuses the URL, a 400: empty up to 25.x, "HTTP request URI invalid or too long" from 26.x (#327).
             var all = Enumerable.Range(1, Signal.MaxSelected).Select(n => TqlParser.Parse(LongText(n)))
                 .Aggregate(own, (left, right) => new AndPredicate(left, right, default));
             var error = await Assert.ThrowsAsync<ClickHouseServerException>(() => data.Query.SearchAsync(new EventSearch { Filter = all, Limit = 10 }, Ct));
             ClickHouseQueryLog.Note(
                 "Long text past the cap on ClickHouse (#206)",
                 $"{Signal.MaxSelected} signals, values {SignalFilter.ValuesLength(all):N0} characters as sent: {error.Message.Split('\n')[0]}");
-            Assert.Contains("HTTP 400", error.Message, StringComparison.Ordinal);
+            Assert.True(
+                error.Message.Contains("HTTP 400", StringComparison.Ordinal) || error.Message.Contains("URI invalid or too long", StringComparison.Ordinal),
+                error.Message);
         }
 
         // The nth signal's filter, as long as a signal's can be: text of 3 bytes a character, or of backslashes (2 each in a

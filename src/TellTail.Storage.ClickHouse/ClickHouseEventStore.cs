@@ -44,10 +44,10 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private readonly ClickHouseClient _client;
     private readonly ClickHouseClient _killer;
 
-    private ClickHouseEventStore(string connectionString)
+    private ClickHouseEventStore(string connectionString, Action<HttpRequestMessage>? sending = null)
     {
         var settings = new ClickHouseClientSettings(connectionString);
-        _http = ClickHouseHttp.CreateClient(settings);
+        _http = ClickHouseHttp.CreateClient(settings, sending);
         _client = new ClickHouseClient(new ClickHouseClientSettings(settings) { HttpClient = _http });
         _killer = new ClickHouseClient(new ClickHouseClientSettings(settings) { Timeout = KillTimeout });
     }
@@ -61,6 +61,12 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>
     internal static ClickHouseEventStore Connect(string connectionString) => new(connectionString);
+
+    /// <summary>
+    /// A store on <paramref name="connectionString"/>, as <see cref="Connect(string)"/>, that shows each request its
+    /// reads and writes send to <paramref name="sending"/> first (tests).
+    /// </summary>
+    internal static ClickHouseEventStore Connect(string connectionString, Action<HttpRequestMessage> sending) => new(connectionString, sending);
 
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
     {
@@ -492,9 +498,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         // run, and disposing the registration then drops it.
         using var registration = cancellationToken.Register(Kill);
         ClickHouseHttp.ReadBodiesWith(cancellationToken);
+        var custom = ReadSettings(settings);
+        (sql, parameters) = WithinFieldLimit(sql, parameters, ParameterBudget(client.Settings, custom));
         try
         {
-            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = ReadSettings(settings) }, cancellationToken);
+            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = custom }, cancellationToken);
             return await read(reader);
         }
         catch

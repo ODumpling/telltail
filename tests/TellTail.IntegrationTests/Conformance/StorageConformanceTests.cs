@@ -64,3 +64,6 @@ public sealed class ClickHouse269ConformanceTests(ClickHouse269Backend backend) 
 
 /// <summary>Written embedded, then migrated to ClickHouse (Testcontainers).</summary>
 public sealed class MigratedConformanceTests(MigratedBackend backend) : StorageConformanceTests<MigratedBackend>(backend);
+
+/// <summary>The conformance suite on data migrated to a current ClickHouse release (26.11, #327).</summary>
+public sealed class CurrentMigratedConformanceTests(CurrentMigratedBackend backend) : StorageConformanceTests<CurrentMigratedBackend>(backend);
