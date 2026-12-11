@@ -211,8 +211,10 @@ public abstract partial class StorageConformanceTests<TBackend>
     /// <summary>
     /// A heavy trace search that asks for the old analyzer finds with all its values packed what it finds sent one by
     /// one, and still runs on the old analyzer where the server has it (25.8): packed values read the same there too (#327).
-    /// Through a store of its own on the dataset's server, which shows each request it sends: each query of the search
-    /// sends the filter's values in arrays (their <c>param_</c> fields), however the server logs them.
+    /// Each search runs on a store of its own on the dataset's server (so the packed one meets 26.9's refusal of the old
+    /// analyzer afresh, and runs again without it), which shows each request it sends: sent one by one, every query of the
+    /// search sends its values as they are; packed, every query sends arrays, which hold each value it doesn't send as it
+    /// is, within the store's budget.
     /// </summary>
     [Fact]
     public async Task A_trace_search_on_the_old_analyzer_with_its_values_packed_finds_what_it_does_alone()
@@ -227,34 +229,89 @@ public abstract partial class StorageConformanceTests<TBackend>
         var filter = UpToTheLimit(i => $"a = {i}");
         Assert.Equal((true, true), TraceFilterWeight(filter));
         var search = new TraceSearch { Filter = TqlParser.Parse(filter, TqlTarget.Spans) };
-        var requests = new ConcurrentQueue<string>();
-        using var store = ClickHouseEventStore.Connect(ClickHouseQueryLog.ConnectionString(data), request => requests.Enqueue(request.RequestUri!.Query));
-        var alone = await store.ListTracesAsync(search, Ct);
+        var alone = await TraceSearchRequestsAsync(data, search, packed: false);
+        var packed = await TraceSearchRequestsAsync(data, search, packed: true);
 
-        var sent = new List<(string Id, IReadOnlyDictionary<string, object> Settings)>();
+        Assert.Equal(new[] { TraceA, TraceB }.Order(), packed.Traces.Select(t => t.TraceId).Order());
+        Assert.Equal(JsonSerializer.Serialize(alone.Traces), JsonSerializer.Serialize(packed.Traces));
+        await AssertTraceSearchSentAsync(data, filter, packed.Sent);
+
+        // Sent one by one: no arrays, and the same values in every query.
+        var values = alone.Requests[0].Scalars;
+        Assert.All(alone.Requests, r =>
+        {
+            Assert.Empty(r.Arrays);
+            Assert.Equal(values, r.Scalars);
+        });
+
+        // Packed: arrays in every query, holding each value not sent as it is, within the budget.
+        Assert.All(packed.Requests, r =>
+        {
+            Assert.NotEmpty(r.Arrays);
+            Assert.Subset(values.ToHashSet(StringComparer.Ordinal), r.Scalars.ToHashSet(StringComparer.Ordinal));
+            Assert.Equal(values.Count - r.Scalars.Count, r.Arrays.Sum(a => a.Values));
+            Assert.True(r.Parameters <= packed.Budget, $"{r.Parameters} parameters, budget {packed.Budget}.");
+        });
+    }
+
+    /// <summary>
+    /// Lists traces on a store of its own on <paramref name="data"/>'s server, with every value packed when
+    /// <paramref name="packed"/> (<see cref="PackedAsync"/>): the traces, the trace search queries it sent (as
+    /// <c>TraceSearchSent</c> announces them), and the request each sent with the translator's values: its scalar values'
+    /// names, its arrays' names and lengths, and its parameters in all. A request is the query announced last before it.
+    /// </summary>
+    private static async Task<(
+        IReadOnlyList<TraceSummary> Traces,
+        List<(string Id, IReadOnlyDictionary<string, object> Settings)> Sent,
+        List<(string Id, List<string> Scalars, List<(string Name, int Values)> Arrays, int Parameters)> Requests,
+        int Budget)> TraceSearchRequestsAsync(Dataset data, TraceSearch search, bool packed)
+    {
+        var log = new List<(string? Id, IReadOnlyDictionary<string, object>? Settings, string? Query)>();
+        using var store = ClickHouseEventStore.Connect(ClickHouseQueryLog.ConnectionString(data), request =>
+        {
+            lock (log)
+            {
+                log.Add((null, null, request.RequestUri!.Query));
+            }
+        });
         store.TraceSearchSent = (id, settings) =>
         {
-            lock (sent)
+            lock (log)
             {
-                sent.Add((id, settings));
+                log.Add((id, settings, null));
             }
         };
-        requests.Clear();
-        var packed = await PackedAsync(() => store.ListTracesAsync(search, Ct));
+        var traces = packed ? await PackedAsync(() => store.ListTracesAsync(search, Ct)) : await store.ListTracesAsync(search, Ct);
 
-        Assert.Equal(new[] { TraceA, TraceB }.Order(), packed.Select(t => t.TraceId).Order());
-        Assert.Equal(JsonSerializer.Serialize(alone), JsonSerializer.Serialize(packed));
-        await AssertTraceSearchSentAsync(data, filter, sent);
+        var sent = new List<(string Id, IReadOnlyDictionary<string, object> Settings)>();
+        var requests = new List<(string Id, List<string> Scalars, List<(string Name, int Values)> Arrays, int Parameters)>();
+        string? last = null;
+        foreach (var (id, settings, query) in log)
+        {
+            if (id is not null)
+            {
+                sent.Add((id, settings!));
+                last = id;
+                continue;
+            }
 
-        // Each request of the search that sends the filter's values sends them in arrays.
-        var searches = requests
-            .Select(q => q.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries).Where(f => f.StartsWith("param_tql", StringComparison.Ordinal)).ToList())
-            .Where(p => p.Count > 0)
-            .ToList();
-        Assert.Equal(sent.Count, searches.Count);
-        Assert.All(searches, p => Assert.True(
-            p.Count(f => f.StartsWith("param_" + ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal)) > 1,
-            $"Not packed: {p.Count} values sent, {string.Join(", ", p.Take(5).Select(f => f.Split('=')[0]))}, ..."));
+            var parameters = query!.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
+                .Where(f => f.StartsWith("param_", StringComparison.Ordinal))
+                .Select(f => (Name: f[6..f.IndexOf('=', StringComparison.Ordinal)], Value: Uri.UnescapeDataString(f[(f.IndexOf('=', StringComparison.Ordinal) + 1)..])))
+                .ToList();
+            var scalars = parameters.Where(p => p.Name.StartsWith("tql", StringComparison.Ordinal) && p.Name.AsSpan(3).IndexOfAnyExceptInRange('0', '9') < 0).Select(p => p.Name).ToList();
+            var arrays = parameters.Where(p => p.Name.StartsWith(ClickHouseParameters.ArrayPrefix, StringComparison.Ordinal))
+                .Select(p => (p.Name, Values: p.Value.Trim('[', ']').Length == 0 ? 0 : p.Value.Count(c => c == ',') + 1)) // numbers: no commas of their own
+                .ToList();
+            if (scalars.Count + arrays.Count > 0)
+            {
+                Assert.True(last is not null, "A request of the translator's values before any trace search query.");
+                requests.Add((last!, scalars, arrays, parameters.Count));
+            }
+        }
+
+        Assert.Equal(sent.Select(s => s.Id), requests.Select(r => r.Id));
+        return (traces, sent, requests, store.ParameterBudget());
     }
 
     // What read returns with the store packing every value it can (ClickHouseEventStore.PackAllParameters), in a flow

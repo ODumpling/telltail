@@ -110,29 +110,55 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>
     /// The statement the docs give for data migrated to 26.1 or later by a build from before #327 (configuration.md,
-    /// Supported ClickHouse versions) rewrites a row's integers beyond 64 bits as ingest writes them: a finite one gains
-    /// <c>.0</c>, one beyond the largest double becomes it (a number, so the row stays readable), and the rest (64-bit
-    /// integers, digits in a string) stays as it is. Run again, it changes nothing. The store then reads the row's numbers
-    /// as it reads those ingest wrote.
+    /// Supported ClickHouse versions) rewrites a row's numbers to those ingest writes, though not always as the same text
+    /// (ingest writes 2^64 as <c>1.8446744073709552E+19</c>, the statement as <c>18446744073709551616.0</c>): an integer
+    /// beyond 64 bits up to the largest double gains <c>.0</c>; a number beyond it (an integer, a decimal, an exponent,
+    /// zero-padded too) becomes the largest double of its sign (a number, so the row stays readable); the rest (64-bit
+    /// integers, finite exponents, digits in a string) stays as it is. Afterwards its condition picks no row, so run again
+    /// it changes nothing. The store then reads each number as it reads the one ingest wrote from the same value.
     /// </summary>
     [Fact]
-    public async Task The_documented_update_rewrites_integers_beyond_64_bits_as_ingest_writes_them()
+    public async Task The_documented_update_rewrites_integers_beyond_64_bits_to_the_numbers_ingest_writes()
     {
         if (Backend is not ClickHouseBackend)
         {
             Assert.Skip("ClickHouse only: the statement is for data migrated to ClickHouse.");
         }
 
-        var finite = "1" + new string('0', 300);
+        const string Largest = "1.7976931348623157E+308";
+        var max = new System.Numerics.BigInteger(double.MaxValue);
         var huge = "1" + new string('0', 309);
-        var max = new System.Numerics.BigInteger(double.MaxValue).ToString(CultureInfo.InvariantCulture); // 309 digits
-        var point = huge + ".5";
+        var finite = "1" + new string('0', 300);
+        string Digits(System.Numerics.BigInteger n) => n.ToString(CultureInfo.InvariantCulture);
+
+        // Each number: as a legacy row holds it, and as the statement writes it.
+        var numbers = new (string Key, string Legacy, string Rewritten)[]
+        {
+            ("big", "18446744073709551616", "18446744073709551616.0"),
+            ("fin", finite, finite + ".0"),
+            ("huge", huge, Largest),
+            ("neg", "-" + huge, "-" + Largest),
+            ("max", Digits(max), Digits(max) + ".0"),
+            ("maxNeg", "-" + Digits(max), "-" + Digits(max) + ".0"),
+            ("below", Digits(max - 1), Digits(max - 1) + ".0"),
+            ("belowNeg", "-" + Digits(max - 1), "-" + Digits(max - 1) + ".0"),
+            ("above", Digits(max + 1), Largest),
+            ("aboveNeg", "-" + Digits(max + 1), "-" + Largest),
+            ("point", huge + ".5", Largest),
+            ("e", "1e400", Largest),
+            ("eNeg", "-1e400", "-" + Largest),
+            ("padded", "1e+0400", Largest),
+            ("paddedFinite", "1e+0300", "1e+0300"),
+        };
+        string Json(Func<(string Key, string Legacy, string Rewritten), string> value, string rest) =>
+            "{" + string.Join(",", numbers.Select(n => $"\"{n.Key}\":{value(n)}")) + rest + "}";
+        const string Rest = ""","s":"a\":123456789012345678901","ok":-9223372036854775808,"n":1""";
+
         var data = await Backend.DatasetAsync("legacy integers",
-            (Batch)$$"""{"@t":"2026-12-03T12:00:00Z","@m":"ingested","big":18446744073709551616,"fin":{{finite}},"huge":{{huge}},"neg":-{{huge}},"max":{{max}},"point":{{point}},"e":1e400}""");
+            (Batch)("[" + Json(n => n.Legacy, ",\"timestamp\":\"2026-12-03T12:00:00Z\",\"message\":\"ingested\"") + "]"));
         using var client = new ClickHouseClient(ClickHouseQueryLog.ConnectionString(data));
-        var legacy = $$"""{"big":18446744073709551616,"fin":{{finite}},"huge":{{huge}},"neg":-{{huge}},"max":{{max}},"point":{{point}},"e":1e400,"s":"a\":123456789012345678901","ok":-9223372036854775808,"n":1}""";
         var parameters = new ClickHouseParameterCollection();
-        parameters.AddParameter("attributes", legacy);
+        parameters.AddParameter("attributes", Json(n => n.Legacy, Rest));
         await client.ExecuteNonQueryAsync(
             "INSERT INTO events (timestamp, ingested_at, id, level, message_template, message, template_hash, attributes, resource) " +
             "VALUES ('2026-12-03 12:00:00', now64(6), generateUUIDv4(), 'Information', 'legacy', 'legacy', 1, {attributes:String}, map())",
@@ -141,43 +167,47 @@ public abstract partial class StorageConformanceTests<TBackend>
         var docs = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "docs-site", "reference", "configuration.md"));
         var start = docs.IndexOf("ALTER TABLE events UPDATE", StringComparison.Ordinal);
         var update = docs[start..docs.IndexOf('\n', start)].Trim();
-        var where = "SELECT count() FROM events" + update[update.LastIndexOf(" WHERE ", StringComparison.Ordinal)..];
-        Assert.Equal(1L, Convert.ToInt64(await client.ExecuteScalarAsync(where, null, null, Ct), CultureInfo.InvariantCulture));
-        var expected = $$"""{"big":18446744073709551616.0,"fin":{{finite}}.0,"huge":1.7976931348623157E+308,"neg":-1.7976931348623157E+308,"max":{{max}}.0,"point":1.7976931348623157E+308,"e":1.7976931348623157E+308,"s":"a\":123456789012345678901","ok":-9223372036854775808,"n":1}""";
+        var picked = "SELECT toString(groupArray(message)) FROM events" + update[update.LastIndexOf(" WHERE ", StringComparison.Ordinal)..];
+        Assert.Equal("['legacy']", (string)(await client.ExecuteScalarAsync(picked, null, null, Ct))!);
         for (var run = 0; run < 2; run++)
         {
             await client.ExecuteNonQueryAsync(update, null, new QueryOptions { CustomSettings = new Dictionary<string, object> { ["mutations_sync"] = 1 } }, Ct);
-            Assert.Equal(expected, (string)(await client.ExecuteScalarAsync("SELECT attributes FROM events WHERE message = 'legacy'", null, null, Ct))!);
-            Assert.Equal(0L, Convert.ToInt64(await client.ExecuteScalarAsync(where, null, null, Ct), CultureInfo.InvariantCulture)); // nothing left to rewrite
+            Assert.Equal(Json(n => n.Rewritten, Rest), (string)(await client.ExecuteScalarAsync("SELECT attributes FROM events WHERE message = 'legacy'", null, null, Ct))!);
+            Assert.Equal("[]", (string)(await client.ExecuteScalarAsync(picked, null, null, Ct))!); // nothing left to rewrite
         }
 
         // Whether this server's JSON functions take numbers beyond the double range (an earlier build copied those it takes
         // as they were): reported, for the docs.
-        var taken = await client.ExecuteScalarAsync($$"""SELECT concat(toString(isValidJSON('{"e":1e400}')), ' ', toString(isValidJSON('{"p":{{point}}}')), ' ', toString(isValidJSON('{"h":{{huge}}}')))""", null, null, Ct);
+        var taken = await client.ExecuteScalarAsync($$"""SELECT concat(toString(isValidJSON('{"e":1e400}')), ' ', toString(isValidJSON('{"p":{{huge}}.5}')), ' ', toString(isValidJSON('{"h":{{huge}}}')))""", null, null, Ct);
         ClickHouseQueryLog.Note("JSON numbers beyond the double range (#327)", $"isValidJSON of 1e400, a 310-digit decimal, a 310-digit integer on {await ClickHouseQueryLog.VersionAsync(data, Ct)}: {taken}");
 
-        // Each number of the legacy row reads as the one ingest wrote, and its other attributes are readable.
+        // Each number of the legacy row is a number, the one ingest wrote, and its other attributes are readable.
+        var differ = new List<string>();
+        foreach (var (key, _, _) in numbers)
+        {
+            var same = await client.ExecuteScalarAsync(
+                $"""
+                SELECT JSONType(l.attributes, '{key}') = 'Double' AND JSONExtractFloat(l.attributes, '{key}') = JSONExtractFloat(i.attributes, '{key}')
+                FROM events AS l, events AS i WHERE l.message = 'legacy' AND i.message = 'ingested'
+                """, null, null, Ct);
+            if (!Convert.ToBoolean(same, CultureInfo.InvariantCulture))
+            {
+                differ.Add(key);
+            }
+        }
+
+        Assert.Empty(differ);
         Assert.Equal(1L, Convert.ToInt64(await client.ExecuteScalarAsync(
             """
-            SELECT count() FROM events AS l, events AS i
-            WHERE l.message = 'legacy' AND i.message = 'ingested'
-              AND JSONExtractInt(l.attributes, 'n') = 1 AND JSONExtractInt(l.attributes, 'ok') = -9223372036854775808
-              AND JSONExtractString(l.attributes, 's') = 'a":123456789012345678901'
-              AND JSONType(l.attributes, 'big') = 'Double' AND JSONType(l.attributes, 'huge') = 'Double'
-              AND JSONExtractFloat(l.attributes, 'big') = JSONExtractFloat(i.attributes, 'big')
-              AND JSONExtractFloat(l.attributes, 'fin') = JSONExtractFloat(i.attributes, 'fin')
-              AND JSONExtractFloat(l.attributes, 'huge') = JSONExtractFloat(i.attributes, 'huge')
-              AND JSONExtractFloat(l.attributes, 'neg') = JSONExtractFloat(i.attributes, 'neg')
-              AND JSONExtractFloat(l.attributes, 'max') = JSONExtractFloat(i.attributes, 'max')
-              AND JSONExtractFloat(l.attributes, 'point') = JSONExtractFloat(i.attributes, 'point')
-              AND JSONExtractFloat(l.attributes, 'e') = JSONExtractFloat(i.attributes, 'e')
-              AND JSONExtractFloat(l.attributes, 'huge') = 1.7976931348623157e308
+            SELECT count() FROM events
+            WHERE message = 'legacy' AND JSONExtractInt(attributes, 'n') = 1 AND JSONExtractInt(attributes, 'ok') = -9223372036854775808
+              AND JSONExtractString(attributes, 's') = 'a":123456789012345678901' AND JSONExtractFloat(attributes, 'huge') = 1.7976931348623157e308
             """, null, null, Ct), CultureInfo.InvariantCulture));
         foreach (var (filter, matches) in new[]
         {
-            ("big = 18446744073709551616 and huge > 1e308 and neg < -1e308 and fin = 1e300 and max > 1e308 and point > 1e308 and e > 1e308", 2),
+            ("big = 18446744073709551616 and huge > 1e308 and neg < -1e308 and fin = 1e300 and above > 1e308 and point > 1e308 and padded > 1e308 and paddedFinite = 1e300", 2),
             ("n = 1 and big > 18446744073709551615 and s = 'a\":123456789012345678901'", 1),
-            ("typeof(big) = 'number' and typeof(huge) = 'number'", 2),
+            ("typeof(big) = 'number' and typeof(huge) = 'number' and typeof(e) = 'number'", 2),
         })
         {
             var found = await data.Query.SearchAsync(new EventSearch { Filter = TqlParser.Parse(filter), Limit = EventSearch.MaxLimit }, Ct);

@@ -507,8 +507,20 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         Assert.Equal((2L * spans) + events, inserts[0]);
         var moves = await Counts(ch, PartMoves);
         Assert.True(moves[0] >= 2 && moves[1] >= 2, $"Parts moved: {moves[0]} of spans, {moves[1]} of events.");
-        Assert.True(inserts[1] > moves[0] + moves[1], $"{inserts[1]} inserts of fixes for {moves[0] + moves[1]} parts.");
         Assert.Equal(1L, moves[2]); // the ids' segment: one move, nothing to fix
+
+        // Every part of the segments to rewrite (each row has a number to fix) wrote its fixes in more than one insert
+        // (their ids: the segment's, then fix, the part and a counter).
+        var perPart = await Counts(ch, """
+            SELECT count(), min(inserts), max(inserts) FROM (
+                SELECT replaceRegexpOne(query_id, '-[0-9]+$', '') AS part, count() AS inserts FROM system.query_log
+                WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
+                  AND match(query_id, ':migration_(spans|events)_[0-9a-f]+:fix[0-9]+-[0-9]+$')
+                GROUP BY part
+            )
+            """);
+        Assert.True(perPart[0] == moves[0] + moves[1] && perPart[1] >= 2, $"{moves[0] + moves[1]} parts moved, {perPart[0]} with fixes, {perPart[1]} to {perPart[2]} inserts each.");
+        Assert.Equal(inserts[1], await Count(ch, "SELECT count() FROM system.query_log WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert' AND match(query_id, ':fix[0-9]+-[0-9]+$')"));
 
         Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%'"));
     }
