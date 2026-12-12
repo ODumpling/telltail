@@ -269,6 +269,18 @@ public sealed class JournalTests : IDisposable
     }
 
     [Fact]
+    public async Task Cancellation_while_following_the_journal_cancels_the_input()
+    {
+        var following = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var journal = new FakeJournal([]) { Following = following };
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var run = Input(journal).RunAsync(stop.Token);
+        await Wait.EndedAsync(following.Task, "starting the journal follow");
+        await stop.CancelAsync();
+        await Stopped(run);
+    }
+
+    [Fact]
     public async Task A_journalctl_that_cant_start_is_retried()
     {
         var journal = new FakeJournal([]) { StartError = "Can't run journalctl: not found" };
@@ -280,7 +292,11 @@ public sealed class JournalTests : IDisposable
         await Stopped(run);
     }
 
-    private static async Task Stopped(Task run) => await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(run, "the input"));
+    private static async Task Stopped(Task run)
+    {
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(run, "the input"));
+        Assert.True(run.IsCanceled);
+    }
 
     private string CursorFile => Path.Combine(_folder.Path, "state", JournalInput.CursorFileName);
 
@@ -299,6 +315,8 @@ public sealed class JournalTests : IDisposable
         private int _follows;
 
         public List<IReadOnlyList<string>> Calls { get; } = [];
+
+        public TaskCompletionSource? Following { get; init; }
 
         public string? StartError { get; init; }
 
@@ -329,6 +347,12 @@ public sealed class JournalTests : IDisposable
             {
                 await Task.Yield();
                 yield return line;
+            }
+
+            if (Following is not null)
+            {
+                Following.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             }
 
             error("journalctl: exiting");

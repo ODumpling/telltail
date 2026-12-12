@@ -160,8 +160,9 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
             ? text
             : null;
         var failures = 0;
-        while (!cancellationToken.IsCancellationRequested)
+        while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string? exit;
             var received = false;
             try
@@ -176,15 +177,12 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
                 (position, received) = await ReadAsync(Arguments(context.Settings.Options, position), position, cancellationToken);
                 exit = "journalctl exited";
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 exit = ex.Message;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             failures = received ? 1 : failures + 1;
             var delay = RetryBackoff.Delay(failures, TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(1), null);
             LogRestart(context.Logger, context.Name, exit, delay);
