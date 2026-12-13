@@ -36,7 +36,7 @@ public interface IProfileQuery
 /// <param name="Service">Null for profiles sent without one.</param>
 /// <param name="Type">The sample type, e.g. <c>cpu</c>.</param>
 /// <param name="Unit">e.g. <c>nanoseconds</c>.</param>
-/// <param name="Profiles">Distinct profiles in the range.</param>
+/// <param name="Profiles">Distinct profiles in the range (on ClickHouse exact up to 4,000, then an estimate within about 1%).</param>
 public sealed record ProfileTypeInfo(string? Service, string Type, string Unit, long Profiles, long Total, DateTimeOffset LastSeen);
 
 /// <summary>Parameters for <see cref="IProfileQuery.ListProfileTypesAsync"/>.</summary>

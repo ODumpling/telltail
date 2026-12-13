@@ -40,6 +40,19 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(2, (await data.Profiles.ListProfileTypesAsync(new ProfileTypeQuery { Limit = 2 }, Ct)).Count);
     }
 
+    [Fact]
+    public async Task Profile_types_count_up_to_4000_profiles_exactly()
+    {
+        // Past that ClickHouse counts them approximately (uniqCombined64), in memory that doesn't grow with them (#330).
+        const int profiles = 4000;
+        var data = Backend.New();
+        await Backend.SeedAsync(data, Enumerable.Range(0, profiles).Select(n => Sample($"p{n}", Pr0, 1, "main")).ToArray());
+
+        var types = await data.Profiles.ListProfileTypesAsync(new ProfileTypeQuery { From = Pr0.AddHours(-1), To = Pr0.AddHours(1) }, Ct);
+
+        Assert.Equal((profiles, profiles), (Assert.Single(types).Profiles, Assert.Single(types).Total));
+    }
+
     public static TheoryData<string, string> FlameGraphs => new()
     {
         // Every checkout cpu stack in the range, merged across profiles, segments and trace links.

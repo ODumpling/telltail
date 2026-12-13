@@ -27,6 +27,16 @@ An event can match several [signals](/features/live-tail-signals), and many even
 
 Each view is one scan of the range: the events in it are read, sizes included, so a breakdown over 30 days of a busy store reads 30 days of data. Events over time counts events only (`bytes=false`), which reads only their timestamps, not their text. The page keeps each result for 5 minutes; **Refresh** reads the range again, keeping the last result on screen meanwhile. It runs under the same `Query:*` limits as searches: `Query:Timeout` stops it, and `Query:MaxRange` caps the range (a request without `from` covers 24 hours, or `Query:MaxRange` when shorter). Pick a shorter range if it times out.
 
+A breakdown adds up the range's events per group (service, level, event type or time bucket), then keeps the largest groups and the totals over all of them. Both come from the same read, so the groups shown and **Other** always add up to the total. On ClickHouse, the sums per group spill to disk past 512 MiB. Event types are the groups that grow with the data (one per distinct message template), so ClickHouse ranks them without holding them in memory a second time; earlier versions did, to total them, whether the sums spilled or not. Their labels are read afterwards, for the types shown only. Peak memory of a breakdown by event type with a 32 MiB limit, on a server with 4 cores, two runs each:
+
+| Event types | 25.8 | 25.8, earlier versions | 26.11 | 26.11, earlier versions |
+| --- | --- | --- | --- | --- |
+| 2 million | 83–98 MiB | 108 MiB | 54–56 MiB | 89 MiB |
+| 4 million | 92–124 MiB | 210–211 MiB | 57 MiB | 178–179 MiB |
+| 8 million | 199–201 MiB | 414–417 MiB | 56–61 MiB | 348–349 MiB |
+
+Up to about two million types the two cost about the same, and which is lower depends on when the sums spill (one run on 25.8 measured 123 MiB, against 110 MiB for the earlier query). Past that, earlier versions grow with the types; this version stays flat on 26.11 and takes about half on 25.8. What remains on 25.8 is merging the spilled sums back, which grows with the types and with the server's cores: on 16 cores, four million types took 282–285 MiB against 361–362 MiB for the earlier query (26.11: 79–80 MiB against 184–188 MiB). Services, levels and time buckets are few, and are totalled as before.
+
 ## API
 
 ```http
