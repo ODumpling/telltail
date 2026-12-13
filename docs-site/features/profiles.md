@@ -185,7 +185,7 @@ In the [trace view](/features/traces), a span of at least 10 ms with a service h
 
 All profile reads take `from` and `to` (within `Query:MaxRange` when set), stop when the request is cancelled, and need a signed-in user or a read API key.
 
-- `GET /api/profiles/types` lists services and types: `{ types: [{ service, type, unit, profiles, total, lastSeen }], truncated }`.
+- `GET /api/profiles/types` lists services and types: `{ types: [{ service, type, unit, profiles, total, lastSeen }], truncated }`. `profiles` counts distinct profile ids. On ClickHouse it is exact up to 4,000 and an estimate past that (within about 1%), so the count takes a fixed amount of memory per type however many profiles the range holds; it only picks the type the page opens on.
 - `GET /api/profiles/flamegraph?type=cpu:nanoseconds&service=checkout` returns the merged tree. `nodes` are in pre-order (a parent before its children, children by name); `name` indexes `names`, and `parent` is the parent node's index (`-1` for the root):
 
   ```json

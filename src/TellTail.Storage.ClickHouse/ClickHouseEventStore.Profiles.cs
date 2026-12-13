@@ -73,8 +73,11 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         var conditions = TimeConditions(query.From, query.To, parameters, "timestamp");
         parameters.AddParameter("limit", query.Limit);
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
+        // The profiles are counted approximately past 4,000 (uniqCombined64: exact up to that, then a
+        // HyperLogLog within about 1%), in at most about 100 KiB per type: uniqExact kept every profile id of the range
+        // in memory (#330). The count only picks the type a page opens on.
         var sql =
-            "SELECT service, profile_type, unit, uniqExact(profile_id) AS p_profiles, " + ClampedSum("sum(toInt128(value))") + " AS p_total, max(timestamp) AS p_last FROM profile_samples"
+            "SELECT service, profile_type, unit, uniqCombined64(profile_id) AS p_profiles, " + ClampedSum("sum(toInt128(value))") + " AS p_total, max(timestamp) AS p_last FROM profile_samples"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + " GROUP BY service, profile_type, unit ORDER BY service NULLS LAST, profile_type, unit LIMIT {limit:UInt32}";
 

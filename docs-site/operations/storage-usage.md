@@ -27,6 +27,15 @@ An event can match several [signals](/features/live-tail-signals), and many even
 
 Each view is one scan of the range: the events in it are read, sizes included, so a breakdown over 30 days of a busy store reads 30 days of data. Events over time counts events only (`bytes=false`), which reads only their timestamps, not their text. The page keeps each result for 5 minutes; **Refresh** reads the range again, keeping the last result on screen meanwhile. It runs under the same `Query:*` limits as searches: `Query:Timeout` stops it, and `Query:MaxRange` caps the range (a request without `from` covers 24 hours, or `Query:MaxRange` when shorter). Pick a shorter range if it times out.
 
+A breakdown adds up the range's events per group (service, level, event type or time bucket), then keeps the largest groups and the totals over all of them. Both come from the same read, so the groups shown and **Other** always add up to the total. On ClickHouse, the sums per group spill to disk past 512 MiB. Event types are the groups that grow with the data (one per distinct message template), so ClickHouse ranks them without holding them in memory a second time; earlier versions did, to total them, whether the sums spilled or not. Their labels are read afterwards, for the types shown only. Measured over two million event types with a 32 MiB limit:
+
+| ClickHouse | Breakdown by event type | Earlier versions' query |
+| --- | --- | --- |
+| 25.8 | 94–109 MiB | 138–142 MiB |
+| 26.11 | 77–81 MiB | 90–91 MiB |
+
+Services, levels and time buckets are few, and are totalled as before.
+
 ## API
 
 ```http

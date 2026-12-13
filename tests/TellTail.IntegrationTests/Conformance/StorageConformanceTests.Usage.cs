@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Query.Sql;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -176,6 +177,60 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(UsageEvents.Length, result.GetProperty("total").GetProperty("events").GetInt64());
         Assert.True(groups.Sum(g => g.GetProperty("events").GetInt64()) > UsageEvents.Length);
         Assert.Equal(0, result.GetProperty("skipped").GetInt32());
+    }
+
+    [Fact]
+    public async Task Usage_groups_and_totals_are_the_same_whatever_the_limit_and_when_the_aggregation_spills()
+    {
+        string[] queries =
+        [
+            $"by=service&{UsageRange}", $"by=service&top=1&{UsageRange}", $"by=level&sort=events&top=2&{UsageRange}",
+            $"by=eventType&{UsageRange}", $"by=eventType&sort=events&top=1&bytes=false&{UsageRange}",
+            "by=time&from=2026-12-04T10:00:00Z&to=2026-12-04T13:00:00Z",
+        ];
+        var results = new Dictionary<string, string>();
+        foreach (var query in queries)
+        {
+            var result = await UsageAsync(query);
+            results[query] = result.GetRawText();
+
+            // The totals count every group, those past the limit too: the groups shown plus other.
+            var total = result.GetProperty("total");
+            var shown = result.GetProperty("groups").EnumerateArray().ToList();
+            var other = result.GetProperty("other");
+            long Other(string name) => other.ValueKind == JsonValueKind.Null ? 0 : other.GetProperty(name).GetInt64();
+            Assert.Equal(UsageEvents.Length, total.GetProperty("events").GetInt64());
+            Assert.Equal(UsageEvents.Length, shown.Sum(g => g.GetProperty("events").GetInt64()) + Other("events"));
+            Assert.Equal(total.GetProperty("bytes").GetInt64(), shown.Sum(g => g.GetProperty("bytes").GetInt64()) + Other("bytes"));
+        }
+
+        // ClickHouse: the same with the aggregation by group spilling at 1 byte, two-level from its first key (#330).
+        var data = await Backend.DatasetAsync("usage", UsageData);
+        if (data.Query is ClickHouseEventStore clickHouse)
+        {
+            var spillBytes = clickHouse.UsageSpillBytes;
+            var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
+            clickHouse.UsageSpillBytes = 1;
+            clickHouse.ForceTwoLevelAggregation = true;
+            try
+            {
+                foreach (var query in queries)
+                {
+                    Assert.Equal(results[query], (await UsageAsync(query)).GetRawText());
+                }
+            }
+            finally
+            {
+                clickHouse.UsageSpillBytes = spillBytes;
+                clickHouse.ForceTwoLevelAggregation = twoLevel;
+            }
+
+            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: queries.Length, Ct);
+            Assert.Equal(queries.Length, spills.Count);
+            Assert.All(spills, spill => Assert.True(spill.AggregationParts > 0, spill.ToString()));
+            ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} storage usage, aggregation by group spilling", string.Join("; ", spills));
+        }
     }
 
     [Fact]

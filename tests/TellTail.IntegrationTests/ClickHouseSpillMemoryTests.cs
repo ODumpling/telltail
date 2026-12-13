@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using ClickHouse.Driver.Utility;
+using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
@@ -20,6 +21,8 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : Clic
     protected override bool FlameGraphPeaksWellAboveTheLimit => true;
 
     protected override bool MetricWindowsFromTheSeriesStartCostFarMore => true;
+
+    protected override bool UsageWindowsCostFarMore => true;
 }
 
 /// <summary>The same on a current ClickHouse release (see <see cref="CurrentClickHouseBackend"/>; #320).</summary>
@@ -28,6 +31,8 @@ public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend f
     protected override bool FlameGraphPeaksWellAboveTheLimit => false;
 
     protected override bool MetricWindowsFromTheSeriesStartCostFarMore => false;
+
+    protected override bool UsageWindowsCostFarMore => false;
 }
 
 /// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
@@ -60,6 +65,14 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// the previous point's frame only mustn't peak more than a tenth above, and the ratio is reported.
     /// </summary>
     protected abstract bool MetricWindowsFromTheSeriesStartCostFarMore { get; }
+
+    /// <summary>
+    /// Whether this release's usage breakdown of two million event types with windows over every type (as before #330)
+    /// must peak more than a tenth above the breakdown without them, both spilling at the limit: 25.8 does (138.4 to
+    /// 140.0 against 104.4 to 109.1 MiB, measured locally). Where it's false (26.11: 90.0 to 91.1 against 77.8 to 80.8
+    /// MiB), the breakdown only mustn't peak above the windows, and the ratio is reported.
+    /// </summary>
+    protected abstract bool UsageWindowsCostFarMore { get; }
 
     [Fact]
     public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_default_blocks()
@@ -196,6 +209,75 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
             Assert.True(spill.Spill.MemoryBytes <= free.Spill.MemoryBytes * 21 / 20, $"without spilling: {free.Spill}; with: {spill.Spill}");
         }
     }
+
+    [Fact]
+    public async Task A_usage_breakdown_of_two_million_event_types_spills_and_peaks_below_the_same_breakdown_with_windows()
+    {
+        // Two million event types, one event each: the aggregation by type holds a row per type, and spills past the limit.
+        // Measured beside it, at the same limit: the query before #330, whose totals and group count were windows over
+        // every type (OVER (), one partition), which hold a row per type after the aggregation, spilled or not.
+        const int types = 2_000_000;
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        foreach (var batch in Enumerable.Range(1, types).Chunk(25_000))
+        {
+            await store.AppendAsync(batch.Select(n => new LogEvent
+            {
+                Id = Guid.CreateVersion7(T0),
+                Timestamp = T0,
+                IngestedAt = T0,
+                Level = "Information",
+                MessageTemplate = $"Type {n:D7} {{Value}}",
+                Message = $"Type {n:D7} {n}",
+                TemplateHash = (uint)n,
+            }).ToList(), Ct);
+        }
+
+        var query = new EventUsageQuery { By = UsageGroup.EventType, From = T0.AddHours(-1), To = T0.AddHours(1) };
+        Task<EventUsage> Read() => store.UsageAsync(query, Ct);
+
+        store.UsageSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, Read);
+        Assert.Equal(0, free.Spill.SortParts + free.Spill.AggregationParts);
+        store.UsageSpillBytes = SpillBytes;
+        var spill = await RunAsync(connectionString, SpillBytes, Read);
+        var previous = await RunAsync(connectionString, SpillBytes, () => ScalarAsync(connectionString, PreviousUsage,
+            new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = SpillBytes }));
+
+        ClickHouseQueryLog.Note($"ClickHouse usage by event type, peak memory without and with a {SpillBytes / (1024 * 1024)} MiB limit, and the query before #330 with it",
+            $"{free.Spill} | {spill.Spill} | {previous.Spill}");
+        Assert.Equal(free.Result, spill.Result);
+        var usage = JsonSerializer.Deserialize<JsonElement>(spill.Result);
+        Assert.Equal((types, types, 10), (usage.GetProperty("Total").GetProperty("Events").GetInt64(), usage.GetProperty("Groups").GetInt64(), usage.GetProperty("Rows").GetArrayLength()));
+        // The largest: the types whose message has a 7-digit value (from 1,000,000), alike in size, so the smallest first.
+        Assert.Equal(
+            Enumerable.Range(1_000_000, 10).Select(n => $"{n} Type {n:D7} {{Value}}"),
+            usage.GetProperty("Rows").EnumerateArray().Select(r => $"{r.GetProperty("Key").GetInt64()} {r.GetProperty("Label").GetString()}"));
+        Assert.Equal(JsonSerializer.Serialize($"{types}|{types}"), previous.Result);
+        Assert.True(spill.Spill.AggregationParts > 0, spill.Spill.ToString());
+        // Which claim gates is the release's pin alone (UsageWindowsCostFarMore), never a run's measurement.
+        if (UsageWindowsCostFarMore)
+        {
+            Assert.True(spill.Spill.MemoryBytes < previous.Spill.MemoryBytes * 9 / 10, $"before #330: {previous.Spill}; now: {spill.Spill}");
+        }
+        else
+        {
+            ClickHouseQueryLog.Note("ClickHouse usage by event type, peak over the query before #330 (not asserted here)",
+                Ratio(spill.Spill.MemoryBytes, previous.Spill.MemoryBytes));
+            Assert.True(spill.Spill.MemoryBytes <= previous.Spill.MemoryBytes, $"before #330: {previous.Spill}; now: {spill.Spill}");
+        }
+    }
+
+    // The usage breakdown by event type before #330, as UsageAsync sent it (no time range: every event is in it), counted
+    // into one row so that it runs to the end: its totals and group count were windows over every type (OVER (), one
+    // partition), which hold a row per type after the aggregation, spilled or not.
+    private static readonly string PreviousUsage =
+        "SELECT toString(any(u_total_events)) || '|' || toString(any(u_groups)) FROM ("
+        + "SELECT u_key, u_events, u_bytes, CAST(sum(u_events) OVER () AS BIGINT) AS u_total_events, "
+        + "CAST(sum(u_bytes) OVER () AS BIGINT) AS u_total_bytes, CAST(count(*) OVER () AS BIGINT) AS u_groups, u_label "
+        + "FROM (SELECT template_hash AS u_key, CAST(count(*) AS BIGINT) AS u_events, "
+        + $"CAST(sum({SqlTranslator.EventBytes(ClickHouseDialect.Instance)}) AS BIGINT) AS u_bytes, min(message_template) AS u_label "
+        + "FROM events GROUP BY u_key) AS u ORDER BY u_bytes DESC, u_events DESC, u_key ASC NULLS LAST LIMIT 10)";
 
     // The flame graph's query before #320, whole (filter, limits and the frames' join as ReadStacksAsync sent them), counted
     // into one row so that it runs to the end: its total and stack count were windows over every stack of the aggregation
