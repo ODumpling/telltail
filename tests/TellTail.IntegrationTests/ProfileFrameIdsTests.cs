@@ -1223,7 +1223,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
                 COPY (SELECT {DuckDbEventStore.FrameIdSql("n")} AS frame_id, n AS name FROM (SELECT {Name("i")} AS n FROM range({Names}) AS t(i)) ORDER BY frame_id)
                     TO '{Path.ChangeExtension(segment, DuckDbEventStore.FramesExtension)}' (FORMAT parquet);
                 COPY (SELECT r, CASE WHEN r % 7 = 0 THEN []::UBIGINT[]
-                                ELSE list_transform(range({Depth}), x -> {DuckDbEventStore.FrameIdSql(Name($"(r * 131 + (x // 2) * 7) % {Names}"))}) END AS stack
+                                ELSE list_transform(range({Depth}), lambda x: {DuckDbEventStore.FrameIdSql(Name($"(r * 131 + (x // 2) * 7) % {Names}"))}) END AS stack
                       FROM range({Rows}) AS t(r)) TO '{segment}' (FORMAT parquet);
                 """;
             await command.ExecuteNonQueryAsync(Ct);
@@ -1238,7 +1238,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         {
             command.CommandText =
                 $"""
-                SELECT count(*), count(*) FILTER (WHERE list_transform(o.stack, n -> {DuckDbEventStore.FrameIdSql("n")}) = s.stack),
+                SELECT count(*), count(*) FILTER (WHERE list_transform(o.stack, lambda n: {DuckDbEventStore.FrameIdSql("n")}) = s.stack),
                        count(*) FILTER (WHERE len(o.stack) = 0), count(*) FILTER (WHERE o.stack[1] = o.stack[2]),
                        (SELECT count(*) FILTER (WHERE frame_id >= 9223372036854775808) FROM read_parquet('{Path.ChangeExtension(segment, DuckDbEventStore.FramesExtension)}'))
                 FROM read_parquet('{output}') AS o JOIN read_parquet('{segment}') AS s USING (r)
