@@ -22,7 +22,7 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : Clic
 
     protected override bool MetricWindowsFromTheSeriesStartCostFarMore => true;
 
-    protected override bool UsageWindowsCostFarMore => true;
+    protected override bool UsageByEventTypeStaysFlat => false;
 }
 
 /// <summary>The same on a current ClickHouse release (see <see cref="CurrentClickHouseBackend"/>; #320).</summary>
@@ -32,7 +32,7 @@ public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend f
 
     protected override bool MetricWindowsFromTheSeriesStartCostFarMore => false;
 
-    protected override bool UsageWindowsCostFarMore => false;
+    protected override bool UsageByEventTypeStaysFlat => true;
 }
 
 /// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
@@ -67,12 +67,14 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     protected abstract bool MetricWindowsFromTheSeriesStartCostFarMore { get; }
 
     /// <summary>
-    /// Whether this release's usage breakdown of two million event types with windows over every type (as before #330)
-    /// must peak more than a tenth above the breakdown without them, both spilling at the limit: 25.8 does (138.4 to
-    /// 140.0 against 104.4 to 109.1 MiB, measured locally). Where it's false (26.11: 90.0 to 91.1 against 77.8 to 80.8
-    /// MiB), the breakdown only mustn't peak above the windows, and the ratio is reported.
+    /// Whether this release's usage breakdown by event type, spilling at the limit, peaks about the same however many
+    /// types there are, so that at four million it must peak under half the query before #330 (26.11: 57.2 MiB from 2 to
+    /// 8 million types on 4 cores, against 178.1 to 179.4 MiB at four million; 78.7 to 79.7 against 183.7 to 187.7 MiB on
+    /// 16 cores). Where it's false (25.8, where merging the spilled sums back grows with the types and the cores: 92.4 to
+    /// 123.9 against 209.9 to 211.0 MiB on 4 cores, 281.8 to 285.1 against 361.3 to 361.5 MiB on 16), it must peak under
+    /// nine tenths of it.
     /// </summary>
-    protected abstract bool UsageWindowsCostFarMore { get; }
+    protected abstract bool UsageByEventTypeStaysFlat { get; }
 
     [Fact]
     public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_default_blocks()
@@ -211,12 +213,14 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     }
 
     [Fact]
-    public async Task A_usage_breakdown_of_two_million_event_types_spills_and_peaks_below_the_same_breakdown_with_windows()
+    public async Task A_usage_breakdown_of_four_million_event_types_spills_and_peaks_well_below_the_same_breakdown_with_windows()
     {
-        // Two million event types, one event each: the aggregation by type holds a row per type, and spills past the limit.
+        // Four million event types, one event each: the aggregation by type holds a row per type, and spills past the limit.
         // Measured beside it, at the same limit: the query before #330, whose totals and group count were windows over
-        // every type (OVER (), one partition), which hold a row per type after the aggregation, spilled or not.
-        const int types = 2_000_000;
+        // every type (OVER (), one partition), which hold a row per type after the aggregation, spilled or not. Four
+        // million, as below about two million the two peak about the same, either ahead by when the aggregation spills
+        // (on a CI runner, 2 million types on 25.8: 123.0 MiB against 110.4 MiB before #330).
+        const int types = 4_000_000;
         var (store, connectionString) = await OpenAsync();
         using var _ = store;
         foreach (var batch in Enumerable.Range(1, types).Chunk(25_000))
@@ -255,17 +259,13 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
             usage.GetProperty("Rows").EnumerateArray().Select(r => $"{r.GetProperty("Key").GetInt64()} {r.GetProperty("Label").GetString()}"));
         Assert.Equal(JsonSerializer.Serialize($"{types}|{types}"), previous.Result);
         Assert.True(spill.Spill.AggregationParts > 0, spill.Spill.ToString());
-        // Which claim gates is the release's pin alone (UsageWindowsCostFarMore), never a run's measurement.
-        if (UsageWindowsCostFarMore)
-        {
-            Assert.True(spill.Spill.MemoryBytes < previous.Spill.MemoryBytes * 9 / 10, $"before #330: {previous.Spill}; now: {spill.Spill}");
-        }
-        else
-        {
-            ClickHouseQueryLog.Note("ClickHouse usage by event type, peak over the query before #330 (not asserted here)",
-                Ratio(spill.Spill.MemoryBytes, previous.Spill.MemoryBytes));
-            Assert.True(spill.Spill.MemoryBytes <= previous.Spill.MemoryBytes, $"before #330: {previous.Spill}; now: {spill.Spill}");
-        }
+        // Which claim gates is the release's pin alone (UsageByEventTypeStaysFlat), never a run's measurement; the ratio is
+        // reported either way.
+        ClickHouseQueryLog.Note("ClickHouse usage by event type, peak over the query before #330",
+            Ratio(spill.Spill.MemoryBytes, previous.Spill.MemoryBytes));
+        Assert.True(
+            spill.Spill.MemoryBytes < previous.Spill.MemoryBytes * (UsageByEventTypeStaysFlat ? 5 : 9) / 10,
+            $"before #330: {previous.Spill}; now: {spill.Spill}");
     }
 
     // The usage breakdown by event type before #330, as UsageAsync sent it (no time range: every event is in it), counted
