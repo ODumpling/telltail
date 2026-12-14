@@ -106,6 +106,13 @@ public sealed class SegmentTests : IDisposable
             ["timestamp", "ingested_at", "id", "level", "message_template", "message", "template_hash", "exception",
              "service", "environment", "trace_id", "span_id", "attributes", "resource", "api_key_id", "error_group", "pattern"],
             await Strings(duck, $"SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{file}')) WHERE NOT starts_with(column_name, '__shred')"));
+
+        // DuckDB can also mark nullable columns REQUIRED when their values are all present in this segment.
+        var required = await Strings(duck, $"SELECT name FROM parquet_schema('{file}') WHERE repetition_type = 'REQUIRED'");
+        string[] notNull = ["timestamp", "ingested_at", "id", "level", "message_template", "message", "template_hash", "attributes", "resource"];
+        Assert.All(notNull, column => Assert.Contains(column, required));
+        Assert.DoesNotContain("service", required);
+
         Assert.Equal(["ZSTD"], await Strings(duck, $"SELECT DISTINCT compression FROM parquet_metadata('{file}')"));
         Assert.Equal(
             ["a|10:00:01", "b|10:00:02", "b|10:00:03", "-|10:00:00"],
