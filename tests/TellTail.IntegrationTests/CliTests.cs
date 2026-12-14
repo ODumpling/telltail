@@ -168,6 +168,24 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task Search_with_relevance_puts_the_best_word_matches_first()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        // Newest last, so time order would put the best match last.
+        Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "-p", $"run={run}"], stdin: "retry retry retry\nretry once\nno match\n")).Code);
+        await SearchAsync(key, run, 3);
+
+        var ranked = await RunAsync(["search", $"run = '{run}' and @Message search 'retry'", "--token", key, "--relevance", "--output", "json"]);
+        Assert.Equal(0, ranked.Code);
+        Assert.Equal(
+            ["retry retry retry", "retry once"],
+            ranked.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonDocument.Parse(l).RootElement.GetProperty("message").GetString()));
+
+        Assert.Equal(ExitCodes.Usage, (await RunAsync(["search", "--token", key, "--relevance", "--limit", "1001"])).Code);
+    }
+
+    [Fact]
     public async Task Ingest_reads_files_detects_formats_and_joins_stack_traces()
     {
         var run = Guid.NewGuid().ToString("N");

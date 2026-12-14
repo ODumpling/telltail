@@ -112,7 +112,7 @@ public static partial class TqlParser
     }
 
     /// <summary>The operators of an ad-hoc filter (<see cref="ParseFilterCondition"/>), as TQL writes them.</summary>
-    public static readonly IReadOnlyList<string> FilterOperators = ["=", "!=", "<", "<=", ">", ">=", "like", "ci_contains", "matches"];
+    public static readonly IReadOnlyList<string> FilterOperators = ["=", "!=", "<", "<=", ">", ">=", "like", "ci_contains", "matches", "search"];
 
     /// <summary>
     /// A dashboard's ad-hoc filter as a condition: <paramref name="property"/> (one property, as TQL writes it:
@@ -164,7 +164,7 @@ public static partial class TqlParser
     /// <summary>
     /// Whether the text is a metric query rather than a filter or a <c>select</c>: it starts with <c>metric</c>, a name and
     /// <c>(</c> (so <c>metric = 1</c> is still a filter on an attribute called metric), the name not
-    /// <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>in</c> (so <c>metric like ('x')</c> is one too).
+    /// <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>search</c>/<c>in</c> (so <c>metric like ('x')</c> is one too).
     /// </summary>
     public static bool IsMetric(string text)
     {
@@ -220,7 +220,7 @@ public static partial class TqlParser
 
     /// <summary>
     /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
-    /// other than <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>in</c> (so <c>select = 1</c> is still a filter on an attribute called select).
+    /// other than <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>search</c>/<c>in</c> (so <c>select = 1</c> is still a filter on an attribute called select).
     /// </summary>
     public static bool IsAggregate(string text)
     {
@@ -228,7 +228,7 @@ public static partial class TqlParser
         try
         {
             var lexer = new TqlLexer(text);
-            // select like 'x' / select ci_contains 'x' / select matches 'x' / select in [...] are filters on an attribute called select.
+            // select like 'x' / select ci_contains 'x' / select matches 'x' / select search 'x' / select in [...] are filters on an attribute called select.
             return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next && !IsOperatorWord(next);
         }
         catch (TqlException)
@@ -241,7 +241,7 @@ public static partial class TqlParser
 
     // Operators written as words: a name before one is a property in a filter, not the start of a query.
     private static bool IsOperatorWord(Token token) =>
-        IsWord(token, "like") || IsWord(token, "ci_contains") || IsWord(token, "matches") || IsWord(token, "in");
+        IsWord(token, "like") || IsWord(token, "ci_contains") || IsWord(token, "matches") || IsWord(token, "search") || IsWord(token, "in");
 
     private static bool IsWord(Token token, string word) =>
         token.Kind == TokenKind.Identifier && token.Text.Equals(word, StringComparison.OrdinalIgnoreCase);
@@ -1577,11 +1577,17 @@ public static partial class TqlParser
 
         // A TqlRegex pattern (extract: extract()'s, see TqlRegex.CompileExtract), its errors pointing at the characters of
         // the string literal in the query.
-        private void CheckRegex(StringLiteral pattern, bool extract = false)
+        private void CheckRegex(StringLiteral pattern, bool extract = false) =>
+            CheckPattern(pattern, () => _ = extract ? TqlRegex.CompileExtract(pattern.Value) : TqlRegex.Compile(pattern.Value));
+
+        private void CheckSearch(StringLiteral text) => CheckPattern(text, () => _ = SearchQuery.Parse(text.Value));
+
+        // Runs check on a pattern or search text, pointing its error at the query text it is about.
+        private void CheckPattern(StringLiteral pattern, Action check)
         {
             try
             {
-                _ = extract ? TqlRegex.CompileExtract(pattern.Value) : TqlRegex.Compile(pattern.Value);
+                check();
             }
             catch (TqlException e)
             {
@@ -2310,7 +2316,7 @@ public static partial class TqlParser
                 "<=" => new Token(TokenKind.LessOrEqual, property.Span),
                 ">" => new Token(TokenKind.Greater, property.Span),
                 ">=" => new Token(TokenKind.GreaterOrEqual, property.Span),
-                "like" or "ci_contains" or "matches" => new Token(TokenKind.Identifier, property.Span, op),
+                "like" or "ci_contains" or "matches" or "search" => new Token(TokenKind.Identifier, property.Span, op),
                 _ => throw new TqlException($"Choose one of {string.Join(", ", FilterOperators)}.", property.Span),
             };
             return BindValues(property, opToken, [value], property.Span, $"The value for {property}");
@@ -2359,6 +2365,7 @@ public static partial class TqlParser
                 {
                     TextMatchOperator.Like => "'/api/%'",
                     TextMatchOperator.Matches => @"'^/api/v\d+/'",
+                    TextMatchOperator.Search => "'card declined'",
                     _ => "'api'",
                 };
                 throw new TqlException($"Put a property before {name} and a quoted string after it, such as Path {name} {example}.", span);
@@ -2377,6 +2384,10 @@ public static partial class TqlParser
             if (op == TextMatchOperator.Matches)
             {
                 CheckRegex(pattern);
+            }
+            else if (op == TextMatchOperator.Search)
+            {
+                CheckSearch(pattern);
             }
 
             return new TextMatch(property, op, pattern, span);
@@ -2552,11 +2563,12 @@ public static partial class TqlParser
             _ => 0,
         };
 
-        // like / ci_contains / matches / in are operators only after an operand, so attributes may still be named Like.
+        // like / ci_contains / matches / search / in are operators only after an operand, so attributes may still be named Like.
         private static TextMatchOperator? TextOperator(Token token) => token.Kind != TokenKind.Identifier ? null
             : token.Text.Equals("like", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Like
             : token.Text.Equals("ci_contains", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.CiContains
             : token.Text.Equals("matches", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Matches
+            : token.Text.Equals("search", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Search
             : null;
 
         // A string on its own is a message search.

@@ -122,9 +122,10 @@ public sealed record Comparison(Property Property, ComparisonOperator Operator, 
 }
 
 /// <summary>
-/// <c>property like 'pattern'</c>, <c>property ci_contains 'text'</c> or <c>property matches 'regex'</c>: text
-/// matching on a text built-in or a string attribute (false for a missing or non-string value, like
-/// <see cref="Comparison"/>). Bare quoted text (<c>'timeout'</c>) is parsed as <c>@Message ci_contains 'timeout'</c>.
+/// <c>property like 'pattern'</c>, <c>property ci_contains 'text'</c>, <c>property matches 'regex'</c> or
+/// <c>property search 'words'</c>: text matching on a text built-in or a string attribute (false for a missing or
+/// non-string value, like <see cref="Comparison"/>). Bare quoted text (<c>'timeout'</c>) is parsed as
+/// <c>@Message ci_contains 'timeout'</c>.
 /// </summary>
 /// <remarks>
 /// <c>like</c> is case-sensitive and matches the whole value; in its pattern <c>%</c> matches any run of
@@ -132,6 +133,8 @@ public sealed record Comparison(Property Property, ComparisonOperator Operator, 
 /// <c>ci_contains</c> is a case-insensitive substring match with no wildcards.
 /// <c>matches</c> is true when the regular expression matches anywhere in the value (anchor it with <c>^</c> and
 /// <c>$</c>); the parser only accepts patterns <see cref="TqlRegex"/> supports.
+/// <c>search</c> is a word search: every term of its text (words, phrases, prefixes, fuzzy words) matches whole words
+/// of the value, ignoring case; the parser only accepts text <see cref="SearchQuery.Parse"/> does.
 /// </remarks>
 public sealed record TextMatch(Property Property, TextMatchOperator Operator, StringLiteral Pattern, TextSpan Span) : Predicate(Span)
 {
@@ -180,6 +183,7 @@ public enum TextMatchOperator
     Like,
     CiContains,
     Matches,
+    Search,
 }
 
 public static class TextMatchOperatorExtensions
@@ -190,6 +194,7 @@ public static class TextMatchOperatorExtensions
         TextMatchOperator.Like => "like",
         TextMatchOperator.CiContains => "ci_contains",
         TextMatchOperator.Matches => "matches",
+        TextMatchOperator.Search => "search",
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 }
@@ -430,7 +435,7 @@ public static class BuiltInExtensions
     /// <summary>Position of a canonical level name in <see cref="LevelsBySeverity"/> (Verbose = 0); -1 for any other value.</summary>
     public static int Severity(string level) => Array.IndexOf(Levels, level);
 
-    /// <summary>Whether the built-in holds text, so <c>like</c>, <c>ci_contains</c> and <c>matches</c> apply to it.</summary>
+    /// <summary>Whether the built-in holds text, so <c>like</c>, <c>ci_contains</c>, <c>matches</c> and <c>search</c> apply to it.</summary>
     public static bool IsText(this BuiltIn field) => field is not (BuiltIn.Timestamp or BuiltIn.EventType or BuiltIn.Id or BuiltIn.Duration);
 
     /// <summary>

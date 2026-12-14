@@ -22,6 +22,7 @@ import {
   eventsInfiniteQuery,
   ExportError,
   exportEvents,
+  hasWordSearch,
   InvalidFilterError,
   isAggregateQuery,
   patternsQuery,
@@ -49,7 +50,7 @@ const eventExportOptions: ExportOption<EventExportFormat>[] = [
 ]
 
 export function EventsPage() {
-  const { filter = '', signals: signalsParam, event: openId, view, range: preset, from, to, signalsInFilter } = useSearch({ from: '/events/' })
+  const { filter = '', signals: signalsParam, event: openId, view, range: preset, from, to, signalsInFilter, order } = useSearch({ from: '/events/' })
   const range = useMemo<TimeRange>(
     () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
@@ -83,7 +84,10 @@ export function EventsPage() {
   const aggregate = isAggregateQuery(filter)
   // The log patterns of the matching events instead of the events (not for an aggregate query).
   const patterns = view === 'patterns' && !aggregate
-  const query = eventsInfiniteQuery({ filter, range, signals })
+  // Best matches first, for a filter with a word search (`search '...'`): one ranked page instead of newest first.
+  const wordSearch = !aggregate && !patterns && hasWordSearch(filter)
+  const relevance = wordSearch && order === 'relevance'
+  const query = eventsInfiniteQuery({ filter, range, signals, relevance })
   const { data, error, isPending, isError, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
     useInfiniteQuery({ ...query, enabled: !aggregate && !patterns && signalsReady })
   const selectQuery = aggregateQuery({ query: filter, range, signals })
@@ -95,7 +99,7 @@ export function EventsPage() {
   const filterError = activeError instanceof InvalidFilterError ? activeError : null
   // Live mode streams new events matching the filter on top of the history, so it needs a valid filter and a range
   // that runs to now. Changing the filter starts a new stream.
-  const liveBlocked = aggregate ? 'aggregate' : patterns ? 'patterns' : filterError ? 'invalid' : to ? 'range' : null
+  const liveBlocked = aggregate ? 'aggregate' : patterns ? 'patterns' : relevance ? 'relevance' : filterError ? 'invalid' : to ? 'range' : null
   const liveFilter = filter.trim()
   const [paused, setPaused] = useState(false)
   const live = liveWanted && !liveBlocked && signalsReady
@@ -204,6 +208,11 @@ export function EventsPage() {
 
   const openEvent = (id: string | undefined) => void navigate({ search: (prev) => ({ ...prev, event: id }) })
 
+  const showOrder = (next: 'time' | 'relevance') => {
+    if (next === 'relevance') setLiveWanted(false)
+    void navigate({ search: (prev) => ({ ...prev, order: next === 'relevance' ? 'relevance' : undefined }) })
+  }
+
   const showView = (next: 'events' | 'patterns') =>
     void navigate({ search: (prev) => ({ ...prev, view: next === 'patterns' ? 'patterns' : undefined, event: undefined }) })
 
@@ -238,13 +247,20 @@ export function EventsPage() {
               ? 'Aggregate query results.'
               : patterns
                 ? `Log patterns of the ${narrowed ? 'matching ' : ''}events, the most events first.`
-                : narrowed
-                ? 'Matching events, newest first.'
-                : 'Structured log events, newest first.'}
+                : relevance
+                  ? 'Matching events, best matches of the word search first.'
+                  : narrowed
+                    ? 'Matching events, newest first.'
+                    : 'Structured log events, newest first.'}
             {!aggregate && !patterns && !live && data && events.length > 0 && (
               <span className="tabular-nums">
                 {' '}
                 {events.length.toLocaleString()} loaded{hasNextPage ? ', scroll for more.' : '.'}
+                {relevance && data.pages[0].truncated && (
+                  <>
+                    {' '}Ranked among the newest {(data.pages[0].ranked ?? 0).toLocaleString()} matches; narrow the time range to reach older ones.
+                  </>
+                )}
               </span>
             )}
           </p>
@@ -287,6 +303,29 @@ export function EventsPage() {
               </Button>
             </div>
           )}
+          {wordSearch && (
+            <div role="group" aria-label="Order" className="flex">
+              <Button
+                variant={relevance ? 'outline' : 'secondary'}
+                size="sm"
+                className="rounded-r-none"
+                aria-pressed={!relevance}
+                onClick={() => showOrder('time')}
+              >
+                Newest
+              </Button>
+              <Button
+                variant={relevance ? 'secondary' : 'outline'}
+                size="sm"
+                className="-ml-px rounded-l-none"
+                aria-pressed={relevance}
+                title="Rank the matching events by how well they match the word search: more occurrences, in shorter text, first"
+                onClick={() => showOrder('relevance')}
+              >
+                Relevance
+              </Button>
+            </div>
+          )}
           <TimeRangePicker value={range} onChange={applyRange} />
           {!aggregate && !patterns && (
             <Button
@@ -297,11 +336,13 @@ export function EventsPage() {
               title={
                 liveBlocked === 'invalid'
                   ? 'Fix the filter to use live mode.'
-                  : liveBlocked === 'range'
-                    ? 'Live mode needs a time range that runs to now.'
-                    : liveFilter
-                      ? 'Show new matching events as they arrive'
-                      : 'Show new events as they arrive'
+                  : liveBlocked === 'relevance'
+                    ? 'Live mode shows the newest events: order by Newest to use it.'
+                    : liveBlocked === 'range'
+                      ? 'Live mode needs a time range that runs to now.'
+                      : liveFilter
+                        ? 'Show new matching events as they arrive'
+                        : 'Show new events as they arrive'
               }
               onClick={() => {
                 setLiveWanted(!live)

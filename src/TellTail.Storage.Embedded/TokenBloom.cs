@@ -128,13 +128,21 @@ internal sealed class TokenBloom
 
     /// <summary>
     /// <c>false</c> only when no event the filter matches can be in the segment, judged by its <c>@Message ci_contains</c>
-    /// terms; <paramref name="lowered"/> maps each term to its DuckDB lower-case.
+    /// terms and the words of its <c>@Message search</c> terms; <paramref name="lowered"/> maps each <c>ci_contains</c>
+    /// term to its DuckDB lower-case, <paramref name="words"/> each (not fuzzy) search term's text to its words as DuckDB
+    /// makes them (<see cref="TellTail.Query.Sql.ISqlDialect.SearchWords"/>).
     /// </summary>
-    public bool MayMatch(Predicate filter, IReadOnlyDictionary<string, string> lowered) => filter switch
+    /// <remarks>
+    /// A value a search term matches has each of the term's words in its words (the last perhaps as the start of one),
+    /// which are its lower-case with separators made spaces: so each word is in its lower-case too. A fuzzy term says
+    /// nothing: its words may differ.
+    /// </remarks>
+    public bool MayMatch(Predicate filter, IReadOnlyDictionary<string, string> lowered, IReadOnlyDictionary<string, string[]> words) => filter switch
     {
-        AndPredicate and => MayMatch(and.Left, lowered) && MayMatch(and.Right, lowered),
-        OrPredicate or => MayMatch(or.Left, lowered) || MayMatch(or.Right, lowered),
+        AndPredicate and => MayMatch(and.Left, lowered, words) && MayMatch(and.Right, lowered, words),
+        OrPredicate or => MayMatch(or.Left, lowered, words) || MayMatch(or.Right, lowered, words),
         TextMatch m when IsMessageSearch(m) => MayContain(lowered[m.Pattern.Value]),
+        TextMatch m when IsMessageWordSearch(m) => SearchQuery.Parse(m.Pattern.Value).All(t => t.Fuzzy || words[t.Text].All(MayContain)),
 
         // `not`, other properties, like, comparisons: the filter says nothing about the grams.
         _ => true,
@@ -146,6 +154,15 @@ internal sealed class TokenBloom
         AndPredicate and => Terms(and.Left).Concat(Terms(and.Right)),
         OrPredicate or => Terms(or.Left).Concat(Terms(or.Right)),
         TextMatch m when IsMessageSearch(m) => [m.Pattern.Value],
+        _ => [],
+    };
+
+    /// <summary>The text of the <c>@Message search</c> terms of <paramref name="filter"/> outside any <c>not</c>, but fuzzy ones.</summary>
+    public static IEnumerable<string> SearchTerms(Predicate filter) => filter switch
+    {
+        AndPredicate and => SearchTerms(and.Left).Concat(SearchTerms(and.Right)),
+        OrPredicate or => SearchTerms(or.Left).Concat(SearchTerms(or.Right)),
+        TextMatch m when IsMessageWordSearch(m) => SearchQuery.Parse(m.Pattern.Value).Where(t => !t.Fuzzy).Select(t => t.Text),
         _ => [],
     };
 
@@ -210,6 +227,9 @@ internal sealed class TokenBloom
 
     private static bool IsMessageSearch(TextMatch m) =>
         m is { Operator: TextMatchOperator.CiContains, Property: BuiltInProperty { Field: BuiltIn.Message } };
+
+    private static bool IsMessageWordSearch(TextMatch m) =>
+        m is { Operator: TextMatchOperator.Search, Property: BuiltInProperty { Field: BuiltIn.Message } };
 
     private void Add(ulong hash)
     {

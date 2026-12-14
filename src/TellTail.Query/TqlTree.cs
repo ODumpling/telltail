@@ -6,8 +6,9 @@ public static class TqlTree
     /// <summary>
     /// How many nodes <paramref name="node"/> (a filter, an expression or an aggregate query) is made of as it runs: each
     /// property, value, comparison, <c>and</c>, <c>or</c>, <c>not</c>, operator, function call, <c>if</c>, aggregate,
-    /// group key and order key counts one, an attribute path one per key, and a computed field its definition's nodes at
-    /// each use, as the SQL writes the definition out there. A store-independent measure of how much SQL the node becomes:
+    /// group key and order key counts one, an attribute path one per key, a word search (<c>search</c>) as well
+    /// <see cref="SearchTermSize"/> per term (each term is SQL of its own), and a computed field its definition's nodes
+    /// at each use, as the SQL writes the definition out there. A store-independent measure of how much SQL the node becomes:
     /// at most a few hundred bytes per node on any store.
     /// </summary>
     public static int Size(this TqlNode node)
@@ -23,6 +24,7 @@ public static class TqlTree
                 // ClickHouse passes each key of a path read as an exact integer to JSONType as an argument of its own.
                 AttributeProperty a => Math.Max(1, a.Path.Count),
                 ElementProperty e => 1 + e.Path.Count,
+                TextMatch { Operator: TextMatchOperator.Search } m => 1 + (SearchTermSize * SearchQuery.Parse(m.Pattern.Value).Count),
                 _ => 1,
             };
             foreach (var child in Children(next))
@@ -111,6 +113,9 @@ public static class TqlTree
         ExpressionGroup g => [g.Expression],
         _ => [],
     };
+
+    /// <summary>What each term of a word search adds to <see cref="Size"/>.</summary>
+    public const int SearchTermSize = 2;
 
     private static IEnumerable<TqlNode> Optional(TqlNode? node) => node is null ? [] : [node];
 }

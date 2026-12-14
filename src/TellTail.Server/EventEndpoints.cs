@@ -215,10 +215,32 @@ public static class EventEndpoints
     /// group, AND across groups; <see cref="SignalFilter.Combine"/>), ANDed with
     /// <c>filter</c>; unknown ids are ignored. <c>Query:*</c> limits apply (<see cref="QueryLimits"/>).
     /// </summary>
+    /// <summary>
+    /// Most events a search ordered by relevance ranks: the newest that match (and that <c>Query:MaxRows</c> allows).
+    /// </summary>
+    public const int RelevanceCandidates = 10_000;
+
     private static async Task<IResult> Search(
-        IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after, string? signals,
+        IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after, string? signals, string? order,
         SignalService signalService, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
+        var byRelevance = order?.ToLowerInvariant() switch
+        {
+            null or "time" => false,
+            "relevance" => true,
+            _ => (bool?)null,
+        };
+        if (byRelevance is null)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["order"] = ["Use time or relevance."] });
+        }
+
+        if (byRelevance == true && after is not null)
+        {
+            return TypedResults.ValidationProblem(
+                new Dictionary<string, string[]> { ["after"] = ["Events ordered by relevance come in one page; leave out after."] });
+        }
+
         EventCursor? cursor = null;
         if (after is not null && !EventCursor.TryParse(after, out cursor))
         {
@@ -241,9 +263,57 @@ public static class EventEndpoints
             Filter = combined,
             Now = time.GetUtcNow(),
         };
+        if (byRelevance == true)
+        {
+            return TypedResults.Ok(await RankAsync(query, search, limits.Value, cancellationToken));
+        }
+
         var events = await query.SearchAsync(search, cancellationToken);
         var next = events.Count == search.Limit ? EventCursor.From(events[^1]).ToString() : null;
         return TypedResults.Ok(new EventPage(events, next));
+    }
+
+    /// <summary>
+    /// The page of <paramref name="search"/> ordered by relevance (<see cref="EventPredicate.CompileRelevance"/>): the
+    /// newest <see cref="RelevanceCandidates"/> matching events (fewer past <c>Query:MaxRows</c>), read a page at a time,
+    /// ranked best first (newest first among equals), then the first <c>limit</c>. No next page.
+    /// </summary>
+    private static async Task<EventPage> RankAsync(IEventQuery query, EventSearch search, QueryLimitOptions limits, CancellationToken cancellationToken)
+    {
+        var take = search.Limit;
+        // One past the cap, to tell a cut-off ranking from one that holds every match.
+        var cap = limits.CapRows(RelevanceCandidates);
+        var remaining = cap + 1;
+        var candidates = new List<LogEvent>();
+        var page = search with { Limit = Math.Min(remaining, EventSearch.MaxLimit) };
+        while (remaining > 0)
+        {
+            var events = await query.SearchAsync(page, cancellationToken);
+            candidates.AddRange(events);
+            remaining -= events.Count;
+            if (events.Count < page.Limit || remaining <= 0)
+            {
+                break;
+            }
+
+            page = page with { Limit = Math.Min(remaining, EventSearch.MaxLimit), After = EventCursor.From(events[^1]) };
+        }
+
+        var more = candidates.Count > cap;
+        if (more)
+        {
+            candidates.RemoveRange(cap, candidates.Count - cap);
+        }
+
+        IReadOnlyList<LogEvent> ranked = candidates;
+        if (search.Filter is { } filter && candidates.Count > 1)
+        {
+            var mapping = EventPredicate.ChangesCase(filter) ? await query.CaseMappingAsync(cancellationToken) : null;
+            var scores = EventPredicate.CompileRelevance(filter, mapping)(candidates);
+            ranked = [.. candidates.Select((e, i) => (Event: e, Score: scores[i])).OrderByDescending(c => c.Score).Select(c => c.Event)];
+        }
+
+        return new EventPage([.. ranked.Take(take)], null) { Ranked = candidates.Count, Truncated = more ? true : null };
     }
 
     /// <summary>Export output is flushed once this much is buffered, so large events don't pile up in memory.</summary>
@@ -660,5 +730,16 @@ public static class EventEndpoints
     public sealed record EventContext(LogEvent Event, EventPage? Older, EventPage? Newer, DateTimeOffset From, DateTimeOffset To);
 
     /// <summary>A page of events; <c>Next</c> is the cursor for the following page, null when this one wasn't full.</summary>
-    public sealed record EventPage(IReadOnlyList<LogEvent> Events, string? Next);
+    /// <summary>
+    /// A page of events, and the cursor of the next (null on the last). Ordered by relevance: how many events were ranked
+    /// (<see cref="Ranked"/>), and <see cref="Truncated"/> when ranking stopped at its cap, so more events may match.
+    /// </summary>
+    public sealed record EventPage(IReadOnlyList<LogEvent> Events, string? Next)
+    {
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public int? Ranked { get; init; }
+
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public bool? Truncated { get; init; }
+    }
 }

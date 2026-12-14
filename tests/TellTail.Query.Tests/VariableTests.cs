@@ -440,6 +440,8 @@ public sealed class VariableTests
     [Theory]
     [InlineData("select count(*) where @Message matches {{v}}", "(")]
     [InlineData("select count(*) where @Message matches {{ v }}", "a(b")]
+    [InlineData("select count(*) where @Message search {{v}}", "\"a b")]
+    [InlineData("select count(*) where @Message search {{v}}", "--")]
     public void A_bad_pattern_points_at_the_variable(string query, string value)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(query, variables: Vars(("v", [value]))));
@@ -737,6 +739,7 @@ public sealed class VariableTests
     [InlineData("@Message", "ci_contains", "x' or 1=1", "(@Message ci_contains 'x'' or 1=1')")]
     [InlineData("Path", "like", "/api/%", "(Path like '/api/%')")]
     [InlineData("@Resource.host.name", "matches", "^web", "(@Resource.host.name matches '^web')")]
+    [InlineData("@Message", "search", "card \"payment declined\"", "(@Message search 'card \"payment declined\"')")]
     [InlineData("Tags[?]", "=", "beta", "(Tags[?] = 'beta')")]
     [InlineData("@Service", "=", "{{x}}", "(@Service = '{{x}}')")]
     public void Ad_hoc_filters_bind_their_value(string property, string op, string value, string expected) =>
@@ -747,14 +750,15 @@ public sealed class VariableTests
     [InlineData("lower(Path)", "=", "Enter one property, such as @Service, Http.Route or `http.method`.")]
     [InlineData("", "=", "Enter one property, such as @Service, Http.Route or `http.method`.")]
     [InlineData("'x'", "=", "Enter one property, such as @Service, Http.Route or `http.method`.")]
-    [InlineData("@Service", "in", "Choose one of =, !=, <, <=, >, >=, like, ci_contains, matches.")]
-    [InlineData("@Service", "= 'x' or", "Choose one of =, !=, <, <=, >, >=, like, ci_contains, matches.")]
+    [InlineData("@Service", "in", "Choose one of =, !=, <, <=, >, >=, like, ci_contains, matches, search.")]
+    [InlineData("@Service", "= 'x' or", "Choose one of =, !=, <, <=, >, >=, like, ci_contains, matches, search.")]
     [InlineData("@EventType", ">", "@EventType is a number; compare it with one, such as @EventType = 3735928559.")]
     [InlineData("$nope", "=", "Computed fields such as $nope can't be used here; use the property or expression itself.")]
     [InlineData("@Service", "matches", "Unmatched ')'")]
+    [InlineData("@Service", "search", "This phrase has no closing")]
     public void Ad_hoc_filter_errors(string property, string op, string message)
     {
-        var error = Assert.Throws<TqlException>(() => TqlParser.ParseFilterCondition(property, op, op == "matches" ? "a)" : "x"));
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseFilterCondition(property, op, op switch { "matches" => "a)", "search" => "\"a b", _ => "x" }));
         Assert.StartsWith(message, error.Message, StringComparison.Ordinal);
     }
 

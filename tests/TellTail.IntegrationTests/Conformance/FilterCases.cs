@@ -631,6 +631,107 @@ public static class FilterCases
         "@Message ci_contains 'garay'",
     };
 
+    /// <summary>Messages and attributes for word search (<c>search</c>): words split at punctuation, symbols and spaces.</summary>
+    public static readonly LogEvent[] SearchEvents =
+    [
+        Event("40000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "Card declined for order 42", 1,
+            """{"Path":"/api/orders/42","note":"Payment-Service timeout","n":42,"tags":["card declined","x"]}""",
+            resource: new() { ["host.name"] = "web-1" }),
+        Event("40000000-0000-0000-0000-000000000002", T0.AddSeconds(1), LogLevels.Error, "card-declined!", 2, """{"note":7}""",
+            exception: "System.Net.Sockets.SocketException: refused"),
+        Event("40000000-0000-0000-0000-000000000003", T0.AddSeconds(2), LogLevels.Warning, "The payment service timed out", 3, "{}"),
+        Event("40000000-0000-0000-0000-000000000004", T0.AddSeconds(3), LogLevels.Information, "Retrying payment (attempt 2)", 4, "{}"),
+        Event("40000000-0000-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Information, "Timeout waiting for user_id=7", 5, "{}"),
+        Event("40000000-0000-0000-0000-000000000006", T0.AddSeconds(5), LogLevels.Information, "carddeclined", 6, "{}"),
+        Event("40000000-0000-0000-0000-000000000007", T0.AddSeconds(6), LogLevels.Information, "Café résumé ÉTÉ İstanbul", 7, "{}"),
+        Event("40000000-0000-0000-0000-000000000008", T0.AddSeconds(7), LogLevels.Information, "declined card card", 8, "{}"),
+        Event("40000000-0000-0000-0000-000000000009", T0.AddSeconds(8), LogLevels.Debug, "", 9, "{}"),
+        Event("40000000-0000-0000-0000-00000000000a", T0.AddSeconds(9), LogLevels.Information, "ΟΔΟΣ Straße KELVIN K", 10, "{}"),
+        Event("40000000-0000-0000-0000-00000000000b", T0.AddSeconds(10), LogLevels.Information, "Ünïcödé\tword—dash 😀emoji 日本語", 11, "{}"),
+        Event("40000000-0000-0000-0000-00000000000c", T0.AddSeconds(11), LogLevels.Information, "résumé done", 12, "{}"),
+    ];
+
+    private static readonly string[] AllWords = ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10", "w11", "w12"];
+
+    /// <summary>
+    /// Word search over <see cref="SearchEvents"/>: the labels (w1 = the first event, ...) of the matches. Every store and
+    /// live tail split words and lower-case them alike.
+    /// </summary>
+    public static TheoryData<string, string[]> Search => new()
+    {
+        // Words: whole words, any case; punctuation splits words, so a term with it is a phrase.
+        { "@Message search 'card'", ["w1", "w2", "w8"] },
+        { "@Message search 'card declined'", ["w1", "w2", "w8"] },
+        { "@Message search 'DECLINED card'", ["w1", "w2", "w8"] },
+        { "@Message search '42 card'", ["w1"] },
+        { "@Message search 'decline'", [] },
+        { "@Message search 'user_id'", ["w5"] },
+        { "@Message search 'user'", [] },
+        { "@Message search '7'", ["w5"] },
+        { "@Message search 'attempt 2'", ["w4"] },
+
+        // Phrases: words one after another.
+        { "@Message search '\"card declined\"'", ["w1", "w2"] },
+        { "@Message search 'card-declined'", ["w1", "w2"] },
+        { "@Message search 'card.declined'", ["w1", "w2"] },
+        { "@Message search '\"declined card card\"'", ["w8"] },
+        { "@Message search '\"card card\" declined'", ["w8"] },
+        { "@Message search '\"payment timed\"'", [] },
+
+        // Prefixes.
+        { "@Message search 'retr*'", ["w4"] },
+        { "@Message search '\"card decl*\"'", ["w1", "w2"] },
+        { "@Message search 'card*'", ["w1", "w2", "w6", "w8"] },
+
+        // Fuzzy words: edits in characters (é is one).
+        { "@Message search 'timout~'", ["w5"] },
+        { "@Message search 'paymant~1'", ["w3", "w4"] },
+        { "@Message search 'paymnt~1 servce~1'", ["w3"] },
+        { "@Message search 'cafe~1'", ["w7"] },
+        { "@Message search 'ete~1'", [] },
+        { "@Message search 'carddeclined~2 card'", [] },
+        { "@Message search 'carddeclines~1'", ["w6"] },
+        { "@Message search 'ab~0'", [] },
+
+        // Lower-casing as ci_contains: İ → i, Kelvin sign → k, final Σ stays σ, ß stays ß.
+        { "@Message search 'istanbul'", ["w7"] },
+        { "@Message search 'été café'", ["w7"] },
+        { "@Message search 'ete'", [] },
+        { "@Message search 'οδοσ'", ["w10"] },
+        { "@Message search 'οδος'", [] },
+        { "@Message search 'kelvin k'", ["w10"] },
+        { "@Message search 'STRASSE'", [] },
+        { "@Message search 'straße'", ["w10"] },
+
+        // Unicode: letters, marks and digits are words; dashes, emoji and tabs separate them.
+        { "@Message search 'ünïcödé word'", ["w11"] },
+        { "@Message search 'dash'", ["w11"] },
+        { "@Message search 'emoji'", ["w11"] },
+        { "@Message search '日本語'", ["w11"] },
+        { "@Message search 'résumé'", ["w12"] },
+        { "@Message search 'resume'", [] },
+
+        // not, and, or; missing and non-text values never match.
+        { "not @Message search 'card'", ["w3", "w4", "w5", "w6", "w7", "w9", "w10", "w11", "w12"] },
+        { "@Message search 'card' and not @Message search '\"card declined\"'", ["w8"] },
+        { "@Message search 'card' or @Message search 'retr*'", ["w1", "w2", "w4", "w8"] },
+        { "@Message search 'x' or not @Message search 'x'", AllWords },
+
+        // Other properties.
+        { "@Exception search 'socketexception refused'", ["w2"] },
+        { "note search 'payment service'", ["w1"] },
+        { "note search '\"service timeout\" pay*'", ["w1"] },
+        { "note search '7'", [] },
+        { "n search '42'", [] },
+        { "Path search 'orders 42'", ["w1"] },
+        { "missing search 'x'", [] },
+        { "not missing search 'x'", AllWords },
+        { "tags[?] search 'declined'", ["w1"] },
+        { "tags[*] search 'declined'", [] },
+        { "@Resource.host.name search 'web 1'", ["w1"] },
+        { "@Service search 'x'", [] },
+    };
+
     public static readonly LogEvent[] RegexEvents =
     [
         Event("20000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "GET /api/v2/orders/42 200", 1,

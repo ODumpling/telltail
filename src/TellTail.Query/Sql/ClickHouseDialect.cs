@@ -65,7 +65,8 @@ public sealed class ClickHouseDialect : ISqlDialect
     /// <summary>
     /// At least <see cref="UrlLength"/> of the parameters <paramref name="node"/> (a filter or an aggregate query) binds as
     /// translated, without translating it: a walk of its nodes, each counted the most it can bind (a text character 12, a
-    /// number 42, a time 56, an id 52, a property path by its keys, a regular expression's prefix 60, and 20 for any node
+    /// number 42, a time 56, an id 52, a property path by its keys, a regular expression's prefix 60, a word search's
+    /// terms by their names (their text and pieces are at most the search text again), and 20 for any node
     /// besides). Cheap where translating
     /// is not (a filter at the term cap: tens of milliseconds and hundreds of MB on ClickHouse), and usually well under
     /// any cap: a translation is then needed only past it.
@@ -83,6 +84,9 @@ public sealed class ClickHouseDialect : ISqlDialect
                 // As a value or a LIKE pattern; a regular expression's prefix counted where one is built.
                 StringLiteral s => Named + Characters(s.Value, TextCharacter),
                 TextMatch { Operator: TextMatchOperator.Matches } or FunctionCall { Function: TqlFunction.Extract } => PatternLength,
+                // Each term is bound on its own, and its ASCII piece too: the terms' text is at most the search text (counted
+                // as a string literal), the pieces at most a character each of it.
+                TextMatch { Operator: TextMatchOperator.Search } m => (SearchQuery.Parse(m.Pattern.Value).Count * 2 * Named) + m.Pattern.Value.Length,
                 NumberLiteral n => Named + 26 + (n.IsBeyondDouble ? Named + 40 : 0),
                 BooleanLiteral => Named + 5,
                 UuidLiteral => Named + 36,
@@ -224,6 +228,33 @@ public sealed class ClickHouseDialect : ISqlDialect
     public SqlFragment Like(SqlFragment expression, string pattern) => $"{expression} LIKE {pattern}";
 
     public SqlFragment ContainsIgnoreCase(SqlFragment expression, string text) => $"position({Lower(expression)}, {Lower(text)}) > 0";
+
+    // A ClickHouse string literal: its backslashes doubled.
+    private static readonly string Separators = "'" + SearchQuery.Separators.Replace("\\", "\\\\", StringComparison.Ordinal) + "'";
+
+    public SqlFragment SearchWords(SqlFragment text) => $"replaceRegexpAll({Lower(text)}, {Separators}, ' ')";
+
+    // The term's words as SearchWords writes them, without a space first or last ('' when it has none).
+    private static string TermWords(string term) => $"trimBoth(replaceRegexpAll({Lower(term)}, {Separators}, ' '))";
+
+    // concat of a NULL is NULL, so a term without words matches nothing.
+    public SqlFragment SearchPhrase(string words, string term, bool prefix) =>
+        $"position(concat(' ', {words}, ' '), concat(' ', nullIf({TermWords(term)}, ''){(prefix ? "" : ", ' '")})) > 0";
+
+    // As DuckDbDialect's (each word written as ASCII, a byte per code point, for editDistance, which counts bytes;
+    // editDistanceUTF8 is from ClickHouse 24.6). extractAll(x, '.') takes each code point (ClickHouse's . also matches
+    // \n, which words never hold). A NULL value has no words; lengths are signed before they are subtracted.
+    public SqlFragment SearchFuzzy(string words, string term, int distance, string name)
+    {
+        var w = name + "w";
+        return Let(TermWords(term), name + "t", t =>
+            $"({t} != '' AND arrayExists({w} -> {w} != '' AND abs(toInt64(lengthUTF8({w})) - toInt64(lengthUTF8({t}))) <= {distance} "
+            + $"AND editDistance({Positions(w, t, name + "c")}, {Positions(t, t, name + "d")}) <= {distance}, splitByChar(' ', ifNull({words}, ''))))");
+    }
+
+    // The ASCII form of word: each code point as char(64 + its first position in term), 64 ('@') when it isn't there.
+    private static string Positions(string word, string term, string c) =>
+        $"arrayStringConcat(arrayMap({c} -> char(64 + indexOf(extractAll({term}, '.'), {c})), extractAll({word}, '.')))";
 
     // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on). Its
     // required-substring analysis (the match prefilter and the message skip index) misreads some patterns ([^]a]a,

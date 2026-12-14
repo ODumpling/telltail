@@ -85,6 +85,29 @@ public interface ISqlDialect
     SqlFragment ContainsIgnoreCase(SqlFragment expression, string text);
 
     /// <summary>
+    /// SQL expression: the words of text <paramref name="text"/> for a word search (<see cref="SearchQuery"/>): lower-cased
+    /// as <see cref="ContainsIgnoreCase"/> lower-cases it, with each run of <see cref="SearchQuery.Separators"/> replaced
+    /// by one space, as <see cref="SearchQuery.Words"/> writes it. NULL when the text is.
+    /// </summary>
+    SqlFragment SearchWords(SqlFragment text);
+
+    /// <summary>
+    /// SQL condition: <paramref name="words"/> (a <see cref="SearchWords"/> value, as a name) holds the words of the term
+    /// bound at <paramref name="term"/> (text, made words the same way) one after another, each a whole word, or with
+    /// <paramref name="prefix"/> the last one only the start of one. NULL or false when the term has no word.
+    /// </summary>
+    SqlFragment SearchPhrase(string words, string term, bool prefix);
+
+    /// <summary>
+    /// SQL condition: <paramref name="words"/> (a <see cref="SearchWords"/> value, as a name; NULL counts as no words)
+    /// holds a word at most <paramref name="distance"/> (1 or 2, ours) edits from the term bound at
+    /// <paramref name="term"/> (one word of up to <see cref="SearchQuery.MaxFuzzyLength"/> characters, made a word the same
+    /// way): the Levenshtein distance in code points. False when the term has no word. Names it binds start with
+    /// <paramref name="name"/>, which no other call around it uses.
+    /// </summary>
+    SqlFragment SearchFuzzy(string words, string term, int distance, string name);
+
+    /// <summary>
     /// The value to bind for a TQL <c>matches</c> pattern (RE2 syntax already checked by <see cref="TqlRegex"/>), set up
     /// so the backend reads it with RE2's defaults: <c>.</c> doesn't match <c>\n</c>, <c>^</c>/<c>$</c> only at the ends.
     /// </summary>

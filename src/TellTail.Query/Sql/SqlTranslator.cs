@@ -825,6 +825,12 @@ public static partial class SqlTranslator
                 _ => throw Unsupported(m.Property),
             };
 
+            if (m.Operator == TextMatchOperator.Search)
+            {
+                // NULL for a missing value (or, on ClickHouse, a term the store finds no word in): never under not.
+                return $"coalesce({Search(expression, m.Pattern.Value)}, false)";
+            }
+
             var condition = m.Operator switch
             {
                 TextMatchOperator.Like => dialect.Like(expression, Bind(dialect.LikePattern(m.Pattern.Value), SqlType.String)),
@@ -833,6 +839,30 @@ public static partial class SqlTranslator
             };
             return nullable ? (SqlFragment)$"coalesce({condition}, false)" : $"({condition})";
         }
+
+        // A word search of text expression (read once): every term holds in its words (SearchWords, made once). Each
+        // term's ASCII piece (SearchTerm.Piece) is tested first, a substring test far cheaper than making the words, so
+        // only values that have them all are split (CASE evaluates its THEN for those rows only, on both stores).
+        private SqlFragment Search(SqlFragment expression, string text)
+        {
+            var terms = SearchQuery.Parse(text);
+            return Let(expression, value =>
+            {
+                var matched = Let(dialect.SearchWords(value), words => All(terms.Select(t => t.Fuzzy
+                    ? dialect.SearchFuzzy(words, Bind(t.Text, SqlType.String), t.Distance, NextName())
+                    : dialect.SearchPhrase(words, Bind(t.Text, SqlType.String), t.Prefix)).ToList()));
+                var pieces = terms.Select(t => t.Piece).OfType<string>().Distinct(StringComparer.Ordinal)
+                    .Select(p => dialect.ContainsIgnoreCase(value, Bind(p, SqlType.String))).ToList();
+                return pieces.Count == 0 ? matched : $"CASE WHEN {All(pieces)} THEN {matched} ELSE false END";
+            });
+        }
+
+        private static SqlFragment All(List<SqlFragment> terms) => terms.Count switch
+        {
+            0 => "true",
+            1 => terms[0],
+            _ => (SqlFragment)$"({SqlFragment.Join(" AND ", terms)})",
+        };
 
         // Severity rank of the level column; NULL for a level outside LevelsBySeverity. Names are ours, not query text.
         private static string LevelRank()

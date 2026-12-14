@@ -49,6 +49,33 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public SqlFragment ContainsIgnoreCase(SqlFragment expression, string text) => $"contains(lower({expression}), lower({text}))";
 
+    // Backslashes are plain characters in DuckDB's string literals.
+    private const string Separators = "'" + SearchQuery.Separators + "'";
+
+    public SqlFragment SearchWords(SqlFragment text) => $"regexp_replace(lower({text}), {Separators}, ' ', 'g')";
+
+    // The term's words as SearchWords writes them, without a space first or last; NULL when it has none.
+    private static string TermWords(string term) => $"nullif(trim(regexp_replace(lower({term}), {Separators}, ' ', 'g')), '')";
+
+    public SqlFragment SearchPhrase(string words, string term, bool prefix) =>
+        $"contains(' ' || {words} || ' ', ' ' || {TermWords(term)}{(prefix ? "" : " || ' '")})";
+
+    // levenshtein counts bytes, so each word is first written as ASCII, a character per code point: a character of the
+    // term as its first position in the term (from 'A'), any other as '@'. That keeps every distance (only whether two
+    // code points are equal matters), and the term has at most 32 code points, so all stay below 128. Words whose
+    // lengths differ by more than the distance are left out first.
+    public SqlFragment SearchFuzzy(string words, string term, int distance, string name)
+    {
+        var w = name + "w";
+        return Let(TermWords(term), name + "t", t =>
+            $"coalesce(list_bool_or(list_transform(list_filter(string_split({words}, ' '), lambda {w}: {w} <> '' AND abs(length({w}) - length({t})) <= {distance}), "
+            + $"lambda {w}: levenshtein({Positions(w, t, name + "c")}, {Positions(t, t, name + "d")}) <= {distance})), false)");
+    }
+
+    // The ASCII form of word: each code point as chr(64 + its first position in term), 64 ('@') when it isn't there.
+    private static string Positions(string word, string term, string c) =>
+        $"array_to_string(list_transform(string_split({word}, ''), lambda {c}: chr(64 + coalesce(list_position(string_split({term}, ''), {c}), 0))), '')";
+
     // In a capturing group, so the optimizer doesn't turn it into LIKE or contains(): that rewrite mishandles anchors
     // and empty groups ((?:)abc, a^, \A\A).
     public string RegexPattern(string pattern) => $"({pattern})";

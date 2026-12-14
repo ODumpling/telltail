@@ -11,7 +11,7 @@ select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by ti
 Bytes / 1024 > 10 and Retries > MaxRetries
 ```
 
-Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct`, `having`, `order`, `asc`, `desc`, `limit` and the aggregate names) and [function](#functions) names are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `search`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct`, `having`, `order`, `asc`, `desc`, `limit` and the aggregate names) and [function](#functions) names are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
 
 ## Properties
 
@@ -115,7 +115,7 @@ $route like '/api/%'
 select count(*), avg($kb) group by $user
 ```
 
-- **Anywhere a property goes:** comparisons, `in`, `like`, `ci_contains`, `matches`, `has()`, arithmetic, functions, `if`, aggregates and `group by`, in searches, live tail, signals, dashboards and alert rules. A result column is named after it (`$user`).
+- **Anywhere a property goes:** comparisons, `in`, `like`, `ci_contains`, `matches`, `search`, `has()`, arithmetic, functions, `if`, aggregates and `group by`, in searches, live tail, signals, dashboards and alert rules. A result column is named after it (`$user`).
 - **Its value is its definition's.** A field defined as a property (`Http.Route`) is that property, with its type and rules. A field defined as an expression has the expression's type, a number or text: comparing it with a value of the other type is an error, and a comparison is false when it has no value (`extract()` that doesn't match, an attribute that is missing or of another type), so `!=` is then true and `= null` / `has()` test whether it has one.
 - **Names** are letters, digits and `_`, not starting with a digit, and match ignoring case (`$User` is `$user`). `$` followed by anything else is an error, and a computed field has no keys or elements (`$user.name`, `$tags[0]`).
 - **Not everywhere:** span filters, ingest filters, event forwarding and retention rules can't use them (a definition change would quietly change what is dropped, sent or deleted), and a definition can't use another computed field.
@@ -132,13 +132,13 @@ select count(*) where StatusCode >= {{min_status}} and @Message ci_contains {{se
 ```
 
 - **Values, never query text.** Each value becomes a literal of the parsed query, sent to the store as a bound parameter like any value written in quotes: a value such as `x' or 1=1` is only ever compared as that text. Values are text; one that reads as a TQL number (`500`, `-1.5`) also compares as that number where the other side can hold one (an attribute, `@EventType`, arithmetic), and `true`/`false` also as a boolean where it can hold one: `StatusCode = {{status}}` with `500` is `StatusCode in [500, '500']`. An ordering (`<`, `>=`, ...) uses the number when the value reads as one.
-- **Several values:** `=` and `in` match any of them, `!=` and `not in` none of them, `like`, `ci_contains` and `matches` any of them. An ordering takes one value.
+- **Several values:** `=` and `in` match any of them, `!=` and `not in` none of them, `like`, `ci_contains`, `matches` and `search` any of them. An ordering takes one value.
 - **All** (or no value) is no filter: every comparison on the variable is left out of the query, as if it weren't written, whatever its operator, so one dashboard can show every service or one. `@Service in {{service}} and @Level = 'Error'` is `@Level = 'Error'`, and so is `@Service in {{service}} or @Level = 'Error'`. Under `not` it stays left out: `not (@Service = {{service}})` and `@Service != {{service}}` are both no filter, and `not (@Service = {{service}} or @Level = 'Error')` is `not (@Level = 'Error')`, the same as `@Service != {{service}} and not @Level = 'Error'`. A `where` or `having` left with nothing has none.
 - **All inside `if`:** an `if ... then ... else` whose condition is left with nothing is always its `then` value: `sum(if @Service = {{service}} then Elapsed else 0)` is `sum(Elapsed + 0)` (`+ 0` keeps a text `Elapsed` out, as the `if` did), and `sum(if @Service = {{service}} then 1 else 0)` counts every event. Where the `then` value can't be written on its own (`sum(1)`, `group by 'a'`, `null`), the `if` stays, with a condition that is always true, named as written (the result column of `sum(if @Service = {{service}} then 1 else 0)` is `sum(if (@Service = {{service}}) then 1 else 0)`); such a query runs, but can't be opened in Events with the values written in (the panel offers no link). A condition only partly on the variable is the rest of it, but is named as written too: the columns of `sum(if @Service = {{service}} and @Level = 'Error' then 1 else 0)` and `sum(if @Environment = {{env}} and @Level = 'Error' then 1 else 0)` are two, as they are with values, and both count errors.
 - **Checked as with a value.** A comparison on an All variable is left out only if some value makes it one TQL takes: `@Timestamp like {{v}}`, `'abc' = {{v}}` or `having @Service = {{v}}` fail with any value, so they fail with All too, and saving a dashboard (which checks panel queries with every variable All) refuses them. In `order by`, a comparison may be part of a group key (`group by if @Level = {{v}} then 'hit' else 'miss' order by if @Level = {{v}} then 'hit' else 'miss'`); otherwise it is of aggregates only, as in `having`.
 - **Saving checks the starting values.** Saving also checks each panel query with the values the dashboard starts with, all together (the other variables All): each variable's default (all its values, for one that takes several), and, for a fixed list with neither a default nor All, its first option. So with `prod` as the default, or listed first in a list without All, `@Timestamp = {{v}}` is refused, whatever else is listed. A variable that starts on All (a text or query variable without a default, or a list with All and no default) is checked only with All, each comparison on its own: `@Timestamp = {{v}} and @Id = {{v}}` saves, though no one value suits both. What saving can't check fails when the panel runs, as a `400` the panel shows in place of its chart: another of a list's options, text typed in, the values a query variable loads (one with neither a default nor All starts on its first loaded value, which isn't checked), and values chosen that take the query past the size limit below.
 - **The query as run** is the query with the values written in, and it is what a panel opens in Events: it always parses again on its own, giving the same result. One that can't be (longer than a query can be, 4096 characters, or an `if` kept as above) can't be opened, so the panel offers no link. Result columns are named from it, so a column such as `sum(if (@Service = 'api') then Elapsed else 0)` changes name with the value (a chart's legend too).
-- **Size:** variables add at most 1024 values and 32768 characters to one query, counting each value every time the query uses its variable (a value that also compares as a number or boolean twice), and, for `like`, `ci_contains`, `matches` and comparisons that can't be one `in` list, the other side again for each value. A query past that is refused (`400`), before it runs.
+- **Size:** variables add at most 1024 values and 32768 characters to one query, counting each value every time the query uses its variable (a value that also compares as a number or boolean twice), and, for `like`, `ci_contains`, `matches`, `search` and comparisons that can't be one `in` list, the other side again for each value. A query past that is refused (`400`), before it runs.
 - **Numbers** are read as TQL reads them: `00012` is the number 12 (and matches 12), and a number too small for a double, such as `1e-400`, is 0 (each also compares as the text given where the other side can hold text).
 - **Names** are ASCII letters, digits and `_`, not starting with a digit, at most 64 characters, matched ignoring case (a query that names a variable `{{Env}}` prints it by its own name, `{{env}}`); spaces (not tabs or line breaks) inside the braces are allowed (`{{ service }}`). A variable stands on its own: not on the left of a comparison, in arithmetic, a function, a list (`in [...]`), `select` or `group by`.
 - **Dashboards only.** Panel queries and query variables can use them; searches, live tail, signals and alert rules can't (`{{name}}` there is an error), so a saved filter never depends on a value chosen in someone's browser. A dashboard's [ad-hoc filters](/features/dashboards-alerts#ad-hoc-filters) are bound the same way.
@@ -243,6 +243,7 @@ The branches extend over arithmetic but not comparisons: `if c then 1 else 2 > 1
 | `p like 'pattern'` | Case-sensitive match of the **whole** value. `%` matches any run of characters (including none); every other character, `_` and `\` included, matches itself |
 | `p ci_contains 'text'` | Case-insensitive substring match; no wildcards |
 | `p matches 'regex'` | Regular expression found **anywhere** in the value (anchor with `^` and `$`); see [Regular expressions](#regular-expressions) |
+| `p search 'words'` | Word search: every word, phrase, prefix or fuzzy word of the text is found as **whole words** of the value, ignoring case; see [Word search](#word-search) |
 | `'text'` on its own | Message search: `@Message ci_contains 'text'` (on spans: `@Name ci_contains 'text'`) |
 
 ```tql
@@ -250,11 +251,36 @@ Path like '/api/%'
 @Exception ci_contains 'timeout'
 'payment failed'
 RequestPath matches '^/api/v\d+/orders/'
+@Message search 'card "payment declined" retr*'
 ```
 
 Text operators work on text built-ins and string attributes; non-text built-ins (`@Timestamp`, `@EventType`, `@Id`, `@Duration`) are an error, and a non-string attribute value never matches.
 
 `ci_contains` lower-cases both sides one character at a time (`ß` stays `ß`; `İ` becomes `i`) with the store's Unicode data, which live tail uses too: a letter cased only in a newer Unicode version than the store knows (such as Garay on the embedded store) matches only itself. On ClickHouse, the data comes with the server version; live tail reads it the first time it needs it, so restart TellTail after upgrading ClickHouse, and keep every server behind one connection string on the same version.
+
+### Word search
+
+`search` finds words rather than text: `@Message search 'time'` matches `Request timed out at 10:00` only if `time` is a word of it, and not because of `timed` or `timeout`.
+
+```tql
+@Message search 'timeout'
+@Message search 'card declined'
+@Message search '"card declined" retr*'
+@Message search 'timout~ paymnt~1'
+@Exception search 'NullReferenceException' and not @Message search 'health*'
+Http.Path search 'orders'
+```
+
+- **Words:** the value and the search text are lower-cased as `ci_contains` lower-cases them, then split into words: a word is a run of letters, marks, digits and `_` (Unicode categories L, M and N), and everything else (spaces, punctuation, symbols) separates words. `user_id` is one word, `card-declined` two, `Ünïcödé` one.
+- **Terms:** the search text is terms separated by spaces, and **every** term must match (use `or` between two searches for either). A term is:
+  - **a word**, `declined`: a word of the value equal to it. Punctuation in a term splits it into words that must follow each other, as in a phrase: `card-declined` and `card.declined` are the phrase `"card declined"`.
+  - **a phrase** in double quotes, `"card declined"`: its words one after another in the value, separated by anything but other words (`Card declined`, `card-declined`, `card, declined`; not `card was declined` or `declined card`). In a TQL string in double quotes, double each quote: `@Message search """card declined"""`.
+  - **a prefix**, a word or phrase ending in `*`, `retr*` or `"card decl*"`: the last word only has to start a word of the value (`retry`, `retrying`). Anywhere else, `*` is punctuation.
+  - **a fuzzy word**, ending in `~`, `~1` or `~2`: a word of the value at most that many single-character edits away (each character inserted, deleted or replaced is one; `timout~1` matches `timeout` and `timout`). `~` alone allows none for a word of 1 or 2 characters, 1 for 3 to 5 and 2 for longer ones. A fuzzy term is one word of at most 32 characters, with fewer edits than it has characters.
+- **Errors:** an empty search, a term without letters or digits (`'--'`), a phrase without its closing `"`, a quote in the middle of a term, `~` on a phrase or after `*`, more than 2 edits and more than 16 terms are errors.
+- **Speed:** each term's ASCII letters and digits are looked for as text first, so only values that have them are split into words. On the embedded store, a search of `@Message` also skips the segments whose [token bloom sidecar](/reference/configuration#storage) proves none of a term's words of 4 characters or more is in any message (fuzzy words can't rule a segment out). Fuzzy words compare every word of each value, so they are the slowest.
+- **Unicode:** each store and live tail tell letters, marks and digits apart with their own Unicode data, as for `\p{L}` in a [regular expression](#regular-expressions), so they can split words differently around characters only a newer Unicode version classifies.
+- **Relevance:** the Events page, `GET /api/events?order=relevance` and `telltail search --relevance` can put the best matches of a filter's word searches first; see [`GET /api/events`](/reference/api#events-and-queries).
 
 ### Regular expressions
 
@@ -516,6 +542,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | Computed field definitions one query's references add (each reference counts its definition's length) | 4096 characters |
 | `[?]` and `[*]` in one property path | 4 |
 | `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
+| Terms in one `search` | 16 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
 | Aggregate rows (`POST /api/query` `limit`) | default the query's `limit`, else 1000; max 10000 |
 | Traces per list (`GET /api/traces` `limit`) | default 100, max 1000 |
