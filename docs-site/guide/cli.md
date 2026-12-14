@@ -83,10 +83,13 @@ pass a line off as another event. `json`, `csv` and `clef` output keep the data 
 telltail search "@Level = 'Error' and Service = 'checkout'" --range 1h
 telltail search --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z --limit 0 --output json > day.jsonl
 telltail search "@Exception is not null" --signals 3,7 --output csv --columns @Service,user.id,@TraceId > errors.csv
+telltail search "@Message search 'card declined'" --relevance --range 1d
 ```
 
 - The filter is [TQL](/query/reference); none shows every event. Quote it for your shell.
 - Newest first; `--limit` (`-n`) events, default 100, `0` for all (fetched 1000 at a time).
+- `--relevance`: the best matches of the filter's [word searches](/query/reference#word-search) first, ranked among the
+  newest 10,000 matching events; at most 1000 (`--limit 0` is 1000).
 - Time: `--range 15m` (the last 15 minutes; `s`, `m`, `h`, `d`, `w`), or `--from` / `--to` as ISO 8601 (UTC unless an
   offset is given), `now`, or a duration ago (`--from 2d --to 1d`).
 - `--signals` narrows by [signals](/features/live-tail-signals) (ids, as `telltail signals list` shows them).

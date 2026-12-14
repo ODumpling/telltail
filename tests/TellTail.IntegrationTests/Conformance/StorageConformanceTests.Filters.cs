@@ -94,6 +94,25 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
+    /// <summary>
+    /// Word search: the stores (sealed segments with their bloom sidecars too) and live tail split words, lower-case
+    /// them and match terms alike; an aggregate counts the same events.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(FilterCases.Search), MemberType = typeof(FilterCases))]
+    public async Task Word_search_matches_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("search", SearchEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+        var counted = await data.Query.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate($"select count(*) where {filter}") }, Ct);
+
+        Assert.Equal(expected, SearchLabels(stored));
+        Assert.Equal((double)expected.Length, Assert.Single(counted.Rows)[0]);
+        Assert.Equal(expected, SearchLabels(SearchEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
     /// <summary><c>now()</c> is the search's time when one is set: the store and live tail at that time match the same events.</summary>
     [Theory]
     [InlineData("2026-01-01T10:30:00Z", "@Timestamp > now() - 1h and @Timestamp <= now()", new[] { "f1" })]
@@ -355,6 +374,9 @@ public abstract partial class StorageConformanceTests<TBackend>
     private Task<Dataset> TextAsync() => Backend.DatasetAsync("text", TextData);
 
     private Task<Dataset> AttributesAsync() => Backend.DatasetAsync("attributes", AttributeData);
+
+    private static string[] SearchLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(SearchEvents, x => x.Id == e.Id)).Order().Select(i => $"w{i + 1}")];
 
     private static string[] RegexLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(RegexEvents, x => x.Id == e.Id)).Order().Select(i => $"r{i + 1}")];

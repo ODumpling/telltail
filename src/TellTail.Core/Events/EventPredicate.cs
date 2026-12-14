@@ -18,7 +18,7 @@ namespace TellTail.Core.Events;
 /// follow JSON Pointer rules (the first of duplicate keys; array elements by a canonical index); numbers compare as
 /// doubles, so a JSON number too large for one is ±infinity.
 /// </remarks>
-public sealed class EventPredicate
+public sealed partial class EventPredicate
 {
     private readonly CaseMapping _caseMapping;
     private readonly TimeProvider _time;
@@ -68,7 +68,7 @@ public sealed class EventPredicate
     private readonly record struct Scope(LogEvent Event, JsonElement? Element);
 
     /// <summary>
-    /// Whether the filter changes the case of text (<c>ci_contains</c>, <c>lower()</c>, <c>upper()</c>), and so needs the
+    /// Whether the filter changes the case of text (<c>ci_contains</c>, <c>search</c>, <c>lower()</c>, <c>upper()</c>), and so needs the
     /// store's case mapping.
     /// </summary>
     public static bool ChangesCase(Predicate filter) => filter switch
@@ -76,7 +76,7 @@ public sealed class EventPredicate
         AndPredicate both => ChangesCase(both.Left) || ChangesCase(both.Right),
         OrPredicate either => ChangesCase(either.Left) || ChangesCase(either.Right),
         NotPredicate negated => ChangesCase(negated.Operand),
-        TextMatch m => m.Operator == TextMatchOperator.CiContains || ChangesCase(m.Property),
+        TextMatch m => m.Operator is TextMatchOperator.CiContains or TextMatchOperator.Search || ChangesCase(m.Property),
         Comparison c => ChangesCase(c.Property),
         InList l => ChangesCase(l.Property),
         HasPredicate h => ChangesCase(h.Property),
@@ -519,19 +519,18 @@ public sealed class EventPredicate
 
     private Func<Scope, bool> TextMatch(TextMatch m)
     {
-        Func<Scope, string?> value = Resolve(m.Property) switch
-        {
-            ComputedProperty c => Text(c.Value),
-            BuiltInProperty b => Text(b.Field),
-            AttributeProperty or ElementProperty => Text(m.Property),
-            ResourceProperty r => e => e.Event.Resource.TryGetValue(r.Key, out var s) ? s : null,
-            var other => throw Unsupported(other),
-        };
+        var value = TextMatchValue(m.Property);
 
         if (m.Operator == TextMatchOperator.Matches)
         {
             var regex = TqlRegex.Compile(m.Pattern.Value);
             return e => value(e) is { } s && regex.IsMatch(s);
+        }
+
+        if (m.Operator == TextMatchOperator.Search)
+        {
+            var search = Search(m.Pattern.Value);
+            return e => value(e) is { } s && search(s);
         }
 
         if (m.Operator == TextMatchOperator.CiContains)
@@ -542,6 +541,63 @@ public sealed class EventPredicate
 
         var like = Like(m.Pattern.Value);
         return e => value(e) is { } s && like(s);
+    }
+
+    // The text a text match reads: null for a missing or non-string value.
+    private Func<Scope, string?> TextMatchValue(Property property) => Resolve(property) switch
+    {
+        ComputedProperty c => Text(c.Value),
+        BuiltInProperty b => Text(b.Field),
+        AttributeProperty or ElementProperty => Text(property),
+        ResourceProperty r => e => e.Event.Resource.TryGetValue(r.Key, out var s) ? s : null,
+        var other => throw Unsupported(other),
+    };
+
+    // A word search, as SqlTranslator writes it: the value's words (lower-cased, separators made single spaces) hold each
+    // term's words in a row, the last whole or (a prefix) starting one; a fuzzy term, a word near enough.
+    private Func<string, bool> Search(string text)
+    {
+        var terms = SearchQuery.Parse(text).Select(t => (Term: t, Words: SearchQuery.Words(Lower(t.Text)).Trim(' '))).ToList();
+        return value =>
+        {
+            var words = SearchQuery.Words(Lower(value));
+            foreach (var (term, termWords) in terms)
+            {
+                if (!SearchMatches(words, term, termWords))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+    }
+
+    /// <summary>
+    /// Whether <paramref name="words"/> (a value's <see cref="SearchQuery.Words"/>) hold <paramref name="term"/>, whose
+    /// own words are <paramref name="termWords"/> (made the same way, without a space first or last).
+    /// </summary>
+    internal static bool SearchMatches(string words, SearchTerm term, string termWords)
+    {
+        if (termWords.Length == 0)
+        {
+            return false;
+        }
+
+        if (term.Fuzzy)
+        {
+            foreach (var word in words.Split(' '))
+            {
+                if (word.Length > 0 && SearchQuery.EditDistance(word, termWords, term.Distance) <= term.Distance)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return (" " + words + " ").Contains(" " + termWords + (term.Prefix ? "" : " "), StringComparison.Ordinal);
     }
 
     // Missing or null: a nullable built-in without a value, a missing resource key, an attribute that is absent or JSON null;

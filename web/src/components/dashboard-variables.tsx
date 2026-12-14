@@ -194,6 +194,7 @@ const operatorLabels: Record<FilterOperator, string> = {
   like: 'like',
   ci_contains: 'contains (any case)',
   matches: 'matches regex',
+  search: 'has words',
 }
 
 /**

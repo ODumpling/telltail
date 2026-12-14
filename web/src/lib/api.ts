@@ -169,8 +169,24 @@ export type LogEvent = {
   pattern?: string | null
 }
 
-/** `next` is the cursor for the following page; null when there is none. */
-export type EventPage = { events: LogEvent[]; next: string | null }
+/**
+ * `next` is the cursor for the following page; null when there is none. Ordered by relevance (one page, no `next`):
+ * `ranked` is how many matching events were ranked, `truncated` true when more may match than were.
+ */
+export type EventPage = { events: LogEvent[]; next: string | null; ranked?: number; truncated?: boolean }
+
+/** Most events the server ranks by relevance: the newest that match (`EventEndpoints.RelevanceCandidates`). */
+export const relevanceCandidates = 10_000
+
+/**
+ * Whether a filter has a word search (`property search '...'`, outside strings and quoted names), which
+ * `order=relevance` ranks events by.
+ */
+export const hasWordSearch = (query: string) =>
+  /(?<![\p{L}\p{N}_.@`$])search\s*''/iu.test(
+    // Each string as '' (a value), each quoted name as a space, read left to right as the server's lexer reads them.
+    query.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, (quoted) => (quoted.startsWith('`') ? ' ' : "''")),
+  )
 
 /** A TQL filter the server rejected; `position`/`length` locate the problem in the filter text. */
 export class InvalidFilterError extends Error {
@@ -197,12 +213,13 @@ type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number;
 
 export const eventsPageSize = 500
 
-/** `signals`: saved signal ids whose filters the server ANDs with `filter`. */
-type EventsRequest = { filter: string; signals?: number[]; from?: string; to?: string; after?: string }
+/** `signals`: saved signal ids whose filters the server ANDs with `filter`; `relevance`: best matches first, in one page. */
+type EventsRequest = { filter: string; signals?: number[]; from?: string; to?: string; after?: string; relevance?: boolean }
 
-async function searchEvents({ filter, signals, from, to, after }: EventsRequest): Promise<EventPage> {
+async function searchEvents({ filter, signals, from, to, after, relevance }: EventsRequest): Promise<EventPage> {
   const params = new URLSearchParams({ limit: String(eventsPageSize) })
   if (filter) params.set('filter', filter)
+  if (relevance) params.set('order', 'relevance')
   if (signals?.length) params.set('signals', signals.join(','))
   if (from) params.set('from', from)
   if (to) params.set('to', to)
@@ -269,18 +286,20 @@ type EventsPageResult = EventPage & { from?: string; to?: string }
 /**
  * Newest-first events, optionally narrowed by a TQL `filter` and a time range, one keyset page at a time.
  * A relative range is resolved once, by the first page, and later pages reuse those bounds, so scrolling
- * never shifts. Not refetched in place (a refetch would re-run every page): reset it to reload.
+ * never shifts. Not refetched in place (a refetch would re-run every page): reset it to reload. With `relevance`,
+ * the best matches of the filter's word searches first, in one page.
  */
 export const eventsInfiniteQuery = ({
   filter = '',
   range = {},
   signals = noSignals,
-}: { filter?: string; range?: TimeRange; signals?: SelectedSignals } = {}) =>
+  relevance = false,
+}: { filter?: string; range?: TimeRange; signals?: SelectedSignals; relevance?: boolean } = {}) =>
   infiniteQueryOptions({
-    queryKey: ['events', { filter, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
+    queryKey: ['events', { filter, ...range, ...(signals.ids.length > 0 && { signals: signals.key }), ...(relevance && { relevance }) }],
     initialPageParam: null as EventsRequest | null,
     queryFn: async ({ pageParam }): Promise<EventsPageResult> => {
-      const request = pageParam ?? { filter, signals: signals.ids, ...resolveTimeRange(range) }
+      const request = pageParam ?? { filter, signals: signals.ids, ...resolveTimeRange(range), relevance }
       return { ...(await searchEvents(request)), from: request.from, to: request.to }
     },
     getNextPageParam: (last): EventsRequest | undefined =>
@@ -499,11 +518,11 @@ export type Drilldown = {
 }
 
 /**
- * Same rule as the server: `select` followed by a name other than `like`/`ci_contains`/`matches`/`in`/`not` (so `select = 1`
+ * Same rule as the server: `select` followed by a name other than `like`/`ci_contains`/`matches`/`search`/`in`/`not` (so `select = 1`
  * and `select like 'x'` stay filters on an attribute called select).
  */
 export const isAggregateQuery = (text: string) =>
-  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches|in|not)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
+  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches|search|in|not)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
 
 /** Same rule as the server: `metric`, a function name and `(` (so `metric = 1` stays a filter on an attribute called metric). */
 export const isMetricQuery = (text: string) => /^\s*metric\s+[\p{L}_][\p{L}\p{N}_]*\s*\(/iu.test(text)
@@ -529,7 +548,7 @@ export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?!
  * end); a false positive only shows empty chart buckets as gaps. `limit` is the clause when a number follows.
  */
 export const dropsGroups = (query: string) =>
-  /(?<![\p{L}\p{N}_.@`])(?:having(?![\p{L}\p{N}_.@`])(?!\s*(?:(?:and|or|asc|desc|in|like|ci_contains|matches|not\s+in)(?![\p{L}\p{N}_.])|[=<>!,)+*/%[]|$))|limit\s+\d)/iu.test(
+  /(?<![\p{L}\p{N}_.@`])(?:having(?![\p{L}\p{N}_.@`])(?!\s*(?:(?:and|or|asc|desc|in|like|ci_contains|matches|search|not\s+in)(?![\p{L}\p{N}_.])|[=<>!,)+*/%[]|$))|limit\s+\d)/iu.test(
     unquoted(query),
   )
 
@@ -542,7 +561,7 @@ type InvalidQueryProblem = { errors?: Record<string, string[] | undefined>; posi
 export type VariableValues = Record<string, string[] | null>
 
 /** Operators of an ad-hoc filter, as TQL writes them (the server's `TqlParser.FilterOperators`). */
-export const filterOperators = ['=', '!=', '<', '<=', '>', '>=', 'like', 'ci_contains', 'matches'] as const
+export const filterOperators = ['=', '!=', '<', '<=', '>', '>=', 'like', 'ci_contains', 'matches', 'search'] as const
 
 export type FilterOperator = (typeof filterOperators)[number]
 

@@ -153,7 +153,7 @@ export function pathKeys(text: string): string[] {
   return keys
 }
 
-const textOperators = new Set(['like', 'ci_contains', 'matches'])
+const textOperators = new Set(['like', 'ci_contains', 'matches', 'search'])
 /** Functions of a value (as the server's TqlFunction, plus starts_with/ends_with and now), with their arguments. */
 const valueFunctions: readonly (readonly [name: string, args: string])[] = [
   ['starts_with', '(text, prefix)'],
@@ -216,7 +216,7 @@ function conditionalKeywords(text: string, tokens: Token[]): { keywords: Set<num
 }
 
 // select like 'x', select in [...], select not in [...]: filters on an attribute called select (as isAggregateQuery).
-const filterAfterSelect = (rest: string) => /^\s*(?:like|ci_contains|matches|in|not)(?![\p{L}\p{N}_.])/iu.test(rest)
+const filterAfterSelect = (rest: string) => /^\s*(?:like|ci_contains|matches|search|in|not)(?![\p{L}\p{N}_.])/iu.test(rest)
 
 type HighlightState = {
   prev: TokenType | null
@@ -409,8 +409,9 @@ export function tqlCompletions(
     const otherProperty = typing && (typing.type === 'name' || typing.type === 'builtin') && prev?.type === 'operator'
     if (valueSlot && !otherProperty) {
       if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
-      // A regular expression isn't a value; stored values would need escaping to work as one.
-      if (prev.text.toLowerCase() === 'matches') return null
+      // A regular expression isn't a value; stored values would need escaping to work as one. A search is words, whose
+      // quotes, * and ~ a stored value would need escaping from too.
+      if (prev.text.toLowerCase() === 'matches' || prev.text.toLowerCase() === 'search') return null
       // like / ci_contains take text only.
       const options = valuesFor(subject, data).filter((o) => prev.type === 'operator' || o.type === 'text')
       // @Timestamp compares with now() as well as a date.

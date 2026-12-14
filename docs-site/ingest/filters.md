@@ -52,7 +52,7 @@ RequestPath in ['/health', '/ready', '/metrics']
 ```
 (keep, on a key) Only warnings and errors, and audit events, from that key's sender.
 
-A filter matches exactly the events the same text matches on the Events page (it is tested in memory, like [live tail](/features/live-tail-signals)): a missing property doesn't equal anything, `like` is case-sensitive, and `ci_contains`, `lower()` and `upper()` change case as the event store does. `now()` is the time the event arrives. A filter must be a condition, not a `select` query.
+A filter matches exactly the events the same text matches on the Events page (it is tested in memory, like [live tail](/features/live-tail-signals)): a missing property doesn't equal anything, `like` is case-sensitive, and `ci_contains`, `search`, `lower()` and `upper()` change case as the event store does. `now()` is the time the event arrives. A filter must be a condition, not a `select` query.
 
 Filters cost time on every event: prefer `=`, `in`, `like` and `starts_with()` to `matches` on busy servers.
 
@@ -64,7 +64,7 @@ Filters never fail ingest, and an error never drops an event:
 
 - If a stored filter stops being valid (after an upgrade that changes the query language, say), the server logs a warning once, naming the list and the filter's position (not its text). A broken `drop` filter is skipped: it drops nothing. A broken `keep` filter makes its whole list keep every event (its `drop` filters still apply) until it is fixed, rather than keeping only what the other `keep` filters match.
 - A filter that fails while testing an event doesn't drop it: a `drop` filter counts as not matching, a `keep` filter as matching.
-- On ClickHouse, `ci_contains`, `lower()` and `upper()` use the server's case mapping, which is read once when first needed. The first ingest that needs it waits at most 2 seconds for it (once per server process, never again); until it arrives (or if it can't be read), those filters use the embedded store's mapping, which differs only for a few rare characters.
+- On ClickHouse, `ci_contains`, `search`, `lower()` and `upper()` use the server's case mapping, which is read once when first needed. The first ingest that needs it waits at most 2 seconds for it (once per server process, never again); until it arrives (or if it can't be read), those filters use the embedded store's mapping, which differs only for a few rare characters.
 
 ## Limits
 

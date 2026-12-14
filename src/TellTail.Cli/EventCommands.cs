@@ -18,8 +18,12 @@ public static class EventCommands
         var signals = SignalsOption();
         var output = CliApp.OutputOption("text", "json", "csv", "clef");
         var columns = ColumnsOption();
+        var relevance = new Option<bool>("--relevance")
+        {
+            Description = $"Best matches of the filter's word searches (search '...') first, in one page of at most {RelevanceLimit}: ranked among the newest {RelevanceCandidates:N0} that match",
+        };
         var range = new TimeRangeOptions();
-        var command = new Command("search", "Search events, newest first: as text, JSON lines, CSV or CLEF.") { filter, limit, signals, output, columns };
+        var command = new Command("search", "Search events, newest first: as text, JSON lines, CSV or CLEF.") { filter, limit, signals, output, columns, relevance };
         range.AddTo(command);
         return command.WithAction(async (parse, cancellationToken) =>
         {
@@ -27,6 +31,17 @@ public static class EventCommands
             if (max < 0)
             {
                 throw CliException.Usage("--limit: use 0 (all) or more.");
+            }
+
+            var ranked = parse.GetValue(relevance);
+            if (ranked)
+            {
+                if (max > RelevanceLimit)
+                {
+                    throw CliException.Usage($"--relevance shows at most {RelevanceLimit} events: use --limit {RelevanceLimit} or less.");
+                }
+
+                max = max == 0 ? RelevanceLimit : max;
             }
 
             var context = CliContext.Resolve(host, global, parse);
@@ -38,7 +53,7 @@ public static class EventCommands
             string? after = null;
             do
             {
-                var size = max == 0 ? host.SearchPageSize : Math.Min(host.SearchPageSize, max - shown);
+                var size = ranked ? max : max == 0 ? host.SearchPageSize : Math.Min(host.SearchPageSize, max - shown);
                 var path = ApiClient.WithQuery(
                     "api/events",
                     ("filter", parse.GetValue(filter)),
@@ -46,7 +61,8 @@ public static class EventCommands
                     ("to", to is { } t ? ApiClient.Format(t) : null),
                     ("limit", size.ToString(CultureInfo.InvariantCulture)),
                     ("after", after),
-                    ("signals", signalIds is null ? null : string.Join(',', signalIds)));
+                    ("signals", signalIds is null ? null : string.Join(',', signalIds)),
+                    ("order", ranked ? "relevance" : null));
                 var page = await api.GetJsonAsync(path, cancellationToken);
                 foreach (var e in page.GetProperty("events").EnumerateArray())
                 {
@@ -62,6 +78,10 @@ public static class EventCommands
             return ExitCodes.Ok;
         });
     }
+
+    // The most events the server ranks by relevance, and returns of them in its one page (EventEndpoints).
+    private const int RelevanceCandidates = 10_000;
+    private const int RelevanceLimit = 1000;
 
     public static Command Tail(CliHost host, GlobalOptions global)
     {

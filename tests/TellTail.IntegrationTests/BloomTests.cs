@@ -109,6 +109,76 @@ public sealed class BloomTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Word_search_skips_segments_whose_sidecar_rules_its_words_out()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, T0, "Payment DECLINED for order 7", "card-declined by issuer");
+        var cache = await Seal(store, T0.AddHours(1), "Cache warmed");
+        var timeout = await Seal(store, T0.AddHours(2), "Timeout after 30s");
+        File.Delete(Path.Combine(_dataPath, cache.Path));
+        File.Delete(Path.Combine(_dataPath, timeout.Path));
+
+        // Each word of 4 characters or more of each term (not fuzzy), the prefix too, must be in a segment's messages.
+        Assert.Equal(2, (await Search(store, "@Message search 'declined'")).Count);
+        Assert.Single(await Search(store, "@Message search '\"payment declined\" 7'"));
+        Assert.Single(await Search(store, "@Message search 'CARD-DECLINED issu*'"));
+        Assert.Single(await Search(store, "@Message search 'declined~ order'"));
+        Assert.Equal(2, (await Search(store, "@Message search 'decl*' or @Message ci_contains 'no such text'")).Count);
+        Assert.Empty(await Search(store, "@Message search 'nosuchword'"));
+        Assert.Equal((5 * 2) + 3, store.SegmentsSkippedByBloom);
+
+        // What can't rule a segment out reads every segment: a fuzzy word alone, words under 4 characters, not, a
+        // search of another property.
+        foreach (var filter in new[] { "@Message search 'declined~'", "@Message search 'dec*'", "not @Message search 'declined'", "Note search 'declined'" })
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => Search(store, filter));
+        }
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(5)]
+    public async Task Word_search_never_skips_a_segment_holding_a_match(int seed)
+    {
+        var rng = new Random(seed);
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var messages = new List<string>();
+        for (var segment = 0; segment < 8; segment++)
+        {
+            var batch = Enumerable.Range(0, 100).Select(_ => RandomText(rng, rng.Next(0, 24))).ToArray();
+            messages.AddRange(batch);
+            await Seal(store, T0.AddHours(segment), batch);
+        }
+
+        var filters = new List<string>();
+        while (filters.Count < 150)
+        {
+            var text = rng.Next(4) == 0 ? RandomText(rng, rng.Next(1, 9)) : ChangeCase(rng, Substring(rng, messages[rng.Next(messages.Count)]));
+            var term = rng.Next(3) switch { 0 => $"\"{text.Replace("\"", "", StringComparison.Ordinal)}\"", 1 => text + "*", _ => text };
+            var filter = $"@Message search '{term.Replace("'", "''", StringComparison.Ordinal)}'";
+            try
+            {
+                _ = TqlParser.Parse(filter);
+                filters.Add(filter);
+            }
+            catch (TqlException)
+            {
+                // No word in it, or a quote inside a word: not a search.
+            }
+        }
+
+        foreach (var filter in filters)
+        {
+            store.Bloom = new BloomOptions { Enabled = false };
+            var scanned = Ids(await Search(store, filter));
+            store.Bloom = new BloomOptions();
+            Assert.True(scanned.SequenceEqual(Ids(await Search(store, filter))), $"Seed {seed}, filter {filter}");
+        }
+
+        Assert.True(store.SegmentsSkippedByBloom > 50, $"Only {store.SegmentsSkippedByBloom} segments skipped.");
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]

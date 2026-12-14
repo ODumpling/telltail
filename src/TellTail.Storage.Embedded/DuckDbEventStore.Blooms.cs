@@ -1,13 +1,14 @@
 using DuckDB.NET.Data;
 using TellTail.Core.Storage;
 using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.Embedded;
 
 // Token bloom sidecars: every event segment file written (seal, compaction, retention rewrite) gets a
 // `seg-<id>.bloom` next to it holding a TokenBloom of its messages' 4-grams, named in the catalog's `bloom` column and
 // retired with the segment. Searches and aggregates skip a segment whose sidecar proves no `@Message ci_contains` term
-// of the filter can match. A missing, unreadable or corrupt sidecar (or none: older segments, sidecars off) means the
+// or `@Message search` term of the filter can match. A missing, unreadable or corrupt sidecar (or none: older segments, sidecars off) means the
 // segment is scanned; its next rewrite writes a fresh one. Embedded only: the ClickHouse migration reads only the
 // Parquet files and the catalog's other columns.
 public sealed partial class DuckDbEventStore
@@ -104,7 +105,7 @@ public sealed partial class DuckDbEventStore
     /// <summary>
     /// A test for segment paths (cataloged in this connection's snapshot): <c>false</c> when the segment's sidecar proves
     /// no event in it can match <paramref name="filter"/>. <c>null</c> when no sidecar can rule anything out (sidecars
-    /// off, or no <c>@Message ci_contains</c> term of a gram or more). Sidecars load on first use.
+    /// off, or no <c>@Message ci_contains</c> term or <c>@Message search</c> word of a gram or more). Sidecars load on first use.
     /// </summary>
     private async Task<Func<string, bool>?> BloomCheckAsync(DuckDBConnection connection, Predicate? filter, CancellationToken cancellationToken)
     {
@@ -114,19 +115,30 @@ public sealed partial class DuckDbEventStore
         }
 
         var terms = TokenBloom.Terms(filter).Distinct().ToList();
-        if (terms.Count == 0)
+        var searchTerms = TokenBloom.SearchTerms(filter).Distinct().ToList();
+        if (terms.Count + searchTerms.Count == 0)
         {
             return null;
         }
 
         var lowered = new Dictionary<string, string>(StringComparer.Ordinal);
+        var words = new Dictionary<string, string[]>(StringComparer.Ordinal);
         await using (var command = connection.CreateCommand())
         {
-            // The terms lower-cased by DuckDB, as the query will: same function, so no false negative.
-            command.CommandText = "SELECT " + string.Join(", ", terms.Select((_, i) => $"lower($term{i})"));
+            // The terms lower-cased by DuckDB, as the query will: same function, so no false negative. Search terms made
+            // words by the SQL the query makes them with, split at its spaces.
+            command.CommandText = "SELECT " + string.Join(", ", [
+                .. terms.Select((_, i) => $"lower($term{i})"),
+                .. searchTerms.Select((_, i) => DuckDbDialect.Instance.SearchWords(FormattableString.Invariant($"$search{i}")).ToString()),
+            ]);
             for (var i = 0; i < terms.Count; i++)
             {
                 command.Parameters.Add(new DuckDBParameter($"term{i}", terms[i]));
+            }
+
+            for (var i = 0; i < searchTerms.Count; i++)
+            {
+                command.Parameters.Add(new DuckDBParameter($"search{i}", searchTerms[i]));
             }
 
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -135,9 +147,14 @@ public sealed partial class DuckDbEventStore
             {
                 lowered[terms[i]] = reader.GetString(i);
             }
+
+            for (var i = 0; i < searchTerms.Count; i++)
+            {
+                words[searchTerms[i]] = reader.GetString(terms.Count + i).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            }
         }
 
-        if (lowered.Values.All(t => t.Length < TokenBloom.GramLength))
+        if (lowered.Values.Concat(words.Values.SelectMany(w => w)).All(t => t.Length < TokenBloom.GramLength))
         {
             return null;
         }
@@ -155,7 +172,7 @@ public sealed partial class DuckDbEventStore
 
         return path =>
         {
-            if (!sidecars.TryGetValue(path, out var sidecar) || LoadBloom(sidecar) is not { } bloom || bloom.MayMatch(filter, lowered))
+            if (!sidecars.TryGetValue(path, out var sidecar) || LoadBloom(sidecar) is not { } bloom || bloom.MayMatch(filter, lowered, words))
             {
                 return true;
             }

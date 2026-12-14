@@ -34,6 +34,9 @@ public sealed class SqlGrowthTests
         "nested remainder",
         "if compared with an if",
         "negated nested if",
+        "word searches",
+        "fuzzy word searches",
+        "computed word searches",
     ];
 
     private static string Build(string shape, int n) => shape switch
@@ -52,6 +55,9 @@ public sealed class SqlGrowthTests
         "nested remainder" => Nested(n, "a", e => $"({e}) % a") + " = 1",
         "if compared with an if" => Nested(n, "upper(a)", e => $"if {e} = lower(c) then upper(a) else lower(b)") is var e ? $"{e} = {e}" : "",
         "negated nested if" => Nested(n, "a", e => $"-(if {e} > 0 then a else b)") + " > 0",
+        "word searches" => Ored(n, i => $"a{i} search '" + string.Join(' ', Enumerable.Range(0, SearchQuery.MaxTerms / 2).Select(t => $"w{t} \"p{t} q*\"")) + "'"),
+        "fuzzy word searches" => Ored(n, i => $"a{i}.b search '" + string.Join(' ', Enumerable.Range(0, SearchQuery.MaxTerms).Select(t => $"w{t}x~2")) + "'"),
+        "computed word searches" => Ored(n, _ => "$ext search '" + string.Join(' ', Enumerable.Range(0, SearchQuery.MaxTerms).Select(t => $"w{t}x~")) + "'"),
         _ => throw new ArgumentOutOfRangeException(nameof(shape)),
     };
 
@@ -132,6 +138,9 @@ public sealed class SqlGrowthTests
         "nested remainder",
         "if compared with an if",
         "negated nested if",
+        "word searches",
+        "fuzzy word searches",
+        "computed word searches",
     ];
 
     /// <summary>

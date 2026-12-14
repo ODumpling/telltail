@@ -79,13 +79,14 @@ public sealed class DocsReferenceTests
         Assert.Contains("p like 'pattern'", operators);
         Assert.Contains("p ci_contains 'text'", operators);
         Assert.Contains("p matches 'regex'", operators);
+        Assert.Contains("p search 'words'", operators);
         Assert.Contains("p in [v1, v2, ...]", operators);
         Assert.Contains("p not in [v1, v2, ...]", operators);
         Assert.Contains("`{{name}}`", Reference, StringComparison.Ordinal);
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct", "having", "order", "asc", "desc", "limit"]))
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "search", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct", "having", "order", "asc", "desc", "limit"]))
         {
             Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
         }
@@ -115,6 +116,7 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);
         Assert.Equal($"{QueryVariables.MaxValues}", limits["Values of one dashboard variable (a query is given)"]);
         Assert.Equal($"{TqlParser.MaxElementSteps}", limits["`[?]` and `[*]` in one property path"]);
+        Assert.Equal($"{SearchQuery.MaxTerms}", limits["Terms in one `search`"]);
         Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);
         Assert.Equal($"{ComputedFields.MaxDefinitionLength} characters", limits["Computed field definition"]);
         Assert.Equal($"{ComputedFields.MaxCount}", limits["Computed fields"]);

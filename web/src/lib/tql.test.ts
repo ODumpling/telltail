@@ -114,6 +114,7 @@ describe('tqlCompletions', () => {
     expect(labels('Elapsed like |')).toEqual([])
     expect(labels('`http.method` ci_contains |')).toEqual(["'GET'", "'POST'"])
     expect(complete('`http.method` matches |', true)).toBeNull()
+    expect(complete('`http.method` search |', true)).toBeNull()
   })
 
   it('offers values inside an in list, of any type', () => {
@@ -133,7 +134,7 @@ describe('tqlCompletions', () => {
   })
 
   it('offers operators and joins after an operand', () => {
-    expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'matches', 'in', 'not in', 'and', 'or'])
+    expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'matches', 'search', 'in', 'not in', 'and', 'or'])
     expect(labels("a in ['x'] |", true)).toEqual(['and', 'or'])
     expect(labels("select in ['x'] |", true)).toEqual(['and', 'or'])
     expect(labels("select not in ['x'] |", true)).toEqual(['and', 'or'])

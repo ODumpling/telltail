@@ -36,7 +36,7 @@ namespace TellTail.Query;
 /// <para>
 /// Size: variables add at most <see cref="MaxBoundValues"/> values and <see cref="MaxBoundLength"/> characters to one
 /// query, counting each value every time the query uses its variable (and, where a value repeats the other side, as
-/// with <c>like</c>, <c>ci_contains</c> and <c>matches</c>, that side again for each value).
+/// with <c>like</c>, <c>ci_contains</c>, <c>matches</c> and <c>search</c>, that side again for each value).
 /// </para>
 /// Variables are only for dashboard panel queries (and the queries that list a variable's values): elsewhere (searches,
 /// alerts, signals, live tail) a <c>{{name}}</c> is an error, so they never reach <c>EventPredicate</c>.
@@ -63,7 +63,7 @@ public sealed class QueryVariables
 
     /// <summary>
     /// Most characters variables add to one query: each value's, each time the query uses its variable, and the other
-    /// side's again for each value where a value repeats it (<c>like</c>, <c>ci_contains</c>, <c>matches</c>). Eight times
+    /// side's again for each value where a value repeats it (<c>like</c>, <c>ci_contains</c>, <c>matches</c>, <c>search</c>). Eight times
     /// the longest query: the parameters and SQL stay well within what a store takes (a ClickHouse request's URL and
     /// <c>max_query_size</c>).
     /// </summary>

@@ -25,7 +25,7 @@ export type MetricQueryParts = {
 
 // Words the query language reads as keywords or literals: a metric name part that is one is quoted.
 const reserved = new Set([
-  'and', 'or', 'not', 'in', 'like', 'ci_contains', 'matches', 'true', 'false', 'null', 'if', 'then', 'else', 'select',
+  'and', 'or', 'not', 'in', 'like', 'ci_contains', 'matches', 'search', 'true', 'false', 'null', 'if', 'then', 'else', 'select',
   'where', 'group', 'by', 'having', 'order', 'limit', 'asc', 'desc', 'time', 'distinct', 'metric',
 ])
 
