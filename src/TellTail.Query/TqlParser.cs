@@ -1968,11 +1968,13 @@ public static partial class TqlParser
             BuiltInProperty { Field: Query.BuiltIn.Id } => throw new TqlException("@Id can only be compared with a UUID string.", operand.Span),
             NowLiteral => throw NowOnlyWithTimestamp(operand.Span),
             DurationLiteral => throw DurationOnlyWithNow(operand.Span),
-            _ when StatsColumnIn(operand) is { Type: ColumnType.Time } => throw new TqlException(
-                $"{operand.ToColumnText()} is a time bucket: sort by it or list it as it is; it can't be compared or computed with (filter @Timestamp before stats instead).",
-                operand.Span),
+            _ when StatsColumnIn(operand) is { Type: ColumnType.Time } => throw TimeBucketUsed(operand),
             _ => operand,
         };
+
+        private static TqlException TimeBucketUsed(Operand operand) => new(
+            $"{operand.ToColumnText()} is a time bucket: sort by it or list it as it is; it can't be compared or computed with (filter @Timestamp before stats instead).",
+            operand.Span);
 
         private static TqlException NowOnlyWithTimestamp(TextSpan span) =>
             new("now() can only be compared with @Timestamp, such as @Timestamp > now() - 1h.", span);
@@ -2844,6 +2846,9 @@ public static partial class TqlParser
             StringLiteral text => new TextMatch(
                 new BuiltInProperty(target != TqlTarget.Events ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
                 TextMatchOperator.CiContains, text, text.Span),
+
+            // A time bucket on its own (t contains 'x'): it compares with nothing, so there's no comparison to suggest (Opus r6).
+            Property bucket when StatsColumnIn(bucket) is { Type: ColumnType.Time } => throw TimeBucketUsed(bucket),
             _ => throw new TqlException(
                 node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'."
                 : _clause is not null ? "Expected a condition on aggregates, such as count(*) > 10."

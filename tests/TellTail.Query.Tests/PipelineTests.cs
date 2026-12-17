@@ -135,6 +135,7 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) by time(5m) | where time(5m) not in [null]", "time(5m) is a time bucket")]
     [InlineData("| stats count(*) by time(5m) as t | eval u = t | where u in [null]", "u is a time bucket")]
     [InlineData("| stats count(*) by time(5m) as t | where has(t)", "t is a time bucket")]
+    [InlineData("| stats count(*) by time(5m) as t | where t contains 'x'", "t is a time bucket: sort by it or list it as it is")]
     [InlineData("| stats count(*) by time(5m) as t | where t in ['2026-12-03T10:00:00Z']", "t is a time bucket")]
     [InlineData("| sort if @Level = 'Error' then A else B", "Can't tell whether this if gives a number, text or a boolean")]
     [InlineData("| stats first(@Level) as l by @Service | where l >= 'Loud'", "l >= compares severity; use one of")]
@@ -542,6 +543,17 @@ public sealed class PipelineTests
             + "WHERE coalesce(lowerUTF8(replaceAll(replaceAll(service, 'İ', 'I'), 'Σ', 'σ')) = {tql0:String}, false) "
             + "ORDER BY timestamp ASC NULLS LAST, timestamp DESC, toString(id) DESC LIMIT 2",
             SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "2").Sql);
+    }
+
+    // Unsorted, rows tied on a first aggregate of an attribute's JSON are in a select's order: by its number, then its text
+    // (Opus r6), not by the exact integer sort uses.
+    [Fact]
+    public void Unsorted_stats_rows_order_a_json_first_aggregate_as_a_select_does()
+    {
+        string Sql(string query) => SqlTranslator.TranslateAggregate(TqlParser.ParseAggregate(query), DuckDbDialect.Instance, "events", [], "$limit").Sql;
+
+        Assert.EndsWith("ORDER BY TRY_CAST(tql_c1 AS DOUBLE) DESC NULLS LAST, tql_c1 DESC NULLS LAST, tql_c0 ASC NULLS LAST LIMIT $limit", Sql("| stats first(Code) by @Service"), StringComparison.Ordinal);
+        Assert.Contains("ORDER BY TRY_CAST(a0 AS DOUBLE) DESC NULLS LAST, a0 DESC NULLS LAST, g0 ASC NULLS LAST", Sql("select first(Code) group by @Service"), StringComparison.Ordinal);
     }
 
     [Fact]
