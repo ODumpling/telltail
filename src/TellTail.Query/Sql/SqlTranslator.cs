@@ -603,6 +603,8 @@ public static partial class SqlTranslator
                     return dialect.HourOfDay(Column(BuiltIn.Timestamp).Column);
                 case TqlFunction.DayOfWeek:
                     return dialect.DayOfWeek(Column(BuiltIn.Timestamp).Column);
+                case TqlFunction.TypeOf when Unaliased(arguments[0]) is StatsColumn column:
+                    return dialect.JsonTextTypeName(StatsAlias(column));
                 case TqlFunction.TypeOf:
                     {
                         var (column, path, _) = Json((Property)Resolve(arguments[0]));

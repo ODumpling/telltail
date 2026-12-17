@@ -435,6 +435,8 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string JsonTextArrayLength(string text) => JsonArrayLength(text, ReadText);
 
+    public string JsonTextTypeName(string text) => JsonTypeName(text, ReadText);
+
     // JSONExtractArrayRaw gives each element's raw text ([] for a value that isn't an array). Like JSONExtractRaw, it
     // writes a whole double as an integer (1.0 → 1); ingest stores no whole double that an exact integer comparison
     // (JsonInteger) could then read differently (see EventNormalizer: those of 2^53 to 2^64 in size become integers).

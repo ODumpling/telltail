@@ -310,6 +310,9 @@ public interface ISqlDialect
     /// </summary>
     string JsonTypeName(string column, string path);
 
+    /// <summary>SQL expression: <see cref="JsonTypeName"/> of JSON text <paramref name="text"/> (as <see cref="JsonText"/> writes one).</summary>
+    string JsonTextTypeName(string text);
+
     /// <summary>
     /// SQL expression: the number of elements (a double) of the JSON array at <paramref name="path"/> in
     /// <paramref name="column"/>; NULL when the value there isn't an array (or is missing).

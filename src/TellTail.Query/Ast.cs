@@ -173,7 +173,7 @@ public sealed record ValueComparison(Operand Left, ComparisonOperator Operator, 
     /// <summary>The value types to compare the sides as; <see cref="ValueTypes.None"/> when one side is <c>null</c>.</summary>
     public ValueTypes Types =>
         Left is NullLiteral || Right is NullLiteral ? ValueTypes.None
-        : Left.Types() & Right.Types() & (Operator.IsOrdering() ? ~ValueTypes.Boolean : ValueTypes.Any);
+        : Left.Types() & Right.Types() & (Operator.IsOrdering() ? ValueTypes.Any & ~ValueTypes.Boolean : ValueTypes.Any);
 
     public override string ToString() => $"({Left} {Operator.Symbol()} {Right})";
 }

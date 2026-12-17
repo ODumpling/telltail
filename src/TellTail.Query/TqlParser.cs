@@ -1083,7 +1083,7 @@ public static partial class TqlParser
                     var distinct = Advance();
                     if (_current.Kind == TokenKind.RightParen)
                     {
-                        argument = new AttributeProperty(distinct.Path!, distinct.Span); // an attribute called distinct
+                        argument = PropertyOf(distinct)!; // an attribute (or a piped query's field) called distinct
                     }
                     else
                     {
@@ -1767,6 +1767,7 @@ public static partial class TqlParser
                     ? [p] // a field of @Timestamp is printed as named
                     : throw new TqlException($"{name} takes @Timestamp, such as {example}.", arguments[0].Span),
                 TqlFunction.TypeOf => arguments[0] is AttributeProperty or ElementProperty or ComputedProperty { Alias: AttributeProperty }
+                    || StatsColumnIn(arguments[0]) is { Type: ColumnType.Json } // after stats, a column of an attribute's value
                     ? [(Property)arguments[0]]
                     : throw new TqlException($"{name} takes an attribute, such as {example}; built-ins and resource attributes have fixed types.", arguments[0].Span),
                 TqlFunction.Substring => [RequireText(arguments[0], name), .. arguments.Skip(1).Select(a => RequireCount(a, name))],
@@ -1927,6 +1928,9 @@ public static partial class TqlParser
             BuiltInProperty { Field: Query.BuiltIn.Id } => throw new TqlException("@Id can only be compared with a UUID string.", operand.Span),
             NowLiteral => throw NowOnlyWithTimestamp(operand.Span),
             DurationLiteral => throw DurationOnlyWithNow(operand.Span),
+            _ when StatsColumnIn(operand) is { Type: ColumnType.Time } => throw new TqlException(
+                $"{operand.ToColumnText()} is a time bucket: sort by it or list it as it is; it can't be compared or computed with (filter @Timestamp before stats instead).",
+                operand.Span),
             _ => operand,
         };
 
@@ -2082,7 +2086,7 @@ public static partial class TqlParser
             // @Level, or an if that can give it.
             static bool ReadsLevel(Operand operand) => operand switch
             {
-                BuiltInProperty { Field: Query.BuiltIn.Level } => true,
+                BuiltInProperty { Field: Query.BuiltIn.Level } or StatsColumn { Level: true } => true,
                 ComputedProperty c => ReadsLevel(c.Value),
                 Conditional c => ReadsLevel(c.Then) || ReadsLevel(c.Else),
                 _ => false,
@@ -2623,14 +2627,17 @@ public static partial class TqlParser
         }
 
         // A piped query's field that is a stats column of @Level (StatsColumn.Level).
-        private static bool IsLevelColumn(TqlNode node)
+        private static bool IsLevelColumn(TqlNode node) => StatsColumnIn(node) is { Level: true };
+
+        // The column of the stats rows node is, through a piped query's fields of fields; else null.
+        private static StatsColumn? StatsColumnIn(TqlNode node)
         {
             while (node is ComputedProperty field)
             {
                 node = field.Value;
             }
 
-            return node is StatsColumn { Level: true };
+            return node as StatsColumn;
         }
 
         // The condition an ArrayMatch tests on each element (the innermost, for an element of an element).

@@ -35,8 +35,10 @@ public static partial class TqlParser
         // While a piped query's stages are parsed: the fields its names can name.
         private PipeScope? _scope;
 
-        // The characters the query's lookups bind (see QueryLookups.MaxLength).
+        // The characters the query's lookups bind (see QueryLookups.MaxLength), and the rows bound of each table by key
+        // column: a table looked up again by the same column sends the same rows (the same parameters), counted once.
         private long _lookupLength;
+        private readonly Dictionary<(string Table, int Key), LookupRows> _lookupRows = [];
 
         // The fields in scope, by the text that names each (ComputedProperty.Local). Before stats, a field shadows the
         // attribute of its name (a name of one key); after it (Events: the scope stats read), the rows are its groups,
@@ -433,14 +435,18 @@ public static partial class TqlParser
             }
 
             // (Bound only up to what the query has left to send: past it, no more rows are written out.)
-            var rows = QueryLookups.Bind(found, key, table, tableToken.Span, QueryLookups.MaxLength - _lookupLength);
-            _lookupLength += rows.Length;
+            if (!_lookupRows.TryGetValue((table, key), out var rows))
+            {
+                rows = _lookupRows[(table, key)] = QueryLookups.Bind(found, key, table, tableToken.Span, QueryLookups.MaxLength - _lookupLength);
+                _lookupLength += rows.Length;
+            }
+
             if (_lookupLength > QueryLookups.MaxLength)
             {
                 throw new TqlException(
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"The lookup tables of this query are too large to send with it (over {QueryLookups.MaxLength / 1024:N0} KB). Look up smaller tables."),
+                        $"The lookup tables of this query are too large to send with it (over {QueryLookups.MaxLength / 1024:N0} KB as sent, URL-encoded: often three times their size as CSV or more). Look up smaller tables."),
                     tableToken.Span);
             }
 
@@ -526,7 +532,10 @@ public static partial class TqlParser
 
                 var column = new StatsColumn(i, type, name, nodes[i].Span)
                 {
-                    Level = nodes[i] is PropertyGroup { Property: var key } && Resolve(key) is BuiltInProperty { Field: Query.BuiltIn.Level },
+                    // A key of @Level, or its first or last.
+                    Level = nodes[i] is PropertyGroup { Property: var key } && Resolve(key) is BuiltInProperty { Field: Query.BuiltIn.Level }
+                        || nodes[i] is Aggregate { Function: AggregateFunction.First or AggregateFunction.Last, Argument: Property argument }
+                            && Resolve(argument) is BuiltInProperty { Field: Query.BuiltIn.Level },
                 };
                 rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
                 output.Add((name, rows.Fields[name]));
@@ -576,6 +585,11 @@ public static partial class TqlParser
                 if (value.Types() is ValueTypes.Boolean or ValueTypes.None)
                 {
                     throw new TqlException($"sort takes a number, text, a time or a property; this is {Describe(value.Types())}.", value.Span);
+                }
+
+                if (value is not Property && value.Types() == ValueTypes.Any)
+                {
+                    throw UnknownType(value); // an if of attributes: sorted as text, a number would be null
                 }
 
                 var descending = false;
@@ -762,6 +776,7 @@ public static partial class TqlParser
         // (lower('api')): ClickHouse can't join on a constant, and every event would get the same row.
         private static bool ReadsEvents(Operand value)
         {
+            var seen = new HashSet<TqlNode>(ReferenceEqualityComparer.Instance); // each field walked once, however often used
             var pending = new Stack<TqlNode>([value]);
             while (pending.TryPop(out var node))
             {
@@ -770,9 +785,12 @@ public static partial class TqlParser
                     return true;
                 }
 
-                foreach (var child in TqlTree.Children(node))
+                if (node is not ComputedProperty || seen.Add(node))
                 {
-                    pending.Push(child);
+                    foreach (var child in TqlTree.Children(node))
+                    {
+                        pending.Push(child);
+                    }
                 }
             }
 

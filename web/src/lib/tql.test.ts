@@ -360,6 +360,9 @@ describe('tqlCompletions in piped queries', () => {
     expect(wrapped).toContain('Elapsed')
     expect(wrapped).not.toContain('(Elapsed)')
     expect(wrapped.some((w) => w.includes('+'))).toBe(false)
+    const bucketPlus = piped('| stats count(*) by time(5m) + (1) | where ‸')
+    expect(bucketPlus).not.toContain('time(5m)')
+    expect(bucketPlus).not.toContain('time(5m) + (1)')
   })
 
   it('offers the fields earlier stages give, alongside properties', () => {

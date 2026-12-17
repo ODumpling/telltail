@@ -228,8 +228,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         put.EnsureSuccessStatusCode();
 
         var folded = await PipelineAsync("| lookup `pipe-owners` on service = if starts_with('api', 'a') then 'api' else @Service | stats count(*) by team");
+        var nullTest = await PipelineAsync("| eval k = if @Level = null then 'api' else 'web' | lookup `pipe-owners` on service = k | stats count(*) by team");
 
         Assert.Equal(["core|10"], Rows(folded));
+        Assert.Equal(["null|10"], Rows(nullTest));
     }
 
     /// <summary>Integers a double can't tell apart sort by their exact value, before stats and after.</summary>
@@ -241,6 +243,22 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(["-9007199254740993", "-9007199254740992"], Rows(rows));
         Assert.Equal(["-9007199254740992|1", "-9007199254740993|1"], Rows(grouped));
+    }
+
+    /// <summary>
+    /// After stats, the first or last <c>@Level</c> orders by severity; typeof() of an attribute's column is its value's
+    /// type; count(distinct) counts a field called distinct.
+    /// </summary>
+    [Fact]
+    public async Task Stats_columns_of_levels_and_attributes_keep_their_meaning()
+    {
+        var first = await PipelineAsync("| stats first(@Level) as l by @Service | where l >= 'Warning' | sort @Service");
+        var types = await PipelineAsync("| stats count(*) by Tags | eval t = typeof(Tags) | fields t | sort t");
+        var distinct = await PipelineAsync("| eval distinct = @Service | stats count(distinct)");
+
+        Assert.Equal(["db|Error", "web|Error", "null|Error"], Rows(first));
+        Assert.Equal(["array", "array", "string", "null"], Rows(types));
+        Assert.Equal(["9"], Rows(distinct));
     }
 
     /// <summary>parse takes up to eight groups, the last as the stores and live tail pick it out.</summary>

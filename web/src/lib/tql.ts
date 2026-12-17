@@ -712,12 +712,7 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
 /** The tokens without the parentheses around them all: (Http.Status) is Http.Status, (a) + (b) stays as it is. */
 function unwrapped(written: Token[]): Token[] {
   let part = written
-  while (part.length > 2 && part[0].type === 'open' && part.at(-1)?.type === 'close') {
-    let depth = 0
-    const closes = part.findIndex((t) => (depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0) === 0)
-    if (closes !== part.length - 1) break
-    part = part.slice(1, -1)
-  }
+  while (part.length > 2 && part[0].type === 'open' && closesAtEnd(part)) part = part.slice(1, -1)
   return part
 }
 
@@ -725,7 +720,14 @@ function unwrapped(written: Token[]): Token[] {
 function isNamedKey(part: Token[]): boolean {
   const [first, second] = part
   if (part.length === 1) return first.type === 'name' || first.type === 'builtin'
-  return first.type === 'name' && first.text.toLowerCase() === 'time' && second?.type === 'open' && part.at(-1)?.type === 'close'
+  // time(...) as a whole: its parenthesis closes at the end (not time(5m) + (1)).
+  return first.type === 'name' && first.text.toLowerCase() === 'time' && second?.type === 'open' && closesAtEnd(part.slice(1))
+}
+
+/** Whether the parenthesis the tokens start with closes at their last token. */
+function closesAtEnd(part: Token[]): boolean {
+  let depth = 0
+  return part.findIndex((t) => (depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0) === 0) === part.length - 1
 }
 
 /**

@@ -29,6 +29,8 @@ public sealed class PipelineTests
     [InlineData("| eval `if` = 1, `and` = 2 | where `if` = 1 and `and` = 2 | stats count(*) as `if` | where `if` > 0", "| eval `if` = 1, `and` = 2 | where ((`if` = 1) and (`and` = 2)) | stats count(*) as `if` | where (`if` > 0)")]
     [InlineData("| eval t = @Timestamp | eval t2 = t | eval h = hour_of_day(t2) | stats count(*) by h", "| eval t = @Timestamp | eval t2 = t | eval h = hour_of_day(t2) | stats count(*) by h")]
     [InlineData("| eval a = Http | eval b = a | eval t = typeof(b)", "| eval a = Http | eval b = a | eval t = typeof(b)")]
+    [InlineData("| stats count(*) by Tags | eval t = typeof(Tags)", "| stats count(*) by Tags | eval t = typeof(Tags)")]
+    [InlineData("| eval distinct = @Service | stats count(distinct), count(distinct distinct)", "| eval distinct = @Service | stats count(distinct), count(distinct distinct)")]
     [InlineData("| stats count(*) by @Level as l | where l >= 'warning' and 'Error' > l", "| stats count(*) by @Level as l | where ((l >= 'Warning') and (l < 'Error'))")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
@@ -109,6 +111,13 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) by @Level as l | where l >= 'Loud'", "l >= compares severity; use one of 'Verbose', 'Debug'")]
     [InlineData("| stats count(*) by @Level as l | eval m = l | where 3 < m", "m > compares severity")]
     [InlineData("a = 1 || b = 2", "|| isn't an operator: join conditions with or. A single | starts a stage of a piped query.")]
+    [InlineData("| stats count(*) by time(5m) as t | sort if count(*) > 0 then t else t", "t is a time bucket: sort by it or list it as it is")]
+    [InlineData("| stats count(*) by time(5m) as t | where t <= t", "t is a time bucket")]
+    [InlineData("| stats count(*) by time(5m) as t | where (if count(*) > 0 then t else null) = null", "t is a time bucket")]
+    [InlineData("| stats count(*) by time(5m) | eval x = time(5m) + 1", "time(5m) is a time bucket")]
+    [InlineData("| sort if @Level = 'Error' then A else B", "Can't tell whether this if gives a number, text or a boolean")]
+    [InlineData("| stats first(@Level) as l by @Service | where l >= 'Loud'", "l >= compares severity; use one of")]
+    [InlineData("| stats count(*) by @Level as l | eval x = if count(*) > 0 then l else 'Error' | where x >= 'Warning'", "@Level >= compares severity; compare it with a level name")]
     [InlineData("| where a = 1 || b = 2", "|| isn't an operator: join conditions with or.")]
     public void Rejects_what_isnt_a_pipeline(string tql, string message)
     {
@@ -333,6 +342,36 @@ public sealed class PipelineTests
         var printed = query.ToQueryText();
         Assert.Equal("(@Level = 'Error') | fields @Timestamp, @Level, @Message", printed);
         Assert.Equal(query.Columns.Select(c => c.Name), TqlParser.ParseAggregate(printed).Columns.Select(c => c.Name));
+    }
+
+    [Fact]
+    public void A_table_looked_up_again_by_the_same_column_counts_once()
+    {
+        // One table's rows take most of what a query can send: twice is too much, unless it is the same rows again.
+        var rows = Enumerable.Range(0, 1500).Select(i => (IReadOnlyList<string>)[$"key{i}", new string('x', 100)]).ToList();
+        var lookups = new QueryLookups().Add("t", ["k", "v"], rows).Add("t2", ["k", "v"], rows);
+        var twice = TqlParser.ParseAggregate("| lookup t on k = @Service | lookup t on k = @Message", lookups: lookups);
+        var stages = twice.Pipeline!.Lookups.ToList();
+        Assert.Same(stages[0].Rows, stages[1].Rows);
+        Assert.Contains(
+            "too large to send with it (over 256 KB as sent, URL-encoded",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup t on k = @Service | lookup t2 on k = @Message", lookups: lookups)).Message,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Columns_of_the_level_and_of_attributes_after_stats()
+    {
+        // first() and last() of @Level order by severity; typeof() reads a column of an attribute's value.
+        var query = TqlParser.ParseAggregate("| stats first(@Level) as l, last(Tags) as t by @Service | where l >= 'warning' and typeof(t) = 'array'");
+        var duck = SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1").Sql;
+        Assert.Contains("coalesce(CASE tql_c1 WHEN 'Verbose' THEN 0", duck, StringComparison.Ordinal);
+        Assert.Contains("CASE json_type(tql_c2, '$') WHEN 'VARCHAR' THEN 'string'", duck, StringComparison.Ordinal);
+        Assert.Contains("JSONType(tql_c2) = 'Array', 'array'", SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql, StringComparison.Ordinal);
+
+        // count(distinct) counts a field called distinct.
+        var distinct = TqlParser.ParseAggregate("| eval distinct = @Service | stats count(distinct)");
+        Assert.IsType<ComputedProperty>(distinct.Aggregates.Single().Argument);
     }
 
     [Fact]

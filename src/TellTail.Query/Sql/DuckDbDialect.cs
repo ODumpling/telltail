@@ -217,6 +217,8 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string JsonTextArrayLength(string text) => JsonArrayLength(text, "'$'");
 
+    public string JsonTextTypeName(string text) => JsonTypeName(text, "'$'");
+
     // json_type and the other JSON functions read a path where it is used.
     public SqlFragment ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, SqlFragment> body) => body(values);
 
