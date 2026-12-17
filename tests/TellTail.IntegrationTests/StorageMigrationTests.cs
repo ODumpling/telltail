@@ -7,6 +7,7 @@ using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Data.Audit;
 using TellTail.Migration.Events;
@@ -75,10 +76,28 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             await IngestAsync(server, "dual-written", T0.AddDays(1));
             Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'dual-written'"));
 
-            // Paused, then a segment is sealed: it stays uncopied across the restart.
+            // A metric point too (council r1, Neon: the catch-up copies every signal's segments sealed since).
+            await server.Services.GetRequiredService<IMetricStore>().AppendAsync(
+                [
+                    new MetricPoint
+                    {
+                        Name = "dual-written",
+                        Type = TellTail.Query.MetricType.Gauge,
+                        Temporality = MetricTemporalities.Unspecified,
+                        Timestamp = T0.AddDays(1),
+                        StartTime = T0.AddDays(1),
+                        Value = 1,
+                        Attributes = new Dictionary<string, System.Text.Json.JsonElement>(),
+                        IngestedAt = T0.AddDays(1),
+                    },
+                ],
+                Ct);
+
+            // Paused, then segments are sealed: they stay uncopied across the restart.
             Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/pause", null, Ct)).StatusCode);
             Assert.Equal(MigrationPhases.Paused, (await StatusAsync(admin)).Status.Phase);
             await store.SealAsync(Ct);
+            await store.SealMetricsAsync(Ct);
         }
 
         await using (var server = TellTailFactory.WithDataPath(_dataPath))
@@ -91,8 +110,10 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume", null, Ct)).StatusCode);
             var ready = await WaitForAsync(admin, MigrationPhases.Ready);
             Assert.Equal((4, 4), (ready.Progress!.SegmentsDone, ready.Progress.SegmentsTotal));
-            // The new segment's row was dual-written: copied without a second copy.
+            // The new segments' rows were dual-written: copied without a second copy.
             Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'dual-written'"));
+            Assert.Equal(0L, Assert.Single(EventMigrationState.Read(_dataPath)!.Copied.Values, c => c.Signal == "metric_points").Inserted);
+            Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM metric_points WHERE name = 'dual-written'"));
 
             // Left hot at the cutover and not in ClickHouse (written before the migration's state was read): the
             // cutover seals and copies it.

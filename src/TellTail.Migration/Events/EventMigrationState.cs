@@ -31,10 +31,10 @@ public sealed record SegmentCheckpoint(
     string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int PrintVersion = 0)
 {
     /// <summary>
-    /// The fingerprints' rules: 2 since rows are told by every column and attributes rewritten by #331's rules (#334); 0
-    /// before (or none).
+    /// The fingerprints' rules: 3 since rows are told by every column and attributes rewritten by #331's rules (#334; a
+    /// profile sample's trace and span ids as they are since 3); 0 before (or none).
     /// </summary>
-    public const int CurrentPrintVersion = 2;
+    public const int CurrentPrintVersion = 3;
 
     /// <summary>Whether its days have fingerprints made by the current rules.</summary>
     [JsonIgnore]

@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
@@ -305,8 +304,9 @@ public sealed class ClickHouseMigration : IDisposable
 
     /// <summary>
     /// Rows of a segment one part of its move handles (a part of its light keys, by hash): the server holds the part's light
-    /// keys and the keys of the rows to insert as sets, about a hundred bytes per row. The cutover's repair takes the rows
-    /// it inserts in parts of this size too. Settable for tests.
+    /// keys and the keys of the rows to insert as sets, of fixed width whatever the columns hold (<see cref="Signal.LightSet"/>,
+    /// <see cref="Signal.IdentityHash"/>), some tens of bytes per row. The cutover's repair takes its light keys and the
+    /// rows it inserts in parts of this size too. Settable for tests.
     /// </summary>
     internal long KeysPerPart { get; set; } = 1_000_000;
 
@@ -504,7 +504,9 @@ public sealed class ClickHouseMigration : IDisposable
         var catalog = store is null ? null : await ListCatalogAsync(store, cancellationToken);
         var clickHouse = new Dictionary<string, Dictionary<DateOnly, DayPrint>>();
         var checkedDays = catalog is null ? null : new Dictionary<string, Dictionary<DateOnly, (DayPrint, DayPrint, DayCount)>>();
-        var segments = paths.Where(_state.Copied.ContainsKey).ToHashSet(StringComparer.Ordinal);
+        // Every segment copied so far: ClickHouse's counts below hold its rows (the cutover counts again the days of those
+        // copied after).
+        var segments = _state.Copied.Keys.ToHashSet(StringComparer.Ordinal);
         foreach (var signal in Signals)
         {
             clickHouse[signal.Name] = await CountClickHouseDaysAsync(signal, null, cancellationToken);
@@ -515,7 +517,6 @@ public sealed class ClickHouseMigration : IDisposable
 
             // The copied ones: a segment sealed since is copied by the cutover, which checks its days again.
             var copied = catalog[signal.Name].Where(s => _state.Copied.TryGetValue(s.Path, out var c) && c.Fingerprinted).ToList();
-            segments.UnionWith(copied.Select(s => s.Path));
             var embedded = await CountEmbeddedDaysAsync(copied, cancellationToken);
             var before = new Dictionary<DateOnly, DayPrint>(clickHouse[signal.Name]);
             try
@@ -632,8 +633,21 @@ public sealed class ClickHouseMigration : IDisposable
             }
             else
             {
-                var recount = segments.Where(s => !baseline.Segments.Contains(s.Path)).SelectMany(s => _state.Copied[s.Path].Days!).Select(d => d.Day).ToHashSet();
+                // The days of the segments copied since the baseline, cataloged or deleted since (retention): their rows
+                // reached ClickHouse after it (every cataloged segment is copied by now).
+                var recount = _state.Copied.Values.Where(c => c.Signal == signal.Name && !baseline.Segments.Contains(c.Path))
+                    .SelectMany(c => c.Days ?? []).Select(d => d.Day).ToHashSet();
                 clickHouse = new Dictionary<DateOnly, DayPrint>(baseline.ClickHouse.GetValueOrDefault(signal.Name) ?? []);
+
+                // A baseline the command saved may be days old: ClickHouse's rows per day now (reading the time column
+                // only); a day whose count isn't the baseline's changed since in a way no segment sealed since explains
+                // (rows deleted, or written there otherwise), so its fingerprint is made again. (The server's own, made
+                // by the same run just before, is used as it is.)
+                if (baseline.Saved)
+                {
+                    var rows = await CountClickHouseRowsAsync(signal, cancellationToken);
+                    recount.UnionWith(rows.Keys.Union(clickHouse.Keys).Where(d => rows.GetValueOrDefault(d) != clickHouse.GetValueOrDefault(d).Rows));
+                }
                 if (recount.Count > 0)
                 {
                     var recounted = await CountClickHouseDaysAsync(signal, recount, cancellationToken);
@@ -663,18 +677,17 @@ public sealed class ClickHouseMigration : IDisposable
             // saved baseline starts from them.
             if (baseline?.Saved == true)
             {
-                SaveBaseline([.. baseline.Segments.Union(catalog.Values.SelectMany(c => c).Select(s => s.Path))], counted);
+                SaveBaseline([.. _state.Copied.Keys], counted);
             }
 
             throw new VerificationFailedException(days);
         }
 
-        // Left by interrupted copies (of segments since deleted by retention; others were recopied) and checks.
-        var ours = _state.Snapshot.Concat(_state.Copied.Keys).Concat(_state.Suspect)
-            .Select(p => Signals.SingleOrDefault(s => p.StartsWith(s.Folder + "/", StringComparison.Ordinal)) is { } s ? StagingTable(s, p) : null)
-            .OfType<string>()
-            .Concat(Signals.Select(CheckTable)).ToHashSet(StringComparer.Ordinal);
-        foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(t => ours.Contains(StagingOf(t))))
+        // Left by interrupted copies (of segments since deleted by retention; others were recopied) and checks, whatever
+        // their segment: the database was empty when the migration started (OpenAsync), so the tables named as the
+        // migration's staging and check tables are its own; none is in use (WaitForAbandonedWritesAsync).
+        var checks = Signals.Select(CheckTable).ToHashSet(StringComparer.Ordinal);
+        foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(t => checks.Contains(StagingOf(t)) || IsStagingTable(StagingOf(t))))
         {
             await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
         }
@@ -697,10 +710,14 @@ public sealed class ClickHouseMigration : IDisposable
     /// ClickHouse goes on, and a copy of the segment holding their rows, not seeing them yet, would store them twice. They
     /// are never stopped: ClickHouse 26.x may still store a stopped insert's rows after it has left the process list. One
     /// still running after <see cref="AbandonedWriteTimeout"/> stops the migration (try again later); a dual-write started
-    /// after this call holds rows of later batches only, in no segment listed before it.
+    /// after this call holds rows of later batches only, in no segment listed before it. Before that, ends the statements
+    /// of the migration's own earlier copies and checks still running there, whatever their segment (one since deleted by
+    /// retention is copied no more, so its redo won't wait for it): under the lock, every one is an earlier run's, and its
+    /// inserts into the real tables would land after this run counted them (<see cref="StopEarlierCopyAsync"/>).
     /// </summary>
     internal async Task WaitForAbandonedWritesAsync(CancellationToken cancellationToken)
     {
+        await StopEarlierCopyAsync($"telltail-migration:{_database}:", "copy or check of the migration", cancellationToken);
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("comment", DualWriteComment);
         parameters.AddParameter("since", Convert.ToInt64(
@@ -804,7 +821,7 @@ public sealed class ClickHouseMigration : IDisposable
             // Every staged row is there, as often as the segment holds it (rows more often there: the cutover checks).
             for (var part = 0; part < parts; part++)
             {
-                if (await CountAsync($"SELECT count() FROM ({NeedQuery(signal, stage.Source, range, InPart(signal, parts, part))})",
+                if (await CountAsync($"SELECT sum(m_n) FROM ({NeedQuery(signal, stage.Source, range, InPart(signal, parts, part))})",
                     stage.QueryId + "absent" + PartSuffix(parts, part), cancellationToken, spill: true) is > 0 and var missing)
                 {
                     throw new EventMigrationException($"Segment {path}: {missing} of its rows not found in ClickHouse after the copy, as often as it holds them.");
@@ -839,16 +856,17 @@ public sealed class ClickHouseMigration : IDisposable
         await RunAsync($"CREATE TABLE {need} (n_key FixedString(16), n_n UInt64, n_s UInt64) ENGINE = MergeTree ORDER BY n_key", queryId + "create-need" + suffix, cancellationToken);
         await RunAsync($"INSERT INTO {need} {NeedQuery(signal, stage.Source, range, inPart)}", queryId + "need" + suffix, cancellationToken, spill: true);
 
-        long rows, partial;
+        long rows, whole, partial;
         using (var reader = await _client.ExecuteReaderAsync(
-            $"SELECT sum(n_n), countIf(n_n < n_s) FROM {need}", null, new QueryOptions { QueryId = queryId + "needed" + suffix }, cancellationToken))
+            $"SELECT sum(n_n), countIf(n_n = n_s), countIf(n_n < n_s) FROM {need}", null, new QueryOptions { QueryId = queryId + "needed" + suffix }, cancellationToken))
         {
             await reader.ReadAsync(cancellationToken);
             rows = Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture);
-            partial = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+            whole = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+            partial = Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture);
         }
 
-        if (rows > 0)
+        if (whole > 0)
         {
             await RunAsync(
                 $"""
@@ -876,11 +894,11 @@ public sealed class ClickHouseMigration : IDisposable
     /// </summary>
     private static string NeedQuery(Signal signal, string source, string range, string inPart) =>
         $"""
-        SELECT m_key, toUInt64(sum(m_s) - sum(m_t)), toUInt64(sum(m_s)) FROM (
+        SELECT m_key, toUInt64(sum(m_s) - sum(m_t)) AS m_n, toUInt64(sum(m_s)) FROM (
             SELECT {signal.IdentityHash} AS m_key, toInt64(1) AS m_s, toInt64(0) AS m_t FROM {source} WHERE {inPart}
             UNION ALL
             SELECT {signal.IdentityHash}, toInt64(0), toInt64(1) FROM {signal.Table}
-            WHERE {range} AND {inPart} AND {signal.LightKey} IN (SELECT {signal.LightKey} FROM {source} WHERE {inPart})
+            WHERE {range} AND {inPart} AND {signal.LightSet} IN (SELECT {signal.LightSet} FROM {source} WHERE {inPart})
         ) GROUP BY m_key HAVING sum(m_s) > sum(m_t)
         """;
 
@@ -920,7 +938,7 @@ public sealed class ClickHouseMigration : IDisposable
                         SELECT {signal.LightKey} AS a_light, {signal.IdentityHash} AS a_key, toInt64(1) AS a_s, toInt64(0) AS a_t FROM {stage.Source} WHERE {inPart}
                         UNION ALL
                         SELECT {signal.LightKey}, {signal.IdentityHash}, toInt64(0), toInt64(1) FROM {signal.Table}
-                        WHERE {range} AND {inPart} AND {signal.LightKey} IN (SELECT {signal.LightKey} FROM {stage.Source} WHERE {inPart})
+                        WHERE {range} AND {inPart} AND {signal.LightSet} IN (SELECT {signal.LightSet} FROM {stage.Source} WHERE {inPart})
                     ) GROUP BY a_light, a_key
                 ) GROUP BY a_light HAVING countIf(a_ss > a_tt) > 0 AND countIf(a_ss = 0) > 0
             )
@@ -958,7 +976,7 @@ public sealed class ClickHouseMigration : IDisposable
         var file = Path.Combine(_dataPath, path);
         var staging = StagingTable(signal, path);
         var queryId = $"telltail-migration:{_database}:{staging}:";
-        await StopEarlierCopyAsync(queryId, path, cancellationToken);
+        await StopEarlierCopyAsync(queryId, $"copy of segment {path}", cancellationToken);
         await DropStageAsync(new Stage(staging, staging, queryId, 0, 0), cancellationToken);
         await RunAsync($"CREATE TABLE {staging} AS {signal.Table}", queryId + "create", cancellationToken);
 
@@ -1031,6 +1049,13 @@ public sealed class ClickHouseMigration : IDisposable
     {
         await RunAsync($"DROP TABLE IF EXISTS {NeedTable(stage.Staging)}", stage.QueryId + "drop-need", cancellationToken);
         await RunAsync($"DROP TABLE IF EXISTS {FixedTable(stage.Staging)}", stage.QueryId + "drop-fixed", cancellationToken);
+
+        // Fixes tables an attempt that failed or was cut off left (FixAttributesAsync drops each part's when it can).
+        foreach (var fixes in (await StagingTablesAsync(cancellationToken)).Where(t => t != stage.Staging && StagingOf(t) == stage.Staging))
+        {
+            await RunAsync($"DROP TABLE IF EXISTS {fixes}", stage.QueryId + "drop-fixes", cancellationToken);
+        }
+
         await RunAsync($"DROP TABLE IF EXISTS {stage.Staging}", stage.QueryId + "drop", cancellationToken);
     }
 
@@ -1083,19 +1108,38 @@ public sealed class ClickHouseMigration : IDisposable
             // reads the staged attributes).
             var columns = signal.Columns;
             var from = staging;
-            if (await WriteAttributeFixesAsync(signal, path, staging, part, inPart, $"{queryId}fix{part}-", cancellationToken))
+            try
             {
-                columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS tql_attributes", StringComparison.Ordinal);
-                from = $"{staging} LEFT ANY JOIN {FixesTable(staging, part)} AS tql_fix ON {staging}.attributes = tql_fix.original";
+                if (await WriteAttributeFixesAsync(signal, path, staging, part, inPart, $"{queryId}fix{part}-", cancellationToken))
+                {
+                    columns = signal.Columns.Replace("attributes", $"if({AttributesToFix}, tql_fix.fixed, attributes) AS tql_attributes", StringComparison.Ordinal);
+                    from = $"{staging} LEFT ANY JOIN {FixesTable(staging, part)} AS tql_fix ON {staging}.attributes = tql_fix.original";
+                }
+
+                await RunAsync(
+                    $"""
+                    INSERT INTO {fixedTable} ({signal.Columns})
+                    SELECT {columns} FROM {from} WHERE {inPart}
+                    SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
+                    """,
+                    queryId + "fix" + PartSuffix(parts, part), cancellationToken);
+            }
+            catch
+            {
+                // The fixes table (Memory) holds its rows in the server's memory until it is dropped: a part that fails
+                // drops it too, if it can in a while (else the redo or the cutover does: DropStageAsync).
+                try
+                {
+                    using var drop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                    await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {FixesTable(staging, part)}", null, new QueryOptions { UseSession = false }, drop.Token);
+                }
+                catch (Exception e) when (e is ClickHouseServerException or HttpRequestException or IOException or OperationCanceledException)
+                {
+                }
+
+                throw;
             }
 
-            await RunAsync(
-                $"""
-                INSERT INTO {fixedTable} ({signal.Columns})
-                SELECT {columns} FROM {from} WHERE {inPart}
-                SETTINGS max_partitions_per_insert_block = 0, join_use_nulls = 0
-                """,
-                queryId + "fix" + PartSuffix(parts, part), cancellationToken);
             await RunAsync($"DROP TABLE IF EXISTS {FixesTable(staging, part)}", queryId + "drop-fixes" + PartSuffix(parts, part), cancellationToken);
         }
 
@@ -1119,7 +1163,7 @@ public sealed class ClickHouseMigration : IDisposable
     /// stopped insert's rows after it has left the process list, where nothing tells it apart. One that runs on past
     /// <see cref="EarlierCopyTimeout"/> stops the redo (try again later).
     /// </summary>
-    private async Task StopEarlierCopyAsync(string queryId, string path, CancellationToken cancellationToken)
+    private async Task StopEarlierCopyAsync(string queryId, string what, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("prefix", queryId);
@@ -1153,7 +1197,7 @@ public sealed class ClickHouseMigration : IDisposable
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new EventMigrationException($"An earlier copy of segment {path} is still writing in ClickHouse; try again once it ends.");
+            throw new EventMigrationException($"An earlier {what} is still writing in ClickHouse; try again once it ends.");
         }
     }
 
@@ -1394,6 +1438,20 @@ public sealed class ClickHouseMigration : IDisposable
         return prints;
     }
 
+    // ClickHouse's rows of the signal per day (reading its time column only).
+    private async Task<Dictionary<DateOnly, long>> CountClickHouseRowsAsync(Signal signal, CancellationToken cancellationToken)
+    {
+        var rows = new Dictionary<DateOnly, long>();
+        using var reader = await _client.ExecuteReaderAsync(
+            $"SELECT toString(toDate({signal.Time})) AS d, count() FROM {signal.Table} GROUP BY d", null, null, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rows[DateOnly.Parse(reader.GetString(0), CultureInfo.InvariantCulture)] = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+        }
+
+        return rows;
+    }
+
     private static List<SegmentDay> ToSegmentDays(Dictionary<DateOnly, DayPrint> prints) =>
         [.. prints.OrderBy(p => p.Key).Select(p => new SegmentDay(p.Key, p.Value.Rows, p.Value.Hash1, p.Value.Hash2))];
 
@@ -1481,7 +1539,7 @@ public sealed class ClickHouseMigration : IDisposable
             var dayRows = embedded.GetValueOrDefault(day).Rows + clickHouse.GetValueOrDefault(day).Rows;
             if (batch.Count > 0 && rows + dayRows > CheckRowsPerBatch)
             {
-                foreach (var (d, v) in await CheckBatchAsync(signal, segments, batch.ToHashSet(), deleted, cancellationToken))
+                foreach (var (d, v) in await CheckBatchAsync(signal, segments, batch.ToHashSet(), deleted, rows, cancellationToken))
                 {
                     verdicts[d] = v;
                 }
@@ -1496,7 +1554,7 @@ public sealed class ClickHouseMigration : IDisposable
 
         if (batch.Count > 0)
         {
-            foreach (var (d, v) in await CheckBatchAsync(signal, segments, batch.ToHashSet(), deleted, cancellationToken))
+            foreach (var (d, v) in await CheckBatchAsync(signal, segments, batch.ToHashSet(), deleted, rows, cancellationToken))
             {
                 verdicts[d] = v;
             }
@@ -1558,13 +1616,13 @@ public sealed class ClickHouseMigration : IDisposable
     /// verdict gives a few of the light keys whose rows differ, with their rows on each side.
     /// </summary>
     private async Task<Dictionary<DateOnly, DayCount>> CheckBatchAsync(
-        Signal signal, IReadOnlyList<SegmentInfo> segments, IReadOnlySet<DateOnly> days, IReadOnlyDictionary<DateOnly, DayPrint> deleted,
+        Signal signal, IReadOnlyList<SegmentInfo> segments, IReadOnlySet<DateOnly> days, IReadOnlyDictionary<DateOnly, DayPrint> deleted, long rows,
         CancellationToken cancellationToken)
     {
         var check = CheckTable(signal);
         var queryId = $"telltail-migration:{_database}:{check}:";
         var inDays = ClickHouseDays(signal, days);
-        await StopEarlierCopyAsync(queryId, check, cancellationToken);
+        await StopEarlierCopyAsync(queryId, $"check of the {signal.Name}", cancellationToken);
         await RunAsync($"DROP TABLE IF EXISTS {NeedTable(check)}", queryId + "drop-need", cancellationToken);
         await RunAsync($"DROP TABLE IF EXISTS {check}", queryId + "drop", cancellationToken);
         await RunAsync($"CREATE TABLE {check} AS {signal.Table}", queryId + "create", cancellationToken);
@@ -1583,7 +1641,7 @@ public sealed class ClickHouseMigration : IDisposable
         var after = before;
         if (before.Any(d => d.Value.Repairable > 0 || (explained.Contains(d.Key) && d.Value.Missing > 0)))
         {
-            await RepairAsync(signal, check, inDays, explained, queryId, cancellationToken);
+            await RepairAsync(signal, check, inDays, explained, rows, queryId, cancellationToken);
             after = await VerdictAsync(signal, check, inDays, days, queryId + "verdict-after", cancellationToken);
         }
 
@@ -1603,36 +1661,43 @@ public sealed class ClickHouseMigration : IDisposable
 
     /// <summary>
     /// The row-by-row comparison of a batch (the check table against ClickHouse's rows of <paramref name="inDays"/>): per
-    /// identity (the full text, <see cref="Signal.Identity"/>) its copies on each side, then per light key, for the light
-    /// keys whose rows differ, then per day: copies missing, stored twice, stored differently, only in ClickHouse, the
-    /// fingerprint of every copy beyond the segments' (to tell deleted rows), the missing copies of light keys without
-    /// rows beyond the segments' (those the repair copies), and up to five samples.
+    /// identity (the full text, <see cref="Signal.Identity"/>) its copies on each side, summed per light key and day, then
+    /// per light key, for the light keys whose rows differ, then per day: copies missing, stored twice, stored
+    /// differently, only in ClickHouse, the fingerprint of every copy beyond the segments' (to tell deleted rows), the
+    /// missing copies of light keys without rows beyond the segments' (those the repair copies), and up to five samples
+    /// (light keys the segments hold, each on the days its rows differ). Every step is an aggregation that spills; a light
+    /// key's state holds its days' sums, not its identities, however many rows share it.
     /// </summary>
     private static string VerdictQuery(Signal signal, string check, string inDays) =>
         $"""
         SELECT toString(x.1) AS v_day,
-               sum(greatest(x.2 - x.3, 0)), sum(if(x.2 > 0, greatest(x.3 - x.2, 0), 0)),
-               sum(if(x.2 = 0 AND l_s > 0, x.3, 0)), sum(if(x.2 = 0 AND l_s = 0, x.3, 0)),
-               sum(greatest(x.3 - x.2, 0)), sumWithOverflow(x.4 * toUInt64(greatest(x.3 - x.2, 0))), sumWithOverflow(x.5 * toUInt64(greatest(x.3 - x.2, 0))),
-               sum(if(l_extra = 0, greatest(x.2 - x.3, 0), 0)),
+               sum(x.2), sum(x.3), sum(if(l_s > 0, x.4, 0)), sum(if(l_s = 0, x.4, 0)),
+               sum(x.5), sumWithOverflow(x.6), sumWithOverflow(x.7),
+               sum(if(l_extra = 0, x.2, 0)),
                groupArrayIf(5)(concat({string.Format(CultureInfo.InvariantCulture, signal.Sample, "l_light")}, ': ', toString(l_s), ' in the segments, ', toString(l_c), ' in ClickHouse',
-                                      if(l_foreign > 0, ', which differ in other columns', '')), x_n = 1 AND l_s > 0)
+                                      if(l_foreign > 0, ', which differ in other columns', '')), l_s > 0 AND x.2 + x.3 + x.4 > 0)
         FROM (
-            SELECT l_light, groupArray((i_day, i_s, i_t, i_h1, i_h2)) AS l_ids, sum(i_s) AS l_s, sum(i_t) AS l_c,
-                   sumIf(i_t - i_s, i_t > i_s) AS l_extra, sumIf(i_s - i_t, i_s > i_t) AS l_missing, sumIf(i_t, i_s = 0) AS l_foreign
+            SELECT l_light, groupArray((d_day, d_missing, d_twice, d_foreign, d_extra, d_h1, d_h2)) AS l_days, sum(d_s) AS l_s, sum(d_t) AS l_c,
+                   sum(d_extra) AS l_extra, sum(d_missing) AS l_missing, sum(d_foreign) AS l_foreign
             FROM (
-                SELECT any(c_light) AS i_light, any(c_day) AS i_day, sum(c_s) AS i_s, sum(c_t) AS i_t,
-                       cityHash64(c_id) AS i_h1, sipHash64(c_id) AS i_h2
+                SELECT i_light AS d_light, i_day AS d_day, sum(i_s) AS d_s, sum(i_t) AS d_t,
+                       sum(greatest(i_s - i_t, 0)) AS d_missing, sum(if(i_s > 0, greatest(i_t - i_s, 0), 0)) AS d_twice,
+                       sum(if(i_s = 0, i_t, 0)) AS d_foreign, sum(greatest(i_t - i_s, 0)) AS d_extra,
+                       sumWithOverflow(i_h1 * toUInt64(greatest(i_t - i_s, 0))) AS d_h1, sumWithOverflow(i_h2 * toUInt64(greatest(i_t - i_s, 0))) AS d_h2
                 FROM (
-                    SELECT {signal.Identity} AS c_id, {signal.LightKey} AS c_light, toDate({signal.Time}) AS c_day, toInt64(1) AS c_s, toInt64(0) AS c_t
-                    FROM {check}
-                    UNION ALL
-                    SELECT {signal.Identity}, {signal.LightKey}, toDate({signal.Time}), toInt64(0), toInt64(1)
-                    FROM {signal.Table} WHERE {inDays}
-                ) GROUP BY c_id
-            ) GROUP BY i_light AS l_light
+                    SELECT any(c_light) AS i_light, any(c_day) AS i_day, sum(c_s) AS i_s, sum(c_t) AS i_t,
+                           cityHash64(c_id) AS i_h1, sipHash64(c_id) AS i_h2
+                    FROM (
+                        SELECT {signal.Identity} AS c_id, {signal.LightKey} AS c_light, toDate({signal.Time}) AS c_day, toInt64(1) AS c_s, toInt64(0) AS c_t
+                        FROM {check}
+                        UNION ALL
+                        SELECT {signal.Identity}, {signal.LightKey}, toDate({signal.Time}), toInt64(0), toInt64(1)
+                        FROM {signal.Table} WHERE {inDays}
+                    ) GROUP BY c_id
+                ) GROUP BY d_light, d_day
+            ) GROUP BY d_light AS l_light
             HAVING l_missing > 0 OR l_extra > 0
-        ) ARRAY JOIN l_ids AS x, arrayEnumerate(l_ids) AS x_n
+        ) ARRAY JOIN l_days AS x
         GROUP BY v_day
         """;
 
@@ -1658,38 +1723,44 @@ public sealed class ClickHouseMigration : IDisposable
     /// <summary>
     /// Copies the copies ClickHouse lacks of the check table's rows, in light keys without rows beyond the segments' (or on
     /// <paramref name="explained"/> days, whose rows beyond them were deleted since their copy): the identities and counts
-    /// go to a table on disk (<see cref="NeedTable"/>, from an aggregation that spills), then are inserted in parts of at
+    /// go to a table on disk (<see cref="NeedTable"/>), a part of the light keys at a time (of about
+    /// <see cref="KeysPerPart"/> of the batch's <paramref name="rows"/>, by hash), each from aggregations that spill, the
+    /// server holding the part's light keys with rows beyond the segments' as a set; then they are inserted in parts of at
     /// most <see cref="KeysPerPart"/> identities (<see cref="CopiesInsert"/>), so the server holds one part's identity hashes.
     /// </summary>
-    private async Task RepairAsync(Signal signal, string check, string inDays, IReadOnlySet<DateOnly> explained, string queryId, CancellationToken cancellationToken)
+    private async Task RepairAsync(
+        Signal signal, string check, string inDays, IReadOnlySet<DateOnly> explained, long rows, string queryId, CancellationToken cancellationToken)
     {
         var need = NeedTable(check);
-        var exempt = explained.Count == 0 ? "0" : $"x.1 IN ({string.Join(", ", explained.Order().Select(d => $"toDate({Literal(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))})"))})";
+        var exempt = explained.Count == 0 ? "0" : $"i_day IN ({string.Join(", ", explained.Order().Select(d => $"toDate({Literal(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))})"))})";
         await RunAsync($"DROP TABLE IF EXISTS {need}", queryId + "drop-need", cancellationToken);
         await RunAsync($"CREATE TABLE {need} (n_key FixedString(16), n_n UInt64) ENGINE = MergeTree ORDER BY n_key", queryId + "create-need", cancellationToken);
-        await RunAsync(
-            $"""
-            INSERT INTO {need}
-            SELECT x.4, toUInt64(x.2 - x.3) FROM (
-                SELECT groupArray((i_day, i_s, i_t, i_key)) AS l_ids, sumIf(i_t - i_s, i_t > i_s) AS l_extra
+        var lightParts = PartsOf(rows);
+        for (var part = 0; part < lightParts; part++)
+        {
+            var inPart = InPart(signal, lightParts, part);
+            var copies =
+                $"""
+                SELECT sipHash128(c_id) AS i_key, any(c_lh) AS i_lh, any(c_day) AS i_day, sum(c_s) AS i_s, sum(c_t) AS i_t
                 FROM (
-                    SELECT any(c_light) AS i_light, any(c_day) AS i_day, sum(c_s) AS i_s, sum(c_t) AS i_t, sipHash128(c_id) AS i_key
-                    FROM (
-                        SELECT {signal.Identity} AS c_id, {signal.LightKey} AS c_light, toDate({signal.Time}) AS c_day, toInt64(1) AS c_s, toInt64(0) AS c_t
-                        FROM {check}
-                        UNION ALL
-                        SELECT {signal.Identity}, {signal.LightKey}, toDate({signal.Time}), toInt64(0), toInt64(1)
-                        FROM {signal.Table} WHERE {inDays}
-                    ) GROUP BY c_id
-                ) GROUP BY i_light
-                HAVING sumIf(i_s - i_t, i_s > i_t) > 0
-            ) ARRAY JOIN l_ids AS x
-            WHERE x.2 > x.3 AND (l_extra = 0 OR {exempt})
-            """,
-            queryId + "repair-need", cancellationToken, spill: true);
+                    SELECT {signal.Identity} AS c_id, cityHash64({signal.LightKey}) AS c_lh, toDate({signal.Time}) AS c_day, toInt64(1) AS c_s, toInt64(0) AS c_t
+                    FROM {check} WHERE {inPart}
+                    UNION ALL
+                    SELECT {signal.Identity}, cityHash64({signal.LightKey}), toDate({signal.Time}), toInt64(0), toInt64(1)
+                    FROM {signal.Table} WHERE {inDays} AND {inPart}
+                ) GROUP BY c_id
+                """;
+            await RunAsync(
+                $"""
+                INSERT INTO {need}
+                SELECT i_key, toUInt64(i_s - i_t) FROM ({copies})
+                WHERE i_s > i_t AND ({exempt} OR i_lh NOT IN (SELECT i_lh FROM ({copies}) GROUP BY i_lh HAVING sum(greatest(i_t - i_s, 0)) > 0))
+                """,
+                queryId + "repair-need" + PartSuffix(lightParts, part), cancellationToken, spill: true);
+        }
 
         var identities = await CountAsync($"SELECT count() FROM {need}", queryId + "repair-count", cancellationToken);
-        var parts = PartsOf(identities);
+        var parts = identities == 0 ? 0 : PartsOf(identities);
         for (var part = 0; part < parts; part++)
         {
             var inPart = parts == 1 ? "1" : $"cityHash64(n_key) % {parts} = {part}";
@@ -1756,6 +1827,11 @@ public sealed class ClickHouseMigration : IDisposable
 
     private static string StagingTable(Signal signal, string path) =>
         $"migration_{signal.Name}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path)))[..32]}";
+
+    // Whether a table is named as a segment's staging table (StagingTable), whatever its segment.
+    private static bool IsStagingTable(string table) =>
+        Signals.Any(s => table.Length == $"migration_{s.Name}_".Length + 32 && table.StartsWith($"migration_{s.Name}_", StringComparison.Ordinal)
+            && table.AsSpan($"migration_{s.Name}_".Length).IndexOfAnyExcept("0123456789abcdef") < 0);
 
     // The staging table with its attributes rewritten, which the copy reads instead (FixAttributesAsync).
     private static string FixedTable(string staging) => staging + "_fixed";
@@ -1824,13 +1900,24 @@ public sealed class ClickHouseMigration : IDisposable
 
         public string[] ColumnList { get; } = Columns.Split(", ");
 
-        /// <summary>The columns not in the light key (nor derived from it), which the identity holds too.</summary>
+        /// <summary>
+        /// The columns not in the light key as they are (nor derived from it), which the identity holds too: one the light
+        /// key holds only through an expression is among them (a profile sample's trace id, NULL or empty alike there).
+        /// </summary>
         public IReadOnlyList<string> Rest => HashRest
-            ? [.. ColumnList.Where(c => !Regex.IsMatch(Light, $@"\b{c}\b", RegexOptions.CultureInvariant) && Derived?.Contains(c) != true)]
+            ? [.. ColumnList.Where(c => !Light.Split(", ").Contains(c) && Derived?.Contains(c) != true)]
             : [];
 
         /// <summary>The light key, as one value.</summary>
         public string LightKey => Light.Contains(',', StringComparison.Ordinal) ? $"({Light})" : Light;
+
+        /// <summary>
+        /// The light key as a value of fixed width, for the sets of a part's light keys the copy holds in memory
+        /// (<see cref="NeedQuery"/>, <see cref="AmbiguousAsync"/>): a light key of several columns by its 128-bit hash (a
+        /// profile sample's holds its labels, of any length), an event's id as it is. Light keys sharing a hash only widen
+        /// that prefilter: the rows it picks are counted by identity.
+        /// </summary>
+        public string LightSet => Light.Contains(',', StringComparison.Ordinal) ? $"sipHash128({LightKey})" : LightKey;
 
         /// <summary>
         /// A row's identity as text, the canonical form of every column but the derived ones (an event: its id): the

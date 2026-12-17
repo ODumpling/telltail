@@ -486,8 +486,8 @@ function Verification({ verification }: { verification: NonNullable<MigrationSta
                 <span>{dayResult(day)}</span>
                 {day.samples && day.samples.length > 0 && (failed.includes(day) || day.inserted > 0) ? (
                   <ul className="mt-1 text-xs break-all">
-                    {day.samples.map((sample) => (
-                      <li key={sample}>e.g. {sample}</li>
+                    {day.samples.map((sample, i) => (
+                      <li key={`${i} ${sample}`}>e.g. {sample}</li>
                     ))}
                   </ul>
                 ) : null}
@@ -499,7 +499,6 @@ function Verification({ verification }: { verification: NonNullable<MigrationSta
     </div>
   )
 }
-
 
 function Segments({ status }: { status: MigrationStatus }) {
   return (

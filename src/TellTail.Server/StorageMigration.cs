@@ -534,8 +534,15 @@ public sealed partial class StorageMigration(
         }
     }
 
+    // Every signal's segments, for the catch-up (metric points and profile samples are dual-written too).
     private async Task<List<string>> ListSegmentsAsync(CancellationToken cancellationToken) =>
-        [.. (await store.ListSegmentsAsync(cancellationToken)).Concat(await store.ListSpanSegmentsAsync(cancellationToken)).OrderBy(s => s.MinTimestamp).Select(s => s.Path)];
+    [
+        .. (await store.ListSegmentsAsync(cancellationToken))
+            .Concat(await store.ListSpanSegmentsAsync(cancellationToken))
+            .Concat(await store.ListMetricSegmentsAsync(cancellationToken))
+            .Concat(await store.ListProfileSegmentsAsync(cancellationToken))
+            .OrderBy(s => s.MinTimestamp).Select(s => s.Path),
+    ];
 
     private async Task<(ClickHouseMigration? Migration, MigrationRefusal? Refusal)> OpenAsync(string? connectionString, CancellationToken cancellationToken)
     {
