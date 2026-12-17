@@ -70,10 +70,12 @@ public sealed record SavedBaseline(
 
 /// <summary>
 /// The version of a day's data in a ClickHouse table (its partition): the highest block number of its active parts, or
-/// the mutation version a part was rewritten to. Inserts, mutations (also one ended part way) and attached or replaced
-/// partitions raise it; merges keep it.
+/// the mutation version a part was rewritten to, and the rows those parts hold. Inserts, mutations (also one ended part
+/// way) and attached or replaced partitions raise the version; a part dropped or detached changes the rows (or the
+/// version, if it held the highest); merges keep both (unless they purge rows a lightweight delete marked: rows change,
+/// so the day is counted again for nothing).
 /// </summary>
-public sealed record DayVersion(DateOnly Day, long Version);
+public sealed record DayVersion(DateOnly Day, long Version, long Rows = 0);
 
 /// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment

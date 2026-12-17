@@ -78,6 +78,12 @@ public sealed partial class StorageMigration(
     private Task _copy = Task.CompletedTask;
     private string? _error;
     private bool _lostFrameNames;
+
+    // A cutover stopped by lost frame names: a name lost since its segment's copy (staged again to check it) leaves the
+    // resume the wizard then offers nothing to copy, so its choice is for the next cutover too (#334); a resume after a
+    // copy's error chooses for that copy only.
+    private bool _cutOverLostFrameNames;
+    private UnknownFrameNames _cutOverFrames;
     private string? _current;
     private DateTimeOffset _runStartedAt;
     private long _runRows;
@@ -336,6 +342,8 @@ public sealed partial class StorageMigration(
         }
 
         File.Delete(PausedPath);
+        _cutOverFrames = _cutOverLostFrameNames ? unknownFrames : UnknownFrameNames.Fail;
+        _cutOverLostFrameNames = false;
         LaunchCopy(migration.Migration, unknownFrames);
         return null;
     });
@@ -376,6 +384,9 @@ public sealed partial class StorageMigration(
         }
 
         using var migration = opened.Migration!;
+        migration.UnknownFrames = _cutOverFrames;
+        _cutOverFrames = UnknownFrameNames.Fail;
+        _cutOverLostFrameNames = false;
         _stopRequested = false;
         _error = null;
         _lostFrameNames = false;
@@ -430,6 +441,7 @@ public sealed partial class StorageMigration(
                 // Shown with the status, so the wizard offers resuming with placeholders (then cutting over again).
                 _error = Describe(e);
                 _lostFrameNames = true;
+                _cutOverLostFrameNames = true;
             }
 
             return new MigrationRefusal(
@@ -489,7 +501,8 @@ public sealed partial class StorageMigration(
             state.StartedAt,
             state.CutOverAt,
             new MigrationProgress(done.Count, catalog.Count, rowsDone, rowsTotal, rate, eta, _current),
-            [.. state.Copied.Values.OrderByDescending(c => c.CopiedAt).Take(20)],
+            // Without the frame ids copied as placeholders (only the state needs them; possibly many).
+            [.. state.Copied.Values.OrderByDescending(c => c.CopiedAt).Take(20).Select(c => c with { PlaceholderFrames = null })],
             _error,
             _verification,
             _cutOverHere)

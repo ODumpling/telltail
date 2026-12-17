@@ -325,6 +325,12 @@ public sealed class ClickHouseMigration : IDisposable
     internal Action<string>? Moved { get; set; }
 
     /// <summary>
+    /// Tests: called with a signal's name as a count with versions (<see cref="CountWithVersionsAsync"/>) is about to read
+    /// the days' versions (<c>false</c>), and once it has counted the days (<c>true</c>).
+    /// </summary>
+    internal Func<string, bool, CancellationToken, Task>? Counting { get; set; }
+
+    /// <summary>
     /// The hot table's names of the given frame ids, when the embedded store is open in this process (the server's
     /// wizard): where the copy also looks for names a lost frames file held, after the other frames files. Only a copy
     /// before the cutover can find any there: <see cref="CutOverAsync"/> seals the hot table first (the names move to
@@ -499,12 +505,16 @@ public sealed class ClickHouseMigration : IDisposable
     /// ClickHouse's rows and fingerprints per day and, with the <paramref name="store"/> (open in this process, unsealed),
     /// verifies its catalog's copied segments' days (<see cref="VerifyAsync"/>: copying rows ClickHouse lacks). Passed to
     /// <see cref="CutOverAsync"/>, which then counts and checks again only the days of segments sealed since and the days
-    /// whose version changed (<see cref="CountWithVersionsAsync"/>: rows written or changed in place meanwhile).
+    /// whose version changed (<see cref="CountWithVersionsAsync"/>: rows written or changed in place meanwhile, the
+    /// checks' own copies included). Refuses first, as the cutover does, while ClickHouse runs a mutation of a table.
     /// </summary>
     public async Task<CutOverBaseline> PrepareCutOverAsync(
         IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress = null, CancellationToken cancellationToken = default,
         DuckDbEventStore? store = null)
     {
+        // As the cutover would (before hours of checks, whose counts of the table it would then make again holding ingest).
+        await RefusePendingMutationsAsync(cancellationToken);
+
         // The run in the server counts its own: a count saved by the command line would miss what its checks copy.
         if (_state.Baseline is not null)
         {
@@ -633,6 +643,8 @@ public sealed class ClickHouseMigration : IDisposable
 
         // A dual-write the server gave up on (a timeout, or its shutdown) may still be running in ClickHouse.
         await WaitForAbandonedWritesAsync(cancellationToken);
+        // The versions first: a mutation made after them has a higher one; one made before is listed below, or ended.
+        var highest = await HighestVersionsAsync(cancellationToken);
         var mutations = await RefusePendingMutationsAsync(cancellationToken);
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));
         await CopyAsync([.. pending], progress, cancellationToken);
@@ -656,6 +668,7 @@ public sealed class ClickHouseMigration : IDisposable
         var days = new List<DayCount>();
         var counted = new Dictionary<string, Dictionary<DateOnly, DayPrint>>();
         var versions = new Dictionary<string, IReadOnlyList<DayVersion>?>();
+        var inserted = new Dictionary<string, Dictionary<DateOnly, long>>();
         foreach (var signal in Signals)
         {
             var segments = catalog[signal.Name];
@@ -663,12 +676,9 @@ public sealed class ClickHouseMigration : IDisposable
             var embedded = await CountEmbeddedDaysAsync(segments, cancellationToken);
             Dictionary<DateOnly, DayPrint> clickHouse;
             var reused = new List<DayCount>();
-            if (baseline is not null)
-            {
-                // Before counting (no mutation is running, and one begun since is refused below).
-                versions[signal.Name] = await DayVersionsAsync(signal, cancellationToken);
-            }
 
+            // Before counting (no mutation is running, and a change since but the check's copies is refused below).
+            versions[signal.Name] = await DayVersionsAsync(signal, cancellationToken);
             if (baseline?.Versions?.GetValueOrDefault(signal.Name) is null || versions[signal.Name] is null)
             {
                 // Without a baseline, or with one whose days' versions are unknown: every day.
@@ -692,12 +702,13 @@ public sealed class ClickHouseMigration : IDisposable
                     recount.UnionWith(rows.Keys.Union(clickHouse.Keys).Where(d => rows.GetValueOrDefault(d) != clickHouse.GetValueOrDefault(d).Rows));
                 }
 
-                // And a day whose version changed: rows written or changed in place since (a mutation, also one ended part
-                // way, or a partition attached or replaced), whatever its count. (The server's own baseline too: its
-                // checks may have run for hours; their repairs raised their days' versions, which are counted again.)
-                var then = baseline.Versions!.GetValueOrDefault(signal.Name)!.ToDictionary(v => v.Day, v => v.Version);
-                var now = versions[signal.Name]!.ToDictionary(v => v.Day, v => v.Version);
-                recount.UnionWith(now.Keys.Union(then.Keys).Where(d => now.GetValueOrDefault(d, -1) != then.GetValueOrDefault(d, -1)));
+                // And a day whose version or rows changed: rows written or changed in place since (a mutation, also one
+                // ended part way, or a partition attached or replaced), or a part dropped or detached, whatever the count
+                // above. (The server's own baseline too: its checks may have run for hours; their repairs changed their
+                // days' versions, which are counted again.)
+                var then = baseline.Versions!.GetValueOrDefault(signal.Name)!.ToDictionary(v => v.Day);
+                var now = versions[signal.Name]!.ToDictionary(v => v.Day);
+                recount.UnionWith(now.Keys.Union(then.Keys).Where(d => now.GetValueOrDefault(d) != then.GetValueOrDefault(d)));
                 if (recount.Count > 0)
                 {
                     var recounted = await CountClickHouseDaysAsync(signal, recount, cancellationToken);
@@ -715,19 +726,17 @@ public sealed class ClickHouseMigration : IDisposable
             }
 
             var others = embedded.Keys.Union(clickHouse.Keys).Except(reused.Select(r => r.Day)).ToHashSet();
+            var verified = await VerifyAsync(signal, segments, segments, embedded, clickHouse, others, cancellationToken);
             days.AddRange(reused);
-            days.AddRange(await VerifyAsync(signal, segments, segments, embedded, clickHouse, others, cancellationToken));
+            days.AddRange(verified);
+            inserted[signal.Name] = verified.Where(d => d.Inserted > 0).ToDictionary(d => d.Day, d => d.Inserted);
             counted[signal.Name] = clickHouse;
         }
 
-        // A mutation begun during the check (none ran before it) may have changed rows after they were counted or checked.
-        // The baseline isn't saved back: the days it changed have raised versions.
-        var since = await MutationsAsync(cancellationToken);
-        if (Signals.FirstOrDefault(s => since.GetValueOrDefault(s.Table, NoMutations) != mutations.GetValueOrDefault(s.Table, NoMutations)) is { } mutated)
-        {
-            throw new EventMigrationException(
-                $"ClickHouse ran a mutation of the {mutated.Table} table during the check, so rows it changed may have gone unverified. Cut over again.");
-        }
+        // Anything but the check's own copies that changed the tables meanwhile (a mutation begun, also one ended part way;
+        // rows written or dropped otherwise) may have changed rows after they were counted or checked. The baseline isn't
+        // saved back: the days changed have other versions.
+        await RefuseChangesDuringCheckAsync(mutations, highest, versions, inserted, cancellationToken);
 
         days = [.. days.OrderBy(d => d.Signal, StringComparer.Ordinal).ThenBy(d => d.Day)];
         if (days.Any(d => d.Failed))
@@ -1451,6 +1460,12 @@ public sealed class ClickHouseMigration : IDisposable
     {
         var checkpoint = _state.Copied[path];
         var signal = Signals.Single(s => s.Name == checkpoint.Signal);
+        if (!File.Exists(Path.Combine(_dataPath, path)))
+        {
+            throw new EventMigrationException(
+                $"Segment {path} is in the catalog but its file is missing, so its rows can't be counted. Restore it from a backup of the data folder.");
+        }
+
         var stage = await StageAsync(signal, path, cancellationToken);
         var days = ToSegmentDays(await PrintsAsync(signal, stage.Source, "1", stage.QueryId + "days", cancellationToken));
         await DropStageAsync(stage, cancellationToken);
@@ -1458,7 +1473,13 @@ public sealed class ClickHouseMigration : IDisposable
         {
             Copied = new Dictionary<string, SegmentCheckpoint>(_state.Copied)
             {
-                [path] = checkpoint with { Days = days, PrintVersion = SegmentCheckpoint.CurrentPrintVersion },
+                // The lost frame names staged as placeholders (told to, or the checkpoint's own) are staged so again.
+                [path] = checkpoint with
+                {
+                    Days = days,
+                    PrintVersion = SegmentCheckpoint.CurrentPrintVersion,
+                    PlaceholderFrames = stage.UnknownFrames.Count > 0 ? stage.UnknownFrames : null,
+                },
             },
         };
         _state.Write(_dataPath);
@@ -1558,17 +1579,28 @@ public sealed class ClickHouseMigration : IDisposable
 
     /// <summary>
     /// Counts a signal's days in ClickHouse (<see cref="CountClickHouseDaysAsync"/>) with their versions, read first
-    /// (<see cref="DayVersionsAsync"/>: a write or mutation after raises a day's version past them). The versions are
-    /// <c>null</c> (the cutover then counts every day) if a mutation of the table was running or ran meanwhile: a mutation
-    /// raises a day's version with the first part it rewrites there, so one that had rewritten a part of a day before the
-    /// versions were read changes the day's other parts unseen.
+    /// (<see cref="DayVersionsAsync"/>: a write, or a mutation made after, raises a day's version past them). The versions
+    /// are <c>null</c> (the cutover then counts every day) if a mutation of the table still ran once they were read, or
+    /// began meanwhile: a mutation raises a day's version with the first part it rewrites there, so one that had
+    /// rewritten a part of a day when the versions were read changes the day's other parts unseen. The mutations are read
+    /// after the versions: one ended (done, or killed, which lists it no more) by then changes no row after the count.
     /// </summary>
     private async Task<(Dictionary<DateOnly, DayPrint> Days, IReadOnlyList<DayVersion>? Versions)> CountWithVersionsAsync(
         Signal signal, CancellationToken cancellationToken)
     {
-        var before = (await MutationsAsync(cancellationToken)).GetValueOrDefault(signal.Table, NoMutations);
+        if (Counting is { } counting)
+        {
+            await counting(signal.Name, false, cancellationToken);
+        }
+
         var versions = await DayVersionsAsync(signal, cancellationToken);
+        var before = (await MutationsAsync(cancellationToken)).GetValueOrDefault(signal.Table, NoMutations);
         var days = await CountClickHouseDaysAsync(signal, null, cancellationToken);
+        if (Counting is { } counted)
+        {
+            await counted(signal.Name, true, cancellationToken);
+        }
+
         var after = (await MutationsAsync(cancellationToken)).GetValueOrDefault(signal.Table, NoMutations);
         return (days, before.Running.Length == 0 && before == after ? versions : null);
     }
@@ -1624,7 +1656,7 @@ public sealed class ClickHouseMigration : IDisposable
     /// <summary>
     /// The version of each day's data in the signal's table (<see cref="DayVersion"/>): per partition (the tables are
     /// partitioned by day, so a partition's id is its day as <c>yyyyMMdd</c>), the highest block number of its active
-    /// parts or the mutation version a part was rewritten to; <c>null</c> if a partition isn't a day.
+    /// parts or the mutation version a part was rewritten to, and their rows; <c>null</c> if a partition isn't a day.
     /// </summary>
     private async Task<IReadOnlyList<DayVersion>?> DayVersionsAsync(Signal signal, CancellationToken cancellationToken)
     {
@@ -1633,7 +1665,7 @@ public sealed class ClickHouseMigration : IDisposable
         var versions = new List<DayVersion>();
         using var reader = await _client.ExecuteReaderAsync(
             """
-            SELECT partition_id, max(greatest(max_block_number, toInt64(data_version))) FROM system.parts
+            SELECT partition_id, max(greatest(max_block_number, toInt64(data_version))), sum(rows) FROM system.parts
             WHERE database = currentDatabase() AND table = {table:String} AND active GROUP BY partition_id ORDER BY partition_id
             """,
             parameters, null, cancellationToken);
@@ -1644,10 +1676,95 @@ public sealed class ClickHouseMigration : IDisposable
                 return null;
             }
 
-            versions.Add(new DayVersion(day, Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)));
+            versions.Add(new DayVersion(
+                day, Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture), Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture)));
         }
 
         return versions;
+    }
+
+    /// <summary>
+    /// Per signal table, the highest block number or mutation version of its active parts (<see cref="DayVersionsAsync"/>):
+    /// a mutation made after this has a higher version, and every part it rewrites gets it.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<string, long>> HighestVersionsAsync(CancellationToken cancellationToken)
+    {
+        var highest = new Dictionary<string, long>(StringComparer.Ordinal);
+        using var reader = await _client.ExecuteReaderAsync(
+            $"""
+            SELECT table, max(greatest(max_block_number, toInt64(data_version))) FROM system.parts
+            WHERE database = currentDatabase() AND active AND table IN ({string.Join(", ", Signals.Select(s => Literal(s.Table)))})
+            GROUP BY table
+            """,
+            null, null, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            highest[reader.GetString(0)] = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+        }
+
+        return highest;
+    }
+
+    /// <summary>
+    /// Refuses the cutover if anything but its own copies changed ClickHouse's tables during its check: a mutation begun
+    /// (still listed, or <paramref name="mutations"/> otherwise changed), a part a mutation newer than
+    /// <paramref name="highest"/> rewrote (one ended part way is listed no more: its parts are found by a data version
+    /// above <paramref name="highest"/> that isn't their first block, as an insert's is), or a day whose version or rows
+    /// aren't those it was counted with (<paramref name="counted"/>), but for the rows the check copied there
+    /// (<paramref name="inserted"/>): rows written, dropped or detached otherwise.
+    /// </summary>
+    private async Task RefuseChangesDuringCheckAsync(
+        IReadOnlyDictionary<string, Mutations> mutations, IReadOnlyDictionary<string, long> highest,
+        IReadOnlyDictionary<string, IReadOnlyList<DayVersion>?> counted, IReadOnlyDictionary<string, Dictionary<DateOnly, long>> inserted,
+        CancellationToken cancellationToken)
+    {
+        var since = await MutationsAsync(cancellationToken);
+        foreach (var signal in Signals)
+        {
+            var rewritten = 0L;
+            if (since.GetValueOrDefault(signal.Table, NoMutations) == mutations.GetValueOrDefault(signal.Table, NoMutations))
+            {
+                var parameters = new ClickHouseParameterCollection();
+                parameters.AddParameter("table", signal.Table);
+                parameters.AddParameter("highest", highest.GetValueOrDefault(signal.Table, -1));
+                rewritten = Convert.ToInt64(
+                    await _client.ExecuteScalarAsync(
+                        """
+                        SELECT count() FROM system.parts
+                        WHERE database = currentDatabase() AND table = {table:String} AND active
+                          AND toInt64(data_version) > {highest:Int64} AND toInt64(data_version) != min_block_number
+                        """,
+                        parameters, null, cancellationToken),
+                    CultureInfo.InvariantCulture);
+            }
+
+            if (since.GetValueOrDefault(signal.Table, NoMutations) != mutations.GetValueOrDefault(signal.Table, NoMutations) || rewritten > 0)
+            {
+                throw new EventMigrationException(
+                    $"ClickHouse ran a mutation of the {signal.Table} table during the check, so rows it changed may have gone unverified. Cut over again.");
+            }
+
+            if (counted.GetValueOrDefault(signal.Name) is not { } then || await DayVersionsAsync(signal, cancellationToken) is not { } now)
+            {
+                // A partition that isn't a day: the mutations above are all that is looked at.
+                continue;
+            }
+
+            var before = then.ToDictionary(v => v.Day);
+            var after = now.ToDictionary(v => v.Day);
+            var copied = inserted.GetValueOrDefault(signal.Name) ?? [];
+            foreach (var day in before.Keys.Union(after.Keys))
+            {
+                var (was, @is) = (before.GetValueOrDefault(day) ?? new DayVersion(day, -1), after.GetValueOrDefault(day) ?? new DayVersion(day, -1));
+                var added = copied.GetValueOrDefault(day);
+                if (added == 0 ? was != @is : @is.Rows != was.Rows + added)
+                {
+                    throw new EventMigrationException(
+                        $"ClickHouse's {signal.Table} table changed on {day:yyyy-MM-dd} during the check, other than by the check's own copies " +
+                        "(rows written, dropped or detached there), so it may have gone unverified. Cut over again.");
+                }
+            }
+        }
     }
 
     /// <summary>

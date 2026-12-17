@@ -424,6 +424,53 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Contains("lost profile frame names as placeholders", await admin.GetStringAsync("/api/audit?action=storage", Ct));
     }
 
+    // #334 (council r5, Sol): a profile segment copied with "lost" as a placeholder and "found" from an older segment's
+    // frames file, deleted since; ClickHouse lost its row, so the cutover stages it again and stops at "found". The wizard
+    // offers placeholders: the resume has nothing left to copy, so its choice holds for the cutover that follows, which
+    // copies the row back with both as placeholders.
+    [Fact]
+    public async Task A_cutover_stopped_by_a_name_lost_since_the_copy_goes_on_once_resumed_with_placeholders()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await store.AppendAsync([Profile(1, "found") with { Timestamp = T0.AddDays(-2), EndTime = T0.AddDays(-2) }], Ct);
+        var older = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(2, "found", "lost")], Ct);
+        var lost = (await store.SealProfilesAsync(Ct))!;
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        MigrationStatus failed;
+        for (var deadline = DateTime.UtcNow.AddSeconds(60); (failed = (await StatusAsync(admin)).Status).Phase != MigrationPhases.Failed; await Task.Delay(100, Ct))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"Still {failed.Phase}");
+        }
+
+        Assert.True(failed.LostFrameNames);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        File.Delete(Path.Combine(_dataPath, older.Frames!));
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 2 SETTINGS mutations_sync = 1", null, null, Ct);
+        var stopped = await admin.PostAsync($"{Api}/cutover", null, Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, stopped.StatusCode);
+        Assert.Contains($"(one: {ProfileSample.FrameId("found"):x16})", await stopped.Content.ReadAsStringAsync(Ct));
+        Assert.True((await StatusAsync(admin)).Status.LostFrameNames);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+        Assert.Equal(1L, Convert.ToInt64(
+            await ch.ExecuteScalarAsync(
+                $"SELECT count() FROM profile_samples WHERE value = 2 AND stack = ['<unknown frame {ProfileSample.FrameId("found"):x16}>', " +
+                $"'<unknown frame {ProfileSample.FrameId("lost"):x16}>']",
+                null, null, Ct),
+            CultureInfo.InvariantCulture));
+    }
+
     // Ingested now, so the background sealer leaves the hot one hot.
     private static ProfileSample Profile(long value, params string[] stack) => new()
     {
