@@ -19,12 +19,41 @@ public enum EventMigrationPhase
 /// <param name="Path">Relative to the data folder, as in the segment catalog.</param>
 /// <param name="Rows">Rows in the segment file.</param>
 /// <param name="Inserted">Rows the copy added (the others were already there: dual-written or copied before a crash).</param>
-/// <param name="Days">The file's rows per UTC day, so the cutover's per-day check needn't read it again (<c>null</c> in older checkpoints).</param>
+/// <param name="Days">
+/// The file's rows per UTC day and their fingerprint, so the cutover's per-day check needn't read it again (<c>null</c>, or
+/// without fingerprints, in older checkpoints: the cutover stages the file again for them).
+/// </param>
+/// <param name="PrintVersion">
+/// The rules the fingerprints were made by (the identity's columns, how attributes are rewritten): fingerprints of another
+/// version are made again (<see cref="CurrentPrintVersion"/>).
+/// </param>
 public sealed record SegmentCheckpoint(
-    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null);
+    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int PrintVersion = 0)
+{
+    /// <summary>
+    /// The fingerprints' rules: 2 since rows are told by every column and attributes rewritten by #331's rules (#334); 0
+    /// before (or none).
+    /// </summary>
+    public const int CurrentPrintVersion = 2;
 
-/// <summary>Rows of one segment file on one UTC day; <paramref name="Unique"/> counts distinct row keys.</summary>
-public sealed record SegmentDay(DateOnly Day, long Rows, long Unique);
+    /// <summary>Whether its days have fingerprints made by the current rules.</summary>
+    [JsonIgnore]
+    public bool Fingerprinted =>
+        PrintVersion == CurrentPrintVersion && Days is not null && Days.All(d => d.Hash1 is not null && d.Hash2 is not null);
+}
+
+/// <summary>
+/// Rows of one segment file on one UTC day, and their fingerprint: the sums, modulo 2^64, of two hashes of each staged
+/// row's identity, as ClickHouse makes them (<c>null</c> in older checkpoints).
+/// </summary>
+public sealed record SegmentDay(DateOnly Day, long Rows, ulong? Hash1 = null, ulong? Hash2 = null);
+
+/// <summary>
+/// ClickHouse's rows and fingerprints per signal and day, counted while the server ran (the command without
+/// <c>--cutover</c>), with the segments copied then: the cutover counts again only the days of segments copied since.
+/// </summary>
+public sealed record SavedBaseline(
+    DateTimeOffset At, IReadOnlyList<string> Segments, IReadOnlyDictionary<string, IReadOnlyList<SegmentDay>> Days, int PrintVersion);
 
 /// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment
@@ -36,6 +65,9 @@ public sealed record SegmentDay(DateOnly Day, long Rows, long Unique);
 public sealed record EventMigrationState
 {
     public const string FileName = "migration/clickhouse.json";
+
+    /// <summary>The copy's rules: 1 since a copy is exact in rows and their multiplicity (#334); 0 before.</summary>
+    public const int CurrentFormat = 1;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
@@ -52,6 +84,22 @@ public sealed record EventMigrationState
 
     /// <summary>Copied segments by path.</summary>
     public IReadOnlyDictionary<string, SegmentCheckpoint> Copied { get; init; } = new Dictionary<string, SegmentCheckpoint>();
+
+    /// <summary>
+    /// The rules of the copies that wrote this state (<see cref="CurrentFormat"/>); a state an earlier version wrote is
+    /// taken over by the current one, which notes the segments it may have copied part of (<see cref="Suspect"/>).
+    /// </summary>
+    public int Format { get; init; }
+
+    /// <summary>
+    /// Segment files on disk, not checkpointed, when a state an earlier version wrote was taken over: its copy, interrupted,
+    /// may have stored part of one, by other rules. Each is checked before it is copied (a row of it in ClickHouse in
+    /// another form refuses), and leaves the list once copied.
+    /// </summary>
+    public IReadOnlyList<string> Suspect { get; init; } = [];
+
+    /// <summary>ClickHouse's rows and fingerprints per day, as last counted while the server ran (<c>null</c>: none).</summary>
+    public SavedBaseline? Baseline { get; init; }
 
     public static string PathIn(string dataPath) => Path.Combine(dataPath, FileName);
 

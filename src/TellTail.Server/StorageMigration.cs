@@ -393,7 +393,7 @@ public sealed partial class StorageMigration(
             {
             }
 
-            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken);
+            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken, store);
             TimeSpan held;
             using (await writes.HoldWritesAsync(cancellationToken))
             {
@@ -412,8 +412,8 @@ public sealed partial class StorageMigration(
         }
         catch (VerificationFailedException e)
         {
-            _verification = new MigrationVerification(false, time.GetUtcNow(), e.Days, e.Message);
-            return Conflict($"{e.Message} Ingest has resumed; fix the cause and try again.");
+            _verification = new MigrationVerification(false, time.GetUtcNow(), e.Days, e.Summary, e.Recovery);
+            return Conflict($"{e.Message} Ingest has resumed. {e.Recovery}");
         }
         catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
         {
@@ -717,8 +717,11 @@ public static class MigrationPhases
 public sealed record MigrationProgress(
     int SegmentsDone, int SegmentsTotal, long RowsDone, long RowsTotal, double? RowsPerSecond, double? EtaSeconds, string? Current);
 
-/// <summary>The cutover's per-day counts; <paramref name="Message"/> says why it failed.</summary>
-public sealed record MigrationVerification(bool Passed, DateTimeOffset At, IReadOnlyList<DayCount> Days, string? Message);
+/// <summary>
+/// The cutover's per-day counts; <paramref name="Message"/> says why it failed and <paramref name="Recovery"/> what to do
+/// (<see cref="VerificationFailedException.Recovery"/>).
+/// </summary>
+public sealed record MigrationVerification(bool Passed, DateTimeOffset At, IReadOnlyList<DayCount> Days, string? Message, string? Recovery = null);
 
 /// <param name="RecentSegments">The newest per-segment checkpoints: each was verified present in ClickHouse.</param>
 /// <param name="RestartRequired">This process cut over: new events go to ClickHouse, reads move at the next start.</param>

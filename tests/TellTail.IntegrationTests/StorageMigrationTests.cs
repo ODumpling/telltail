@@ -157,16 +157,23 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
         await WaitForAsync(admin, MigrationPhases.Ready);
-        await ch.ExecuteNonQueryAsync("ALTER TABLE events DELETE WHERE message = 'segment 0 a' SETTINGS mutations_sync = 1", null, null, Ct);
+        // One row stored twice, another lost: the check copies the lost one (it stays) and refuses for the other (#334).
+        await ch.ExecuteNonQueryAsync("INSERT INTO events SELECT * FROM events WHERE message = 'segment 0 a'", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events DELETE WHERE message = 'segment 0 b' SETTINGS mutations_sync = 1", null, null, Ct);
 
         var refused = await admin.PostAsync($"{Api}/cutover", null, Ct);
         Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-        Assert.Contains("nothing was switched", await refused.Content.ReadAsStringAsync(Ct));
+        var body = await refused.Content.ReadAsStringAsync(Ct);
+        Assert.Contains("nothing was switched", body);
+        Assert.Contains("The check had copied 1 row(s) ClickHouse lacked first", body);
+        Assert.Contains("delete migration/clickhouse.json", body);
         var status = (await StatusAsync(admin)).Status;
         Assert.Equal(MigrationPhases.Ready, status.Phase);
         Assert.False(status.Verification!.Passed);
         var failed = Assert.Single(status.Verification.Days, d => d.Failed);
-        Assert.Equal(("events", 2L, 1L), (failed.Signal, failed.Embedded, failed.ClickHouse));
+        Assert.Equal(("events", 2L, 3L, 1L, 1L), (failed.Signal, failed.Embedded, failed.ClickHouse, failed.Duplicates, failed.Inserted));
+        Assert.Contains("delete migration/clickhouse.json", status.Verification.Recovery);
+        Assert.DoesNotContain("e.g.", status.Verification.Message);
         Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
 
         // Ingest was only held during the attempt.

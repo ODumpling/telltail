@@ -157,7 +157,10 @@ public sealed partial class DualWriteStore(DuckDbEventStore embedded, string dat
         {
             try
             {
-                _target = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = _connectionString }, cancellationToken);
+                // With a log comment of its own, so the migration can wait for a write ClickHouse still runs after the server gave
+                // up on it (ClickHouseMigration.WaitForAbandonedWritesAsync).
+                _target = await ClickHouseEventStore.OpenAsync(
+                    new ClickHouseOptions { ConnectionString = ClickHouseMigration.DualWriteConnectionString(_connectionString) }, cancellationToken);
                 LogDualWriteStarted();
             }
             catch (Exception e) when (e is not OperationCanceledException)

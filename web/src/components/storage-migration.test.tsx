@@ -2,7 +2,7 @@ import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn, signedInAs } from '@/test/render-app'
-import type { MigrationStatus, StorageMigration, StorageUsage } from '@/lib/api'
+import type { DayCount, MigrationStatus, StorageMigration, StorageUsage } from '@/lib/api'
 
 const usage: StorageUsage = {
   totalRows: 0,
@@ -34,6 +34,21 @@ const idle: MigrationStatus = {
 }
 
 const target = { host: 'ch.internal', port: 8123, secure: false, database: 'telltail', username: 'default' }
+
+// A day of the cutover's check, matching unless told otherwise.
+const day = (d: Partial<DayCount> & { day: string }): DayCount => ({
+  signal: 'events',
+  embedded: 10,
+  clickHouse: 10,
+  duplicates: 0,
+  missing: 0,
+  inserted: 0,
+  changed: 0,
+  deleted: 0,
+  failed: false,
+  moreInClickHouse: false,
+  ...d,
+})
 
 function migration(status: Partial<MigrationStatus>, extra: Partial<StorageMigration> = {}): StorageMigration {
   return { available: true, unavailable: null, providerOverride: null, status: { ...idle, ...status }, ...extra }
@@ -184,8 +199,12 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     const verification = {
       passed: true,
       at: '2026-12-03T10:00:00Z',
-      days: [{ signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 10, duplicates: 0 }],
+      days: [
+        day({ day: '2026-12-01', embedded: 0, clickHouse: 3, deleted: 3, moreInClickHouse: true }),
+        day({ day: '2026-12-02', inserted: 2, samples: ['0192f: 2 in the segments, 0 in ClickHouse'] }),
+      ],
       message: null,
+      recovery: null,
     }
     const calls = stub([
       migration({ phase: 'ready', target }),
@@ -206,6 +225,9 @@ describe('Settings > Storage > Move to ClickHouse', () => {
       'Until the server restarts, searches, traces, dashboards and alerts still read the embedded store',
     )
     expect(screen.getByText('Every segment and every day matches.')).toBeInTheDocument()
+    expect(screen.getByText('2 copied by the check')).toBeInTheDocument()
+    expect(screen.getByText('3 more in ClickHouse (deleted here since)')).toBeInTheDocument()
+    expect(screen.getByText('e.g. 0192f: 2 in the segments, 0 in ClickHouse')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Cut over to ClickHouse' })).not.toBeInTheDocument()
   })
 
@@ -214,10 +236,23 @@ describe('Settings > Storage > Move to ClickHouse', () => {
       passed: false,
       at: '2026-12-03T10:00:00Z',
       days: [
-        { signal: 'events', day: '2026-12-01', embedded: 5, clickHouse: 5, duplicates: 0 },
-        { signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 7, duplicates: 0 },
+        day({ day: '2026-12-01', embedded: 5, clickHouse: 5 }),
+        day({ day: '2026-12-02', embedded: 10, clickHouse: 7, failed: true }),
+        day({
+          signal: 'spans',
+          day: '2026-12-03',
+          embedded: 4,
+          clickHouse: 6,
+          duplicates: 2,
+          changed: 1,
+          inserted: 1,
+          failed: true,
+          samples: ['span 7: 2 in the segments, 1 in ClickHouse', 'span 9: 1 in the segments, 3 in ClickHouse'],
+        }),
       ],
-      message: 'Verification failed on 1 day(s); nothing was switched.',
+      message:
+        'Verification failed on 2 day(s); nothing was switched. The check had copied 1 row(s) ClickHouse lacked first (on 1 day(s)); they stay.',
+      recovery: "Rows stored twice or differently in ClickHouse aren't fixed by a retry: keep using the embedded store, or start over.",
     }
     stub([migration({ phase: 'ready', target, verification })], {
       '/api/admin/storage/migration/cutover': () =>
@@ -227,10 +262,16 @@ describe('Settings > Storage > Move to ClickHouse', () => {
 
     renderApp('/settings/storage')
 
-    expect(await screen.findByText(/1 day differs/)).toBeInTheDocument()
+    expect(await screen.findByText(/2 days differ/)).toBeInTheDocument()
     const rows = screen.getAllByRole('row').filter((row) => within(row).queryByText(/^2026-12-0/))
     expect(within(rows[0]).getByText('3 missing')).toBeInTheDocument()
-    expect(within(rows[1]).getByText('Match')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('1 stored differently; 2 stored twice; 1 copied by the check')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('e.g. span 9: 1 in the segments, 3 in ClickHouse')).toBeInTheDocument()
+    // The server's recovery text, after its message.
+    expect(screen.getByText(/2 days differ/)).toHaveTextContent(
+      "they stay. 2 days differ: listed first below. Rows stored twice or differently in ClickHouse aren't fixed by a retry",
+    )
+    expect(within(rows[2]).getByText('Match')).toBeInTheDocument()
 
     await user.click(screen.getByLabelText(/I understand ingest pauses/))
     await user.click(screen.getByRole('button', { name: 'Cut over to ClickHouse' }))
