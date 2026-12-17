@@ -446,6 +446,19 @@ public sealed class PipelineTests
         Assert.Equal(query.Columns.Select(c => c.Name), TqlParser.ParseAggregate(printed).Columns.Select(c => c.Name));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void A_time_bucket_compared_with_a_variable_is_a_time_bucket_however_many_values(int count)
+    {
+        var values = Enumerable.Range(1, count).Select(d => $"2026-01-0{d}T00:00:00Z").ToList();
+        var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = values });
+
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| stats count(*) by time(5m) as t | where t = {{v}}", variables: variables));
+
+        Assert.StartsWith("t is a time bucket: sort by it or list it as it is", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void A_table_looked_up_again_by_the_same_column_counts_once()
     {

@@ -2391,6 +2391,12 @@ public static partial class TqlParser
                 return Quantify(BindComparison(left, op, literal));
             }
 
+            // A time bucket compares with no value, however many (Neon r5: say so, as for one).
+            if (left is Operand bucket && StatsColumnIn(bucket) is { Type: ColumnType.Time })
+            {
+                RequireValueOperand(bucket);
+            }
+
             var literals = values.SelectMany(v => Literals(v, types, valueSpan)).ToList();
             var list = literals.Count > 1 && left is Property;
 

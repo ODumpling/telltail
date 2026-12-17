@@ -480,9 +480,11 @@ function fallbackNote(visualization: PanelVisualization, result: AggregateQueryR
   const hasTime = result.columns.some((c) => c.type === 'time')
   if ((visualization === 'chart' || visualization === 'heatmap') && result.columns.filter((c) => c.type === 'time').length > 1)
     return 'More than one time(…) column to place rows by; showing a table.'
+  // With its time and keys there, it is two rows for one point or cell: a piped query's fields left a key out (Neon r5).
+  const shared = 'Two rows share a time bucket and keys (the query’s fields leave a key out); showing a table.'
   switch (visualization) {
     case 'chart':
-      return 'Group by time(…) to chart this; showing a table.'
+      return hasTime ? shared : 'Group by time(…) to chart this; showing a table.'
     case 'pie':
       return hasTime ? 'A pie groups by a category, not time(…); showing a table.' : 'Nothing positive to show as a pie; showing a table.'
     case 'bar':
@@ -490,6 +492,7 @@ function fallbackNote(visualization: PanelVisualization, result: AggregateQueryR
     case 'heatmap':
       if (toHeatmap(result) === 'too-large')
         return `Too many time buckets × values for a heatmap (over ${maxHeatmapCells.toLocaleString()} cells): use a longer time(…) or wider buckets; showing a table.`
+      if (hasTime && result.columns.filter((c) => c.kind === 'group' && c.type !== 'time').length === 1) return shared
       return hasTime
         ? 'Group by time(…) and one other key (a bucket such as Elapsed - Elapsed % 100) for a heatmap; showing a table.'
         : 'Group by time(…) and one other key for a heatmap; showing a table.'
