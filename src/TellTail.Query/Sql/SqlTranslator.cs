@@ -347,8 +347,11 @@ public static partial class SqlTranslator
                 var other = c.Left is NullLiteral ? c.Right : c.Left;
                 if (Unaliased(other) is StatsColumn column)
                 {
-                    // A column of a piped query's stats rows: NULL whatever its type.
-                    return $"({StatsAlias(column)} IS NULL)";
+                    // A column of a piped query's stats rows: NULL whatever its type; a number also when it isn't finite
+                    // (an overflowed sum), as the result shows it.
+                    return column.Type == ColumnType.Number
+                        ? $"({StatsValue(column, SqlType.Number)} IS NULL)"
+                        : $"({StatsAlias(column)} IS NULL)";
                 }
 
                 var value = other.Types() switch
@@ -359,6 +362,11 @@ public static partial class SqlTranslator
                     _ => null,
                 };
                 return value is null ? "true" : (SqlFragment)$"({value} IS NULL)";
+            }
+
+            if ((StatsInteger(c.Left, c.Operator, c.Right) ?? StatsInteger(c.Right, c.Operator.Flip(), c.Left)) is { } exact)
+            {
+                return exact;
             }
 
             var types = new[] { (ValueTypes.String, SqlType.String), (ValueTypes.Number, SqlType.Number), (ValueTypes.Boolean, SqlType.Boolean) }
@@ -376,6 +384,22 @@ public static partial class SqlTranslator
             // A property compared as more than one type (a = b: text, number and boolean) is read once for all of them.
             var read = types.Count > 1 ? new[] { c.Left, c.Right }.Select(Resolve).OfType<Property>().Where(IsJson).ToList() : [];
             return read.Count > 0 ? ReadEach(read, exact: false, Terms) : Terms();
+        }
+
+        // column op value, when column is a JSON column of a piped query's stats rows (an attribute's group) and value an
+        // integer of 2^53 or more in size, which a double may round: a key that is an integer compares with it exactly,
+        // any other number as a double (as the attribute does before stats). Else null.
+        private SqlFragment? StatsInteger(Operand column, ComparisonOperator op, Operand value)
+        {
+            if (Unaliased(column) is not StatsColumn { Type: ColumnType.Json } stats
+                || value is not NumberLiteral { IsBeyondDouble: true, Integer: { } integer })
+            {
+                return null;
+            }
+
+            var text = Bind(integer.ToString(CultureInfo.InvariantCulture), SqlType.String);
+            var exact = $"{dialect.JsonTextInteger(StatsAlias(stats))} {Symbol(op)} {dialect.ExactInteger(text)}";
+            return $"coalesce({exact}, {Number(column)} {Symbol(op)} {Number(value)}, false)";
         }
 
         // The OR of terms: false for none.
@@ -931,8 +955,17 @@ public static partial class SqlTranslator
 
         private static bool IsJson(Property property) => property is AttributeProperty or ElementProperty;
 
-        // The property a computed field stands for, when it is one; else the operand itself.
-        private static Operand Resolve(Operand operand) => operand is ComputedProperty { Alias: { } alias } ? alias : operand;
+        // The property a computed field stands for, when it is one (through a piped query's fields of fields); else the
+        // operand itself.
+        private static Operand Resolve(Operand operand)
+        {
+            while (operand is ComputedProperty { Alias: { } alias })
+            {
+                operand = alias;
+            }
+
+            return operand;
+        }
 
         // Operands written once as a type, as the name they are bound to (see WithValue).
         private readonly Dictionary<Operand, (SqlType Type, string Name)> _values = new(ReferenceEqualityComparer.Instance);

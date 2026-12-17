@@ -25,6 +25,30 @@ public sealed class QueryLookups
 
     private readonly Dictionary<string, Table> _tables = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Lookups to check queries with (a dashboard panel or saved query as it is saved), not to run them: tables are
+    /// added by their columns only (<see cref="AddColumns"/>), so a lookup of one gives its columns as fields, typed as
+    /// they run, but binds no rows; a lookup of a table not added is checked as without tables (its fields unknown).
+    /// </summary>
+    public static QueryLookups ForChecking() => new() { Checking = true };
+
+    /// <summary>Whether this only checks queries (see <see cref="ForChecking"/>).</summary>
+    public bool Checking { get; private init; }
+
+    /// <summary>Adds a table by its columns (the header), to check queries with (see <see cref="ForChecking"/>).</summary>
+    public QueryLookups AddColumns(string name, IReadOnlyList<string> columns)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(columns);
+        if (!Checking)
+        {
+            throw new InvalidOperationException("Only lookups for checking take a table without its rows.");
+        }
+
+        _tables[name] = new Table(columns, null, 0);
+        return this;
+    }
+
     /// <summary>Adds a table: its columns (the header) and rows (cells by column; a short row's missing cells are empty).</summary>
     public QueryLookups Add(string name, IReadOnlyList<string> columns, IReadOnlyList<IReadOnlyList<string>> rows)
     {

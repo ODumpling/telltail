@@ -374,6 +374,8 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string ExactInteger(string text) => $"toInt128({text})";
 
+    public string JsonTextInteger(string text) => $"if(match({text}, '^-?[0-9]+$'), toInt128OrNull({text}), NULL)";
+
     public SqlFragment NullIfZero(SqlFragment expression) => $"nullIf({expression}, 0)";
 
     // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.

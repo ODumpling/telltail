@@ -687,14 +687,26 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
       return as < 0 ? [] : tokens.slice(as + 1).flatMap((t) => (t.type === 'name' ? [[t.text, 'field'] as [string, string]] : []))
     }
     case 'stats':
-      return stageParts(stage, tokens).flatMap(({ tokens: part, name }) =>
-        name ? [[name.text, 'column']] : part.length > 0 ? [[joined(part), 'column'] as [string, string]] : [],
+      // A key that is an expression (Bytes / 1024) has no name but its as name: only a property or time() is named as written.
+      return stageParts(stage, tokens).flatMap(({ tokens: part, name, keys }) =>
+        name
+          ? [[name.text, 'column']]
+          : part.length > 0 && (!keys || isNamedKey(part))
+            ? [[joined(part), 'column'] as [string, string]]
+            : [],
       )
     case 'fields':
       return stageParts(stage, tokens).flatMap(({ name }) => (name ? [[name.text, 'field'] as [string, string]] : []))
     default:
       return []
   }
+}
+
+/** Whether a stats key, as its tokens, can be named after stats as written: a property, or time(...). */
+function isNamedKey(part: Token[]): boolean {
+  const [first, second] = part
+  if (part.length === 1) return first.type === 'name' || first.type === 'builtin'
+  return first.type === 'name' && first.text.toLowerCase() === 'time' && second?.type === 'open' && part.at(-1)?.type === 'close'
 }
 
 /**

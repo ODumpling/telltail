@@ -14,6 +14,32 @@ public static class LookupTableStore
     private static readonly ConditionalWeakTable<IDbContextTransaction, object> Holders = [];
 
     /// <summary>
+    /// The lookup tables the <c>lookup</c> stages of <paramref name="queries"/> (piped queries) name, by their columns, to
+    /// check the queries as they are saved (<see cref="TellTail.Query.QueryLookups.ForChecking"/>): a lookup's fields are
+    /// then typed as they run. Rows are never read; a table that doesn't exist is left out (checked without it).
+    /// </summary>
+    public static async Task<TellTail.Query.QueryLookups> LoadLookupColumnsAsync(
+        this MetadataDbContext db, IEnumerable<string?> queries, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        ArgumentNullException.ThrowIfNull(queries);
+        var lookups = TellTail.Query.QueryLookups.ForChecking();
+        var names = queries.SelectMany(q => q is null ? [] : TellTail.Query.TqlParser.LookupReferences(q)).Distinct(StringComparer.Ordinal).ToList();
+        if (names.Count == 0)
+        {
+            return lookups;
+        }
+
+        var tables = await db.LookupTables.AsNoTracking().Where(t => names.Contains(t.Name)).Select(t => new { t.Name, t.Columns }).ToListAsync(cancellationToken);
+        foreach (var table in tables)
+        {
+            lookups.AddColumns(table.Name, table.Columns);
+        }
+
+        return lookups;
+    }
+
+    /// <summary>
     /// Serialises lookup table uploads and deletes with saves of parsing pipelines (the global one and each key's), also
     /// across nodes sharing the metadata store, so a table's in-use and column checks, and the limits on all tables, can't
     /// race a pipeline save or another upload: take it before reading the tables or pipelines, and commit the change with

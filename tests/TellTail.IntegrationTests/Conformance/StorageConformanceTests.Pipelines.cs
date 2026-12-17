@@ -14,9 +14,9 @@ public abstract partial class StorageConformanceTests<TBackend>
     [
         """
         [
-          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 } },
-          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 } },
-          { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" } }
+          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308 },
+          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308 },
+          { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" }, "Big": "9007199254740993" }
         ]
         """,
         """
@@ -142,6 +142,69 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["user=bob took 15ms|core", "user=bob took 3400ms|core", "user=alice took 120ms|core"], Rows(filtered));
         Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode);
         Assert.Contains("There's no lookup table named nope.", await unknown.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    /// <summary>A lookup can look up a column an earlier one gave (a second join, on the first's column).</summary>
+    [Fact]
+    public async Task Lookups_look_up_what_an_earlier_lookup_gave()
+    {
+        var data = await Backend.DatasetAsync("pipelines", PipelineData);
+        foreach (var (name, csv) in new[] { ("pipe-owners", "service,team,tier\napi,core,1\nweb,,2\napi,dup,3\n,nobody,4\nAPI,upper,5\n"), ("pipe-leads", "team,lead\ncore,ann\ndup,bo\n") })
+        {
+            var put = await data.Client.PutAsync($"/api/lookup-tables/{name}", new StringContent(csv, Encoding.UTF8, "text/csv"), Ct);
+            put.EnsureSuccessStatusCode();
+        }
+
+        var chained = await PipelineAsync("| lookup `pipe-owners` on service = @Service | lookup `pipe-leads` on team = team | stats count(*) by lead");
+
+        Assert.Equal(["null|7", "ann|3"], Rows(chained));
+    }
+
+    /// <summary>
+    /// After stats, an attribute's group compares with an integer a double can't hold exactly (2^53 + 1) as it does
+    /// before stats: a stored integer exactly, text never.
+    /// </summary>
+    [Fact]
+    public async Task Stats_columns_compare_with_large_integers_exactly()
+    {
+        var equal = await PipelineAsync("| stats count(*) by Big | where Big = 9007199254740993");
+        var above = await PipelineAsync("| stats count(*) by Big | where 9007199254740992 < Big");
+        var listed = await PipelineAsync("| stats count(*) by Big | where Big in [9007199254740993, 'x']");
+        var text = await PipelineAsync("| stats count(*) by Big | where Big = '9007199254740993'");
+        var before = await PipelineAsync("Big = 9007199254740993 | stats count(*) by Big");
+
+        Assert.Equal(["9007199254740993|1"], Rows(equal));
+        Assert.Equal(["9007199254740993|1"], Rows(above));
+        Assert.Equal(["9007199254740993|1"], Rows(listed));
+        Assert.Equal(JsonValueKind.Number, equal.GetProperty("rows")[0][0].ValueKind);
+        Assert.Equal(JsonValueKind.String, text.GetProperty("rows")[0][0].ValueKind);
+        Assert.Equal(Rows(equal), Rows(before));
+    }
+
+    /// <summary>An aggregate that isn't finite (a sum past a double's range) is null, as the result shows it, also to where.</summary>
+    [Fact]
+    public async Task Stats_numbers_that_arent_finite_are_null()
+    {
+        var none = await PipelineAsync("| stats sum(Huge) as n by @Service | where n = null | sort @Service");
+        var some = await PipelineAsync("| stats sum(Huge) as n by @Service | where n != null");
+
+        Assert.Equal(["api|null", "db|null", "web|null", "null|null"], Rows(none));
+        Assert.Empty(Rows(some));
+    }
+
+    /// <summary>parse takes up to eight groups, the last as the stores and live tail pick it out.</summary>
+    [Fact]
+    public async Task Parse_takes_eight_groups()
+    {
+        const string Pattern = "(u)(s)(e)(r)(=)(\\w)(\\w)(\\w+)";
+        var data = await Backend.DatasetAsync("pipelines", PipelineData);
+        var result = await PipelineAsync($"| parse @Message '{Pattern}' as a, b, c, d, e, f, g, h | fields @Message, h | limit 100");
+
+        var matcher = TqlRegex.CompileExtract(Pattern);
+        string?[][] expected = [.. data.Committed.ToArray().OrderByDescending(e => e.Timestamp).Select(e => new[] { e.Message, matcher.Extract(e.Message, 8) })];
+        string?[][] actual = [.. result.GetProperty("rows").EnumerateArray().Select(r => r.EnumerateArray().Select(v => v.GetString()).ToArray())];
+        Assert.Equal(expected, actual);
+        Assert.Contains(actual, r => r[1] == "ice");
     }
 
     private async Task<JsonElement> PipelineAsync(string query)

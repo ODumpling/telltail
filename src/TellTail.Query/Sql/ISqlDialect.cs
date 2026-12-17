@@ -213,6 +213,12 @@ public interface ISqlDialect
     string ExactInteger(string text);
 
     /// <summary>
+    /// SQL expression: JSON text <paramref name="text"/> (as <see cref="JsonText"/> writes one) as an exact integer, of
+    /// <see cref="JsonInteger"/>'s type, when it is an integer's digits (an optional <c>-</c> then digits); else NULL.
+    /// </summary>
+    string JsonTextInteger(string text);
+
+    /// <summary>
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is 0 (a divisor). It must read
     /// <paramref name="expression"/> once: a repeated one grows exponentially with nesting.
     /// </summary>

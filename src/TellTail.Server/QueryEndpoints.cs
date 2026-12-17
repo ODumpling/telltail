@@ -84,7 +84,7 @@ public static class QueryEndpoints
         }
 
         // The query as run, for opening it elsewhere: only when something was bound into it.
-        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToQueryText(), text => TqlParser.ParseAggregate(text, computed)) : null;
+        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToQueryText(), text => TqlParser.ParseAggregate(text, computed, lookups: lookups)) : null;
 
         // One now() for the query and its drilldown's where (written in as this instant), which also ends a range without
         // an end (unless openEnd): events stamped later aren't counted, so a row opened over the result's range lists what

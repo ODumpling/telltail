@@ -1,7 +1,9 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
+using TellTail.Data;
 using TellTail.Data.Audit;
+using TellTail.Data.LookupTables;
 using TellTail.Data.QueryHistory;
 using TellTail.Query;
 
@@ -41,7 +43,7 @@ public static class QueryHistoryEndpoints
     /// </summary>
     private static async Task<IResult> Record(
         QueryInput request, HttpContext http, IOptions<AuthOptions> auth, QueryHistoryService history, SignalService signals,
-        CancellationToken cancellationToken)
+        MetadataDbContext db, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var kind = ParseKind(request.Kind);
@@ -55,7 +57,8 @@ public static class QueryHistoryEndpoints
         {
             errors["query"] = ["Enter a query."];
         }
-        else if (kind is { } k && Validate(k, query, await signals.ComputedFieldsAsync(cancellationToken)) is { } queryError)
+        else if (kind is { } k
+            && Validate(k, query, await signals.ComputedFieldsAsync(cancellationToken), await db.LoadLookupColumnsAsync([query], cancellationToken)) is { } queryError)
         {
             errors["query"] = [queryError];
         }
@@ -104,7 +107,7 @@ public static class QueryHistoryEndpoints
     /// Why <paramref name="query"/> isn't valid TQL of <paramref name="kind"/> (with the <paramref name="computed"/> fields), or
     /// null if it is.
     /// </summary>
-    private static string? Validate(QueryKind kind, string query, ComputedFields computed)
+    private static string? Validate(QueryKind kind, string query, ComputedFields computed, QueryLookups lookups)
     {
         try
         {
@@ -114,7 +117,7 @@ public static class QueryHistoryEndpoints
                     TqlParser.ParseMetric(query);
                     break;
                 case QueryKind.Aggregates:
-                    TqlParser.ParseAggregate(query, computed);
+                    TqlParser.ParseAggregate(query, computed, lookups: lookups);
                     break;
                 case QueryKind.Traces:
                     TqlParser.Parse(query, TqlTarget.Spans);

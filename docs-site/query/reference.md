@@ -515,14 +515,14 @@ Stage names, `as`, `on`, `by`, `asc` and `desc` are keywords only where a stage 
 A field that `eval`, `parse` or `lookup` gives is named in the stages after it by its name: one word (letters, digits and `_`, not starting with a digit), or anything quoted with backticks (`` eval `kb sent` = Bytes / 1024 ``). Names are case-sensitive, like attributes, and a field hides the attribute of its name (`a.b` is still key `b` of attribute `a`). Defining a field again replaces it from there on, and its definition can use the one it replaces: `eval n = n + 1`. A field is computed where the query uses it, never stored: its definition counts toward the [limits](#limits) each time it is used.
 
 - **`eval`** gives a number or text: any [arithmetic](#arithmetic), [function](#functions) or `if`, or a property (an attribute keeps its JSON value). A condition is an error; make it a value with `if`: `eval slow = if Elapsed > 500 then 'slow' else 'ok'`.
-- **`parse`** takes text (a text property or expression) and a regular expression, with the syntax and rules of [`extract()`](#functions), and names a field for each capturing group, in order (one for the whole match when it has none). Each is what `extract()` gives for its group: the text of the first match, `''` when the group took no part in it, null when nothing matches. `parse @Message 'user=(\w+) took (\d+)ms' as user, ms` gives `user` and `ms`; `to_number(ms)` is it as a number.
+- **`parse`** takes text (a text property or expression) and a regular expression, with the syntax and rules of [`extract()`](#functions), and names a field for each capturing group, in order (one for the whole match when it has none; at most 8 groups, as the embedded store extracts no more: make others non-capturing with `(?:...)`). Each is what `extract()` gives for its group: the text of the first match, `''` when the group took no part in it, null when nothing matches. `parse @Message 'user=(\w+) took (\d+)ms' as user, ms` gives `user` and `ms`; `to_number(ms)` is it as a number.
 - **`lookup`** names an uploaded lookup table (quote a name with `-` in it: `` lookup `geo-ip` on ... ``), its key column and the value to look up, which is text: a text property or expression (an attribute holding a number finds nothing). The value matches a row when it equals the key exactly (case-sensitive); a key that appears twice matches its first row, and rows with an empty key never match. Each other column becomes a field of its name, holding the matching row's text; with no matching row, or an empty cell, it is null. A query can look up at most 4 tables, of at most 10,000 rows, and send at most 256 KB of their rows with it (32 KB a row). Anyone who can run queries can read a table's rows this way, though only admins can list and download them.
 
 ### Stats
 
 `stats` takes the aggregates of an aggregate query's `select` (`count(*)`, `avg(Elapsed)`, `percentile(n, 95)`, ...) and its `group by` keys after `by` (`time(5m)`, properties, expressions), of the events and fields before it, and gives a row for each group, as [group by](#group-by) does. `as` names a column: `stats count(*) as n by @Service as service`.
 
-After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value, text as text. A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
+After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value, text as text. A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
 
 ### Order and columns
 
@@ -604,6 +604,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | `[?]` and `[*]` in one property path | 4 |
 | Terms of a piped query as it runs (each field counted at each use) | 10000 |
 | Columns of a piped query | 64 |
+| Capturing groups of a `parse` stage's regular expression | 8 |
 | `lookup` stages in one query | 4 |
 | Rows of a table a query looks up | 10000 |
 | Lookup table rows one query sends | 256 KB |

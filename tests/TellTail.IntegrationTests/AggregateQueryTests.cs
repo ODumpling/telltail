@@ -90,6 +90,35 @@ public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<
         Assert.Contains("has 10,001 rows; a query can look up a table of at most 10,000", await huge.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Forbidden, tables.StatusCode);
     }
+
+    /// <summary>
+    /// A piped query is saved (dashboard panel, query history, workspace) as it runs: checked with the columns of the
+    /// lookup tables it names, so their fields have the types they run with; a table not uploaded yet is no error.
+    /// </summary>
+    [Fact]
+    public async Task Saved_piped_queries_are_checked_with_their_lookup_tables_columns()
+    {
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PutAsync("/api/lookup-tables/saved-owners", new StringContent("service,team,tier\napi,core,1\n", System.Text.Encoding.UTF8, "text/csv"), Ct))
+            .EnsureSuccessStatusCode();
+        const string Query = "| lookup `saved-owners` on service = @Service | eval label = if @Service = 'api' then team else tier | stats count(*) by label";
+        object Board(string query) => new { title = "Owners", panels = new[] { new { title = "By owner", query, visualization = "table", width = 6, height = 2 } } };
+
+        var run = await admin.PostAsJsonAsync("/api/query", new { query = Query }, Ct);
+        var dashboard = await admin.PostAsJsonAsync("/api/dashboards", Board(Query), Ct);
+        var history = await admin.PostAsJsonAsync("/api/query-history", new { kind = "aggregates", query = Query }, Ct);
+        var workspace = await admin.PostAsJsonAsync("/api/workspaces", new { title = "Owners", queries = new[] { new { title = "By owner", kind = "aggregates", query = Query } } }, Ct);
+        var later = await admin.PostAsJsonAsync("/api/dashboards", Board("| lookup `not-yet` on k = @Service | stats count(*) by v"), Ct);
+        var column = await admin.PostAsJsonAsync("/api/dashboards", Board("| lookup `saved-owners` on nope = @Service"), Ct);
+
+        Assert.Equal(HttpStatusCode.OK, run.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, dashboard.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, history.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, workspace.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, later.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, column.StatusCode);
+        Assert.Contains("Lookup table saved-owners has no column nope", await column.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
 }
 
 /// <summary>Aggregates only read the segments that overlap the time range.</summary>

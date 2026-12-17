@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using TellTail.Data;
 using TellTail.Data.Computed;
+using TellTail.Data.LookupTables;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Workspaces;
 using TellTail.Query;
@@ -316,9 +317,12 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
         {
             // New queries parse with the computed fields as they are now (read once, only if there are any).
             var computed = inputs.Length > firstNewQuery ? await db.LoadComputedFieldsAsync(cancellationToken) : null;
+            var lookups = inputs.Length > firstNewQuery
+                ? await db.LoadLookupColumnsAsync(inputs.Skip(firstNewQuery).Select(q => q?.Query), cancellationToken)
+                : QueryLookups.ForChecking();
             for (var i = 0; i < inputs.Length; i++)
             {
-                if (ValidateQuery(inputs[i], $"queries[{i}]", errors, i >= firstNewQuery ? computed : null) is { } query)
+                if (ValidateQuery(inputs[i], $"queries[{i}]", errors, i >= firstNewQuery ? computed : null, lookups) is { } query)
                 {
                     queries.Add(query);
                 }
@@ -337,7 +341,8 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
         return null;
     }
 
-    private static SavedQuery? ValidateQuery(SavedQueryInput? input, string key, Dictionary<string, string[]> errors, ComputedFields? computed)
+    private static SavedQuery? ValidateQuery(
+        SavedQueryInput? input, string key, Dictionary<string, string[]> errors, ComputedFields? computed, QueryLookups lookups)
     {
         var before = errors.Count;
         var title = input?.Title?.Trim() ?? "";
@@ -374,7 +379,7 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
                 _ = k switch
                 {
                     QueryKind.Aggregates when TqlParser.IsMetric(text) => TqlParser.ParseMetric(text),
-                    QueryKind.Aggregates => (object)TqlParser.ParseAggregate(text, computed),
+                    QueryKind.Aggregates => (object)TqlParser.ParseAggregate(text, computed, lookups: lookups),
                     QueryKind.Traces => TqlParser.Parse(text, TqlTarget.Spans),
                     _ => TqlParser.Parse(text, computed: computed),
                 };

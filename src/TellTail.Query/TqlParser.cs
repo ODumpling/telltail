@@ -70,7 +70,8 @@ public static partial class TqlParser
     /// </param>
     /// <param name="lookups">
     /// The lookup tables a piped query's <c>lookup</c> stages can name, with their rows; null to check the query without
-    /// them (each <c>lookup</c> stage then adds no fields, and the query can't run).
+    /// them (each <c>lookup</c> stage then adds no fields, and the query can't run), or
+    /// <see cref="QueryLookups.ForChecking"/> to check it with their columns.
     /// </param>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
     public static AggregateQuery ParseAggregate(
@@ -1134,10 +1135,11 @@ public static partial class TqlParser
 
             if (function is AggregateFunction.First or AggregateFunction.Last)
             {
-                return argument switch
+                // A piped query's field of the time or id (eval t = @Timestamp) is that property.
+                return Resolve(argument) switch
                 {
-                    BuiltInProperty { Field: Query.BuiltIn.Timestamp or Query.BuiltIn.Id } builtIn => throw new TqlException(
-                        $"{name} takes a property other than @Timestamp and @Id, or a number or text expression.", builtIn.Span),
+                    BuiltInProperty { Field: Query.BuiltIn.Timestamp or Query.BuiltIn.Id } => throw new TqlException(
+                        $"{name} takes a property other than @Timestamp and @Id, or a number or text expression.", argument.Span),
                     Property => argument,
                     _ => RequireKeyType(argument, name),
                 };
@@ -1228,7 +1230,8 @@ public static partial class TqlParser
                 return new ExpressionGroup(RequireKeyType((Operand)node, "group by"), node.Span);
             }
 
-            if (property is BuiltInProperty { Field: Query.BuiltIn.Timestamp or Query.BuiltIn.Id } builtIn)
+            // A piped query's field of the time or id (eval t = @Timestamp) is that property.
+            if (Resolve(property) is BuiltInProperty { Field: Query.BuiltIn.Timestamp or Query.BuiltIn.Id } builtIn)
             {
                 throw new TqlException(
                     builtIn.Field == Query.BuiltIn.Timestamp ? "Group by time buckets, such as time(5m), not @Timestamp." : "@Id is unique per event, so it can't be grouped by.",
@@ -1716,10 +1719,19 @@ public static partial class TqlParser
             }
         }
 
-        // What a computed field stands for, when its definition is a property (an alias); else the operand itself.
-        private static Operand Resolve(Operand operand) => operand is ComputedProperty { Alias: { } alias } ? alias : operand;
+        // What a computed field stands for, when its definition is a property (an alias), through a piped query's fields
+        // of fields (eval b = a, a = @Timestamp); else the operand itself.
+        private static Operand Resolve(Operand operand) => operand is Property property ? Resolve(property) : operand;
 
-        private static Property Resolve(Property property) => property is ComputedProperty { Alias: { } alias } ? alias : property;
+        private static Property Resolve(Property property)
+        {
+            while (property is ComputedProperty { Alias: { } alias })
+            {
+                property = alias;
+            }
+
+            return property;
+        }
 
         private static FunctionCall BindFunction(TqlFunction function, List<TqlNode> arguments, TextSpan span)
         {

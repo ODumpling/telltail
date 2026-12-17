@@ -87,6 +87,17 @@ public sealed class PipelineTests
     [InlineData("| sort true", "sort takes a value of the rows")]
     [InlineData("a # b | stats count(*)", "Unexpected character '#'")]
     [InlineData("| stats count(*) by a | where a = 1 b", "Expected and/or, | and the next stage, or the end of the query")]
+    [InlineData("| parse Items[?].Name '(.*)' as name", "[?] and [*] test the elements of an array in a condition")]
+    [InlineData("| parse @Message '(a)(b)(c)(d)(e)(f)(g)(h)(i)' as a, b, c, d, e, f, g, h, i", "parse takes a regular expression of at most 8 capturing groups; this one has 9")]
+    [InlineData("| eval t = @Timestamp | stats count(*) by t", "Group by time buckets, such as time(5m), not @Timestamp")]
+    [InlineData("| eval k = @Id | eval k2 = k | stats count(*) by k2", "@Id is unique per event, so it can't be grouped by")]
+    [InlineData("| eval t = @Timestamp | stats first(t)", "first() takes a property other than @Timestamp and @Id")]
+    [InlineData("| eval k = @Id | eval k2 = k | stats last(k2)", "last() takes a property other than @Timestamp and @Id")]
+    [InlineData(
+        "| stats count(*) by Bytes / 1024, @Service | sort Bytes / 1024",
+        "Bytes isn't a column of the rows stats gives; name one of @Service, count(*). To name a key that is an expression, give it a name with as, such as by Bytes / 1024 as name.")]
+    [InlineData("| lookup owners on service = lower('api')", "lookup looks up a value of each event")]
+    [InlineData("| eval s = 'api' | lookup owners on service = s", "lookup looks up a value of each event")]
     public void Rejects_what_isnt_a_pipeline(string tql, string message)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(tql, lookups: Owners()));
@@ -180,6 +191,28 @@ public sealed class PipelineTests
         var query = TqlParser.ParseAggregate("| lookup anything on key = @Service | stats count(*) by team");
         Assert.Null(query.Pipeline!.Lookups.Single().Rows);
         Assert.Throws<InvalidOperationException>(() => SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1"));
+    }
+
+    [Fact]
+    public void Checked_with_its_tables_columns_a_lookup_types_its_fields_as_they_run()
+    {
+        // team and tier are text, as they run (unknown attributes, without the table, have no type for if to give).
+        const string Text = "| lookup owners on service = @Service | eval label = if @Service = 'api' then team else tier";
+        var checking = QueryLookups.ForChecking().AddColumns("owners", ["service", "team", "tier"]);
+        var query = TqlParser.ParseAggregate(Text, lookups: checking);
+        var label = query.Columns[^1];
+        Assert.Equal(("label", ColumnType.String, ColumnKind.Group), (label.Name, label.Type, label.Kind));
+        Assert.Null(query.Pipeline!.Lookups.Single().Rows);
+        Assert.Throws<InvalidOperationException>(() => SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1"));
+        Assert.Contains("Can't tell whether this if gives", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Text)).Message, StringComparison.Ordinal);
+
+        // A table it doesn't know is checked as without tables; a column the table lacks is an error.
+        TqlParser.ParseAggregate("| lookup other on k = @Service | stats count(*) by v", lookups: checking);
+        Assert.Contains(
+            "Lookup table owners has no column nope; its columns are service, team, tier",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup owners on nope = @Service", lookups: checking)).Message,
+            StringComparison.Ordinal);
+        Assert.Throws<InvalidOperationException>(() => new QueryLookups().AddColumns("owners", ["service"]));
     }
 
     [Fact]
@@ -291,6 +324,40 @@ public sealed class PipelineTests
         Assert.Contains("CASE WHEN json_type(tql_c0, '$') = 'VARCHAR' THEN json_extract_string(tql_c0, '$') END", sql, StringComparison.Ordinal);
         Assert.Contains("(NOT (tql_c0 IS NULL))", sql, StringComparison.Ordinal);
         Assert.Contains("(tql_c0 IS NULL)", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_column_of_json_compares_with_a_large_integer_exactly()
+    {
+        var query = TqlParser.ParseAggregate("| stats count(*) by Big | where Big = 9007199254740993 or 9007199254740993 < Big");
+        var duck = SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1");
+        Assert.Contains(
+            "coalesce(CASE WHEN regexp_full_match(tql_c0, '-?[0-9]+') THEN TRY_CAST(tql_c0 AS HUGEINT) END = CAST($tql1 AS HUGEINT), ",
+            duck.Sql,
+            StringComparison.Ordinal);
+        Assert.Contains("TRY_CAST(tql_c0 AS HUGEINT) END > CAST($tql1 AS HUGEINT), ", duck.Sql, StringComparison.Ordinal); // flipped
+        Assert.Equal("9007199254740993", duck.Parameters.Single(p => p.Name == "tql1").Value);
+
+        var clickHouse = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql;
+        Assert.Contains("coalesce(if(match(tql_c0, '^-?[0-9]+$'), toInt128OrNull(tql_c0), NULL) = toInt128({tql1:String}), ", clickHouse, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_number_column_that_isnt_finite_is_null()
+    {
+        var query = TqlParser.ParseAggregate("| stats sum(Bytes) as n | where n = null");
+        Assert.EndsWith(
+            "AS tql_s WHERE (list_filter([CAST(tql_c0 AS DOUBLE)], lambda v: isfinite(v))[1] IS NULL) LIMIT 1",
+            SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1").Sql,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Fields_of_the_time_and_id_are_those_properties()
+    {
+        // A field of a field of the time compares as the time does.
+        var query = TqlParser.ParseAggregate("| eval t = @Timestamp | eval t2 = t | where t2 > now() - 1h");
+        Assert.IsType<NowLiteral>(((Comparison)query.Pipeline!.EventConditions.Single()).Value);
     }
 
     [Fact]

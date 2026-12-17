@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using TellTail.Alerts;
 using TellTail.Data;
 using TellTail.Data.Computed;
+using TellTail.Data.LookupTables;
 using TellTail.Query;
 
 namespace TellTail.Server;
@@ -321,12 +322,17 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
             uses.Add(($"alert rule “{rule.Title}”", computed => AlertQuery.Validate(rule.Query, computed)));
         }
 
-        foreach (var dashboard in (await db.Dashboards.AsNoTracking().ToListAsync(cancellationToken)).OrderBy(d => d.Title, StringComparer.CurrentCultureIgnoreCase))
+        // Dashboard queries are checked as they were saved: with the columns of the lookup tables they name.
+        var dashboards = (await db.Dashboards.AsNoTracking().ToListAsync(cancellationToken)).OrderBy(d => d.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+        var lookups = await db.LoadLookupColumnsAsync(
+            dashboards.SelectMany(d => d.Panels.Select(p => p.Query).Concat(d.Variables.Select(v => v.Query))).Where(q => q is not null && Names(q)),
+            cancellationToken);
+        foreach (var dashboard in dashboards)
         {
             var variables = DashboardService.Variables(dashboard.Variables);
             foreach (var panel in dashboard.Panels.Where(p => Names(p.Query)))
             {
-                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => DashboardService.ParseQuery(panel.Query, computed, variables, dashboard.Variables)));
+                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => DashboardService.ParseQuery(panel.Query, computed, variables, dashboard.Variables, lookups)));
             }
 
             for (var i = 0; i < dashboard.Variables.Count; i++)
@@ -337,7 +343,7 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
                     // Its query may use the variables before it.
                     var before = dashboard.Variables.Take(i).ToList();
                     var earlier = DashboardService.Variables(before);
-                    uses.Add(($"dashboard “{dashboard.Title}” variable {variable.Name}", computed => DashboardService.ParseQuery(query, computed, earlier, before)));
+                    uses.Add(($"dashboard “{dashboard.Title}” variable {variable.Name}", computed => DashboardService.ParseQuery(query, computed, earlier, before, lookups)));
                 }
             }
         }

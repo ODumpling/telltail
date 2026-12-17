@@ -118,6 +118,7 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxElementSteps}", limits["`[?]` and `[*]` in one property path"]);
         Assert.Equal($"{TqlParser.MaxPipelineSize}", limits["Terms of a piped query as it runs (each field counted at each use)"]);
         Assert.Equal($"{TqlParser.MaxColumns}", limits["Columns of a piped query"]);
+        Assert.Equal($"{TqlParser.MaxParseGroups}", limits["Capturing groups of a `parse` stage's regular expression"]);
         Assert.Equal($"{QueryLookups.MaxLookups}", limits["`lookup` stages in one query"]);
         Assert.Equal($"{QueryLookups.MaxRows}", limits["Rows of a table a query looks up"]);
         Assert.Equal($"{QueryLookups.MaxLength / 1024} KB", limits["Lookup table rows one query sends"]);

@@ -13,6 +13,12 @@ public static partial class TqlParser
     /// <summary>Most columns a piped query's result has.</summary>
     public const int MaxColumns = 64;
 
+    /// <summary>
+    /// Most capturing groups in a <c>parse</c> stage's regular expression (the embedded store extracts groups 1 to 9 of a
+    /// pattern, and wraps each pattern in a group of its own).
+    /// </summary>
+    public const int MaxParseGroups = 8;
+
     /// <summary>The stages of a piped query, as written after <c>|</c>.</summary>
     public static readonly IReadOnlyList<string> PipeStages = ["where", "eval", "parse", "lookup", "stats", "sort", "limit", "fields"];
 
@@ -34,6 +40,10 @@ public static partial class TqlParser
             public Dictionary<string, ComputedProperty> Fields { get; } = new(StringComparer.Ordinal);
 
             public PipeScope? Events { get; } = events;
+
+            // After stats: the texts of its keys that are expressions without an as name (Bytes / 1024), which can't be
+            // named (Bytes there is no column).
+            public HashSet<string> Unnamed { get; } = new(StringComparer.Ordinal);
         }
 
         // A property named in a piped query: the field of its name, if any; after stats, only a column.
@@ -50,9 +60,13 @@ public static partial class TqlParser
             return _scope.Fields.TryGetValue(text, out var column) ? column with { Span = property.Span } : throw NotAColumn(text, property.Span);
         }
 
-        private TqlException NotAColumn(string text, TextSpan span) => new(
-            $"{text} isn't a column of the rows stats gives; name one of {string.Join(", ", _scope!.Fields.Keys)}.",
-            span);
+        private TqlException NotAColumn(string text, TextSpan span)
+        {
+            var scope = _scope!;
+            var named = string.Join(", ", scope.Fields.Keys.Where(k => !scope.Unnamed.Contains(k)));
+            var hint = scope.Unnamed.Count > 0 ? $" To name a key that is an expression, give it a name with as, such as by {scope.Unnamed.First()} as name." : "";
+            return new($"{text} isn't a column of the rows stats gives; name one of {named}.{hint}", span);
+        }
 
         // After stats: an aggregate or time bucket (read as the stats stage reads it) as the column stats gave it.
         private ComputedProperty StatsColumnOf(Token token, PipeScope events)
@@ -251,6 +265,7 @@ public static partial class TqlParser
             }
 
             var source = RequireText(ParseExpression(ComparisonPrecedence), "parse");
+            RequireNoElement(source);
             if (_current.Kind != TokenKind.String)
             {
                 throw Unexpected($"Expected the regular expression, a string, such as {Example}.");
@@ -260,6 +275,13 @@ public static partial class TqlParser
             var pattern = new StringLiteral(token.Text, token.Span);
             CheckRegex(pattern, extract: true);
             var groups = TqlRegex.CompileExtract(pattern.Value).Groups;
+            if (groups > MaxParseGroups)
+            {
+                throw new TqlException(
+                    $"parse takes a regular expression of at most {MaxParseGroups} capturing groups; this one has {groups}. Make the others non-capturing, such as (?:a|b).",
+                    pattern.Span);
+            }
+
             if (!IsWord(_current, "as"))
             {
                 throw Unexpected($"Expected as and a name for {(groups > 1 ? "each capturing group" : groups == 1 ? "the capturing group" : "the match")}, such as {Example}.");
@@ -326,7 +348,7 @@ public static partial class TqlParser
             }
 
             var value = RequireText(ParseExpression(ComparisonPrecedence), "lookup");
-            if (value is Literal)
+            if (!ReadsEvents(value))
             {
                 throw new TqlException("lookup looks up a value of each event, such as @Service; this one is the same for all of them.", value.Span);
             }
@@ -334,13 +356,33 @@ public static partial class TqlParser
             RequireNoElement(value);
             var span = TextSpan.Between(keyword.Span, _previous.Span);
             var join = pipeline.Lookups++;
-            if (lookups is null)
+            var found = lookups?.Find(table);
+            if (lookups is null || (found is null && lookups.Checking))
             {
                 // Checked only (see ParseAggregate): the table's columns aren't known.
                 return new(new LookupStage(table, keyColumn, value, [], null, join, span), null);
             }
 
-            var found = lookups.Find(table) ?? throw new TqlException($"There's no lookup table named {table}.", tableToken.Span);
+            if (found is null)
+            {
+                throw new TqlException($"There's no lookup table named {table}.", tableToken.Span);
+            }
+
+            if (lookups.Checking && found.Rows is null)
+            {
+                // Checked with the table's columns (see QueryLookups.ForChecking): its fields as they run, no rows.
+                var at = found.Columns.ToList().IndexOf(keyColumn);
+                if (at < 0)
+                {
+                    throw new TqlException($"Lookup table {table} has no column {keyColumn}; its columns are {string.Join(", ", found.Columns)}.", columnToken.Span);
+                }
+
+                var columns = found.Columns.Where((_, i) => i != at)
+                    .Select((column, i) => Define(column, new LookupColumn(join, i, column, span), span, pipeline))
+                    .ToList();
+                return new(new LookupStage(table, keyColumn, value, columns, null, join, span), null);
+            }
+
             if (found.Rows is null)
             {
                 throw new TqlException(
@@ -438,6 +480,11 @@ public static partial class TqlParser
                 if (rows.Fields.ContainsKey(name))
                 {
                     throw new TqlException($"{name} is listed twice; name one with as.", nodes[i].Span);
+                }
+
+                if (names[i] is null && nodes[i] is ExpressionGroup)
+                {
+                    rows.Unnamed.Add(name);
                 }
 
                 var column = new StatsColumn(i, type, name, nodes[i].Span);
@@ -641,6 +688,27 @@ public static partial class TqlParser
             }
 
             return field;
+        }
+
+        // Whether the value reads the events (a property, or a column an earlier lookup gave them), not only constants
+        // (lower('api')): ClickHouse can't join on a constant, and every event would get the same row.
+        private static bool ReadsEvents(Operand value)
+        {
+            var pending = new Stack<TqlNode>([value]);
+            while (pending.TryPop(out var node))
+            {
+                if (node is LookupColumn or (Property and not ComputedProperty))
+                {
+                    return true;
+                }
+
+                foreach (var child in TqlTree.Children(node))
+                {
+                    pending.Push(child);
+                }
+            }
+
+            return false;
         }
 
         // A result column: its type, and whether it is a group (a key, text, ...) or an aggregate (a number of a stats
