@@ -27,14 +27,15 @@ public enum EventMigrationPhase
 /// The rules the fingerprints were made by (the identity's columns, how attributes are rewritten): fingerprints of another
 /// version are made again (<see cref="CurrentPrintVersion"/>).
 /// </param>
-/// <param name="UnknownFrames">
+/// <param name="PlaceholderFrames">
 /// A profile segment's frame ids named nowhere that the copy stored as <c>&lt;unknown frame …&gt;</c>
-/// (<see cref="UnknownFrameNames.Placeholder"/>): staged again (the cutover's check, fingerprints), the file gets them
-/// so too, whatever that run was told.
+/// (<see cref="UnknownFrameNames.Placeholder"/>): staged again (the cutover's check, fingerprints), the file gets those
+/// so too, whatever that run was told; any other id named nowhere then (a name the copy found, lost since) fails unless
+/// that run says placeholders.
 /// </param>
 public sealed record SegmentCheckpoint(
     string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int PrintVersion = 0,
-    int UnknownFrames = 0)
+    IReadOnlyList<ulong>? PlaceholderFrames = null)
 {
     /// <summary>
     /// The fingerprints' rules: 3 since rows are told by every column and attributes rewritten by #331's rules (#334; a

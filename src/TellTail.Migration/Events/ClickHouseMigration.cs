@@ -498,8 +498,8 @@ public sealed class ClickHouseMigration : IDisposable
     /// does (same precondition), gives older checkpoints their fingerprints (<see cref="FingerprintAsync"/>), then counts
     /// ClickHouse's rows and fingerprints per day and, with the <paramref name="store"/> (open in this process, unsealed),
     /// verifies its catalog's copied segments' days (<see cref="VerifyAsync"/>: copying rows ClickHouse lacks). Passed to
-    /// <see cref="CutOverAsync"/>, which then counts and checks again only the days of segments sealed since (and days
-    /// whose fingerprints changed).
+    /// <see cref="CutOverAsync"/>, which then counts and checks again only the days of segments sealed since and the days
+    /// whose version changed (<see cref="CountWithVersionsAsync"/>: rows written or changed in place meanwhile).
     /// </summary>
     public async Task<CutOverBaseline> PrepareCutOverAsync(
         IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress = null, CancellationToken cancellationToken = default,
@@ -518,13 +518,14 @@ public sealed class ClickHouseMigration : IDisposable
 
         var catalog = store is null ? null : await ListCatalogAsync(store, cancellationToken);
         var clickHouse = new Dictionary<string, Dictionary<DateOnly, DayPrint>>();
+        var versions = new Dictionary<string, IReadOnlyList<DayVersion>?>();
         var checkedDays = catalog is null ? null : new Dictionary<string, Dictionary<DateOnly, (DayPrint, DayPrint, DayCount)>>();
         // Every segment copied so far: ClickHouse's counts below hold its rows (the cutover counts again the days of those
-        // copied after).
+        // copied after, and the days whose version changed: rows changed in place while the checks below ran).
         var segments = _state.Copied.Keys.ToHashSet(StringComparer.Ordinal);
         foreach (var signal in Signals)
         {
-            clickHouse[signal.Name] = await CountClickHouseDaysAsync(signal, null, cancellationToken);
+            (clickHouse[signal.Name], versions[signal.Name]) = await CountWithVersionsAsync(signal, cancellationToken);
             if (catalog is null)
             {
                 continue;
@@ -544,12 +545,12 @@ public sealed class ClickHouseMigration : IDisposable
             {
                 // A segment a rewrite retired meanwhile: the cutover checks this signal's days instead.
                 checkedDays![signal.Name] = [];
-                clickHouse[signal.Name] = await CountClickHouseDaysAsync(signal, null, cancellationToken);
+                (clickHouse[signal.Name], versions[signal.Name]) = await CountWithVersionsAsync(signal, cancellationToken);
                 segments.ExceptWith(catalog[signal.Name].Select(s => s.Path));
             }
         }
 
-        return new CutOverBaseline(segments, clickHouse, checkedDays);
+        return new CutOverBaseline(segments, clickHouse, checkedDays, versions: Known(versions));
     }
 
     /// <summary>
@@ -568,9 +569,7 @@ public sealed class ClickHouseMigration : IDisposable
         var versions = new Dictionary<string, IReadOnlyList<DayVersion>?>();
         foreach (var signal in Signals)
         {
-            // Before counting: a write or mutation meanwhile raises a day's version past the one saved (counted again).
-            versions[signal.Name] = await DayVersionsAsync(signal, cancellationToken);
-            days[signal.Name] = await CountClickHouseDaysAsync(signal, null, cancellationToken);
+            (days[signal.Name], versions[signal.Name]) = await CountWithVersionsAsync(signal, cancellationToken);
         }
 
         SaveBaseline(segments, days, versions);
@@ -634,7 +633,7 @@ public sealed class ClickHouseMigration : IDisposable
 
         // A dual-write the server gave up on (a timeout, or its shutdown) may still be running in ClickHouse.
         await WaitForAbandonedWritesAsync(cancellationToken);
-        await RefusePendingMutationsAsync(cancellationToken);
+        var mutations = await RefusePendingMutationsAsync(cancellationToken);
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));
         await CopyAsync([.. pending], progress, cancellationToken);
 
@@ -664,14 +663,15 @@ public sealed class ClickHouseMigration : IDisposable
             var embedded = await CountEmbeddedDaysAsync(segments, cancellationToken);
             Dictionary<DateOnly, DayPrint> clickHouse;
             var reused = new List<DayCount>();
-            if (baseline?.Saved == true)
+            if (baseline is not null)
             {
+                // Before counting (no mutation is running, and one begun since is refused below).
                 versions[signal.Name] = await DayVersionsAsync(signal, cancellationToken);
             }
 
-            if (baseline is null || (baseline.Saved && (baseline.Versions?.GetValueOrDefault(signal.Name) is null || versions[signal.Name] is null)))
+            if (baseline?.Versions?.GetValueOrDefault(signal.Name) is null || versions[signal.Name] is null)
             {
-                // Without a baseline, or with a saved one whose days' versions are unknown: every day.
+                // Without a baseline, or with one whose days' versions are unknown: every day.
                 clickHouse = await CountClickHouseDaysAsync(signal, null, cancellationToken);
             }
             else
@@ -685,18 +685,19 @@ public sealed class ClickHouseMigration : IDisposable
                 // A baseline the command saved may be days old: ClickHouse's rows per day now (reading the time column
                 // only); a day whose count isn't the baseline's changed since in a way no segment sealed since explains
                 // (rows deleted, or written there otherwise), so its fingerprint is made again. (The server's own, made
-                // by the same run just before, is used as it is.)
+                // by the same run, goes by the versions below.)
                 if (baseline.Saved)
                 {
                     var rows = await CountClickHouseRowsAsync(signal, cancellationToken);
                     recount.UnionWith(rows.Keys.Union(clickHouse.Keys).Where(d => rows.GetValueOrDefault(d) != clickHouse.GetValueOrDefault(d).Rows));
-
-                    // And a day whose version changed: rows written or changed in place since (a mutation, also one ended part
-                    // way, or a partition attached or replaced), whatever its count.
-                    var then = baseline.Versions!.GetValueOrDefault(signal.Name)!.ToDictionary(v => v.Day, v => v.Version);
-                    var now = versions[signal.Name]!.ToDictionary(v => v.Day, v => v.Version);
-                    recount.UnionWith(now.Keys.Union(then.Keys).Where(d => now.GetValueOrDefault(d, -1) != then.GetValueOrDefault(d, -1)));
                 }
+
+                // And a day whose version changed: rows written or changed in place since (a mutation, also one ended part
+                // way, or a partition attached or replaced), whatever its count. (The server's own baseline too: its
+                // checks may have run for hours; their repairs raised their days' versions, which are counted again.)
+                var then = baseline.Versions!.GetValueOrDefault(signal.Name)!.ToDictionary(v => v.Day, v => v.Version);
+                var now = versions[signal.Name]!.ToDictionary(v => v.Day, v => v.Version);
+                recount.UnionWith(now.Keys.Union(then.Keys).Where(d => now.GetValueOrDefault(d, -1) != then.GetValueOrDefault(d, -1)));
                 if (recount.Count > 0)
                 {
                     var recounted = await CountClickHouseDaysAsync(signal, recount, cancellationToken);
@@ -717,6 +718,15 @@ public sealed class ClickHouseMigration : IDisposable
             days.AddRange(reused);
             days.AddRange(await VerifyAsync(signal, segments, segments, embedded, clickHouse, others, cancellationToken));
             counted[signal.Name] = clickHouse;
+        }
+
+        // A mutation begun during the check (none ran before it) may have changed rows after they were counted or checked.
+        // The baseline isn't saved back: the days it changed have raised versions.
+        var since = await MutationsAsync(cancellationToken);
+        if (Signals.FirstOrDefault(s => since.GetValueOrDefault(s.Table, NoMutations) != mutations.GetValueOrDefault(s.Table, NoMutations)) is { } mutated)
+        {
+            throw new EventMigrationException(
+                $"ClickHouse ran a mutation of the {mutated.Table} table during the check, so rows it changed may have gone unverified. Cut over again.");
         }
 
         days = [.. days.OrderBy(d => d.Signal, StringComparer.Ordinal).ThenBy(d => d.Day)];
@@ -888,8 +898,9 @@ public sealed class ClickHouseMigration : IDisposable
         var days = await PrintsAsync(signal, stage.Source, "1", stage.QueryId + "days", cancellationToken);
         await DropStageAsync(stage, cancellationToken);
         return (new SegmentCheckpoint(
-            signal.Name, path, stage.Rows, inserted, DateTimeOffset.UtcNow, ToSegmentDays(days), SegmentCheckpoint.CurrentPrintVersion, stage.UnknownFrames),
-            stage.UnknownFrames);
+            signal.Name, path, stage.Rows, inserted, DateTimeOffset.UtcNow, ToSegmentDays(days), SegmentCheckpoint.CurrentPrintVersion,
+            stage.UnknownFrames.Count > 0 ? stage.UnknownFrames : null),
+            stage.UnknownFrames.Count);
     }
 
     /// <summary>
@@ -1046,7 +1057,7 @@ public sealed class ClickHouseMigration : IDisposable
         var staging = StagingTable(signal, path);
         var queryId = $"telltail-migration:{_database}:{staging}:";
         await StopEarlierCopyAsync(queryId, $"copy of segment {path}", cancellationToken);
-        await DropStageAsync(new Stage(staging, staging, queryId, 0, 0), cancellationToken);
+        await DropStageAsync(new Stage(staging, staging, queryId, 0, []), cancellationToken);
         await RunAsync($"CREATE TABLE {staging} AS {signal.Table}", queryId + "create", cancellationToken);
 
         await CheckColumnsAsync(signal, path, file, cancellationToken);
@@ -1058,18 +1069,20 @@ public sealed class ClickHouseMigration : IDisposable
         // A lost frames file's names are looked up in the other frames files and the hot table (HotFrameNames; ids are
         // hashes of names).
         var named = signal.Table == "profile_samples" ? Path.Combine(Path.GetDirectoryName(EventMigrationState.PathIn(_dataPath))!, staging + ".parquet") : null;
-        var unknownFrames = 0;
+        IReadOnlyList<ulong> unknownFrames = [];
         try
         {
             if (named is not null)
             {
-                // Placeholders if this run says so, or if the segment was copied with them (staged again to check it).
-                var placeholders = UnknownFrames == UnknownFrameNames.Placeholder || _state.Copied.GetValueOrDefault(path)?.UnknownFrames > 0;
-                var lost = new LostFrameNames(Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, placeholders);
+                // Placeholders if this run says so; otherwise only for the ids the segment's copy wrote so (staged again to
+                // check it), so a name that copy found is never replaced by one.
+                var lost = new LostFrameNames(
+                    Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, UnknownFrames == UnknownFrameNames.Placeholder,
+                    _state.Copied.GetValueOrDefault(path)?.PlaceholderFrames?.ToHashSet());
                 try
                 {
                     var written = await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(_parquet, file, named, lost, cancellationToken);
-                    unknownFrames = written ?? 0;
+                    unknownFrames = lost.Written;
                     named = written is null ? null : named;
                 }
                 catch (MissingFrameNamesException e)
@@ -1534,30 +1547,78 @@ public sealed class ClickHouseMigration : IDisposable
             Baseline = new SavedBaseline(
                 DateTimeOffset.UtcNow, [.. segments.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
                 days.ToDictionary(s => s.Key, s => (IReadOnlyList<SegmentDay>)ToSegmentDays(s.Value)), SegmentCheckpoint.CurrentPrintVersion,
-                versions.Where(v => v.Value is not null).ToDictionary(v => v.Key, v => v.Value!)),
+                Known(versions)),
         };
         _state.Write(_dataPath);
     }
 
+    /// <summary>The signals whose days' versions are known (a <c>null</c> one is counted in full by the cutover).</summary>
+    private static Dictionary<string, IReadOnlyList<DayVersion>> Known(IReadOnlyDictionary<string, IReadOnlyList<DayVersion>?> versions) =>
+        versions.Where(v => v.Value is not null).ToDictionary(v => v.Key, v => v.Value!);
+
+    /// <summary>
+    /// Counts a signal's days in ClickHouse (<see cref="CountClickHouseDaysAsync"/>) with their versions, read first
+    /// (<see cref="DayVersionsAsync"/>: a write or mutation after raises a day's version past them). The versions are
+    /// <c>null</c> (the cutover then counts every day) if a mutation of the table was running or ran meanwhile: a mutation
+    /// raises a day's version with the first part it rewrites there, so one that had rewritten a part of a day before the
+    /// versions were read changes the day's other parts unseen.
+    /// </summary>
+    private async Task<(Dictionary<DateOnly, DayPrint> Days, IReadOnlyList<DayVersion>? Versions)> CountWithVersionsAsync(
+        Signal signal, CancellationToken cancellationToken)
+    {
+        var before = (await MutationsAsync(cancellationToken)).GetValueOrDefault(signal.Table, NoMutations);
+        var versions = await DayVersionsAsync(signal, cancellationToken);
+        var days = await CountClickHouseDaysAsync(signal, null, cancellationToken);
+        var after = (await MutationsAsync(cancellationToken)).GetValueOrDefault(signal.Table, NoMutations);
+        return (days, before.Running.Length == 0 && before == after ? versions : null);
+    }
+
     /// <summary>
     /// Refuses the cutover while ClickHouse runs a mutation of a signal's table: it may change rows after they are checked
-    /// (one that has changed some since a saved baseline has raised those days' versions, <see cref="DayVersionsAsync"/>).
+    /// (one that has changed some since a baseline has raised those days' versions, <see cref="DayVersionsAsync"/>).
     /// </summary>
-    private async Task RefusePendingMutationsAsync(CancellationToken cancellationToken)
+    /// <returns>The tables' mutations (<see cref="MutationsAsync"/>), none running: the cutover refuses one begun since.</returns>
+    private async Task<IReadOnlyDictionary<string, Mutations>> RefusePendingMutationsAsync(CancellationToken cancellationToken)
     {
+        var mutations = await MutationsAsync(cancellationToken);
+        if (Signals.FirstOrDefault(s => mutations.GetValueOrDefault(s.Table, NoMutations).Running.Length > 0) is { } signal)
+        {
+            var id = mutations[signal.Table].Running;
+            throw new EventMigrationException(
+                $"ClickHouse is still running a mutation of the {signal.Table} table ({id}); rows it changes after the check would go unverified. " +
+                $"Let it finish, or end it (KILL MUTATION WHERE database = {Literal(_database)} AND table = {Literal(signal.Table)} " +
+                $"AND mutation_id = {Literal(id)}), then cut over again.");
+        }
+
+        return mutations;
+    }
+
+    /// <summary>
+    /// A table's mutations as <c>system.mutations</c> lists them: every id (done or not), and the oldest one still running
+    /// (empty if none). Ids only grow, so the same record later means no mutation began or ended meanwhile.
+    /// </summary>
+    private sealed record Mutations(string Ids, string Running);
+
+    private static readonly Mutations NoMutations = new("", "");
+
+    /// <summary>The signal tables' mutations (<see cref="Mutations"/>); a table with none isn't listed.</summary>
+    private async Task<IReadOnlyDictionary<string, Mutations>> MutationsAsync(CancellationToken cancellationToken)
+    {
+        var mutations = new Dictionary<string, Mutations>(StringComparer.Ordinal);
         using var reader = await _client.ExecuteReaderAsync(
             $"""
-            SELECT table, mutation_id FROM system.mutations
-            WHERE database = currentDatabase() AND NOT is_done AND table IN ({string.Join(", ", Signals.Select(s => Literal(s.Table)))})
-            ORDER BY create_time LIMIT 1
+            SELECT table, arrayStringConcat(arraySort(groupArray(mutation_id)), ' '), argMinIf(mutation_id, create_time, NOT is_done)
+            FROM system.mutations
+            WHERE database = currentDatabase() AND table IN ({string.Join(", ", Signals.Select(s => Literal(s.Table)))})
+            GROUP BY table
             """,
             null, null, cancellationToken);
-        if (await reader.ReadAsync(cancellationToken))
+        while (await reader.ReadAsync(cancellationToken))
         {
-            throw new EventMigrationException(
-                $"ClickHouse is still running a mutation of the {reader.GetString(0)} table ({reader.GetString(1)}); rows it changes after the " +
-                $"check would go unverified. Let it finish, or end it (KILL MUTATION WHERE mutation_id = '{reader.GetString(1)}'), then cut over again.");
+            mutations[reader.GetString(0)] = new Mutations(reader.GetString(1), reader.GetString(2));
         }
+
+        return mutations;
     }
 
     /// <summary>
@@ -1751,6 +1812,12 @@ public sealed class ClickHouseMigration : IDisposable
         await RunAsync($"CREATE TABLE {check} AS {signal.Table}", queryId + "create", cancellationToken);
         foreach (var segment in segments.Where(s => _state.Copied[s.Path].Days!.Any(d => days.Contains(d.Day))))
         {
+            if (!File.Exists(Path.Combine(_dataPath, segment.Path)))
+            {
+                throw new EventMigrationException(
+                    $"Segment {segment.Path} is in the catalog but its file is missing, so its rows can't be checked. Restore it from a backup of the data folder.");
+            }
+
             var stage = await StageAsync(signal, segment.Path, cancellationToken);
             await RunAsync(
                 $"INSERT INTO {check} ({signal.Columns}) SELECT {signal.Columns} FROM {stage.Source} WHERE {inDays} SETTINGS max_partitions_per_insert_block = 0",
@@ -1996,7 +2063,7 @@ public sealed class ClickHouseMigration : IDisposable
     /// A segment staged in ClickHouse: its staging table, the table its rows are read from (the staging table, or its
     /// <see cref="FixedTable"/>), its statements' query id prefix and its rows.
     /// </summary>
-    private sealed record Stage(string Staging, string Source, string QueryId, long Rows, int UnknownFrames);
+    private sealed record Stage(string Staging, string Source, string QueryId, long Rows, IReadOnlyList<ulong> UnknownFrames);
 
     /// <summary>One day of a check batch's verdict (<see cref="VerdictQuery"/>).</summary>
     /// <param name="Excess">The rows ClickHouse holds beyond the segments' (each copy beyond theirs), and their fingerprint.</param>

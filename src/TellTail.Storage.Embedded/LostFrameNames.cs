@@ -7,10 +7,20 @@ namespace TellTail.Storage.Embedded;
 /// <param name="Folder">Searched, with its subfolders, for other frames files (the profile segments folder).</param>
 /// <param name="HotNames">The names the hot table holds of the given ids, when the store is open in this process.</param>
 /// <param name="Placeholders">Write ids found nowhere as <c>&lt;unknown frame …&gt;</c>, as reads show them, instead of failing.</param>
+/// <param name="Allowed">
+/// Ids written so when found nowhere even without <paramref name="Placeholders"/>: those an earlier write of the segment
+/// wrote as placeholders (the event migration stages a copied segment again as it was copied, so a name that copy found
+/// and has lost since fails rather than become a placeholder).
+/// </param>
 internal sealed record LostFrameNames(
     string? Folder,
     Func<IReadOnlyCollection<ulong>, CancellationToken, Task<IReadOnlyDictionary<ulong, string>>>? HotNames,
-    bool Placeholders);
+    bool Placeholders,
+    IReadOnlySet<ulong>? Allowed = null)
+{
+    /// <summary>The ids the last write given these settings wrote as placeholders, in order.</summary>
+    public IReadOnlyList<ulong> Written { get; internal set; } = [];
+}
 
 /// <summary>What became of a profile segment's frames file whose names had to be looked up elsewhere.</summary>
 public enum FramesFileState

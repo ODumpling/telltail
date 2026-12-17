@@ -780,7 +780,8 @@ public sealed partial class DuckDbEventStore
     /// segment), is completed
     /// from <paramref name="lost"/>: a frame id is a hash of its name, so any frames file or the hot table naming it has
     /// its name (checked against the id). Ids still unnamed are written as <c>&lt;unknown frame …&gt;</c>, as reads show
-    /// them, if <see cref="LostFrameNames.Placeholders"/>; otherwise nothing is written and it throws.
+    /// them, if <see cref="LostFrameNames.Placeholders"/> (or <see cref="LostFrameNames.Allowed"/> holds them: listed in
+    /// <see cref="LostFrameNames.Written"/>); otherwise nothing is written and it throws.
     /// </para>
     /// </summary>
     /// <returns>
@@ -791,6 +792,7 @@ public sealed partial class DuckDbEventStore
     internal static async Task<int?> WriteProfileSegmentWithNamesAsync(
         DuckDBConnection connection, string segment, string output, LostFrameNames? lost = null, CancellationToken cancellationToken = default)
     {
+        lost?.Written = [];
         await using (var describe = connection.CreateCommand())
         {
             describe.CommandText = $"SELECT column_type FROM (DESCRIBE SELECT stack FROM read_parquet({Literal(segment)}))";
@@ -988,9 +990,10 @@ public sealed partial class DuckDbEventStore
             return 0;
         }
 
-        if (lost?.Placeholders is not true)
+        var refused = lost?.Placeholders is true ? [] : unnamed.Where(id => lost?.Allowed?.Contains(id) != true).ToList();
+        if (refused.Count > 0)
         {
-            throw new MissingFrameNamesException(segment, framesFile, state, problem, unnamed.Count, unnamed.Min());
+            throw new MissingFrameNamesException(segment, framesFile, state, problem, refused.Count, refused.Min());
         }
 
         foreach (var id in unnamed)
@@ -998,6 +1001,7 @@ public sealed partial class DuckDbEventStore
             names[id] = UnknownFrameName(id);
         }
 
+        lost!.Written = [.. unnamed.Order()];
         return unnamed.Count;
     }
 
