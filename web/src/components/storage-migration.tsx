@@ -442,14 +442,17 @@ function Done({ status, overridden }: { status: MigrationStatus; overridden: boo
 // since their copy (a warning).
 function dayResult(day: DayCount) {
   const notes = [
-    day.missing > 0 ? `${formatCount(day.missing)} missing` : null,
+    day.missing > 0
+      ? `${formatCount(day.missing)} missing`
+      : day.clickHouse < day.embedded
+        ? `${formatCount(day.embedded - day.clickHouse)} missing`
+        : null,
     day.changed > 0 ? `${formatCount(day.changed)} stored differently` : null,
     day.duplicates > 0 ? `${formatCount(day.duplicates)} stored twice` : null,
     day.inserted > 0 ? `${formatCount(day.inserted)} copied by the check` : null,
     day.moreInClickHouse ? `${formatCount(day.deleted)} more in ClickHouse (deleted here since)` : null,
   ].filter(Boolean)
-  if (notes.length > 0) return notes.join('; ')
-  return day.clickHouse < day.embedded ? `${formatCount(day.embedded - day.clickHouse)} missing` : 'Match'
+  return notes.length > 0 ? notes.join('; ') : 'Match'
 }
 
 // A passed check's summary: days where ClickHouse also holds rows deleted here since their copy don't match, though

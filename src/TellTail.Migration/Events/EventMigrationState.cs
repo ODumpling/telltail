@@ -27,8 +27,14 @@ public enum EventMigrationPhase
 /// The rules the fingerprints were made by (the identity's columns, how attributes are rewritten): fingerprints of another
 /// version are made again (<see cref="CurrentPrintVersion"/>).
 /// </param>
+/// <param name="UnknownFrames">
+/// A profile segment's frame ids named nowhere that the copy stored as <c>&lt;unknown frame …&gt;</c>
+/// (<see cref="UnknownFrameNames.Placeholder"/>): staged again (the cutover's check, fingerprints), the file gets them
+/// so too, whatever that run was told.
+/// </param>
 public sealed record SegmentCheckpoint(
-    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int PrintVersion = 0)
+    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int PrintVersion = 0,
+    int UnknownFrames = 0)
 {
     /// <summary>
     /// The fingerprints' rules: 3 since rows are told by every column and attributes rewritten by #331's rules (#334; a
@@ -52,14 +58,21 @@ public sealed record SegmentDay(DateOnly Day, long Rows, ulong? Hash1 = null, ul
 /// ClickHouse's rows and fingerprints per signal and day, counted while the server ran (the command without
 /// <c>--cutover</c>), with the segments copied then: the cutover counts again only the days of segments copied since.
 /// </summary>
-/// <param name="Mutations">
-/// Per signal, ClickHouse's mutations of its table when they were counted (their ids and whether each was done, as one
-/// hash): a table with others by the cutover had rows changed in place (an <c>ALTER TABLE … UPDATE</c>), and is counted
-/// again in full (<c>null</c>: unknown, every table is).
+/// <param name="Versions">
+/// Per signal, the version of each day's data in ClickHouse when it was counted (<see cref="DayVersion"/>): a day whose
+/// version differs by the cutover had rows written or changed in place since, and is counted again (<c>null</c>, or a
+/// signal missing: unknown, every day is).
 /// </param>
 public sealed record SavedBaseline(
     DateTimeOffset At, IReadOnlyList<string> Segments, IReadOnlyDictionary<string, IReadOnlyList<SegmentDay>> Days, int PrintVersion,
-    IReadOnlyDictionary<string, string>? Mutations = null);
+    IReadOnlyDictionary<string, IReadOnlyList<DayVersion>>? Versions = null);
+
+/// <summary>
+/// The version of a day's data in a ClickHouse table (its partition): the highest block number of its active parts, or
+/// the mutation version a part was rewritten to. Inserts, mutations (also one ended part way) and attached or replaced
+/// partitions raise it; merges keep it.
+/// </summary>
+public sealed record DayVersion(DateOnly Day, long Version);
 
 /// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment

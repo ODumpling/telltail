@@ -84,13 +84,13 @@ public sealed class CutOverBaseline
     internal CutOverBaseline(
         IReadOnlySet<string> segments, IReadOnlyDictionary<string, Dictionary<DateOnly, DayPrint>> clickHouse,
         IReadOnlyDictionary<string, Dictionary<DateOnly, (DayPrint Embedded, DayPrint ClickHouse, DayCount Verdict)>>? checkedDays,
-        bool saved = false, IReadOnlyDictionary<string, string>? mutations = null)
+        bool saved = false, IReadOnlyDictionary<string, IReadOnlyList<DayVersion>>? versions = null)
     {
         Segments = segments;
         ClickHouse = clickHouse;
         CheckedDays = checkedDays;
         Saved = saved;
-        Mutations = mutations;
+        Versions = versions;
     }
 
     public IReadOnlySet<string> Segments { get; }
@@ -107,8 +107,8 @@ public sealed class CutOverBaseline
     /// <summary>Read from the state file (<see cref="EventMigrationState.Baseline"/>): the cutover saves its counts back.</summary>
     internal bool Saved { get; }
 
-    /// <summary>A saved one's record of ClickHouse's mutations per signal (<see cref="SavedBaseline.Mutations"/>).</summary>
-    internal IReadOnlyDictionary<string, string>? Mutations { get; }
+    /// <summary>A saved one's versions of ClickHouse's days per signal (<see cref="SavedBaseline.Versions"/>).</summary>
+    internal IReadOnlyDictionary<string, IReadOnlyList<DayVersion>>? Versions { get; }
 }
 
 /// <summary>Cutover refused: rows missing in ClickHouse, stored twice, or stored differently.</summary>
@@ -343,7 +343,7 @@ public sealed class ClickHouseMigration : IDisposable
             saved.Days.ToDictionary(s => s.Key, s => s.Value.ToDictionary(d => d.Day, d => new DayPrint(d.Rows, d.Hash1 ?? 0, d.Hash2 ?? 0))),
             null,
             saved: true,
-            mutations: saved.Mutations)
+            versions: saved.Versions)
         : null;
 
     /// <summary>
@@ -565,15 +565,15 @@ public sealed class ClickHouseMigration : IDisposable
         await WaitForAbandonedWritesAsync(cancellationToken);
         var segments = _state.Copied.Keys.ToList();
         var days = new Dictionary<string, Dictionary<DateOnly, DayPrint>>();
-        var mutations = new Dictionary<string, string>();
+        var versions = new Dictionary<string, IReadOnlyList<DayVersion>?>();
         foreach (var signal in Signals)
         {
-            // Before counting: a mutation running meanwhile is one the cutover doesn't find so (counted again in full).
-            mutations[signal.Name] = await MutationsAsync(signal, cancellationToken);
+            // Before counting: a write or mutation meanwhile raises a day's version past the one saved (counted again).
+            versions[signal.Name] = await DayVersionsAsync(signal, cancellationToken);
             days[signal.Name] = await CountClickHouseDaysAsync(signal, null, cancellationToken);
         }
 
-        SaveBaseline(segments, days, mutations);
+        SaveBaseline(segments, days, versions);
         return days.Values.Sum(d => d.Count);
     }
 
@@ -634,21 +634,29 @@ public sealed class ClickHouseMigration : IDisposable
 
         // A dual-write the server gave up on (a timeout, or its shutdown) may still be running in ClickHouse.
         await WaitForAbandonedWritesAsync(cancellationToken);
+        await RefusePendingMutationsAsync(cancellationToken);
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));
         await CopyAsync([.. pending], progress, cancellationToken);
 
         // Per segment: the catalog's count is what the copy found in the file and verified present in ClickHouse.
         foreach (var segment in catalog.Values.SelectMany(c => c))
         {
-            if (_state.Copied[segment.Path].Rows != segment.Rows)
+            if (!_state.Copied.TryGetValue(segment.Path, out var copy))
             {
-                throw new EventMigrationException($"Segment {segment.Path} has {segment.Rows} rows in the catalog but {_state.Copied[segment.Path].Rows} were copied.");
+                // Not copied, its file gone (the copy skips a missing file: retention, which uncatalogs it first).
+                throw new EventMigrationException(
+                    $"Segment {segment.Path} is in the catalog but its file is missing, so its rows can't be copied. Restore it from a backup of the data folder.");
+            }
+
+            if (copy.Rows != segment.Rows)
+            {
+                throw new EventMigrationException($"Segment {segment.Path} has {segment.Rows} rows in the catalog but {copy.Rows} were copied.");
             }
         }
 
         var days = new List<DayCount>();
         var counted = new Dictionary<string, Dictionary<DateOnly, DayPrint>>();
-        var mutations = new Dictionary<string, string>();
+        var versions = new Dictionary<string, IReadOnlyList<DayVersion>?>();
         foreach (var signal in Signals)
         {
             var segments = catalog[signal.Name];
@@ -658,13 +666,12 @@ public sealed class ClickHouseMigration : IDisposable
             var reused = new List<DayCount>();
             if (baseline?.Saved == true)
             {
-                mutations[signal.Name] = await MutationsAsync(signal, cancellationToken);
+                versions[signal.Name] = await DayVersionsAsync(signal, cancellationToken);
             }
 
-            if (baseline is null || (baseline.Saved && baseline.Mutations?.GetValueOrDefault(signal.Name) != mutations[signal.Name]))
+            if (baseline is null || (baseline.Saved && (baseline.Versions?.GetValueOrDefault(signal.Name) is null || versions[signal.Name] is null)))
             {
-                // Without a baseline, or with a saved one older than a mutation of the table (rows changed in place, whatever
-                // their count): every day.
+                // Without a baseline, or with a saved one whose days' versions are unknown: every day.
                 clickHouse = await CountClickHouseDaysAsync(signal, null, cancellationToken);
             }
             else
@@ -683,6 +690,12 @@ public sealed class ClickHouseMigration : IDisposable
                 {
                     var rows = await CountClickHouseRowsAsync(signal, cancellationToken);
                     recount.UnionWith(rows.Keys.Union(clickHouse.Keys).Where(d => rows.GetValueOrDefault(d) != clickHouse.GetValueOrDefault(d).Rows));
+
+                    // And a day whose version changed: rows written or changed in place since (a mutation, also one ended part
+                    // way, or a partition attached or replaced), whatever its count.
+                    var then = baseline.Versions!.GetValueOrDefault(signal.Name)!.ToDictionary(v => v.Day, v => v.Version);
+                    var now = versions[signal.Name]!.ToDictionary(v => v.Day, v => v.Version);
+                    recount.UnionWith(now.Keys.Union(then.Keys).Where(d => now.GetValueOrDefault(d, -1) != then.GetValueOrDefault(d, -1)));
                 }
                 if (recount.Count > 0)
                 {
@@ -713,7 +726,7 @@ public sealed class ClickHouseMigration : IDisposable
             // saved baseline starts from them.
             if (baseline?.Saved == true)
             {
-                SaveBaseline([.. _state.Copied.Keys], counted, mutations);
+                SaveBaseline([.. _state.Copied.Keys], counted, versions);
             }
 
             throw new VerificationFailedException(days);
@@ -875,7 +888,8 @@ public sealed class ClickHouseMigration : IDisposable
         var days = await PrintsAsync(signal, stage.Source, "1", stage.QueryId + "days", cancellationToken);
         await DropStageAsync(stage, cancellationToken);
         return (new SegmentCheckpoint(
-            signal.Name, path, stage.Rows, inserted, DateTimeOffset.UtcNow, ToSegmentDays(days), SegmentCheckpoint.CurrentPrintVersion), stage.UnknownFrames);
+            signal.Name, path, stage.Rows, inserted, DateTimeOffset.UtcNow, ToSegmentDays(days), SegmentCheckpoint.CurrentPrintVersion, stage.UnknownFrames),
+            stage.UnknownFrames);
     }
 
     /// <summary>
@@ -1049,8 +1063,9 @@ public sealed class ClickHouseMigration : IDisposable
         {
             if (named is not null)
             {
-                var lost = new LostFrameNames(
-                    Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, UnknownFrames == UnknownFrameNames.Placeholder);
+                // Placeholders if this run says so, or if the segment was copied with them (staged again to check it).
+                var placeholders = UnknownFrames == UnknownFrameNames.Placeholder || _state.Copied.GetValueOrDefault(path)?.UnknownFrames > 0;
+                var lost = new LostFrameNames(Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, placeholders);
                 try
                 {
                     var written = await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(_parquet, file, named, lost, cancellationToken);
@@ -1511,34 +1526,67 @@ public sealed class ClickHouseMigration : IDisposable
         [.. prints.OrderBy(p => p.Key).Select(p => new SegmentDay(p.Key, p.Value.Rows, p.Value.Hash1, p.Value.Hash2))];
 
     private void SaveBaseline(
-        IReadOnlyList<string> segments, Dictionary<string, Dictionary<DateOnly, DayPrint>> days, IReadOnlyDictionary<string, string> mutations)
+        IReadOnlyList<string> segments, Dictionary<string, Dictionary<DateOnly, DayPrint>> days,
+        IReadOnlyDictionary<string, IReadOnlyList<DayVersion>?> versions)
     {
         _state = _state with
         {
             Baseline = new SavedBaseline(
                 DateTimeOffset.UtcNow, [.. segments.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
                 days.ToDictionary(s => s.Key, s => (IReadOnlyList<SegmentDay>)ToSegmentDays(s.Value)), SegmentCheckpoint.CurrentPrintVersion,
-                mutations),
+                versions.Where(v => v.Value is not null).ToDictionary(v => v.Key, v => v.Value!)),
         };
         _state.Write(_dataPath);
     }
 
     /// <summary>
-    /// ClickHouse's mutations of the signal's table (the ones it still lists), each by its id and whether it is done, as
-    /// one hash: rows change in place only by a mutation (<see cref="SavedBaseline.Mutations"/>).
+    /// Refuses the cutover while ClickHouse runs a mutation of a signal's table: it may change rows after they are checked
+    /// (one that has changed some since a saved baseline has raised those days' versions, <see cref="DayVersionsAsync"/>).
     /// </summary>
-    private async Task<string> MutationsAsync(Signal signal, CancellationToken cancellationToken)
+    private async Task RefusePendingMutationsAsync(CancellationToken cancellationToken)
+    {
+        using var reader = await _client.ExecuteReaderAsync(
+            $"""
+            SELECT table, mutation_id FROM system.mutations
+            WHERE database = currentDatabase() AND NOT is_done AND table IN ({string.Join(", ", Signals.Select(s => Literal(s.Table)))})
+            ORDER BY create_time LIMIT 1
+            """,
+            null, null, cancellationToken);
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            throw new EventMigrationException(
+                $"ClickHouse is still running a mutation of the {reader.GetString(0)} table ({reader.GetString(1)}); rows it changes after the " +
+                $"check would go unverified. Let it finish, or end it (KILL MUTATION WHERE mutation_id = '{reader.GetString(1)}'), then cut over again.");
+        }
+    }
+
+    /// <summary>
+    /// The version of each day's data in the signal's table (<see cref="DayVersion"/>): per partition (the tables are
+    /// partitioned by day, so a partition's id is its day as <c>yyyyMMdd</c>), the highest block number of its active
+    /// parts or the mutation version a part was rewritten to; <c>null</c> if a partition isn't a day.
+    /// </summary>
+    private async Task<IReadOnlyList<DayVersion>?> DayVersionsAsync(Signal signal, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("table", signal.Table);
-        return Convert.ToString(
-            await _client.ExecuteScalarAsync(
-                """
-                SELECT concat(toString(count()), ':', hex(sipHash64(arraySort(groupArray(concat(mutation_id, if(is_done, ' done', '')))))))
-                FROM system.mutations WHERE database = currentDatabase() AND table = {table:String}
-                """,
-                parameters, null, cancellationToken),
-            CultureInfo.InvariantCulture)!;
+        var versions = new List<DayVersion>();
+        using var reader = await _client.ExecuteReaderAsync(
+            """
+            SELECT partition_id, max(greatest(max_block_number, toInt64(data_version))) FROM system.parts
+            WHERE database = currentDatabase() AND table = {table:String} AND active GROUP BY partition_id ORDER BY partition_id
+            """,
+            parameters, null, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (!DateOnly.TryParseExact(reader.GetString(0), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+            {
+                return null;
+            }
+
+            versions.Add(new DayVersion(day, Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)));
+        }
+
+        return versions;
     }
 
     /// <summary>

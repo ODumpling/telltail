@@ -1224,6 +1224,67 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         }
     }
 
+    // Council r3 (Opus): after the command saved its baseline, a mutation changes one day's part and fails on the other's,
+    // and is then ended (KILL MUTATION drops it from system.mutations; the part it rewrote stays). The cutover counts the
+    // day it changed again (its version rose) and refuses the row stored differently.
+    [Fact]
+    public async Task A_mutation_ended_part_way_since_the_saved_baseline_fails_the_cutover()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        var day = DateOnly.FromDateTime(T0.UtcDateTime);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Plain("s1", T0.AddDays(-1)), Plain("s2", T0)], Ct);
+            await store.SealSpansAsync(Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+            await migration.SaveBaselineAsync(Ct);
+        }
+
+        await ch.ExecuteNonQueryAsync("ALTER TABLE spans UPDATE name = if(span_id = 's2', toString(throwIf(1, 'held')), 'changed') WHERE 1", null, null, Ct);
+        await WaitUntilAsync(ch, "SELECT count() FROM spans WHERE name = 'changed'", 1);
+        await ch.ExecuteNonQueryAsync("KILL MUTATION WHERE database = currentDatabase() AND table = 'spans' SYNC", null, null, Ct);
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.mutations WHERE database = currentDatabase()"));
+
+        using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        var failed = await Assert.ThrowsAsync<VerificationFailedException>(
+            () => reopened.CutOverAsync(embedded, cancellationToken: Ct, baseline: reopened.SavedBaseline));
+        var changed = Assert.Single(failed.Days, d => d.Failed);
+        Assert.Equal(("spans", day.AddDays(-1), 1L, 1L), (changed.Signal, changed.Day, changed.Missing, changed.Changed));
+    }
+
+    // Council r3 (Sol): a mutation ClickHouse still runs (here one failing on every part, retried) may change rows after
+    // the check, or have changed some since a saved baseline: the cutover refuses, naming it, until it ends.
+    [Fact]
+    public async Task A_mutation_ClickHouse_still_runs_refuses_the_cutover()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Plain("s1", T0)], Ct);
+            await store.SealSpansAsync(Ct);
+        }
+
+        using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+        await ch.ExecuteNonQueryAsync("ALTER TABLE spans UPDATE name = concat(name, toString(throwIf(span_id != '', 'held'))) WHERE 1", null, null, Ct);
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        var refused = await Assert.ThrowsAsync<EventMigrationException>(() => migration.CutOverAsync(embedded, cancellationToken: Ct));
+        Assert.Contains("still running a mutation of the spans table", refused.Message);
+        Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
+
+        await ch.ExecuteNonQueryAsync("KILL MUTATION WHERE database = currentDatabase() AND table = 'spans' SYNC", null, null, Ct);
+        Assert.Single(await migration.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "spans");
+    }
+
     // Council r2 (Sol): a key's rows on two days (two versions of a span sent in one batch, whose starts fall on two
     // days): the segments hold the first day's, which ClickHouse lost, and ClickHouse holds another form of the key on the
     // second day, which no segment holds. Each day's verdict is its own rows', whether the two days are checked in one
@@ -1624,6 +1685,46 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         Assert.Equal(
             ["main;f;f;leaf 1", " 2", "main;é\U0001F600;é\U0001F600 4", " 8", $"main;<unknown frame {ProfileSample.FrameId("retired"):x16}> 16", "main;é\U0001F600 32"],
             rows);
+
+        Assert.Equal(1, copied[retired.Path].UnknownFrames);
+
+        // The segment whose files went without retention uncataloging it can't be copied: the cutover says so, naming it.
+        (code, output) = await RunAsync("migrate", "events", "--to", "clickhouse", "--cutover");
+        Assert.Equal(1, code);
+        Assert.Contains($"Segment {deleted.Path} is in the catalog but its file is missing", output);
+    }
+
+    // Council r3 (Neon): a profile segment copied with its lost frame names as placeholders is staged again with them
+    // (its checkpoint says so), though the cutover's run isn't told so: ClickHouse lost the segment's row, so its day is
+    // checked row by row, and the row is copied back as it was.
+    [Fact]
+    public async Task A_segment_copied_with_placeholders_is_checked_with_them()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        SegmentInfo lost;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Profile(1, ["main", "lost"]), Profile(2, ["main"])], Ct);
+            lost = (await store.SealProfilesAsync(Ct))!;
+        }
+
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            migration.UnknownFrames = UnknownFrameNames.Placeholder;
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+            Assert.Equal(2, Assert.Single(migration.State.Copied.Values).UnknownFrames); // main and lost: named nowhere else
+        }
+
+        var placeholder = $"<unknown frame {ProfileSample.FrameId("lost"):x16}>";
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 1 SETTINGS mutations_sync = 1", null, null, Ct);
+        using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        var day = Assert.Single(await reopened.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "profile_samples");
+        Assert.Equal((2L, 2L, 1L, false), (day.Embedded, day.ClickHouse, day.Inserted, day.Failed));
+        Assert.Equal(1L, await Count(ch, $"SELECT count() FROM profile_samples WHERE value = 1 AND has(stack, '{placeholder}')"));
     }
 
     /// <summary>

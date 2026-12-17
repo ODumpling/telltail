@@ -254,6 +254,8 @@ describe('Settings > Storage > Move to ClickHouse', () => {
           failed: true,
           samples: ['span 7: 2 in the segments, 1 in ClickHouse', 'span 9: 1 in the segments, 3 in ClickHouse'],
         }),
+        // Fewer rows in ClickHouse beside a note (a row lost after the check): still "missing", as the command line says.
+        day({ signal: 'metric_points', day: '2026-12-04', embedded: 10, clickHouse: 9, inserted: 1, failed: true }),
       ],
       message:
         'Verification failed on 2 day(s); nothing was switched. The check had copied 1 row(s) ClickHouse lacked first (on 1 day(s)); they stay.',
@@ -267,16 +269,17 @@ describe('Settings > Storage > Move to ClickHouse', () => {
 
     renderApp('/settings/storage')
 
-    expect(await screen.findByText(/2 days differ/)).toBeInTheDocument()
+    expect(await screen.findByText(/3 days differ/)).toBeInTheDocument()
     const rows = screen.getAllByRole('row').filter((row) => within(row).queryByText(/^2026-12-0/))
     expect(within(rows[0]).getByText('3 missing')).toBeInTheDocument()
     expect(within(rows[1]).getByText('1 stored differently; 2 stored twice; 1 copied by the check')).toBeInTheDocument()
     expect(within(rows[1]).getByText('e.g. span 9: 1 in the segments, 3 in ClickHouse')).toBeInTheDocument()
     // The server's recovery text, after its message.
-    expect(screen.getByText(/2 days differ/)).toHaveTextContent(
-      "they stay. 2 days differ: listed first below. Rows stored twice or differently in ClickHouse aren't fixed by a retry",
+    expect(screen.getByText(/3 days differ/)).toHaveTextContent(
+      "they stay. 3 days differ: listed first below. Rows stored twice or differently in ClickHouse aren't fixed by a retry",
     )
-    expect(within(rows[2]).getByText('Match')).toBeInTheDocument()
+    expect(within(rows[2]).getByText('1 missing; 1 copied by the check')).toBeInTheDocument()
+    expect(within(rows[3]).getByText('Match')).toBeInTheDocument()
 
     await user.click(screen.getByLabelText(/I understand ingest pauses/))
     await user.click(screen.getByRole('button', { name: 'Cut over to ClickHouse' }))
