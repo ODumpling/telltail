@@ -761,7 +761,7 @@ public static partial class TqlParser
 
             if (field.Nesting > MaxDepth)
             {
-                throw new TqlException($"{text} is nested too deeply (over {MaxDepth} levels of arithmetic and if, with the fields it uses written out).", span);
+                throw new TqlException($"{text} is nested too deeply (over {MaxDepth} levels of arithmetic, if, functions and their conditions, with the fields it uses written out).", span);
             }
 
             _scope!.Fields[text] = field;
