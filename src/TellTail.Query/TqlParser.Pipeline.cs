@@ -412,7 +412,7 @@ public static partial class TqlParser
                 throw new TqlException($"There's no lookup table named {table}.", tableToken.Span);
             }
 
-            if (lookups.Checking && found.Rows is null)
+            if (lookups.Checking && found is { Rows: null, TooLarge: false })
             {
                 // Checked with the table's columns (see QueryLookups.ForChecking): its fields as they run, no rows.
                 var at = found.Columns.ToList().IndexOf(keyColumn);

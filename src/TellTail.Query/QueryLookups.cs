@@ -73,19 +73,23 @@ public sealed class QueryLookups
 
     /// <summary>
     /// Adds a table too large to look up (more than <see cref="MaxRows"/> rows, or <see cref="MaxTableBytes"/> bytes), for
-    /// the error naming it.
+    /// the error naming it (also when checking, so a query is refused before any table's rows are read).
     /// </summary>
     public QueryLookups AddTooLarge(string name, IReadOnlyList<string> columns, int rows, long bytes = 0)
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(columns);
-        _tables[name] = new Table(columns, null, rows, bytes);
+        _tables[name] = new Table(columns, null, rows, bytes, TooLarge: true);
         return this;
     }
 
     internal Table? Find(string name) => _tables.GetValueOrDefault(name);
 
-    internal sealed record Table(IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<string>>? Rows, int Count, long Bytes = 0);
+    internal sealed record Table(IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<string>>? Rows, int Count, long Bytes = 0, bool TooLarge = false);
+
+    // A key as an error quotes it: its first 64 characters (not half a pair of them).
+    private static string Shortened(string cell) =>
+        cell.Length <= 64 ? cell : cell[..(char.IsHighSurrogate(cell[63]) ? 63 : 64)] + "...";
 
     private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -123,7 +127,7 @@ public sealed class QueryLookups
             if (sent > MaxChunkLength)
             {
                 throw new TqlException(
-                    $"The row of {(cell.Length > 64 ? cell[..64] + "..." : cell)} in lookup table {name} is too large to look up (over {MaxChunkLength / 1024} KB as sent).", span);
+                    $"The row of {Shortened(cell)} in lookup table {name} is too large to look up (over {MaxChunkLength / 1024} KB as sent).", span);
             }
 
             if (chunk.Length > 0 && chunkLength + sent > MaxChunkLength)

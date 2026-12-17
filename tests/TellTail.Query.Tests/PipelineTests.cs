@@ -244,6 +244,19 @@ public sealed class PipelineTests
             Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup heavy on k = @Service", lookups: heavy)).Message,
             StringComparison.Ordinal);
 
+        // Also when checked before any rows are read (Opus r4), and a long key is quoted short, whole characters only.
+        var checking = QueryLookups.ForChecking(complete: true).AddColumns("owners", ["service", "team"]).AddTooLarge("heavy", ["k", "v"], 5, 2 * 1024 * 1024);
+        Assert.Contains(
+            "Lookup table heavy is too large",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup owners on service = @Service | lookup heavy on k = @Service", lookups: checking)).Message,
+            StringComparison.Ordinal);
+        var key = new string('k', 63) + "😀" + new string('k', 40);
+        var longKey = new QueryLookups().Add("long", ["k", "v"], [[key, new string('x', 40_000)]]);
+        Assert.Contains(
+            $"The row of {new string('k', 63)}... in lookup table long",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup long on k = @Service", lookups: longKey)).Message,
+            StringComparison.Ordinal);
+
         var five = string.Concat(Enumerable.Repeat(" | lookup owners on service = @Service", 5));
         Assert.Contains("Too many lookup stages (over 4)", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(five, lookups: Owners())).Message, StringComparison.Ordinal);
     }

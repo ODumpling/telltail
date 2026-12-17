@@ -66,10 +66,13 @@ public static class QueryEndpoints
         {
             if (infos.Count > 0)
             {
-                // Checked first with the tables' columns only, so a query that doesn't parse (or names a table that isn't there)
-                // reads no table's rows.
+                // Checked first with the tables' columns only, so a query that doesn't parse (or names a table that isn't there,
+                // or one too large) reads no table's rows.
                 var columns = QueryLookups.ForChecking(complete: true);
-                infos.ForEach(info => columns.AddColumns(info.Name, info.Columns));
+                foreach (var info in infos)
+                {
+                    _ = TooLarge(info) ? columns.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes) : columns.AddColumns(info.Name, info.Columns);
+                }
                 TqlParser.ParseAggregate(request.Query ?? "", computed, variables, columns);
             }
 
@@ -165,7 +168,7 @@ public static class QueryEndpoints
         var lookups = new QueryLookups();
         foreach (var info in infos)
         {
-            if (info.Rows > QueryLookups.MaxRows || info.Bytes > QueryLookups.MaxTableBytes)
+            if (TooLarge(info))
             {
                 lookups.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes);
             }
@@ -177,6 +180,9 @@ public static class QueryEndpoints
 
         return lookups;
     }
+
+    // Whether a table is too large for a query to look up: its rows are never read.
+    private static bool TooLarge(LookupTableInfo info) => info.Rows > QueryLookups.MaxRows || info.Bytes > QueryLookups.MaxTableBytes;
 
     // The end of the range a query runs over: the one given; else, with openEnd, none (events stamped after now count
     // too, as the event list shows them); else now, or the start when that is later (an empty range, never a reversed one).

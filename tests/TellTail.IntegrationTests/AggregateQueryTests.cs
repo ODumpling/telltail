@@ -97,6 +97,16 @@ public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<
         Assert.Equal(HttpStatusCode.BadRequest, heavy.StatusCode);
         Assert.Contains("Lookup table query-heavy is too large for a query to look up", await heavy.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Forbidden, tables.StatusCode);
+
+        // A table looked up before one too large isn't read either (Opus r4).
+        (await admin.PutAsync("/api/lookup-tables/query-before", new StringContent("service,team\napi,core\n", System.Text.Encoding.UTF8, "text/csv"), Ct)).EnsureSuccessStatusCode();
+        var cache = server.Services.GetRequiredService<LookupTableCache>();
+        var held = cache.RecentCount;
+        var both = await viewer.PostAsJsonAsync("/api/query", new { query = "| lookup `query-before` on service = @Service | lookup `query-heavy` on key = @Service" }, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, both.StatusCode);
+        Assert.Contains("Lookup table query-heavy is too large", await both.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal(held, cache.RecentCount);
     }
 
     /// <summary>
