@@ -471,6 +471,47 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             CultureInfo.InvariantCulture));
     }
 
+    // Council r6 (Neon): after a cutover stopped at a name lost since the copy and was resumed with placeholders, the
+    // migration is started over (its state file deleted, the frames file back, a new database) without a restart. The new
+    // migration's cutover isn't told to use placeholders: it stops at a name lost since its own copy, as unasked.
+    [Fact]
+    public async Task A_migration_started_over_is_not_told_an_earlier_one_s_placeholder_choice()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await store.AppendAsync([Profile(1, "found") with { Timestamp = T0.AddDays(-2), EndTime = T0.AddDays(-2) }], Ct);
+        var older = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(2, "found")], Ct);
+        var lost = (await store.SealProfilesAsync(Ct))!;
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+        var olderFrames = Path.Combine(_dataPath, older.Frames!);
+        var kept = await File.ReadAllBytesAsync(olderFrames, Ct);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+        File.Delete(olderFrames);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 2 SETTINGS mutations_sync = 1", null, null, Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        File.Delete(Path.Combine(_dataPath, "migration", "clickhouse.json"));
+        await File.WriteAllBytesAsync(olderFrames, kept, Ct);
+        var (again, againDatabase) = Connection();
+        using var chAgain = clickHouse.Client(againDatabase);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, again, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        File.Delete(olderFrames);
+        await chAgain.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 2 SETTINGS mutations_sync = 1", null, null, Ct);
+        var stopped = await admin.PostAsync($"{Api}/cutover", null, Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, stopped.StatusCode);
+        Assert.Contains($"(one: {ProfileSample.FrameId("found"):x16})", await stopped.Content.ReadAsStringAsync(Ct));
+    }
+
     // Ingested now, so the background sealer leaves the hot one hot.
     private static ProfileSample Profile(long value, params string[] stack) => new()
     {

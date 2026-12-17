@@ -733,13 +733,25 @@ public sealed class ClickHouseMigration : IDisposable
             counted[signal.Name] = clickHouse;
         }
 
-        // Anything but the check's own copies that changed the tables meanwhile (a mutation begun, also one ended part way;
-        // rows written or dropped otherwise) may have changed rows after they were counted or checked. The baseline isn't
-        // saved back: the days changed have other versions.
-        await RefuseChangesDuringCheckAsync(mutations, highest, versions, inserted, cancellationToken);
-
         days = [.. days.OrderBy(d => d.Signal, StringComparer.Ordinal).ThenBy(d => d.Day)];
-        if (days.Any(d => d.Failed))
+        var failed = days.Any(d => d.Failed);
+        if (!failed)
+        {
+            // Left by interrupted copies (of segments since deleted by retention; others were recopied) and checks, whatever
+            // their segment: the database was empty when the migration started (OpenAsync), so the tables named as the
+            // migration's staging and check tables are its own; none is in use (WaitForAbandonedWritesAsync).
+            var checks = Signals.Select(CheckTable).ToHashSet(StringComparer.Ordinal);
+            foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(t => checks.Contains(StagingOf(t)) || IsStagingTable(StagingOf(t))))
+            {
+                await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
+            }
+        }
+
+        // Last before the switch is recorded: anything but the check's own copies that changed the tables meanwhile (a
+        // mutation begun, also one ended part way; rows written, dropped or replaced otherwise) may have changed rows after
+        // they were counted or checked. The baseline isn't saved back: the days changed have other versions.
+        await RefuseChangesDuringCheckAsync(mutations, highest, versions, counted, inserted, cancellationToken);
+        if (failed)
         {
             // The days the check counted again (after copying rows ClickHouse lacked) are current: a later cutover from the
             // saved baseline starts from them.
@@ -749,15 +761,6 @@ public sealed class ClickHouseMigration : IDisposable
             }
 
             throw new VerificationFailedException(days);
-        }
-
-        // Left by interrupted copies (of segments since deleted by retention; others were recopied) and checks, whatever
-        // their segment: the database was empty when the migration started (OpenAsync), so the tables named as the
-        // migration's staging and check tables are its own; none is in use (WaitForAbandonedWritesAsync).
-        var checks = Signals.Select(CheckTable).ToHashSet(StringComparer.Ordinal);
-        foreach (var table in (await StagingTablesAsync(cancellationToken)).Where(t => checks.Contains(StagingOf(t)) || IsStagingTable(StagingOf(t))))
-        {
-            await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
         }
 
         _state = _state with { Phase = EventMigrationPhase.CutOver, CutOverAt = DateTimeOffset.UtcNow, Baseline = null, Suspect = [] };
@@ -1709,14 +1712,15 @@ public sealed class ClickHouseMigration : IDisposable
     /// Refuses the cutover if anything but its own copies changed ClickHouse's tables during its check: a mutation begun
     /// (still listed, or <paramref name="mutations"/> otherwise changed), a part a mutation newer than
     /// <paramref name="highest"/> rewrote (one ended part way is listed no more: its parts are found by a data version
-    /// above <paramref name="highest"/> that isn't their first block, as an insert's is), or a day whose version or rows
-    /// aren't those it was counted with (<paramref name="counted"/>), but for the rows the check copied there
-    /// (<paramref name="inserted"/>): rows written, dropped or detached otherwise.
+    /// above <paramref name="highest"/> that isn't their first block, as an insert's is), a day whose version or rows
+    /// aren't those it was counted with (<paramref name="counted"/>): rows written, dropped or detached otherwise, or a day
+    /// the check copied rows to (<paramref name="inserted"/>; its copies changed its version) whose fingerprint isn't the
+    /// one counted right after them (<paramref name="prints"/>): rows written, dropped or replaced there since.
     /// </summary>
     private async Task RefuseChangesDuringCheckAsync(
         IReadOnlyDictionary<string, Mutations> mutations, IReadOnlyDictionary<string, long> highest,
-        IReadOnlyDictionary<string, IReadOnlyList<DayVersion>?> counted, IReadOnlyDictionary<string, Dictionary<DateOnly, long>> inserted,
-        CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, IReadOnlyList<DayVersion>?> counted, IReadOnlyDictionary<string, Dictionary<DateOnly, DayPrint>> prints,
+        IReadOnlyDictionary<string, Dictionary<DateOnly, long>> inserted, CancellationToken cancellationToken)
     {
         var since = await MutationsAsync(cancellationToken);
         foreach (var signal in Signals)
@@ -1744,24 +1748,39 @@ public sealed class ClickHouseMigration : IDisposable
                     $"ClickHouse ran a mutation of the {signal.Table} table during the check, so rows it changed may have gone unverified. Cut over again.");
             }
 
+            EventMigrationException Changed(DateOnly day) => new(
+                $"ClickHouse's {signal.Table} table changed on {day:yyyy-MM-dd} during the check, other than by the check's own copies " +
+                "(rows written, dropped, replaced or detached there), so it may have gone unverified. Cut over again.");
+
+            // The days the check copied rows to: their copies changed their versions, so their rows are fingerprinted again,
+            // for the fingerprints counted right after the copies.
+            var copied = inserted.GetValueOrDefault(signal.Name) ?? [];
+            if (copied.Count > 0)
+            {
+                var recounted = await CountClickHouseDaysAsync(signal, copied.Keys.ToHashSet(), cancellationToken);
+                var expected = prints.GetValueOrDefault(signal.Name) ?? [];
+                foreach (var day in copied.Keys.Order())
+                {
+                    if (recounted.GetValueOrDefault(day) != expected.GetValueOrDefault(day))
+                    {
+                        throw Changed(day);
+                    }
+                }
+            }
+
             if (counted.GetValueOrDefault(signal.Name) is not { } then || await DayVersionsAsync(signal, cancellationToken) is not { } now)
             {
-                // A partition that isn't a day: the mutations above are all that is looked at.
+                // A partition that isn't a day: the mutations and fingerprints above are all that is looked at.
                 continue;
             }
 
             var before = then.ToDictionary(v => v.Day);
             var after = now.ToDictionary(v => v.Day);
-            var copied = inserted.GetValueOrDefault(signal.Name) ?? [];
-            foreach (var day in before.Keys.Union(after.Keys))
+            foreach (var day in before.Keys.Union(after.Keys).Where(d => !copied.ContainsKey(d)).Order())
             {
-                var (was, @is) = (before.GetValueOrDefault(day) ?? new DayVersion(day, -1), after.GetValueOrDefault(day) ?? new DayVersion(day, -1));
-                var added = copied.GetValueOrDefault(day);
-                if (added == 0 ? was != @is : @is.Rows != was.Rows + added)
+                if ((before.GetValueOrDefault(day) ?? new DayVersion(day, -1)) != (after.GetValueOrDefault(day) ?? new DayVersion(day, -1)))
                 {
-                    throw new EventMigrationException(
-                        $"ClickHouse's {signal.Table} table changed on {day:yyyy-MM-dd} during the check, other than by the check's own copies " +
-                        "(rows written, dropped or detached there), so it may have gone unverified. Cut over again.");
+                    throw Changed(day);
                 }
             }
         }
@@ -1796,24 +1815,10 @@ public sealed class ClickHouseMigration : IDisposable
 
         if (check.Count > 0)
         {
+            // Counts the checked days again, batch by batch (after their copies).
             foreach (var (day, verdict) in await CheckRowsAsync(signal, segments, catalog, check, embedded, clickHouse, cancellationToken))
             {
-                verdicts[day] = verdict with { Embedded = embedded.GetValueOrDefault(day).Rows };
-            }
-
-            foreach (var day in check)
-            {
-                clickHouse.Remove(day);
-            }
-
-            foreach (var (day, print) in await CountClickHouseDaysAsync(signal, check, cancellationToken))
-            {
-                clickHouse[day] = print;
-            }
-
-            foreach (var day in check)
-            {
-                verdicts[day] = verdicts[day] with { ClickHouse = clickHouse.GetValueOrDefault(day).Rows };
+                verdicts[day] = verdict with { Embedded = embedded.GetValueOrDefault(day).Rows, ClickHouse = clickHouse.GetValueOrDefault(day).Rows };
             }
         }
 
@@ -1825,28 +1830,50 @@ public sealed class ClickHouseMigration : IDisposable
     /// (<see cref="CheckBatchAsync"/>), so the check table holds one batch's rows at a time. Rows ClickHouse holds beyond
     /// the segments that the copied segments since deleted (retention) held exactly are told by their fingerprints: the
     /// checkpoints of those segments (<see cref="DeletedPrints"/>) are the provenance that tells such a row from another
-    /// form of a live row, which an earlier version's copy may have written.
+    /// form of a live row, which an earlier version's copy may have written. Each batch's days are counted again in
+    /// <paramref name="clickHouse"/> right after its copies, so the cutover tells a later change by anything else from
+    /// them (<see cref="RefuseChangesDuringCheckAsync"/>).
     /// </summary>
     private async Task<Dictionary<DateOnly, DayCount>> CheckRowsAsync(
         Signal signal, IReadOnlyList<SegmentInfo> segments, IReadOnlyList<SegmentInfo> catalog, IReadOnlySet<DateOnly> days,
-        IReadOnlyDictionary<DateOnly, DayPrint> embedded, IReadOnlyDictionary<DateOnly, DayPrint> clickHouse, CancellationToken cancellationToken)
+        IReadOnlyDictionary<DateOnly, DayPrint> embedded, Dictionary<DateOnly, DayPrint> clickHouse, CancellationToken cancellationToken)
     {
         var deleted = DeletedPrints(signal, catalog);
         var verdicts = new Dictionary<DateOnly, DayCount>();
         var batch = new List<DateOnly>();
         var rows = 0L;
+
+        async Task CheckAsync()
+        {
+            var batchDays = batch.ToHashSet();
+            foreach (var (d, v) in await CheckBatchAsync(signal, segments, batchDays, deleted, rows, cancellationToken))
+            {
+                verdicts[d] = v;
+            }
+
+            var recounted = await CountClickHouseDaysAsync(signal, batchDays, cancellationToken);
+            foreach (var d in batchDays)
+            {
+                if (recounted.TryGetValue(d, out var print))
+                {
+                    clickHouse[d] = print;
+                }
+                else
+                {
+                    clickHouse.Remove(d);
+                }
+            }
+
+            batch.Clear();
+            rows = 0;
+        }
+
         foreach (var day in days.Order())
         {
             var dayRows = embedded.GetValueOrDefault(day).Rows + clickHouse.GetValueOrDefault(day).Rows;
             if (batch.Count > 0 && rows + dayRows > CheckRowsPerBatch)
             {
-                foreach (var (d, v) in await CheckBatchAsync(signal, segments, batch.ToHashSet(), deleted, rows, cancellationToken))
-                {
-                    verdicts[d] = v;
-                }
-
-                batch.Clear();
-                rows = 0;
+                await CheckAsync();
             }
 
             batch.Add(day);
@@ -1855,10 +1882,7 @@ public sealed class ClickHouseMigration : IDisposable
 
         if (batch.Count > 0)
         {
-            foreach (var (d, v) in await CheckBatchAsync(signal, segments, batch.ToHashSet(), deleted, rows, cancellationToken))
-            {
-                verdicts[d] = v;
-            }
+            await CheckAsync();
         }
 
         return verdicts;

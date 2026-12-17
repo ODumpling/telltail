@@ -1504,10 +1504,13 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
     // Council r5 (Sol): ClickHouse's spans change after they were checked, during the cutover's check of a later signal
     // (here as it looks up the lost frame names of a profile segment it stages again): a mutation that rewrites the day's
     // parts but one and is then ended (system.mutations lists it no more; its rewritten parts stay), on a day the check
-    // copied a row back to, so the day's rows are as expected; or a part dropped. The cutover refuses and records nothing.
+    // copied a row back to, so the day's rows are as expected; or a part dropped; or (council r6, Sol, Neon) the day's
+    // partition replaced with as many rows, one of them other (a new version, the rows as many as counted plus the copy).
+    // The cutover refuses and records nothing.
     [Theory]
     [InlineData("mutation")]
     [InlineData("drop")]
+    [InlineData("replace")]
     public async Task A_change_to_checked_rows_during_the_cutover_refuses_it(string change)
     {
         var database = "m" + Guid.NewGuid().ToString("N");
@@ -1548,6 +1551,12 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
             {
                 var part = (string)(await ch.ExecuteScalarAsync("SELECT _part FROM spans WHERE span_id = 's2'", null, null, ct))!;
                 await ch.ExecuteNonQueryAsync($"ALTER TABLE spans DROP PART '{part}'", null, null, ct);
+            }
+            else if (changed == 1 && change == "replace" && await Count(ch, "SELECT count() FROM spans WHERE name = 'other'") == 0)
+            {
+                await ch.ExecuteNonQueryAsync("CREATE TABLE spans_other AS spans", null, null, ct);
+                await ch.ExecuteNonQueryAsync("INSERT INTO spans_other SELECT * REPLACE (if(span_id = 's1', 'other', name) AS name) FROM spans", null, null, ct);
+                await ch.ExecuteNonQueryAsync($"ALTER TABLE spans REPLACE PARTITION ID '{day:yyyyMMdd}' FROM spans_other", null, null, ct);
             }
 
             return new Dictionary<ulong, string>();

@@ -293,6 +293,9 @@ public sealed partial class StorageMigration(
 
         File.Delete(PausedPath);
         _verification = null;
+        // A migration started over (its state file deleted) is told nothing an earlier one's cutover was.
+        _cutOverFrames = UnknownFrameNames.Fail;
+        _cutOverLostFrameNames = false;
         LaunchCopy(migration.Migration);
         return null;
     });
