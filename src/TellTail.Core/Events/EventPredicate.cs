@@ -386,6 +386,12 @@ public sealed partial class EventPredicate
                         : null;
                 }
 
+            case FunctionCall { Function: TqlFunction.ToNumber } f:
+                {
+                    var text = Text(f.Arguments[0]);
+                    return e => text(e) is { } t ? TqlNumber.Parse(t) : null;
+                }
+
             case FunctionCall { Function: TqlFunction.HourOfDay }:
                 return e => e.Event.Timestamp.UtcDateTime.Hour;
             case FunctionCall { Function: TqlFunction.DayOfWeek }:
@@ -404,8 +410,10 @@ public sealed partial class EventPredicate
                 return Text(c.Value);
             case FunctionCall { Function: TqlFunction.Extract } f:
                 {
+                    // A piped query's parse field names its group (see TqlFunction.Extract).
                     var (text, regex) = (Text(f.Arguments[0]), TqlRegex.CompileExtract(((StringLiteral)f.Arguments[1]).Value));
-                    return e => text(e) is { } t ? regex.Extract(t) : null;
+                    var group = f.Arguments.Count > 2 ? (int)((NumberLiteral)f.Arguments[2]).Value : 1;
+                    return e => text(e) is { } t ? regex.Extract(t, group) : null;
                 }
 
             case StringLiteral { Value: var value }:

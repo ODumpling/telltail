@@ -82,10 +82,30 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public SqlFragment Matches(SqlFragment expression, string pattern) => $"regexp_matches({expression}, {pattern})";
 
-    // RegexPattern's group is group 1, so the pattern's first is 2. regexp_extract gives '' when nothing matches, so
-    // whether it matches is tested first, on the text read once. The group number is ours, not query text.
-    public SqlFragment Extract(SqlFragment expression, string pattern, int groups, string name) =>
-        Let(expression, name, text => $"CASE WHEN regexp_matches({text}, {pattern}) THEN regexp_extract({text}, {pattern}, {(groups > 0 ? 2 : 1)}) END");
+    // RegexPattern's group is group 1 (the whole match), so the pattern's first is 2. regexp_extract gives '' when
+    // nothing matches, so whether it matches is tested first, on the text read once. The group number is ours, not
+    // query text.
+    public SqlFragment Extract(SqlFragment expression, string pattern, int group, string name) =>
+        Let(expression, name, text => $"CASE WHEN regexp_matches({text}, {pattern}) THEN regexp_extract({text}, {pattern}, {group + 1}) END");
+
+    // The pattern is ours (not query text). TRY_CAST parses to the nearest double; one past the range is infinite.
+    public SqlFragment ToNumber(SqlFragment expression, string name) => Let(expression, name, text =>
+        NullIfNotFinite($"CASE WHEN regexp_full_match({text}, '{ISqlDialect.NumberPattern}') THEN TRY_CAST({text} AS DOUBLE) END"));
+
+    public string UuidText(string expression) => $"CAST({expression} AS VARCHAR)";
+
+    public string JsonTextValue(string text, SqlType type) => JsonValue(text, "'$'", type);
+
+    public string LookupKey(string value, string timestamp) => value;
+
+    // Each chunk read as a list of rows, the lists joined, one row per element.
+    public string LookupRelation(IReadOnlyList<string> chunks, int columns, string name)
+    {
+        var rows = chunks.Count == 0 ? "from_json('[]', '[[\"VARCHAR\"]]')"
+            : $"flatten([{string.Join(", ", chunks.Select(c => $"from_json({c}, '[[\"VARCHAR\"]]')"))}])";
+        var select = string.Join(", ", Enumerable.Range(0, columns).Select(i => $"{name}_r[{i + 2}] AS {name}_{i}").Prepend($"{name}_r[1] AS {name}_k"));
+        return $"(SELECT {select} FROM (SELECT unnest({rows}) AS {name}_r) AS {name}_u) AS {name}";
+    }
 
     // Integers keep their text; a non-integer JSON number (1.0, 1e2) is keyed by its double value.
     public string JsonText(string column, string path) =>
@@ -136,6 +156,13 @@ public sealed class DuckDbDialect : ISqlDialect
         $"CASE WHEN json_type({column}, {path}) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string({column}, {path}) AS HUGEINT) END";
 
     public string ExactInteger(string text) => $"CAST({text} AS HUGEINT)";
+
+    // TRY_CAST would also read text such as '1.5' or ' 1' as an integer, so only digits are cast (JSON writes none
+    // with leading zeros, so 20 digits hold every integer of the range).
+    public string JsonTextInteger(string text) =>
+        $"CASE WHEN regexp_full_match({text}, '-?[0-9]{{1,20}}') AND TRY_CAST({text} AS HUGEINT) BETWEEN {MinInteger} AND {MaxInteger} THEN TRY_CAST({text} AS HUGEINT) END";
+
+    private const string MinInteger = "CAST('-9223372036854775808' AS HUGEINT)", MaxInteger = "CAST('18446744073709551615' AS HUGEINT)";
 
     // nullif(x, 0) is CASE WHEN x = 0 THEN NULL ELSE x END with x copied, so a lambda over a one-element list reads it once.
     public SqlFragment NullIfZero(SqlFragment expression) => $"list_filter([{expression}], lambda v: v <> 0)[1]";
@@ -191,6 +218,10 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string JsonArrayLength(string column, string path) =>
         $"CASE WHEN json_type({column}, {path}) = 'ARRAY' THEN CAST(json_array_length({column}, {path}) AS DOUBLE) END";
+
+    public string JsonTextArrayLength(string text) => JsonArrayLength(text, "'$'");
+
+    public string JsonTextTypeName(string text) => JsonTypeName(text, "'$'");
 
     // json_type and the other JSON functions read a path where it is used.
     public SqlFragment ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, SqlFragment> body) => body(values);

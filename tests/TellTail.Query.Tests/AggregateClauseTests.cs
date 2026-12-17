@@ -160,7 +160,11 @@ public sealed class AggregateClauseTests
     {
         // AllVariableCondition (a dashboard variable set to All) is checked by its shape, and AllVariablePart by both its
         // sides: see VariableTests.All_checks_the_comparison_it_leaves_out and A_partly_left_out_if_is_checked_in_having.
-        var kinds = new HashSet<Type> { typeof(AggregateValue), typeof(DurationLiteral), typeof(AllVariableCondition), typeof(AllVariablePart) };
+        // StatsColumn and LookupColumn are only in piped queries (a stats stage's column, a lookup field), never in a filter.
+        var kinds = new HashSet<Type>
+        {
+            typeof(AggregateValue), typeof(DurationLiteral), typeof(AllVariableCondition), typeof(AllVariablePart), typeof(StatsColumn), typeof(LookupColumn),
+        };
         foreach (var filter in EveryNode)
         {
             Collect(TqlParser.Parse(filter, computed: Computed), kinds);

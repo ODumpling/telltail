@@ -17,15 +17,18 @@ const catalog: PropertyCatalog = {
   resource: [{ key: 'service.version', values: ['1.2.3'] }],
 }
 
-/** Completions at `|` in `text`. */
-function complete(text: string, explicit = false) {
-  const pos = text.indexOf('|')
-  const doc = text.replace('|', '')
+/** Completions at `cursor` (`|`, or `‸` in a piped query) in `text`. */
+function complete(text: string, explicit = false, cursor = '|') {
+  const pos = text.indexOf(cursor)
+  const doc = text.replace(cursor, '')
   const result = tqlCompletions(() => catalog)(new CompletionContext(EditorState.create({ doc }), pos, explicit))
   return result && { from: result.from, to: result.to, options: result.options.map((o) => ({ label: o.label, apply: o.apply ?? o.label })) }
 }
 
-const labels = (text: string, explicit = false) => complete(text, explicit)?.options.map((o) => o.label) ?? []
+const labels = (text: string, explicit = false, cursor = '|') => complete(text, explicit, cursor)?.options.map((o) => o.label) ?? []
+
+/** Completions asked for (Ctrl+Space) at `‸` in a piped query. */
+const piped = (text: string, explicit = true) => labels(text, explicit, '‸')
 
 describe('tokenize', () => {
   it.each([
@@ -52,6 +55,8 @@ describe('tokenize', () => {
     ['a = {{\tv}}', ['name:a', 'operator:=', 'error:{{', 'name:v', 'error:}', 'error:}']],
     [`a = {{${'v'.repeat(64)}}}`, ['name:a', 'operator:=', `variable:{{${'v'.repeat(64)}}}`]],
     [`a = {{${'v'.repeat(65)}}}`, ['name:a', 'operator:=', 'error:{{', `name:${'v'.repeat(65)}`, 'error:}', 'error:}']],
+    ["a = 'x|y' | stats count(*)|limit 1", ['name:a', 'operator:=', "string:'x|y'", 'pipe:|', 'name:stats', 'name:count', 'open:(', 'star:*', 'close:)', 'pipe:|', 'name:limit', 'number:1']],
+    ['`a|b` || c', ['name:`a|b`', 'pipe:|', 'pipe:|', 'name:c']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
@@ -154,7 +159,7 @@ describe('tqlCompletions', () => {
     expect(labels('select count(*) group by @Service having |', true)).not.toEqual(expect.arrayContaining(['first(']))
     expect(labels('select count(*) group by @Service having |', true)).not.toContain('@Service')
     expect(labels('select count(*) having count(*) > 1 and |', true)).toEqual(expect.arrayContaining(['not', 'sum(']))
-    expect(labels('select count(*) having count(*) > |', true)).not.toContain('not')
+    expect(labels('select count(*) having count(*) > |', true)).not.toContain('has')
     expect(labels('select count(*) having sum(|', true)).toContain('@Service')
     expect(labels('select count(*) where limit > 5 and |', true)).toEqual(expect.arrayContaining(['not', '@Service']))
     expect(labels('select count(*) where having = 1 |', true)).toEqual(['and', 'or', 'group by', 'having', 'order by', 'limit'])
@@ -309,5 +314,103 @@ describe('tqlCompletions for spans', () => {
     expect(complete('|')).not.toContain('@Level')
     expect(complete('@Status = |')).toEqual(["'Unset'", "'Ok'", "'Error'"])
     expect(complete('@kind = |')).toContain("'Client'")
+  })
+})
+
+describe('tqlCompletions in piped queries', () => {
+  const stages = ['where', 'eval', 'parse', 'lookup', 'stats', 'sort', 'limit', 'fields']
+
+  it('offers the stages after |, when asked or typing', () => {
+    expect(piped("@Level = 'Error' | ‸")).toEqual(stages)
+    expect(piped('| ‸', false)).toEqual([])
+    expect(piped('| st‸', false)).toEqual(stages)
+    expect(complete('| ‸', true, '‸')?.options.find((o) => o.label === 'stats')?.apply).toBe('stats ')
+    expect(piped("| stats count(*) | 'x‸")).toEqual([])
+  })
+
+  it('offers aggregates, then as and by, then keys and time buckets in stats', () => {
+    expect(piped('| stats ‸')).toEqual(expect.arrayContaining(['count(*)', 'sum(', 'percentile(', '@Level', 'Elapsed']))
+    expect(piped('| stats ‸')).not.toContain('has')
+    expect(piped('| stats count(*) ‸')).toEqual(['as', 'by'])
+    expect(piped('| stats count(*) as ‸')).toEqual([])
+    expect(piped('| stats count(*) as n ‸')).toEqual(['by'])
+    expect(piped('| stats count(*) as n, ‸')).toContain('count(*)')
+    expect(piped('| stats count(*) by ‸')).toEqual(expect.arrayContaining(['@Service', 'time(5m)', 'Elapsed']))
+    expect(piped('| stats count(*) by ‸')).not.toContain('count(*)')
+    expect(piped('| stats count(*) by @Service ‸')).toEqual(['as'])
+    expect(piped('| stats count(*) by @Service as s, ‸')).toEqual(expect.arrayContaining(['@Level']))
+    expect(piped('| stats sum(‸')).toEqual(expect.arrayContaining(['Elapsed', 'lower', 'to_number']))
+  })
+
+  it('names only the columns of stats after it', () => {
+    const where = piped('| stats count(*) as n, sum(Elapsed), percentile( Elapsed , 95) by @Service as svc, time(5m) | where ‸')
+    expect(where).toEqual(expect.arrayContaining(['n', 'sum(Elapsed)', 'percentile(Elapsed, 95)', 'svc', 'time(5m)', 'not', 'lower']))
+    expect(where).not.toContain('@Level')
+    expect(where).not.toContain('Elapsed')
+    expect(piped('| stats count(*) by @Service | sort ‸')).toEqual(expect.arrayContaining(['count(*)', '@Service']))
+    expect(piped('| stats count(*) by @Service | sort ‸')).not.toContain('@Level')
+    expect(piped('| stats count(*) as n | eval half = n / 2 | where ‸')).toEqual(expect.arrayContaining(['n', 'half']))
+    // typeof() of a column of an attribute, or a field of one (Neon r3).
+    expect(piped('| stats count(*) by Tags | eval t = typeof(‸')).toContain('Tags')
+    expect(piped('| eval a = Http | eval t = typeof(‸')).toContain('a')
+    // A key that is an expression is named by its as name only (its text reads a property, no column).
+    const keys = piped('| stats sum(Elapsed / 2) by Elapsed / 1024, lower(@Service), Elapsed % 2 as odd | sort ‸')
+    expect(keys).toEqual(expect.arrayContaining(['sum(Elapsed / 2)', 'odd']))
+    expect(keys).not.toContain('Elapsed / 1024')
+    expect(keys).not.toContain('lower(@Service)')
+    // A key in parentheses is named without them.
+    const wrapped = piped('| stats count(*) by ((Elapsed)), (Elapsed) + (1) | where ‸')
+    expect(wrapped).toContain('Elapsed')
+    expect(wrapped).not.toContain('(Elapsed)')
+    expect(wrapped.some((w) => w.includes('+'))).toBe(false)
+    const bucketPlus = piped('| stats count(*) by time(5m) + (1) | where ‸')
+    expect(bucketPlus).not.toContain('time(5m)')
+    expect(bucketPlus).not.toContain('time(5m) + (1)')
+  })
+
+  it('offers the fields earlier stages give, alongside properties', () => {
+    const fields = piped("| parse @Message 'user=(\\w+) took (\\d+)' as user, ms | eval kb = Elapsed / 1024 | where ‸")
+    expect(fields).toEqual(expect.arrayContaining(['user', 'ms', 'kb', '@Level', 'Elapsed', 'not']))
+    expect(piped('| eval kb = Elapsed / 1024, mb = ‸')).toEqual(expect.arrayContaining(['kb', '@Level', 'to_number']))
+    expect(piped('| eval kb = Elapsed / 1024, mb = ‸')).not.toContain('has')
+    // Not the field being defined, but an earlier one of its name.
+    expect(piped('| eval kb = Elapsed / 1024, mb = ‸')).not.toContain('mb')
+    expect(piped('| eval kb = 1 | eval kb = kb + 1, mb = ‸')).toContain('kb')
+    expect(piped("| parse @Message '(\\w+)' as user | stats count(*) by ‸")).toContain('user')
+  })
+
+  it('offers what each stage takes next, and nothing where it takes a name or number', () => {
+    expect(piped('| eval ‸')).toEqual([])
+    expect(piped('| eval kb ‸')).toEqual([])
+    expect(piped('| eval kb = Elapsed ‸')).toEqual([])
+    // A value of the attribute named like the field isn't the field's value.
+    expect(piped('| eval `http.method` = ‸')).not.toContain("'GET'")
+    expect(piped('| eval x = if `http.method` = ‸')).toEqual(["'GET'", "'POST'"])
+    expect(piped('| eval x = if Elapsed > 1 ‸')).toEqual(expect.arrayContaining(['and', 'then']))
+    expect(piped('| parse ‸')).toEqual(expect.arrayContaining(['@Message', 'lower']))
+    expect(piped('| parse ‸')).not.toContain('has')
+    expect(piped("| parse @Message 'x(\\d+)' ‸")).toEqual(['as'])
+    expect(piped("| parse @Message 'x(\\d+)' as ‸")).toEqual([])
+    expect(piped("| parse @Message 'x(\\d+)(y)' as a, ‸")).toEqual([])
+    expect(piped('| lookup ‸')).toEqual([])
+    expect(piped('| lookup owners ‸')).toEqual(['on'])
+    expect(piped('| lookup owners on ‸')).toEqual([])
+    expect(piped('| lookup owners on service = ‸')).toEqual(expect.arrayContaining(['@Service', 'lower']))
+    expect(piped('| lookup owners on service = ‸')).not.toContain('has')
+    expect(piped('| lookup owners on service = @Service ‸')).toEqual([])
+    expect(piped('| sort Elapsed ‸')).toEqual(['asc', 'desc'])
+    expect(piped('| sort Elapsed desc ‸')).toEqual([])
+    expect(piped('| sort Elapsed desc, ‸')).toEqual(expect.arrayContaining(['Elapsed', '@Timestamp']))
+    expect(piped('| fields @Level ‸')).toEqual(['as'])
+    expect(piped('| fields @Level as ‸')).toEqual([])
+    expect(piped('| fields @Level as level, ‸')).toEqual(expect.arrayContaining(['@Message', '@Timestamp']))
+    expect(piped('| limit ‸')).toEqual([])
+    expect(piped('| nope ‸')).toEqual([])
+  })
+
+  it('completes a where stage as a filter', () => {
+    expect(piped('| where Elapsed ‸')).toEqual(expect.arrayContaining(['and', 'or', 'like', 'in']))
+    expect(piped('| where a = 1 and ‸')).toEqual(expect.arrayContaining(['not', 'has', '@Level']))
+    expect(piped('| where `http.method` = ‸')).toEqual(["'GET'", "'POST'"])
   })
 })

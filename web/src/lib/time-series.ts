@@ -1,4 +1,4 @@
-import type { AggregateQueryResult } from '@/lib/api'
+import { columnText, type AggregateQueryResult } from '@/lib/api'
 
 const unitMs = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const
 
@@ -29,14 +29,24 @@ export const formatValue = (value: unknown) =>
   value === null || value === undefined ? '(none)' : typeof value === 'string' ? value : JSON.stringify(value)
 
 /**
+ * The result's time column; -1 when it has none, or more than one (a piped query's `fields t, t as tt`), whose rows
+ * neither a chart nor a heatmap can place (Sol r5): the table shows them.
+ */
+export function timeColumn(result: AggregateQueryResult) {
+  const times = result.columns.flatMap((c, i) => (c.type === 'time' ? [i] : []))
+  return times.length === 1 ? times[0] : -1
+}
+
+/**
  * One series per combination of the non-time group keys and number aggregate, over every bucket in the query's range
  * (empty buckets count 0 for count aggregates and are gaps otherwise, or in a `partial` result, whose `having` or
- * `limit` may have dropped them). Null when there's no time column or number
- * aggregate to plot, or the result was truncated (missing rows would read as empty buckets). Series beyond
+ * `limit` may have dropped them). Null when there's no time column (or more than one) or number
+ * aggregate to plot, the result was truncated (missing rows would read as empty buckets), or two rows share a bucket and
+ * group keys (a piped query's `fields` left a key out). Series beyond
  * `maxSeries` are dropped: the smallest totals, or for an `ordered` result (the query has `order by`), the last to appear.
  */
 export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
-  const timeIndex = result.columns.findIndex((c) => c.type === 'time')
+  const timeIndex = timeColumn(result)
   if (timeIndex < 0 || result.rows.length === 0 || result.truncated) return null
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' && i !== timeIndex ? [i] : []))
   // first() and last() can hold text: only number columns plot.
@@ -54,6 +64,8 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
       const label = !groupLabel ? name : aggregates.length > 1 ? `${groupLabel} · ${name}` : groupLabel
       const key = `${groupKey}|${a}`
       const series = found.get(key) ?? { label, aggregate: a, group: groupValues(result, groups, row), points: new Map() }
+      // Two rows of one bucket and keys (a piped query whose fields left a key out) aren't one line: the table shows them.
+      if (series.points.has(time)) return null
       series.points.set(time, typeof row[a] === 'number' ? row[a] : null)
       found.set(key, series)
     }
@@ -68,7 +80,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
     times,
     hidden: ranked.length - shown.length,
     series: shown.map(({ label, aggregate, group, points }) => {
-      const empty = !result.partial && result.columns[aggregate].name.startsWith('count(') ? 0 : null
+      const empty = !result.partial && columnText(result.columns[aggregate]).startsWith('count(') ? 0 : null
       const filled = empty === null ? [] : times.map((t) => !points.has(t))
       return {
         label,
@@ -84,7 +96,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
 /** Every bucket start from the one holding `from` to the last before `to` (or the data's own extent). */
 export function bucketTimes(result: AggregateQueryResult, timeIndex: number, dataTimes: number[]) {
   const unique = [...new Set(dataTimes)].sort((a, b) => a - b)
-  const width = bucketWidth(result.columns[timeIndex].name)
+  const width = bucketWidth(columnText(result.columns[timeIndex]))
   if (!width) return unique
   const first = unique[0]
   const last = unique[unique.length - 1]

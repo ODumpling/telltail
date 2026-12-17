@@ -190,7 +190,30 @@ public sealed partial class LookupTableCache(
             return null;
         }
 
-        if (RecentlyRead(name, info.Version) is { } recent)
+        return await ReadAsync(name, info.Version, service, cancellationToken);
+    }
+
+    /// <summary>
+    /// As <see cref="GetOrReadAsync(string, CancellationToken)"/>, of the table as stored now (its stored
+    /// <paramref name="version"/>, just read): the one held only when it is that version, so a query never looks up a table
+    /// another node replaced since this node's last refresh.
+    /// </summary>
+    public async Task<LookupTableData?> GetOrReadAsync(string name, Guid version, CancellationToken cancellationToken)
+    {
+        if (Get(name, version) is { } held)
+        {
+            return held.Temporary();
+        }
+
+        await using var scope = scopes.CreateAsyncScope();
+        return await ReadAsync(name, version, scope.ServiceProvider.GetRequiredService<LookupTableService>(), cancellationToken);
+    }
+
+    // The table at version as read for a request before (see RecentFor), or read from the store now (a newer version, if it
+    // changed again meanwhile).
+    private async Task<LookupTableData?> ReadAsync(string name, Guid version, LookupTableService service, CancellationToken cancellationToken)
+    {
+        if (RecentlyRead(name, version) is { } recent)
         {
             return recent.Temporary();
         }

@@ -35,6 +35,9 @@ internal enum TokenKind
     LessOrEqual,
     Greater,
     GreaterOrEqual,
+
+    /// <summary><c>|</c>, between the stages of a piped query.</summary>
+    Pipe,
 }
 
 /// <param name="Text">
@@ -124,6 +127,8 @@ internal sealed class TqlLexer(string text)
                 return Single(TokenKind.Comma);
             case '*':
                 return Single(TokenKind.Star);
+            case '|':
+                return Single(TokenKind.Pipe);
             case '=':
                 return Single(TokenKind.Equal);
             case '!':

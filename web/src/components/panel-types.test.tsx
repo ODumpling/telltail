@@ -78,6 +78,25 @@ const results: Record<string, AggregateResult> = {
   'select avg(Elapsed)': one('avg(Elapsed)', 1500),
   'select count(*)': one('count(*)', 42),
   'select count(*) group by time(5m), @Service': { ...latency, columns: [latency.columns[0], { name: '@Service', type: 'string', kind: 'group' }, latency.columns[2]] },
+  // The bucket twice (fields t, t as tt): no second axis to place rows by.
+  '| stats count(*) as n by time(5m) as t | fields t, t as tt, n': {
+    columns: [
+      { name: 't', of: 'time(5m)', type: 'time', kind: 'group' },
+      { name: 'tt', of: 'time(5m)', type: 'time', kind: 'group' },
+      { name: 'n', of: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [['2026-12-03T10:00:00+00:00', '2026-12-03T10:00:00+00:00', 3]],
+    truncated: false,
+  },
+  // Two hosts' rows in one bucket and service: fields left Host out.
+  '| stats count(*) by time(5m), @Service, Host | fields time(5m), @Service, count(*)': {
+    ...latency,
+    columns: [latency.columns[0], { name: '@Service', type: 'string', kind: 'group' }, latency.columns[2]],
+    rows: [
+      ['2026-12-03T10:00:00+00:00', 'api', 3],
+      ['2026-12-03T10:00:00+00:00', 'api', 4],
+    ],
+  },
   'select count(*) group by @Service order by @Service': {
     ...byService,
     rows: [
@@ -277,6 +296,26 @@ describe('Panel types', () => {
     expect(await within(heat).findByText(/Group by time\(…\) and one other key for a heatmap/)).toBeInTheDocument()
     const map = screen.getByRole('region', { name: 'No places' })
     expect(await within(map).findByText(/Group by a country code/)).toBeInTheDocument()
+  })
+
+  it('says two rows share a cell when a piped query’s fields leave a key out', async () => {
+    const query = '| stats count(*) by time(5m), @Service, Host | fields time(5m), @Service, count(*)'
+    show([panel('Chart', query, 'chart'), panel('Heat', query, 'heatmap')])
+
+    for (const name of ['Chart', 'Heat']) {
+      const region = await screen.findByRole('region', { name })
+      expect(await within(region).findByText(/Two rows share a time bucket and keys/)).toBeInTheDocument()
+    }
+  })
+
+  it('says why a result with two time columns isn’t charted', async () => {
+    const query = '| stats count(*) as n by time(5m) as t | fields t, t as tt, n'
+    show([panel('Twice', query, 'chart'), panel('Twice heat', query, 'heatmap')])
+
+    for (const name of ['Twice', 'Twice heat']) {
+      const region = await screen.findByRole('region', { name })
+      expect(await within(region).findByText('More than one time(…) column to place rows by; showing a table.')).toBeInTheDocument()
+    }
   })
 
   it('says why a heatmap with too many cells, or a gauge without a number, isn’t drawn', async () => {

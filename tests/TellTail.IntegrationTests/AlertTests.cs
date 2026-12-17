@@ -119,6 +119,7 @@ public sealed class AlertTests : IAsyncLifetime
 
         await AssertQueryError("select count(*), avg(Elapsed)", "select one aggregate");
         await AssertQueryError("@Level = ", "");
+        await AssertQueryError("@Level = 'Error' | stats count(*)", "piped queries can't be alerted on");
 
         var id = await Create(Rule(query: "select avg(Elapsed) where @Service = 'api'", op: "<=", threshold: 2.5, window: "2h"));
         await Create(Rule(query: ""));

@@ -75,6 +75,13 @@ describe('toCategories', () => {
     expect(['count(distinct UserId)', 'avg(Elapsed)', 'max(Elapsed)', 'percentile(Elapsed, 95)'].map(isAdditive)).toEqual([false, false, false, false])
   })
 
+  it('adds up a count named with as, by what it holds (Sol r3)', () => {
+    const named = byService('n')
+    named.columns[1] = { ...named.columns[1], of: 'count(*)' }
+    expect(toCategories(named, 2)).toMatchObject({ items: [{ label: 'api' }, { label: '(none)' }, { label: 'Other', value: 6 }], aggregate: 'n', hidden: 0 })
+    expect(toCategories(byService('n'), 2)).toMatchObject({ hidden: 3 })
+  })
+
   it('needs a number aggregate and no time key', () => {
     expect(toCategories({ ...byService(), columns: [{ name: '@Service', type: 'string', kind: 'group' }, { name: 'last(@Message)', type: 'string', kind: 'aggregate' }] }, 5)).toBeNull()
     expect(toCategories({ columns: [{ name: 'time(5m)', type: 'time', kind: 'group' }, { name: 'count(*)', type: 'number', kind: 'aggregate' }], rows: [], truncated: false }, 5)).toBeNull()
@@ -111,6 +118,25 @@ describe('toHeatmap', () => {
     ])
     expect(map.max).toBe(10)
     expect(map.bucket).toBe('Elapsed - (Elapsed % 100)')
+  })
+
+  it('fills empty cells of a count named with as with 0 too', () => {
+    const named = { ...latency, columns: latency.columns.map((c, i) => (i === 2 ? { ...c, name: 'n', of: 'count(*)' } : c)) }
+    expect((toHeatmap(named) as Heatmap).cells[0]).toEqual([10, 0, 0])
+  })
+
+  it('is null when rows share a cell, as a piped query that leaves a key out gives them', () => {
+    const t = '2026-12-03T10:00:00+00:00'
+    expect(toHeatmap({ ...latency, rows: [[t, 0, 10], [t, 0, 3]] })).toBeNull()
+    // One of them of no value (an avg of nothing) too.
+    expect(toHeatmap({ ...latency, rows: [[t, 0, null], [t, 0, 3]] })).toBeNull()
+    expect(toHeatmap({ ...latency, rows: [[t, 0, 3], [t, 0, null]] })).toBeNull()
+  })
+
+  it('is null for two time columns (fields t, t as tt): the second is no bucket of values', () => {
+    const t = '2026-12-03T10:00:00+00:00'
+    const columns = [latency.columns[0], { ...latency.columns[0], name: 'tt' }, latency.columns[2]]
+    expect(toHeatmap({ columns, rows: [[t, t, 10]], truncated: false })).toBeNull()
   })
 
   it('sorts text buckets by name, with none last', () => {

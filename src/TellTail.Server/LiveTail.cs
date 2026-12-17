@@ -407,7 +407,7 @@ public sealed class TailHub(
         {
             if (TqlParser.IsAggregate(filter))
             {
-                throw new HubException("Live mode shows events, so it takes a filter, not a select query.");
+                throw new HubException("Live mode shows events, so it takes a filter, not a select or piped query.");
             }
 
             try

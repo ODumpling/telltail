@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
 using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
+using TellTail.Data.LookupTables;
 using TellTail.Query;
 
 namespace TellTail.Server;
@@ -91,7 +92,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     /// per variable to name the one that fails).
     /// </summary>
     /// <exception cref="TqlException">It doesn't parse.</exception>
-    public static void ParseQuery(string query, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable>? definitions = null)
+    public static void ParseQuery(string query, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable>? definitions = null, QueryLookups? lookups = null)
     {
         Parse(variables);
         var used = TqlParser.VariableReferences(query).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -153,7 +154,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             }
             else
             {
-                TqlParser.ParseAggregate(query, computed, given);
+                TqlParser.ParseAggregate(query, computed, given, lookups);
             }
         }
 
@@ -211,7 +212,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         await using var locked = UsesComputedFields(input) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var now = time.GetUtcNow();
         var dashboard = new Dashboard { Title = "", CreatedAt = now };
-        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken)) is { } errors)
+        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken), await db.LoadLookupColumnsAsync(Queries(input), cancellationToken)) is { } errors)
         {
             return (null, errors);
         }
@@ -260,7 +261,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             UpdatedAt = dashboard.UpdatedAt,
             Version = dashboard.Version,
         };
-        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken)) is { } errors)
+        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken), await db.LoadLookupColumnsAsync(Queries(input), cancellationToken)) is { } errors)
         {
             return (null, null, errors, false);
         }
@@ -286,15 +287,17 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         return (before, dashboard, null, false);
     }
 
-    private static bool UsesComputedFields(DashboardInput input) =>
-        ComputedFieldStore.UseComputedFields([.. input.Panels?.Select(p => p?.Query) ?? [], .. input.Variables?.Select(v => v?.Query) ?? []]);
+    private static bool UsesComputedFields(DashboardInput input) => ComputedFieldStore.UseComputedFields(Queries(input));
+
+    // The queries of the input's panels and variables (left out: none).
+    private static string?[] Queries(DashboardInput input) => [.. input.Panels?.Select(p => p?.Query) ?? [], .. input.Variables?.Select(v => v?.Query) ?? []];
 
     /// <summary>False if it doesn't exist.</summary>
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>
         await db.Dashboards.Where(d => d.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
 
     /// <summary>Copies valid input onto <paramref name="dashboard"/>; returns the errors instead if any field is invalid.</summary>
-    private static Dictionary<string, string[]>? Apply(DashboardInput input, Dashboard dashboard, ComputedFields computed)
+    private static Dictionary<string, string[]>? Apply(DashboardInput input, Dashboard dashboard, ComputedFields computed, QueryLookups lookups)
     {
         var errors = new Dictionary<string, string[]>();
 
@@ -317,7 +320,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         }
 
         // Left out on update: the saved ones (re-checked, so a panel can't name one that doesn't exist).
-        var variables = input.Variables is null ? dashboard.Variables : VariableList(input.Variables, errors, computed);
+        var variables = input.Variables is null ? dashboard.Variables : VariableList(input.Variables, errors, computed, lookups);
 
         var inputs = input.Panels ?? [];
         if (inputs.Count > Dashboard.MaxPanels)
@@ -331,7 +334,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         var panels = new List<DashboardPanel>();
         for (var i = 0; i < inputs.Count && i < Dashboard.MaxPanels; i++)
         {
-            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed, named, variables) is { } panel)
+            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed, lookups, named, variables) is { } panel)
             {
                 panels.Add(panel);
             }
@@ -351,7 +354,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     }
 
     /// <summary>The valid variables of <paramref name="inputs"/>, adding errors (keyed <c>variables[i].field</c>) for the others.</summary>
-    private static List<DashboardVariable> VariableList(IReadOnlyList<VariableInput?> inputs, Dictionary<string, string[]> errors, ComputedFields computed)
+    private static List<DashboardVariable> VariableList(IReadOnlyList<VariableInput?> inputs, Dictionary<string, string[]> errors, ComputedFields computed, QueryLookups lookups)
     {
         if (inputs.Count > DashboardVariable.MaxVariables)
         {
@@ -366,7 +369,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             var count = errors.Count;
 
             // A query variable may name the ones before it.
-            var variable = Variable(inputs[i], key, errors, computed, ValidNames(inputs.Take(i)), variables);
+            var variable = Variable(inputs[i], key, errors, computed, lookups, ValidNames(inputs.Take(i)), variables);
             if (inputs[i]?.Name?.Trim() is { } name && QueryVariables.IsValidName(name) && !names.Add(name))
             {
                 errors[$"{key}.name"] = [$"Another variable is called {name}; give each a different name (ignoring case)."];
@@ -381,7 +384,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     }
 
     private static DashboardVariable? Variable(
-        VariableInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables earlier, IEnumerable<DashboardVariable> definitions)
+        VariableInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryLookups lookups, QueryVariables earlier, IEnumerable<DashboardVariable> definitions)
     {
         var count = errors.Count;
         input ??= new VariableInput(null, null);
@@ -456,7 +459,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             {
                 try
                 {
-                    ParseQuery(query, computed, earlier, definitions);
+                    ParseQuery(query, computed, earlier, definitions, lookups);
                     variable.Query = query;
                 }
                 catch (TqlException ex)
@@ -512,7 +515,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         : null;
 
     private static DashboardPanel? Panel(
-        PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryVariables variables, IEnumerable<DashboardVariable> definitions)
+        PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed, QueryLookups lookups, QueryVariables variables, IEnumerable<DashboardVariable> definitions)
     {
         var count = errors.Count;
         input ??= new PanelInput(null, null, null, null, null);
@@ -532,7 +535,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                ParseQuery(query, computed, variables, definitions);
+                ParseQuery(query, computed, variables, definitions, lookups);
             }
             catch (TqlException ex)
             {

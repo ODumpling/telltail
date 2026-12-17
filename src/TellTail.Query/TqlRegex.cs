@@ -217,30 +217,30 @@ public static class TqlRegex
 
         /// <summary>
         /// What the pattern extracts from <paramref name="value"/> (see <see cref="TqlRegex"/>): of its first match, the
-        /// first capturing group (empty when that group didn't take part), or the whole match when the pattern has no
-        /// group; null when it doesn't match, or the match timed out.
+        /// capturing group <paramref name="group"/> (1 for the first; empty when that group didn't take part), or the whole
+        /// match when the pattern has no group; null when it doesn't match, or the match timed out.
         /// </summary>
-        public string? Extract(string value)
+        public string? Extract(string value, int group = 1)
         {
             ArgumentNullException.ThrowIfNull(value);
             if (_linearFirstExtract)
             {
-                return LinearExtract(value);
+                return LinearExtract(value, group);
             }
 
             try
             {
-                return Extracted(_capturing.Value.Backtracking.Match(value));
+                return Extracted(_capturing.Value.Backtracking.Match(value), group);
             }
             catch (RegexMatchTimeoutException)
             {
                 _linearFirstExtract = _capturing.Value.Linear.Value is not null;
-                return LinearExtract(value);
+                return LinearExtract(value, group);
             }
         }
 
         // The linear-time engine alone (what Extract falls back to), for tests.
-        internal string? LinearExtract(string value)
+        internal string? LinearExtract(string value, int group = 1)
         {
             if (_capturing.Value.Linear.Value is not { } linear)
             {
@@ -251,7 +251,7 @@ public static class TqlRegex
             {
                 try
                 {
-                    return Extracted(linear.Match(value));
+                    return Extracted(linear.Match(value), group);
                 }
                 catch (RegexMatchTimeoutException) when (attempt == 0)
                 {
@@ -263,7 +263,8 @@ public static class TqlRegex
             }
         }
 
-        private string? Extracted(Match match) => !match.Success ? null : Groups > 0 ? match.Groups[1].Value : match.Value;
+        private string? Extracted(Match match, int group) =>
+            !match.Success ? null : Groups > 0 ? match.Groups[Math.Clamp(group, 1, Groups)].Value : match.Value;
     }
 
     /// <summary>

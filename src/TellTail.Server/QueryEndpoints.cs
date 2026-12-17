@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Data.LookupTables;
 using TellTail.Data.Signals;
 using TellTail.Query;
 
@@ -39,7 +40,7 @@ public static class QueryEndpoints
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, CancellationToken cancellationToken)
+        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, CancellationToken cancellationToken)
     {
         QueryVariables? variables = null;
         if (request.Variables is { } given)
@@ -59,9 +60,24 @@ public static class QueryEndpoints
 
         AggregateQuery query;
         var computed = await signals.ComputedFieldsAsync(cancellationToken);
+        var infos = await LookupInfosAsync(request.Query ?? "", lookupTables, cancellationToken);
+        QueryLookups lookups;
         try
         {
-            query = TqlParser.ParseAggregate(request.Query ?? "", computed, variables);
+            if (infos.Count > 0)
+            {
+                // Checked first with the tables' columns only, so a query that doesn't parse (or names a table that isn't there,
+                // or one too large) reads no table's rows.
+                var columns = QueryLookups.ForChecking(complete: true);
+                foreach (var info in infos)
+                {
+                    _ = TooLarge(info.Rows, info.Bytes) ? columns.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes) : columns.AddColumns(info.Name, info.Columns);
+                }
+                TqlParser.ParseAggregate(request.Query ?? "", computed, variables, columns);
+            }
+
+            lookups = await LookupsAsync(infos, lookupCache, cancellationToken);
+            query = TqlParser.ParseAggregate(request.Query ?? "", computed, variables, lookups);
         }
         catch (TqlException ex)
         {
@@ -82,7 +98,7 @@ public static class QueryEndpoints
         }
 
         // The query as run, for opening it elsewhere: only when something was bound into it.
-        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToQueryText(), text => TqlParser.ParseAggregate(text, computed)) : null;
+        var resolved = variables is not null || request.Filters is { Count: > 0 } ? Openable(query.ToQueryText(), text => TqlParser.ParseAggregate(text, computed, lookups: lookups)) : null;
 
         // One now() for the query and its drilldown's where (written in as this instant), which also ends a range without
         // an end (unless openEnd): events stamped later aren't counted, so a row opened over the result's range lists what
@@ -128,6 +144,54 @@ public static class QueryEndpoints
         var drilldown = Drilldown.Of(query, computed, now, signalFilter);
         return TypedResults.Ok(result with { Query = resolved, Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to } });
     }
+
+    // The lookup tables a piped query's lookup stages name (the first few; more is the parser's error), as stored now.
+    private static async Task<List<LookupTableInfo>> LookupInfosAsync(string text, LookupTableService tables, CancellationToken cancellationToken)
+    {
+        var infos = new List<LookupTableInfo>();
+        foreach (var name in TqlParser.LookupReferences(text).Distinct(StringComparer.Ordinal).Take(QueryLookups.MaxLookups + 1))
+        {
+            if (await tables.FindInfoAsync(name, cancellationToken) is { } info)
+            {
+                infos.Add(info);
+            }
+        }
+
+        return infos;
+    }
+
+    // The tables, with their rows (as stored now: see LookupTableCache.GetOrReadAsync): a table with more rows or bytes than
+    // a query can look up is only described, so the parser says so without it being read. Every query user can look up any
+    // table's rows this way (the API to list and read them is the admins').
+    internal static async Task<QueryLookups> LookupsAsync(List<LookupTableInfo> infos, LookupTableCache cache, CancellationToken cancellationToken)
+    {
+        var lookups = new QueryLookups();
+        foreach (var info in infos)
+        {
+            if (TooLarge(info.Rows, info.Bytes))
+            {
+                lookups.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes);
+            }
+            else if (await cache.GetOrReadAsync(info.Name, info.Version, cancellationToken) is { } data)
+            {
+                // Measured again as read: a table replaced since its description was read is read as it is now, which
+                // can be too large (Sol r4). Its rows are then never bound.
+                if (TooLarge(data.RowCount, data.FileBytes))
+                {
+                    lookups.AddTooLarge(info.Name, data.Columns, data.RowCount, data.FileBytes);
+                }
+                else
+                {
+                    lookups.Add(info.Name, data.Columns, data.FirstRows(QueryLookups.MaxRows + 1));
+                }
+            }
+        }
+
+        return lookups;
+    }
+
+    // Whether a table is too large for a query to look up: its rows are never bound.
+    private static bool TooLarge(int rows, long bytes) => rows > QueryLookups.MaxRows || bytes > QueryLookups.MaxTableBytes;
 
     // The end of the range a query runs over: the one given; else, with openEnd, none (events stamped after now count
     // too, as the event list shows them); else now, or the start when that is later (an empty range, never a reversed one).
