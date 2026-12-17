@@ -122,6 +122,7 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxParseGroups}", limits["Capturing groups of a `parse` stage's regular expression"]);
         Assert.Equal($"{QueryLookups.MaxLookups}", limits["`lookup` stages in one query"]);
         Assert.Equal($"{QueryLookups.MaxRows}", limits["Rows of a table a query looks up"]);
+        Assert.Equal($"{QueryLookups.MaxTableBytes / 1024 / 1024} MB", limits["Size of a table a query looks up (as uploaded)"]);
         Assert.Equal($"{QueryLookups.MaxLength / 1024} KB", limits["Lookup table rows one query sends"]);
         Assert.Equal($"{SearchQuery.MaxTerms}", limits["Terms in one `search`"]);
         Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);

@@ -156,17 +156,17 @@ public static class QueryEndpoints
         return infos;
     }
 
-    // The tables, with their rows (as stored now: see LookupTableCache.GetOrReadAsync): a table with more rows than a query
-    // can look up is only described, so the parser says so without it being read. Every query user can look up any
+    // The tables, with their rows (as stored now: see LookupTableCache.GetOrReadAsync): a table with more rows or bytes than
+    // a query can look up is only described, so the parser says so without it being read. Every query user can look up any
     // table's rows this way (the API to list and read them is the admins').
     private static async Task<QueryLookups> LookupsAsync(List<LookupTableInfo> infos, LookupTableCache cache, CancellationToken cancellationToken)
     {
         var lookups = new QueryLookups();
         foreach (var info in infos)
         {
-            if (info.Rows > QueryLookups.MaxRows)
+            if (info.Rows > QueryLookups.MaxRows || info.Bytes > QueryLookups.MaxTableBytes)
             {
-                lookups.AddTooLarge(info.Name, info.Columns, info.Rows);
+                lookups.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes);
             }
             else if (await cache.GetOrReadAsync(info.Name, info.Version, cancellationToken) is { } data)
             {

@@ -23,6 +23,13 @@ public sealed class QueryLookups
     /// <summary>Most characters a chunk of rows (and so one row) takes as sent (under ClickHouse's limit for one value).</summary>
     public const int MaxChunkLength = 32 * 1024;
 
+    /// <summary>
+    /// Most bytes of a table (as uploaded: its CSV) a query reads: four times <see cref="MaxLength"/>. A table's rows as sent
+    /// take at least their size as CSV, so a larger one fits only if most of its rows are left out (a key repeated, or
+    /// empty), and isn't read and parsed for each query only to be refused.
+    /// </summary>
+    public const int MaxTableBytes = 4 * MaxLength;
+
     private readonly Dictionary<string, Table> _tables = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -59,18 +66,21 @@ public sealed class QueryLookups
         return this;
     }
 
-    /// <summary>Adds a table too large to look up (more than <see cref="MaxRows"/> rows), for the error naming it.</summary>
-    public QueryLookups AddTooLarge(string name, IReadOnlyList<string> columns, int rows)
+    /// <summary>
+    /// Adds a table too large to look up (more than <see cref="MaxRows"/> rows, or <see cref="MaxTableBytes"/> bytes), for
+    /// the error naming it.
+    /// </summary>
+    public QueryLookups AddTooLarge(string name, IReadOnlyList<string> columns, int rows, long bytes = 0)
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(columns);
-        _tables[name] = new Table(columns, null, rows);
+        _tables[name] = new Table(columns, null, rows, bytes);
         return this;
     }
 
     internal Table? Find(string name) => _tables.GetValueOrDefault(name);
 
-    internal sealed record Table(IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<string>>? Rows, int Count);
+    internal sealed record Table(IReadOnlyList<string> Columns, IReadOnlyList<IReadOnlyList<string>>? Rows, int Count, long Bytes = 0);
 
     private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 

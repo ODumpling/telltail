@@ -118,6 +118,9 @@ public sealed class PipelineTests
     [InlineData("| sort if @Level = 'Error' then A else B", "Can't tell whether this if gives a number, text or a boolean")]
     [InlineData("| stats first(@Level) as l by @Service | where l >= 'Loud'", "l >= compares severity; use one of")]
     [InlineData("| stats count(*) by @Level as l | eval x = if count(*) > 0 then l else 'Error' | where x >= 'Warning'", "@Level >= compares severity; compare it with a level name")]
+    [InlineData("| eval x = if @Message = 'a' then @Level else 'Error' | stats count(*) by x | where x > 'Warning'", "@Level > compares severity; compare it with a level name")]
+    [InlineData("| stats count(*) by (if @Message = 'a' then @Level else 'Error') as x | where x > 'Warning'", "@Level > compares severity; compare it with a level name")]
+    [InlineData("| eval x = if @Message = 'a' then @Level else 'Error' | stats first(x) as l | where 'Warning' < l", "@Level < compares severity; compare it with a level name")]
     [InlineData("| where a = 1 || b = 2", "|| isn't an operator: join conditions with or.")]
     public void Rejects_what_isnt_a_pipeline(string tql, string message)
     {
@@ -208,6 +211,12 @@ public sealed class PipelineTests
         Assert.Contains(
             "The row of b in lookup table long is too large to look up (over 32 KB as sent).",
             Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup long on k = @Service", lookups: row)).Message,
+            StringComparison.Ordinal);
+
+        var heavy = new QueryLookups().AddTooLarge("heavy", ["k", "v"], 5, 2 * 1024 * 1024);
+        Assert.Contains(
+            "Lookup table heavy is too large for a query to look up: 2,048 KB, at most 1,024 KB.",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup heavy on k = @Service", lookups: heavy)).Message,
             StringComparison.Ordinal);
 
         var five = string.Concat(Enumerable.Repeat(" | lookup owners on service = @Service", 5));
@@ -368,6 +377,9 @@ public sealed class PipelineTests
         Assert.Contains("coalesce(CASE tql_c1 WHEN 'Verbose' THEN 0", duck, StringComparison.Ordinal);
         Assert.Contains("CASE json_type(tql_c2, '$') WHEN 'VARCHAR' THEN 'string'", duck, StringComparison.Ordinal);
         Assert.Contains("JSONType(tql_c2) = 'Array', 'array'", SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql, StringComparison.Ordinal);
+
+        // A column that may hold a level (of an if that can give it) compares with = as text, as before stats.
+        TqlParser.ParseAggregate("| eval x = if @Message = 'a' then @Level else 'Error' | stats count(*) by x | where x = 'Error'");
 
         // count(distinct) counts a field called distinct.
         var distinct = TqlParser.ParseAggregate("| eval distinct = @Service | stats count(distinct)");

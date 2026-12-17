@@ -75,6 +75,7 @@ public sealed class ClickHouseDialect : ISqlDialect
     {
         ArgumentNullException.ThrowIfNull(node);
         long length = 0;
+        var rowsCounted = new HashSet<LookupRows>(ReferenceEqualityComparer.Instance);
         var pending = new Stack<TqlNode>();
         pending.Push(node);
         while (pending.TryPop(out var next))
@@ -97,8 +98,9 @@ public sealed class ClickHouseDialect : ISqlDialect
                 ResourceProperty r => Named + Characters(r.Key, TextCharacter),
                 Aggregate { Percentile: not null } or Query.TimeBucket => Named + 26,
 
-                // A lookup's rows: their chunks as sent (counted as they were made), each a parameter.
-                LookupStage { Rows: { } rows } => rows.Length + (rows.Chunks.Count * Named),
+                // A lookup's rows: their chunks as sent (counted as they were made), each a parameter; once for a table looked up
+                // again by the same column (the same rows, the same parameters).
+                LookupStage { Rows: { } rows } when rowsCounted.Add(rows) => rows.Length + (rows.Chunks.Count * Named),
                 _ => 0,
             };
             foreach (var child in TqlTree.Children(next))

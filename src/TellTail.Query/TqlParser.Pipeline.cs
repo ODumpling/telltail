@@ -419,6 +419,16 @@ public static partial class TqlParser
                 return new(new LookupStage(table, keyColumn, value, columns, null, join, span), null);
             }
 
+            if (found.Rows is null && found.Count <= QueryLookups.MaxRows)
+            {
+                // Described only, too large in bytes (see QueryLookups.MaxTableBytes).
+                throw new TqlException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Lookup table {table} is too large for a query to look up: {(found.Bytes + 1023) / 1024:N0} KB, at most {QueryLookups.MaxTableBytes / 1024:N0} KB."),
+                    tableToken.Span);
+            }
+
             if (found.Rows is null || found.Count > QueryLookups.MaxRows)
             {
                 // Its rows given (read as the table grew, say): more than a query looks up, however many.
@@ -530,13 +540,16 @@ public static partial class TqlParser
                     rows.Unnamed.Add(name);
                 }
 
-                var column = new StatsColumn(i, type, name, nodes[i].Span)
+                // A key of @Level, or its first or last; else one that may hold a level (an if that can give it).
+                var held = nodes[i] switch
                 {
-                    // A key of @Level, or its first or last.
-                    Level = nodes[i] is PropertyGroup { Property: var key } && Resolve(key) is BuiltInProperty { Field: Query.BuiltIn.Level }
-                        || nodes[i] is Aggregate { Function: AggregateFunction.First or AggregateFunction.Last, Argument: Property argument }
-                            && Resolve(argument) is BuiltInProperty { Field: Query.BuiltIn.Level },
+                    PropertyGroup { Property: var key } => key,
+                    ExpressionGroup { Expression: var expression } => expression,
+                    Aggregate { Function: AggregateFunction.First or AggregateFunction.Last, Argument: { } argument } => argument,
+                    _ => null,
                 };
+                var level = held is Property p && Resolve(p) is BuiltInProperty { Field: Query.BuiltIn.Level };
+                var column = new StatsColumn(i, type, name, nodes[i].Span) { Level = level, MayBeLevel = !level && held is not null && ReadsLevel(held) };
                 rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
                 output.Add((name, rows.Fields[name]));
             }

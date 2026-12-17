@@ -118,8 +118,17 @@ public sealed record FieldsStage(IReadOnlyList<ComputedProperty> Fields, IReadOn
 /// </summary>
 public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSpan Span) : Operand(Span)
 {
-    /// <summary>Whether the column is a key of <c>@Level</c>: it orders (<c>&gt;=</c>, ...) by severity, as <c>@Level</c> does.</summary>
+    /// <summary>
+    /// Whether the column is <c>@Level</c> (a key of it, or its <c>first</c> or <c>last</c>): it orders (<c>&gt;=</c>, ...) by
+    /// severity, as <c>@Level</c> does.
+    /// </summary>
     public bool Level { get; init; }
+
+    /// <summary>
+    /// Whether the column may hold a level without being <c>@Level</c> (of an <c>if</c> that can give it): ordering it is
+    /// refused, as ordering such an <c>if</c> is before stats.
+    /// </summary>
+    public bool MayBeLevel { get; init; }
 
     public override string ToString() => Name;
 }

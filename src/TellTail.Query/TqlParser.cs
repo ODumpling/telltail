@@ -2082,16 +2082,16 @@ public static partial class TqlParser
             return comparison;
 
             static string Side(Operand operand) => operand is Literal ? operand.ToString()! : operand.ToColumnText();
-
-            // @Level, or an if that can give it.
-            static bool ReadsLevel(Operand operand) => operand switch
-            {
-                BuiltInProperty { Field: Query.BuiltIn.Level } or StatsColumn { Level: true } => true,
-                ComputedProperty c => ReadsLevel(c.Value),
-                Conditional c => ReadsLevel(c.Then) || ReadsLevel(c.Else),
-                _ => false,
-            };
         }
+
+        // @Level, or an if that can give it (after a piped query's stats, a column of either).
+        private static bool ReadsLevel(Operand operand) => operand switch
+        {
+            BuiltInProperty { Field: Query.BuiltIn.Level } or StatsColumn { Level: true } or StatsColumn { MayBeLevel: true } => true,
+            ComputedProperty c => ReadsLevel(c.Value),
+            Conditional c => ReadsLevel(c.Then) || ReadsLevel(c.Else),
+            _ => false,
+        };
 
         // property in [value, ...] / property not in [...] / property in {{variable}}; the caller has consumed in (or not,
         // with in current). On a variable set to All: an AllVariableCondition, left out of the query (see Leave).
