@@ -188,6 +188,28 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(Rows(equal), Rows(before));
     }
 
+    /// <summary>
+    /// Unsorted, a pipeline's stats rows are in the order of a select of the same groups (Sol r5): keys tied on the first
+    /// aggregate as they are, an attribute's by its JSON text (a string's quote before a number's digits), so a limit
+    /// keeps the rows it keeps there.
+    /// </summary>
+    [Fact]
+    public async Task Stats_rows_are_in_the_order_of_a_select()
+    {
+        foreach (var key in new[] { "Http.Status", "Code" })
+        {
+            var select = await PipelineAsync($"select count(*) group by {key}");
+            var piped = await PipelineAsync($"| stats count(*) by {key}");
+            var selectLimited = await PipelineAsync($"select count(*) group by {key} limit 2");
+            var pipedLimited = await PipelineAsync($"| stats count(*) by {key} | limit 2");
+
+            Assert.Equal(Rows(select), Rows(piped));
+            Assert.Equal(Rows(selectLimited), Rows(pipedLimited));
+        }
+
+        Assert.Equal(["x|1", "200|1", "500|1"], Rows(await PipelineAsync("Http.Status != null | stats count(*) by Http.Status")));
+    }
+
     /// <summary>An aggregate that isn't finite (a sum past a double's range) is null, as the result shows it, also to where.</summary>
     [Fact]
     public async Task Stats_numbers_that_arent_finite_are_null()

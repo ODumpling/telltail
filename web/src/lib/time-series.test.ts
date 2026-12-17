@@ -230,6 +230,16 @@ describe('toTimeSeries edge cases', () => {
     expect(toTimeSeries(result)).toBeNull()
   })
 
+  it('is null when the result has two time columns, which no chart places rows by', () => {
+    // | stats count(*) as n by time(1m) as t | fields t, t as tt, n: tt isn't a group of lines.
+    const result: AggregateQueryResult = {
+      columns: [columns[0], { ...columns[0], name: 'tt' }, columns[2]],
+      rows: [[iso(t0), iso(t0), 4], [iso(t0 + minute), iso(t0 + minute), 1]],
+      truncated: false,
+    }
+    expect(toTimeSeries(result)).toBeNull()
+  })
+
   it('keeps empty neighbour buckets when the range has too many buckets to fill', () => {
     const late = t0 + 20_000 * minute
     const series = toTimeSeries({

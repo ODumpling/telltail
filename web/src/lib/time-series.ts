@@ -29,15 +29,24 @@ export const formatValue = (value: unknown) =>
   value === null || value === undefined ? '(none)' : typeof value === 'string' ? value : JSON.stringify(value)
 
 /**
+ * The result's time column; -1 when it has none, or more than one (a piped query's `fields t, t as tt`), whose rows
+ * neither a chart nor a heatmap can place (Sol r5): the table shows them.
+ */
+export function timeColumn(result: AggregateQueryResult) {
+  const times = result.columns.flatMap((c, i) => (c.type === 'time' ? [i] : []))
+  return times.length === 1 ? times[0] : -1
+}
+
+/**
  * One series per combination of the non-time group keys and number aggregate, over every bucket in the query's range
  * (empty buckets count 0 for count aggregates and are gaps otherwise, or in a `partial` result, whose `having` or
- * `limit` may have dropped them). Null when there's no time column or number
+ * `limit` may have dropped them). Null when there's no time column (or more than one) or number
  * aggregate to plot, the result was truncated (missing rows would read as empty buckets), or two rows share a bucket and
  * group keys (a piped query's `fields` left a key out). Series beyond
  * `maxSeries` are dropped: the smallest totals, or for an `ordered` result (the query has `order by`), the last to appear.
  */
 export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
-  const timeIndex = result.columns.findIndex((c) => c.type === 'time')
+  const timeIndex = timeColumn(result)
   if (timeIndex < 0 || result.rows.length === 0 || result.truncated) return null
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' && i !== timeIndex ? [i] : []))
   // first() and last() can hold text: only number columns plot.

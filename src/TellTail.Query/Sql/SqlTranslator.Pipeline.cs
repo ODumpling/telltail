@@ -56,12 +56,14 @@ public static partial class SqlTranslator
                 sql.AppendJoin(", ", pipeline.Columns.Select((c, i) => $"{Output(c.Value)} AS tql_o{i}")).Append(" FROM (").Append(inner).Append(") AS tql_s");
                 Where(sql, [.. pipeline.RowConditions.Select(c => Condition(c).ToString())]);
 
-                // The default order breaks ties: the time bucket (oldest first), the first aggregate (largest first), the other keys.
+                // The default order breaks ties: the time bucket (oldest first), the first aggregate (largest first), the other keys
+                // as they are, as a select orders them (an attribute's JSON by its text: Sol r5, so | limit 1 gives the row
+                // select ... limit 1 does; sort by a key orders its numbers by value).
                 var time = stats.Keys.Select((k, i) => (k, i)).Where(k => k.k is TimeBucket).Select(k => k.i).ToList();
                 var order = pipeline.Order.SelectMany(SortKey)
                     .Concat(time.Select(i => $"{StatsAlias(i)} ASC"))
                     .Concat(ColumnOrder(StatsAlias(stats.Keys.Count), stats.Aggregates[0].Type, "DESC NULLS LAST"))
-                    .Concat(Enumerable.Range(0, stats.Keys.Count).Except(time).SelectMany(i => ColumnOrder(StatsAlias(i), stats.Keys[i].Type, "ASC NULLS LAST")))
+                    .Concat(Enumerable.Range(0, stats.Keys.Count).Except(time).Select(i => $"{StatsAlias(i)} ASC NULLS LAST"))
                     .ToList();
                 if (order.Count > 0 && (stats.Keys.Count > 0 || pipeline.Order.Count > 0))
                 {

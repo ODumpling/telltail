@@ -133,6 +133,12 @@ describe('toHeatmap', () => {
     expect(toHeatmap({ ...latency, rows: [[t, 0, 3], [t, 0, null]] })).toBeNull()
   })
 
+  it('is null for two time columns (fields t, t as tt): the second is no bucket of values', () => {
+    const t = '2026-12-03T10:00:00+00:00'
+    const columns = [latency.columns[0], { ...latency.columns[0], name: 'tt' }, latency.columns[2]]
+    expect(toHeatmap({ columns, rows: [[t, t, 10]], truncated: false })).toBeNull()
+  })
+
   it('sorts text buckets by name, with none last', () => {
     const levels: AggregateQueryResult = {
       columns: [

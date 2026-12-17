@@ -1,5 +1,5 @@
 import { columnText, type AggregateQueryResult, type PanelOptions, type PanelThreshold, type PanelVisualization } from '@/lib/api'
-import { bucketTimes, formatValue, groupValues } from '@/lib/time-series'
+import { bucketTimes, formatValue, groupValues, timeColumn } from '@/lib/time-series'
 import { isRawJson } from '@/lib/json'
 
 /** Each visualization's name in the UI. */
@@ -148,7 +148,7 @@ export const maxHeatmapCells = 20_000
  * {@link maxHeatmapCells}.
  */
 export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' | null {
-  const timeIndex = result.columns.findIndex((c) => c.type === 'time')
+  const timeIndex = timeColumn(result)
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' && i !== timeIndex ? [i] : []))
   const aggregate = numberAggregate(result)
   if (timeIndex < 0 || groups.length !== 1 || aggregate < 0 || result.truncated || result.rows.length === 0) return null

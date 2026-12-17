@@ -478,6 +478,8 @@ function fallbackNote(visualization: PanelVisualization, result: AggregateQueryR
   if (result.rows.length === 0) return 'No groups matched.'
   if (numberAggregate(result) < 0) return 'No number aggregate to show; showing a table.'
   const hasTime = result.columns.some((c) => c.type === 'time')
+  if ((visualization === 'chart' || visualization === 'heatmap') && result.columns.filter((c) => c.type === 'time').length > 1)
+    return 'More than one time(…) column to place rows by; showing a table.'
   switch (visualization) {
     case 'chart':
       return 'Group by time(…) to chart this; showing a table.'
