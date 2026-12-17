@@ -1054,7 +1054,8 @@ public sealed record Aggregate(AggregateFunction Function, Operand? Argument, do
         _ => $"{Function.ToString().ToLowerInvariant()}({Argument!.ToColumnText()})",
     };
 
-    // count(distinct + 1) would read as count(distinct ...): quote an attribute called distinct that starts an expression.
+    // count(distinct + 1) would read as count(distinct ...): quote an attribute, or a piped query's field (Neon r4), called
+    // distinct that starts an expression.
     private static string CountArgument(Operand argument)
     {
         var text = argument.ToColumnText();
@@ -1064,8 +1065,15 @@ public sealed record Aggregate(AggregateFunction Function, Operand? Argument, do
             first = arithmetic.Left;
         }
 
+        var key = first switch
+        {
+            AttributeProperty { Path: [var name] } => name,
+            ComputedProperty { Local: { } name } => name,
+            _ => null,
+        };
+
         // (distinct + 1) * 2 starts with a parenthesis, where distinct is a name already.
-        return first != argument && first is AttributeProperty { Path: [var key] } && key.Equals("distinct", StringComparison.OrdinalIgnoreCase)
+        return first != argument && key is not null && key.Equals("distinct", StringComparison.OrdinalIgnoreCase)
             && text.StartsWith(key, StringComparison.Ordinal)
             ? "`" + key + "`" + text[key.Length..]
             : text;

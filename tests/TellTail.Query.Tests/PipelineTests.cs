@@ -32,6 +32,7 @@ public sealed class PipelineTests
     [InlineData("| eval a = Http | eval b = a | eval t = typeof(b)", "| eval a = Http | eval b = a | eval t = typeof(b)")]
     [InlineData("| stats count(*) by Tags | eval t = typeof(Tags)", "| stats count(*) by Tags | eval t = typeof(Tags)")]
     [InlineData("| eval distinct = @Service | stats count(distinct), count(distinct distinct)", "| eval distinct = @Service | stats count(distinct), count(distinct distinct)")]
+    [InlineData("| eval distinct = Elapsed | stats count(`distinct` - Elapsed), count(`distinct` + 1)", "| eval distinct = Elapsed | stats count(`distinct` - Elapsed), count(`distinct` + 1)")]
     [InlineData("| stats count(*) by @Level as l | where l >= 'warning' and 'Error' > l", "| stats count(*) by @Level as l | where ((l >= 'Warning') and (l < 'Error'))")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
