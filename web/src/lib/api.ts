@@ -518,11 +518,18 @@ export type Drilldown = {
 }
 
 /**
- * Same rule as the server: `select` followed by a name other than `like`/`ci_contains`/`matches`/`search`/`in`/`not` (so `select = 1`
- * and `select like 'x'` stay filters on an attribute called select).
+ * Same rule as the server (`TqlParser.IsPipeline`): a piped query (`filter | stage | ...`) has a `|` outside strings and
+ * quoted names (a quote that isn't closed runs to the end).
+ */
+export const isPipelineQuery = (text: string) => text.replace(/'(?:[^']|'')*(?:'|$)|"(?:[^"]|"")*(?:"|$)|`(?:[^`]|``)*(?:`|$)/g, ' ').includes('|')
+
+/**
+ * Whether the query returns a table (runs with `POST /api/query`), as the server decides: a piped query, or `select`
+ * followed by a name other than `like`/`ci_contains`/`matches`/`search`/`in`/`not` (so `select = 1` and
+ * `select like 'x'` stay filters on an attribute called select).
  */
 export const isAggregateQuery = (text: string) =>
-  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches|search|in|not)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
+  isPipelineQuery(text) || /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches|search|in|not)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
 
 /** Same rule as the server: `metric`, a function name and `(` (so `metric = 1` stays a filter on an attribute called metric). */
 export const isMetricQuery = (text: string) => /^\s*metric\s+[\p{L}_][\p{L}\p{N}_]*\s*\(/iu.test(text)
@@ -539,15 +546,29 @@ export type AggregateQueryResult = AggregateResult & { from?: string; to?: strin
 /** The query without its strings and quoted names (a quote inside one is doubled, as the server's lexer reads them). */
 export const unquoted = (query: string) => query.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, ' ')
 
-/** Whether an aggregate query has `order by` (outside strings and quoted names). */
-export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
+/** A piped query's stages, by their keywords (lower case), in order. */
+const stagesOf = (query: string) => unquoted(query).split('|').slice(1).map((stage) => /^\s*([\p{L}_]+)/u.exec(stage)?.[1].toLowerCase())
+
+/** Whether an aggregate query has `order by` (outside strings and quoted names), or a piped one a `sort` stage. */
+export const hasOrderBy = (query: string) =>
+  isPipelineQuery(query) ? stagesOf(query).includes('sort') : /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
 
 /**
- * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), which drop groups. `having`
- * is the clause unless what follows makes it an attribute's name (an operator, a comma, `and`, `in`, `asc`, ... or the
- * end); a false positive only shows empty chart buckets as gaps. `limit` is the clause when a number follows.
+ * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), or a piped query a `limit`
+ * stage or a `where` after its `stats`, which drop groups. `having` is the clause unless what follows makes it an
+ * attribute's name (an operator, a comma, `and`, `in`, `asc`, ... or the end); a false positive only shows empty chart
+ * buckets as gaps. `limit` is the clause when a number follows.
  */
-export const dropsGroups = (query: string) =>
+export const dropsGroups = (query: string) => (isPipelineQuery(query) ? pipelineDropsRows(query) : selectDropsGroups(query))
+
+/** A piped query's `limit` stage, or `where` after its `stats`, drops rows. */
+function pipelineDropsRows(query: string) {
+  const stages = stagesOf(query)
+  const stats = stages.indexOf('stats')
+  return stages.includes('limit') || (stats >= 0 && stages.slice(stats + 1).includes('where'))
+}
+
+const selectDropsGroups = (query: string) =>
   /(?<![\p{L}\p{N}_.@`])(?:having(?![\p{L}\p{N}_.@`])(?!\s*(?:(?:and|or|asc|desc|in|like|ci_contains|matches|search|not\s+in)(?![\p{L}\p{N}_.])|[=<>!,)+*/%[]|$))|limit\s+\d)/iu.test(
     unquoted(query),
   )

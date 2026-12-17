@@ -114,7 +114,8 @@ public sealed record Drilldown
     /// The drilldown of an event aggregate query as run, or null when its <c>where</c> can't be written out as a filter
     /// (an <c>if</c> kept on a dashboard variable set to All prints with the variable, see <see cref="AllVariableCondition"/>;
     /// a computed field defined with <c>now()</c>, which would be read again): opening a row with other than its
-    /// <c>where</c> would show events it doesn't count.
+    /// <c>where</c> would show events it doesn't count. None for a piped query: its rows aren't always groups of events
+    /// a filter finds.
     /// </summary>
     /// <param name="computed">The computed fields the query was parsed with.</param>
     /// <param name="now">The instant the query ran at (its <c>now()</c>), written into the where and keys in place of <c>now()</c>.</param>
@@ -126,6 +127,11 @@ public sealed record Drilldown
     public static Drilldown? Of(AggregateQuery query, ComputedFields? computed = null, DateTimeOffset? now = null, Predicate? signals = null)
     {
         ArgumentNullException.ThrowIfNull(query);
+        if (query.Pipeline is not null)
+        {
+            return null;
+        }
+
         var signalsInWhere = signals is not null && UsesNow(signals);
         var filter = !signalsInWhere ? query.Where : query.Where is null ? signals : new AndPredicate(signals!, query.Where, query.Where.Span);
         if ((filter is not null && ComputedUsesNow(filter))

@@ -11,7 +11,11 @@ public static class TqlTree
     /// at each use, as the SQL writes the definition out there. A store-independent measure of how much SQL the node becomes:
     /// at most a few hundred bytes per node on any store.
     /// </summary>
-    public static int Size(this TqlNode node)
+    public static int Size(this TqlNode node) => Size(node, recorded: false);
+
+    // Size; recorded: a piped query's field counted from what its definition recorded (ComputedProperty.Nodes, made
+    // with this), not walked again, so a field of fields (b = a + a, c = b + b, ...) takes one walk of what was written.
+    internal static int Size(TqlNode node, bool recorded)
     {
         ArgumentNullException.ThrowIfNull(node);
         var size = 0;
@@ -19,6 +23,12 @@ public static class TqlTree
         pending.Push(node);
         while (pending.TryPop(out var next))
         {
+            if (recorded && next is ComputedProperty { Local: not null } field)
+            {
+                size += 1 + field.Nodes;
+                continue;
+            }
+
             size += next switch
             {
                 // ClickHouse passes each key of a path read as an exact integer to JSONType as an argument of its own.
@@ -105,7 +115,13 @@ public static class TqlTree
         Negation n => [n.Operand],
         Conditional c => [c.Condition, c.Then, c.Else],
         FunctionCall f => f.Arguments,
-        AggregateQuery q => [.. q.Aggregates, .. Optional(q.Where), .. q.GroupBy, .. Optional(q.Having), .. q.OrderBy],
+        AggregateQuery q => [.. q.Aggregates, .. Optional(q.Where), .. q.GroupBy, .. Optional(q.Having), .. q.OrderBy, .. Optional(q.Pipeline)],
+
+        // What runs: the conditions, lookups, the order (the last sort's) and the columns; the stats stage's aggregates and
+        // keys are the query's, and the fields are counted where they are used.
+        Pipeline p => [.. p.Stages.OfType<WhereStage>(), .. p.Lookups, .. p.Order, .. p.Columns.Select(c => c.Value)],
+        WhereStage w => [w.Condition],
+        LookupStage l => [l.Value],
         Aggregate a => Optional(a.Argument),
         AggregateValue v => [v.Aggregate],
         OrderKey k => [k.Key],

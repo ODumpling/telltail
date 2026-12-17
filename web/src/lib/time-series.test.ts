@@ -139,6 +139,11 @@ describe('hasOrderBy', () => {
     ['select count(*) where order = 1 and by = 2', false],
     ["select count(*) where Path = 'C:\\' group by @S order by sum(if @Level = 'Error' then 1 else 0)", true],
     ["select count(*) where m = 'it''s order by' group by a", false],
+    ['| stats count(*) by a | sort count(*) desc', true],
+    ['| stats count(*) by a | SORT a', true],
+    ["| stats count(*) by a | where a = '| sort x'", false],
+    ['| stats count(*) by sort | where sort = 1', false],
+    ['@Level = 1 | stats count(*) group by order by', false],
   ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
 })
 
@@ -167,6 +172,10 @@ describe('dropsGroups', () => {
     ['select count(*) group by a', false],
     ["select count(*) where Path = 'C:\\' group by time(5m) having sum(if @Level = 'Error' then 1 else 0) > 0", true],
     ["select count(*) where m = 'it''s limit 5' group by time(5m)", false],
+    ['| stats count(*) by time(5m) | limit 10', true],
+    ['| stats count(*) by time(5m) | where count(*) > 1', true],
+    ['@Level = 1 | where a = 1 | stats count(*) by time(5m)', false],
+    ["| stats count(*) by time(5m), a | eval b = 'having x limit 5'", false],
   ])('%s', (query, expected) => expect(dropsGroups(query)).toBe(expected))
 })
 

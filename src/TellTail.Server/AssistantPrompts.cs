@@ -36,6 +36,7 @@ public static partial class AssistantPrompts
         # TQL (TellTail query language)
 
         A FILTER is a condition selecting events (or spans on the Traces page). An AGGREGATE QUERY starts with `select`.
+        A PIPED QUERY is a filter followed by stages, each after `|`.
         Keywords and function names are case-insensitive; property names are case-sensitive; built-ins (`@Level`) are not.
 
         ## Built-in properties (start with @)
@@ -75,7 +76,8 @@ public static partial class AssistantPrompts
         ## Arithmetic, if, functions
         + - * / % on numbers (null if a side isn't a number). `if <condition> then <a> else <b>` (branches share one type).
         starts_with(t, p), ends_with(t, s) (conditions); lower(t), upper(t), length(t), substring(t, start[, len]),
-        index_of(t, s), hour_of_day(@Timestamp), day_of_week(@Timestamp) (UTC), typeof(p), extract(t, 'regex'), now().
+        index_of(t, s), hour_of_day(@Timestamp), day_of_week(@Timestamp) (UTC), typeof(p), extract(t, 'regex'), now(),
+        to_number(t) (the number text spells, else null).
 
         ## Combining
         and, or, not, parentheses. Precedence loosest first: or, and, not, comparisons. TQL has no comments.
@@ -88,6 +90,15 @@ public static partial class AssistantPrompts
         having compares aggregates; order by takes a group key or an aggregate; limit 1 to 10000.
         Only events can be aggregated (not spans).
 
+        ## Piped queries (events only)
+        [<filter>] | <stage> | <stage> ... Stages: where <condition>; eval <name> = <value>, ...;
+        parse <text> '<regex>' as <name>, ... (one field per capturing group, as extract() picks it out);
+        lookup <table> on <key column> = <text value> (an uploaded lookup table's other columns become fields);
+        stats <aggregate> [as <name>], ... [by <key> [as <name>], ...] (one per query; keys and aggregates as in select);
+        sort <value> [asc|desc], ...; limit <n>; fields <value> [as <name>], ... (the result's columns).
+        Fields are named in later stages. After stats only its columns can be named (`count(*)` or its as name).
+        stats can't follow sort or limit; where and sort can't follow limit; lookup goes before stats.
+
         ## Examples
         @Level >= 'Warning' and @Service = 'checkout'
         @Exception ci_contains 'timeout' and @Timestamp > now() - 1h
@@ -95,6 +106,7 @@ public static partial class AssistantPrompts
         select count(*) group by time(5m), @Level
         select percentile(Elapsed, 95) where @Service = 'checkout' group by time(1m)
         select count(*) where @Level = 'Error' group by @Service order by count(*) desc limit 10
+        @Level = 'Error' | parse @Message 'took (\d+)ms' as ms | stats avg(to_number(ms)) as avg_ms by @Service | where avg_ms > 100
         Span filters: @Service = 'checkout' and @Duration > 500; @Status = 'Error'
         """;
 
@@ -111,7 +123,8 @@ public static partial class AssistantPrompts
           a time explicitly and differently from the page.
         - For the Traces page (spans), write a filter (never `select`), using span built-ins.
         - For the Events page, write a filter, or a `select` aggregate query when the question asks for counts, rates,
-          percentiles, averages, top lists or charts over time.
+          percentiles, averages, top lists or charts over time; a piped query when it takes several steps (values parsed
+          out of messages, computed fields, conditions on aggregated rows, a lookup table).
         - Reply with ONLY a JSON object: {"query": "<the TQL>", "explanation": "<short explanation>"}. No other text.
         """ + "\n\n" + TqlReference;
 
@@ -154,7 +167,7 @@ public static partial class AssistantPrompts
         (string Query, string Error)? previous)
     {
         var text = new StringBuilder();
-        text.Append("Page: ").AppendLine(spans ? "Traces (write a span filter)" : "Events (write a filter or a select query)");
+        text.Append("Page: ").AppendLine(spans ? "Traces (write a span filter)" : "Events (write a filter, a select query or a piped query)");
         if (properties.Count > 0)
         {
             text.Append("Known properties (most common first): ").AppendLine(string.Join(", ", properties));
@@ -182,7 +195,7 @@ public static partial class AssistantPrompts
 
     /// <summary>The user's turn for a query error.</summary>
     public static string ErrorUser(string query, string error, bool spans) =>
-        $"Page: {(spans ? "Traces (span filter)" : "Events (filter or select query)")}\nQuery: {query}\nError: {error}";
+        $"Page: {(spans ? "Traces (span filter)" : "Events (filter, select or piped query)")}\nQuery: {query}\nError: {error}";
 
     /// <summary>
     /// The query and explanation in a model's answer: a JSON object with <c>query</c> and <c>explanation</c>, possibly

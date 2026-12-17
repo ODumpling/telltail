@@ -66,8 +66,8 @@ public sealed class ClickHouseDialect : ISqlDialect
     /// At least <see cref="UrlLength"/> of the parameters <paramref name="node"/> (a filter or an aggregate query) binds as
     /// translated, without translating it: a walk of its nodes, each counted the most it can bind (a text character 12, a
     /// number 42, a time 56, an id 52, a property path by its keys, a regular expression's prefix 60, a word search's
-    /// terms by their names (their text and pieces are at most the search text again), and 20 for any node
-    /// besides). Cheap where translating
+    /// terms by their names (their text and pieces are at most the search text again), a piped query's lookup by its
+    /// rows as sent, and 20 for any node besides). Cheap where translating
     /// is not (a filter at the term cap: tens of milliseconds and hundreds of MB on ClickHouse), and usually well under
     /// any cap: a translation is then needed only past it.
     /// </summary>
@@ -96,6 +96,9 @@ public sealed class ClickHouseDialect : ISqlDialect
                 ElementProperty e => Path(e.Path),
                 ResourceProperty r => Named + Characters(r.Key, TextCharacter),
                 Aggregate { Percentile: not null } or Query.TimeBucket => Named + 26,
+
+                // A lookup's rows: their chunks as sent (counted as they were made), each a parameter.
+                LookupStage { Rows: { } rows } => rows.Length + (rows.Chunks.Count * Named),
                 _ => 0,
             };
             foreach (var child in TqlTree.Children(next))
@@ -265,10 +268,30 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public SqlFragment Matches(SqlFragment expression, string pattern) => $"match({expression}, {pattern})";
 
-    // extract takes the first capturing group, or the whole match without one (RegexPattern adds no group); it gives ''
-    // when nothing matches, so whether it matches is tested first, on the text read once.
-    public SqlFragment Extract(SqlFragment expression, string pattern, int groups, string name) =>
-        Let(expression, name, text => $"if(match({text}, {pattern}), extract({text}, {pattern}), NULL)");
+    // extract takes the first capturing group, or the whole match without one (RegexPattern adds no group), and
+    // regexpExtract the group of its number; they give '' when nothing matches, so whether it matches is tested first, on
+    // the text read once. The group number is ours, not query text.
+    public SqlFragment Extract(SqlFragment expression, string pattern, int group, string name) =>
+        Let(expression, name, text => group <= 1
+            ? $"if(match({text}, {pattern}), extract({text}, {pattern}), NULL)"
+            : $"if(match({text}, {pattern}), regexpExtract({text}, {pattern}, {group}), NULL)");
+
+    // The pattern is ours (not query text). toFloat64OrNull parses to the nearest double; one past the range is infinite.
+    public SqlFragment ToNumber(SqlFragment expression, string name) => Let(expression, name, text =>
+        NullIfNotFinite($"if(match({text}, '^{ISqlDialect.NumberPattern}$'), toFloat64OrNull({text}), NULL)"));
+
+    public string UuidText(string expression) => $"toString({expression})";
+
+    public string JsonTextValue(string text, SqlType type) => JsonValue(text, ReadText, type);
+
+    // Each chunk read as an array of rows, the arrays joined, one row per element.
+    public string LookupRelation(IReadOnlyList<string> chunks, int columns, string name)
+    {
+        const string Type = "'Array(Array(Nullable(String)))'";
+        var rows = chunks.Count == 0 ? $"JSONExtract('[]', {Type})" : $"arrayConcat({string.Join(", ", chunks.Select(c => $"JSONExtract({c}, {Type})"))})";
+        var select = string.Join(", ", Enumerable.Range(0, columns).Select(i => $"{name}_r[{i + 2}] AS {name}_{i}").Prepend($"{name}_r[1] AS {name}_k"));
+        return $"(SELECT {select} FROM (SELECT arrayJoin({rows}) AS {name}_r)) AS {name}";
+    }
 
     // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
     // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.

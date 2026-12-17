@@ -288,9 +288,8 @@ public sealed record BuiltInProperty(BuiltIn Field, TextSpan Span) : Property(Sp
 /// </summary>
 public sealed record AttributeProperty(IReadOnlyList<string> Path, TextSpan Span) : Property(Span)
 {
-    // A bare if followed by - would start a conditional (if -1 > 0 then ...), so the attribute if is always quoted.
-    public override string ToString() => Path is [var key] && key.Equals("if", StringComparison.OrdinalIgnoreCase)
-        ? "`" + key + "`"
+    public override string ToString() => Path is [var key]
+        ? TqlNames.Name(key)
         : string.Join('.', Path.Select((key, i) => TqlNames.Quote(key, first: i == 0)));
 }
 
@@ -333,7 +332,20 @@ public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span)
     /// <summary>The property the field stands for when its definition is just one (<c>Http.Request.Path</c>); else null.</summary>
     public Property? Alias => Value as Property;
 
-    public override string ToString() => "$" + Name;
+    /// <summary>
+    /// For a field of a piped query (an <c>eval</c>, <c>parse</c> or <c>lookup</c> field, a <c>stats</c> or <c>fields</c>
+    /// column; see <see cref="Pipeline"/>): the text that names it there (<c>kb</c>, <c>count(*)</c>); null for a
+    /// computed field (<c>$name</c>).
+    /// </summary>
+    public string? Local { get; init; }
+
+    // A piped query's field: the nodes and nesting its definition takes as written out (TqlTree.Size, the parser's
+    // Depth), recorded when it was defined, so a field of fields is counted from these, not walked again.
+    internal int Nodes { get; init; }
+
+    internal int Nesting { get; init; }
+
+    public override string ToString() => Local ?? "$" + Name;
 }
 
 /// <summary>How property names are written in TQL.</summary>
@@ -352,6 +364,13 @@ public static class TqlNames
             && !(first && Keywords.Contains(key, StringComparer.OrdinalIgnoreCase));
         return plain ? key : "`" + key.Replace("`", "``", StringComparison.Ordinal) + "`";
     }
+
+    /// <summary>
+    /// A name of one key as TQL (an attribute <c>a</c>, a piped query's field or column): as <see cref="Quote"/>, and
+    /// <c>if</c> quoted too (a bare if followed by - would start a conditional, if -1 > 0 then ...).
+    /// </summary>
+    public static string Name(string key) =>
+        key.Equals("if", StringComparison.OrdinalIgnoreCase) ? "`" + key + "`" : Quote(key);
 }
 
 /// <summary>Built-in event fields, mapped to columns rather than attributes. Names are case-insensitive in queries.</summary>
@@ -553,7 +572,17 @@ public enum TqlFunction
     /// string literal) in the text, its first capturing group, or the whole match when it has none; null when it doesn't
     /// match (or the text has none). A group that didn't take part in the match is empty text.
     /// </summary>
+    /// <remarks>
+    /// A piped query's <c>parse</c> stage gives each field the call with a third argument, the number of the group it
+    /// takes (a <see cref="NumberLiteral"/>, 1 for the first); TQL itself takes two.
+    /// </remarks>
     Extract,
+
+    /// <summary>
+    /// <c>to_number(text)</c>: the number the text writes (digits with an optional <c>-</c>, fraction and exponent, such as
+    /// <c>42</c>, <c>-0.5</c> or <c>1e3</c>, the whole text); null for other text, or a number past a double's range.
+    /// </summary>
+    ToNumber,
 }
 
 public static class TqlFunctionExtensions
@@ -570,6 +599,7 @@ public static class TqlFunctionExtensions
         TqlFunction.DayOfWeek => "day_of_week",
         TqlFunction.TypeOf => "typeof",
         TqlFunction.Extract => "extract",
+        TqlFunction.ToNumber => "to_number",
         _ => throw new ArgumentOutOfRangeException(nameof(function), function, null),
     };
 
@@ -664,6 +694,14 @@ public static class OperandExtensions
         DurationLiteral => ValueTypes.None,
         FunctionCall f => f.Function.Result(),
         UuidLiteral => ValueTypes.Uuid,
+        StatsColumn s => s.Type switch
+        {
+            ColumnType.Number => ValueTypes.Number,
+            ColumnType.String => ValueTypes.String,
+            ColumnType.Time => ValueTypes.Timestamp,
+            _ => ValueTypes.Any,
+        },
+        LookupColumn => ValueTypes.String,
         AttributeProperty or ElementProperty => ValueTypes.Any,
         ResourceProperty => ValueTypes.String,
         BuiltInProperty b => b.Field switch
@@ -689,6 +727,7 @@ public static class OperandExtensions
     public static ColumnType KeyType(this Operand operand) => operand switch
     {
         ComputedProperty c => c.Value.KeyType(),
+        StatsColumn s => s.Type,
         BuiltInProperty { Field: BuiltIn.EventType or BuiltIn.Duration } => ColumnType.Number,
         BuiltInProperty or ResourceProperty => ColumnType.String,
         Property => ColumnType.Json,
@@ -876,6 +915,13 @@ public sealed record DurationLiteral(TimeSpan Value, TextSpan Span) : Literal(Sp
 /// one row per group with one column per group key (in order) then one per aggregate (in order). Without
 /// <c>group by</c> there is exactly one row (none when <c>having</c> rules it out).
 /// </summary>
+/// <remarks>
+/// A piped query (<c>filter | stage | ...</c>, see <see cref="Pipeline"/>) parses to one too: <see cref="Where"/> is its
+/// filter (the text before the first <c>|</c>), <see cref="Aggregates"/> and <see cref="GroupBy"/> its <c>stats</c>
+/// stage's (none without one), <see cref="Limit"/> the fewest rows a <c>limit</c> stage keeps, and
+/// <see cref="Pipeline"/> the stages, which decide the rest (its <see cref="Having"/> and <see cref="OrderBy"/> are
+/// unused).
+/// </remarks>
 public sealed record AggregateQuery(
     IReadOnlyList<Aggregate> Aggregates, Predicate? Where, IReadOnlyList<GroupKey> GroupBy, TextSpan Span) : TqlNode(Span)
 {
@@ -897,15 +943,24 @@ public sealed record AggregateQuery(
     /// <summary>The time bucket key, if the query groups by <c>time(...)</c>.</summary>
     public TimeBucket? TimeBucket => GroupBy.OfType<TimeBucket>().FirstOrDefault();
 
-    /// <summary>The result columns: group keys then aggregates, named by their TQL text.</summary>
-    public IReadOnlyList<ResultColumn> Columns =>
-    [
-        .. GroupBy.Select(g => new ResultColumn(g.ToString()!, g.Type, ColumnKind.Group)),
-        .. Aggregates.Select(a => new ResultColumn(a.ToString(), a.Type, ColumnKind.Aggregate)),
-    ];
+    /// <summary>A piped query's stages; null for a <c>select</c> query.</summary>
+    public Pipeline? Pipeline { get; init; }
 
-    public override string ToString() =>
-        "select " + string.Join(", ", Aggregates)
+    /// <summary>
+    /// The result columns: group keys then aggregates, named by their TQL text; a piped query's
+    /// <see cref="Query.Pipeline.Columns"/>.
+    /// </summary>
+    public IReadOnlyList<ResultColumn> Columns => Pipeline is { } pipeline
+        ? [.. pipeline.Columns.Select(c => new ResultColumn(c.Name, c.Type, c.Kind))]
+        :
+        [
+            .. GroupBy.Select(g => new ResultColumn(g.ToString()!, g.Type, ColumnKind.Group)),
+            .. Aggregates.Select(a => new ResultColumn(a.ToString(), a.Type, ColumnKind.Aggregate)),
+        ];
+
+    public override string ToString() => Pipeline is { } pipeline
+        ? (Where is null ? "" : Where + " ") + "| " + pipeline
+        : "select " + string.Join(", ", Aggregates)
         + (Where is null ? "" : $" where {Where}")
         + (GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", GroupBy))
         + (Having is null ? "" : $" having {Having}")

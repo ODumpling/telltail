@@ -72,6 +72,11 @@ public static partial class SqlTranslator
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, TqlTarget.Events, columns, now ?? DateTimeOffset.UtcNow);
+        if (query.Pipeline is { } pipeline)
+        {
+            return context.Pipeline(query, pipeline, source, conditions, limit);
+        }
+
         context.Query(query);
 
         // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
@@ -161,7 +166,7 @@ public static partial class SqlTranslator
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 
-    private sealed class Context(ISqlDialect dialect, string prefix, TqlTarget target, AttributeColumns? columns, DateTimeOffset now)
+    private sealed partial class Context(ISqlDialect dialect, string prefix, TqlTarget target, AttributeColumns? columns, DateTimeOffset now)
     {
         public List<SqlParameter> Parameters { get; } = [];
 
@@ -340,6 +345,12 @@ public static partial class SqlTranslator
             if (c.Left is NullLiteral || c.Right is NullLiteral)
             {
                 var other = c.Left is NullLiteral ? c.Right : c.Left;
+                if (Unaliased(other) is StatsColumn column)
+                {
+                    // A column of a piped query's stats rows: NULL whatever its type.
+                    return $"({StatsAlias(column)} IS NULL)";
+                }
+
                 var value = other.Types() switch
                 {
                     ValueTypes.Number => Number(other),
@@ -498,6 +509,10 @@ public static partial class SqlTranslator
                 case AggregateValue a when type == SqlType.Number:
                     // A selected aggregate from its column; finite or NULL, as the result holds it.
                     return dialect.NullIfNotFinite(dialect.Double(AggregateAliases.GetValueOrDefault(a.Aggregate.ToString()) ?? Aggregate(a.Aggregate)));
+                case StatsColumn s:
+                    return StatsValue(s, type);
+                case LookupColumn l when type == SqlType.String:
+                    return LookupColumnName(l);
                 case Conditional c when (c.Types() & Flag(type)) != 0:
                     return $"CASE WHEN {Condition(c.Condition)} THEN {Typed(c.Then, type) ?? "NULL"} ELSE {Typed(c.Else, type) ?? "NULL"} END";
 
@@ -561,10 +576,14 @@ public static partial class SqlTranslator
 
                 case TqlFunction.Extract:
                     {
+                        // The group a parse stage's field takes (see TqlFunction.Extract), else the first (or the match).
                         var pattern = ((StringLiteral)arguments[1]).Value;
-                        var groups = TqlRegex.CompileExtract(pattern).Groups;
-                        return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), groups, NextName());
+                        var group = arguments.Count > 2 ? (int)((NumberLiteral)arguments[2]).Value : TqlRegex.CompileExtract(pattern).Groups > 0 ? 1 : 0;
+                        return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), group, NextName());
                     }
+
+                case TqlFunction.ToNumber:
+                    return dialect.ToNumber(Text(arguments[0]), NextName());
                 default:
                     throw new NotSupportedException($"Unsupported function {f.Function}.");
             }

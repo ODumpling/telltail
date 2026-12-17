@@ -190,12 +190,12 @@ public static class EventCommands
 
     public static Command Query(CliHost host, GlobalOptions global)
     {
-        var text = new Argument<string>("query") { Description = "A TQL aggregate query, such as \"select count(*) group by @Level\"" };
+        var text = new Argument<string>("query") { Description = "A TQL aggregate or piped query, such as \"select count(*) group by @Level\" or \"@Level = 'Error' | stats count(*) by @Service\"" };
         var limit = new Option<int?>("--limit", "-n") { Description = "Most rows (default: the query's limit, else the server's)" };
         var signals = SignalsOption();
         var output = CliApp.OutputOption("table", "json", "csv");
         var range = new TimeRangeOptions();
-        var command = new Command("query", "Run an aggregate query (select ... group by ...) and show the rows.") { text, limit, signals, output };
+        var command = new Command("query", "Run an aggregate query (select ... group by ...) or piped query (filter | stats ...) and show the rows.") { text, limit, signals, output };
         range.AddTo(command);
         return command.WithAction(async (parse, cancellationToken) =>
         {

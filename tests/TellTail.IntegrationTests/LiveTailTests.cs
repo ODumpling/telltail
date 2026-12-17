@@ -143,7 +143,8 @@ public sealed class LiveTailTests
     [Theory]
     [InlineData("@Level = ", "Invalid filter: ")]
     [InlineData("@Nope = 1", "Invalid filter: Unknown built-in property @Nope")]
-    [InlineData("select count(*) group by time(1m)", "not a select query")]
+    [InlineData("select count(*) group by time(1m)", "not a select or piped query")]
+    [InlineData("@Level = 'Error' | stats count(*)", "not a select or piped query")]
     public async Task Invalid_filter_fails_the_tail_before_it_subscribes(string filter, string message)
     {
         await using var factory = new TellTailFactory();

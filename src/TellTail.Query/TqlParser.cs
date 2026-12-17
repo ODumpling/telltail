@@ -59,17 +59,28 @@ public static partial class TqlParser
     public static Predicate Parse(string text, TqlTarget target = TqlTarget.Events, ComputedFields? computed = null) =>
         new Parser(CheckLength(text), target, computed).ParseFilter();
 
-    /// <summary>Parses an aggregate query: <c>select ... [where ...] [group by ...] [having ...] [order by ...] [limit n]</c>.</summary>
+    /// <summary>
+    /// Parses an aggregate query: <c>select ... [where ...] [group by ...] [having ...] [order by ...] [limit n]</c>, or a
+    /// piped query (<c>[filter] | stage | ...</c>, see <see cref="Pipeline"/> and <see cref="IsPipeline"/>).
+    /// </summary>
     /// <param name="computed">The computed fields the query can name (<c>$name</c>); null where none can be used.</param>
     /// <param name="variables">
     /// The dashboard variables the query can name (<c>{{name}}</c>), bound to their values here; null where none can be
     /// used (a <c>{{name}}</c> is then an error).
     /// </param>
+    /// <param name="lookups">
+    /// The lookup tables a piped query's <c>lookup</c> stages can name, with their rows; null to check the query without
+    /// them (each <c>lookup</c> stage then adds no fields, and the query can't run).
+    /// </param>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static AggregateQuery ParseAggregate(string text, ComputedFields? computed = null, QueryVariables? variables = null)
+    public static AggregateQuery ParseAggregate(
+        string text, ComputedFields? computed = null, QueryVariables? variables = null, QueryLookups? lookups = null)
     {
         CheckLength(text);
-        return Folding(fold => new Parser(text, TqlTarget.Events, computed, variables: variables, fold: fold), parser => parser.ParseSelect());
+        var piped = IsPipeline(text);
+        return Folding(
+            fold => new Parser(text, TqlTarget.Events, computed, variables: variables, fold: fold, lookups: lookups),
+            parser => piped ? parser.ParsePipeline() : parser.ParseSelect());
     }
 
     /// <summary>
@@ -219,10 +230,81 @@ public static partial class TqlParser
     }
 
     /// <summary>
-    /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
-    /// other than <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>search</c>/<c>in</c> (so <c>select = 1</c> is still a filter on an attribute called select).
+    /// Whether the text is an aggregate query rather than a filter: a piped query (<see cref="IsPipeline"/>), or one
+    /// that starts with <c>select</c> followed by a name other than <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>search</c>/<c>in</c>
+    /// (so <c>select = 1</c> is still a filter on an attribute called select). Either parses with <see cref="ParseAggregate"/>.
     /// </summary>
-    public static bool IsAggregate(string text)
+    public static bool IsAggregate(string text) => IsSelectQuery(text) || IsPipeline(text);
+
+    /// <summary>
+    /// Whether the text is a piped query (<c>[filter] | stage | ...</c>): it has a <c>|</c> outside strings and quoted
+    /// names (a quote that isn't closed runs to the end, as the lexer reads it), whatever else it has, so a query with a
+    /// character the lexer can't read is a pipeline whose error says where that is.
+    /// </summary>
+    public static bool IsPipeline(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '|')
+            {
+                return true;
+            }
+
+            if (c is '\'' or '"' or '`')
+            {
+                // To the closing quote: a doubled one is inside.
+                i++;
+                while (i < text.Length && !(text[i] == c && (i + 1 == text.Length || text[i + 1] != c)))
+                {
+                    i += text[i] == c ? 2 : 1;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The lookup tables <paramref name="text"/>'s <c>lookup</c> stages name, in order, without parsing it (those before
+    /// the first unreadable token for a query that doesn't parse).
+    /// </summary>
+    public static IReadOnlyList<string> LookupReferences(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var names = new List<string>();
+        var lexer = new TqlLexer(text);
+        try
+        {
+            Token beforePrevious = default, previous = default;
+            for (var token = lexer.Next(); token.Kind != TokenKind.End; token = lexer.Next())
+            {
+                if (beforePrevious.Kind == TokenKind.Pipe && IsWord(previous, "lookup") && previous.Text[0] != '`' && TableName(token) is { } name)
+                {
+                    names.Add(name);
+                }
+
+                (beforePrevious, previous) = (previous, token);
+            }
+        }
+        catch (TqlException)
+        {
+        }
+
+        return names;
+    }
+
+    // A lookup table's name as a lookup stage writes it: a name (quoted or not) or a string.
+    private static string? TableName(Token token) => token switch
+    {
+        { Kind: TokenKind.String, Text.Length: > 0 } => token.Text,
+        { Kind: TokenKind.Identifier, Elements: null, Path: [var name] } => name,
+        _ => null,
+    };
+
+    // select followed by a name (not an operator): see IsAggregate.
+    private static bool IsSelectQuery(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
         try
@@ -288,8 +370,9 @@ public static partial class TqlParser
     // definition, which can't name one; variables: the dashboard variables {{name}} can name (null: none can be used here).
     // fold: an if whose condition is left out (on a variable set to All) becomes its then value where it can (else it
     // stays, its condition always true); see Folding.
-    private sealed class Parser(
-        string text, TqlTarget target, ComputedFields? computed, bool definition = false, QueryVariables? variables = null, bool fold = true)
+    private sealed partial class Parser(
+        string text, TqlTarget target, ComputedFields? computed, bool definition = false, QueryVariables? variables = null, bool fold = true,
+        QueryLookups? lookups = null)
     {
         // Comparisons on a variable set to All are AllVariableConditions (Leave), with the comparison as it is with a value
         // (Shape): the and and or that hold one are built without it, an if whose condition is one is its then value
@@ -409,9 +492,15 @@ public static partial class TqlParser
                     _current.Span);
             }
 
-            if (IsAggregate(text))
+            var rows = target == TqlTarget.Spans ? "spans" : target == TqlTarget.Metrics ? "data points" : "events";
+            if (IsPipeline(text))
             {
-                throw new TqlException($"select queries return aggregates, not {(target == TqlTarget.Spans ? "spans" : target == TqlTarget.Metrics ? "data points" : "events")}; run them as a query, not a filter.", _current.Span);
+                throw new TqlException($"Piped queries return a table, not {rows}; run them as a query, not a filter.", _current.Span);
+            }
+
+            if (IsSelectQuery(text))
+            {
+                throw new TqlException($"select queries return aggregates, not {rows}; run them as a query, not a filter.", _current.Span);
             }
 
             var filter = RequirePredicate(ParseExpression(0));
@@ -433,7 +522,7 @@ public static partial class TqlParser
             {
                 throw select.Kind == TokenKind.End
                     ? new TqlException("Enter a query, such as select count(*) group by time(5m).", select.Span)
-                    : Unexpected("Aggregate queries start with select, such as select count(*) group by time(5m).", select);
+                    : Unexpected("Aggregate queries start with select, such as select count(*) group by time(5m), or pipe a filter into stages, such as @Level = 'Error' | stats count(*).", select);
             }
 
             var aggregates = new List<Aggregate>();
@@ -1078,36 +1167,47 @@ public static partial class TqlParser
             var token = Advance();
             if (IsWord(token, "time") && _current.Kind == TokenKind.LeftParen)
             {
-                var open = Advance();
-                var duration = Advance();
-                if (duration.Kind != TokenKind.Duration)
-                {
-                    throw new TqlException("time() takes a bucket width such as 30s, 5m, 1h or 1d.", duration.Span);
-                }
-
-                var width = duration.Text switch
-                {
-                    "s" => TimeSpan.FromSeconds(1),
-                    "m" => TimeSpan.FromMinutes(1),
-                    "h" => TimeSpan.FromHours(1),
-                    _ => TimeSpan.FromDays(1),
-                };
-                if (duration.Number * width.Ticks is var ticks && (ticks < MinBucket.Ticks || ticks > MaxBucket.Ticks))
-                {
-                    throw new TqlException("Time buckets are 1s to 366d wide.", duration.Span);
-                }
-
-                if (_current.Kind != TokenKind.RightParen)
-                {
-                    throw _current.Kind == TokenKind.End
-                        ? new TqlException("Missing ')' to close this '('.", open.Span)
-                        : Unexpected("time() takes one bucket width; expected ')'.");
-                }
-
-                var close = Advance();
-                return new TimeBucket(TimeSpan.FromTicks((long)(duration.Number * width.Ticks)), TextSpan.Between(token.Span, close.Span));
+                return ParseTimeBucket(token);
             }
 
+            return ParseGroupKeyValue(token);
+        }
+
+        // time(width); the caller has consumed time and the current token is '('.
+        private TimeBucket ParseTimeBucket(Token token)
+        {
+            var open = Advance();
+            var duration = Advance();
+            if (duration.Kind != TokenKind.Duration)
+            {
+                throw new TqlException("time() takes a bucket width such as 30s, 5m, 1h or 1d.", duration.Span);
+            }
+
+            var width = duration.Text switch
+            {
+                "s" => TimeSpan.FromSeconds(1),
+                "m" => TimeSpan.FromMinutes(1),
+                "h" => TimeSpan.FromHours(1),
+                _ => TimeSpan.FromDays(1),
+            };
+            if (duration.Number * width.Ticks is var ticks && (ticks < MinBucket.Ticks || ticks > MaxBucket.Ticks))
+            {
+                throw new TqlException("Time buckets are 1s to 366d wide.", duration.Span);
+            }
+
+            if (_current.Kind != TokenKind.RightParen)
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Missing ')' to close this '('.", open.Span)
+                    : Unexpected("time() takes one bucket width; expected ')'.");
+            }
+
+            var close = Advance();
+            return new TimeBucket(TimeSpan.FromTicks((long)(duration.Number * width.Ticks)), TextSpan.Between(token.Span, close.Span));
+        }
+
+        private GroupKey ParseGroupKeyValue(Token token)
+        {
             if (!StartsValue(token))
             {
                 throw token.Kind == TokenKind.End
@@ -1138,13 +1238,17 @@ public static partial class TqlParser
             return new PropertyGroup(property, property.Span);
         }
 
-        private Property? PropertyOf(Token token) => token.Kind switch
+        private Property? PropertyOf(Token token)
         {
-            TokenKind.Identifier => Attribute(token),
-            TokenKind.BuiltIn => BuiltIn(token),
-            TokenKind.Computed => Computed(token),
-            _ => null,
-        };
+            var property = token.Kind switch
+            {
+                TokenKind.Identifier => Attribute(token),
+                TokenKind.BuiltIn => BuiltIn(token),
+                TokenKind.Computed => Computed(token),
+                _ => null,
+            };
+            return property is null || _scope is null ? property : Scoped(property);
+        }
 
         // An attribute, or with [?] or [*], an element of one: Orders[?].Items[*].Qty is key Qty of every element of the
         // Items of any element of Orders.
@@ -1398,7 +1502,14 @@ public static partial class TqlParser
                     var result = ParseConditional(token);
                     _depth--;
                     return result;
-                // A quoted name is always a property.
+                // A quoted name is always a property. After a piped query's stats, an aggregate or time bucket is its column.
+                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`' && _scope is { Events: { } events }
+                    && (AggregateName(token.Text) is not null || IsWord(token, "time")):
+                    return StatsColumnOf(token, events);
+                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`' && _scope is not null && AggregateName(token.Text) is not null:
+                    throw new TqlException(
+                        $"{token.Text.ToLowerInvariant()}() is an aggregate: it goes in a stats stage, such as | stats {token.Text.ToLowerInvariant()}(...) by @Service.",
+                        token.Span);
                 case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`' && _clause is not null && AggregateName(token.Text) is not null:
                     {
                         var aggregate = ParseAggregateCall(token);
@@ -1535,6 +1646,7 @@ public static partial class TqlParser
                 "day_of_week" => BindFunction(TqlFunction.DayOfWeek, arguments, span),
                 "typeof" => BindFunction(TqlFunction.TypeOf, arguments, span),
                 "extract" => BindExtract(arguments, span),
+                "to_number" => BindFunction(TqlFunction.ToNumber, arguments, span),
                 _ => throw new TqlException(
                     $"Unknown function {name.Text}(); use one of {string.Join(", ", FunctionNames.Select(n => n + "()"))}.", name.Span),
             };
@@ -1618,6 +1730,7 @@ public static partial class TqlParser
                 TqlFunction.IndexOf => (2, 2, "index_of(Path, '/')"),
                 TqlFunction.HourOfDay or TqlFunction.DayOfWeek => (1, 1, $"{function.Name()}(@Timestamp)"),
                 TqlFunction.TypeOf => (1, 1, "typeof(Elapsed)"),
+                TqlFunction.ToNumber => (1, 1, "to_number(Status)"),
                 _ => (1, 1, $"{function.Name()}(@Message)"),
             };
             if (arguments.Count < min || arguments.Count > max)
@@ -1870,6 +1983,7 @@ public static partial class TqlParser
             OrPredicate o => Math.Max(Depth(o.Left), Depth(o.Right)),
             NotPredicate n => Depth(n.Operand),
             ValueComparison v => Math.Max(Depth(v.Left), Depth(v.Right)),
+            ComputedProperty { Local: not null } c => c.Nesting,
             ComputedProperty c => Depth(c.Value),
 
             // As with a value (an if in the comparison left out still nests).
@@ -2578,6 +2692,9 @@ public static partial class TqlParser
             // In having or order by, a property on its own: it's one of events.
             // (RequireAggregates always throws for a property; the cast only satisfies the type.)
             Property when _clause is not null => RequireAggregates(node, _clause) as Predicate ?? throw new InvalidOperationException(),
+            StringLiteral text when _scope is { Events: not null } => throw new TqlException(
+                "A string on its own searches event messages, and after stats the rows are groups; compare a column, such as count(*) > 10.",
+                text.Span),
             StringLiteral text => new TextMatch(
                 new BuiltInProperty(target != TqlTarget.Events ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
                 TextMatchOperator.CiContains, text, text.Span),

@@ -121,13 +121,13 @@ public interface ISqlDialect
 
     /// <summary>
     /// SQL expression: what the RE2 regular expression bound at <paramref name="pattern"/> (a <see cref="RegexPattern"/>
-    /// value of a TQL pattern with <paramref name="groups"/> capturing groups) extracts from text
-    /// <paramref name="expression"/>: of its first match, the TQL pattern's first capturing group (empty text when that
-    /// group didn't take part), or the whole match when it has none; NULL when it doesn't match or the text is NULL.
-    /// It must read <paramref name="expression"/> once (see <see cref="NullIfZero"/>); names it binds start with
-    /// <paramref name="name"/>, which no other call around it uses.
+    /// value of a TQL pattern) extracts from text
+    /// <paramref name="expression"/>: of its first match, the TQL pattern's capturing group <paramref name="group"/> (1
+    /// for the first; empty text when that group didn't take part), or the whole match when it has none (0); NULL when it
+    /// doesn't match or the text is NULL. It must read <paramref name="expression"/> once (see <see cref="NullIfZero"/>);
+    /// names it binds start with <paramref name="name"/>, which no other call around it uses.
     /// </summary>
-    SqlFragment Extract(SqlFragment expression, string pattern, int groups, string name);
+    SqlFragment Extract(SqlFragment expression, string pattern, int group, string name);
 
     /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as canonical JSON text,
@@ -344,4 +344,34 @@ public interface ISqlDialect
     /// reads the element as in <see cref="AnyElement"/>.
     /// </summary>
     SqlFragment EveryElement(string column, string path, string element, SqlFragment condition);
+
+    /// <summary>
+    /// SQL expression: text <paramref name="expression"/> as a number (a double) when the whole of it writes one: digits,
+    /// with an optional leading <c>-</c>, <c>.</c> and digits, and exponent (<c>e</c> or <c>E</c>, an optional sign,
+    /// digits), parsed to the nearest double; NULL for other text, NULL text, or a number past a double's range. It must
+    /// read <paramref name="expression"/> once; names it binds start with <paramref name="name"/>, which no other call
+    /// around it uses.
+    /// </summary>
+    SqlFragment ToNumber(SqlFragment expression, string name);
+
+    /// <summary>What <see cref="ToNumber"/> reads as a number (a regular expression for the whole text, with no backslash).</summary>
+    const string NumberPattern = "-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?";
+
+    /// <summary>SQL expression: the UUID <paramref name="expression"/>'s canonical text (lower-case, with hyphens).</summary>
+    string UuidText(string expression);
+
+    /// <summary>
+    /// SQL expression: the value of JSON text <paramref name="text"/> (as <see cref="JsonText"/> writes one) as
+    /// <paramref name="type"/>, as <see cref="JsonValue"/> reads a value of an attribute: NULL when it is of another type
+    /// or the text is NULL.
+    /// </summary>
+    string JsonTextValue(string text, SqlType type);
+
+    /// <summary>
+    /// SQL relation (a parenthesized subquery, aliased <paramref name="name"/>): a lookup table's rows, bound as text
+    /// parameters <paramref name="chunks"/>, each a JSON array of rows (an array of <paramref name="columns"/> + 1 strings
+    /// or nulls, the key first). Its columns are <paramref name="name"/><c>_k</c> (the key) and <paramref name="name"/><c>_0</c>
+    /// to <c>_(columns - 1)</c>, all text (NULL for a JSON null); no rows without chunks.
+    /// </summary>
+    string LookupRelation(IReadOnlyList<string> chunks, int columns, string name);
 }

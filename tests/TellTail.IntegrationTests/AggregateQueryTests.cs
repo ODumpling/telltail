@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data.Users;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
@@ -55,6 +56,40 @@ public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<
         Assert.Equal("[[0]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
 
+    [Fact]
+    public async Task Events_api_rejects_a_piped_query_as_filter()
+    {
+        var response = await server.CreateAuthenticatedClient().GetAsync("/api/events?filter=" + Uri.EscapeDataString("@Level = 'Error' | stats count(*)"), Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("Piped queries return a table, not events", await response.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A piped query's lookup reads the table's rows for any query user (the lookup table API is the admins'); a table
+    /// with more rows than a query can look up is refused before it is read.
+    /// </summary>
+    [Fact]
+    public async Task A_viewer_can_look_up_a_table_in_a_piped_query()
+    {
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PutAsync("/api/lookup-tables/query-owners", new StringContent("service,team\napi,core\n", System.Text.Encoding.UTF8, "text/csv"), Ct)).EnsureSuccessStatusCode();
+        var rows = string.Concat(Enumerable.Range(0, 10_001).Select(i => $"k{i},v\n"));
+        (await admin.PutAsync("/api/lookup-tables/query-huge", new StringContent("key,value\n" + rows, System.Text.Encoding.UTF8, "text/csv"), Ct)).EnsureSuccessStatusCode();
+        var viewer = server.CreateAuthenticatedClient(Role.Viewer);
+
+        var ok = await viewer.PostAsJsonAsync("/api/query", new { query = "| lookup `query-owners` on service = @Service | stats count(*) by team" }, Ct);
+        var huge = await viewer.PostAsJsonAsync("/api/query", new { query = "| lookup `query-huge` on key = @Service" }, Ct);
+        var tables = await viewer.GetAsync("/api/lookup-tables", Ct);
+
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        Assert.Equal(
+            """[{"name":"team","type":"string","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}]""",
+            (await ok.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("columns").GetRawText());
+        Assert.Equal(HttpStatusCode.BadRequest, huge.StatusCode);
+        Assert.Contains("has 10,001 rows; a query can look up a table of at most 10,000", await huge.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Forbidden, tables.StatusCode);
+    }
 }
 
 /// <summary>Aggregates only read the segments that overlap the time range.</summary>

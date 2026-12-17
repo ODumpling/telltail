@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Data.LookupTables;
 using TellTail.Data.Signals;
 using TellTail.Query;
 
@@ -39,7 +40,7 @@ public static class QueryEndpoints
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, CancellationToken cancellationToken)
+        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, CancellationToken cancellationToken)
     {
         QueryVariables? variables = null;
         if (request.Variables is { } given)
@@ -59,9 +60,10 @@ public static class QueryEndpoints
 
         AggregateQuery query;
         var computed = await signals.ComputedFieldsAsync(cancellationToken);
+        var lookups = await LookupsAsync(request.Query ?? "", lookupTables, lookupCache, cancellationToken);
         try
         {
-            query = TqlParser.ParseAggregate(request.Query ?? "", computed, variables);
+            query = TqlParser.ParseAggregate(request.Query ?? "", computed, variables, lookups);
         }
         catch (TqlException ex)
         {
@@ -127,6 +129,33 @@ public static class QueryEndpoints
             cancellationToken);
         var drilldown = Drilldown.Of(query, computed, now, signalFilter);
         return TypedResults.Ok(result with { Query = resolved, Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to } });
+    }
+
+    // The lookup tables a piped query's lookup stages name (the first few; more is the parser's error), with their rows:
+    // a table with more rows than a query can look up is only described, so the parser says so without it being read.
+    // Every query user can look up any table's rows this way (the API to list and read them is the admins').
+    private static async Task<QueryLookups> LookupsAsync(
+        string text, LookupTableService tables, LookupTableCache cache, CancellationToken cancellationToken)
+    {
+        var lookups = new QueryLookups();
+        foreach (var name in TqlParser.LookupReferences(text).Distinct(StringComparer.Ordinal).Take(QueryLookups.MaxLookups + 1))
+        {
+            if (await tables.FindInfoAsync(name, cancellationToken) is not { } info)
+            {
+                continue;
+            }
+
+            if (info.Rows > QueryLookups.MaxRows)
+            {
+                lookups.AddTooLarge(name, info.Columns, info.Rows);
+            }
+            else if (await cache.GetOrReadAsync(name, cancellationToken) is { } data)
+            {
+                lookups.Add(name, data.Columns, data.FirstRows(QueryLookups.MaxRows + 1));
+            }
+        }
+
+        return lookups;
     }
 
     // The end of the range a query runs over: the one given; else, with openEnd, none (events stamped after now count

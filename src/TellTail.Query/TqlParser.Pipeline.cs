@@ -1,0 +1,667 @@
+using System.Globalization;
+
+namespace TellTail.Query;
+
+public static partial class TqlParser
+{
+    /// <summary>
+    /// Most nodes a piped query takes as it runs (<see cref="TqlTree.Size"/>: each field counted at each use, as its
+    /// definition is written out there).
+    /// </summary>
+    public const int MaxPipelineSize = 10_000;
+
+    /// <summary>Most columns a piped query's result has.</summary>
+    public const int MaxColumns = 64;
+
+    /// <summary>The stages of a piped query, as written after <c>|</c>.</summary>
+    public static readonly IReadOnlyList<string> PipeStages = ["where", "eval", "parse", "lookup", "stats", "sort", "limit", "fields"];
+
+    private const string StageHint = "Start each stage with where, eval, parse, lookup, stats, sort, limit or fields, such as | stats count(*) by @Service.";
+
+    private sealed partial class Parser
+    {
+        // While a piped query's stages are parsed: the fields its names can name.
+        private PipeScope? _scope;
+
+        // The characters the query's lookups bind (see QueryLookups.MaxLength).
+        private long _lookupLength;
+
+        // The fields in scope, by the text that names each (ComputedProperty.Local). Before stats, a field shadows the
+        // attribute of its name (a name of one key); after it (Events: the scope stats read), the rows are its groups,
+        // and only its columns (and fields made of them) can be named.
+        private sealed class PipeScope(PipeScope? events)
+        {
+            public Dictionary<string, ComputedProperty> Fields { get; } = new(StringComparer.Ordinal);
+
+            public PipeScope? Events { get; } = events;
+        }
+
+        // A property named in a piped query: the field of its name, if any; after stats, only a column.
+        private Property Scoped(Property property)
+        {
+            var text = property.ToString()!;
+            if (_scope!.Events is null)
+            {
+                return property is AttributeProperty { Path.Count: 1 } && _scope.Fields.TryGetValue(text, out var field)
+                    ? field with { Span = property.Span }
+                    : property;
+            }
+
+            return _scope.Fields.TryGetValue(text, out var column) ? column with { Span = property.Span } : throw NotAColumn(text, property.Span);
+        }
+
+        private TqlException NotAColumn(string text, TextSpan span) => new(
+            $"{text} isn't a column of the rows stats gives; name one of {string.Join(", ", _scope!.Fields.Keys)}.",
+            span);
+
+        // After stats: an aggregate or time bucket (read as the stats stage reads it) as the column stats gave it.
+        private ComputedProperty StatsColumnOf(Token token, PipeScope events)
+        {
+            var rows = _scope;
+            TqlNode node;
+            _scope = events;
+            try
+            {
+                node = IsWord(token, "time") ? ParseTimeBucket(token) : ParseAggregateCall(token);
+            }
+            finally
+            {
+                _scope = rows;
+            }
+
+            var text = node.ToString()!;
+            return rows!.Fields.TryGetValue(text, out var column) ? column with { Span = node.Span } : throw NotAColumn(text, node.Span);
+        }
+
+        public AggregateQuery ParsePipeline()
+        {
+            Advance();
+            var first = _current;
+            Predicate? filter = null;
+            if (_current.Kind != TokenKind.Pipe)
+            {
+                if (IsSelectQuery(text))
+                {
+                    throw new TqlException(
+                        "select queries can't be piped; write the aggregates as a stats stage, such as @Level = 'Error' | stats count(*) by @Service.",
+                        _current.Span);
+                }
+
+                filter = Kept(RequirePredicate(ParseExpression(0)));
+                if (_current.Kind != TokenKind.Pipe)
+                {
+                    throw _current.Kind == TokenKind.RightParen
+                        ? new TqlException("Unmatched ')'.", _current.Span)
+                        : Unexpected("Join conditions with and/or, or start a stage with |.");
+                }
+            }
+
+            var pipeline = new PipelineState();
+            _scope = new PipeScope(null);
+            while (_current.Kind == TokenKind.Pipe)
+            {
+                var bar = Advance();
+                var keyword = Advance();
+                var stage = keyword.Kind == TokenKind.Identifier && keyword.Text[0] != '`' ? keyword.Text.ToLowerInvariant() : null;
+                var parsed = stage switch
+                {
+                    "where" => ParseWhereStage(keyword, pipeline),
+                    "eval" => ParseEvalStage(keyword, pipeline),
+                    "parse" => ParseParseStage(keyword, pipeline),
+                    "lookup" => ParseLookupStage(keyword, pipeline),
+                    "stats" => ParseStatsStage(keyword, pipeline),
+                    "sort" => ParseSortStage(keyword, pipeline),
+                    "limit" => ParseLimitStage(keyword, pipeline),
+                    "fields" => ParseFieldsStage(keyword, pipeline),
+                    _ => throw (keyword.Kind == TokenKind.End
+                        ? new TqlException($"Query ends too early; expected a stage after |. {StageHint}", TextSpan.Between(bar.Span, keyword.Span))
+                        : Unexpected(StageHint, keyword)),
+                };
+
+                if (_current.Kind is not (TokenKind.Pipe or TokenKind.End))
+                {
+                    throw _current.Kind == TokenKind.RightParen
+                        ? new TqlException("Unmatched ')'.", _current.Span)
+                        : Unexpected($"Expected {(parsed.Next is { } next ? next + ", " : "")}| and the next stage, or the end of the query.");
+                }
+
+                if (parsed.Stage is { } added)
+                {
+                    pipeline.Stages.Add(added);
+                }
+            }
+
+            if (_current.Kind != TokenKind.End)
+            {
+                throw Unexpected("Expected | and the next stage, or the end of the query.");
+            }
+
+            var span = TextSpan.Between(first.Span, _previous.Span);
+            var columns = pipeline.Output.Select(o => Column(o.Name, o.Value, pipeline)).ToList();
+            var query = new AggregateQuery(pipeline.Aggregates, filter, pipeline.Keys, span)
+            {
+                Limit = pipeline.Limit,
+                LimitSpan = pipeline.LimitSpan,
+                Pipeline = new Pipeline(pipeline.Stages, columns, span),
+            };
+
+            if (TqlTree.Size(query, recorded: true) is var size && size > MaxPipelineSize)
+            {
+                throw new TqlException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"This piped query is too large as it runs: {size:N0} terms, at most {MaxPipelineSize:N0} (a field counts its definition each time it is used). Use fields fewer times, or define them more simply."),
+                    span);
+            }
+
+            return query;
+        }
+
+        // What the stages so far have made: the stages, the result's columns (by name, in order), the stats stage's
+        // aggregates and keys, and what a later stage may follow.
+        private sealed class PipelineState
+        {
+            public List<PipeStage> Stages { get; } = [];
+
+            // Events show their time, level and message, then the fields given them.
+            public List<(string Name, Operand Value)> Output { get; set; } =
+            [
+                ("@Timestamp", new BuiltInProperty(Query.BuiltIn.Timestamp, default)),
+                ("@Level", new BuiltInProperty(Query.BuiltIn.Level, default)),
+                ("@Message", new BuiltInProperty(Query.BuiltIn.Message, default)),
+            ];
+
+            public List<Aggregate> Aggregates { get; } = [];
+
+            public List<GroupKey> Keys { get; } = [];
+
+            public bool Stats { get; set; }
+
+            public bool Sorted { get; set; }
+
+            public int? Limit { get; set; }
+
+            public TextSpan? LimitSpan { get; set; }
+
+            public int Lookups { get; set; }
+
+            // Sets the column of the name (in its place), or adds it.
+            public void Set(string name, Operand value)
+            {
+                var at = Output.FindIndex(o => o.Name == name);
+                if (at >= 0)
+                {
+                    Output[at] = (name, value);
+                }
+                else
+                {
+                    Output.Add((name, value));
+                }
+            }
+        }
+
+        // A stage as parsed (null when it does nothing: a where left out on a variable set to All), and what may follow
+        // it but the next stage (for the error when something else does).
+        private readonly record struct Parsed(PipeStage? Stage, string? Next);
+
+        private Parsed ParseWhereStage(Token keyword, PipelineState pipeline)
+        {
+            if (pipeline.Limit is not null)
+            {
+                throw new TqlException("where can't follow limit: put it before limit, which keeps the first rows of those it leaves.", keyword.Span);
+            }
+
+            if (_current.Kind is TokenKind.End or TokenKind.Pipe)
+            {
+                throw new TqlException("Expected a condition after where, such as where Elapsed > 500.", keyword.Span);
+            }
+
+            var condition = Kept(RequirePredicate(ParseExpression(0)));
+            return new(condition is null ? null : new WhereStage(condition, TextSpan.Between(keyword.Span, _previous.Span)), "and/or");
+        }
+
+        private Parsed ParseEvalStage(Token keyword, PipelineState pipeline)
+        {
+            var fields = new List<ComputedProperty>();
+            do
+            {
+                var name = FieldName(Advance(), "eval", "eval kb = Bytes / 1024");
+                Expect(TokenKind.Equal, $"Expected = after {TqlNames.Name(name.Name)}, such as eval kb = Bytes / 1024.");
+                if (_current.Kind is TokenKind.End or TokenKind.Pipe)
+                {
+                    throw new TqlException("Expected a value after =, such as eval kb = Bytes / 1024.", _previous.Span);
+                }
+
+                var value = FieldValue(ParseExpression(0), "eval");
+                fields.Add(Define(name.Name, value, name.Span, pipeline));
+            }
+            while (TrySkip(TokenKind.Comma));
+
+            return new(new EvalStage(fields, TextSpan.Between(keyword.Span, _previous.Span)), "a comma");
+        }
+
+        private Parsed ParseParseStage(Token keyword, PipelineState pipeline)
+        {
+            const string Example = "parse @Message 'took (\\d+)ms' as ms";
+            if (!StartsValue(_current))
+            {
+                throw _current.Kind is TokenKind.End or TokenKind.Pipe
+                    ? new TqlException($"Expected the text to parse after parse, such as {Example}.", keyword.Span)
+                    : Unexpected($"Expected the text to parse, such as {Example}.");
+            }
+
+            var source = RequireText(ParseExpression(ComparisonPrecedence), "parse");
+            if (_current.Kind != TokenKind.String)
+            {
+                throw Unexpected($"Expected the regular expression, a string, such as {Example}.");
+            }
+
+            var token = Advance();
+            var pattern = new StringLiteral(token.Text, token.Span);
+            CheckRegex(pattern, extract: true);
+            var groups = TqlRegex.CompileExtract(pattern.Value).Groups;
+            if (!IsWord(_current, "as"))
+            {
+                throw Unexpected($"Expected as and a name for {(groups > 1 ? "each capturing group" : groups == 1 ? "the capturing group" : "the match")}, such as {Example}.");
+            }
+
+            Advance();
+            var names = new List<(string Name, TextSpan Span)>();
+            do
+            {
+                names.Add(FieldName(Advance(), "parse", Example));
+            }
+            while (TrySkip(TokenKind.Comma));
+
+            var wanted = Math.Max(groups, 1);
+            if (names.Count != wanted)
+            {
+                throw new TqlException(
+                    groups == 0
+                        ? $"The regular expression has no capturing group, so parse gives one field, the match; name one."
+                        : $"The regular expression has {groups} capturing group{(groups == 1 ? "" : "s")}; name {(groups == 1 ? "it" : "each, in order")} (a field per group).",
+                    TextSpan.Between(names[0].Span, names[^1].Span));
+            }
+
+            // Each field is extract()'s (of its group), so it reads the same as one.
+            var fields = names.Select((name, i) => Define(
+                name.Name,
+                new FunctionCall(TqlFunction.Extract, i == 0 ? [source, pattern] : [source, pattern, new NumberLiteral(i + 1, name.Span)], name.Span),
+                name.Span,
+                pipeline)).ToList();
+            return new(new ParseStage(source, pattern, fields, TextSpan.Between(keyword.Span, _previous.Span)), "a comma");
+        }
+
+        private Parsed ParseLookupStage(Token keyword, PipelineState pipeline)
+        {
+            const string Example = "lookup owners on service = @Service";
+            if (_scope!.Events is not null)
+            {
+                throw new TqlException("lookup gives events fields from a lookup table, so it goes before stats.", keyword.Span);
+            }
+
+            if (pipeline.Lookups == QueryLookups.MaxLookups)
+            {
+                throw new TqlException($"Too many lookup stages (over {QueryLookups.MaxLookups}).", keyword.Span);
+            }
+
+            var tableToken = Advance();
+            var table = TableName(tableToken) ?? throw (tableToken.Kind is TokenKind.End or TokenKind.Pipe
+                ? new TqlException($"Expected the lookup table's name after lookup, such as {Example}.", keyword.Span)
+                : Unexpected($"Expected the lookup table's name (quote one with - in it: lookup `geo-ip` on ...), such as {Example}.", tableToken));
+            if (!IsWord(_current, "on"))
+            {
+                throw Unexpected($"Expected on and the table's key column, such as {Example}.");
+            }
+
+            Advance();
+            var columnToken = Advance();
+            var keyColumn = TableName(columnToken) ?? throw Unexpected($"Expected the table's key column after on, such as {Example}.", columnToken);
+            Expect(TokenKind.Equal, $"Expected = and the value to look up, such as {Example}.");
+            if (!StartsValue(_current))
+            {
+                throw _current.Kind is TokenKind.End or TokenKind.Pipe
+                    ? new TqlException($"Expected the value to look up after =, such as {Example}.", _previous.Span)
+                    : Unexpected($"Expected the value to look up, such as {Example}.");
+            }
+
+            var value = RequireText(ParseExpression(ComparisonPrecedence), "lookup");
+            if (value is Literal)
+            {
+                throw new TqlException("lookup looks up a value of each event, such as @Service; this one is the same for all of them.", value.Span);
+            }
+
+            RequireNoElement(value);
+            var span = TextSpan.Between(keyword.Span, _previous.Span);
+            var join = pipeline.Lookups++;
+            if (lookups is null)
+            {
+                // Checked only (see ParseAggregate): the table's columns aren't known.
+                return new(new LookupStage(table, keyColumn, value, [], null, join, span), null);
+            }
+
+            var found = lookups.Find(table) ?? throw new TqlException($"There's no lookup table named {table}.", tableToken.Span);
+            if (found.Rows is null)
+            {
+                throw new TqlException(
+                    string.Create(CultureInfo.InvariantCulture, $"Lookup table {table} has {found.Count:N0} rows; a query can look up a table of at most {QueryLookups.MaxRows:N0}."),
+                    tableToken.Span);
+            }
+
+            var key = found.Columns.ToList().IndexOf(keyColumn);
+            if (key < 0)
+            {
+                throw new TqlException($"Lookup table {table} has no column {keyColumn}; its columns are {string.Join(", ", found.Columns)}.", columnToken.Span);
+            }
+
+            var rows = QueryLookups.Bind(found, key, table, tableToken.Span);
+            _lookupLength += rows.Length;
+            if (_lookupLength > QueryLookups.MaxLength)
+            {
+                throw new TqlException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"The lookup tables of this query are too large to send with it: {(_lookupLength + 1023) / 1024:N0} KB, at most {QueryLookups.MaxLength / 1024:N0} KB. Look up smaller tables."),
+                    tableToken.Span);
+            }
+
+            var fields = rows.Columns
+                .Select((column, i) => Define(column, new LookupColumn(join, i, column, span), span, pipeline))
+                .ToList();
+            return new(new LookupStage(table, keyColumn, value, fields, rows, join, span), null);
+        }
+
+        private Parsed ParseStatsStage(Token keyword, PipelineState pipeline)
+        {
+            if (pipeline.Stats)
+            {
+                throw new TqlException("A piped query has one stats stage.", keyword.Span);
+            }
+
+            if (pipeline.Sorted || pipeline.Limit is not null)
+            {
+                throw new TqlException("stats can't follow sort or limit: it groups all the events; sort and limit its rows after it.", keyword.Span);
+            }
+
+            if (_current.Kind is TokenKind.End or TokenKind.Pipe)
+            {
+                throw new TqlException("Expected an aggregate after stats, such as stats count(*) by @Service.", keyword.Span);
+            }
+
+            var aggregates = new List<Aggregate>();
+            var aggregateNames = new List<string?>();
+            do
+            {
+                if (aggregates.Count == MaxAggregates)
+                {
+                    throw new TqlException($"Too many aggregates (over {MaxAggregates}).", _current.Span);
+                }
+
+                aggregates.Add(ParseAggregateCall());
+                aggregateNames.Add(As("stats count(*) as events"));
+            }
+            while (TrySkip(TokenKind.Comma));
+
+            var keys = new List<GroupKey>();
+            var keyNames = new List<string?>();
+            if (IsWord(_current, "by"))
+            {
+                Advance();
+                do
+                {
+                    if (keys.Count == MaxGroupKeys)
+                    {
+                        throw new TqlException($"Too many stats keys (over {MaxGroupKeys}).", _current.Span);
+                    }
+
+                    var key = ParseGroupKey();
+                    if (key is TimeBucket && keys.OfType<TimeBucket>().Any())
+                    {
+                        throw new TqlException("Group by one time(...) only.", key.Span);
+                    }
+
+                    keys.Add(key);
+                    keyNames.Add(As("stats count(*) by @Service as service"));
+                }
+                while (TrySkip(TokenKind.Comma));
+            }
+
+            // The rows: a column per key then per aggregate, named by its as name or its text.
+            var rows = new PipeScope(_scope);
+            var output = new List<(string Name, Operand Value)>();
+            var nodes = keys.Cast<TqlNode>().Concat(aggregates).ToList();
+            var names = keyNames.Concat(aggregateNames).ToList();
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                var name = names[i] is { } given ? TqlNames.Name(given) : nodes[i].ToString()!;
+                var type = nodes[i] is GroupKey g ? g.Type : ((Aggregate)nodes[i]).Type;
+                if (rows.Fields.ContainsKey(name))
+                {
+                    throw new TqlException($"{name} is listed twice; name one with as.", nodes[i].Span);
+                }
+
+                var column = new StatsColumn(i, type, name, nodes[i].Span);
+                rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
+                output.Add((name, rows.Fields[name]));
+            }
+
+            pipeline.Stats = true;
+            pipeline.Aggregates.AddRange(aggregates);
+            pipeline.Keys.AddRange(keys);
+            pipeline.Output = output;
+            _scope = rows;
+            return new(
+                new StatsStage(aggregates, aggregateNames, keys, keyNames, TextSpan.Between(keyword.Span, _previous.Span)),
+                keys.Count > 0 ? "a comma" : "a comma, by");
+        }
+
+        private Parsed ParseSortStage(Token keyword, PipelineState pipeline)
+        {
+            const string Example = "sort count(*) desc";
+            if (pipeline.Limit is not null)
+            {
+                throw new TqlException("sort can't follow limit: sort the rows, then limit them.", keyword.Span);
+            }
+
+            var keys = new List<OrderKey>();
+            do
+            {
+                if (keys.Count == MaxOrderKeys)
+                {
+                    throw new TqlException($"Too many sort keys (over {MaxOrderKeys}).", _current.Span);
+                }
+
+                if (!StartsValue(_current))
+                {
+                    throw _current.Kind is TokenKind.End or TokenKind.Pipe
+                        ? new TqlException($"Expected a value to sort by, such as {Example}.", _previous.Span)
+                        : Unexpected($"Expected a value to sort by, such as {Example}.");
+                }
+
+                var start = _current;
+                var node = ParseExpression(ComparisonPrecedence);
+                if (node is not Operand value || node is Literal)
+                {
+                    throw new TqlException($"sort takes a value of the rows, such as {Example}.", node.Span);
+                }
+
+                RequireNoElement(value);
+                if (value.Types() is ValueTypes.Boolean or ValueTypes.None)
+                {
+                    throw new TqlException($"sort takes a number, text, a time or a property; this is {Describe(value.Types())}.", value.Span);
+                }
+
+                var descending = false;
+                if (IsWord(_current, "desc") || IsWord(_current, "asc"))
+                {
+                    descending = IsWord(Advance(), "desc");
+                }
+
+                keys.Add(new OrderKey(value, descending, TextSpan.Between(start.Span, _previous.Span)));
+            }
+            while (TrySkip(TokenKind.Comma));
+
+            pipeline.Sorted = true;
+            return new(new SortStage(keys, TextSpan.Between(keyword.Span, _previous.Span)), IsWord(_previous, "asc") || IsWord(_previous, "desc") ? "a comma" : "asc, desc, a comma");
+        }
+
+        private Parsed ParseLimitStage(Token keyword, PipelineState pipeline)
+        {
+            var count = Advance();
+            if (count.Kind != TokenKind.Number || count.Number is < 1 or > MaxLimit || count.Number != Math.Floor(count.Number))
+            {
+                throw count.Kind is TokenKind.End or TokenKind.Pipe
+                    ? new TqlException("Expected a number of rows after limit, such as limit 10.", keyword.Span)
+                    : new TqlException($"limit takes a whole number of rows from 1 to {MaxLimit}, such as limit 10.", count.Span);
+            }
+
+            var span = TextSpan.Between(keyword.Span, count.Span);
+            if (pipeline.Limit is null || count.Number < pipeline.Limit)
+            {
+                pipeline.Limit = (int)count.Number;
+                pipeline.LimitSpan = span;
+            }
+
+            return new(new LimitStage((int)count.Number, span), null);
+        }
+
+        private Parsed ParseFieldsStage(Token keyword, PipelineState pipeline)
+        {
+            const string Example = "fields @Timestamp, Bytes / 1024 as kb";
+            var fields = new List<ComputedProperty>();
+            var named = new List<bool>();
+            var output = new List<(string Name, Operand Value)>();
+            do
+            {
+                if (output.Count == MaxColumns)
+                {
+                    throw new TqlException($"Too many columns (over {MaxColumns}).", _current.Span);
+                }
+
+                if (!StartsValue(_current))
+                {
+                    throw _current.Kind is TokenKind.End or TokenKind.Pipe
+                        ? new TqlException($"Expected a value after fields, such as {Example}.", _previous.Span)
+                        : Unexpected($"Expected a value, such as {Example}.");
+                }
+
+                var value = FieldValue(ParseExpression(ComparisonPrecedence), "fields");
+                var name = As(Example);
+                var text = name is null ? value.ToColumnText() : TqlNames.Name(name);
+                if (output.Any(o => o.Name == text))
+                {
+                    throw new TqlException($"{text} is listed twice; name one with as.", value.Span);
+                }
+
+                var field = name is null
+                    ? new ComputedProperty(text, value, value.Span) { Local = text, Nodes = TqlTree.Size(value, recorded: true), Nesting = Depth(value) }
+                    : Define(name, value, value.Span, null);
+                fields.Add(field);
+                named.Add(name is not null);
+                output.Add((text, field));
+            }
+            while (TrySkip(TokenKind.Comma));
+
+            pipeline.Output = output;
+            return new(new FieldsStage(fields, named, TextSpan.Between(keyword.Span, _previous.Span)), "a comma, as");
+        }
+
+        // [as name]: a column's name, if given.
+        private string? As(string example)
+        {
+            if (!IsWord(_current, "as"))
+            {
+                return null;
+            }
+
+            Advance();
+            return FieldName(Advance(), "as", example).Name;
+        }
+
+        // A field's name: one key, bare or quoted with backticks.
+        private (string Name, TextSpan Span) FieldName(Token token, string after, string example) => token switch
+        {
+            { Kind: TokenKind.Identifier, Elements: null, Path: [var name] } when name.Length > 0 => (name, token.Span),
+            { Kind: TokenKind.End or TokenKind.Pipe } => throw new TqlException($"Expected a name after {after}, such as {example}.", _previous.Span),
+            _ => throw Unexpected($"Expected a name (one word, or quoted with backticks), such as {example}.", token),
+        };
+
+        // A field's value: a property, or a number or text (not a condition, a boolean, a time or null).
+        private Operand FieldValue(TqlNode node, string stage)
+        {
+            if (node is Predicate)
+            {
+                throw new TqlException($"{stage} gives a value, not a condition; to give one value or another, use if ... then ... else ...", node.Span);
+            }
+
+            // A property is the field (any, @Timestamp and @Id too: a column shows it); else a value of one.
+            var operand = node is Property ? (Operand)node : RequireValueOperand((Operand)node);
+            RequireNoElement(operand);
+            return operand switch
+            {
+                Property => operand,
+                _ when operand.Types() is ValueTypes.Number or ValueTypes.String => operand,
+                _ when operand.Types() == ValueTypes.Any => throw UnknownType(operand),
+                _ => throw new TqlException($"{stage} gives a number or text (or a property); this is {Describe(operand.Types())}.", operand.Span),
+            };
+        }
+
+        // A field of the name: in scope from here on (shadowing an attribute of its name, before stats) and a result
+        // column. pipeline: null for a fields column (fields sets the columns itself).
+        private ComputedProperty Define(string name, Operand value, TextSpan span, PipelineState? pipeline)
+        {
+            var text = TqlNames.Name(name);
+            var field = new ComputedProperty(name, value, span)
+            {
+                Local = text,
+                Nodes = TqlTree.Size(value, recorded: true),
+                Nesting = Depth(value),
+            };
+            if (field.Nodes > MaxPipelineSize)
+            {
+                throw new TqlException(
+                    string.Create(CultureInfo.InvariantCulture, $"{text} is too large as it runs: {field.Nodes:N0} terms, at most {MaxPipelineSize:N0} (a field counts its definition each time it is used)."),
+                    span);
+            }
+
+            if (field.Nesting > MaxDepth)
+            {
+                throw new TqlException($"{text} is nested too deeply (over {MaxDepth} levels of arithmetic and if, with the fields it uses written out).", span);
+            }
+
+            _scope!.Fields[text] = field;
+            if (pipeline is not null)
+            {
+                if (pipeline.Output.Count == MaxColumns && pipeline.Output.All(o => o.Name != text))
+                {
+                    throw new TqlException($"Too many columns (over {MaxColumns}); choose some with fields.", span);
+                }
+
+                pipeline.Set(text, field);
+            }
+
+            return field;
+        }
+
+        // A result column: its type, and whether it is a group (a key, text, ...) or an aggregate (a number of a stats
+        // stage's rows, as charts plot them).
+        private static PipelineColumn Column(string name, Operand value, PipelineState pipeline)
+        {
+            var resolved = value;
+            while (resolved is ComputedProperty c)
+            {
+                resolved = c.Value;
+            }
+
+            var type = resolved switch
+            {
+                BuiltInProperty { Field: Query.BuiltIn.Timestamp } => ColumnType.Time,
+                BuiltInProperty { Field: Query.BuiltIn.Id } => ColumnType.String,
+                StatsColumn s => s.Type,
+                _ => resolved.KeyType(),
+            };
+            var aggregate = pipeline.Stats && (resolved is StatsColumn s2 ? s2.Index >= pipeline.Keys.Count : type == ColumnType.Number);
+            return new PipelineColumn(name, value, type, aggregate ? ColumnKind.Aggregate : ColumnKind.Group);
+        }
+    }
+}

@@ -27,6 +27,8 @@ public sealed class FunctionTests
     [InlineData("now() - 7d < @Timestamp", "(@Timestamp > (now() - 7d))")]
     [InlineData("@Timestamp < (now() + 24h)", "(@Timestamp < (now() + 1d))")]
     [InlineData("@Timestamp > now() - 1d + 1d", "(@Timestamp > now())")]
+    [InlineData("to_number(Code) > 5", "(to_number(Code) > 5)")]
+    [InlineData("To_Number(extract(@Message, '(\\d+)')) * 2 = 4", "((to_number(extract(@Message, '(\\d+)')) * 2) = 4)")]
 
     // Without '(' a function's name is an attribute.
     [InlineData("length = 1 and lower = 'x'", "((length = 1) and (lower = 'x'))")]
@@ -74,6 +76,9 @@ public sealed class FunctionTests
     [InlineData("ends_with(a, 'x') in [1]", "ends_with() is a condition, not a value", 18, 2)]
     [InlineData("`lower`(a) = 'x'", "Expected a comparison for lower", 0, 7)]
     [InlineData("if a = 1 then now() else now() = b", "now() can only be compared with @Timestamp", 14, 5)]
+    [InlineData("to_number(5) = 5", "to_number() works on text; 5 is a number", 10, 1)]
+    [InlineData("to_number(a)", "Expected a condition", 0, 12)]
+    [InlineData("to_number(a) = '5'", "to_number(a) is a number and '5' is text", 0, 18)]
     public void Reports_function_errors(string tql, string message, int start, int length)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.Parse(tql));
@@ -154,6 +159,45 @@ public sealed class FunctionTests
             result.Sql);
         Assert.Equal(["GET", 2L, "pi", "r"], result.Parameters.Select(p => p.Value));
     }
+
+    [Fact]
+    public void To_number_reads_the_whole_text_as_a_number_on_both_dialects()
+    {
+        var query = TqlParser.Parse("to_number(@Message) > 1");
+        Assert.Equal(
+            "coalesce(list_filter([CASE WHEN regexp_full_match(message, '-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?') THEN TRY_CAST(message AS DOUBLE) END], lambda v: isfinite(v))[1] "
+            + "> CAST($tql0 AS DOUBLE), false)",
+            SqlTranslator.Translate(query, DuckDbDialect.Instance).Sql);
+        Assert.Equal(
+            "coalesce(arrayFilter(v -> isFinite(v), [toNullable(if(match(message, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(message), NULL))])[1] "
+            + "> toFloat64({tql0:Float64}), false)",
+            SqlTranslator.Translate(query, ClickHouseDialect.Instance).Sql);
+    }
+
+    [Theory]
+    [InlineData("42", 42.0)]
+    [InlineData("-1.5e3", -1500.0)]
+    [InlineData("1E+2", 100.0)]
+    [InlineData("2e-1", 0.2)]
+    [InlineData("007", 7.0)]
+    [InlineData("0.1", 0.1)]
+    [InlineData("9007199254740993", 9007199254740992.0)]
+    [InlineData(" 42", null)]
+    [InlineData("42 ", null)]
+    [InlineData("+1", null)]
+    [InlineData(".5", null)]
+    [InlineData("5.", null)]
+    [InlineData("1e", null)]
+    [InlineData("0x1F", null)]
+    [InlineData("1_000", null)]
+    [InlineData("1,5", null)]
+    [InlineData("inf", null)]
+    [InlineData("NaN", null)]
+    [InlineData("1e999", null)]
+    [InlineData("\u0661\u0662", null)]
+    [InlineData("4\n", null)]
+    [InlineData("", null)]
+    public void To_number_in_memory(string text, double? number) => Assert.Equal(number, TqlNumber.Parse(text));
 
     [Fact]
     public void Now_is_bound_as_the_time_the_query_is_translated_at()

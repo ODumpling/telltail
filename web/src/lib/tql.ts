@@ -22,6 +22,7 @@ export type TokenType =
   | 'close' // ) or ]
   | 'comma'
   | 'star'
+  | 'pipe' // |, between the stages of a piped query
   | 'error'
 
 export type Token = { type: TokenType; from: number; to: number; text: string }
@@ -114,6 +115,7 @@ function readToken(text: string, pos: number): { type: TokenType; end: number } 
   if (c === ')' || c === ']') return { type: 'close', end: pos + 1 }
   if (c === ',') return { type: 'comma', end: pos + 1 }
   if (c === '*') return { type: 'star', end: pos + 1 }
+  if (c === '|') return { type: 'pipe', end: pos + 1 }
   return { type: 'error', end: pos + (text.codePointAt(pos)! > 0xffff ? 2 : 1) }
 }
 
@@ -164,6 +166,7 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
   ['substring', '(text, start, length)'],
   ['index_of', '(text, search)'],
   ['extract', "(text, 'regex')"],
+  ['to_number', '(text)'],
   ['hour_of_day', '(@Timestamp)'],
   ['day_of_week', '(@Timestamp)'],
   ['typeof', '(attribute)'],
@@ -172,7 +175,7 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
 /** The functions in valueFunctions that are conditions, not values. */
 const conditionFunctions = new Set(['starts_with', 'ends_with'])
 /** The functions whose arguments are text (or, for typeof, an attribute): never @Timestamp or @Id. */
-const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'extract', 'typeof'])
+const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'extract', 'to_number', 'typeof'])
 const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'first', 'last', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'variable' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
@@ -218,9 +221,33 @@ function conditionalKeywords(text: string, tokens: Token[]): { keywords: Set<num
 // select like 'x', select in [...], select not in [...]: filters on an attribute called select (as isAggregateQuery).
 const filterAfterSelect = (rest: string) => /^\s*(?:like|ci_contains|matches|search|in|not)(?![\p{L}\p{N}_.])/iu.test(rest)
 
+/** The stages of a piped query (the server's `TqlParser.PipeStages`), with what each takes. */
+export const pipeStages: readonly (readonly [name: string, args: string])[] = [
+  ['where', '<condition>'],
+  ['eval', '<name> = <value>, ...'],
+  ['parse', "<text> '<regex>' as <name>, ..."],
+  ['lookup', '<table> on <column> = <value>'],
+  ['stats', '<aggregate> [as <name>], ... [by <key>, ...]'],
+  ['sort', '<value> [asc|desc], ...'],
+  ['limit', '<n>'],
+  ['fields', '<value> [as <name>], ...'],
+]
+const stageNames = new Set(pipeStages.map(([name]) => name))
+
+/** The contextual words of each stage, keywords after an operand (`stats count(*) as n by x`). */
+const stageWords: Record<string, readonly string[]> = {
+  parse: ['as'],
+  lookup: ['on'],
+  stats: ['as', 'by'],
+  sort: ['asc', 'desc'],
+  fields: ['as'],
+}
+
 type HighlightState = {
   prev: TokenType | null
   prevWord: string
+  /** In a piped query: the stage being written (after its keyword), lower case. */
+  stage: string | null
   select: boolean
   /** In a select's order by, where asc and desc are keywords. */
   orderBy: boolean
@@ -233,7 +260,7 @@ type HighlightState = {
 /** Highlighting: keywords, contextual words (like, select ... where ... group by), functions, properties, values. */
 export const tqlLanguage = StreamLanguage.define<HighlightState>({
   name: 'tql',
-  startState: () => ({ prev: null, prevWord: '', select: false, orderBy: false, first: true, infixNot: false, ifs: [] }),
+  startState: () => ({ prev: null, prevWord: '', stage: null, select: false, orderBy: false, first: true, infixNot: false, ifs: [] }),
   copyState: (state) => ({ ...state, ifs: [...state.ifs] }),
   token(stream, state) {
     if (stream.eatSpace()) return null
@@ -247,8 +274,13 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
     let style: string
     if (type === 'name') {
       const after = state.prev
+      // A stage's keyword right after |, and its contextual words after an operand (not a quoted name).
+      if (after === 'pipe' && stageNames.has(word) && text[from] !== '`') {
+        style = 'keyword'
+        state.stage = word
+      } else if (state.stage && stageWords[state.stage]?.includes(word) && isOperand(after) && !state.prevWord && !state.ifs.length) style = 'keyword'
       // After an operand, not after a contextual keyword (where in in [1] group by in).
-      if ((textOperators.has(word) || word === 'in') && isOperand(after) && !state.prevWord) style = 'keyword'
+      else if ((textOperators.has(word) || word === 'in') && isOperand(after) && !state.prevWord) style = 'keyword'
       // The line is all the highlighter sees: an if that ends one starts a conditional on the next.
       else if (word === 'if' && !(isOperand(after) && !state.prevWord) && (startsCondition(text, end) || /^\s*$/.test(text.slice(end)))) {
         style = 'keyword'
@@ -268,12 +300,14 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
         style = 'keyword'
         state.orderBy = state.prevWord === 'order'
       } else if (state.orderBy && (word === 'asc' || word === 'desc') && isOperand(after) && !state.prevWord) style = 'keyword'
-      else if (state.select && word === 'distinct' && after === 'open') style = 'keyword'
+      else if ((state.select || state.stage === 'stats') && word === 'distinct' && after === 'open') style = 'keyword'
       else if (functions.has(word) && next === '(') style = 'function'
       else style = 'property'
     } else {
-      style = { builtin: 'builtin', variable: 'variable', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
+      style = { builtin: 'builtin', variable: 'variable', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', pipe: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
     }
+    // A new stage: what the one before had open is closed.
+    if (type === 'pipe') Object.assign(state, { stage: null, select: false, orderBy: false, ifs: [] })
     state.infixNot = type === 'keyword' && word === 'not' && isOperand(state.prev) && !state.prevWord
     state.prev = type
     state.prevWord = style === 'keyword' ? word : ''
@@ -379,8 +413,14 @@ export function tqlCompletions(
     const text = context.state.sliceDoc(0, context.pos)
     const tokens = tokenize(text)
     const last = tokens.at(-1)
-    const typing = last && last.to === context.pos && last.type !== 'operator' && last.type !== 'open' && last.type !== 'close' && last.type !== 'comma' && last.type !== 'star' ? last : undefined
-    const before = typing ? tokens.slice(0, -1) : tokens
+    const typing =
+      last && last.to === context.pos && last.type !== 'operator' && last.type !== 'open' && last.type !== 'close' && last.type !== 'comma' && last.type !== 'star' && last.type !== 'pipe'
+        ? last
+        : undefined
+    const preceding = typing ? tokens.slice(0, -1) : tokens
+    // In a piped query, the stage being written: completed from its own tokens (after its keyword).
+    const piped = pipelineAt(preceding)
+    const before = piped?.tokens ?? preceding
     const prev = before.at(-1)
     const subject = before.at(-2)
     const from = typing?.from ?? context.pos
@@ -388,9 +428,23 @@ export function tqlCompletions(
     const to = typing ? (tokenize(context.state.doc.toString()).find((t) => t.from === from)?.to ?? context.pos) : context.pos
     const word = typing?.text ?? ''
     const select =
-      tokens[0]?.text.toLowerCase() === 'select' && tokens.length > 1 && tokens[1].type !== 'operator' && !filterAfterSelect(text.slice(tokens[0].to))
+      !piped && tokens[0]?.text.toLowerCase() === 'select' && tokens.length > 1 && tokens[1].type !== 'operator' && !filterAfterSelect(text.slice(tokens[0].to))
     const clause = select ? selectClause(text.slice(0, from)) : undefined
     const data = catalog()
+
+    // Right after |: the stages.
+    if (piped && piped.stage === undefined) {
+      if ((!typing && !context.explicit) || (typing && typing.type !== 'name')) return null
+      return { from, to, options: pipeStages.map(([label, detail]) => ({ label, apply: `${label} `, type: 'keyword', detail })) }
+    }
+    const stage = piped?.stage
+    // Where a stage takes a name of its own (eval x =, as x, lookup's table and columns) or a number (limit): nothing to offer.
+    const slot = stage !== undefined ? stageSlot(stage, before, text) : undefined
+    if (slot === 'none') return null
+    if (slot && typeof slot === 'object') {
+      if (!typing && !context.explicit) return null
+      return slot.length > 0 ? { from, to, options: slot.map((label) => ({ label, type: 'keyword' })) } : null
+    }
 
     // property in [|  or  property not in ['a', |
     const list = listSubject(before)
@@ -403,7 +457,7 @@ export function tqlCompletions(
 
     // property = |  or  property like |
     const valueSlot =
-      prev && subject && (subject.type === 'name' || subject.type === 'builtin') &&
+      slot !== 'value' && prev && subject && (subject.type === 'name' || subject.type === 'builtin') &&
       ((prev.type === 'operator' && comparison.has(prev.text)) || (prev.type === 'name' && textOperators.has(prev.text.toLowerCase())))
     // A name after a comparison operator is the other property (a = b): property completion below.
     const otherProperty = typing && (typing.type === 'name' || typing.type === 'builtin') && prev?.type === 'operator'
@@ -448,19 +502,23 @@ export function tqlCompletions(
     const call = prev?.type === 'open' || prev?.type === 'comma' ? enclosingCall(before) : undefined
     // having and order by read aggregates (and order by the group keys).
     const atAggregate =
-      select && !call && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !clause) || clause === 'having' || clause === 'order by')
+      (select && !call && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !clause) || clause === 'having' || clause === 'order by')) ||
+      slot === 'aggregate'
     // having tests aggregates only (outside an aggregate's argument): no properties, first() or last() (not always
     // numbers); not where a condition starts.
     const havingOnly = select && !call && clause === 'having'
     // An aggregate, a group by key or a function's argument is a value: no conditions, and no now() (it only compares
     // with @Timestamp). has() takes a property only.
-    const atGroupKey = select && !call && (clause === 'group by' || clause === 'order by') && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
+    const atGroupKey =
+      (select && !call && (clause === 'group by' || clause === 'order by') && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')) || slot === 'key'
+    // A stage's value (an eval's, a sort or fields one, parse's text, lookup's): not a condition.
+    const atValue = slot === 'value' || slot === 'key'
     // An if's then and else branches are values too.
     const atBranch = !!prev && /^(then|else)$/i.test(prev.text) && keywords.has(before.length - 1)
     // After a comparison or arithmetic operator (a = b, a + b): a value; now() only compared with @Timestamp.
     const atOperand = prev?.type === 'operator' || (prev?.type === 'star' && isOperand(subject?.type ?? null))
     const nowHere = atOperand && comparison.has(prev.text) && subject?.text.toLowerCase() === '@timestamp'
-    const conditions = !atAggregate && !atGroupKey && !call && !atBranch && !atOperand
+    const conditions = !atAggregate && !atGroupKey && !atValue && !call && !atBranch && !atOperand
     // has() takes a property, typeof() an attribute: no functions or if.
     const values = call !== 'has' && call !== 'typeof'
     // @Timestamp and @Id only compare with their literals: not in an expression, a branch, a text function or group by.
@@ -469,7 +527,7 @@ export function tqlCompletions(
     // After then/else the comparison is with the whole if (if c then 'a' else 'b' < x), not with the string or now().
     const inIf = /^(then|else)$/i.test(before.at(-2 - left.length)?.text ?? '')
     const afterString = comparison.has(prev?.text ?? '') && left.length === 1 && left[0].type === 'string' && !inIf
-    const timeOrId = !atBranch && (!atOperand || afterString) && !atGroupKey && !(call && textFunctions.has(call))
+    const timeOrId = !atBranch && (!atOperand || afterString) && (!atGroupKey || stage === 'sort' || stage === 'fields') && !(call && textFunctions.has(call))
     // now() ... <op>: only @Timestamp after a comparison, only a duration after + or -.
     if (atOperand && !inIf && left.some((t, k) => t.type === 'name' && t.text.toLowerCase() === 'now' && left[k + 1]?.text === '(')) {
       return comparison.has(prev.text) && names.includes('Timestamp')
@@ -488,19 +546,23 @@ export function tqlCompletions(
     // typeof() takes an attribute: built-ins and resource attributes have fixed types.
     const attributesOnly = call === 'typeof'
     const havingCondition = havingOnly && !atOperand && !atBranch
+    // After a stats stage, only its columns (and the fields made of them) can be named.
+    const columnsOnly = !!piped?.columnsOnly && !atAggregate
+    const events = !havingOnly && !columnsOnly
     const options: Completion[] = [
       ...(havingCondition ? [{ label: 'not', type: 'keyword' }] : []),
-      ...(havingOnly ? [] : names)
+      ...(attributesOnly ? [] : (piped?.fields ?? [])),
+      ...(events ? names : [])
         .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
         .map((name) => ({ label: `@${name}`, type: 'constant' })),
-      ...(havingOnly ? [] : (computed() ?? []))
+      ...(events ? (computed() ?? []) : [])
         .filter((field) => !attributesOnly || field.attribute)
         .map(({ name }) => ({ label: `$${name}`, type: 'variable', detail: 'computed' })),
-      ...(havingOnly ? [] : (data?.attributes ?? [])).flatMap(({ path, values }) => {
+      ...(events ? (data?.attributes ?? []) : []).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
       }),
-      ...(attributesOnly || havingOnly ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
+      ...(attributesOnly || !events ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
         const apply = propertyName({ resource: key })
         return apply ? [{ label: quoted ? apply : `@Resource.${key}`, apply, type: 'property', detail: sample(values) }] : []
       }),
@@ -515,7 +577,7 @@ export function tqlCompletions(
         .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
       ...(atAggregate ? aggregates.filter((label) => !havingOnly || (label !== 'first(' && label !== 'last(')).map((label) => ({ label, type: 'function' })) : []),
-      ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
+      ...((select || stage === 'stats') && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
     ]
     return { from, to, options }
   }
@@ -541,6 +603,162 @@ function leftOperand(tokens: Token[]): Token[] {
     }
   }
   return tokens.slice(i + 1, -1)
+}
+
+/** A piped query's stage at the cursor (undefined right after |), its tokens after its keyword, and what it can name. */
+type PipelineAt = { stage: string | undefined; tokens: Token[]; fields: Completion[]; columnsOnly: boolean }
+
+/** The stage of a piped query `tokens` (before the cursor) end in; undefined for a query without |. */
+function pipelineAt(tokens: Token[]): PipelineAt | undefined {
+  const pipes = tokens.flatMap((t, i) => (t.type === 'pipe' ? [i] : []))
+  const last = pipes.at(-1)
+  if (last === undefined) return undefined
+  const keyword = tokens[last + 1]
+  if (!keyword) return { stage: undefined, tokens: [], fields: [], columnsOnly: false }
+  // The fields the stages before give (an eval's earlier ones too); a stats stage's rows have only its columns.
+  const fields = new Map<string, string>()
+  let columnsOnly = false
+  pipes.forEach((pipe, k) => {
+    const name = stageName(tokens[pipe + 1])
+    const current = k === pipes.length - 1
+    if (current && name !== 'eval') return
+    if (name === 'stats') {
+      fields.clear()
+      columnsOnly = true
+    }
+    for (const [label, detail] of stageFields(name, tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length))) fields.set(label, detail)
+  })
+  return {
+    stage: stageName(keyword),
+    tokens: tokens.slice(last + 2),
+    fields: [...fields].map(([label, detail]) => ({ label, type: 'variable', detail })),
+    columnsOnly,
+  }
+}
+
+/** A stage's keyword, lower case ('' for anything else: a quoted name is never one). */
+const stageName = (token: Token | undefined) => (token?.type === 'name' && stageNames.has(token.text.toLowerCase()) ? token.text.toLowerCase() : '')
+
+/**
+ * A stage's parts: its comma-separated items (stats': its aggregates, then after by its keys; parse's: one), each with
+ * whether it has as, and the name after it.
+ */
+function stageParts(stage: string, tokens: Token[]): StagePart[] {
+  const parts: StagePart[] = [{ tokens: [], as: false, keys: false }]
+  let depth = 0
+  tokens.forEach((t, i) => {
+    const part = parts.at(-1)!
+    const word = t.type === 'name' ? t.text.toLowerCase() : ''
+    // A contextual word after a value (not as the name after as).
+    const afterValue = i > 0 && isOperand(tokens[i - 1].type) && !(part.as && part.name === undefined)
+    const close = t.type === 'close' && depth > 0
+    if (depth > 0 || t.type === 'open') {
+      depth += t.type === 'open' ? 1 : close ? -1 : 0
+      part.tokens.push(t)
+    } else if (part.as && part.name === undefined) {
+      part.name = t
+    } else if (t.type === 'comma' && stage !== 'parse') {
+      parts.push({ tokens: [], as: false, keys: part.keys })
+    } else if (stage === 'stats' && word === 'by' && afterValue && !part.keys) {
+      parts.push({ tokens: [], as: false, keys: true })
+    } else if (part.as) {
+      // parse's names after the first: fields of their own, not part of the text.
+    } else if (word === 'as' && afterValue && (stage === 'parse' || stage === 'stats' || stage === 'fields')) {
+      part.as = true
+    } else {
+      part.tokens.push(t)
+    }
+  })
+  return parts
+}
+
+type StagePart = { tokens: Token[]; as: boolean; name?: Token; keys: boolean }
+
+/** The fields (or, of stats, columns) a stage gives, as named after it, with what each is. */
+function stageFields(stage: string, tokens: Token[]): [label: string, detail: string][] {
+  switch (stage) {
+    case 'eval':
+      return stageParts(stage, tokens).flatMap(({ tokens: [name, equals] }) =>
+        name?.type === 'name' && equals?.text === '=' ? [[name.text, 'field'] as [string, string]] : [],
+      )
+    case 'parse': {
+      // parse <text> '<regex>' as a, b: the names after as.
+      const as = tokens.findIndex((t, i) => t.type === 'name' && t.text.toLowerCase() === 'as' && tokens[i - 1]?.type === 'string')
+      return as < 0 ? [] : tokens.slice(as + 1).flatMap((t) => (t.type === 'name' ? [[t.text, 'field'] as [string, string]] : []))
+    }
+    case 'stats':
+      return stageParts(stage, tokens).flatMap(({ tokens: part, name }) =>
+        name ? [[name.text, 'column']] : part.length > 0 ? [[joined(part), 'column'] as [string, string]] : [],
+      )
+    case 'fields':
+      return stageParts(stage, tokens).flatMap(({ name }) => (name ? [[name.text, 'field'] as [string, string]] : []))
+    default:
+      return []
+  }
+}
+
+/**
+ * A stats column's name as the server writes it, from its tokens: a space after a comma, around words and binary
+ * operators, none inside parentheses (`count( * )` is `count(*)`, `percentile(a,95)` is `percentile(a, 95)`).
+ */
+function joined(part: Token[]): string {
+  const binary = (i: number) => {
+    const t = part[i]
+    return (t.type === 'operator' || t.type === 'star') && i > 0 && isOperand(part[i - 1].type)
+  }
+  return part.reduce((text, t, i) => {
+    const before = part[i - 1]
+    const words = before && isOperand(before.type) && before.type !== 'close' && isOperand(t.type) && t.type !== 'close'
+    const space = before && (before.type === 'comma' || words || binary(i) || binary(i - 1))
+    return text + (space ? ' ' : '') + t.text
+  }, '')
+}
+
+/**
+ * What goes at the cursor in a piped query's stage, from its tokens after its keyword: nothing to offer ('none': a name of
+ * its own, lookup's table or columns, limit's number), the keywords that may follow a value (`as`, `by`, `asc`, ...),
+ * an aggregate, a key or value (stats', sort's, fields', an eval's, parse's text, lookup's value; never a condition), or
+ * undefined where the usual rules apply (a where's condition, inside a value).
+ */
+function stageSlot(stage: string, tokens: Token[], text: string): 'none' | 'aggregate' | 'key' | 'value' | readonly string[] | undefined {
+  if (stage === 'where') return undefined
+  if (stage === 'limit' || !stageNames.has(stage)) return 'none'
+  if (stage === 'lookup') {
+    // lookup <table> on <column> = <value>
+    if (tokens.length < 4) return tokens.length === 1 ? ['on'] : 'none'
+    if (tokens.length === 4) return 'value'
+  }
+  const parts = stageParts(stage, tokens)
+  const part = parts.at(-1)!
+  const prev = tokens.at(-1)
+  // After as: its name (parse's names), then (stats) by.
+  if (part.as) return stage === 'parse' || part.name === undefined ? 'none' : stage === 'stats' && !part.keys ? ['by'] : []
+  const { keywords, pending } = conditionalKeywords(text, part.tokens)
+  const open = part.tokens.reduce((depth, t) => depth + (t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0), 0) > 0
+  const afterValue = !!prev && part.tokens.length > 0 && isOperand(prev.type) && !keywords.has(part.tokens.length - 1) && !pending && !open
+  switch (stage) {
+    case 'eval':
+      // <name> = <value>, ...
+      if (part.tokens.length < 2) return 'none'
+      if (part.tokens.length === 2) return part.tokens[1].text === '=' ? 'value' : 'none'
+      return afterValue ? [] : undefined
+    case 'parse':
+      if (part.tokens.length === 0) return 'value'
+      if (prev?.type === 'string' && !open) return ['as']
+      return afterValue ? 'none' : undefined
+    case 'stats':
+      if (part.tokens.length === 0) return part.keys ? 'key' : 'aggregate'
+      return afterValue ? ['as', ...(part.keys ? [] : ['by'])] : undefined
+    case 'sort':
+      if (part.tokens.length === 0) return 'key'
+      return afterValue ? (/^(asc|desc)$/i.test(prev.text) ? [] : ['asc', 'desc']) : undefined
+    case 'fields':
+      if (part.tokens.length === 0) return 'key'
+      return afterValue ? ['as'] : undefined
+    default:
+      // lookup's value
+      return afterValue ? [] : undefined
+  }
 }
 
 /** The (lower-case) name of the function call whose parentheses are open at the end of `tokens`, if any. */
