@@ -78,6 +78,16 @@ const results: Record<string, AggregateResult> = {
   'select avg(Elapsed)': one('avg(Elapsed)', 1500),
   'select count(*)': one('count(*)', 42),
   'select count(*) group by time(5m), @Service': { ...latency, columns: [latency.columns[0], { name: '@Service', type: 'string', kind: 'group' }, latency.columns[2]] },
+  // The bucket twice (fields t, t as tt): no second axis to place rows by.
+  '| stats count(*) as n by time(5m) as t | fields t, t as tt, n': {
+    columns: [
+      { name: 't', of: 'time(5m)', type: 'time', kind: 'group' },
+      { name: 'tt', of: 'time(5m)', type: 'time', kind: 'group' },
+      { name: 'n', of: 'count(*)', type: 'number', kind: 'aggregate' },
+    ],
+    rows: [['2026-12-03T10:00:00+00:00', '2026-12-03T10:00:00+00:00', 3]],
+    truncated: false,
+  },
   // Two hosts' rows in one bucket and service: fields left Host out.
   '| stats count(*) by time(5m), @Service, Host | fields time(5m), @Service, count(*)': {
     ...latency,
@@ -295,6 +305,16 @@ describe('Panel types', () => {
     for (const name of ['Chart', 'Heat']) {
       const region = await screen.findByRole('region', { name })
       expect(await within(region).findByText(/Two rows share a time bucket and keys/)).toBeInTheDocument()
+    }
+  })
+
+  it('says why a result with two time columns isn’t charted', async () => {
+    const query = '| stats count(*) as n by time(5m) as t | fields t, t as tt, n'
+    show([panel('Twice', query, 'chart'), panel('Twice heat', query, 'heatmap')])
+
+    for (const name of ['Twice', 'Twice heat']) {
+      const region = await screen.findByRole('region', { name })
+      expect(await within(region).findByText('More than one time(…) column to place rows by; showing a table.')).toBeInTheDocument()
     }
   })
 
