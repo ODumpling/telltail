@@ -224,7 +224,12 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     expect(done.closest('[role="alert"]')).toHaveTextContent(
       'Until the server restarts, searches, traces, dashboards and alerts still read the embedded store',
     )
-    expect(screen.getByText('Every segment and every day matches.')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Every row of the embedded store is in ClickHouse, as often as here; 1 day also holds rows deleted here since their copy.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Every segment and every day matches.')).not.toBeInTheDocument()
     expect(screen.getByText('2 copied by the check')).toBeInTheDocument()
     expect(screen.getByText('3 more in ClickHouse (deleted here since)')).toBeInTheDocument()
     expect(screen.getByText('e.g. 0192f: 2 in the segments, 0 in ClickHouse')).toBeInTheDocument()

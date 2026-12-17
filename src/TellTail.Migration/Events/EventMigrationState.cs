@@ -52,8 +52,14 @@ public sealed record SegmentDay(DateOnly Day, long Rows, ulong? Hash1 = null, ul
 /// ClickHouse's rows and fingerprints per signal and day, counted while the server ran (the command without
 /// <c>--cutover</c>), with the segments copied then: the cutover counts again only the days of segments copied since.
 /// </summary>
+/// <param name="Mutations">
+/// Per signal, ClickHouse's mutations of its table when they were counted (their ids and whether each was done, as one
+/// hash): a table with others by the cutover had rows changed in place (an <c>ALTER TABLE … UPDATE</c>), and is counted
+/// again in full (<c>null</c>: unknown, every table is).
+/// </param>
 public sealed record SavedBaseline(
-    DateTimeOffset At, IReadOnlyList<string> Segments, IReadOnlyDictionary<string, IReadOnlyList<SegmentDay>> Days, int PrintVersion);
+    DateTimeOffset At, IReadOnlyList<string> Segments, IReadOnlyDictionary<string, IReadOnlyList<SegmentDay>> Days, int PrintVersion,
+    IReadOnlyDictionary<string, string>? Mutations = null);
 
 /// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment
@@ -103,21 +109,35 @@ public sealed record EventMigrationState
 
     public static string PathIn(string dataPath) => Path.Combine(dataPath, FileName);
 
-    /// <summary>The state in <paramref name="dataPath"/>, or <c>null</c> when no migration was started there.</summary>
+    /// <summary>
+    /// The state in <paramref name="dataPath"/>, or <c>null</c> when no migration was started there. Opened sharing
+    /// delete, so a <see cref="Write"/> may replace the file meanwhile; on Windows, an open that meets the replace (the file
+    /// briefly refused) is tried again.
+    /// </summary>
     public static EventMigrationState? Read(string dataPath)
     {
-        try
+        for (var attempt = 1; ; attempt++)
         {
-            using var file = File.OpenRead(PathIn(dataPath));
-            return JsonSerializer.Deserialize<EventMigrationState>(file, Json);
-        }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return null;
+            try
+            {
+                using var file = new FileStream(PathIn(dataPath), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return JsonSerializer.Deserialize<EventMigrationState>(file, Json);
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception e) when (Transient(e, attempt))
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(20 * attempt));
+            }
         }
     }
 
-    /// <summary>Replaces the file atomically (write a temp file, flush, rename), so a reader never sees half of it.</summary>
+    /// <summary>
+    /// Replaces the file atomically (write a temp file, flush, rename), so a reader never sees half of it. On Windows, a
+    /// rename refused while another process (a reader of an older version, a scanner) holds the file is tried again.
+    /// </summary>
     public void Write(string dataPath)
     {
         var path = PathIn(dataPath);
@@ -136,6 +156,22 @@ public sealed record EventMigrationState
             file.Flush(flushToDisk: true);
         }
 
-        File.Move(temp, path, overwrite: true);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(temp, path, overwrite: true);
+                return;
+            }
+            catch (Exception e) when (Transient(e, attempt))
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(20 * attempt));
+            }
+        }
     }
+
+    // Windows refuses to open (or replace) a file while it is being replaced (or held open without sharing delete):
+    // for a moment only, so it is tried a few times, for about a second in all.
+    private static bool Transient(Exception e, int attempt) =>
+        OperatingSystem.IsWindows() && attempt < 10 && e is IOException or UnauthorizedAccessException;
 }

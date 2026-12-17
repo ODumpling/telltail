@@ -452,13 +452,22 @@ function dayResult(day: DayCount) {
   return day.clickHouse < day.embedded ? `${formatCount(day.embedded - day.clickHouse)} missing` : 'Match'
 }
 
+// A passed check's summary: days where ClickHouse also holds rows deleted here since their copy don't match, though
+// nothing is missing.
+function passedSummary(days: DayCount[]) {
+  const more = days.filter((d) => d.moreInClickHouse).length
+  return more === 0
+    ? 'Every segment and every day matches.'
+    : `Every row of the embedded store is in ClickHouse, as often as here; ${formatCount(more)} ${more === 1 ? 'day also holds' : 'days also hold'} rows deleted here since their copy.`
+}
+
 function Verification({ verification }: { verification: NonNullable<MigrationStatus['verification']> }) {
   const failed = verification.days.filter((d) => d.failed)
   return (
     <div className="flex max-w-3xl flex-col gap-2">
       <h4 className="text-sm font-semibold">Verification, {new Date(verification.at).toLocaleString()}</h4>
       {verification.passed ? (
-        <p className="text-sm text-muted-foreground">Every segment and every day matches.</p>
+        <p className="text-sm text-muted-foreground">{passedSummary(verification.days)}</p>
       ) : (
         <Notice tone="error">
           {verification.message} {failed.length} {failed.length === 1 ? 'day differs' : 'days differ'}: listed first below.

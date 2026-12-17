@@ -378,6 +378,44 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND startsWith(name, 'migration_')"));
     }
 
+    // Council r2 (Sol): two segment files with the same rows (a rewrite's output, beside the file it retired but hadn't
+    // deleted yet when the migration listed them). The first one's copy is cut off while its insert runs on in ClickHouse,
+    // and the file is deleted before the backfill resumes: nothing redoes it, so the backfill waits for every earlier
+    // statement of the migration's before it copies the second file, which then finds the rows there.
+    [Fact]
+    public async Task A_resumed_backfill_waits_for_a_cut_off_copy_of_a_segment_deleted_since()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            await PostAsync(server, $$"""[{ "timestamp": "{{T0:O}}", "message": "a" }, { "timestamp": "{{T0:O}}", "message": "b" }]""");
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        }
+
+        var retired = Assert.Single(Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "seg-*.parquet", SearchOption.AllDirectories));
+        File.Copy(retired, Path.Combine(Path.GetDirectoryName(retired)!, $"seg-{Guid.CreateVersion7()}.parquet"));
+        await ClickHouseSchema.MigrateAsync(new ClickHouseOptions { ConnectionString = connection }, Ct);
+        await ch.ExecuteNonQueryAsync(
+            "ALTER TABLE events ADD COLUMN slow UInt8 DEFAULT if(getSetting('log_comment') = 'first attempt', sleepEachRow(1.5), 0)", null, null, Ct);
+        using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        using (var first = await ClickHouseMigration.OpenAsync(_dataPath, connection + ";set_log_comment=first attempt", Ct))
+        {
+            Assert.Equal(2, first.State.Snapshot.Count);
+            var copy = first.BackfillAsync(cancellationToken: cancel.Token);
+            await WaitUntilAsync(ch, "SELECT count() FROM system.processes WHERE startsWith(query, 'INSERT INTO events') AND Settings['log_comment'] = 'first attempt'", 1);
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => copy);
+        }
+
+        File.Delete(retired);
+        using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+        Assert.Equal(0L, Assert.Single(migration.State.Copied.Values).Inserted);
+        Assert.Equal(new long[] { 2, 2 }, await Counts(ch, "SELECT count(), uniqExact(id) FROM events"));
+    }
+
     [Fact]
     public async Task Checkpoints_from_before_per_day_counts_get_them_before_the_cutover_holds_ingest()
     {
@@ -760,14 +798,23 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         }
 
         using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        migration.KeysPerPart = 4;
         Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+
+        // Council r2 (Sol): the move inserts the one key's 30 versions a part of them at a time, as the repair does.
+        await ch.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+        var moves = await Counts(ch, """
+            SELECT sum(written_rows), max(written_rows), count() FROM system.query_log
+            WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND match(query_id, ':move[0-9_]*$')
+            """);
+        Assert.Equal(42L, moves[0]);
+        Assert.True(moves[1] <= 12, $"A move inserted {moves[1]} rows (of {moves[2]} moves).");
         await ch.ExecuteNonQueryAsync("ALTER TABLE spans DELETE WHERE name IN ('v0', 'v1', 'v2', 'v3', 'v4', 'w1') SETTINGS mutations_sync = 1", null, null, Ct);
         using (var target = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connection }, Ct))
         {
             await target.AppendAsync([Plain("w", T0) with { Name = "w2" }], Ct);
         }
 
-        migration.KeysPerPart = 4;
         using var embedded = DuckDbEventStore.Open(_dataPath);
         var failed = await Assert.ThrowsAsync<VerificationFailedException>(() => migration.CutOverAsync(embedded, cancellationToken: Ct));
         var day = Assert.Single(failed.Days, d => d.Signal == "spans");
@@ -776,9 +823,74 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         Assert.Equal(30L, await Count(ch, "SELECT count() FROM spans WHERE span_id = 'v'"));
     }
 
+    // Council r2 (a flaky shutdown test on Windows): the server reads the state file (its status) while the migration
+    // replaces it; neither fails for the other's sake.
+    [Fact]
+    public async Task The_state_file_is_read_while_it_is_replaced()
+    {
+        var state = new EventMigrationState { Phase = EventMigrationPhase.Backfilling, ConnectionString = "Host=localhost", StartedAt = T0, Snapshot = [] };
+        state.Write(_dataPath);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var reader = Task.Run(() =>
+        {
+            var reads = 0;
+            for (; !stop.IsCancellationRequested; reads++)
+            {
+                Assert.NotNull(EventMigrationState.Read(_dataPath));
+            }
+
+            return reads;
+        });
+        var writes = 0;
+        for (; !stop.IsCancellationRequested; writes++)
+        {
+            (state with { Snapshot = [$"segments/events/seg-{writes}.parquet"] }).Write(_dataPath);
+        }
+
+        Assert.True(await reader > 0 && writes > 0);
+    }
+
+    // Council r2 (Neon): a profile sample's trace id NULL and empty are two rows (fingerprint rules 3): ClickHouse holds
+    // the one with none (dual-written), so the copy inserts the other, not a second copy of it. A checkpoint made by
+    // rules 2 is fingerprinted again.
+    [Fact]
+    public async Task A_profile_sample_s_empty_trace_id_is_not_taken_for_none()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        var none = Profile(1, ["main"]) with { TraceId = null };
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([none, Profile(1, ["main"]) with { TraceId = "" }], Ct);
+            await store.SealProfilesAsync(Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            using (var target = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connection }, Ct))
+            {
+                await target.AppendAsync([none], Ct);
+            }
+
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+            Assert.Equal(1L, Assert.Single(migration.State.Copied.Values).Inserted);
+        }
+
+        Assert.Equal(new long[] { 1, 1 }, await Counts(ch, "SELECT countIf(trace_id IS NULL), countIf(trace_id = '') FROM profile_samples"));
+        var old = EventMigrationState.Read(_dataPath)!;
+        (old with { Copied = old.Copied.ToDictionary(c => c.Key, c => c.Value with { PrintVersion = 2 }) }).Write(_dataPath);
+        using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        Assert.Equal(1, await reopened.FingerprintAsync(Ct));
+        Assert.True(Assert.Single(EventMigrationState.Read(_dataPath)!.Copied.Values).Fingerprinted);
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        var day = Assert.Single(await reopened.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "profile_samples");
+        Assert.Equal((2L, 2L, false), (day.Embedded, day.ClickHouse, day.Failed));
+    }
+
     // Council r1 (Neon): two versions of a span sent in one batch (one key) on two days, both checked in one batch (the
     // first day lost another row). ClickHouse holds another form of the second day's version: the second day refuses,
-    // naming the key; the first day, whose rows of the key match, doesn't name it.
+    // naming the key with its rows of that day (council r2); the first day, whose rows of the key match, doesn't name it.
     [Fact]
     public async Task A_key_whose_rows_differ_on_one_of_its_days_is_named_on_that_day()
     {
@@ -807,7 +919,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         Assert.Equal((false, 1L), (first.Failed, first.Inserted));
         Assert.DoesNotContain(first.Samples ?? [], s => s.Contains("'x'", StringComparison.Ordinal));
         Assert.Equal((true, 1L), (second.Failed, second.Changed));
-        Assert.Contains("2 in the segments, 3 in ClickHouse, which differ in other columns", Assert.Single(second.Samples!));
+        Assert.Contains("1 in the segments, 2 in ClickHouse, which differ in other columns", Assert.Single(second.Samples!));
     }
 
     // Council r1 (Neon): the check of metric points and profile samples (their light keys and identities, a profile
@@ -1079,6 +1191,75 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         Assert.Equal(2L, await Count(ch, "SELECT count() FROM events"));
     }
 
+    // Council r2 (Sol): after the command saved its baseline, a row in ClickHouse is changed in place (a mutation), its
+    // day's row count unchanged. The cutover counts that table again in full and refuses the row stored differently,
+    // rather than pass on the baseline's fingerprint; a later cutover from the baseline it saved back still refuses.
+    [Fact]
+    public async Task A_row_ClickHouse_changed_in_place_since_the_saved_baseline_fails_the_cutover()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Plain("s1", T0), Plain("s2", T0)], Ct);
+            await store.SealSpansAsync(Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+            await migration.SaveBaselineAsync(Ct);
+        }
+
+        await ch.ExecuteNonQueryAsync("ALTER TABLE spans UPDATE name = 'changed' WHERE span_id = 's1' SETTINGS mutations_sync = 1", null, null, Ct);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+            using var embedded = DuckDbEventStore.Open(_dataPath);
+            var failed = await Assert.ThrowsAsync<VerificationFailedException>(
+                () => reopened.CutOverAsync(embedded, cancellationToken: Ct, baseline: reopened.SavedBaseline));
+            var day = Assert.Single(failed.Days, d => d.Signal == "spans");
+            Assert.Equal((2L, 2L, 1L, 1L), (day.Embedded, day.ClickHouse, day.Missing, day.Changed));
+        }
+    }
+
+    // Council r2 (Sol): a key's rows on two days (two versions of a span sent in one batch, whose starts fall on two
+    // days): the segments hold the first day's, which ClickHouse lost, and ClickHouse holds another form of the key on the
+    // second day, which no segment holds. Each day's verdict is its own rows', whether the two days are checked in one
+    // batch or in two: the first day's row is copied back, the second day's row only warns (deleted since its copy).
+    [Theory]
+    [InlineData(1_000)]
+    [InlineData(1)]
+    public async Task A_day_s_verdict_is_the_same_whatever_days_share_its_batch(long checkRowsPerBatch)
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        var day = DateOnly.FromDateTime(T0.UtcDateTime);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Plain("x", T0.AddHours(-11)) with { IngestedAt = T0 }, Plain("f", T0)], Ct);
+            await store.SealSpansAsync(Ct);
+        }
+
+        using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+        await ch.ExecuteNonQueryAsync("ALTER TABLE spans DELETE WHERE span_id = 'x' SETTINGS mutations_sync = 1", null, null, Ct);
+        using (var target = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connection }, Ct))
+        {
+            await target.AppendAsync([Plain("x", T0) with { Kind = SpanKinds.Client }], Ct);
+        }
+
+        migration.CheckRowsPerBatch = checkRowsPerBatch;
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        Assert.Equal(
+            [(day.AddDays(-1), 1L, 1L, 1L, 0L, false), (day, 1L, 2L, 0L, 1L, false)],
+            (await migration.CutOverAsync(embedded, cancellationToken: Ct))
+                .Where(d => d.Signal == "spans").Select(d => (d.Day, d.Embedded, d.ClickHouse, d.Inserted, d.Deleted, d.Failed)));
+        Assert.Equal(["Client", "Server"], await Strings(ch, "SELECT kind FROM spans WHERE span_id = 'x' ORDER BY kind"));
+    }
+
     // Council r1 (Neon): after the command saved its baseline, a segment of late data (an old day) is sealed, copied, and
     // deleted by retention before the cutover. Its rows reached ClickHouse after the baseline: the cutover counts its day
     // again and reports them (more in ClickHouse), rather than trust the baseline for that day.
@@ -1183,7 +1364,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
 
         await ch.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
         var counts = await Counts(ch, """
-            SELECT uniqExactIf(query_id, match(query_id, ':move[0-9]+$')), countIf(match(query_id, ':verdict$')),
+            SELECT uniqExactIf(extract(query_id, ':move([0-9]+)'), match(query_id, ':move[0-9]+(_[0-9]+)?$')), countIf(match(query_id, ':verdict$')),
                    countIf(match(query_id, ':repair[0-9]+$'))
             FROM system.query_log
             WHERE type = 'QueryFinish' AND current_database = currentDatabase()
@@ -1565,7 +1746,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
             SELECT uniqExactIf(query_id, match(query_id, ':migration_spans_[0-9a-f]+:fix[0-9]+$')),
                    uniqExactIf(query_id, match(query_id, ':migration_events_[0-9a-f]+:fix[0-9]+$')),
                    uniqExactIf(query_id, match(query_id, ':fix[0-9]*$')),
-                   uniqExactIf(query_id, match(query_id, ':migration_events_[0-9a-f]+:move[0-9]+$')),
+                   uniqExactIf(replaceRegexpOne(query_id, '_[0-9]+$', ''), match(query_id, ':migration_events_[0-9a-f]+:move[0-9]+(_[0-9]+)?$')),
                    uniqExactIf(query_id, match(query_id, ':move$'))
             FROM system.query_log
             WHERE type = 'QueryFinish' AND current_database = currentDatabase() AND query_kind = 'Insert'
