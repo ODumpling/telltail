@@ -386,14 +386,22 @@ public static partial class TqlParser
             var span = TextSpan.Between(keyword.Span, _previous.Span);
             var join = pipeline.Lookups++;
             var found = lookups?.Find(table);
-            if (lookups is null || (found is null && lookups.Checking))
+            if (lookups is null || (found is null && lookups is { Checking: true, Complete: false }))
             {
                 // Checked only (see ParseAggregate): the table's columns aren't known, and any field defined before may be
                 // one of them after it. Those are read as attributes after it (any value), so the check refuses nothing the
-                // table could make right; a field of a built-in stays one (a column of that name is rarely meant).
-                foreach (var name in _scope!.Fields.Where(f => f.Value.Alias is not BuiltInProperty).Select(f => f.Key).ToList())
+                // table could make right; a field of a built-in stays one (a column of that name is rarely meant), unless
+                // the query is checked again because it didn't parse so (see ParseAggregate).
+                foreach (var field in _scope!.Fields.ToList())
                 {
-                    _scope.Fields.Remove(name);
+                    if (field.Value.Alias is not BuiltInProperty || forgetsBuiltIns)
+                    {
+                        _scope.Fields.Remove(field.Key);
+                    }
+                    else
+                    {
+                        KeptBuiltIns = true;
+                    }
                 }
 
                 return new(new LookupStage(table, keyColumn, value, [], null, join, span), null);
@@ -549,7 +557,13 @@ public static partial class TqlParser
                     _ => null,
                 };
                 var level = held is Property p && Resolve(p) is BuiltInProperty { Field: Query.BuiltIn.Level };
-                var column = new StatsColumn(i, type, name, nodes[i].Span) { Level = level, MayBeLevel = !level && held is not null && ReadsLevel(held) };
+                var text = nodes[i].ToString()!;
+                var column = new StatsColumn(i, type, name, nodes[i].Span)
+                {
+                    Level = level,
+                    MayBeLevel = !level && held is not null && ReadsLevel(held),
+                    Of = name == text ? null : text,
+                };
                 rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
                 output.Add((name, rows.Fields[name]));
             }
@@ -828,7 +842,8 @@ public static partial class TqlParser
                 _ => resolved.KeyType(),
             };
             var aggregate = pipeline.Stats && (resolved is StatsColumn s2 ? s2.Index >= pipeline.Keys.Count : type == ColumnType.Number && ReadsAggregate(value, pipeline.Keys.Count));
-            return new PipelineColumn(name, value, type, aggregate ? ColumnKind.Aggregate : ColumnKind.Group);
+            var of = resolved is StatsColumn s3 ? s3.Of ?? s3.Name : null;
+            return new PipelineColumn(name, value, type, aggregate ? ColumnKind.Aggregate : ColumnKind.Group, of == name ? null : of);
         }
     }
 }

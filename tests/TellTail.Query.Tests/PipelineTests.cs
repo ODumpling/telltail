@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using TellTail.Query.Sql;
 
 namespace TellTail.Query.Tests;
@@ -56,6 +57,21 @@ public sealed class PipelineTests
         Assert.Equal(
             columns,
             string.Join(", ", TqlParser.ParseAggregate(tql, lookups: Owners()).Columns.Select(c => $"{c.Name}:{c.Type.ToString().ToLowerInvariant()}:{c.Kind.ToString().ToLowerInvariant()}")));
+
+    // Sol r3: charts read a count's empty buckets as 0 and a time bucket's width from the column's text.
+    [Fact]
+    public void Columns_named_with_as_say_what_they_hold()
+    {
+        var query = TqlParser.ParseAggregate("| stats count(*) as n, max(Bytes) by time(5m) as t, @Service, Http.Route as route | eval m = n, k = n * 2");
+
+        Assert.Equal(
+            ["t:time(5m)", "@Service:", "route:Http.Route", "n:count(*)", "max(Bytes):", "m:count(*)", "k:"],
+            query.Columns.Select(c => $"{c.Name}:{c.Of}"));
+        Assert.All(TqlParser.ParseAggregate("select count(*) group by time(5m)").Columns, c => Assert.Null(c.Of));
+        Assert.Equal(
+            """{"name":"n","type":"number","kind":"aggregate","of":"count(*)"}|{"name":"k","type":"number","kind":"aggregate"}""",
+            string.Join('|', query.Columns.Where(c => c.Name is "n" or "k").Select(c => JsonSerializer.Serialize(c, new JsonSerializerOptions(JsonSerializerDefaults.Web)))));
+    }
 
     [Theory]
     [InlineData("select count(*) | stats count(*)", "select queries can't be piped")]
@@ -115,6 +131,8 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) by time(5m) as t | where t <= t", "t is a time bucket")]
     [InlineData("| stats count(*) by time(5m) as t | where (if count(*) > 0 then t else null) = null", "t is a time bucket")]
     [InlineData("| stats count(*) by time(5m) | eval x = time(5m) + 1", "time(5m) is a time bucket")]
+    [InlineData("| stats count(*) by time(5m) | where time(5m) not in [null]", "time(5m) is a time bucket")]
+    [InlineData("| stats count(*) by time(5m) as t | eval u = t | where u in [null]", "u is a time bucket")]
     [InlineData("| sort if @Level = 'Error' then A else B", "Can't tell whether this if gives a number, text or a boolean")]
     [InlineData("| stats first(@Level) as l by @Service | where l >= 'Loud'", "l >= compares severity; use one of")]
     [InlineData("| stats count(*) by @Level as l | eval x = if count(*) > 0 then l else 'Error' | where x >= 'Warning'", "@Level >= compares severity; compare it with a level name")]
@@ -155,6 +173,11 @@ public sealed class PipelineTests
             ["owners", "geo-ip", "t3"],
             TqlParser.LookupReferences("lookup = 1 | lookup owners on a = b | eval lookup = 1 | lookup `geo-ip` on a = b | LOOKUP 't3' on a = b | where lookup = 'x'"));
         Assert.Empty(TqlParser.LookupReferences("| `lookup` x on a = b"));
+
+        // A query too long to parse names no table, so none is read for it (and a huge one isn't scanned).
+        var longest = "| lookup owners on a = b" + new string(' ', TqlParser.MaxLength - 24);
+        Assert.Equal(["owners"], TqlParser.LookupReferences(longest));
+        Assert.Empty(TqlParser.LookupReferences(longest + " "));
     }
 
     [Fact]
@@ -245,6 +268,40 @@ public sealed class PipelineTests
             Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Shadowed, lookups: QueryLookups.ForChecking().AddColumns("owners", ["service", "tier"]))).Message,
             StringComparison.Ordinal);
         TqlParser.ParseAggregate(Shadowed, lookups: QueryLookups.ForChecking().AddColumns("owners", ["service", "team"]));
+
+        // Sol r3: a field of a built-in the table may give a column of its name (text) passes either way it turns out; what
+        // fails both ways (or before the lookup) is still the error, the first way's.
+        const string Retyped = "| eval team = @Timestamp | lookup owners on service = @Service | where team = 'green'";
+        foreach (var lookups in (QueryLookups?[])[null, QueryLookups.ForChecking()])
+        {
+            TqlParser.ParseAggregate(Retyped, lookups: lookups);
+            Assert.Contains(
+                "Compare @Timestamp with a date/time string",
+                Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Retyped + " and team > now() - 1h", lookups: lookups)).Message,
+                StringComparison.Ordinal);
+            Assert.Contains(
+                "Unexpected",
+                Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| eval team = @Timestamp | lookup owners on service = @Service | where team = )", lookups: lookups)).Message,
+                StringComparison.Ordinal);
+        }
+
+        Assert.Contains(
+            "Compare @Timestamp with a date/time string",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Retyped, lookups: QueryLookups.ForChecking().AddColumns("owners", ["service", "tier"]))).Message,
+            StringComparison.Ordinal);
+    }
+
+    // Sol r2: a query is checked before it runs with every table there is, so a table that isn't there is the error before
+    // another's rows are read.
+    [Fact]
+    public void Checked_with_every_table_there_is_a_lookup_of_another_is_an_error()
+    {
+        var every = QueryLookups.ForChecking(complete: true).AddColumns("owners", ["service", "team"]);
+        TqlParser.ParseAggregate("| lookup owners on service = @Service", lookups: every);
+        Assert.Contains(
+            "There's no lookup table named other",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup owners on service = @Service | lookup other on k = @Service", lookups: every)).Message,
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -413,7 +470,7 @@ public sealed class PipelineTests
         var statement = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", ["timestamp >= {from:DateTime64(9)}"], "{limit:UInt32}");
         Assert.Equal(
             "SELECT tql_c0 AS tql_o0, tql_c1 AS tql_o1, tql_c2 AS tql_o2 FROM (SELECT if(match(message, {tql1:String}), extract(message, {tql1:String}), NULL) AS tql_c0, "
-            + "count(*) AS tql_c1, max(arrayMap(tql_l2 -> arrayFilter(v -> isFinite(v), [toNullable(if(match(tql_l2, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(tql_l2), NULL))])[1], "
+            + "count(*) AS tql_c1, max(arrayMap(tql_l2 -> arrayFilter(v -> isFinite(v), [toNullable(if(match(tql_l2, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(replaceRegexpOne(replaceRegexpOne(tql_l2, '^(-?)0+([0-9])', '\\\\1\\\\2'), '([eE][+-]?)0+([0-9])', '\\\\1\\\\2')), NULL))])[1], "
             + "[if(match(message, {tql1:String}), regexpExtract(message, {tql1:String}, 2), NULL)])[1]) AS tql_c2 "
             + "FROM events WHERE timestamp >= {from:DateTime64(9)} AND (level = {tql0:String}) GROUP BY tql_c0) AS tql_s "
             + "WHERE coalesce(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] > toFloat64({tql2:Float64}), false) "
@@ -475,14 +532,19 @@ public sealed class PipelineTests
         var query = TqlParser.ParseAggregate("| stats count(*) by Big | where Big = 9007199254740993 or 9007199254740993 < Big");
         var duck = SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1");
         Assert.Contains(
-            "coalesce(CASE WHEN regexp_full_match(tql_c0, '-?[0-9]+') THEN TRY_CAST(tql_c0 AS HUGEINT) END = CAST($tql1 AS HUGEINT), ",
+            "coalesce(CASE WHEN regexp_full_match(tql_c0, '-?[0-9]{1,20}') AND TRY_CAST(tql_c0 AS HUGEINT) BETWEEN CAST('-9223372036854775808' AS HUGEINT) "
+            + "AND CAST('18446744073709551615' AS HUGEINT) THEN TRY_CAST(tql_c0 AS HUGEINT) END = CAST($tql1 AS HUGEINT), ",
             duck.Sql,
             StringComparison.Ordinal);
         Assert.Contains("TRY_CAST(tql_c0 AS HUGEINT) END > CAST($tql1 AS HUGEINT), ", duck.Sql, StringComparison.Ordinal); // flipped
         Assert.Equal("9007199254740993", duck.Parameters.Single(p => p.Name == "tql1").Value);
 
         var clickHouse = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql;
-        Assert.Contains("coalesce(if(match(tql_c0, '^-?[0-9]+$'), toInt128OrNull(tql_c0), NULL) = toInt128({tql1:String}), ", clickHouse, StringComparison.Ordinal);
+        Assert.Contains(
+            "coalesce(if(match(tql_c0, '^-?[0-9]{1,20}$') AND toInt128OrNull(tql_c0) BETWEEN toInt128('-9223372036854775808') AND toInt128('18446744073709551615'), "
+            + "toInt128OrNull(tql_c0), NULL) = toInt128({tql1:String}), ",
+            clickHouse,
+            StringComparison.Ordinal);
     }
 
     [Fact]

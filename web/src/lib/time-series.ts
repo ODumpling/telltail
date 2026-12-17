@@ -1,4 +1,4 @@
-import type { AggregateQueryResult } from '@/lib/api'
+import { columnText, type AggregateQueryResult } from '@/lib/api'
 
 const unitMs = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const
 
@@ -71,7 +71,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
     times,
     hidden: ranked.length - shown.length,
     series: shown.map(({ label, aggregate, group, points }) => {
-      const empty = !result.partial && result.columns[aggregate].name.startsWith('count(') ? 0 : null
+      const empty = !result.partial && columnText(result.columns[aggregate]).startsWith('count(') ? 0 : null
       const filled = empty === null ? [] : times.map((t) => !points.has(t))
       return {
         label,
@@ -87,7 +87,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
 /** Every bucket start from the one holding `from` to the last before `to` (or the data's own extent). */
 export function bucketTimes(result: AggregateQueryResult, timeIndex: number, dataTimes: number[]) {
   const unique = [...new Set(dataTimes)].sort((a, b) => a - b)
-  const width = bucketWidth(result.columns[timeIndex].name)
+  const width = bucketWidth(columnText(result.columns[timeIndex]))
   if (!width) return unique
   const first = unique[0]
   const last = unique[unique.length - 1]

@@ -37,8 +37,11 @@ public sealed record Pipeline(IReadOnlyList<PipeStage> Stages, IReadOnlyList<Pip
     public override string ToString() => Stages.Count == 0 ? "fields @Timestamp, @Level, @Message" : string.Join(" | ", Stages);
 }
 
-/// <summary>A result column of a piped query: its name and the value it holds (of the rows the last stage gives).</summary>
-public sealed record PipelineColumn(string Name, Operand Value, ColumnType Type, ColumnKind Kind);
+/// <summary>
+/// A result column of a piped query: its name and the value it holds (of the rows the last stage gives); <see cref="Of"/>,
+/// for a column of a stats stage's key or aggregate named otherwise, that key's or aggregate's TQL text.
+/// </summary>
+public sealed record PipelineColumn(string Name, Operand Value, ColumnType Type, ColumnKind Kind, string? Of = null);
 
 /// <summary>A stage of a <see cref="Pipeline"/>. <see cref="object.ToString"/> is the stage as TQL.</summary>
 public abstract record PipeStage(TextSpan Span) : TqlNode(Span);
@@ -129,6 +132,12 @@ public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSp
     /// refused, as ordering such an <c>if</c> is before stats.
     /// </summary>
     public bool MayBeLevel { get; init; }
+
+    /// <summary>
+    /// The key's or aggregate's TQL text when an <c>as</c> name gives the column another (<c>count(*)</c> for
+    /// <c>count(*) as n</c>), so charts still read it as what it is (a count, a time bucket); else null.
+    /// </summary>
+    public string? Of { get; init; }
 
     public override string ToString() => Name;
 }

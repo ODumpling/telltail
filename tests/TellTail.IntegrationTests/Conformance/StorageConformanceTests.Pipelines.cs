@@ -14,8 +14,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     [
         """
         [
-          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308, "Tags": ["a", "b", "c"], "Neg": -9007199254740992 },
-          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308, "Tags": [], "Neg": -9007199254740993 },
+          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308, "Tags": ["a", "b", "c"], "Neg": -9007199254740992, "Edge": 18446744073709551615, "Zeros": "00000000000000000001.25" },
+          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308, "Tags": [], "Neg": -9007199254740993, "Edge": 18446744073709551616.0, "Zeros": "-1.25e0000000000000000000003" },
           { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" }, "Big": "9007199254740993", "Tags": "xy" }
         ]
         """,
@@ -43,7 +43,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             "@Level = 'Error' | parse @Message 'user=(\\w+) took (\\d+)ms' as user, ms | stats count(*) as n, sum(to_number(ms)) as total by user | sort total desc");
 
         Assert.Equal(
-            """[{"name":"user","type":"string","kind":"group"},{"name":"n","type":"number","kind":"aggregate"},{"name":"total","type":"number","kind":"aggregate"}]""",
+            """[{"name":"user","type":"string","kind":"group"},{"name":"n","type":"number","kind":"aggregate","of":"count(*)"},{"name":"total","type":"number","kind":"aggregate","of":"sum(to_number(ms))"}]""",
             result.GetProperty("columns").GetRawText());
         Assert.Equal(["bob|1|3400", "alice|1|80", "dave|1|1", "null|1|null"], Rows(result));
         Assert.False(result.TryGetProperty("drilldown", out var drilldown) && drilldown.ValueKind != JsonValueKind.Null);
@@ -99,6 +99,9 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("to_number(Code) = 0.1", new[] { "precise" })]
     [InlineData("to_number(Code) = 4.9e-324", new[] { "tiny" })]
     [InlineData("has(Code) and to_number(Code) = null", new[] { "user=alice took 80ms", "user=carol took 7ms", "no user here", "user=bob took 15ms" })]
+    // 25.8 misreads 20 or more leading zeros.
+    [InlineData("to_number(Zeros) = 1.25", new[] { "user=alice took 120ms" })]
+    [InlineData("to_number(Zeros) = -1250", new[] { "user=bob took 3400ms" })]
     public async Task To_number_reads_text_as_a_number(string filter, string[] messages)
     {
         var data = await Backend.DatasetAsync("pipelines", PipelineData);
@@ -114,7 +117,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(["500|1", "200|1", "x|1"], Rows(byStatus));
         Assert.Equal(
-            """[{"name":"time(1h)","type":"time","kind":"group"},{"name":"n","type":"number","kind":"aggregate"},{"name":"half","type":"number","kind":"aggregate"}]""",
+            """[{"name":"time(1h)","type":"time","kind":"group"},{"name":"n","type":"number","kind":"aggregate","of":"count(*)"},{"name":"half","type":"number","kind":"aggregate"}]""",
             hourly.GetProperty("columns").GetRawText());
         Assert.Equal(["10:00|3|1.5", "11:00|2|1", "12:00|5|2.5"], Rows(hourly));
 
@@ -243,6 +246,28 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(["-9007199254740993", "-9007199254740992"], Rows(rows));
         Assert.Equal(["-9007199254740992|1", "-9007199254740993|1"], Rows(grouped));
+    }
+
+    /// <summary>
+    /// 2^64 - 1 (an unsigned integer) and 2^64 (a double, which a store may write as its digits) are the same double: the
+    /// double is the larger, and a key compares with an integer of 2^64 as its attribute does before stats.
+    /// </summary>
+    [Fact]
+    public async Task Integers_and_doubles_at_two_to_the_64_keep_their_order()
+    {
+        const string Groups = "| stats count(*) by Edge, @Message | where Edge != null";
+        var before = await PipelineAsync("Edge = 18446744073709551616 | fields @Message");
+        var after = await PipelineAsync($"{Groups} | where Edge = 18446744073709551616 | fields @Message");
+        var descending = await PipelineAsync($"{Groups} | sort Edge desc | fields @Message");
+        var ascending = await PipelineAsync($"{Groups} | sort Edge | fields @Message");
+        var rows = await PipelineAsync("has(Edge) | sort Edge desc | fields @Message");
+
+        string[] bob = ["user=bob took 3400ms"], both = ["user=bob took 3400ms", "user=alice took 120ms"];
+        Assert.Equal(bob, Rows(before));
+        Assert.Equal(bob, Rows(after));
+        Assert.Equal(both, Rows(descending));
+        Assert.Equal(both.Reverse(), Rows(ascending));
+        Assert.Equal(both, Rows(rows));
     }
 
     /// <summary>

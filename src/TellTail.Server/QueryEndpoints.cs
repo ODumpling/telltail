@@ -66,8 +66,9 @@ public static class QueryEndpoints
         {
             if (infos.Count > 0)
             {
-                // Checked first with the tables' columns only, so a query that doesn't parse reads no table's rows.
-                var columns = QueryLookups.ForChecking();
+                // Checked first with the tables' columns only, so a query that doesn't parse (or names a table that isn't there)
+                // reads no table's rows.
+                var columns = QueryLookups.ForChecking(complete: true);
                 infos.ForEach(info => columns.AddColumns(info.Name, info.Columns));
                 TqlParser.ParseAggregate(request.Query ?? "", computed, variables, columns);
             }

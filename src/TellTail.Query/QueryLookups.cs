@@ -35,12 +35,17 @@ public sealed class QueryLookups
     /// <summary>
     /// Lookups to check queries with (a dashboard panel or saved query as it is saved), not to run them: tables are
     /// added by their columns only (<see cref="AddColumns"/>), so a lookup of one gives its columns as fields, typed as
-    /// they run, but binds no rows; a lookup of a table not added is checked as without tables (its fields unknown).
+    /// they run, but binds no rows; a lookup of a table not added is checked as without tables (its fields unknown),
+    /// unless <paramref name="complete"/>: every table there is was added (as a query is checked before it runs, so a
+    /// table that isn't there is the error before any table's rows are read).
     /// </summary>
-    public static QueryLookups ForChecking() => new() { Checking = true };
+    public static QueryLookups ForChecking(bool complete = false) => new() { Checking = true, Complete = complete };
 
     /// <summary>Whether this only checks queries (see <see cref="ForChecking"/>).</summary>
     public bool Checking { get; private init; }
+
+    /// <summary>Whether a table not added isn't there (see <see cref="ForChecking"/>).</summary>
+    public bool Complete { get; private init; }
 
     /// <summary>Adds a table by its columns (the header), to check queries with (see <see cref="ForChecking"/>).</summary>
     public QueryLookups AddColumns(string name, IReadOnlyList<string> columns)

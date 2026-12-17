@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 
 namespace TellTail.Query;
@@ -79,9 +80,29 @@ public static partial class TqlParser
     {
         CheckLength(text);
         var piped = IsPipeline(text);
-        return Folding(
-            fold => new Parser(text, TqlTarget.Events, computed, variables: variables, fold: fold, lookups: lookups),
-            parser => piped ? parser.ParsePipeline() : parser.ParseSelect());
+        Parser? last = null;
+        try
+        {
+            return Folding(
+                fold => last = new Parser(text, TqlTarget.Events, computed, variables: variables, fold: fold, lookups: lookups),
+                parser => piped ? parser.ParsePipeline() : parser.ParseSelect());
+        }
+        catch (TqlException error) when (last is { KeptBuiltIns: true })
+        {
+            // A field of a built-in kept past a lookup of a table not known yet, which may give it a column of its name
+            // (text): checked again with it forgotten too, so the query passes if it would either way the table turns out.
+            try
+            {
+                return Folding(
+                    fold => new Parser(text, TqlTarget.Events, computed, variables: variables, fold: fold, lookups: lookups, forgetsBuiltIns: true),
+                    parser => parser.ParsePipeline());
+            }
+            catch (TqlException)
+            {
+                ExceptionDispatchInfo.Throw(error);
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -277,11 +298,17 @@ public static partial class TqlParser
 
     /// <summary>
     /// The lookup tables <paramref name="text"/>'s <c>lookup</c> stages name, in order, without parsing it (those before
-    /// the first unreadable token for a query that doesn't parse).
+    /// the first unreadable token for a query that doesn't parse; none for one longer than <see cref="MaxLength"/>, which
+    /// parsing refuses before it reads a table).
     /// </summary>
     public static IReadOnlyList<string> LookupReferences(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
+        if (text.Length > MaxLength)
+        {
+            return [];
+        }
+
         var names = new List<string>();
         var lexer = new TqlLexer(text);
         try
@@ -381,8 +408,14 @@ public static partial class TqlParser
     // stays, its condition always true); see Folding.
     private sealed partial class Parser(
         string text, TqlTarget target, ComputedFields? computed, bool definition = false, QueryVariables? variables = null, bool fold = true,
-        QueryLookups? lookups = null)
+        QueryLookups? lookups = null, bool forgetsBuiltIns = false)
     {
+        /// <summary>
+        /// Whether a lookup of a table not known kept a field of a built-in (see ParseLookupStage): the query is then
+        /// checked again with <c>forgetsBuiltIns</c>, which forgets those too.
+        /// </summary>
+        public bool KeptBuiltIns { get; private set; }
+
         // Comparisons on a variable set to All are AllVariableConditions (Leave), with the comparison as it is with a value
         // (Shape): the and and or that hold one are built without it, an if whose condition is one is its then value
         // (Unconditional), and a where or having that is nothing else has none (Kept).
@@ -2115,6 +2148,12 @@ public static partial class TqlParser
             if (left is not Property property)
             {
                 throw new TqlException(_clause is not null ? AggregateOperatorHint(left, name, _clause) : $"Put a property before {name} and a list after it, such as @Level {name} ['Error', 'Fatal'].", TextSpan.Between(left.Span, op.Span));
+            }
+
+            // After stats, a time bucket is no value to list (as in RequireValueOperand).
+            if (StatsColumnIn(property) is { Type: ColumnType.Time })
+            {
+                RequireValueOperand(property);
             }
 
             if (_current.Kind == TokenKind.Variable)

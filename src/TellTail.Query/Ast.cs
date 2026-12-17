@@ -970,7 +970,7 @@ public sealed record AggregateQuery(
     /// <see cref="Query.Pipeline.Columns"/>.
     /// </summary>
     public IReadOnlyList<ResultColumn> Columns => Pipeline is { } pipeline
-        ? [.. pipeline.Columns.Select(c => new ResultColumn(c.Name, c.Type, c.Kind))]
+        ? [.. pipeline.Columns.Select(c => new ResultColumn(c.Name, c.Type, c.Kind) { Of = c.Of })]
         :
         [
             .. GroupBy.Select(g => new ResultColumn(g.ToString()!, g.Type, ColumnKind.Group)),
@@ -1079,7 +1079,15 @@ public abstract record GroupKey(TextSpan Span) : TqlNode(Span)
 }
 
 /// <summary>A column of an aggregate result.</summary>
-public sealed record ResultColumn(string Name, ColumnType Type, ColumnKind Kind);
+public sealed record ResultColumn(string Name, ColumnType Type, ColumnKind Kind)
+{
+    /// <summary>
+    /// A piped query's column of a stats key or aggregate named otherwise (<c>count(*) as n</c>): the key's or
+    /// aggregate's TQL text (<c>count(*)</c>), so charts still read it as what it is. Not written when null.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Of { get; init; }
+}
 
 /// <summary>Whether a result column is a group key or an aggregate. Serialized as lower-case text.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<ColumnKind>))]

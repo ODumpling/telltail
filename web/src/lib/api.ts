@@ -473,8 +473,14 @@ export const eventContextQuery = (id: string, same: readonly ContextNarrowing[])
 
 export type ColumnType = 'time' | 'string' | 'number' | 'json'
 
-/** A result column: a `group by` key or an aggregate, named by its TQL text (`time(5m)`, `count(*)`). */
-export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'aggregate' }
+/**
+ * A result column: a `group by` key or an aggregate, named by its TQL text (`time(5m)`, `count(*)`). `of`, for a piped
+ * query's column of a stats key or aggregate named otherwise (`count(*) as n`), is that key's or aggregate's text.
+ */
+export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'aggregate'; of?: string }
+
+/** What a result column holds, as TQL: its key's or aggregate's text, even when `as` named it otherwise. */
+export const columnText = (column: ResultColumn) => column.of ?? column.name
 
 /**
  * An aggregate query's result: group keys then aggregates, one row (values in column order) per group.

@@ -157,8 +157,12 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string ExactInteger(string text) => $"CAST({text} AS HUGEINT)";
 
-    // TRY_CAST would also read text such as '1.5' or ' 1' as an integer, so only digits are cast.
-    public string JsonTextInteger(string text) => $"CASE WHEN regexp_full_match({text}, '-?[0-9]+') THEN TRY_CAST({text} AS HUGEINT) END";
+    // TRY_CAST would also read text such as '1.5' or ' 1' as an integer, so only digits are cast (JSON writes none
+    // with leading zeros, so 20 digits hold every integer of the range).
+    public string JsonTextInteger(string text) =>
+        $"CASE WHEN regexp_full_match({text}, '-?[0-9]{{1,20}}') AND TRY_CAST({text} AS HUGEINT) BETWEEN {MinInteger} AND {MaxInteger} THEN TRY_CAST({text} AS HUGEINT) END";
+
+    private const string MinInteger = "CAST('-9223372036854775808' AS HUGEINT)", MaxInteger = "CAST('18446744073709551615' AS HUGEINT)";
 
     // nullif(x, 0) is CASE WHEN x = 0 THEN NULL ELSE x END with x copied, so a lambda over a one-element list reads it once.
     public SqlFragment NullIfZero(SqlFragment expression) => $"list_filter([{expression}], lambda v: v <> 0)[1]";

@@ -214,7 +214,8 @@ public interface ISqlDialect
 
     /// <summary>
     /// SQL expression: JSON text <paramref name="text"/> (as <see cref="JsonText"/> writes one) as an exact integer, of
-    /// <see cref="JsonInteger"/>'s type, when it is an integer's digits (an optional <c>-</c> then digits); else NULL.
+    /// <see cref="JsonInteger"/>'s type, when it is an integer's digits (an optional <c>-</c> then digits) in its range (from
+    /// -2^63 to 2^64 - 1, the integers a JSON value holds: a double of 2^64 or more may be written as digits); else NULL.
     /// </summary>
     string JsonTextInteger(string text);
 

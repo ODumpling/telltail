@@ -165,6 +165,13 @@ public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         Assert.Equal(held, cache.RecentCount);
         Assert.True(held < LookupTableCache.MaxRecent);
+
+        // Nor for one that also looks up a table that isn't there (Sol r2).
+        var missing = await admin.PostAsJsonAsync("/api/query", new { query = "| lookup `unread-owners` on service = @Service | lookup `no-owners` on k = @Service" }, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+        Assert.Contains("There's no lookup table named no-owners", await missing.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal(held, cache.RecentCount);
     }
 }
 

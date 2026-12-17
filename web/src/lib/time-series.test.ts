@@ -40,6 +40,26 @@ describe('toTimeSeries', () => {
     })
   })
 
+  // Sol r3: a piped query's `count(*) as n by time(5m) as t` was neither filled nor read as 5-minute buckets.
+  it('reads columns named with as by what they hold', () => {
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: 't', type: 'time', kind: 'group', of: 'time(5m)' },
+        { name: 'n', type: 'number', kind: 'aggregate', of: 'count(*)' },
+      ],
+      rows: [[iso(t0 + 5 * minute), 3]],
+      truncated: false,
+      from: iso(t0 + 2 * minute),
+      to: iso(t0 + 15 * minute),
+    }
+
+    expect(toTimeSeries(result)).toEqual({
+      times: [t0, t0 + 5 * minute, t0 + 10 * minute],
+      hidden: 0,
+      series: [{ label: 'n', aggregate: 1, values: [0, 3, 0], filled: [true, false, true] }],
+    })
+  })
+
   it('leaves gaps for counts too when having or limit may have dropped buckets', () => {
     const result: AggregateQueryResult = {
       columns: [

@@ -134,17 +134,27 @@ public static partial class SqlTranslator
                 StatsColumn column => ColumnOrder(StatsAlias(column), column.Type, direction),
                 BuiltInProperty { Field: BuiltIn.Timestamp } => [$"{Column(BuiltIn.Timestamp).Column} {direction}"],
                 BuiltInProperty { Field: BuiltIn.Id } => [$"{dialect.UuidOrder(Column(BuiltIn.Id).Column)} {direction}"],
-                _ when KeyValue(value).ToString() is var sql && value.KeyType() == ColumnType.Json =>
-                    [$"{dialect.JsonTextNumber(sql)} {direction}", $"{dialect.JsonTextInteger(sql)} {direction}", $"{sql} {direction}"],
+                _ when KeyValue(value).ToString() is var sql && value.KeyType() == ColumnType.Json => JsonOrder(sql, direction),
                 _ => [$"{KeyValue(value)} {direction}"],
             };
         }
 
         private IEnumerable<string> ColumnOrder(string column, ColumnType type, string direction) => type switch
         {
-            ColumnType.Json => [$"{dialect.JsonTextNumber(column)} {direction}", $"{dialect.JsonTextInteger(column)} {direction}", $"{column} {direction}"],
+            ColumnType.Json => JsonOrder(column, direction),
             ColumnType.Number => [$"{dialect.NullIfNotFinite(dialect.Double(column))} {direction}"],
             _ => [$"{column} {direction}"],
         };
+
+        // A JSON value's order: numbers by their double, then those a double ties by their exact value: an integer as
+        // itself, any other number as just past the integers on its side (a double ties with an integer of the range only
+        // at 2^64, which 2^64 - 1 rounds to, and is the larger), then as text.
+        private string[] JsonOrder(string text, string direction)
+        {
+            var number = dialect.JsonTextNumber(text);
+            var exact = $"coalesce({dialect.JsonTextInteger(text)}, CASE WHEN {number} >= 0 THEN {dialect.ExactInteger("'18446744073709551616'")} "
+                + $"WHEN {number} < 0 THEN {dialect.ExactInteger("'-9223372036854775809'")} END)";
+            return [$"{number} {direction}", $"{exact} {direction}", $"{text} {direction}"];
+        }
     }
 }

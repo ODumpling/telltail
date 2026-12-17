@@ -279,18 +279,23 @@ public sealed class ClickHouseDialect : ISqlDialect
             : $"if(match({text}, {pattern}), regexpExtract({text}, {pattern}, {group}), NULL)");
 
     // The pattern is ours (not query text). toFloat64OrNull parses to the nearest double; one past the range is infinite.
+    // Some versions misread 20 or more leading zeros (00000000000000000001.25 as 0.25, 1e00000000000000000003 as 1), so
+    // the integer part's and the exponent's are dropped first.
     public SqlFragment ToNumber(SqlFragment expression, string name) => Let(expression, name, text =>
-        NullIfNotFinite($"if(match({text}, '^{ISqlDialect.NumberPattern}$'), toFloat64OrNull({text}), NULL)"));
+        NullIfNotFinite($"if(match({text}, '^{ISqlDialect.NumberPattern}$'), toFloat64OrNull({WithoutLeadingZeros(text)}), NULL)"));
+
+    private static string WithoutLeadingZeros(string text) =>
+        $@"replaceRegexpOne(replaceRegexpOne({text}, '^(-?)0+([0-9])', '\\1\\2'), '([eE][+-]?)0+([0-9])', '\\1\\2')";
 
     public string UuidText(string expression) => $"toString({expression})";
 
     public string JsonTextValue(string text, SqlType type) => JsonValue(text, ReadText, type);
 
-    // Each chunk read as an array of rows, the arrays joined, one row per element.
     // ClickHouse folds a constant join key (if with a constant condition drops the branch that reads the event) and then
     // can't tell which side it belongs to (INVALID_JOIN_ON_EXPRESSION): the condition on the event's time keeps it the event's.
     public string LookupKey(string value, string timestamp) => $"if({timestamp} = {timestamp}, {value}, NULL)";
 
+    // Each chunk read as an array of rows, the arrays joined, one row per element.
     public string LookupRelation(IReadOnlyList<string> chunks, int columns, string name)
     {
         const string Type = "'Array(Array(Nullable(String)))'";
@@ -380,7 +385,9 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string ExactInteger(string text) => $"toInt128({text})";
 
-    public string JsonTextInteger(string text) => $"if(match({text}, '^-?[0-9]+$'), toInt128OrNull({text}), NULL)";
+    // A double of 2^64 or more is written as its digits (18446744073709552000), so the range is checked too.
+    public string JsonTextInteger(string text) =>
+        $"if(match({text}, '^-?[0-9]{{1,20}}$') AND toInt128OrNull({text}) BETWEEN toInt128('-9223372036854775808') AND toInt128('18446744073709551615'), toInt128OrNull({text}), NULL)";
 
     public SqlFragment NullIfZero(SqlFragment expression) => $"nullIf({expression}, 0)";
 
