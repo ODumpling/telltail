@@ -16,12 +16,12 @@ public abstract partial class StorageConformanceTests<TBackend>
         [
           { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308, "Tags": ["a", "b", "c"], "Neg": -9007199254740992, "Edge": 18446744073709551615, "Zeros": "00000000000000000001.25" },
           { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308, "Tags": [], "Neg": -9007199254740993, "Edge": 18446744073709551616.0, "Zeros": "-1.25e0000000000000000000003" },
-          { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" }, "Big": "9007199254740993", "Tags": "xy" }
+          { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" }, "Big": "9007199254740993", "Tags": "xy", "Zeros": "6.15e-2" }
         ]
         """,
         """
         [
-          { "timestamp": "2026-12-03T11:00:00Z", "service": "web", "message": "user=carol took 7ms", "Code": " 42" },
+          { "timestamp": "2026-12-03T11:00:00Z", "service": "web", "message": "user=carol took 7ms", "Code": " 42", "Zeros": "9007199254740993.0000000000000000001" },
           { "timestamp": "2026-12-03T11:30:00Z", "service": "db", "level": "Error", "message": "no user here", "Code": "1e999" }
         ]
         """,
@@ -91,17 +91,21 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>to_number() reads the same numbers on every store and in live tail; anything else is null.</summary>
     [Theory]
-    // 25.8 reads a subnormal number (4.9e-324) as 0, written in a query too: equal to it everywhere, but not over 0 there.
+    // A subnormal number (4.9e-324) is no larger than 1e-300, but larger than 0 (on 25.8 too: it reads with precise float
+    // parsing, though a subnormal written in the query itself reads there as 0).
     [InlineData("to_number(Code) > 1e-300", new[] { "user=alice took 120ms", "user=dave took 1ms, user=eve took 2ms", "big", "precise" })]
     [InlineData("to_number(Code) < 0", new[] { "user=bob took 3400ms" })]
     [InlineData("to_number(Code) = 7", new[] { "user=dave took 1ms, user=eve took 2ms" })]
     [InlineData("to_number(Code) = 1.2345678901234568e29", new[] { "big" })]
     [InlineData("to_number(Code) = 0.1", new[] { "precise" })]
-    [InlineData("to_number(Code) = 4.9e-324", new[] { "tiny" })]
+    [InlineData("to_number(Code) > 0 and to_number(Code) < 1e-300", new[] { "tiny" })]
     [InlineData("has(Code) and to_number(Code) = null", new[] { "user=alice took 80ms", "user=carol took 7ms", "no user here", "user=bob took 15ms" })]
-    // 25.8 misreads 20 or more leading zeros.
+    // 25.8's fast float parsing misreads 20 or more leading zeros, some ordinary decimals (6.15e-2) and numbers of 20 or
+    // more significant digits past halfway between two doubles.
     [InlineData("to_number(Zeros) = 1.25", new[] { "user=alice took 120ms" })]
     [InlineData("to_number(Zeros) = -1250", new[] { "user=bob took 3400ms" })]
+    [InlineData("to_number(Zeros) = 0.0615", new[] { "user=alice took 80ms" })]
+    [InlineData("to_number(Zeros) > 9007199254740992", new[] { "user=carol took 7ms" })]
     public async Task To_number_reads_text_as_a_number(string filter, string[] messages)
     {
         var data = await Backend.DatasetAsync("pipelines", PipelineData);

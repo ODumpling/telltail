@@ -71,7 +71,7 @@ public static class QueryEndpoints
                 var columns = QueryLookups.ForChecking(complete: true);
                 foreach (var info in infos)
                 {
-                    _ = TooLarge(info) ? columns.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes) : columns.AddColumns(info.Name, info.Columns);
+                    _ = TooLarge(info.Rows, info.Bytes) ? columns.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes) : columns.AddColumns(info.Name, info.Columns);
                 }
                 TqlParser.ParseAggregate(request.Query ?? "", computed, variables, columns);
             }
@@ -163,26 +163,35 @@ public static class QueryEndpoints
     // The tables, with their rows (as stored now: see LookupTableCache.GetOrReadAsync): a table with more rows or bytes than
     // a query can look up is only described, so the parser says so without it being read. Every query user can look up any
     // table's rows this way (the API to list and read them is the admins').
-    private static async Task<QueryLookups> LookupsAsync(List<LookupTableInfo> infos, LookupTableCache cache, CancellationToken cancellationToken)
+    internal static async Task<QueryLookups> LookupsAsync(List<LookupTableInfo> infos, LookupTableCache cache, CancellationToken cancellationToken)
     {
         var lookups = new QueryLookups();
         foreach (var info in infos)
         {
-            if (TooLarge(info))
+            if (TooLarge(info.Rows, info.Bytes))
             {
                 lookups.AddTooLarge(info.Name, info.Columns, info.Rows, info.Bytes);
             }
             else if (await cache.GetOrReadAsync(info.Name, info.Version, cancellationToken) is { } data)
             {
-                lookups.Add(info.Name, data.Columns, data.FirstRows(QueryLookups.MaxRows + 1));
+                // Measured again as read: a table replaced since its description was read is read as it is now, which
+                // can be too large (Sol r4). Its rows are then never bound.
+                if (TooLarge(data.RowCount, data.FileBytes))
+                {
+                    lookups.AddTooLarge(info.Name, data.Columns, data.RowCount, data.FileBytes);
+                }
+                else
+                {
+                    lookups.Add(info.Name, data.Columns, data.FirstRows(QueryLookups.MaxRows + 1));
+                }
             }
         }
 
         return lookups;
     }
 
-    // Whether a table is too large for a query to look up: its rows are never read.
-    private static bool TooLarge(LookupTableInfo info) => info.Rows > QueryLookups.MaxRows || info.Bytes > QueryLookups.MaxTableBytes;
+    // Whether a table is too large for a query to look up: its rows are never bound.
+    private static bool TooLarge(int rows, long bytes) => rows > QueryLookups.MaxRows || bytes > QueryLookups.MaxTableBytes;
 
     // The end of the range a query runs over: the one given; else, with openEnd, none (events stamped after now count
     // too, as the event list shows them); else now, or the start when that is later (an empty range, never a reversed one).

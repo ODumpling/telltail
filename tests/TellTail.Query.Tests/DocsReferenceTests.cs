@@ -107,7 +107,7 @@ public sealed class DocsReferenceTests
         var limits = Rows.Where(r => r.Length == 2).ToDictionary(r => r[0], r => r[1]);
         Assert.Equal($"{TqlParser.MaxLength} characters", limits["Query length"]);
         Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses, `not`, `if`, function calls and a leading `-`"]);
-        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of arithmetic, `if` and functions (`a + b + c` is two levels)"]);
+        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of arithmetic, `if`, functions and their conditions (`a + b + c` is two levels; a `not`, or an `and` inside an `or`, is one more)"]);
         Assert.Equal($"{NowLiteral.MaxOffset.TotalDays:0} days either way", limits["`now()` offset"]);
         Assert.Equal($"{TqlParser.MaxAggregates}", limits["Aggregates in one `select`"]);
         Assert.Equal($"{TqlParser.MaxGroupKeys}", limits["`group by` keys"]);

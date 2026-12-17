@@ -2034,10 +2034,10 @@ public static partial class TqlParser
 
         private static T CheckDepth<T>(T expression)
             where T : Operand => Depth(expression) > MaxDepth
-            ? throw new TqlException($"Expression is nested too deeply (over {MaxDepth} levels of arithmetic and if).", expression.Span)
+            ? throw new TqlException($"Expression is nested too deeply (over {MaxDepth} levels of arithmetic, if, functions and their conditions).", expression.Span)
             : expression;
 
-        // How deeply arithmetic, - and if nest, through if conditions (and/or/not don't count: stores flatten them).
+        // How deeply arithmetic, -, if, not, and runs of and or or nest, through if conditions and fields.
         private static int Depth(TqlNode node) => node switch
         {
             Arithmetic a => 1 + Math.Max(Depth(a.Left), Depth(a.Right)),
@@ -2046,20 +2046,56 @@ public static partial class TqlParser
             FunctionCall f => 1 + f.Arguments.Max(Depth),
             TextTest t => Math.Max(Depth(t.Text), Depth(t.Affix)),
             ArrayMatch m => 1 + Depth(m.Condition),
-            AndPredicate a => Math.Max(Depth(a.Left), Depth(a.Right)),
-            OrPredicate o => Math.Max(Depth(o.Left), Depth(o.Right)),
-            NotPredicate n => Depth(n.Operand),
+            AndPredicate a => RunDepth(a, and: true),
+            OrPredicate o => RunDepth(o, and: false),
+            NotPredicate n => 1 + Depth(n.Operand),
             ValueComparison v => Math.Max(Depth(v.Left), Depth(v.Right)),
             ComputedProperty { Local: not null } c => c.Nesting,
             ComputedProperty c => Depth(c.Value),
 
             // As with a value (an if in the comparison left out still nests).
             AllVariableCondition c => Depth(c.Shape),
-            AllVariablePart p => Math.Max(Depth(p.Left), Depth(p.Right)),
+            AllVariablePart p => RunDepth(p, p.And),
 
             // Any other node nests what it holds (a field compared, matched, listed or tested with has: Neon r3).
             _ => TqlTree.Children(node).Select(Depth).DefaultIfEmpty(0).Max(),
         };
+
+        // A run of and (or of or) is written flat (SqlTranslator.Binary), one level however long; an or in an and run (or
+        // the other way round) starts another (Sol r4: alternating them, or not, nests the SQL). Walked without recursion
+        // along the run, which can be as long as the query.
+        private static int RunDepth(Predicate run, bool and)
+        {
+            var deepest = 0;
+            var pending = new Stack<Predicate>();
+            pending.Push(run);
+            while (pending.TryPop(out var next))
+            {
+                switch (next)
+                {
+                    case AndPredicate a when and:
+                        pending.Push(a.Left);
+                        pending.Push(a.Right);
+                        break;
+                    case OrPredicate o when !and:
+                        pending.Push(o.Left);
+                        pending.Push(o.Right);
+                        break;
+                    case AllVariablePart p when p.And == and:
+                        pending.Push(p.Left);
+                        pending.Push(p.Right);
+                        break;
+                    case AllVariableCondition c:
+                        pending.Push(c.Shape);
+                        break;
+                    default:
+                        deepest = Math.Max(deepest, Depth(next));
+                        break;
+                }
+            }
+
+            return 1 + deepest;
+        }
 
         private static string Describe(ValueTypes types) => types switch
         {

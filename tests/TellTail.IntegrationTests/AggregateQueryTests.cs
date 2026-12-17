@@ -107,6 +107,22 @@ public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<
         Assert.Equal(HttpStatusCode.BadRequest, both.StatusCode);
         Assert.Contains("Lookup table query-heavy is too large", await both.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
         Assert.Equal(held, cache.RecentCount);
+
+        // Nor is one replaced by one too large after its description was read: it is measured as read (Sol r4).
+        (await admin.PutAsync("/api/lookup-tables/query-swapped", new StringContent("key,value\nk0,v\n", System.Text.Encoding.UTF8, "text/csv"), Ct)).EnsureSuccessStatusCode();
+        LookupTableInfo stale;
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            stale = (await scope.ServiceProvider.GetRequiredService<LookupTableService>().FindInfoAsync("query-swapped", Ct))!;
+        }
+
+        (await admin.PutAsync("/api/lookup-tables/query-swapped", new StringContent("key,value\n" + heavyRows, System.Text.Encoding.UTF8, "text/csv"), Ct)).EnsureSuccessStatusCode();
+        var swapped = await QueryEndpoints.LookupsAsync([stale], cache, Ct);
+
+        Assert.Contains(
+            "Lookup table query-swapped is too large for a query to look up",
+            Assert.Throws<TellTail.Query.TqlException>(() => TellTail.Query.TqlParser.ParseAggregate("| lookup `query-swapped` on key = @Service", lookups: swapped)).Message,
+            StringComparison.Ordinal);
     }
 
     /// <summary>

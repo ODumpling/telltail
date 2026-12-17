@@ -278,14 +278,11 @@ public sealed class ClickHouseDialect : ISqlDialect
             ? $"if(match({text}, {pattern}), extract({text}, {pattern}), NULL)"
             : $"if(match({text}, {pattern}), regexpExtract({text}, {pattern}, {group}), NULL)");
 
-    // The pattern is ours (not query text). toFloat64OrNull parses to the nearest double; one past the range is infinite.
-    // Some versions misread 20 or more leading zeros (00000000000000000001.25 as 0.25, 1e00000000000000000003 as 1), so
-    // the integer part's and the exponent's are dropped first.
+    // The pattern is ours (not query text). toFloat64OrNull parses to the nearest double with precise_float_parsing, which
+    // the store reads with (ClickHouseEventStore.ReadSettings; 25.8's fast parsing is off for some numbers); one past the
+    // range is infinite.
     public SqlFragment ToNumber(SqlFragment expression, string name) => Let(expression, name, text =>
-        NullIfNotFinite($"if(match({text}, '^{ISqlDialect.NumberPattern}$'), toFloat64OrNull({WithoutLeadingZeros(text)}), NULL)"));
-
-    private static string WithoutLeadingZeros(string text) =>
-        $@"replaceRegexpOne(replaceRegexpOne({text}, '^(-?)0+([0-9])', '\\1\\2'), '([eE][+-]?)0+([0-9])', '\\1\\2')";
+        NullIfNotFinite($"if(match({text}, '^{ISqlDialect.NumberPattern}$'), toFloat64OrNull({text}), NULL)"));
 
     public string UuidText(string expression) => $"toString({expression})";
 

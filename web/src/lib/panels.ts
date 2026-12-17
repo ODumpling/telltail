@@ -155,7 +155,7 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
   const keyIndex = groups[0]
 
   const buckets = new Map<string, HeatmapBucket>()
-  const values = new Map<string, Map<number, number>>()
+  const values = new Map<string, Map<number, number | null>>()
   for (const row of result.rows) {
     const raw = row[keyIndex] ?? null
     const key = JSON.stringify(raw)
@@ -163,12 +163,11 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
     const number = typeof raw === 'number' ? raw : isRawJson(raw) ? Number(raw.rawJSON) : null
     if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number, value: raw })
     const value = row[aggregate]
-    if (typeof value !== 'number' || !Number.isFinite(value)) continue
     const time = Date.parse(String(row[timeIndex]))
-    const cells = values.get(key) ?? new Map<number, number>()
-    // Two rows for one cell (a piped query whose fields dropped a key): not a heatmap.
+    const cells = values.get(key) ?? new Map<number, number | null>()
+    // Two rows for one cell (a piped query whose fields dropped a key), of no value too (Sol r4): not a heatmap.
     if (cells.has(time)) return null
-    cells.set(time, value)
+    cells.set(time, typeof value === 'number' && Number.isFinite(value) ? value : null)
     values.set(key, cells)
   }
 

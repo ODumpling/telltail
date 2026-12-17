@@ -169,7 +169,7 @@ public sealed class FunctionTests
             + "> CAST($tql0 AS DOUBLE), false)",
             SqlTranslator.Translate(query, DuckDbDialect.Instance).Sql);
         Assert.Equal(
-            "coalesce(arrayFilter(v -> isFinite(v), [toNullable(if(match(message, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(replaceRegexpOne(replaceRegexpOne(message, '^(-?)0+([0-9])', '\\\\1\\\\2'), '([eE][+-]?)0+([0-9])', '\\\\1\\\\2')), NULL))])[1] "
+            "coalesce(arrayFilter(v -> isFinite(v), [toNullable(if(match(message, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(message), NULL))])[1] "
             + "> toFloat64({tql0:Float64}), false)",
             SqlTranslator.Translate(query, ClickHouseDialect.Instance).Sql);
     }

@@ -90,6 +90,9 @@ public sealed class LookupTableData
     /// <summary>Rows, the header not counted.</summary>
     public int RowCount { get; }
 
+    /// <summary>Its file's size in bytes (UTF-8, without a byte order mark).</summary>
+    public long FileBytes => _data.Length;
+
     /// <summary>What the table holds in memory, in bytes: its file and the indexes built so far.</summary>
     public long MemoryBytes => _data.Length + _indexes.Values.Where(i => i.IsValueCreated).Sum(i => 4L * i.Value.Slots.Length);
 

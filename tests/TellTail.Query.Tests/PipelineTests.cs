@@ -363,6 +363,18 @@ public sealed class PipelineTests
             Assert.Contains("nested too deeply", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Chain(TqlParser.MaxDepth + 1))).Message, StringComparison.Ordinal);
         }
 
+        // A not, or an and inside an or, nests too (Sol r4: 59 fields of seven nots each passed ClickHouse's AST depth);
+        // a run of one of them, written flat, is one level however long.
+        foreach (var (condition, levels) in ((string, int)[])[("not not not not not not not a = 'x'", 8), ("b = 1 or (c = 1 and (d = 1 or a = 'x'))", 4)])
+        {
+            string Chain(int count) => "| eval a = 'x', " + string.Join(", ", Enumerable.Repeat($"a = if {condition} then 'x' else 'y'", count)) + " | fields a";
+            TqlParser.ParseAggregate(Chain(TqlParser.MaxDepth / levels));
+            Assert.Contains("nested too deeply", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Chain((TqlParser.MaxDepth / levels) + 1))).Message, StringComparison.Ordinal);
+        }
+
+        var flat = "| eval a = 'x', " + string.Join(", ", Enumerable.Repeat("a = if a = 'x' and b = 1 and c = 1 and d = 1 and e = 1 and f = 1 then 'x' else 'y'", TqlParser.MaxDepth / 2)) + " | fields a";
+        TqlParser.ParseAggregate(flat);
+
         // Uses of a field add up across the query.
         var big = "| eval f = " + string.Join(" + ", Enumerable.Range(0, 40).Select(i => $"a{i}")) + " | where " + string.Join(" or ", Enumerable.Range(0, 140).Select(_ => "f > 1"));
         Assert.Contains("This piped query is too large as it runs", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(big)).Message, StringComparison.Ordinal);
@@ -493,7 +505,7 @@ public sealed class PipelineTests
         var statement = SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", ["timestamp >= {from:DateTime64(9)}"], "{limit:UInt32}");
         Assert.Equal(
             "SELECT tql_c0 AS tql_o0, tql_c1 AS tql_o1, tql_c2 AS tql_o2 FROM (SELECT if(match(message, {tql1:String}), extract(message, {tql1:String}), NULL) AS tql_c0, "
-            + "count(*) AS tql_c1, max(arrayMap(tql_l2 -> arrayFilter(v -> isFinite(v), [toNullable(if(match(tql_l2, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(replaceRegexpOne(replaceRegexpOne(tql_l2, '^(-?)0+([0-9])', '\\\\1\\\\2'), '([eE][+-]?)0+([0-9])', '\\\\1\\\\2')), NULL))])[1], "
+            + "count(*) AS tql_c1, max(arrayMap(tql_l2 -> arrayFilter(v -> isFinite(v), [toNullable(if(match(tql_l2, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(tql_l2), NULL))])[1], "
             + "[if(match(message, {tql1:String}), regexpExtract(message, {tql1:String}, 2), NULL)])[1]) AS tql_c2 "
             + "FROM events WHERE timestamp >= {from:DateTime64(9)} AND (level = {tql0:String}) GROUP BY tql_c0) AS tql_s "
             + "WHERE coalesce(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] > toFloat64({tql2:Float64}), false) "

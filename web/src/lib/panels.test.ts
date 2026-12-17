@@ -128,6 +128,9 @@ describe('toHeatmap', () => {
   it('is null when rows share a cell, as a piped query that leaves a key out gives them', () => {
     const t = '2026-12-03T10:00:00+00:00'
     expect(toHeatmap({ ...latency, rows: [[t, 0, 10], [t, 0, 3]] })).toBeNull()
+    // One of them of no value (an avg of nothing) too.
+    expect(toHeatmap({ ...latency, rows: [[t, 0, null], [t, 0, 3]] })).toBeNull()
+    expect(toHeatmap({ ...latency, rows: [[t, 0, 3], [t, 0, null]] })).toBeNull()
   })
 
   it('sorts text buckets by name, with none last', () => {

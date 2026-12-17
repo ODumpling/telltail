@@ -328,7 +328,7 @@ not has(UserId)
 | `day_of_week(@Timestamp)` | The day of the week, 0 (Sunday) to 6 (Saturday), in UTC |
 | `typeof(p)` | The JSON type of attribute `p`: `'string'`, `'number'`, `'boolean'`, `'null'`, `'object'` or `'array'`; null when it is missing |
 | `extract(text, 'regex')` | The text a [regular expression](#regular-expressions) picks out of `text`: of its first match, the first capturing group `(...)`, or the whole match when it has none; null when it doesn't match |
-| `to_number(text)` | The number `text` spells: digits, with an optional leading `-`, fraction (`.` and digits) and exponent (`e3`, `E-2`), and nothing else (`'42'`, `'-1.5e3'`); null for anything else (`' 42'`, `'+1'`, `'.5'`, `'0x1F'`, `'inf'`) and for a number too large to hold (some ClickHouse releases, such as 25.8, read one closer to 0 than about 2.2e-308 as 0, as they read such a number written in a query; they also read one just past the largest, such as `'1.7976931348623159e308'`, as the largest, and a zero with an exponent past their range, such as `'0e99999999999999999999'`, as null; and a number of more than about 19 significant digits that lies just past halfway between two doubles may round to the other one, such as `'9007199254740993.0000000000000000001'` read as 9007199254740992) |
+| `to_number(text)` | The number `text` spells: digits, with an optional leading `-`, fraction (`.` and digits) and exponent (`e3`, `E-2`), and nothing else (`'42'`, `'-1.5e3'`); null for anything else (`' 42'`, `'+1'`, `'.5'`, `'0x1F'`, `'inf'`) and for a number too large to hold. The text is read to the nearest double on every store and in Live mode (a number written in the query itself closer to 0 than about 2.2e-308 is read as 0 by some ClickHouse releases, such as 25.8) |
 | `now()` | The current time, to compare with `@Timestamp`; see [now()](#now) |
 
 ```tql
@@ -522,7 +522,7 @@ A field that `eval`, `parse` or `lookup` gives is named in the stages after it b
 
 `stats` takes the aggregates of an aggregate query's `select` (`count(*)`, `avg(Elapsed)`, `percentile(n, 95)`, ...) and its `group by` keys after `by` (`time(5m)`, properties, expressions), of the events and fields before it, and gives a row for each group, as [group by](#group-by) does. `as` names a column: `stats count(*) as n by @Service as service`.
 
-After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value (an integer exactly, however large), text as text. A column of `@Level` (a key, or its `first` or `last`) compares with `<`, `<=`, `>` and `>=` by severity, as `@Level` does (`where @Level >= 'Warning'`). `typeof()` of an attribute's column gives the type of the value it holds (a JSON `null` groups with the missing values: null). A `time()` column is a bucket: sort by it or list it, but it isn't compared or computed with (filter `@Timestamp` before `stats`). A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
+After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value, text as text. An integer in the 64-bit range sorts exactly, and compares exactly with an integer written as digits, as a property does (see [Values](#values)); compared with another column or an expression, it is a 64-bit floating-point comparison. A column of `@Level` (a key, or its `first` or `last`) compares with `<`, `<=`, `>` and `>=` by severity, as `@Level` does (`where @Level >= 'Warning'`). `typeof()` of an attribute's column gives the type of the value it holds (a JSON `null` groups with the missing values: null). A `time()` column is a bucket: sort by it or list it, but it isn't compared or computed with (filter `@Timestamp` before `stats`). A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
 
 ### Order and columns
 
@@ -589,7 +589,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | --- | --- |
 | Query length | 4096 characters |
 | Nesting of parentheses, `not`, `if`, function calls and a leading `-` | 64 levels |
-| Nesting of arithmetic, `if` and functions (`a + b + c` is two levels) | 64 levels |
+| Nesting of arithmetic, `if`, functions and their conditions (`a + b + c` is two levels; a `not`, or an `and` inside an `or`, is one more) | 64 levels |
 | Aggregates in one `select` | 16 |
 | `group by` keys | 8 |
 | `order by` keys | 8 |
