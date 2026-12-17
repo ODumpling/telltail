@@ -1641,6 +1641,13 @@ public static partial class TqlParser
             }
 
             var close = Advance();
+
+            // After stats, a time bucket is never missing, and no value to test (as in RequireValueOperand: Neon r3).
+            if (StatsColumnIn(property) is { Type: ColumnType.Time })
+            {
+                RequireValueOperand(property);
+            }
+
             return Quantify(new HasPredicate(property, TextSpan.Between(has.Span, close.Span)));
         }
 
@@ -2049,7 +2056,9 @@ public static partial class TqlParser
             // As with a value (an if in the comparison left out still nests).
             AllVariableCondition c => Depth(c.Shape),
             AllVariablePart p => Math.Max(Depth(p.Left), Depth(p.Right)),
-            _ => 0,
+
+            // Any other node nests what it holds (a field compared, matched, listed or tested with has: Neon r3).
+            _ => TqlTree.Children(node).Select(Depth).DefaultIfEmpty(0).Max(),
         };
 
         private static string Describe(ValueTypes types) => types switch

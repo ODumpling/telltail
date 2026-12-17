@@ -58,7 +58,11 @@ public static class QueryHistoryEndpoints
             errors["query"] = ["Enter a query."];
         }
         else if (kind is { } k
-            && Validate(k, query, await signals.ComputedFieldsAsync(cancellationToken), await db.LoadLookupColumnsAsync([query], cancellationToken)) is { } queryError)
+            && Validate(
+                k,
+                query,
+                await signals.ComputedFieldsAsync(cancellationToken),
+                k == QueryKind.Aggregates ? await db.LoadLookupColumnsAsync([query], cancellationToken) : QueryLookups.ForChecking()) is { } queryError)
         {
             errors["query"] = [queryError];
         }

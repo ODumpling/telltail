@@ -543,7 +543,8 @@ export function tqlCompletions(
     if (atOperand && subject?.type === 'builtin' && /^@(timestamp|id)$/i.test(subject.text)) {
       return nowHere ? { from, to, options: [{ label: 'now', apply: 'now()', type: 'function', detail: '() - 1h' }] } : null
     }
-    // typeof() takes an attribute: built-ins and resource attributes have fixed types.
+    // typeof() takes an attribute: built-ins and resource attributes have fixed types. A piped query's fields and columns
+    // are offered too: those of an attribute's value are taken (Neon r3), the server says which aren't.
     const attributesOnly = call === 'typeof'
     const havingCondition = havingOnly && !atOperand && !atBranch
     // After a stats stage, only its columns (and the fields made of them) can be named.
@@ -551,7 +552,7 @@ export function tqlCompletions(
     const events = !havingOnly && !columnsOnly
     const options: Completion[] = [
       ...(havingCondition ? [{ label: 'not', type: 'keyword' }] : []),
-      ...(attributesOnly ? [] : (piped?.fields ?? [])),
+      ...(piped?.fields ?? []),
       ...(events ? names : [])
         .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
         .map((name) => ({ label: `@${name}`, type: 'constant' })),

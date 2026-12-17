@@ -133,6 +133,8 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) by time(5m) | eval x = time(5m) + 1", "time(5m) is a time bucket")]
     [InlineData("| stats count(*) by time(5m) | where time(5m) not in [null]", "time(5m) is a time bucket")]
     [InlineData("| stats count(*) by time(5m) as t | eval u = t | where u in [null]", "u is a time bucket")]
+    [InlineData("| stats count(*) by time(5m) as t | where has(t)", "t is a time bucket")]
+    [InlineData("| stats count(*) by time(5m) as t | where t in ['2026-12-03T10:00:00Z']", "t is a time bucket")]
     [InlineData("| sort if @Level = 'Error' then A else B", "Can't tell whether this if gives a number, text or a boolean")]
     [InlineData("| stats first(@Level) as l by @Service | where l >= 'Loud'", "l >= compares severity; use one of")]
     [InlineData("| stats count(*) by @Level as l | eval x = if count(*) > 0 then l else 'Error' | where x >= 'Warning'", "@Level >= compares severity; compare it with a level name")]
@@ -339,6 +341,14 @@ public sealed class PipelineTests
         // A chain nested past the depth limit.
         var deep = "| eval f = a" + string.Concat(Enumerable.Repeat(" | eval f = f + 1", 70));
         Assert.Contains("nested too deeply", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(deep)).Message, StringComparison.Ordinal);
+
+        // Also through a condition that matches, lists or has a field (Neon r3: ClickHouse refused 110 levels).
+        foreach (var condition in (string[])["a search 'x'", "a like 'x'", "a in ['x', 'y']", "has(a)", "a = 'x'"])
+        {
+            string Chain(int levels) => "| eval a = 'x', " + string.Join(", ", Enumerable.Repeat($"a = if {condition} then 'x' else 'y'", levels)) + " | fields a";
+            TqlParser.ParseAggregate(Chain(TqlParser.MaxDepth));
+            Assert.Contains("nested too deeply", Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Chain(TqlParser.MaxDepth + 1))).Message, StringComparison.Ordinal);
+        }
 
         // Uses of a field add up across the query.
         var big = "| eval f = " + string.Join(" + ", Enumerable.Range(0, 40).Select(i => $"a{i}")) + " | where " + string.Join(" or ", Enumerable.Range(0, 140).Select(_ => "f > 1"));

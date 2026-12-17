@@ -123,7 +123,7 @@ public sealed class QueryLookups
             if (sent > MaxChunkLength)
             {
                 throw new TqlException(
-                    $"The row of {cell} in lookup table {name} is too large to look up (over {MaxChunkLength / 1024} KB as sent).", span);
+                    $"The row of {(cell.Length > 64 ? cell[..64] + "..." : cell)} in lookup table {name} is too large to look up (over {MaxChunkLength / 1024} KB as sent).", span);
             }
 
             if (chunk.Length > 0 && chunkLength + sent > MaxChunkLength)

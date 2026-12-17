@@ -16,7 +16,8 @@ public static class LookupTableStore
     /// <summary>
     /// The lookup tables the <c>lookup</c> stages of <paramref name="queries"/> (piped queries) name, by their columns, to
     /// check the queries as they are saved (<see cref="TellTail.Query.QueryLookups.ForChecking"/>): a lookup's fields are
-    /// then typed as they run. Rows are never read; a table that doesn't exist is left out (checked without it).
+    /// then typed as they run. Rows are never read; a table that doesn't exist is left out (checked without it). Only the
+    /// first tables each query names are looked for (more lookup stages than a query can have are an error anyway).
     /// </summary>
     public static async Task<TellTail.Query.QueryLookups> LoadLookupColumnsAsync(
         this MetadataDbContext db, IEnumerable<string?> queries, CancellationToken cancellationToken = default)
@@ -24,7 +25,10 @@ public static class LookupTableStore
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(queries);
         var lookups = TellTail.Query.QueryLookups.ForChecking();
-        var names = queries.SelectMany(q => q is null ? [] : TellTail.Query.TqlParser.LookupReferences(q)).Distinct(StringComparer.Ordinal).ToList();
+        var names = queries
+            .SelectMany(q => q is null ? [] : TellTail.Query.TqlParser.LookupReferences(q).Distinct(StringComparer.Ordinal).Take(TellTail.Query.QueryLookups.MaxLookups + 1))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
         if (names.Count == 0)
         {
             return lookups;

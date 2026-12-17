@@ -350,6 +350,9 @@ describe('tqlCompletions in piped queries', () => {
     expect(piped('| stats count(*) by @Service | sort ‸')).toEqual(expect.arrayContaining(['count(*)', '@Service']))
     expect(piped('| stats count(*) by @Service | sort ‸')).not.toContain('@Level')
     expect(piped('| stats count(*) as n | eval half = n / 2 | where ‸')).toEqual(expect.arrayContaining(['n', 'half']))
+    // typeof() of a column of an attribute, or a field of one (Neon r3).
+    expect(piped('| stats count(*) by Tags | eval t = typeof(‸')).toContain('Tags')
+    expect(piped('| eval a = Http | eval t = typeof(‸')).toContain('a')
     // A key that is an expression is named by its as name only (its text reads a property, no column).
     const keys = piped('| stats sum(Elapsed / 2) by Elapsed / 1024, lower(@Service), Elapsed % 2 as odd | sort ‸')
     expect(keys).toEqual(expect.arrayContaining(['sum(Elapsed / 2)', 'odd']))
