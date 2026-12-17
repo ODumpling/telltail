@@ -200,6 +200,16 @@ describe('toTimeSeries edge cases', () => {
     expect(toTimeSeries({ columns: [...columns], rows: [[iso(t0), 200, 1]], truncated: true })).toBeNull()
   })
 
+  it('is null when rows share a bucket and keys, as a piped query that leaves a key out gives them', () => {
+    // | stats count(*) by time(1m), @Service | fields time(1m), count(*): two services in one minute.
+    const result: AggregateQueryResult = {
+      columns: [columns[0], columns[2]],
+      rows: [[iso(t0), 4], [iso(t0), 2], [iso(t0 + minute), 1]],
+      truncated: false,
+    }
+    expect(toTimeSeries(result)).toBeNull()
+  })
+
   it('keeps empty neighbour buckets when the range has too many buckets to fill', () => {
     const late = t0 + 20_000 * minute
     const series = toTimeSeries({

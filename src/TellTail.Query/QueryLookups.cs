@@ -75,8 +75,9 @@ public sealed class QueryLookups
     private static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     // The table's rows keyed by column key (its index): key then the other columns, as LookupRows describes. A row
-    // longer than a chunk can be is an error at span, naming the table.
-    internal static LookupRows Bind(Table table, int key, string name, TextSpan span)
+    // longer than a chunk can be is an error at span, naming the table. Past budget characters as sent, it stops: the rows
+    // given are then only some, and their Length over budget.
+    internal static LookupRows Bind(Table table, int key, string name, TextSpan span, long budget = MaxLength)
     {
         var columns = table.Columns.Where((_, i) => i != key).ToList();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -121,6 +122,10 @@ public sealed class QueryLookups
             chunkLength += sent;
             length += sent;
             count++;
+            if (length > budget)
+            {
+                break;
+            }
         }
 
         if (chunk.Length > 0)

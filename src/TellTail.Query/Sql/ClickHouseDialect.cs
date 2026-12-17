@@ -285,6 +285,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string JsonTextValue(string text, SqlType type) => JsonValue(text, ReadText, type);
 
     // Each chunk read as an array of rows, the arrays joined, one row per element.
+    // ClickHouse folds a constant join key (if with a constant condition drops the branch that reads the event) and then
+    // can't tell which side it belongs to (INVALID_JOIN_ON_EXPRESSION): the condition on the event's time keeps it the event's.
+    public string LookupKey(string value, string timestamp) => $"if({timestamp} = {timestamp}, {value}, NULL)";
+
     public string LookupRelation(IReadOnlyList<string> chunks, int columns, string name)
     {
         const string Type = "'Array(Array(Nullable(String)))'";

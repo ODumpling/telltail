@@ -14,8 +14,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     [
         """
         [
-          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308, "Tags": ["a", "b", "c"] },
-          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308, "Tags": [] },
+          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308, "Tags": ["a", "b", "c"], "Neg": -9007199254740992 },
+          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308, "Tags": [], "Neg": -9007199254740993 },
           { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" }, "Big": "9007199254740993", "Tags": "xy" }
         ]
         """,
@@ -214,6 +214,33 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(["0", "2", "3"], Rows(after));
         Assert.Equal(Rows(before), Rows(after));
+    }
+
+    /// <summary>
+    /// A lookup's value that reads the event only where it doesn't count (a branch a constant condition never takes) is
+    /// the same for every event: each joins that row, on a store that folds it to a constant too.
+    /// </summary>
+    [Fact]
+    public async Task Lookups_join_on_a_value_the_same_for_every_event()
+    {
+        var data = await Backend.DatasetAsync("pipelines", PipelineData);
+        var put = await data.Client.PutAsync("/api/lookup-tables/pipe-owners", new StringContent("service,team,tier\napi,core,1\nweb,,2\napi,dup,3\n,nobody,4\nAPI,upper,5\n", Encoding.UTF8, "text/csv"), Ct);
+        put.EnsureSuccessStatusCode();
+
+        var folded = await PipelineAsync("| lookup `pipe-owners` on service = if starts_with('api', 'a') then 'api' else @Service | stats count(*) by team");
+
+        Assert.Equal(["core|10"], Rows(folded));
+    }
+
+    /// <summary>Integers a double can't tell apart sort by their exact value, before stats and after.</summary>
+    [Fact]
+    public async Task Large_integers_sort_by_their_exact_value()
+    {
+        var rows = await PipelineAsync("has(Neg) | fields Neg | sort Neg");
+        var grouped = await PipelineAsync("| stats count(*) by Neg | where Neg != null | sort Neg desc");
+
+        Assert.Equal(["-9007199254740993", "-9007199254740992"], Rows(rows));
+        Assert.Equal(["-9007199254740992|1", "-9007199254740993|1"], Rows(grouped));
     }
 
     /// <summary>parse takes up to eight groups, the last as the stores and live tail pick it out.</summary>

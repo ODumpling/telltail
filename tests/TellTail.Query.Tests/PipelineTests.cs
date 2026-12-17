@@ -48,6 +48,7 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) as n, last(Http) by time(1m), @Service | eval rate = n / 60, label = 'x'", "time(1m):time:group, @Service:string:group, n:number:aggregate, last(Http):json:aggregate, rate:number:aggregate, label:string:group")]
     [InlineData("| lookup owners on service = @Service", "@Timestamp:time:group, @Level:string:group, @Message:string:group, team:string:group, tier:string:group")]
     [InlineData("| stats count(*) by Http.Route as route | fields count(*), route", "count(*):number:aggregate, route:json:group")]
+    [InlineData("| stats count(*) by (Http.Route)", "Http.Route:json:group, count(*):number:aggregate")]
     [InlineData("| stats count(*) as n by @Service | eval y = n + 1, z = length(@Service)", "@Service:string:group, n:number:aggregate, y:number:aggregate, z:number:group")]
     public void Columns_are_named_and_typed(string tql, string columns) =>
         Assert.Equal(
@@ -210,6 +211,22 @@ public sealed class PipelineTests
         var query = TqlParser.ParseAggregate("| lookup anything on key = @Service | stats count(*) by team");
         Assert.Null(query.Pipeline!.Lookups.Single().Rows);
         Assert.Throws<InvalidOperationException>(() => SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1"));
+
+        // Its columns unknown, any field defined before it may be one of them: read as an attribute after it. A field of a
+        // built-in stays one.
+        const string Shadowed = "| eval team = 1, t = @Timestamp | lookup owners on service = @Service | where team = 'core' and t > now() - 1h";
+        foreach (var lookups in (QueryLookups?[])[null, QueryLookups.ForChecking()])
+        {
+            var checkedOnly = TqlParser.ParseAggregate(Shadowed, lookups: lookups);
+            var where = (AndPredicate)checkedOnly.Pipeline!.EventConditions.Single();
+            Assert.IsType<AttributeProperty>(((Comparison)where.Left).Property);
+        }
+
+        Assert.Contains(
+            "team is a number and 'core' is text",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Shadowed, lookups: QueryLookups.ForChecking().AddColumns("owners", ["service", "tier"]))).Message,
+            StringComparison.Ordinal);
+        TqlParser.ParseAggregate(Shadowed, lookups: QueryLookups.ForChecking().AddColumns("owners", ["service", "team"]));
     }
 
     [Fact]
@@ -385,7 +402,7 @@ public sealed class PipelineTests
             "SELECT tql_c0 AS tql_o0, tql_c1 AS tql_o1, tql_c2 AS tql_o2, (arrayFilter(v -> isFinite(v), [toNullable((arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c2))])[1] / toFloat64({tql2:Float64})))])[1] + 0) AS tql_o3 "
             + "FROM (SELECT tql_j0_0 AS tql_c0, toStartOfInterval(timestamp, toIntervalMillisecond({tql1:Int64})) AS tql_c1, count(*) AS tql_c2 "
             + "FROM events LEFT JOIN (SELECT tql_j0_r[1] AS tql_j0_k, tql_j0_r[2] AS tql_j0_0, tql_j0_r[3] AS tql_j0_1 FROM (SELECT arrayJoin(arrayConcat(JSONExtract({tql0:String}, 'Array(Array(Nullable(String)))'))) AS tql_j0_r)) AS tql_j0 "
-            + "ON tql_j0.tql_j0_k = service GROUP BY tql_c0, tql_c1) AS tql_s "
+            + "ON tql_j0.tql_j0_k = if(timestamp = timestamp, service, NULL) GROUP BY tql_c0, tql_c1) AS tql_s "
             + "ORDER BY tql_c1 ASC, arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c2))])[1] DESC NULLS LAST, tql_c0 ASC NULLS LAST LIMIT 1",
             SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql);
     }

@@ -60,9 +60,19 @@ public static class QueryEndpoints
 
         AggregateQuery query;
         var computed = await signals.ComputedFieldsAsync(cancellationToken);
-        var lookups = await LookupsAsync(request.Query ?? "", lookupTables, lookupCache, cancellationToken);
+        var infos = await LookupInfosAsync(request.Query ?? "", lookupTables, cancellationToken);
+        QueryLookups lookups;
         try
         {
+            if (infos.Count > 0)
+            {
+                // Checked first with the tables' columns only, so a query that doesn't parse reads no table's rows.
+                var columns = QueryLookups.ForChecking();
+                infos.ForEach(info => columns.AddColumns(info.Name, info.Columns));
+                TqlParser.ParseAggregate(request.Query ?? "", computed, variables, columns);
+            }
+
+            lookups = await LookupsAsync(infos, lookupCache, cancellationToken);
             query = TqlParser.ParseAggregate(request.Query ?? "", computed, variables, lookups);
         }
         catch (TqlException ex)
@@ -131,27 +141,36 @@ public static class QueryEndpoints
         return TypedResults.Ok(result with { Query = resolved, Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to } });
     }
 
-    // The lookup tables a piped query's lookup stages name (the first few; more is the parser's error), with their rows:
-    // a table with more rows than a query can look up is only described, so the parser says so without it being read.
-    // Every query user can look up any table's rows this way (the API to list and read them is the admins').
-    private static async Task<QueryLookups> LookupsAsync(
-        string text, LookupTableService tables, LookupTableCache cache, CancellationToken cancellationToken)
+    // The lookup tables a piped query's lookup stages name (the first few; more is the parser's error), as stored now.
+    private static async Task<List<LookupTableInfo>> LookupInfosAsync(string text, LookupTableService tables, CancellationToken cancellationToken)
     {
-        var lookups = new QueryLookups();
+        var infos = new List<LookupTableInfo>();
         foreach (var name in TqlParser.LookupReferences(text).Distinct(StringComparer.Ordinal).Take(QueryLookups.MaxLookups + 1))
         {
-            if (await tables.FindInfoAsync(name, cancellationToken) is not { } info)
+            if (await tables.FindInfoAsync(name, cancellationToken) is { } info)
             {
-                continue;
+                infos.Add(info);
             }
+        }
 
+        return infos;
+    }
+
+    // The tables, with their rows (as stored now: see LookupTableCache.GetOrReadAsync): a table with more rows than a query
+    // can look up is only described, so the parser says so without it being read. Every query user can look up any
+    // table's rows this way (the API to list and read them is the admins').
+    private static async Task<QueryLookups> LookupsAsync(List<LookupTableInfo> infos, LookupTableCache cache, CancellationToken cancellationToken)
+    {
+        var lookups = new QueryLookups();
+        foreach (var info in infos)
+        {
             if (info.Rows > QueryLookups.MaxRows)
             {
-                lookups.AddTooLarge(name, info.Columns, info.Rows);
+                lookups.AddTooLarge(info.Name, info.Columns, info.Rows);
             }
-            else if (await cache.GetOrReadAsync(name, cancellationToken) is { } data)
+            else if (await cache.GetOrReadAsync(info.Name, info.Version, cancellationToken) is { } data)
             {
-                lookups.Add(name, data.Columns, data.FirstRows(QueryLookups.MaxRows + 1));
+                lookups.Add(info.Name, data.Columns, data.FirstRows(QueryLookups.MaxRows + 1));
             }
         }
 

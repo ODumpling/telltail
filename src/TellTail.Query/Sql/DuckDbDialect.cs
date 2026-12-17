@@ -96,6 +96,8 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string JsonTextValue(string text, SqlType type) => JsonValue(text, "'$'", type);
 
+    public string LookupKey(string value, string timestamp) => value;
+
     // Each chunk read as a list of rows, the lists joined, one row per element.
     public string LookupRelation(IReadOnlyList<string> chunks, int columns, string name)
     {

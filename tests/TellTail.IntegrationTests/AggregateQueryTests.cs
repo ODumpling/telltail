@@ -1,9 +1,12 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data.LookupTables;
 using TellTail.Data.Users;
+using TellTail.Server;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
@@ -118,6 +121,45 @@ public sealed class AggregateQueryTests(TellTailFactory server) : IClassFixture<
         Assert.Equal(HttpStatusCode.Created, later.StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, column.StatusCode);
         Assert.Contains("Lookup table saved-owners has no column nope", await column.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A query looks up a table as stored now, even one this node holds for a parsing pipeline that another node has
+    /// replaced since; and a query that doesn't parse reads no table's rows.
+    /// </summary>
+    [Fact]
+    public async Task A_lookup_reads_the_table_as_stored_now_and_only_for_a_query_that_parses()
+    {
+        var admin = server.CreateAuthenticatedClient();
+        var cache = server.Services.GetRequiredService<LookupTableCache>();
+        (await admin.PutAsync("/api/lookup-tables/held-owners", new StringContent("service,team\napi,core\n", Encoding.UTF8, "text/csv"), Ct)).EnsureSuccessStatusCode();
+        (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "lookup", field = "svc", table = "held-owners", keyColumn = "service" } } }, Ct))
+            .EnsureSuccessStatusCode();
+        Assert.NotNull(cache.Get("held-owners"));
+
+        // Another node replaces it (straight in the metadata store, so this node isn't told).
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<LookupTableService>().SaveAsync(
+                "held-owners", ["service", "owner"], 1, "service,owner\napi,ann\n", 22, DateTimeOffset.UtcNow, Ct);
+        }
+
+        var replaced = await admin.PostAsJsonAsync("/api/query", new { query = "| lookup `held-owners` on service = @Service | stats count(*) by owner" }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, replaced.StatusCode);
+        Assert.Equal(
+            """[{"name":"owner","type":"string","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}]""",
+            (await replaced.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("columns").GetRawText());
+
+        // A table no pipeline uses is read for a query (and kept a while), but not for one that doesn't parse.
+        (await admin.PutAsync("/api/lookup-tables/unread-owners", new StringContent("service,team\napi,core\n", Encoding.UTF8, "text/csv"), Ct)).EnsureSuccessStatusCode();
+        var held = cache.RecentCount;
+        var invalid = await admin.PostAsJsonAsync("/api/query", new { query = "| lookup `unread-owners` on service = @Service | where team = " }, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Equal(held, cache.RecentCount);
+        Assert.True(held < LookupTableCache.MaxRecent);
     }
 }
 

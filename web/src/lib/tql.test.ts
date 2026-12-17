@@ -355,6 +355,11 @@ describe('tqlCompletions in piped queries', () => {
     expect(keys).toEqual(expect.arrayContaining(['sum(Elapsed / 2)', 'odd']))
     expect(keys).not.toContain('Elapsed / 1024')
     expect(keys).not.toContain('lower(@Service)')
+    // A key in parentheses is named without them.
+    const wrapped = piped('| stats count(*) by ((Elapsed)), (Elapsed) + (1) | where ‸')
+    expect(wrapped).toContain('Elapsed')
+    expect(wrapped).not.toContain('(Elapsed)')
+    expect(wrapped.some((w) => w.includes('+'))).toBe(false)
   })
 
   it('offers the fields earlier stages give, alongside properties', () => {

@@ -386,4 +386,11 @@ public interface ISqlDialect
     /// to <c>_(columns - 1)</c>, all text (NULL for a JSON null); no rows without chunks.
     /// </summary>
     string LookupRelation(IReadOnlyList<string> chunks, int columns, string name);
+
+    /// <summary>
+    /// SQL expression: the text <paramref name="value"/> a lookup joins on (its key compared with it), read from each event
+    /// (<paramref name="timestamp"/> is the event's time column), never constant to the store: a store that folds a
+    /// value that reads the event only where it doesn't count (<c>if 1 = 1 then 'api' else @Service</c>) can't join on it.
+    /// </summary>
+    string LookupKey(string value, string timestamp);
 }

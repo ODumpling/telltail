@@ -32,7 +32,8 @@ export const formatValue = (value: unknown) =>
  * One series per combination of the non-time group keys and number aggregate, over every bucket in the query's range
  * (empty buckets count 0 for count aggregates and are gaps otherwise, or in a `partial` result, whose `having` or
  * `limit` may have dropped them). Null when there's no time column or number
- * aggregate to plot, or the result was truncated (missing rows would read as empty buckets). Series beyond
+ * aggregate to plot, the result was truncated (missing rows would read as empty buckets), or two rows share a bucket and
+ * group keys (a piped query's `fields` left a key out). Series beyond
  * `maxSeries` are dropped: the smallest totals, or for an `ordered` result (the query has `order by`), the last to appear.
  */
 export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
@@ -54,6 +55,8 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
       const label = !groupLabel ? name : aggregates.length > 1 ? `${groupLabel} · ${name}` : groupLabel
       const key = `${groupKey}|${a}`
       const series = found.get(key) ?? { label, aggregate: a, group: groupValues(result, groups, row), points: new Map() }
+      // Two rows of one bucket and keys (a piped query whose fields left a key out) aren't one line: the table shows them.
+      if (series.points.has(time)) return null
       series.points.set(time, typeof row[a] === 'number' ? row[a] : null)
       found.set(key, series)
     }

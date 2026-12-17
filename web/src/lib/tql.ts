@@ -693,18 +693,32 @@ function stageFields(stage: string, tokens: Token[]): [label: string, detail: st
     }
     case 'stats':
       // A key that is an expression (Bytes / 1024) has no name but its as name: only a property or time() is named as written.
-      return stageParts(stage, tokens).flatMap(({ tokens: part, name, keys }) =>
-        name
+      return stageParts(stage, tokens).flatMap(({ tokens: written, name, keys }) => {
+        // A key in parentheses is named without them: by (Http.Status) gives Http.Status.
+        const part = keys ? unwrapped(written) : written
+        return name
           ? [[name.text, 'column']]
           : part.length > 0 && (!keys || isNamedKey(part))
             ? [[joined(part), 'column'] as [string, string]]
-            : [],
-      )
+            : []
+      })
     case 'fields':
       return stageParts(stage, tokens).flatMap(({ name }) => (name ? [[name.text, 'field'] as [string, string]] : []))
     default:
       return []
   }
+}
+
+/** The tokens without the parentheses around them all: (Http.Status) is Http.Status, (a) + (b) stays as it is. */
+function unwrapped(written: Token[]): Token[] {
+  let part = written
+  while (part.length > 2 && part[0].type === 'open' && part.at(-1)?.type === 'close') {
+    let depth = 0
+    const closes = part.findIndex((t) => (depth += t.type === 'open' ? 1 : t.type === 'close' ? -1 : 0) === 0)
+    if (closes !== part.length - 1) break
+    part = part.slice(1, -1)
+  }
+  return part
 }
 
 /** Whether a stats key, as its tokens, can be named after stats as written: a property, or time(...). */

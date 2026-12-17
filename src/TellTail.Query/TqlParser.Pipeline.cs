@@ -386,7 +386,14 @@ public static partial class TqlParser
             var found = lookups?.Find(table);
             if (lookups is null || (found is null && lookups.Checking))
             {
-                // Checked only (see ParseAggregate): the table's columns aren't known.
+                // Checked only (see ParseAggregate): the table's columns aren't known, and any field defined before may be
+                // one of them after it. Those are read as attributes after it (any value), so the check refuses nothing the
+                // table could make right; a field of a built-in stays one (a column of that name is rarely meant).
+                foreach (var name in _scope!.Fields.Where(f => f.Value.Alias is not BuiltInProperty).Select(f => f.Key).ToList())
+                {
+                    _scope.Fields.Remove(name);
+                }
+
                 return new(new LookupStage(table, keyColumn, value, [], null, join, span), null);
             }
 
@@ -425,14 +432,15 @@ public static partial class TqlParser
                 throw new TqlException($"Lookup table {table} has no column {keyColumn}; its columns are {string.Join(", ", found.Columns)}.", columnToken.Span);
             }
 
-            var rows = QueryLookups.Bind(found, key, table, tableToken.Span);
+            // (Bound only up to what the query has left to send: past it, no more rows are written out.)
+            var rows = QueryLookups.Bind(found, key, table, tableToken.Span, QueryLookups.MaxLength - _lookupLength);
             _lookupLength += rows.Length;
             if (_lookupLength > QueryLookups.MaxLength)
             {
                 throw new TqlException(
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"The lookup tables of this query are too large to send with it: {(_lookupLength + 1023) / 1024:N0} KB, at most {QueryLookups.MaxLength / 1024:N0} KB. Look up smaller tables."),
+                        $"The lookup tables of this query are too large to send with it (over {QueryLookups.MaxLength / 1024:N0} KB). Look up smaller tables."),
                     tableToken.Span);
             }
 

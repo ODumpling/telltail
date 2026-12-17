@@ -21,7 +21,8 @@ public static partial class SqlTranslator
                 var name = JoinName(lookup.Join);
                 var chunks = rows.Chunks.Select(c => Bind(c, SqlType.String)).ToList();
                 from.Append(" LEFT JOIN ").Append(dialect.LookupRelation(chunks, rows.Columns.Count, name))
-                    .Append(" ON ").Append(name).Append('.').Append(name).Append("_k = ").Append(Text(lookup.Value));
+                    .Append(" ON ").Append(name).Append('.').Append(name).Append("_k = ")
+                    .Append(dialect.LookupKey(Text(lookup.Value).ToString(), Column(BuiltIn.Timestamp).Column));
             }
 
             var where = new List<string>(conditions);
@@ -123,7 +124,7 @@ public static partial class SqlTranslator
         };
 
         // A sort key's SQL, nulls last: a column of the stats rows, the time or id, or a value (a JSON value's number first,
-        // so numbers order by value, before text).
+        // so numbers order by value, before text; integers a double can't tell apart by their exact value).
         private IEnumerable<string> SortKey(OrderKey key)
         {
             var direction = key.Descending ? "DESC NULLS LAST" : "ASC NULLS LAST";
@@ -134,14 +135,14 @@ public static partial class SqlTranslator
                 BuiltInProperty { Field: BuiltIn.Timestamp } => [$"{Column(BuiltIn.Timestamp).Column} {direction}"],
                 BuiltInProperty { Field: BuiltIn.Id } => [$"{dialect.UuidOrder(Column(BuiltIn.Id).Column)} {direction}"],
                 _ when KeyValue(value).ToString() is var sql && value.KeyType() == ColumnType.Json =>
-                    [$"{dialect.JsonTextNumber(sql)} {direction}", $"{sql} {direction}"],
+                    [$"{dialect.JsonTextNumber(sql)} {direction}", $"{dialect.JsonTextInteger(sql)} {direction}", $"{sql} {direction}"],
                 _ => [$"{KeyValue(value)} {direction}"],
             };
         }
 
         private IEnumerable<string> ColumnOrder(string column, ColumnType type, string direction) => type switch
         {
-            ColumnType.Json => [$"{dialect.JsonTextNumber(column)} {direction}", $"{column} {direction}"],
+            ColumnType.Json => [$"{dialect.JsonTextNumber(column)} {direction}", $"{dialect.JsonTextInteger(column)} {direction}", $"{column} {direction}"],
             ColumnType.Number => [$"{dialect.NullIfNotFinite(dialect.Double(column))} {direction}"],
             _ => [$"{column} {direction}"],
         };
