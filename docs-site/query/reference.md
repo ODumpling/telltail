@@ -328,7 +328,7 @@ not has(UserId)
 | `day_of_week(@Timestamp)` | The day of the week, 0 (Sunday) to 6 (Saturday), in UTC |
 | `typeof(p)` | The JSON type of attribute `p`: `'string'`, `'number'`, `'boolean'`, `'null'`, `'object'` or `'array'`; null when it is missing |
 | `extract(text, 'regex')` | The text a [regular expression](#regular-expressions) picks out of `text`: of its first match, the first capturing group `(...)`, or the whole match when it has none; null when it doesn't match |
-| `to_number(text)` | The number `text` spells: digits, with an optional leading `-`, fraction (`.` and digits) and exponent (`e3`, `E-2`), and nothing else (`'42'`, `'-1.5e3'`); null for anything else (`' 42'`, `'+1'`, `'.5'`, `'0x1F'`, `'inf'`) and for a number too large to hold (some ClickHouse releases, such as 25.8, read one closer to 0 than about 2.2e-308 as 0, as they read such a number written in a query) |
+| `to_number(text)` | The number `text` spells: digits, with an optional leading `-`, fraction (`.` and digits) and exponent (`e3`, `E-2`), and nothing else (`'42'`, `'-1.5e3'`); null for anything else (`' 42'`, `'+1'`, `'.5'`, `'0x1F'`, `'inf'`) and for a number too large to hold (some ClickHouse releases, such as 25.8, read one closer to 0 than about 2.2e-308 as 0, as they read such a number written in a query; they also read one just past the largest, such as `'1.7976931348623159e308'`, as the largest, and a zero with an exponent past their range, such as `'0e99999999999999999999'`, as null) |
 | `now()` | The current time, to compare with `@Timestamp`; see [now()](#now) |
 
 ```tql
@@ -522,7 +522,7 @@ A field that `eval`, `parse` or `lookup` gives is named in the stages after it b
 
 `stats` takes the aggregates of an aggregate query's `select` (`count(*)`, `avg(Elapsed)`, `percentile(n, 95)`, ...) and its `group by` keys after `by` (`time(5m)`, properties, expressions), of the events and fields before it, and gives a row for each group, as [group by](#group-by) does. `as` names a column: `stats count(*) as n by @Service as service`.
 
-After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value, text as text. A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
+After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value (an integer exactly, however large), text as text. A column of `@Level` compares with `<`, `<=`, `>` and `>=` by severity, as `@Level` does (`where @Level >= 'Warning'`). A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
 
 ### Order and columns
 
@@ -603,6 +603,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | Computed field definitions one query's references add (each reference counts its definition's length) | 4096 characters |
 | `[?]` and `[*]` in one property path | 4 |
 | Terms of a piped query as it runs (each field counted at each use) | 10000 |
+| Attribute reads of a piped query as it runs (each field counted at each use) | 512 |
 | Columns of a piped query | 64 |
 | Capturing groups of a `parse` stage's regular expression | 8 |
 | `lookup` stages in one query | 4 |

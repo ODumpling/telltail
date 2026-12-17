@@ -213,6 +213,8 @@ public sealed class DuckDbDialect : ISqlDialect
     public string JsonArrayLength(string column, string path) =>
         $"CASE WHEN json_type({column}, {path}) = 'ARRAY' THEN CAST(json_array_length({column}, {path}) AS DOUBLE) END";
 
+    public string JsonTextArrayLength(string text) => JsonArrayLength(text, "'$'");
+
     // json_type and the other JSON functions read a path where it is used.
     public SqlFragment ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, SqlFragment> body) => body(values);
 

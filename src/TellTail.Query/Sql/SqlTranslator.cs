@@ -364,6 +364,13 @@ public static partial class SqlTranslator
                 return value is null ? "true" : (SqlFragment)$"({value} IS NULL)";
             }
 
+            if (c.Operator.IsOrdering() && Unaliased(c.Left) is StatsColumn { Level: true } level && c.Right is StringLiteral name)
+            {
+                // A stats column of @Level orders by severity, as @Level does (the parser checked the name).
+                var rank = BuiltInExtensions.Severity(name.Value);
+                return $"coalesce({LevelRank(StatsAlias(level))} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
+            }
+
             if ((StatsInteger(c.Left, c.Operator, c.Right) ?? StatsInteger(c.Right, c.Operator.Flip(), c.Left)) is { } exact)
             {
                 return exact;
@@ -574,6 +581,10 @@ public static partial class SqlTranslator
                             return $"coalesce({text}, {dialect.JsonArrayLength(column, path)})";
                         });
                     }
+
+                case TqlFunction.Length when Unaliased(arguments[0]) is StatsColumn { Type: ColumnType.Json } column:
+                    // A piped query's stats column of an attribute: as the attribute's length, text's code points, else an array's elements.
+                    return $"coalesce({dialect.Length(Text(arguments[0]))}, {dialect.JsonTextArrayLength(StatsAlias(column))})";
 
                 case TqlFunction.Length:
                     return dialect.Length(Text(arguments[0]));
@@ -907,10 +918,11 @@ public static partial class SqlTranslator
             _ => (SqlFragment)$"({SqlFragment.Join(" AND ", terms)})",
         };
 
-        // Severity rank of the level column; NULL for a level outside LevelsBySeverity. Names are ours, not query text.
-        private static string LevelRank()
+        // Severity rank of the level column (or a piped query's stats column of it); NULL for a level outside
+        // LevelsBySeverity. Names are ours, not query text.
+        private static string LevelRank(string column = "level")
         {
-            var rank = new StringBuilder("CASE level");
+            var rank = new StringBuilder("CASE ").Append(column);
             for (var i = 0; i < BuiltInExtensions.LevelsBySeverity.Count; i++)
             {
                 rank.Append(" WHEN '").Append(BuiltInExtensions.LevelsBySeverity[i]).Append("' THEN ").Append(i);

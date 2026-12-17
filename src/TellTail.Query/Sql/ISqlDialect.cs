@@ -317,6 +317,12 @@ public interface ISqlDialect
     string JsonArrayLength(string column, string path);
 
     /// <summary>
+    /// SQL expression: <see cref="JsonArrayLength"/> of JSON text <paramref name="text"/> (as <see cref="JsonText"/>
+    /// writes one): its number of elements when it is an array, else NULL.
+    /// </summary>
+    string JsonTextArrayLength(string text);
+
+    /// <summary>
     /// SQL expression: <paramref name="body"/>'s value, with each of <paramref name="values"/> read once for it. The body is
     /// given, for each value, a column and path to read it at instead, with <see cref="JsonValue"/>, <see cref="JsonText"/>,
     /// <see cref="JsonIsNull"/>, <see cref="JsonTypeName"/>, <see cref="JsonArrayLength"/> and (for a value with

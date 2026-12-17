@@ -10,6 +10,12 @@ public static partial class TqlParser
     /// </summary>
     public const int MaxPipelineSize = 10_000;
 
+    /// <summary>
+    /// Most attribute reads a piped query makes as it runs (<see cref="TqlTree.Reads"/>: each field counted at each use):
+    /// about as many as the longest <c>select</c> query can make, so fields used again and again can't make it heavier.
+    /// </summary>
+    public const int MaxPipelineReads = 512;
+
     /// <summary>Most columns a piped query's result has.</summary>
     public const int MaxColumns = 64;
 
@@ -116,6 +122,11 @@ public static partial class TqlParser
             {
                 var bar = Advance();
                 var keyword = Advance();
+                if (keyword.Kind == TokenKind.Pipe)
+                {
+                    throw DoubleBar(TextSpan.Between(bar.Span, keyword.Span));
+                }
+
                 var stage = keyword.Kind == TokenKind.Identifier && keyword.Text[0] != '`' ? keyword.Text.ToLowerInvariant() : null;
                 var parsed = stage switch
                 {
@@ -151,6 +162,13 @@ public static partial class TqlParser
             }
 
             var span = TextSpan.Between(first.Span, _previous.Span);
+            if (pipeline.Output.Count > MaxColumns)
+            {
+                throw new TqlException(
+                    $"This piped query gives too many columns ({pipeline.Output.Count}, at most {MaxColumns}); choose some with fields, such as | fields @Timestamp, team.",
+                    span);
+            }
+
             var columns = pipeline.Output.Select(o => Column(o.Name, o.Value, pipeline)).ToList();
             var query = new AggregateQuery(pipeline.Aggregates, filter, pipeline.Keys, span)
             {
@@ -165,6 +183,15 @@ public static partial class TqlParser
                     string.Create(
                         CultureInfo.InvariantCulture,
                         $"This piped query is too large as it runs: {size:N0} terms, at most {MaxPipelineSize:N0} (a field counts its definition each time it is used). Use fields fewer times, or define them more simply."),
+                    span);
+            }
+
+            if (TqlTree.Reads(query, recorded: true) is var reads && reads > MaxPipelineReads)
+            {
+                throw new TqlException(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"This piped query reads attributes too many times as it runs: {reads:N0}, at most {MaxPipelineReads:N0} (a field reads what its definition reads each time it is used). Use fields fewer times, or read fewer attributes."),
                     span);
             }
 
@@ -383,10 +410,12 @@ public static partial class TqlParser
                 return new(new LookupStage(table, keyColumn, value, columns, null, join, span), null);
             }
 
-            if (found.Rows is null)
+            if (found.Rows is null || found.Count > QueryLookups.MaxRows)
             {
+                // Its rows given (read as the table grew, say): more than a query looks up, however many.
+                var count = found.Rows is null ? found.Count.ToString("N0", CultureInfo.InvariantCulture) : "more than " + QueryLookups.MaxRows.ToString("N0", CultureInfo.InvariantCulture);
                 throw new TqlException(
-                    string.Create(CultureInfo.InvariantCulture, $"Lookup table {table} has {found.Count:N0} rows; a query can look up a table of at most {QueryLookups.MaxRows:N0}."),
+                    string.Create(CultureInfo.InvariantCulture, $"Lookup table {table} has {count} rows; a query can look up a table of at most {QueryLookups.MaxRows:N0}."),
                     tableToken.Span);
             }
 
@@ -487,7 +516,10 @@ public static partial class TqlParser
                     rows.Unnamed.Add(name);
                 }
 
-                var column = new StatsColumn(i, type, name, nodes[i].Span);
+                var column = new StatsColumn(i, type, name, nodes[i].Span)
+                {
+                    Level = nodes[i] is PropertyGroup { Property: var key } && Resolve(key) is BuiltInProperty { Field: Query.BuiltIn.Level },
+                };
                 rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
                 output.Add((name, rows.Fields[name]));
             }
@@ -601,7 +633,13 @@ public static partial class TqlParser
                 }
 
                 var field = name is null
-                    ? new ComputedProperty(text, value, value.Span) { Local = text, Nodes = TqlTree.Size(value, recorded: true), Nesting = Depth(value) }
+                    ? new ComputedProperty(text, value, value.Span)
+                    {
+                        Local = text,
+                        Nodes = TqlTree.Size(value, recorded: true),
+                        Nesting = Depth(value),
+                        Reads = TqlTree.Reads(value, recorded: true),
+                    }
                     : Define(name, value, value.Span, null);
                 fields.Add(field);
                 named.Add(name is not null);
@@ -663,6 +701,7 @@ public static partial class TqlParser
                 Local = text,
                 Nodes = TqlTree.Size(value, recorded: true),
                 Nesting = Depth(value),
+                Reads = TqlTree.Reads(value, recorded: true),
             };
             if (field.Nodes > MaxPipelineSize)
             {
@@ -679,15 +718,36 @@ public static partial class TqlParser
             _scope!.Fields[text] = field;
             if (pipeline is not null)
             {
-                if (pipeline.Output.Count == MaxColumns && pipeline.Output.All(o => o.Name != text))
-                {
-                    throw new TqlException($"Too many columns (over {MaxColumns}); choose some with fields.", span);
-                }
-
+                // (The result's columns are counted at the end: a later fields or stats can choose fewer.)
                 pipeline.Set(text, field);
             }
 
             return field;
+        }
+
+        // Whether a value of the stats rows reads an aggregate's column (keys: how many columns are keys), each field
+        // walked once however often it is used.
+        private static bool ReadsAggregate(Operand value, int keys)
+        {
+            var seen = new HashSet<TqlNode>(ReferenceEqualityComparer.Instance);
+            var pending = new Stack<TqlNode>([value]);
+            while (pending.TryPop(out var node))
+            {
+                if (node is StatsColumn column && column.Index >= keys)
+                {
+                    return true;
+                }
+
+                if (node is not ComputedProperty || seen.Add(node))
+                {
+                    foreach (var child in TqlTree.Children(node))
+                    {
+                        pending.Push(child);
+                    }
+                }
+            }
+
+            return false;
         }
 
         // Whether the value reads the events (a property, or a column an earlier lookup gave them), not only constants
@@ -728,7 +788,7 @@ public static partial class TqlParser
                 StatsColumn s => s.Type,
                 _ => resolved.KeyType(),
             };
-            var aggregate = pipeline.Stats && (resolved is StatsColumn s2 ? s2.Index >= pipeline.Keys.Count : type == ColumnType.Number);
+            var aggregate = pipeline.Stats && (resolved is StatsColumn s2 ? s2.Index >= pipeline.Keys.Count : type == ColumnType.Number && ReadsAggregate(value, pipeline.Keys.Count));
             return new PipelineColumn(name, value, type, aggregate ? ColumnKind.Aggregate : ColumnKind.Group);
         }
     }

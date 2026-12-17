@@ -27,6 +27,9 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) as n by @Level | eval share = n / 100 | fields @Level as level, share", "| stats count(*) as n by @Level | eval share = n / 100 | fields @Level as level, share")]
     [InlineData("| fields @Timestamp, @Id, Http.Route | sort Http.Route", "| fields @Timestamp, @Id, Http.Route | sort Http.Route")]
     [InlineData("| eval `if` = 1, `and` = 2 | where `if` = 1 and `and` = 2 | stats count(*) as `if` | where `if` > 0", "| eval `if` = 1, `and` = 2 | where ((`if` = 1) and (`and` = 2)) | stats count(*) as `if` | where (`if` > 0)")]
+    [InlineData("| eval t = @Timestamp | eval t2 = t | eval h = hour_of_day(t2) | stats count(*) by h", "| eval t = @Timestamp | eval t2 = t | eval h = hour_of_day(t2) | stats count(*) by h")]
+    [InlineData("| eval a = Http | eval b = a | eval t = typeof(b)", "| eval a = Http | eval b = a | eval t = typeof(b)")]
+    [InlineData("| stats count(*) by @Level as l | where l >= 'warning' and 'Error' > l", "| stats count(*) by @Level as l | where ((l >= 'Warning') and (l < 'Error'))")]
     public void Prints_back_as_it_parses(string tql, string canonical)
     {
         Assert.True(TqlParser.IsPipeline(tql));
@@ -45,6 +48,7 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) as n, last(Http) by time(1m), @Service | eval rate = n / 60, label = 'x'", "time(1m):time:group, @Service:string:group, n:number:aggregate, last(Http):json:aggregate, rate:number:aggregate, label:string:group")]
     [InlineData("| lookup owners on service = @Service", "@Timestamp:time:group, @Level:string:group, @Message:string:group, team:string:group, tier:string:group")]
     [InlineData("| stats count(*) by Http.Route as route | fields count(*), route", "count(*):number:aggregate, route:json:group")]
+    [InlineData("| stats count(*) as n by @Service | eval y = n + 1, z = length(@Service)", "@Service:string:group, n:number:aggregate, y:number:aggregate, z:number:group")]
     public void Columns_are_named_and_typed(string tql, string columns) =>
         Assert.Equal(
             columns,
@@ -98,6 +102,13 @@ public sealed class PipelineTests
         "Bytes isn't a column of the rows stats gives; name one of @Service, count(*). To name a key that is an expression, give it a name with as, such as by Bytes / 1024 as name.")]
     [InlineData("| lookup owners on service = lower('api')", "lookup looks up a value of each event")]
     [InlineData("| eval s = 'api' | lookup owners on service = s", "lookup looks up a value of each event")]
+    [InlineData("| eval l = @Level | eval l2 = l | where l2 >= 'Loud'", "@Level >= compares severity; use one of 'Verbose'")]
+    [InlineData("| eval a = 1 + 1 | eval b = a | where b = 'hello'", "b is a number and 'hello' is text, so they can't be compared")]
+    [InlineData("| eval t = @Timestamp | eval t2 = t | where t2 + 1 > 2", "@Timestamp can only be compared with a date/time string or now()")]
+    [InlineData("| stats count(*) by @Level as l | where l >= 'Loud'", "l >= compares severity; use one of 'Verbose', 'Debug'")]
+    [InlineData("| stats count(*) by @Level as l | eval m = l | where 3 < m", "m > compares severity")]
+    [InlineData("a = 1 || b = 2", "|| isn't an operator: join conditions with or. A single | starts a stage of a piped query.")]
+    [InlineData("| where a = 1 || b = 2", "|| isn't an operator: join conditions with or.")]
     public void Rejects_what_isnt_a_pipeline(string tql, string message)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(tql, lookups: Owners()));
@@ -107,6 +118,7 @@ public sealed class PipelineTests
     [Theory]
     [InlineData("@Level = 'Error' | stats count(*)", TqlTarget.Events, "Piped queries return a table, not events; run them as a query, not a filter.")]
     [InlineData("| stats count(*)", TqlTarget.Spans, "Piped queries return a table, not spans")]
+    [InlineData("a = 1 || b = 2", TqlTarget.Events, "|| isn't an operator: join conditions with or.")]
     public void Filters_reject_pipelines(string tql, TqlTarget target, string message) =>
         Assert.Contains(message, Assert.Throws<TqlException>(() => TqlParser.Parse(tql, target)).Message, StringComparison.Ordinal);
 
@@ -166,6 +178,13 @@ public sealed class PipelineTests
         Assert.Contains(
             "Lookup table huge has 10,001 rows; a query can look up a table of at most 10,000.",
             Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup huge on k = @Service", lookups: tooMany)).Message,
+            StringComparison.Ordinal);
+
+        // Its rows read (as the table grew): more than a query looks up.
+        var grown = new QueryLookups().Add("grown", ["k", "v"], Enumerable.Range(0, QueryLookups.MaxRows + 1).Select(i => (IReadOnlyList<string>)[$"k{i}", "v"]).ToList());
+        Assert.Contains(
+            "Lookup table grown has more than 10,000 rows; a query can look up a table of at most 10,000.",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup grown on k = @Service", lookups: grown)).Message,
             StringComparison.Ordinal);
 
         var wide = Enumerable.Range(0, 5000).Select(i => (IReadOnlyList<string>)[$"key{i}", new string('x', 60)]).ToList();
@@ -241,6 +260,62 @@ public sealed class PipelineTests
         var once = TqlParser.ParseAggregate("| where a + b > 1 and a + b < 2");
         Assert.True(query.Size() > once.Size());
         Assert.Equal(TqlTree.Size(query, recorded: true), query.Size());
+    }
+
+    [Fact]
+    public void Attribute_reads_count_each_field_at_each_use()
+    {
+        // Each use of f reads a, b, c and d again: small as written, but 130 uses read attributes 520 times and more.
+        static string Uses(int n) => "| eval f = a + b + c + d | where " + string.Join(" or ", Enumerable.Range(0, n).Select(_ => "f > 1"));
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(Uses(130)));
+        Assert.Contains("This piped query reads attributes too many times as it runs: ", error.Message, StringComparison.Ordinal);
+        Assert.Contains(", at most 512 (a field reads what its definition reads each time it is used)", error.Message, StringComparison.Ordinal);
+        TqlParser.ParseAggregate(Uses(120));
+    }
+
+    [Fact]
+    public void Columns_are_counted_after_the_stages_that_choose_them()
+    {
+        IReadOnlyList<string> columns = ["k", .. Enumerable.Range(0, 70).Select(i => $"c{i}")];
+        IReadOnlyList<string> row = ["api", .. Enumerable.Range(0, 70).Select(i => $"v{i}")];
+        var wide = new QueryLookups().Add("wide", columns, [row]);
+        Assert.Contains(
+            "This piped query gives too many columns (73, at most 64); choose some with fields, such as | fields @Timestamp, team.",
+            Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| lookup wide on k = @Service", lookups: wide)).Message,
+            StringComparison.Ordinal);
+        Assert.Equal(["c0", "c69"], TqlParser.ParseAggregate("| lookup wide on k = @Service | fields c0, c69", lookups: wide).Columns.Select(c => c.Name));
+        Assert.Equal(["c5", "count(*)"], TqlParser.ParseAggregate("| lookup wide on k = @Service | stats count(*) by c5", lookups: wide).Columns.Select(c => c.Name));
+    }
+
+    [Fact]
+    public void A_column_of_the_level_orders_by_severity()
+    {
+        var query = TqlParser.ParseAggregate("| stats count(*) by @Level as l | where l >= 'warning' and 'Error' > l");
+        foreach (var dialect in (ISqlDialect[])[DuckDbDialect.Instance, ClickHouseDialect.Instance])
+        {
+            var statement = SqlTranslator.TranslateAggregate(query, dialect, "events", [], "1");
+            Assert.Contains("coalesce(CASE tql_c0 WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1", statement.Sql, StringComparison.Ordinal);
+            Assert.Equal([3.0, 4.0], statement.Parameters.Select(p => Convert.ToDouble(p.Value, System.Globalization.CultureInfo.InvariantCulture)));
+        }
+    }
+
+    [Fact]
+    public void The_length_of_a_column_of_json_is_its_texts_or_its_arrays()
+    {
+        var query = TqlParser.ParseAggregate("| stats count(*) by Tags | where length(Tags) > 1");
+        Assert.Contains("json_array_length(tql_c0, '$')", SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1").Sql, StringComparison.Ordinal);
+        Assert.Contains("JSONLength(", SqlTranslator.TranslateAggregate(query, ClickHouseDialect.Instance, "events", [], "1").Sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_pipeline_whose_stages_are_all_left_out_prints_one_that_gives_its_columns()
+    {
+        var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = null });
+        var query = TqlParser.ParseAggregate("@Level = 'Error' | where @Service = {{v}}", variables: variables);
+        Assert.Empty(query.Pipeline!.Stages);
+        var printed = query.ToQueryText();
+        Assert.Equal("(@Level = 'Error') | fields @Timestamp, @Level, @Message", printed);
+        Assert.Equal(query.Columns.Select(c => c.Name), TqlParser.ParseAggregate(printed).Columns.Select(c => c.Name));
     }
 
     [Fact]

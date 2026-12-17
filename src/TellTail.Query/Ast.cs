@@ -329,8 +329,24 @@ public sealed record ResourceProperty(string Key, TextSpan Span) : Property(Span
 /// <param name="Value">The definition: a property, or a number or text expression of the event's properties.</param>
 public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span) : Property(Span)
 {
-    /// <summary>The property the field stands for when its definition is just one (<c>Http.Request.Path</c>); else null.</summary>
-    public Property? Alias => Value as Property;
+    /// <summary>
+    /// The property the field stands for when its definition is just one (<c>Http.Request.Path</c>), through a piped
+    /// query's fields of fields (<c>eval b = a</c>, <c>a</c> a field of <c>Http.Request.Path</c>); else null (also for a
+    /// field of a field that is an expression).
+    /// </summary>
+    public Property? Alias
+    {
+        get
+        {
+            var value = Value;
+            while (value is ComputedProperty inner)
+            {
+                value = inner.Value;
+            }
+
+            return value as Property;
+        }
+    }
 
     /// <summary>
     /// For a field of a piped query (an <c>eval</c>, <c>parse</c> or <c>lookup</c> field, a <c>stats</c> or <c>fields</c>
@@ -344,6 +360,9 @@ public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span)
     internal int Nodes { get; init; }
 
     internal int Nesting { get; init; }
+
+    // The attribute reads its definition makes as written out (TqlTree.Reads), recorded with Nodes.
+    internal int Reads { get; init; }
 
     public override string ToString() => Local ?? "$" + Name;
 }

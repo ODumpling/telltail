@@ -362,6 +362,9 @@ describe('tqlCompletions in piped queries', () => {
     expect(fields).toEqual(expect.arrayContaining(['user', 'ms', 'kb', '@Level', 'Elapsed', 'not']))
     expect(piped('| eval kb = Elapsed / 1024, mb = ‸')).toEqual(expect.arrayContaining(['kb', '@Level', 'to_number']))
     expect(piped('| eval kb = Elapsed / 1024, mb = ‸')).not.toContain('has')
+    // Not the field being defined, but an earlier one of its name.
+    expect(piped('| eval kb = Elapsed / 1024, mb = ‸')).not.toContain('mb')
+    expect(piped('| eval kb = 1 | eval kb = kb + 1, mb = ‸')).toContain('kb')
     expect(piped("| parse @Message '(\\w+)' as user | stats count(*) by ‸")).toContain('user')
   })
 

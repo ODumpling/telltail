@@ -626,7 +626,12 @@ function pipelineAt(tokens: Token[]): PipelineAt | undefined {
       fields.clear()
       columnsOnly = true
     }
-    for (const [label, detail] of stageFields(name, tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length))) fields.set(label, detail)
+    const stage = tokens.slice(pipe + 2, pipes[k + 1] ?? tokens.length)
+    let given = stageFields(name, stage)
+    // In the eval being written, the field being defined isn't in scope in its own definition (an earlier one of its name is).
+    const [defined, equals] = current ? (stageParts(name, stage).at(-1)?.tokens ?? []) : []
+    if (defined?.type === 'name' && equals?.text === '=') given = given.slice(0, -1)
+    for (const [label, detail] of given) fields.set(label, detail)
   })
   return {
     stage: stageName(keyword),

@@ -245,12 +245,18 @@ public static partial class TqlParser
     public static bool IsPipeline(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
+        return BarAt(text) >= 0;
+    }
+
+    // Where the first | outside strings and quoted names is; -1 for none.
+    private static int BarAt(string text)
+    {
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];
             if (c == '|')
             {
-                return true;
+                return i;
             }
 
             if (c is '\'' or '"' or '`')
@@ -264,8 +270,10 @@ public static partial class TqlParser
             }
         }
 
-        return false;
+        return -1;
     }
+
+    private static TqlException DoubleBar(TextSpan span) => new("|| isn't an operator: join conditions with or. A single | starts a stage of a piped query.", span);
 
     /// <summary>
     /// The lookup tables <paramref name="text"/>'s <c>lookup</c> stages name, in order, without parsing it (those before
@@ -494,9 +502,11 @@ public static partial class TqlParser
             }
 
             var rows = target == TqlTarget.Spans ? "spans" : target == TqlTarget.Metrics ? "data points" : "events";
-            if (IsPipeline(text))
+            if (BarAt(text) is var bar and >= 0)
             {
-                throw new TqlException($"Piped queries return a table, not {rows}; run them as a query, not a filter.", _current.Span);
+                throw bar + 1 < text.Length && text[bar + 1] == '|'
+                    ? DoubleBar(new TextSpan(bar, 2))
+                    : new TqlException($"Piped queries return a table, not {rows}; run them as a query, not a filter.", _current.Span);
             }
 
             if (IsSelectQuery(text))
@@ -1753,8 +1763,8 @@ public static partial class TqlParser
 
             Operand[] bound = function switch
             {
-                TqlFunction.HourOfDay or TqlFunction.DayOfWeek => arguments[0] is BuiltInProperty { Field: Query.BuiltIn.Timestamp } timestamp
-                    ? [timestamp]
+                TqlFunction.HourOfDay or TqlFunction.DayOfWeek => arguments[0] is Property p && Resolve(p) is BuiltInProperty { Field: Query.BuiltIn.Timestamp }
+                    ? [p] // a field of @Timestamp is printed as named
                     : throw new TqlException($"{name} takes @Timestamp, such as {example}.", arguments[0].Span),
                 TqlFunction.TypeOf => arguments[0] is AttributeProperty or ElementProperty or ComputedProperty { Alias: AttributeProperty }
                     ? [(Property)arguments[0]]
@@ -1910,7 +1920,8 @@ public static partial class TqlParser
 
         // @Timestamp and @Id only compare with their literals (now() only with @Timestamp); everything else can be a
         // value in an expression.
-        private static Operand RequireValueOperand(Operand operand) => operand switch
+        // (A field of @Timestamp or @Id is that property.)
+        private static Operand RequireValueOperand(Operand operand) => Resolve(operand) switch
         {
             BuiltInProperty { Field: Query.BuiltIn.Timestamp } => throw new TqlException("@Timestamp can only be compared with a date/time string or now(), such as @Timestamp > now() - 1h.", operand.Span),
             BuiltInProperty { Field: Query.BuiltIn.Id } => throw new TqlException("@Id can only be compared with a UUID string.", operand.Span),
@@ -2570,6 +2581,20 @@ public static partial class TqlParser
             var op = Operator(opToken.Kind);
             var span = TextSpan.Between(left.Span, right.Span);
 
+            // After a piped query's stats, a column of @Level orders by severity, as @Level does.
+            if (op.IsOrdering() && (IsLevelColumn(left) || IsLevelColumn(right)))
+            {
+                var (column, other) = IsLevelColumn(left) ? (left, right) : (right, Flip(left, ref op));
+                var level = other is StringLiteral name
+                    ? BuiltInExtensions.LevelsBySeverity.FirstOrDefault(n => n.Equals(name.Value, StringComparison.OrdinalIgnoreCase))
+                    : null;
+                return level is not null
+                    ? new ValueComparison((Operand)column, op, new StringLiteral(level, other.Span), span)
+                    : throw new TqlException(
+                        $"{column} {op.Symbol()} compares severity; use one of {string.Join(", ", BuiltInExtensions.LevelsBySeverity.Select(n => $"'{n}'"))}.",
+                        other.Span);
+            }
+
             // A computed field that is an expression compares as that expression does.
             if ((left, right) is (ComputedProperty { Alias: null }, Literal) or (Literal, ComputedProperty { Alias: null }))
             {
@@ -2597,13 +2622,25 @@ public static partial class TqlParser
             return new Comparison(property, op, Typed(property, op, literal), span);
         }
 
+        // A piped query's field that is a stats column of @Level (StatsColumn.Level).
+        private static bool IsLevelColumn(TqlNode node)
+        {
+            while (node is ComputedProperty field)
+            {
+                node = field.Value;
+            }
+
+            return node is StatsColumn { Level: true };
+        }
+
         // The condition an ArrayMatch tests on each element (the innermost, for an element of an element).
         private static TqlNode Unwrap(TqlNode node) => node is ArrayMatch match ? Unwrap(match.Condition) : node;
 
-        private static Literal Flip(Literal literal, ref ComparisonOperator op)
+        // node, with op flipped: it compares from the other side.
+        private static T Flip<T>(T node, ref ComparisonOperator op)
         {
             op = op.Flip();
-            return literal;
+            return node;
         }
 
         // Built-in columns have fixed types; attributes can hold any JSON value, so any literal goes.

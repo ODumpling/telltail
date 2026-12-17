@@ -33,7 +33,8 @@ public sealed record Pipeline(IReadOnlyList<PipeStage> Stages, IReadOnlyList<Pip
     /// <summary>The row order: the last <c>sort</c> stage's keys (each a value of the rows it sorts); none without one.</summary>
     public IReadOnlyList<OrderKey> Order => Stages.OfType<SortStage>().LastOrDefault()?.Keys ?? [];
 
-    public override string ToString() => string.Join(" | ", Stages);
+    // Without stages (each was a where a variable set to All left out), the stage that gives the same columns.
+    public override string ToString() => Stages.Count == 0 ? "fields @Timestamp, @Level, @Message" : string.Join(" | ", Stages);
 }
 
 /// <summary>A result column of a piped query: its name and the value it holds (of the rows the last stage gives).</summary>
@@ -117,6 +118,9 @@ public sealed record FieldsStage(IReadOnlyList<ComputedProperty> Fields, IReadOn
 /// </summary>
 public sealed record StatsColumn(int Index, ColumnType Type, string Name, TextSpan Span) : Operand(Span)
 {
+    /// <summary>Whether the column is a key of <c>@Level</c>: it orders (<c>&gt;=</c>, ...) by severity, as <c>@Level</c> does.</summary>
+    public bool Level { get; init; }
+
     public override string ToString() => Name;
 }
 

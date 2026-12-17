@@ -47,6 +47,39 @@ public static class TqlTree
     }
 
     /// <summary>
+    /// How many times <paramref name="node"/> reads an attribute (an attribute property, or a property of an array's
+    /// elements) as it runs, as <see cref="PathReads"/> counts them; recorded: a piped query's field counted from what
+    /// its definition recorded (<see cref="ComputedProperty.Reads"/>, made with this), as <see cref="Size(TqlNode, bool)"/> does.
+    /// </summary>
+    internal static int Reads(TqlNode node, bool recorded)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        var reads = 0;
+        var pending = new Stack<TqlNode>();
+        pending.Push(node);
+        while (pending.TryPop(out var next))
+        {
+            if (recorded && next is ComputedProperty { Local: not null } field)
+            {
+                reads += field.Reads;
+                continue;
+            }
+
+            if (next is AttributeProperty or ElementProperty)
+            {
+                reads++;
+            }
+
+            foreach (var child in Children(next))
+            {
+                pending.Push(child);
+            }
+        }
+
+        return reads;
+    }
+
+    /// <summary>
     /// How many different attribute paths <paramref name="node"/> reads, as it runs: each attribute path, and each path
     /// inside an array's elements (<c>a[*].b</c>), once however often it is read (<c>a[?].b</c> is the same path).
     /// </summary>

@@ -14,9 +14,9 @@ public abstract partial class StorageConformanceTests<TBackend>
     [
         """
         [
-          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308 },
-          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308 },
-          { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" }, "Big": "9007199254740993" }
+          { "timestamp": "2026-12-03T10:01:00Z", "service": "api", "message": "user=alice took 120ms", "Code": "42", "Http": { "Status": 200 }, "Big": 9007199254740992, "Huge": 1e308, "Tags": ["a", "b", "c"] },
+          { "timestamp": "2026-12-03T10:02:00Z", "service": "api", "level": "Error", "message": "user=bob took 3400ms", "Code": "-1.5e3", "Http": { "Status": 500 }, "Big": 9007199254740993, "Huge": 1e308, "Tags": [] },
+          { "timestamp": "2026-12-03T10:05:00Z", "service": "web", "level": "Error", "message": "user=alice took 80ms", "Code": 42, "Http": { "Status": "x" }, "Big": "9007199254740993", "Tags": "xy" }
         ]
         """,
         """
@@ -190,6 +190,30 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(["api|null", "db|null", "web|null", "null|null"], Rows(none));
         Assert.Empty(Rows(some));
+    }
+
+    /// <summary>After stats, a column of <c>@Level</c> orders by severity, as <c>@Level</c> does before stats.</summary>
+    [Fact]
+    public async Task Stats_columns_of_the_level_order_by_severity()
+    {
+        var after = await PipelineAsync("| stats count(*) by @Level as l | where l >= 'warning' | sort count(*)");
+        var flipped = await PipelineAsync("| stats count(*) by @Level as l | where 'Information' >= l");
+        var before = await PipelineAsync("@Level >= 'Warning' | stats count(*) by @Level as l | sort count(*)");
+
+        Assert.Equal(["Warning|1", "Error|4"], Rows(after));
+        Assert.Equal(["Information|5"], Rows(flipped));
+        Assert.Equal(Rows(before), Rows(after));
+    }
+
+    /// <summary>After stats, length() of an attribute's column is as before: text's length, an array's elements.</summary>
+    [Fact]
+    public async Task Stats_columns_of_attributes_have_their_length()
+    {
+        var after = await PipelineAsync("| stats count(*) by Tags | where length(Tags) >= 0 | eval n = length(Tags) | fields n | sort n");
+        var before = await PipelineAsync("length(Tags) >= 0 | eval n = length(Tags) | stats count(*) by n | fields n | sort n");
+
+        Assert.Equal(["0", "2", "3"], Rows(after));
+        Assert.Equal(Rows(before), Rows(after));
     }
 
     /// <summary>parse takes up to eight groups, the last as the stores and live tail pick it out.</summary>
