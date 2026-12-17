@@ -2367,6 +2367,12 @@ public static partial class TqlParser
         // != none of them; an ordering takes one. leftExpansion: the length of the computed field definitions left names.
         private Predicate BindValues(TqlNode left, Token op, IReadOnlyList<string> values, TextSpan valueSpan, string what, int leftExpansion = 0)
         {
+            // A time bucket compares with no value, whatever the operator and however many values (Neon r5, Sol r6: say so).
+            if (left is Operand bucket && StatsColumnIn(bucket) is { Type: ColumnType.Time })
+            {
+                throw TimeBucketUsed(bucket);
+            }
+
             var span = TextSpan.Between(left.Span, valueSpan);
             var repeated = left.ToString()!.Length + leftExpansion;
             if (TextOperator(op) is { } textOperator)
@@ -2391,12 +2397,6 @@ public static partial class TqlParser
                 Literal literal = (types & ValueTypes.Number) != 0 && Number(values[0], valueSpan) is { } number ? number : new StringLiteral(values[0], valueSpan);
                 Bound([literal], null, valueSpan);
                 return Quantify(BindComparison(left, op, literal));
-            }
-
-            // A time bucket compares with no value, however many (Neon r5: say so, as for one).
-            if (left is Operand bucket && StatsColumnIn(bucket) is { Type: ColumnType.Time })
-            {
-                RequireValueOperand(bucket);
             }
 
             var literals = values.SelectMany(v => Literals(v, types, valueSpan)).ToList();

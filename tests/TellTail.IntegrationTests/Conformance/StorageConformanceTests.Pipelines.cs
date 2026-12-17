@@ -196,12 +196,13 @@ public abstract partial class StorageConformanceTests<TBackend>
     [Fact]
     public async Task Stats_rows_are_in_the_order_of_a_select()
     {
-        foreach (var key in new[] { "Http.Status", "Code" })
+        // first(Neg) of the levels ties as doubles (-2^53 and -2^53 - 1), and is ordered as a select orders it (Opus, Sol r6).
+        foreach (var (aggregate, key) in new[] { ("count(*)", "Http.Status"), ("count(*)", "Code"), ("first(Neg)", "@Level"), ("last(Big)", "@Service") })
         {
-            var select = await PipelineAsync($"select count(*) group by {key}");
-            var piped = await PipelineAsync($"| stats count(*) by {key}");
-            var selectLimited = await PipelineAsync($"select count(*) group by {key} limit 2");
-            var pipedLimited = await PipelineAsync($"| stats count(*) by {key} | limit 2");
+            var select = await PipelineAsync($"select {aggregate} group by {key}");
+            var piped = await PipelineAsync($"| stats {aggregate} by {key}");
+            var selectLimited = await PipelineAsync($"select {aggregate} group by {key} limit 2");
+            var pipedLimited = await PipelineAsync($"| stats {aggregate} by {key} | limit 2");
 
             Assert.Equal(Rows(select), Rows(piped));
             Assert.Equal(Rows(selectLimited), Rows(pipedLimited));

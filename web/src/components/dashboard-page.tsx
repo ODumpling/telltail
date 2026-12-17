@@ -480,8 +480,9 @@ function fallbackNote(visualization: PanelVisualization, result: AggregateQueryR
   const hasTime = result.columns.some((c) => c.type === 'time')
   if ((visualization === 'chart' || visualization === 'heatmap') && result.columns.filter((c) => c.type === 'time').length > 1)
     return 'More than one time(…) column to place rows by; showing a table.'
-  // With its time and keys there, it is two rows for one point or cell: a piped query's fields left a key out (Neon r5).
-  const shared = 'Two rows share a time bucket and keys (the query’s fields leave a key out); showing a table.'
+  // With its time and keys there, it is two rows for one point or cell: a piped query left a key out (fields) or
+  // replaced one (eval), Neon r5, Sol r6.
+  const shared = 'Two rows share a time bucket and keys (the query leaves a key out, or replaces one); showing a table.'
   switch (visualization) {
     case 'chart':
       return hasTime ? shared : 'Group by time(…) to chart this; showing a table.'

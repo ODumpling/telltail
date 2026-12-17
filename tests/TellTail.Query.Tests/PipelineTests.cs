@@ -448,14 +448,16 @@ public sealed class PipelineTests
     }
 
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void A_time_bucket_compared_with_a_variable_is_a_time_bucket_however_many_values(int count)
+    [InlineData(1, "=")]
+    [InlineData(2, "=")]
+    [InlineData(2, ">")]
+    [InlineData(2, "like")]
+    public void A_time_bucket_compared_with_a_variable_is_a_time_bucket_however_many_values(int count, string op)
     {
         var values = Enumerable.Range(1, count).Select(d => $"2026-01-0{d}T00:00:00Z").ToList();
         var variables = QueryVariables.Of(new Dictionary<string, IReadOnlyList<string>?> { ["v"] = values });
 
-        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate("| stats count(*) by time(5m) as t | where t = {{v}}", variables: variables));
+        var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate($"| stats count(*) by time(5m) as t | where t {op} {{{{v}}}}", variables: variables));
 
         Assert.StartsWith("t is a time bucket: sort by it or list it as it is", error.Message, StringComparison.Ordinal);
     }
