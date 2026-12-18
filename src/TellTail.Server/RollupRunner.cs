@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Rollups;
@@ -63,7 +64,7 @@ public sealed record RollupPass(int Written, int Started, int Deleted, int LateH
 /// </remarks>
 public sealed partial class RollupRunner(
     IRollupStore store, IServiceScopeFactory scopes, RollupCatalog catalog, IOptions<RollupOptions> options, IOptions<QueryLimitOptions> queryLimits,
-    TimeProvider time, ILogger<RollupRunner> logger)
+    FailureText texts, TimeProvider time, ILogger<RollupRunner> logger)
 {
     /// <summary>Writes one rollup gets per pass at most (each a day of buckets, or one bucket of a longer interval).</summary>
     public const int MaxWritesPerPass = 24;
@@ -105,7 +106,7 @@ public sealed partial class RollupRunner(
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             LogFailed(ex);
-            return new RollupPass(0, 0, 0, 0, ex.Message);
+            return new RollupPass(0, 0, 0, 0, texts.Of(ex));
         }
         finally
         {
@@ -148,7 +149,7 @@ public sealed partial class RollupRunner(
             {
                 // The others still move.
                 LogBuildFailed(ex, entry.Definition.Name);
-                failures[entry.Definition.DataKey] = ex.Message;
+                failures[entry.Definition.DataKey] = texts.Of(ex);
             }
         }
 
@@ -165,7 +166,7 @@ public sealed partial class RollupRunner(
         {
             // The hours' notes are kept: the next pass tries them again.
             LogLateFailed(ex);
-            error = $"Late events: {ex.Message}";
+            error = $"Late events: {texts.Of(ex)}";
         }
 
         // Buckets of data keys no definition has, once every node has read the definitions since.
@@ -187,7 +188,7 @@ public sealed partial class RollupRunner(
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             LogFailed(ex);
-            error ??= $"Deleting unused buckets: {ex.Message}";
+            error ??= $"Deleting unused buckets: {texts.Of(ex)}";
         }
 
         await RecordErrorsAsync(definitions, failures, cancellationToken);
@@ -397,7 +398,7 @@ public sealed partial class RollupRunner(
             {
                 // Tried again next pass, within the horizon then (never past what retention may have deleted since).
                 LogBuildFailed(ex, entry.Definition.Name);
-                failures.TryAdd(key, ex.Message);
+                failures.TryAdd(key, texts.Of(ex));
                 // From where the failed write started, in the hours it reached (the buckets before were written).
                 again.AddRange(own.Where(h => RollupLateEvents.HourStart(h.Hour) + TimeSpan.FromHours(1) > writing).Select(h => new RollupLateHour
                 {

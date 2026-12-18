@@ -29,7 +29,7 @@ public static class SegmentArchiving
         builder.Services.AddSingleton<StorageArchiveMetrics>();
         builder.Services.AddSingleton<SegmentArchiver>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentArchiver>());
-        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(StorageArchiveMetrics.MeterName));
+        builder.ExportMeter(StorageArchiveMetrics.MeterName);
     }
 
     /// <summary>Gives <paramref name="store"/> its archive when one is configured (<c>Storage:Archive:Bucket</c>).</summary>

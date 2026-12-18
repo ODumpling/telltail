@@ -272,6 +272,13 @@ public sealed partial class DuckDbEventStore
             hotProfileRows = reader.GetInt64(3);
         }
 
+        long hotFreeBytes;
+        await using (var size = connection.CreateCommand())
+        {
+            size.CommandText = "SELECT free_blocks * block_size FROM pragma_database_size() WHERE database_name = current_database()";
+            hotFreeBytes = Convert.ToInt64(await size.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        }
+
         var segments = await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken);
         var spanSegments = await ReadSegmentsAsync(connection, SpanSignal, id: null, cancellationToken);
         var metricSegments = await ReadSegmentsAsync(connection, MetricSignal, id: null, cancellationToken);
@@ -280,6 +287,7 @@ public sealed partial class DuckDbEventStore
         var hotBytes = FileLength(hotFile) + FileLength(hotFile + ".wal");
         return new StorageUsage(hotRows, hotBytes, segments, hotSpanRows, spanSegments)
         {
+            HotFreeBytes = hotFreeBytes,
             MetricHotRows = hotMetricRows,
             MetricSegments = metricSegments,
             ProfileHotRows = hotProfileRows,
@@ -290,6 +298,27 @@ public sealed partial class DuckDbEventStore
             MetricSidecarBytes = SidecarFileBytes(metricSegments),
             ProfileSidecarBytes = SidecarFileBytes(profileSegments),
         };
+    }
+
+    /// <summary>
+    /// Writes the hot database's log into its file, so the room of rows sealed or deleted counts as free
+    /// (<see cref="StorageUsage.HotFreeBytes"/>). DuckDB does it by itself only once enough more is written. Best effort:
+    /// false when something else was writing.
+    /// </summary>
+    public async Task<bool> CheckpointAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "CHECKPOINT";
+        try
+        {
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            return true;
+        }
+        catch (DuckDBException e) when (e.ErrorType == DuckDB.NET.Native.DuckDBErrorType.Transaction)
+        {
+            return false;
+        }
     }
 
     // The sizes of segments' files beside them (token filters, frames files): always local, archived segments' too.

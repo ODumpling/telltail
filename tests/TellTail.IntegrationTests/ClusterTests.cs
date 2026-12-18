@@ -41,6 +41,9 @@ public sealed class ClusterFixture : IAsyncLifetime
         }
     }
 
+    /// <summary>Whether Docker is there.</summary>
+    public bool Available => _postgres is not null;
+
     /// <summary>A new Postgres database's connection string (created by the first server's migrations).</summary>
     public string NewPostgresDatabase()
     {

@@ -83,6 +83,12 @@ public static class AuthCommands
                 config.Save(host.ConfigPath);
             }
 
+            if (string.IsNullOrEmpty(token) && TenantCommands.IsConsole(state, out _))
+            {
+                throw CliException.Usage(
+                    $"{server} is a console for super-admins: create an access token there (Access tokens), then run `telltail login --server {server} --token -`.");
+            }
+
             string summary;
             if (!string.IsNullOrEmpty(token))
             {
@@ -130,6 +136,15 @@ public static class AuthCommands
     private static async Task<string> VerifyAsync(CliHost host, Uri server, string token, CancellationToken cancellationToken)
     {
         using var api = new ApiClient(host, server, token);
+        if (TenantCommands.IsSuperAdminToken(token))
+        {
+            return TenantCommands.IsConsole(await api.GetJsonAsync("api/auth/state", cancellationToken), out var superAdmin)
+                ? superAdmin is null
+                    ? throw new CliException(ExitCodes.Auth, "The server didn't accept the token: it is invalid, expired or revoked.")
+                    : $"Signed in to {server} as the super-admin {superAdmin}"
+                : throw new CliException(ExitCodes.Auth, $"The token is a super-admin's, and {server} isn't a console: use https://admin.<base domain>.");
+        }
+
         if (IsAccessToken(token))
         {
             var state = await api.GetJsonAsync("api/auth/state", cancellationToken);
@@ -253,16 +268,17 @@ public static class AuthCommands
             }
 
             CliException? failure = null;
-            if (profile.Token is { } saved && IsAccessToken(saved) && profile.Server is { } savedServer)
+            if (profile.Token is { } saved && (IsAccessToken(saved) || TenantCommands.IsSuperAdminToken(saved)) && profile.Server is { } savedServer)
             {
                 try
                 {
                     using var api = new ApiClient(host, CliContext.ParseServer(savedServer), saved);
                     var prefix = saved[..Math.Min(12, saved.Length)];
-                    var tokens = await api.GetJsonAsync("api/auth/tokens", cancellationToken);
+                    var path = IsAccessToken(saved) ? "api/auth/tokens" : "api/console/tokens";
+                    var tokens = await api.GetJsonAsync(path, cancellationToken);
                     if (tokens.EnumerateArray().FirstOrDefault(t => t.GetProperty("prefix").GetString() == prefix) is { ValueKind: JsonValueKind.Object } own)
                     {
-                        await api.SendJsonAsync(HttpMethod.Delete, $"api/auth/tokens/{own.GetProperty("id").GetInt32()}", null, cancellationToken);
+                        await api.SendJsonAsync(HttpMethod.Delete, $"{path}/{own.GetProperty("id").GetInt32()}", null, cancellationToken);
                     }
                 }
                 catch (CliException ex) when (ex.ExitCode == ExitCodes.Auth)
@@ -306,7 +322,8 @@ public static class AuthCommands
             await host.Out.WriteLineAsync(TerminalText.Escape($"Server:  {context.Server} (TellTail {version.GetProperty("version").GetString()})"));
             var who = state.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.False ? "anyone (sign-in is off)"
                 : state.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object ? Describe(user)
-                : context.Token is { Length: > 0 } && !IsAccessToken(context.Token) ? "an API key"
+                : TenantCommands.IsConsole(state, out var superAdmin) && superAdmin is not null ? $"{superAdmin} (super-admin)"
+                : context.Token is { Length: > 0 } && !IsAccessToken(context.Token) && !TenantCommands.IsSuperAdminToken(context.Token) ? "an API key"
                 : context.Token is { Length: > 0 } ? "nobody: the token is invalid, expired or revoked"
                 : "nobody: not signed in";
             await host.Out.WriteLineAsync(TerminalText.Escape($"User:    {who}"));
@@ -330,7 +347,7 @@ public static class AuthCommands
             {
                 p.Key == (config.CurrentProfile ?? CliConfig.DefaultProfile) ? $"* {p.Key}" : $"  {p.Key}",
                 p.Value.Server ?? "",
-                IsAccessToken(p.Value.Token) ? "access token" : string.IsNullOrEmpty(p.Value.Token) ? "none" : "API key",
+                IsAccessToken(p.Value.Token) || TenantCommands.IsSuperAdminToken(p.Value.Token) ? "access token" : string.IsNullOrEmpty(p.Value.Token) ? "none" : "API key",
             });
             Table.Write(host.Out, ["  PROFILE", "SERVER", "CREDENTIAL"], rows);
             return ExitCodes.Ok;

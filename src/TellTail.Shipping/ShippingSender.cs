@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using TellTail.Core.Events;
+using TellTail.Core.Net;
 
 namespace TellTail.Shipping;
 
@@ -106,6 +107,12 @@ public sealed class ShippingSender : IDisposable
         }
         catch (HttpRequestException ex)
         {
+            // Not "an error occurred while sending": the address is one this server may not reach.
+            if (OutboundConnection.Blocked(ex) is { } blocked)
+            {
+                return new SendResult(SendOutcome.Failed, Short(blocked.Message));
+            }
+
             return new SendResult(SendOutcome.Failed, ex.InnerException is SocketException socket ? $"{Short(ex.Message)} ({socket.SocketErrorCode})" : Short(ex.Message));
         }
     }

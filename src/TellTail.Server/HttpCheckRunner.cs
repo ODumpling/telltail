@@ -620,7 +620,7 @@ public sealed partial class HttpCheckRunner(
         public SslPolicyErrors? Errors { get; set; }
     }
 
-    [LoggerMessage(LogLevel.Warning, "HTTP check {Check}: its event was not stored (the ingest queue is full or closed)")]
+    [LoggerMessage(LogLevel.Warning, "HTTP check {Check}: its event was not stored (the ingest queue is full or closed, or the storage limit is reached)")]
     private partial void LogNotStored(string check);
 
     [LoggerMessage(LogLevel.Error, "HTTP check {Check}: its event could not be stored")]

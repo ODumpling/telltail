@@ -93,7 +93,15 @@ export type AuthState = {
   ldap?: { displayName: string } | null
   saml?: { displayName: string } | null
   windows?: { displayName: string; autoSignIn: boolean } | null
+  /** Set on the super-admins' console (`admin.<base domain>`, `Tenants:Enabled`), and nowhere else. */
+  console?: ConsoleState | null
 }
+
+/**
+ * The console's sign-in: `user`, the super-admin signed in; `baseDomain`, which tenants' host names end with;
+ * `noSuperAdmins`, nobody can sign in yet (the first one is added on the server).
+ */
+export type ConsoleState = { user: { userName: string } | null; baseDomain: string; noSuperAdmins: boolean }
 
 /** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
 export function oidcLoginHref(redirect?: string): string {
@@ -130,13 +138,13 @@ export class AuthError extends Error {
   }
 }
 
-async function postAuth(path: string, credentials: Credentials): Promise<AuthUser> {
+async function postAuth<T = AuthUser>(path: string, credentials: Credentials): Promise<T> {
   const response = await fetch(path, {
     method: 'POST',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
     body: JSON.stringify(credentials),
   })
-  if (response.ok) return (await response.json()) as AuthUser
+  if (response.ok) return (await response.json()) as T
   const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
   const message =
     response.status === 429 ? 'Too many attempts. Wait a minute and try again.' : (problem?.title ?? `Request failed (${response.status}).`)
@@ -894,17 +902,19 @@ export type CreateApiKeyRequest = {
 /** The token is only ever returned here, once. */
 export type CreatedApiKey = { apiKey: ApiKey; token: string }
 
-/** A failed API call; `errors` holds field validation messages from a 400 response, `title` the server's reason. */
+/** A failed API call; `errors` holds field validation messages from a 400 response, `title` the server's reason, `detail` what to do about it. */
 export class ApiError extends Error {
   readonly errors: Record<string, string[]>
   readonly title: string | undefined
   readonly status: number | undefined
+  readonly detail: string | undefined
 
-  constructor(message: string, errors: Record<string, string[]> = {}, title?: string, status?: number) {
+  constructor(message: string, errors: Record<string, string[]> = {}, title?: string, status?: number, detail?: string) {
     super(message)
     this.errors = errors
     this.title = title
     this.status = status
+    this.detail = detail
   }
 }
 
@@ -931,8 +941,8 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
   if (response.ok) return response
   if (response.status === 401) throw new UnauthorizedError(`${method} ${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${method} ${path} failed: 403`)
-  const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
-  throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors, problem?.title, response.status)
+  const problem = (await response.json().catch(() => null)) as { title?: string; detail?: string; errors?: Record<string, string[]> } | null
+  throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors, problem?.title, response.status, problem?.detail)
 }
 
 export const apiKeysQuery = queryOptions({
@@ -966,8 +976,8 @@ export type AccessToken = {
   prefix: string
   createdAt: string
   expiresAt: string
-  /** To within 5 minutes; null if never used. */
-  lastUsedAt: string | null
+  /** To within 5 minutes; null if never used, left out for super-admins' tokens (not kept). */
+  lastUsedAt?: string | null
 }
 
 export type CreatedAccessToken = { accessToken: AccessToken; token: string }
@@ -1772,10 +1782,10 @@ export type MigrationStatus = {
   lostFrameNames: boolean
 }
 
-/** `unavailable`: `clickHouse` (already there) or `scaled`. `providerOverride`: `Storage:Provider` as configured. */
+/** `unavailable`: `clickHouse` (already there), `scaled` or `tenant` (the operator's to choose). `providerOverride`: `Storage:Provider` as configured. */
 export type StorageMigration = {
   available: boolean
-  unavailable: 'clickHouse' | 'scaled' | null
+  unavailable: 'clickHouse' | 'scaled' | 'tenant' | null
   providerOverride: string | null
   status: MigrationStatus
 }
@@ -1855,8 +1865,8 @@ export async function runRetention(): Promise<RetentionRun> {
   return (await (await send('POST', '/api/retention/run')).json()) as RetentionRun
 }
 
-/** Scheduled metadata backups (`Backup:*` settings); `maxAgeSeconds` 0 keeps them by count only. */
-export type BackupSchedule = { enabled: boolean; directory: string; intervalSeconds: number; retain: number; maxAgeSeconds: number }
+/** Scheduled metadata backups (`Backup:*` settings); `maxAgeSeconds` 0 keeps them by count only, `directory` is null in a tenant. */
+export type BackupSchedule = { enabled: boolean; directory: string | null; intervalSeconds: number; retain: number; maxAgeSeconds: number }
 
 /** A scheduled backup on this node since it started; `error` says why it failed. */
 export type BackupRun = { at: string; succeeded: boolean; file: string | null; rows: number; error: string | null }
@@ -1973,8 +1983,8 @@ export const snapshotStatusQuery = queryOptions({
  * Starts a snapshot in the background; its `id` is followed in the status (`currentId`, then `lastRun`). A refusal (one is
  * already running, no destination, ClickHouse) is an {@link ApiError}.
  */
-export async function createSnapshot(): Promise<{ id: string; destination: string }> {
-  return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string }
+export async function createSnapshot(): Promise<{ id: string; destination: string | null }> {
+  return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string | null }
 }
 
 /** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */
@@ -3177,7 +3187,7 @@ export type PluginsInfo = {
   /** `Plugins:Enabled` on this node. */
   enabled: boolean
   /** The plugins folder on this node. */
-  path: string
+  path: string | null
   plugins: InstalledPlugin[]
   /** Folders that couldn't be loaded, and why. */
   errors: { folder: string; error: string }[]
@@ -3564,3 +3574,110 @@ export const profileSeriesQuery = (filter: ProfileFilter) =>
     queryKey: ['profiles', 'series', filter],
     queryFn: () => getJson<ProfileSeries>(`/api/profiles/series?${profileParams(filter)}`),
   })
+
+/**
+ * A tenant as the super-admins' console shows it. `status` is on the node that answered (`error` says why it failed,
+ * `nextAttemptAt` when it is tried again); `errors` counts what it logged since it last started there. `overview` is null
+ * while it isn't running.
+ */
+export type Tenant = {
+  slug: string
+  name: string
+  url: string
+  state: 'provisioning' | 'adopting' | 'active' | 'disabled' | 'deleting'
+  status: 'stopped' | 'starting' | 'running' | 'failed'
+  error: string | null
+  nextAttemptAt: string | null
+  storageProvider: string
+  metadataProvider: string
+  createdAt: string
+  stateChangedAt: string
+  errors: number
+  lastErrorAt: string | null
+  overview: { users: number; events: number; storageBytes: number; eventsPerMinute: number; lastEventAt: string | null } | null
+}
+
+/** `limit`: the most tenants there can be; null without one. */
+export type TenantList = { tenants: Tenant[]; limit: number | null }
+
+const isChanging = ({ state, status }: Tenant) => status === 'starting' || state === 'provisioning' || state === 'adopting' || state === 'deleting'
+
+export const tenantsQuery = queryOptions({
+  queryKey: ['tenants'],
+  queryFn: () => getJson<TenantList>('/api/tenants'),
+  refetchInterval: (query) => (query.state.data?.tenants.some(isChanging) ? 3_000 : 30_000),
+})
+
+const tenantPath = (slug: string) => `/api/tenants/${encodeURIComponent(slug)}`
+
+/** Creates a tenant with its first Admin; answers once it runs. */
+export async function createTenant(request: { slug: string; name: string; admin: Credentials }): Promise<Tenant> {
+  return (await (await send('POST', '/api/tenants', request)).json()) as Tenant
+}
+
+export async function renameTenant(slug: string, name: string): Promise<void> {
+  await send('PUT', tenantPath(slug), { name })
+}
+
+export async function changeTenant(slug: string, action: 'disable' | 'enable'): Promise<void> {
+  await send('POST', `${tenantPath(slug)}/${action}`)
+}
+
+export async function addTenantAdmin(slug: string, admin: Credentials): Promise<void> {
+  await send('POST', `${tenantPath(slug)}/admins`, admin)
+}
+
+/** Deletes a disabled tenant with all of its data. */
+export async function deleteTenant(slug: string): Promise<void> {
+  await send('DELETE', `${tenantPath(slug)}?confirm=${encodeURIComponent(slug)}`)
+}
+
+/** Signs a super-admin in to the console. */
+export const consoleLogin = (credentials: Credentials) => postAuth<{ userName: string }>('/api/console/session', credentials)
+
+export async function consoleLogout(): Promise<void> {
+  await send('DELETE', '/api/console/session')
+}
+
+export type SuperAdmin = { id: number; userName: string; createdAt: string }
+
+export const superAdminsQuery = queryOptions({
+  queryKey: ['console', 'super-admins'],
+  queryFn: () => getJson<SuperAdmin[]>('/api/console/super-admins'),
+})
+
+export async function createSuperAdmin(credentials: Credentials): Promise<SuperAdmin> {
+  return (await (await send('POST', '/api/console/super-admins', credentials)).json()) as SuperAdmin
+}
+
+/** Ends their sessions and access tokens. */
+export async function setSuperAdminPassword(id: number, password: string): Promise<void> {
+  await send('PUT', `/api/console/super-admins/${id}/password`, { password })
+}
+
+export async function removeSuperAdmin(id: number): Promise<void> {
+  await send('DELETE', `/api/console/super-admins/${id}`)
+}
+
+/** The signed-in super-admin's own access tokens (`tts_…`). */
+export const consoleTokensQuery = queryOptions({
+  queryKey: ['console', 'tokens'],
+  queryFn: () => getJson<AccessToken[]>('/api/console/tokens'),
+})
+
+export async function createConsoleToken(request: { name: string; expiresInDays: number }): Promise<CreatedAccessToken> {
+  return (await (await send('POST', '/api/console/tokens', request)).json()) as CreatedAccessToken
+}
+
+export async function revokeConsoleToken(id: number): Promise<void> {
+  await send('DELETE', `/api/console/tokens/${id}`)
+}
+
+/** What super-admins did, newest first. */
+export const consoleAuditQuery = infiniteQueryOptions({
+  queryKey: ['console', 'audit'],
+  initialPageParam: null as number | null,
+  queryFn: ({ pageParam }) =>
+    getJson<AuditPage>(`/api/console/audit?limit=${auditPageSize}${pageParam === null ? '' : `&before=${pageParam}`}`),
+  getNextPageParam: (last) => last.next ?? undefined,
+})

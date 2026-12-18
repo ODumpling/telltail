@@ -94,6 +94,7 @@ export default defineConfig({
           { text: 'Security', link: '/operations/security' },
           { text: 'Access policies', link: '/operations/access-policies' },
           { text: 'Scaling', link: '/operations/scaling' },
+          { text: 'Tenants', link: '/operations/tenants' },
           { text: 'Migration', link: '/operations/migration' },
         ],
       },

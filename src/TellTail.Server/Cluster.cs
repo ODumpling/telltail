@@ -34,6 +34,9 @@ public sealed class ClusterOptions
     /// <summary>How often a node tries to take the leader lock, and the leader checks it still holds it.</summary>
     public TimeSpan LeaderCheckInterval { get; set; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>The Redis channel live tail goes through: one per tenant, so no node hands one's events to another's tails.</summary>
+    internal string LiveTailChannel { get; set; } = "telltail:live-tail";
+
     internal string Node => string.IsNullOrWhiteSpace(NodeName) ? Environment.MachineName : NodeName;
 
     internal static ClusterOptions From(IConfiguration configuration) =>
@@ -85,6 +88,11 @@ public static class Cluster
             throw new InvalidOperationException("Cluster:LeaderCheckInterval must be positive.");
         }
 
+        if (builder.Tenant() is { } tenant)
+        {
+            options.LiveTailChannel += $":{tenant.Id:N}";
+        }
+
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(sp => new PostgresLeaderElection(
             metadata.ConnectionString, LeaderLockKey, options.Node, options.LeaderCheckInterval,
@@ -108,12 +116,15 @@ public static class Cluster
         return builder;
     }
 
+    /// <summary>The connection string with pooling off: closing the connection ends the session (and frees its locks).</summary>
+    internal static string Unpooled(string connectionString) => PostgresLeaderElection.Dedicated(connectionString);
+
     /// <summary>
     /// Migrates the metadata store. In scaled mode nodes start together, so this runs under a Postgres advisory lock
     /// and also creates the first Data Protection key there: otherwise two nodes could each create one and reject
     /// each other's cookies until their key rings refresh.
     /// </summary>
-    public static WebApplication InitializeMetadata(this WebApplication app)
+    public static WebApplication InitializeMetadata(this WebApplication app, CancellationToken cancellationToken = default)
     {
         if (app.Services.GetService<ClusterOptions>() is null)
         {
@@ -121,10 +132,10 @@ public static class Cluster
         }
 
         var metadata = app.Configuration.GetSection(MetadataOptions.SectionName).Get<MetadataOptions>()!;
-        using var connection = new NpgsqlConnection(PostgresLeaderElection.Dedicated(metadata.ConnectionString!));
+        NpgsqlConnection turn;
         try
         {
-            connection.Open();
+            turn = TakeTurn();
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidCatalogName)
         {
@@ -140,20 +151,45 @@ public static class Cluster
                 }
             }
 
-            connection.Open();
-        }
-
-        using (var command = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", connection))
-        {
-            command.Parameters.AddWithValue("key", StartupLockKey);
-            command.CommandTimeout = 0;
-            command.ExecuteNonQuery();
+            turn = TakeTurn();
         }
 
         // Closing the (unpooled) connection releases the lock.
-        app.MigrateMetadataStorage();
-        app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("TellTail.Cluster.Startup").Protect([0]);
+        using (turn)
+        {
+            app.MigrateMetadataStorage();
+            app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("TellTail.Cluster.Startup").Protect([0]);
+        }
+
         return app;
+
+        // Another node may hold it for long, or hang with it: a start that is cancelled doesn't wait for that.
+        NpgsqlConnection TakeTurn() => TakeStartupTurnAsync(metadata.ConnectionString!, cancellationToken).GetAwaiter().GetResult();
+    }
+
+    /// <summary>Waits for the lock nodes starting together take turns with; disposing the (unpooled) connection passes it on.</summary>
+    internal static async Task<NpgsqlConnection> TakeStartupTurnAsync(string connectionString, CancellationToken cancellationToken)
+    {
+        var connection = new NpgsqlConnection(Unpooled(connectionString));
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = StartupLock(connection);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
+    private static NpgsqlCommand StartupLock(NpgsqlConnection connection)
+    {
+        var command = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("key", StartupLockKey);
+        return command;
     }
 }
 
@@ -318,7 +354,7 @@ public sealed partial class LiveTailRelay(
     IConnectionMultiplexer redis, LiveTailBroadcaster broadcaster, ClusterOptions options, ILogger<LiveTailRelay> logger)
     : BackgroundService, ICommittedEventsListener
 {
-    public static readonly RedisChannel Topic = RedisChannel.Literal("telltail:live-tail");
+    private readonly RedisChannel _topic = RedisChannel.Literal(options.LiveTailChannel);
 
     /// <summary>Most events in one Redis message.</summary>
     public const int MaxEventsPerMessage = 1_000;
@@ -351,7 +387,7 @@ public sealed partial class LiveTailRelay(
         {
             try
             {
-                queue = await subscriber.SubscribeAsync(Topic);
+                queue = await subscriber.SubscribeAsync(_topic);
             }
             catch (Exception ex) when (ex is RedisException or TimeoutException)
             {
@@ -359,7 +395,7 @@ public sealed partial class LiveTailRelay(
                 // The failed attempt stays registered locally (with a queue nobody reads): drop it before retrying.
                 try
                 {
-                    await subscriber.UnsubscribeAsync(Topic, null, CommandFlags.FireAndForget);
+                    await subscriber.UnsubscribeAsync(_topic, null, CommandFlags.FireAndForget);
                 }
                 catch (Exception cleanup) when (cleanup is RedisException or TimeoutException)
                 {
@@ -379,7 +415,7 @@ public sealed partial class LiveTailRelay(
                     var chunk = events.Skip(start).Take(MaxEventsPerMessage).ToList();
                     try
                     {
-                        await subscriber.PublishAsync(Topic, Serialize(chunk));
+                        await subscriber.PublishAsync(_topic, Serialize(chunk));
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {

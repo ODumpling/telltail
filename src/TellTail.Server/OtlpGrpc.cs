@@ -24,7 +24,7 @@ namespace TellTail.Server;
 /// sharing the mapping, API key auth (the same headers, sent as gRPC metadata) and limits with OTLP/HTTP.
 /// </summary>
 /// <remarks>
-/// Status codes: unparseable request → INVALID_ARGUMENT; too large → RESOURCE_EXHAUSTED; queue full or shutting down →
+/// Status codes: unparseable request → INVALID_ARGUMENT; too large, or the storage limit is reached → RESOURCE_EXHAUSTED; queue full or shutting down →
 /// UNAVAILABLE (exporters retry it); backend without the signal → UNIMPLEMENTED; no/invalid key → UNAUTHENTICATED (HTTP
 /// 401), key without ingest permission → PERMISSION_DENIED (HTTP 403).
 /// </remarks>
@@ -62,6 +62,13 @@ public static class OtlpGrpc
                 grpc.MaxReceiveMessageSize = null;
             }
         });
+
+        if (builder.Tenant() is { } tenant)
+        {
+            // The process listens, for every tenant: the calls come in through TenantFront.
+            builder.Services.AddSingleton(tenant.Process.GrpcListener);
+            return builder;
+        }
 
         var url = builder.Configuration.GetSection(IngestOptions.SectionName).Get<IngestOptions>()?.OtlpGrpcUrl ?? IngestOptions.DefaultOtlpGrpcUrl;
         if (string.IsNullOrWhiteSpace(url))
@@ -417,7 +424,7 @@ public sealed class OtlpGrpcService
     private static RpcException Error(StoreFailure failure) => new(new Status(
         failure.StatusCode switch
         {
-            StatusCodes.Status413PayloadTooLarge => StatusCode.ResourceExhausted,
+            StatusCodes.Status413PayloadTooLarge or StatusCodes.Status507InsufficientStorage => StatusCode.ResourceExhausted,
             // Not RESOURCE_EXHAUSTED: without RetryInfo, exporters treat that as permanent and drop the data.
             StatusCodes.Status429TooManyRequests or StatusCodes.Status503ServiceUnavailable => StatusCode.Unavailable,
             _ => StatusCode.Internal,

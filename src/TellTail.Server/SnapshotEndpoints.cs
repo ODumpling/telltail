@@ -1,4 +1,6 @@
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Data.Audit;
 using TellTail.Storage.Embedded;
 
@@ -21,7 +23,8 @@ public static class SnapshotEndpoints
         return api;
     }
 
-    private static async Task<IResult> GetStatus(IServiceProvider services, IOptions<SnapshotOptions> options, CancellationToken cancellationToken)
+    private static async Task<IResult> GetStatus(
+        IServiceProvider services, IOptions<SnapshotOptions> options, FailureText failures, [FromServices] TenantContext? tenant, CancellationToken cancellationToken)
     {
         var settings = options.Value;
         var schedule = new ScheduleDto(
@@ -50,14 +53,14 @@ public static class SnapshotEndpoints
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            error = ex.Message;
+            error = failures.Of(ex);
         }
 
         return TypedResults.Ok(new SnapshotStatusDto(
-            true, true, snapshots.Location, schedule, snapshots.Running, snapshots.CurrentId, snapshots.LastRun, snapshots.LastSuccess?.At, next, list, unreadable, error, snapshots.RecentRuns));
+            true, true, tenant.Shown(snapshots.Location), schedule, snapshots.Running, snapshots.CurrentId, snapshots.LastRun, snapshots.LastSuccess?.At, next, list, unreadable, error, snapshots.RecentRuns));
     }
 
-    private static async Task<IResult> Create(IServiceProvider services, IAuditLog audit)
+    private static async Task<IResult> Create(IServiceProvider services, IAuditLog audit, [FromServices] TenantContext? tenant)
     {
         // Audited whatever the request's fate: never with its token.
         if (services.GetService<EventSnapshotService>() is not { } snapshots)
@@ -82,9 +85,9 @@ public static class SnapshotEndpoints
         }
 
         // Who asked, before the run starts (the run records its result, as the system, when it ends).
-        await audit.RecordAsync(AuditActions.SnapshotCreate, Target, $"Started snapshot {reservation.Id}, to {snapshots.Location}", cancellationToken: CancellationToken.None);
+        await audit.RecordAsync(AuditActions.SnapshotCreate, Target, tenant.Shown(snapshots.Location) is { } to ? $"Started snapshot {reservation.Id}, to {to}" : $"Started snapshot {reservation.Id}", cancellationToken: CancellationToken.None);
         reservation.Start();
-        return TypedResults.Accepted("/api/admin/snapshots", new StartedDto(true, snapshots.Location!, reservation.Id));
+        return TypedResults.Accepted("/api/admin/snapshots", new StartedDto(true, tenant.Shown(snapshots.Location), reservation.Id));
     }
 
     private static IResult Conflict(string code, string title) => TypedResults.Problem(
@@ -95,7 +98,7 @@ public static class SnapshotEndpoints
 
     /// <param name="Supported">False on ClickHouse, which has its own backups (nothing else is set then).</param>
     /// <param name="Configured">A destination is set (<c>Snapshots:Destination</c>): without one no snapshot is taken.</param>
-    /// <param name="Destination">Where snapshots go (a folder, or <c>s3://bucket/prefix</c>).</param>
+    /// <param name="Destination">Where snapshots go (a folder, or <c>s3://bucket/prefix</c>); null in a tenant.</param>
     /// <param name="Running">A snapshot is being taken now.</param>
     /// <param name="CurrentId">The id of the snapshot being taken now.</param>
     /// <param name="LastRun">This server's last run since it started.</param>
@@ -133,5 +136,5 @@ public static class SnapshotEndpoints
     }
 
     /// <param name="Id">The snapshot's id: follow it in <see cref="SnapshotStatusDto.CurrentId"/>, then in <see cref="SnapshotStatusDto.RecentRuns"/>.</param>
-    public sealed record StartedDto(bool Running, string Destination, string Id);
+    public sealed record StartedDto(bool Running, string? Destination, string Id);
 }

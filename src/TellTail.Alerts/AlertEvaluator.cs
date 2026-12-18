@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts.Anomaly;
+using TellTail.Core;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
@@ -74,6 +75,7 @@ public sealed partial class AlertEvaluator(
     AlertDeliveryGate gate,
     IOptions<QueryLimitOptions> limits,
     IOptions<AlertOptions> options,
+    FailureText failures,
     ILogger<AlertEvaluator> logger)
 {
     /// <summary>What a channel skipped for a group reports, because it failed for another group of the same evaluation.</summary>
@@ -191,7 +193,7 @@ public sealed partial class AlertEvaluator(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            AddError(rule, scope, now, Truncate(ex is TqlException ? $"Invalid query: {ex.Message}" : ex.Message)!, entries);
+            AddError(rule, scope, now, ex, entries);
             return entries;
         }
 
@@ -268,7 +270,7 @@ public sealed partial class AlertEvaluator(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            AddError(rule, scope, now, Truncate(ex.Message)!, entries);
+            AddError(rule, scope, now, ex, entries);
             return entries;
         }
 
@@ -335,8 +337,9 @@ public sealed partial class AlertEvaluator(
 
     // Records why an evaluation failed (once until it succeeds again), as read through scope (null: not known yet); the
     // rule's state stays the one its last scope read.
-    private static void AddError(AlertRule rule, AccessScope? scope, DateTimeOffset now, string message, List<AlertHistoryEntry> entries)
+    private void AddError(AlertRule rule, AccessScope? scope, DateTimeOffset now, Exception exception, List<AlertHistoryEntry> entries)
     {
+        var message = Truncate(exception is TqlException ? $"Invalid query: {exception.Message}" : failures.Of(exception))!;
         if (rule.LastError != message)
         {
             var entry = Entry(rule, null, now, AlertHistoryKind.Error, null, AlertDelivery.None, message);

@@ -1,6 +1,5 @@
 using Microsoft.Extensions.Hosting.Systemd;
 using Microsoft.Extensions.Hosting.WindowsServices;
-using TellTail.Alerts;
 using TellTail.Server;
 
 // Startup failures (e.g. a store not reachable) exit with code 1 instead of escaping Main: the runtime's crash
@@ -20,7 +19,7 @@ try
     builder.Services.AddWindowsService();
     builder.Services.AddSystemd();
 
-    if (MigrateCommand.Matches(args) || SnapshotCommand.Matches(args))
+    if (MigrateCommand.Matches(args) || SnapshotCommand.Matches(args) || TenantCommand.Matches(args))
     {
         using var cancel = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
@@ -30,54 +29,17 @@ try
         };
         return MigrateCommand.Matches(args)
             ? await MigrateCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token)
+            : TenantCommand.Matches(args)
+            ? await TenantCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, TenantCommand.ReadSecret, Console.Out, Console.Error, cancel.Token)
             : await SnapshotCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token);
     }
 
-    builder.AddServiceDefaults();
-    builder.AddCluster();
-    builder.AddPlugins();
-    builder.AddEventStorage();
-    builder.AddIngestPipeline();
-    builder.AddSyslogIngest();
-    builder.AddGelfIngest();
-    builder.AddKafkaIngest();
-    builder.AddS3Ingest();
-    builder.AddOtlpGrpc();
-    builder.AddLiveTail();
-    builder.AddMetadataStorage();
-    builder.Services.AddAlerts();
-    builder.AddHttpChecks();
-    builder.AddReports();
-    builder.AddRollups();
-    builder.AddAssistant();
-    builder.AddTemplates();
-    builder.AddMetadataBackups();
-    builder.AddApiKeyAuthentication();
-    builder.AddBrowserIngest();
-    builder.AddUserAuthentication();
-    builder.AddHttpsRequirement();
+    builder.AddTellTail();
+    builder.AddTenants();
 
     app = builder.Build();
-
-    app.InitializeMetadata();
-    app.SecureKeyStorage();
-
-    app.UseHttpsRequirement();
-    app.MapDefaultEndpoints();
-    app.UseSpaFiles();
-    app.UseBrowserIngestPreflight();
-    app.UseCsrfProtection();
-    app.UseAuthentication();
-    // Ends requests no endpoint serves (404, 405) before authorization, so nothing after it sees them: the public key
-    // and rate-limit middleware below only act on endpoints. Move it if one of them starts handling such requests.
-    app.UseUnservedPaths();
-    app.UseAuthorization();
-    app.UsePublicApiKeys();
-    app.UseRateLimiter();
-    app.UseAccessControl();
-    app.MapApi();
-    app.MapLiveTail();
-    app.MapSpa();
+    app.UseTellTail();
+    await app.InitializeTenantsAsync();
 
     // Not app.Run(): it disposes the host (and its loggers) before the catch below could log.
     try

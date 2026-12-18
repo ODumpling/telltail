@@ -36,6 +36,7 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 - Service packages: `packaging/publish.sh <linux-x64|linux-arm64|win-x64>` (agent: `packaging/publish-agent.sh <rid>`; CLI: `packaging/publish-cli.sh <rid>`, also `osx-arm64`; .NET tool: `dotnet pack src/TellTail.Cli -c Release -o artifacts`)
 - Docker: `docker build --pull -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail`
 - New metadata migration (both providers; `PostgresMetadataTests` fails if either is missing): `for p in Sqlite Postgres; do dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context ${p}MetadataDbContext --output-dir Migrations/$p; done`
+- New tenant registry migration (`PostgresMetadataTests` checks it too): `for p in Sqlite Postgres; do dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context ${p}TenantRegistryDbContext --output-dir Migrations/${p}Tenants; done`
 - A migration that moves, renames, splits or rewrites existing data (or whose new columns need values other than the model's defaults): set `MetadataBackup.RestorableFrom` to it, or older backups restore with data lost.
 
 ## Endpoints
@@ -46,6 +47,7 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 - Storage query endpoints (events, properties, traces, `/api/query`) use `.WithQueryLimits()`; stores must stop on cancel (DuckDB interrupt, ClickHouse `KillOnCancel`).
 - User changes run inside `UserGate.EnterAsync` (last-enabled-Admin checks across nodes).
 - Unknown `/api/*`, `/health/*`, `/hubs/*`, `/ingest/*`, `/v1/*` paths must 404, never fall back to `index.html`.
+- `/api/tenants` and `/api/console` (`TenantConsole`) are the super-admins' own app at `admin.<base domain>`: not in any tenant's route table, and nothing there reads a tenant's events.
 - UI hides what the role can't do (`hasRole`, `RoleGate`); the server enforces.
 
 ## Query and storage
@@ -58,6 +60,13 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 - Bloom sidecars: lower-case with DuckDB `lower()`, never .NET (no false negatives).
 - ClickHouse schema: append-only steps in `ClickHouseSchema`.
 - New leader-only jobs: wrap in `ILeaderElection.RunWhileLeaderAsync`.
+
+## Tenants
+
+- `Tenants:Enabled` runs each tenant as a whole TellTail of its own (`TenantApp`, a nested `WebApplication`) behind `TenantFront`, which picks it by host name. So isolation is the container's: no tenant id in queries, stores or jobs, and nothing static or process-wide that holds a tenant's data.
+- A new setting goes in `TenantConfiguration.Copied` (a tenant takes the server's) or `Withheld` (the operator's accounts, destinations, inputs, network reach); `TenantConfigurationTests` fails for one in neither. A new GET endpoint goes in `TenantIsolationFixture.Reads`.
+- What must differ in a tenant asks `builder.Tenant()`, or injects `[FromServices] TenantContext?` (null outside one). Endpoints never show a tenant where the server keeps things (`TenantContainer.Shown`), and a caught exception's message that users get to see (a status, an error, an audit entry) goes through `FailureText.Of`.
+- Work on a tenant's container from outside it goes through `TenantApp.RunAsync`.
 
 ## Tests
 

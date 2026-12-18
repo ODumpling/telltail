@@ -3,6 +3,12 @@ import type { AuthState, Role, SourcedRead } from '@/lib/api'
 /** Pages shown without the app shell, to signed-out users. */
 export const publicPaths = ['/login', '/setup']
 
+/** Where the super-admins' console is, on its own host (`AuthState.console`); no other host has these pages. */
+export const consoleHome = '/tenants'
+
+/** Whether a same-app path (its query included) is one of the console's pages. */
+export const isConsolePath = (path: string) => /^\/tenants(?:[/?#]|$)/.test(path)
+
 /** Only same-app paths are followed after sign-in; anything else (other origins, `//host`) goes home. */
 export function safeRedirect(target: unknown): string | undefined {
   if (typeof target !== 'string' || !target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\')) return undefined

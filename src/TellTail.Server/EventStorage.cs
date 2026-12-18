@@ -46,10 +46,8 @@ public static partial class EventStorage
         {
             builder.Services.AddSingleton(sp =>
             {
-                var store = OpenEmbedded(
-                    ResolveDataPath(sp),
-                    sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties,
-                    sp.GetRequiredService<IOptions<StorageOptions>>().Value.Bloom);
+                var options = sp.GetRequiredService<IOptions<StorageOptions>>().Value;
+                var store = OpenEmbedded(ResolveDataPath(sp), options.ShreddedProperties, options.Bloom, options.MemoryBytes, options.Threads);
                 SegmentArchiving.UseConfiguredArchive(store, sp);
                 var logger = sp.GetRequiredService<ILogger<DuckDbEventStore>>();
                 if (store.UpgradedHotProfileRows is { } upgraded)
@@ -72,10 +70,15 @@ public static partial class EventStorage
             builder.Services.AddSingleton<SegmentCompactor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentCompactor>());
             builder.AddSegmentArchiving();
-            builder.Services.AddSingleton(sp => new StorageMigration(
-                sp.GetRequiredService<DuckDbEventStore>(), sp.GetRequiredService<DualWriteStore>(), ResolveDataPath(sp), TimeProvider.System,
-                sp.GetRequiredService<ILogger<StorageMigration>>()));
-            builder.Services.AddHostedService(sp => sp.GetRequiredService<StorageMigration>());
+            if (builder.Tenant() is null)
+            {
+                // Not in a tenant: its Admin would choose the database server this one connects to, and the tenant would leave
+                // the stores its registry entry names.
+                builder.Services.AddSingleton(sp => new StorageMigration(
+                    sp.GetRequiredService<DuckDbEventStore>(), sp.GetRequiredService<DualWriteStore>(), ResolveDataPath(sp), TimeProvider.System,
+                    sp.GetRequiredService<ILogger<StorageMigration>>()));
+                builder.Services.AddHostedService(sp => sp.GetRequiredService<StorageMigration>());
+            }
         }
         else
         {
@@ -89,6 +92,9 @@ public static partial class EventStorage
         builder.Services.TryAddSingleton<ILeaderElection, SingleNodeLeaderElection>();
         builder.Services.AddSingleton<RetentionRunner>();
         builder.Services.AddHostedService<RetentionJob>();
+        builder.Services.AddSingleton<StorageTotals>();
+        builder.Services.AddSingleton<StorageQuota>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<StorageQuota>());
 
         return builder;
     }
@@ -100,9 +106,10 @@ public static partial class EventStorage
     /// state file refuses them too.
     /// </summary>
     public static DuckDbEventStore OpenEmbedded(
-        string dataPath, int shreddedProperties = StorageOptions.DefaultShreddedProperties, BloomOptions? bloom = null)
+        string dataPath, int shreddedProperties = StorageOptions.DefaultShreddedProperties, BloomOptions? bloom = null, long? memoryBytes = null,
+        int? threads = null)
     {
-        var store = DuckDbEventStore.Open(dataPath);
+        var store = DuckDbEventStore.Open(dataPath, memoryBytes, threads);
         store.ShreddedProperties = shreddedProperties;
         store.Bloom = bloom ?? new BloomOptions();
         store.RewritesAllowed = () =>
@@ -191,7 +198,11 @@ public static partial class EventStorage
         new(store, store, store, store, store, store);
 
     internal static void AddStorageOptions(this IHostApplicationBuilder builder) =>
-        builder.Services.AddOptions<StorageOptions>().BindConfiguration(StorageOptions.SectionName);
+        builder.Services.AddOptions<StorageOptions>()
+            .BindConfiguration(StorageOptions.SectionName)
+            .Validate(
+                o => o.MemoryBytes is null or >= StorageOptions.MinMemoryBytes && o.Threads is null or > 0 && o.MaxBytes is null or > 0,
+                $"Storage: MemoryBytes must be at least {StorageOptions.MinMemoryBytes} (640 MiB), Threads and MaxBytes positive.");
 
     private static string ResolveDataPath(IHostApplicationBuilder builder) => Path.GetFullPath(
         builder.Configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.DataPath)}"] ?? new StorageOptions().DataPath,

@@ -62,7 +62,7 @@ jobs:
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       # features: the next slowest classes, about half of the rest by time, so "other" stays well within the job's timeout.
       TEST_SHARDS: |
-        clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests AccessControlClickHouseTests
+        clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClusterTenantIsolationTests TenantClusterTests ClickHouseSpillMemoryTests AccessControlClickHouseTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
         migrated-current: CurrentMigratedConformanceTests CurrentClickHouseEventMigrationTests

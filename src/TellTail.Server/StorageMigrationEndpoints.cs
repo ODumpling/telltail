@@ -9,8 +9,8 @@ namespace TellTail.Server;
 /// <summary>
 /// Settings › Storage migration wizard: <c>/api/admin/storage/migration</c> (status), <c>/test</c> (check a
 /// connection), <c>POST</c> (start), <c>/pause</c>, <c>/resume</c>, <c>/cutover</c>. Admins only, every change audited
-/// (never the password). Only an embedded server migrates; on ClickHouse (and so in scaled mode) the status says
-/// unavailable and changes are refused.
+/// (never the password). Only an embedded server migrates; on ClickHouse (and so in scaled mode), and in a tenant, the
+/// status says unavailable and changes are refused.
 /// </summary>
 public static partial class StorageMigrationEndpoints
 {
@@ -26,12 +26,13 @@ public static partial class StorageMigrationEndpoints
         return api;
     }
 
-    private static async Task<IResult> Get([FromServices] StorageMigration? migration, IConfiguration configuration, CancellationToken cancellationToken)
+    private static async Task<IResult> Get(
+        [FromServices] StorageMigration? migration, [FromServices] TenantContext? tenant, IConfiguration configuration, CancellationToken cancellationToken)
     {
         var provider = configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.Provider)}"];
         if (migration is null)
         {
-            var reason = configuration.GetValue<bool>("Cluster:Enabled") ? "scaled" : "clickHouse";
+            var reason = tenant is not null ? "tenant" : configuration.GetValue<bool>("Cluster:Enabled") ? "scaled" : "clickHouse";
             return TypedResults.Ok(new MigrationStatusDto(false, reason, provider, new MigrationStatus(MigrationPhases.None, null, null, null, null, [], null, null, false)));
         }
 

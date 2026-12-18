@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Options;
 using System.Globalization;
+using TellTail.Alerts;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Net;
 using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Ingest.Pipelines;
@@ -53,7 +55,7 @@ public static class IngestPipeline
         builder.Services.AddSingleton<ICommittedSpansListener>(sp => sp.GetRequiredService<ErrorGroupTracker>());
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ErrorGroupTracker>());
         builder.Services.AddHostedService<BatchWriter>();
-        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
+        builder.ExportMeter(IngestMetrics.MeterName);
         return builder;
     }
 
@@ -70,19 +72,24 @@ public static class IngestPipeline
                     && o.RequestTimeout > TimeSpan.Zero && o.RetryDelay > TimeSpan.Zero && o.MaxRetryDelay >= o.RetryDelay,
                 "Forwarding: MaxQueueBytes must be at least 1048576 (1 MiB); MaxBatchEvents, MaxBatchBytes, RequestTimeout and RetryDelay positive; and MaxRetryDelay at least RetryDelay.")
             .ValidateOnStart();
-        builder.Services.AddKeyedSingleton<HttpMessageHandler>(ForwardingSender.HandlerKey, (_, _) => ForwardingSender.CreateHandler());
+        // A tenant's Admin may be someone the operator doesn't trust with the server's network: its outputs reach what its
+        // webhooks may (Alerts:Webhook), and no proxy of the server's.
+        var guarded = builder.Tenant() is not null;
+        builder.Services.AddKeyedSingleton<HttpMessageHandler>(ForwardingSender.HandlerKey, (sp, _) => ForwardingSender.CreateHandler(
+            guarded ? new OutboundAddressPolicy(sp.GetRequiredService<IOptions<AlertOptions>>().Value.Webhook, "Alerts:Webhook", "webhooks and forwarding") : null));
         builder.Services.AddSingleton<ForwardingSender>();
         builder.Services.AddSingleton<ForwardingMetrics>();
         builder.Services.AddSingleton<EventForwarder>();
         builder.Services.AddSingleton<ICommittedEventsListener>(sp => sp.GetRequiredService<EventForwarder>());
         builder.Services.AddHostedService(sp => sp.GetRequiredService<EventForwarder>());
-        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(ForwardingMetrics.MeterName));
+        builder.ExportMeter(ForwardingMetrics.MeterName);
     }
 
     /// <summary>
     /// Queues <paramref name="events"/> and waits until they are durably stored. Returns <c>null</c> once stored
     /// (or when there is nothing to store), else the error response: 429 + <c>Retry-After</c> when the queue is full,
-    /// 413 when the request alone exceeds the queue, 503 when shutting down, 500 when storing failed.
+    /// 413 when the request alone exceeds the queue, 503 when shutting down, 507 past <c>Storage:MaxBytes</c>, 500 when
+    /// storing failed.
     /// </summary>
     public static async Task<IResult?> StoreAsync(
         this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken) =>
@@ -201,6 +208,8 @@ public static class IngestPipeline
                 services.GetRequiredService<IngestMetrics>().Rejected();
                 SetRetryAfter(http);
                 return new(StatusCodes.Status429TooManyRequests, "Ingest queue is full; retry later.");
+            case EnqueueResult.OverLimit:
+                return new(StatusCodes.Status507InsufficientStorage, StorageQuota.Message);
             case EnqueueResult.TooLarge:
                 return http.TooManyRows(Ingest.TooManyRowsException.Describe(what, queue.Capacity));
             case EnqueueResult.Closed:

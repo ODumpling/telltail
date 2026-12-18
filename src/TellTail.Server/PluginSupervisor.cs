@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Data;
@@ -89,6 +90,7 @@ public sealed partial class PluginSupervisor : BackgroundService
     private readonly ILeaderElection _leadership;
     private readonly PluginInputSink _sink;
     private readonly PluginOptions _options;
+    private readonly FailureText _failures;
     private readonly TimeProvider _time;
     private readonly ILogger<PluginSupervisor> _logger;
     private readonly ILoggerFactory _loggers;
@@ -106,6 +108,7 @@ public sealed partial class PluginSupervisor : BackgroundService
         ILeaderElection leadership,
         PluginInputSink sink,
         IOptions<PluginOptions> options,
+        FailureText failures,
         TimeProvider time,
         ILoggerFactory loggers)
     {
@@ -114,6 +117,7 @@ public sealed partial class PluginSupervisor : BackgroundService
         _leadership = leadership;
         _sink = sink;
         _options = options.Value;
+        _failures = failures;
         _time = time;
         _loggers = loggers;
         _logger = loggers.CreateLogger<PluginSupervisor>();
@@ -654,7 +658,7 @@ public sealed partial class PluginSupervisor : BackgroundService
                             await broken.DisposeAsync();
                         }
 
-                        run.Consecutive = await CrashedAsync(spec, $"Failed: {ex.Message}", ++run.Consecutive, changed, stop);
+                        run.Consecutive = await CrashedAsync(spec, $"Failed: {_owner._failures.Of(ex)}", ++run.Consecutive, changed, stop);
                     }
                     catch (Exception again)
                     {
@@ -837,7 +841,8 @@ public sealed partial class PluginSupervisor : BackgroundService
                 PluginInstanceSettings.Effective(plugin.Manifest, instance.Settings),
                 Options,
                 (parameters, ct) => _owner._sink.StoreAsync(plugin.Manifest.Id, instance.Name, parameters, ct),
-                Log);
+                Log,
+                _owner._failures);
         }
     }
 }
@@ -933,6 +938,11 @@ public sealed class PluginInputSink(
                 {
                     await Task.Delay(retryAfter, time, cancellationToken);
                     continue;
+                }
+
+                if (result == EnqueueResult.OverLimit)
+                {
+                    throw new PluginRpcException(PluginErrorCodes.Failed, $"Not stored: {StorageQuota.Message}");
                 }
 
                 throw result == EnqueueResult.TooLarge

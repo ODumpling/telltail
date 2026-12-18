@@ -37,6 +37,25 @@ public sealed class StorageOptions
 
     /// <summary>Moving old sealed segments to S3-compatible object storage (embedded store); off by default.</summary>
     public ArchiveOptions Archive { get; set; } = new();
+
+    /// <summary>Fewest bytes <see cref="MemoryBytes"/> may be: sealing the default million rows needs about this much.</summary>
+    public const long MinMemoryBytes = 640L * 1024 * 1024;
+
+    /// <summary>
+    /// Most memory the embedded store's DuckDB takes (queries, seals and merges past it spill to disk or fail), at least
+    /// <see cref="MinMemoryBytes"/>. Unset: 80% of the machine's (DuckDB's default), or less beside tenants.
+    /// </summary>
+    public long? MemoryBytes { get; set; }
+
+    /// <summary>Threads the embedded store's DuckDB runs queries on; unset: one per core.</summary>
+    public int? Threads { get; set; }
+
+    /// <summary>
+    /// Most bytes stored (events, spans, metrics and profiles, as Settings › Storage counts them): past it, ingest is refused
+    /// until retention or a higher limit makes room. Checked every 30 seconds, so it can be passed by what arrives
+    /// meanwhile. Unset: no limit.
+    /// </summary>
+    public long? MaxBytes { get; set; }
 }
 
 /// <summary>

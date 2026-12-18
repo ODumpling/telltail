@@ -61,6 +61,22 @@ public sealed class AuditEntry
     public string? IpAddress { get; set; }
 
     public string? UserAgent { get; set; }
+
+    /// <summary>This entry, in UTC, with what is longer than its column cut.</summary>
+    public AuditEntry Truncated()
+    {
+        Timestamp = Timestamp.ToUniversalTime();
+        ActorId = Truncate(ActorId, MaxNameLength);
+        ActorName = Truncate(ActorName, MaxNameLength);
+        TargetId = Truncate(TargetId, MaxNameLength);
+        TargetName = Truncate(TargetName, MaxNameLength);
+        Details = Truncate(Details, MaxDetailsLength);
+        IpAddress = Truncate(IpAddress, MaxIpLength);
+        UserAgent = Truncate(UserAgent, MaxUserAgentLength);
+        return this;
+    }
+
+    private static string? Truncate(string? value, int max) => value is { } v && v.Length > max ? v[..max] : value;
 }
 
 /// <summary>Audited action names: <c>&lt;area&gt;.&lt;verb&gt;</c>; filtering by an area (e.g. <c>user</c>) matches all of its actions.</summary>
@@ -158,6 +174,25 @@ public static class AuditActions
     public const string AssistantExplain = "assistant.explain";
 }
 
+/// <summary>Action names in the tenant registry's own audit log (what super-admins did); in a tenant's, they use <see cref="AuditActions"/>.</summary>
+public static class TenantAuditActions
+{
+    public const string SignIn = "super_admin.login";
+    public const string SignOut = "super_admin.logout";
+    public const string SuperAdminCreate = "super_admin.create";
+    public const string SuperAdminDelete = "super_admin.delete";
+    public const string SuperAdminPasswordReset = "super_admin.password_reset";
+    public const string TokenCreate = "super_admin_token.create";
+    public const string TokenRevoke = "super_admin_token.revoke";
+    public const string TenantCreate = "tenant.create";
+    public const string TenantAdopt = "tenant.adopt";
+    public const string TenantRename = "tenant.rename";
+    public const string TenantDisable = "tenant.disable";
+    public const string TenantEnable = "tenant.enable";
+    public const string TenantDelete = "tenant.delete";
+    public const string TenantAdminCreate = "tenant.admin_create";
+}
+
 public static class AuditTargets
 {
     public const string User = "user";
@@ -183,4 +218,6 @@ public static class AuditTargets
     public const string AccessPolicy = "access_policy";
     public const string Metadata = "metadata";
     public const string Trace = "trace";
+    public const string Tenant = "tenant";
+    public const string SuperAdmin = "super_admin";
 }

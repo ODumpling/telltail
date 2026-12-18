@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
@@ -13,7 +14,7 @@ namespace TellTail.Server;
 
 /// <summary>
 /// First-run setup and cookie sign-in: <c>/api/auth</c>. Setup creates the first Admin and works only while no user
-/// exists.
+/// exists, and never in a tenant: its first Admin is named when it is created, not whoever opens it first.
 /// </summary>
 public static class AuthEndpoints
 {
@@ -54,6 +55,7 @@ public static class AuthEndpoints
         IOptions<LdapOptions> ldap,
         IOptions<SamlOptions> saml,
         IOptions<WindowsSignInOptions> windows,
+        [FromServices] TenantContext? tenant,
         CancellationToken cancellationToken)
     {
         if (!options.Value.Enabled)
@@ -64,7 +66,7 @@ public static class AuthEndpoints
         var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name }
             ? new UserDto(name, http.User.GetRole(), await AccessOfAsync(http.User, policies, cancellationToken))
             : null;
-        var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
+        var setupRequired = tenant is null && signedIn is null && !await users.Users.AnyAsync(cancellationToken);
         var provider = oidc.Value.Enabled ? new OidcProvider(oidc.Value.DisplayName) : null;
         var directory = ldap.Value.Enabled && ldap.Value.PasswordSignIn ? new LdapProvider(ldap.Value.DisplayName) : null;
         var samlProvider = saml.Value.Enabled ? new SamlProvider(saml.Value.DisplayName) : null;
@@ -85,8 +87,15 @@ public static class AuthEndpoints
         MetadataDbContext db,
         UserAuthentication.UserGate gate,
         IAuditLog audit,
+        [FromServices] TenantContext? tenant,
         CancellationToken cancellationToken)
     {
+        if (tenant is not null)
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status409Conflict, title: "Setup is off in a tenant", detail: "A super-admin adds this tenant's Admins.");
+        }
+
         await using var held = await gate.EnterAsync(db, cancellationToken);
         if (await users.Users.AnyAsync(cancellationToken))
         {

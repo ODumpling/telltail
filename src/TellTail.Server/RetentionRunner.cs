@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using TellTail.Core;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
@@ -40,7 +41,7 @@ public sealed record RetentionRun(
 /// must not run in the middle of another node's change.
 /// </summary>
 public sealed partial class RetentionRunner(
-    IEventStore store, IServiceScopeFactory scopes, TimeProvider time, ILogger<RetentionRunner> logger)
+    IEventStore store, IServiceScopeFactory scopes, FailureText failures, TimeProvider time, ILogger<RetentionRunner> logger)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private volatile RetentionRun? _lastRun;
@@ -115,7 +116,7 @@ public sealed partial class RetentionRunner(
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 LogFailed(ex);
-                run = new RetentionRun(startedAt, time.GetUtcNow(), null, 0, 0, 0, 0, ex.Message);
+                run = new RetentionRun(startedAt, time.GetUtcNow(), null, 0, 0, 0, 0, failures.Of(ex));
             }
 
             _lastRun = run;

@@ -49,6 +49,10 @@ import { Route as SettingsRollupsRouteImport } from './routes/settings.rollups'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
 import { Route as SettingsTemplatesRouteImport } from './routes/settings.templates'
 import { Route as SettingsUsersRouteImport } from './routes/settings.users'
+import { Route as TenantsIndexRouteImport } from './routes/tenants.index'
+import { Route as TenantsAccessTokensRouteImport } from './routes/tenants.access-tokens'
+import { Route as TenantsAuditLogRouteImport } from './routes/tenants.audit-log'
+import { Route as TenantsSuperAdminsRouteImport } from './routes/tenants.super-admins'
 import { Route as TracesIndexRouteImport } from './routes/traces.index'
 import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
 import { Route as EventsEventIdContextRouteImport } from './routes/events.$eventId_.context'
@@ -253,6 +257,26 @@ const SettingsUsersRoute = SettingsUsersRouteImport.update({
   path: '/users',
   getParentRoute: () => SettingsRoute,
 } as any)
+const TenantsIndexRoute = TenantsIndexRouteImport.update({
+  id: '/tenants/',
+  path: '/tenants/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TenantsAccessTokensRoute = TenantsAccessTokensRouteImport.update({
+  id: '/tenants/access-tokens',
+  path: '/tenants/access-tokens',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TenantsAuditLogRoute = TenantsAuditLogRouteImport.update({
+  id: '/tenants/audit-log',
+  path: '/tenants/audit-log',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TenantsSuperAdminsRoute = TenantsSuperAdminsRouteImport.update({
+  id: '/tenants/super-admins',
+  path: '/tenants/super-admins',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TracesIndexRoute = TracesIndexRouteImport.update({
   id: '/traces/',
   path: '/traces/',
@@ -305,12 +329,16 @@ export interface FileRoutesByFullPath {
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
+  '/tenants/access-tokens': typeof TenantsAccessTokensRoute
+  '/tenants/audit-log': typeof TenantsAuditLogRoute
+  '/tenants/super-admins': typeof TenantsSuperAdminsRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
   '/errors/': typeof ErrorsIndexRoute
   '/events/': typeof EventsIndexRoute
   '/services/': typeof ServicesIndexRoute
   '/settings/': typeof SettingsIndexRoute
+  '/tenants/': typeof TenantsIndexRoute
   '/traces/': typeof TracesIndexRoute
   '/events/$eventId/context': typeof EventsEventIdContextRoute
 }
@@ -349,12 +377,16 @@ export interface FileRoutesByTo {
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
+  '/tenants/access-tokens': typeof TenantsAccessTokensRoute
+  '/tenants/audit-log': typeof TenantsAuditLogRoute
+  '/tenants/super-admins': typeof TenantsSuperAdminsRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards': typeof DashboardsIndexRoute
   '/errors': typeof ErrorsIndexRoute
   '/events': typeof EventsIndexRoute
   '/services': typeof ServicesIndexRoute
   '/settings': typeof SettingsIndexRoute
+  '/tenants': typeof TenantsIndexRoute
   '/traces': typeof TracesIndexRoute
   '/events/$eventId/context': typeof EventsEventIdContextRoute
 }
@@ -395,12 +427,16 @@ export interface FileRoutesById {
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
+  '/tenants/access-tokens': typeof TenantsAccessTokensRoute
+  '/tenants/audit-log': typeof TenantsAuditLogRoute
+  '/tenants/super-admins': typeof TenantsSuperAdminsRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
   '/errors/': typeof ErrorsIndexRoute
   '/events/': typeof EventsIndexRoute
   '/services/': typeof ServicesIndexRoute
   '/settings/': typeof SettingsIndexRoute
+  '/tenants/': typeof TenantsIndexRoute
   '/traces/': typeof TracesIndexRoute
   '/events/$eventId_/context': typeof EventsEventIdContextRoute
 }
@@ -442,12 +478,16 @@ export interface FileRouteTypes {
     | '/settings/storage'
     | '/settings/templates'
     | '/settings/users'
+    | '/tenants/access-tokens'
+    | '/tenants/audit-log'
+    | '/tenants/super-admins'
     | '/traces/$traceId'
     | '/dashboards/'
     | '/errors/'
     | '/events/'
     | '/services/'
     | '/settings/'
+    | '/tenants/'
     | '/traces/'
     | '/events/$eventId/context'
   fileRoutesByTo: FileRoutesByTo
@@ -486,12 +526,16 @@ export interface FileRouteTypes {
     | '/settings/storage'
     | '/settings/templates'
     | '/settings/users'
+    | '/tenants/access-tokens'
+    | '/tenants/audit-log'
+    | '/tenants/super-admins'
     | '/traces/$traceId'
     | '/dashboards'
     | '/errors'
     | '/events'
     | '/services'
     | '/settings'
+    | '/tenants'
     | '/traces'
     | '/events/$eventId/context'
   id:
@@ -531,12 +575,16 @@ export interface FileRouteTypes {
     | '/settings/storage'
     | '/settings/templates'
     | '/settings/users'
+    | '/tenants/access-tokens'
+    | '/tenants/audit-log'
+    | '/tenants/super-admins'
     | '/traces/$traceId'
     | '/dashboards/'
     | '/errors/'
     | '/events/'
     | '/services/'
     | '/settings/'
+    | '/tenants/'
     | '/traces/'
     | '/events/$eventId_/context'
   fileRoutesById: FileRoutesById
@@ -558,11 +606,15 @@ export interface RootRouteChildren {
   ErrorsFingerprintRoute: typeof ErrorsFingerprintRoute
   EventsEventIdRoute: typeof EventsEventIdRoute
   ServicesServiceRoute: typeof ServicesServiceRoute
+  TenantsAccessTokensRoute: typeof TenantsAccessTokensRoute
+  TenantsAuditLogRoute: typeof TenantsAuditLogRoute
+  TenantsSuperAdminsRoute: typeof TenantsSuperAdminsRoute
   TracesTraceIdRoute: typeof TracesTraceIdRoute
   DashboardsIndexRoute: typeof DashboardsIndexRoute
   ErrorsIndexRoute: typeof ErrorsIndexRoute
   EventsIndexRoute: typeof EventsIndexRoute
   ServicesIndexRoute: typeof ServicesIndexRoute
+  TenantsIndexRoute: typeof TenantsIndexRoute
   TracesIndexRoute: typeof TracesIndexRoute
   EventsEventIdContextRoute: typeof EventsEventIdContextRoute
 }
@@ -849,6 +901,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsUsersRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/tenants/': {
+      id: '/tenants/'
+      path: '/tenants'
+      fullPath: '/tenants/'
+      preLoaderRoute: typeof TenantsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tenants/access-tokens': {
+      id: '/tenants/access-tokens'
+      path: '/tenants/access-tokens'
+      fullPath: '/tenants/access-tokens'
+      preLoaderRoute: typeof TenantsAccessTokensRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tenants/audit-log': {
+      id: '/tenants/audit-log'
+      path: '/tenants/audit-log'
+      fullPath: '/tenants/audit-log'
+      preLoaderRoute: typeof TenantsAuditLogRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tenants/super-admins': {
+      id: '/tenants/super-admins'
+      path: '/tenants/super-admins'
+      fullPath: '/tenants/super-admins'
+      preLoaderRoute: typeof TenantsSuperAdminsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/traces/': {
       id: '/traces/'
       path: '/traces'
@@ -940,11 +1020,15 @@ const rootRouteChildren: RootRouteChildren = {
   ErrorsFingerprintRoute: ErrorsFingerprintRoute,
   EventsEventIdRoute: EventsEventIdRoute,
   ServicesServiceRoute: ServicesServiceRoute,
+  TenantsAccessTokensRoute: TenantsAccessTokensRoute,
+  TenantsAuditLogRoute: TenantsAuditLogRoute,
+  TenantsSuperAdminsRoute: TenantsSuperAdminsRoute,
   TracesTraceIdRoute: TracesTraceIdRoute,
   DashboardsIndexRoute: DashboardsIndexRoute,
   ErrorsIndexRoute: ErrorsIndexRoute,
   EventsIndexRoute: EventsIndexRoute,
   ServicesIndexRoute: ServicesIndexRoute,
+  TenantsIndexRoute: TenantsIndexRoute,
   TracesIndexRoute: TracesIndexRoute,
   EventsEventIdContextRoute: EventsEventIdContextRoute,
 }

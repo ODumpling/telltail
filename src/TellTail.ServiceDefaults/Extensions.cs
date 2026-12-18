@@ -19,9 +19,14 @@ public static class Extensions
     private const string HealthPathPrefix = "/health";
     private const string LiveTag = "live";
 
-    public static TBuilder AddServiceDefaults<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
+    /// <param name="telemetry">Off for a server inside a process that exports its telemetry already (a tenant's).</param>
+    public static TBuilder AddServiceDefaults<TBuilder>(this TBuilder builder, bool telemetry = true) where TBuilder : IHostApplicationBuilder
     {
-        builder.ConfigureOpenTelemetry();
+        if (telemetry)
+        {
+            builder.ConfigureOpenTelemetry();
+        }
+
         builder.AddDefaultHealthChecks();
 
         builder.Services.AddServiceDiscovery();

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using System.Text.Json;
 using DuckDB.NET.Data;
 using TellTail.Core.Events;
@@ -129,13 +130,15 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     public long? UpgradedHotProfileRows { get; private set; }
 
     /// <summary>Opens (creating if needed) the hot database in <paramref name="dataPath"/>.</summary>
+    /// <param name="memoryBytes">DuckDB's memory limit; null: its default, 80% of the machine's.</param>
+    /// <param name="threads">DuckDB's threads; null: one per core.</param>
     /// <exception cref="DataFolderInUseException">Another store (in this or another process) has the folder open.</exception>
-    public static DuckDbEventStore Open(string dataPath)
+    public static DuckDbEventStore Open(string dataPath, long? memoryBytes = null, int? threads = null)
     {
         var folder = LockFolder(dataPath);
         try
         {
-            return Open(folder, ownsFolder: true);
+            return Open(folder, ownsFolder: true, memoryBytes, threads);
         }
         catch
         {
@@ -190,14 +193,25 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         }
     }
 
-    private static DuckDbEventStore Open(DataFolderLock folder, bool ownsFolder)
+    private static DuckDbEventStore Open(DataFolderLock folder, bool ownsFolder, long? memoryBytes = null, int? threads = null)
     {
         var dataPath = folder.DataPath;
         folder.BeginStore();
         DuckDBConnection? keepAlive = null;
         try
         {
-            var connectionString = new DuckDBConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ConnectionString;
+            var settings = new DuckDBConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) };
+            if (memoryBytes is { } memory)
+            {
+                settings["memory_limit"] = string.Create(CultureInfo.InvariantCulture, $"{memory}B");
+            }
+
+            if (threads is { } count)
+            {
+                settings["threads"] = count.ToString(CultureInfo.InvariantCulture);
+            }
+
+            var connectionString = settings.ConnectionString;
             keepAlive = new DuckDBConnection(connectionString);
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
