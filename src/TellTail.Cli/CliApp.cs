@@ -35,6 +35,7 @@ public static class CliApp
         root.Subcommands.Add(ResourceCommands.ApiKeys(host, global));
         root.Subcommands.Add(TemplateCommands.Create(host, global));
         root.Subcommands.Add(AdminCommands.Admin(host, global));
+        root.Subcommands.Add(TenantCommands.Tenants(host, global));
         return root;
     }
 

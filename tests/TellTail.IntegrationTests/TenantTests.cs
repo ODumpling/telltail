@@ -434,6 +434,39 @@ public sealed class TenantTests : IDisposable
     }
 
     [Fact]
+    public async Task A_tenant_cant_reach_the_servers_own_network_until_the_operator_lets_it()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await using (var server = Server())
+        {
+            var acme = await server.CreateTenantAsync(await server.SuperAdminAsync(), "acme");
+            var (delivered, error) = await Test(acme);
+            Assert.False(delivered);
+            Assert.StartsWith("Blocked: ", error, StringComparison.Ordinal);
+            Assert.Empty(receiver.Deliveries);
+
+            // The server's own Admins, whom the operator trusts with its network, can as before.
+            Assert.True((await Test(server.CreateAuthenticatedClient())).Delivered);
+        }
+
+        await using (var server = Server(("Tenants:Settings:acme:Alerts:Webhook:AllowLoopback", "true")))
+        {
+            await server.ConsoleAsync();
+            await Tenancy.EventuallyAsync(async () => (await server.Tenant("acme").GetAsync("/api/version", Ct)).IsSuccessStatusCode, "the tenant");
+            Assert.True((await Test(await server.SignInAsync("acme"))).Delivered);
+        }
+
+        async Task<(bool Delivered, string? Error)> Test(HttpClient admin)
+        {
+            var output = await admin.PostAsJsonAsync("/api/forwarding/outputs", new { name = Guid.NewGuid().ToString("N"), kind = "clef", url = $"{receiver.Url}/ingest/clef", enabled = false }, Ct);
+            Assert.True(output.IsSuccessStatusCode, await output.Content.ReadAsStringAsync(Ct));
+            var id = (await output.JsonAsync()).GetProperty("id").GetRawText();
+            var result = await (await admin.PostAsync($"/api/forwarding/outputs/{id}/test", null, Ct)).JsonAsync();
+            return (result.GetProperty("delivered").GetBoolean(), result.GetProperty("error").GetString());
+        }
+    }
+
+    [Fact]
     public async Task What_a_tenant_logs_says_whose_it_is_and_errors_are_counted()
     {
         var logs = new ListLoggerProvider();

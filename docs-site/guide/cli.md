@@ -65,6 +65,7 @@ the profile:
 | Profile | `--profile` | `TELLTAIL_PROFILE` (default: the current profile, else `default`) |
 | Ingest API key | `--api-key` (ingest) | `TELLTAIL_API_KEY` |
 | Backup passphrase | `--passphrase-file` (admin backup) | `TELLTAIL_BACKUP_PASSPHRASE` |
+| A new tenant's Admin password | `--password-file` (tenants create) | `TELLTAIL_ADMIN_PASSWORD` |
 | Profiles file | | `TELLTAIL_CONFIG` |
 
 A profile's token is only sent to that profile's server: with `--server` or `TELLTAIL_SERVER` pointing elsewhere, give a
@@ -239,6 +240,28 @@ telltail admin snapshot status          # settings, the last run, the snapshots 
 
 The server needs `Snapshots:Destination` set first (`status` says so otherwise). Restoring isn't done through the API: run the server binary's `snapshot restore` with the server stopped (see
 [Restore](/operations/snapshots#restore)).
+
+## Tenants
+
+On a server that hosts [tenants](/operations/tenants), `tenants` manages them, as a super-admin. The server is its console,
+and the token one created there under **Access tokens**:
+
+```sh
+telltail login --server https://admin.logs.example.com --token - --profile console
+telltail tenants list
+telltail tenants create acme --title "Acme Inc." --admin ann     # asks for ann's password
+telltail tenants rename acme "Acme GmbH"
+telltail tenants disable acme
+telltail tenants enable acme
+telltail tenants delete acme                                     # disabled ones only; asks for the name, or --yes
+```
+
+The first Admin's password comes from `--password-file` (`-` for standard input), else `TELLTAIL_ADMIN_PASSWORD`, else a
+prompt. `list` takes `--output json`, and `get <name>` prints one tenant. `enable` exits 1 when the tenant couldn't start.
+Adding super-admins and Admins to existing tenants takes a person in the console, or the server's own
+[command](/operations/tenants#turn-it-on).
+
+In a tenant, everything else here works as on any server: sign in to its own address.
 
 ## Exit codes
 

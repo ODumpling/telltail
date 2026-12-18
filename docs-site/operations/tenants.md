@@ -92,7 +92,7 @@ A tenant starts from the server's own settings for how things work (query limits
 | Email server (`Alerts:Email`) | None until set. `Alerts:PublicUrl` is the server's, at the tenant's host name |
 | Syslog, GELF, Kafka and object storage inputs | None until set |
 | Backups, snapshots, tiered storage, [templates](/features/templates#startup-apply) | Off until set |
-| Webhooks, HTTP checks, forwarding and the assistant reaching private networks | Refused until set |
+| Webhooks, HTTP checks, forwarding and the assistant reaching private networks or the server itself | Refused until set (`Alerts:Webhook`, which forwarding follows too, `HttpChecks`, `Assistant`: `AllowPrivateNetworks`, `AllowLoopback`, `AllowedNetworks`) |
 | [Plugins](/features/plugins) | Off until set: they are programs that run with the server's rights |
 
 Change them for every tenant with `Tenants:Defaults:<setting>`, or for one with `Tenants:Settings:<tenant>:<setting>`, which wins. `{tenant}` in a value stands for the tenant's name. Read when a tenant starts: disable and enable it, or restart the server, to apply a change.
