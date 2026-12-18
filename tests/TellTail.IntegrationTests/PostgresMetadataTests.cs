@@ -18,6 +18,7 @@ using Npgsql;
 using Testcontainers.PostgreSql;
 using TellTail.Data;
 using TellTail.Data.Alerts;
+using TellTail.Data.Tenants;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -80,6 +81,17 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
         using var pg = Postgres("Host=localhost;Database=unused");
 
         const string hint = "migrations are behind the model: add a migration for both providers (CLAUDE.md, 'New metadata migration')";
+        Assert.False(sqlite.Database.HasPendingModelChanges(), $"SQLite {hint}");
+        Assert.False(pg.Database.HasPendingModelChanges(), $"Postgres {hint}");
+    }
+
+    [Fact]
+    public void Both_migration_sets_of_the_tenant_registry_match_its_model()
+    {
+        using var sqlite = new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(_dataPath));
+        using var pg = new PostgresTenantRegistryDbContext(PostgresTenantRegistryDbContext.OptionsFor("Host=localhost;Database=unused"));
+
+        const string hint = "registry migrations are behind the model: add a migration for both providers (CLAUDE.md, 'New tenant registry migration')";
         Assert.False(sqlite.Database.HasPendingModelChanges(), $"SQLite {hint}");
         Assert.False(pg.Database.HasPendingModelChanges(), $"Postgres {hint}");
     }

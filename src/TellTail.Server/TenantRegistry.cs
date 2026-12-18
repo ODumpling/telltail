@@ -3,6 +3,8 @@ using System.Data.Common;
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
@@ -50,10 +52,31 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(storage.Root);
-        await using var turn = storage.Postgres is { } postgres ? await Cluster.TakeStartupTurnAsync(postgres, cancellationToken) : null;
         await using var db = Open();
+        await using var turn = storage.Postgres is { } postgres ? await TakeTurnAsync(db, postgres, cancellationToken) : null;
         await db.Database.MigrateAsync(cancellationToken);
         _ = Task.Run(() => StandIn.Value, CancellationToken.None);
+    }
+
+    private static async Task<NpgsqlConnection> TakeTurnAsync(TenantRegistryDbContext db, string postgres, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await Cluster.TakeStartupTurnAsync(postgres, cancellationToken);
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidCatalogName)
+        {
+            // TenantCommand before the server's first start: the lock is in the database, so that comes first.
+            try
+            {
+                await db.GetService<IRelationalDatabaseCreator>().CreateAsync(cancellationToken);
+            }
+            catch (PostgresException exists) when (exists.SqlState is PostgresErrorCodes.DuplicateDatabase or PostgresErrorCodes.UniqueViolation)
+            {
+            }
+
+            return await Cluster.TakeStartupTurnAsync(postgres, cancellationToken);
+        }
     }
 
     // Tenants

@@ -152,6 +152,16 @@ public sealed class TenantCommandTests : IDisposable
         await Refused("tenants of its own", "acme", "--data", Other);
         Directory.Delete(Path.Combine(Other, "tenants"));
 
+        // Its metadata open in something else, though its event store isn't (a server with events in ClickHouse).
+        await using (var metadata = new SqliteConnection($"Data Source={Path.Combine(Other, "telltail.db")};Pooling=False"))
+        {
+            await metadata.OpenAsync(Ct);
+            await using var read = metadata.CreateCommand();
+            read.CommandText = "SELECT count(*) FROM sqlite_master";
+            await read.ExecuteScalarAsync(Ct);
+            await Refused("is in use", "acme", "--data", Other);
+        }
+
         // As it was, and no entry is left whose deletion would take it along.
         await using (var install = TellTailFactory.WithDataPath(Other))
         {

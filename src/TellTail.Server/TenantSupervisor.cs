@@ -707,7 +707,7 @@ internal sealed partial class TenantSupervisor(
         {
             var token = timeout.Token;
             var users = await services.GetRequiredService<MetadataDbContext>().Users.CountAsync(token);
-            var (events, bytes) = await services.GetRequiredService<StorageTotals>().ReadAsync(token);
+            var (events, bytes, _) = await services.GetRequiredService<StorageTotals>().ReadAsync(token);
             var query = services.GetRequiredService<StoreReads>().Events;
 
             // Only the newest event's time leaves this method.

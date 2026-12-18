@@ -1,0 +1,236 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using TellTail.Data.Tenants;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>Tenants in scaled mode: two nodes on one Postgres, ClickHouse and Redis, and installs there that become tenants.</summary>
+public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<ClusterFixture>
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private Dictionary<string, string> Settings()
+    {
+        var settings = Tenancy.Settings();
+        foreach (var (key, value) in cluster.ClusterSettings())
+        {
+            settings[key] = value;
+        }
+
+        return settings;
+    }
+
+    private static TellTailFactory Node(Dictionary<string, string> settings, TimeProvider? clock = null) =>
+        TellTailFactory.With(settings, services => services.AddSingleton(clock ?? TimeProvider.System));
+
+    [Fact]
+    public async Task What_is_done_to_a_tenant_on_one_node_reaches_the_others()
+    {
+        var settings = Settings();
+        var clock = new Clock();
+        await using var a = Node(settings, clock);
+        await using var b = Node(settings);
+        var root = await a.SuperAdminAsync();
+        await b.ConsoleAsync();
+
+        await a.CreateTenantAsync(root, "acme");
+        await a.CreateTenantAsync(root, "globex");
+        await Served(b, "acme", HttpStatusCode.OK);
+        await Served(b, "globex", HttpStatusCode.OK);
+
+        // Signed in on one node, read on the other; a live tail sees what the other node took in, of its own tenant only.
+        var cookie = await a.CookieAsync($"acme.{Tenancy.Domain}");
+        var acme = b.Tenant("acme", cookies: false);
+        acme.DefaultRequestHeaders.Add("Cookie", cookie);
+        await using (var hub = b.Tail($"acme.{Tenancy.Domain}", ("Cookie", cookie)))
+        {
+            await hub.StartAsync(Ct);
+            var tail = await LiveTailTests.TailAsync(hub, Ct);
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(a.Tenant("globex"), await KeyAsync(a, "globex"), "globex's"));
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(a.Tenant("acme"), await KeyAsync(a, "acme"), "acme's"));
+            var batch = await tail.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+            Assert.Equal("acme's", Assert.Single(batch.Events).Message);
+            await Task.Delay(300, Ct);
+            Assert.False(tail.TryRead(out _));
+        }
+
+        Assert.Equal(["acme's"], await Tenancy.MessagesAsync(acme));
+
+        // Each tenant has one leader for its jobs, whichever node that is.
+        foreach (var slug in new[] { "acme", "globex" })
+        {
+            var elections = new[] { a, b }.Select(node => node.TenantServices(slug).GetRequiredService<PostgresLeaderElection>()).ToList();
+            await Tenancy.EventuallyAsync(() => Task.FromResult(elections.Any(e => e.IsLeader)), $"a leader of {slug}");
+            await Task.Delay(500, Ct);
+            Assert.Single(elections, e => e.IsLeader);
+        }
+
+        // A session of the console holds on every node too.
+        var consoleCookie = (await a.At(Tenancy.ConsoleHost, cookies: false).PostAsJsonAsync(
+            "/api/console/session", new { userName = Tenancy.SuperAdmin, password = Tenancy.SuperAdminPassword }, Ct)).Headers.GetValues("Set-Cookie").Single().Split(';')[0];
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "/api/tenants"))
+        {
+            request.Headers.Add("Cookie", consoleCookie);
+            Assert.Equal(HttpStatusCode.OK, (await b.At(Tenancy.ConsoleHost, cookies: false).SendAsync(request, Ct)).StatusCode);
+        }
+
+        // Disabled on one, gone from both. Its data can't go before every node must have stopped it.
+        Assert.Equal(HttpStatusCode.OK, (await root.PostAsJsonAsync("/api/tenants/acme/disable", new { }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await a.Tenant("acme").GetAsync("/api/version", Ct)).StatusCode);
+        await Served(b, "acme", HttpStatusCode.NotFound);
+        await Served(b, "globex", HttpStatusCode.OK);
+        var early = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
+        Assert.Equal(HttpStatusCode.Conflict, early.StatusCode);
+        Assert.Contains("can't be deleted yet", await early.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        var tenant = (await a.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!;
+        var folders = new[] { a, b }.Select(node => Path.Combine(node.DataPath, "tenants", tenant.StorageName)).ToList();
+        Assert.All(folders, folder => Assert.True(Directory.Exists(folder)));
+        Assert.Equal(1, await DatabasesAsync(settings, tenant.DatabaseName));
+        clock.Advance(TenantSupervisor.StaleAfter);
+        var deleted = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
+        Assert.True(deleted.StatusCode == HttpStatusCode.NoContent, await deleted.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(0, await DatabasesAsync(settings, tenant.DatabaseName));
+
+        // The node that didn't delete it forgets its queues.
+        await Tenancy.EventuallyAsync(() => Task.FromResult(!folders.Any(Directory.Exists)), "both nodes' folders of the tenant to go");
+    }
+
+    [Fact]
+    public async Task A_node_that_cant_read_the_registry_stops_serving_tenants_until_it_can()
+    {
+        var settings = Settings();
+        var clock = new Clock();
+        await using var node = Node(settings, clock);
+        await node.CreateTenantAsync(await node.SuperAdminAsync(), "acme");
+        await Served(node, "acme", HttpStatusCode.OK);
+
+        await ExecuteAsync(settings, $"ALTER SCHEMA {PostgresTenantRegistryDbContext.Schema} RENAME TO elsewhere");
+        await Task.Delay(1500, Ct); // a read that had begun
+        Assert.Equal(HttpStatusCode.OK, (await node.Tenant("acme").GetAsync("/api/version", Ct)).StatusCode);
+        clock.Advance(TenantSupervisor.StaleAfter);
+
+        // Another node may have disabled it by now. The default tenant isn't in the registry.
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await node.Tenant("acme").GetAsync("/api/version", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await node.CreateClient().GetAsync("/api/version", Ct)).StatusCode);
+
+        await ExecuteAsync(settings, $"ALTER SCHEMA elsewhere RENAME TO {PostgresTenantRegistryDbContext.Schema}");
+        await Served(node, "acme", HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task An_install_on_the_same_servers_becomes_a_tenant_by_its_databases()
+    {
+        // Two installs, each with databases of its own.
+        var (settings, source) = (Settings(), cluster.ClusterSettings());
+        source["Cluster:Enabled"] = "false";
+        var (metadata, events) = (new NpgsqlConnectionStringBuilder(source["Metadata:ConnectionString"]).Database!, ClickHouseDatabase(source));
+        string key;
+        await using (var install = TellTailFactory.With(source))
+        {
+            var admin = install.CreateAuthenticatedClient();
+            key = await Tenancy.ApiKeyAsync(admin);
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(install.CreateClient(), key, "from before"));
+
+            var (running, why) = await AdoptAsync("--metadata-database", metadata, "--events-database", events);
+            Assert.True(running == 1 && why.Contains("being accessed by other users", StringComparison.Ordinal), why);
+        }
+
+        NpgsqlConnection.ClearAllPools();
+        await Refused("There is no Postgres database nowhere", "--metadata-database", "nowhere", "--events-database", events);
+        await Refused("There is no ClickHouse database nowhere", "--metadata-database", metadata, "--events-database", "nowhere");
+        await Refused("--events-database", "--metadata-database", metadata);
+        await Refused("--metadata-database", "--events-database", events);
+        await Refused("nothing of a data folder would be used", "--data", Path.GetTempPath());
+        await Refused("this server's own", "--metadata-database", new NpgsqlConnectionStringBuilder(settings["Metadata:ConnectionString"]).Database!, "--events-database", events);
+        await Refused("this server's own", "--metadata-database", metadata, "--events-database", ClickHouseDatabase(settings));
+
+        await using var server = Node(settings);
+        var root = await server.SuperAdminAsync();
+        var (exitCode, output) = await AdoptAsync("--metadata-database", metadata, "--events-database", events);
+        Assert.True(exitCode == 0, output);
+        await Served(server, "acme", HttpStatusCode.OK);
+        var acme = await server.SignInAsync("acme");
+        Assert.Equal(["from before"], await Tenancy.MessagesAsync(acme));
+        Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("acme"), key, "since"));
+        Assert.Equal(["from before", "since"], await Tenancy.MessagesAsync(acme));
+        Assert.Empty(await Tenancy.MessagesAsync(server.CreateAuthenticatedClient()));
+
+        // A tenant's databases aren't an install's, and neither is one that has tenants.
+        var tenant = (await server.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!;
+        await Refused("is a tenant's already", "--metadata-database", tenant.DatabaseName, "--events-database", events);
+        var others = Settings();
+        var (_, hasTenants) = await TenantCommandTests.RunAsync(
+            server.DataPath, others, null, "tenants", "adopt", "umbrella",
+            "--metadata-database", new NpgsqlConnectionStringBuilder(settings["Metadata:ConnectionString"]).Database!, "--events-database", ClickHouseDatabase(settings));
+        Assert.Contains("has tenants of its own", hasTenants, StringComparison.Ordinal);
+        Assert.Equal("acme", Assert.Single((await root.GetFromJsonAsync<JsonElement>("/api/tenants", Ct)).GetProperty("tenants").EnumerateArray()).GetProperty("slug").GetString());
+
+        Task<(int ExitCode, string Output)> AdoptAsync(params string[] args) => Adopt("acme", args);
+
+        async Task<(int ExitCode, string Output)> Adopt(string slug, string[] args)
+        {
+            var folder = Directory.CreateTempSubdirectory("telltail-adopt-").FullName;
+            try
+            {
+                // Another machine's folder would do: nothing in it is needed.
+                return await TenantCommandTests.RunAsync(folder, new(settings), null, ["tenants", "adopt", slug, .. args]);
+            }
+            finally
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+        }
+
+        async Task Refused(string why, params string[] args)
+        {
+            var (code, said) = await Adopt("initech", args);
+            Assert.True(code == 1 && said.Contains(why, StringComparison.Ordinal) && !said.Contains("by hand", StringComparison.Ordinal), $"{why}: {code} {said}");
+        }
+    }
+
+    private static string ClickHouseDatabase(Dictionary<string, string> settings) =>
+        settings["Storage:ClickHouse:ConnectionString"].Split(';').Single(p => p.StartsWith("Database=", StringComparison.Ordinal))["Database=".Length..];
+
+    private static async Task<string> KeyAsync(TellTailFactory server, string slug) => await Tenancy.ApiKeyAsync(await server.SignInAsync(slug));
+
+    private static Task Served(TellTailFactory server, string slug, HttpStatusCode status) =>
+        Tenancy.EventuallyAsync(async () => (await server.Tenant(slug).GetAsync("/api/version", Ct)).StatusCode == status, $"{slug} to answer {status}");
+
+    private static async Task<long> DatabasesAsync(Dictionary<string, string> settings, string name)
+    {
+        await using var connection = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand("SELECT count(*) FROM pg_database WHERE datname = @name", connection);
+        command.Parameters.AddWithValue("name", name);
+        return (long)(await command.ExecuteScalarAsync(Ct))!;
+    }
+
+    private static async Task ExecuteAsync(Dictionary<string, string> settings, string sql)
+    {
+        await using var connection = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+        await connection.OpenAsync(Ct);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    /// <summary>The system clock, moved on by <see cref="Advance"/>, elapsed time too; timers run in real time.</summary>
+    private sealed class Clock : TimeProvider
+    {
+        private long _offset;
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _offset, by.Ticks);
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => System.GetElapsedTime(0).Ticks + Interlocked.Read(ref _offset);
+
+        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + TimeSpan.FromTicks(Interlocked.Read(ref _offset));
+    }
+}

@@ -233,13 +233,45 @@ internal sealed class TenantStorage
             throw new TenantStorageException(exists ? $"The Postgres database {database} is a tenant's already." : $"There is no Postgres database {database}.");
         }
 
+        if (await HasTenantsAsync(database, cancellationToken))
+        {
+            throw new TenantStorageException($"The install with the Postgres database {database} has tenants of its own.");
+        }
+
+        // Postgres refuses to rename a database that has connections: its server must be stopped.
         await ExecutePostgresAsync($"ALTER DATABASE {QuotePostgres(database)} RENAME TO {tenant.DatabaseName}", cancellationToken);
-        await ExecutePostgresAsync($"COMMENT ON DATABASE {tenant.DatabaseName} IS '{CommentPrefix}{Id(tenant)}'", cancellationToken);
-        return async () =>
+        try
+        {
+            await ExecutePostgresAsync($"COMMENT ON DATABASE {tenant.DatabaseName} IS '{CommentPrefix}{Id(tenant)}'", cancellationToken);
+        }
+        catch
+        {
+            await UndoAsync();
+            throw;
+        }
+
+        return UndoAsync;
+
+        async Task UndoAsync()
         {
             await ExecutePostgresAsync($"COMMENT ON DATABASE {tenant.DatabaseName} IS NULL", CancellationToken.None);
             await ExecutePostgresAsync($"ALTER DATABASE {tenant.DatabaseName} RENAME TO {QuotePostgres(database)}", CancellationToken.None);
-        };
+        }
+    }
+
+    /// <summary>Whether the database has a registry with tenants in it.</summary>
+    private async Task<bool> HasTenantsAsync(string database, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(Cluster.Unpooled(PostgresDatabase(database)));
+        await connection.OpenAsync(cancellationToken);
+        await using var exists = new NpgsqlCommand($"""SELECT to_regclass('{PostgresTenantRegistryDbContext.Schema}."Tenants"') IS NOT NULL""", connection);
+        if (await exists.ExecuteScalarAsync(cancellationToken) is not true)
+        {
+            return false;
+        }
+
+        await using var any = new NpgsqlCommand($"""SELECT EXISTS (SELECT 1 FROM {PostgresTenantRegistryDbContext.Schema}."Tenants")""", connection);
+        return await any.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     public async Task<Func<Task>> AdoptClickHouseAsync(string database, Tenant tenant, CancellationToken cancellationToken)
@@ -257,13 +289,24 @@ internal sealed class TenantStorage
 
         using var client = ClickHouseServer();
         await client.ExecuteNonQueryAsync($"RENAME DATABASE {QuoteClickHouse(database)} TO {tenant.DatabaseName}", null, null, cancellationToken);
-        await MarkClickHouseAsync(client, tenant, cancellationToken);
-        return async () =>
+        try
+        {
+            await MarkClickHouseAsync(client, tenant, cancellationToken);
+        }
+        catch
+        {
+            await UndoAsync();
+            throw;
+        }
+
+        return UndoAsync;
+
+        async Task UndoAsync()
         {
             using var undo = ClickHouseServer();
-            await undo.ExecuteNonQueryAsync($"DROP TABLE {tenant.DatabaseName}.{OwnerTable} SYNC", null, null, CancellationToken.None);
+            await undo.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {tenant.DatabaseName}.{OwnerTable} SYNC", null, null, CancellationToken.None);
             await undo.ExecuteNonQueryAsync($"RENAME DATABASE {tenant.DatabaseName} TO {QuoteClickHouse(database)}", null, null, CancellationToken.None);
-        };
+        }
     }
 
     public static void WriteOwner(TenantStores stores) =>

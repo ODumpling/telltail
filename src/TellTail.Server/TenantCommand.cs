@@ -305,9 +305,42 @@ public static class TenantCommand
             }
         }
 
+        if (storage.Postgres is null && InUse(Path.Combine(folder, SqliteMetadataDbContext.FileName)))
+        {
+            return $"{folder} is in use: stop its server first.";
+        }
+
         // So the SQLite files can be moved (Windows).
         SqliteConnection.ClearAllPools();
         return null;
+    }
+
+    /// <summary>
+    /// Whether something has the SQLite database open: every connection to one with a write-ahead log holds a lock that this
+    /// one, to be the only one, can't share. On Windows the folder couldn't be moved then; on Linux it could, with the server
+    /// still writing to it.
+    /// </summary>
+    private static bool InUse(string database)
+    {
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandTimeout = 2;
+        try
+        {
+            // One by one: of several at once, only the first one with a result is sure to run.
+            foreach (var sql in new[] { "PRAGMA locking_mode = EXCLUSIVE", "BEGIN IMMEDIATE", "ROLLBACK" })
+            {
+                command.CommandText = sql;
+                command.ExecuteNonQuery();
+            }
+
+            return false;
+        }
+        catch (SqliteException e) when (e.SqliteErrorCode is 5 or 6) // BUSY, LOCKED
+        {
+            return true;
+        }
     }
 
     private static bool Within(string path, string folder)

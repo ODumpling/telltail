@@ -5,28 +5,33 @@ using TellTail.Storage.Embedded;
 
 namespace TellTail.Server;
 
-/// <summary>How much the event store holds: events, and bytes on disk of every signal, as Settings › Storage counts them.</summary>
+/// <summary>
+/// How much the event store holds: events, and bytes on disk of every signal, as Settings › Storage counts them. Of those,
+/// Free is the room in the embedded store's database file that new events fill before it grows.
+/// </summary>
 public sealed class StorageTotals(IServiceProvider services)
 {
-    public async Task<(long Events, long Bytes)> ReadAsync(CancellationToken cancellationToken)
+    internal DuckDbEventStore? Embedded => services.GetService<DuckDbEventStore>();
+
+    public async Task<(long Events, long Bytes, long Free)> ReadAsync(CancellationToken cancellationToken)
     {
-        if (services.GetService<DuckDbEventStore>() is { } embedded)
+        if (Embedded is { } embedded)
         {
             var usage = await embedded.GetUsageAsync(cancellationToken);
-            return (usage.TotalRows, usage.TotalBytes);
+            return (usage.TotalRows, usage.TotalBytes, usage.HotFreeBytes);
         }
 
         // Null only where tests put a store of their own in.
         if (services.GetService<ClickHouseEventStore>() is not { } clickHouse)
         {
-            return (0, 0);
+            return (0, 0, 0);
         }
 
         var (rows, bytes) = await clickHouse.GetUsageAsync(cancellationToken);
         var (_, spans) = await clickHouse.GetSpanUsageAsync(cancellationToken);
         var (_, metrics) = await clickHouse.GetMetricUsageAsync(cancellationToken);
         var (_, profiles) = await clickHouse.GetProfileUsageAsync(cancellationToken);
-        return (rows, bytes + spans + metrics + profiles);
+        return (rows, bytes + spans + metrics + profiles, 0);
     }
 }
 
@@ -77,7 +82,13 @@ public sealed partial class StorageQuota(IOptions<StorageOptions> options, Stora
             return;
         }
 
-        var (_, bytes) = await totals.ReadAsync(cancellationToken);
+        var bytes = await MeasureAsync(cancellationToken);
+        if (bytes >= max && totals.Embedded is { } embedded && await embedded.CheckpointAsync(cancellationToken))
+        {
+            // With nothing more written, the room of what was sealed or deleted would never be seen.
+            bytes = await MeasureAsync(cancellationToken);
+        }
+
         var reached = bytes >= max;
         if (reached && !_reached)
         {
@@ -89,6 +100,16 @@ public sealed partial class StorageQuota(IOptions<StorageOptions> options, Stora
         }
 
         _reached = reached;
+    }
+
+    /// <summary>
+    /// What is stored, without the free room: the database file doesn't shrink, so a limit it outgrew once would otherwise
+    /// stay reached however much is sealed or deleted.
+    /// </summary>
+    private async Task<long> MeasureAsync(CancellationToken cancellationToken)
+    {
+        var (_, bytes, free) = await totals.ReadAsync(cancellationToken);
+        return bytes - free;
     }
 
     [LoggerMessage(LogLevel.Warning, "The storage limit is reached ({Bytes} of {MaxBytes} bytes, Storage:MaxBytes): ingest is refused until retention makes room")]

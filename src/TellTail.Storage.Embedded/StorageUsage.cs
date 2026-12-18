@@ -9,6 +9,12 @@ namespace TellTail.Storage.Embedded;
 public sealed record StorageUsage(
     long HotRows, long HotBytes, IReadOnlyList<SegmentInfo> Segments, long SpanHotRows = 0, IReadOnlyList<SegmentInfo>? SpanSegments = null)
 {
+    /// <summary>
+    /// How much of <see cref="HotBytes"/> is free to be written again: the database file keeps its size when rows are sealed
+    /// or deleted, and fills that space before it grows.
+    /// </summary>
+    public long HotFreeBytes { get; init; }
+
     /// <summary>Metric data points in the hot table, not yet sealed.</summary>
     public long MetricHotRows { get; init; }
 
