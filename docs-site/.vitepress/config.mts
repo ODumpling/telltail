@@ -90,6 +90,7 @@ export default defineConfig({
           { text: 'Backup and restore', link: '/operations/backup' },
           { text: 'Event data snapshots', link: '/operations/snapshots' },
           { text: 'Security', link: '/operations/security' },
+          { text: 'Access policies', link: '/operations/access-policies' },
           { text: 'Scaling', link: '/operations/scaling' },
           { text: 'Migration', link: '/operations/migration' },
         ],

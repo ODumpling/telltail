@@ -9,9 +9,9 @@ public static class MetricEndpoints
 {
     public static RouteGroupBuilder MapMetricEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/metrics", List).WithName("ListMetrics").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/metrics", List).WithName("ListMetrics").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unrestricted);
         api.MapGet("/metrics/attributes", Attributes).WithName("ListMetricAttributes")
-            .RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+            .RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unrestricted);
         return api;
     }
 

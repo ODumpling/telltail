@@ -853,6 +853,10 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
   const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
+  const { data: auth } = useQuery(authStateQuery)
+  // Saving makes the rule read as whoever saves it (#181): said when that is someone else now.
+  const me = auth?.enabled ? auth.user?.userName : undefined
+  const runsAsOther = rule?.runAs && me && rule.runAs !== me ? rule.runAs : null
   const [form, setForm] = useState(() => toForm(rule))
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }))
@@ -1219,6 +1223,13 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
         <input type="checkbox" checked={form.muted} onChange={(e) => set('muted', e.target.checked)} className="size-4" />
         Muted (keep evaluating, send nothing)
       </label>
+
+      {runsAsOther && (
+        <p className="text-sm text-muted-foreground">
+          This rule reads as {runsAsOther}. Saving it makes it read as you: it then reads what your access lets you read,
+          and its channels get that.
+        </p>
+      )}
 
       {errors.form && (
         <p role="alert" className="text-sm text-destructive">

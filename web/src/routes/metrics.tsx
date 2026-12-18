@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { MetricsPage } from '@/components/metrics-page'
 import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -13,5 +14,9 @@ export const Route = createFileRoute('/metrics')({
     // No range: the last hour (a rate over all time says little).
     return { query: typeof query === 'string' && query.trim() ? query : undefined, range: range ?? (from || to ? undefined : '1h'), from, to }
   },
-  component: MetricsPage,
+  component: () => (
+    <AccessGate need="unrestricted">
+      <MetricsPage />
+    </AccessGate>
+  ),
 })

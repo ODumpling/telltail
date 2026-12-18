@@ -25,7 +25,7 @@ public sealed partial class ClickHouseEventStore
 
     /// <inheritdoc />
     /// <remarks>
-    /// Each span once (the first copy, as <see cref="GetTraceAsync"/>: a GROUP BY rather than a sort). Instead of joining
+    /// Each span once (the first copy, as <see cref="GetTraceAsync(string, int, CancellationToken)"/>: a GROUP BY rather than a sort). Instead of joining
     /// spans to their parents (a hash join holds one side in memory), each span is read twice, keyed by its own id and by
     /// its parent's, and a window over (trace, key) gives a child its parent's service and kind, and a span what its
     /// children are. A call named only by its address takes the <c>peer.service</c> of the client or producer span around

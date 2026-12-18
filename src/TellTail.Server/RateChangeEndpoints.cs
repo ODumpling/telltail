@@ -199,7 +199,7 @@ public static class RateChangeEndpoints
 
     public static RouteGroupBuilder MapRateChangeEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/events/rate-change", Analyze).WithName("AnalyzeRateChange").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/events/rate-change", Analyze).WithName("AnalyzeRateChange").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }
 
@@ -218,8 +218,8 @@ public static class RateChangeEndpoints
     /// </summary>
     private static async Task<IResult> Analyze(
         IEventQuery events, DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset? baselineFrom, DateTimeOffset? baselineTo,
-        string? filter, string? signals, int? limit, SignalService signalService, RateChangeGate gate, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, CancellationToken cancellationToken)
+        string? filter, string? signals, int? limit, SignalService signalService, RateChangeGate gate, RequestAccessScope access,
+        IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
         if (from is not { } fromAt || to is not { } toAt)
@@ -265,7 +265,7 @@ public static class RateChangeEndpoints
 
         var start = Min(spikeFrom, baseFrom);
         var end = Max(spikeTo, baseTo);
-        var (combined, invalid) = await EventEndpoints.ResolveFilterAsync(filter, signals, start, end, signalService, limits.Value, time, cancellationToken);
+        var (combined, invalid) = await EventEndpoints.ResolveFilterAsync(filter, signals, start, end, signalService, limits.Value, time, access, cancellationToken);
         if (invalid is not null)
         {
             return invalid;

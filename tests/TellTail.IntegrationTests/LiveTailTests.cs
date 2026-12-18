@@ -186,7 +186,7 @@ public sealed class LiveTailTests
     {
         // A store that lower-cases Garay (Unicode 16), as ClickHouse 25.8 does; the embedded store's table doesn't.
         var mapping = CaseMapping.FromCodePoints(new Dictionary<int, string> { [0x10D50] = "\U00010D70" }, []);
-        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), s => s.AddSingleton<IEventQuery>(
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), s => s.ReadEventsWith(
             sp => new WithCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), () => Task.FromResult(mapping))));
         await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
         await hub.StartAsync(Ct);
@@ -202,7 +202,7 @@ public sealed class LiveTailTests
     public async Task Store_that_cant_say_how_it_lower_cases_fails_the_tail()
     {
         var reads = 0;
-        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), s => s.AddSingleton<IEventQuery>(
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), s => s.ReadEventsWith(
             sp => new WithCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), () =>
             {
                 Interlocked.Increment(ref reads);

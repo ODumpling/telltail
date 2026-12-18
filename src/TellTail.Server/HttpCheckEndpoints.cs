@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
+using TellTail.Core.Access;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.HttpChecks;
@@ -37,7 +38,7 @@ public static partial class HttpCheckEndpoints
 
     public static RouteGroupBuilder MapHttpCheckEndpoints(this RouteGroupBuilder api)
     {
-        var checks = api.MapGroup("/http-checks").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var checks = api.MapGroup("/http-checks").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Unfiltered, HttpCheckRunner.EventAttributes);
         checks.MapGet("", List).WithName("ListHttpChecks");
         checks.MapGet("/config", Config).WithName("GetHttpCheckConfig");
         checks.MapGet("/{id:int}", Get).WithName("GetHttpCheck");
@@ -51,12 +52,13 @@ public static partial class HttpCheckEndpoints
     }
 
     private static async Task<IResult> List(
-        MetadataDbContext db, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
+        MetadataDbContext db, RequestAccessScope access, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
     {
         var editor = await IsEditorAsync(authorization, user);
+        var scope = await access.GetAsync(cancellationToken);
         var checks = (await db.HttpChecks.AsNoTracking().ToListAsync(cancellationToken))
             .OrderBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(c => c.Id)
-            .Select(c => ToDto(c, editor))
+            .Select(c => ToDto(c, editor, scope))
             .ToList();
         return TypedResults.Ok(checks);
     }
@@ -66,20 +68,22 @@ public static partial class HttpCheckEndpoints
         TypedResults.Ok(new HttpCheckConfigDto([.. Methods.Where(runner.AllowedMethods.Contains)]));
 
     private static async Task<IResult> Get(
-        int id, MetadataDbContext db, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken) =>
+        int id, MetadataDbContext db, RequestAccessScope access, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken) =>
         await db.HttpChecks.AsNoTracking().SingleOrDefaultAsync(c => c.Id == id, cancellationToken) is { } check
-            ? TypedResults.Ok(ToDto(check, await IsEditorAsync(authorization, user)))
+            ? TypedResults.Ok(ToDto(check, await IsEditorAsync(authorization, user), await access.GetAsync(cancellationToken)))
             : TypedResults.NotFound();
 
     private static async Task<IResult> Create(
         HttpCheckInput request,
         MetadataDbContext db,
+        RequestAccessScope access,
         HttpCheckRunner runner,
         HttpCheckScheduler scheduler,
         IAuditLog audit,
         TimeProvider time,
         CancellationToken cancellationToken)
     {
+        var scope = await access.GetAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await db.HttpChecks.CountAsync(cancellationToken) >= MaxChecks)
@@ -89,7 +93,7 @@ public static partial class HttpCheckEndpoints
 
         var now = time.GetUtcNow();
         var check = new HttpCheck { Name = "", Url = "", CreatedAt = now, UpdatedAt = now, Version = 1 };
-        if (await ApplyAsync(request, check, db, runner, cancellationToken) is { } errors)
+        if (await ApplyAsync(request, check, db, runner, scope, cancellationToken) is { } errors)
         {
             return Invalid(errors);
         }
@@ -103,19 +107,21 @@ public static partial class HttpCheckEndpoints
         await audit.RecordAsync(AuditActions.HttpCheckCreate, Target(check), Summary(check), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         scheduler.Invalidate();
-        return TypedResults.Created($"/api/http-checks/{check.Id}", ToDto(check, editor: true));
+        return TypedResults.Created($"/api/http-checks/{check.Id}", ToDto(check, editor: true, scope));
     }
 
     private static async Task<IResult> Update(
         int id,
         HttpCheckInput request,
         MetadataDbContext db,
+        RequestAccessScope access,
         HttpCheckRunner runner,
         HttpCheckScheduler scheduler,
         IAuditLog audit,
         TimeProvider time,
         CancellationToken cancellationToken)
     {
+        var scope = await access.GetAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await db.HttpChecks.SingleOrDefaultAsync(c => c.Id == id, cancellationToken) is not { } check)
@@ -129,7 +135,7 @@ public static partial class HttpCheckEndpoints
         }
 
         var before = Settings.From(check);
-        if (await ApplyAsync(request, check, db, runner, cancellationToken) is { } errors)
+        if (await ApplyAsync(request, check, db, runner, scope, cancellationToken) is { } errors)
         {
             return Invalid(errors);
         }
@@ -159,7 +165,7 @@ public static partial class HttpCheckEndpoints
         await transaction.CommitAsync(cancellationToken);
         runner.Forget(id);
         scheduler.Invalidate();
-        return TypedResults.Ok(ToDto(check, editor: true));
+        return TypedResults.Ok(ToDto(check, editor: true, scope));
     }
 
     private static async Task<IResult> Delete(
@@ -203,9 +209,12 @@ public static partial class HttpCheckEndpoints
             result.At, result.Success, result.Outcome, result.StatusCode, result.DurationMs, result.Error, result.CertificateExpiresInDays));
     }
 
-    /// <summary>Validates <paramref name="input"/> into <paramref name="check"/>; returns the field errors, or null.</summary>
-    internal static async Task<Dictionary<string, string[]>?> ApplyAsync(
-        HttpCheckInput input, HttpCheck check, MetadataDbContext db, HttpCheckRunner runner, CancellationToken cancellationToken)
+    /// <summary>
+    /// Validates <paramref name="input"/> into <paramref name="check"/>; returns the field errors, or null. Properties of the
+    /// check <paramref name="scope"/> (the caller's) hides are kept as they are: the caller doesn't see them, and can't set one.
+    /// </summary>
+    private static async Task<Dictionary<string, string[]>?> ApplyAsync(
+        HttpCheckInput input, HttpCheck check, MetadataDbContext db, HttpCheckRunner runner, AccessScope scope, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var name = input.Name?.Trim() ?? "";
@@ -317,6 +326,17 @@ public static partial class HttpCheckEndpoints
         if (propertyError is not null)
         {
             errors["properties"] = [propertyError];
+        }
+        else if (properties!.Keys.FirstOrDefault(scope.HidesAttribute) is { } hiddenProperty)
+        {
+            errors["properties"] = [$"{hiddenProperty} is hidden from you by an access policy."];
+        }
+        else
+        {
+            foreach (var (key, value) in check.Properties.Where(p => scope.HidesAttribute(p.Key)))
+            {
+                properties[key] = value;
+            }
         }
 
         if (errors.Count > 0)
@@ -579,7 +599,8 @@ public static partial class HttpCheckEndpoints
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
     }
 
-    private static HttpCheckDto ToDto(HttpCheck check, bool editor) => new(
+    // A check as the caller sees it: without the properties (attributes of its events) their access policies hide.
+    private static HttpCheckDto ToDto(HttpCheck check, bool editor, AccessScope scope) => new(
         check.Id,
         check.Name,
         check.Url,
@@ -594,7 +615,7 @@ public static partial class HttpCheckEndpoints
         check.ExpectedBody,
         check.ExpectedBodyIsRegex,
         check.FollowRedirects,
-        check.Properties,
+        check.Properties.Where(p => !scope.HidesAttribute(p.Key)).ToDictionary(),
         check.Enabled,
         check.CreatedAt,
         check.UpdatedAt,

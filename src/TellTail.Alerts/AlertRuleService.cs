@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts.Anomaly;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Alerts;
@@ -50,6 +51,13 @@ public sealed record AlertAnomalyInput(double? Sensitivity = null, string? Direc
 /// </summary>
 public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan, bool Conflict = false);
 
+/// <summary>
+/// The user saving a rule (#181): the rule runs as them (<see cref="AlertRule.RunAsUserId"/>, through their scope when it
+/// runs), so it may only read what <paramref name="Scope"/> lets them; when an access policy restricts them, a query
+/// reading a hidden attribute, a metric query and an error-group rule they can't read error groups for are refused.
+/// </summary>
+public sealed record AlertRunAs(string UserId, AccessScope Scope);
+
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
 public sealed class AlertRuleService(
     MetadataDbContext db, TimeProvider time, IOptions<AlertOptions> options, IOptions<QueryLimitOptions> limits)
@@ -97,23 +105,41 @@ public sealed class AlertRuleService(
         db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
-    /// <summary>Newest first; only the entries about group <paramref name="groupId"/>, if given.</summary>
-    public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(int id, int limit, string? groupId = null, CancellationToken cancellationToken = default) =>
-        await db.AlertHistory.AsNoTracking().Where(h => h.RuleId == id && (groupId == null || h.GroupId == groupId)).OrderByDescending(h => h.Id)
+    /// <summary>
+    /// Newest first; only the entries about group <paramref name="groupId"/>, if given, and with
+    /// <paramref name="scopeKey"/> only those read through that scope (what a user an access policy restricts is shown of
+    /// a rule: the scope it reads through now).
+    /// </summary>
+    public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(
+        int id, int limit, string? groupId = null, string? scopeKey = null, CancellationToken cancellationToken = default) =>
+        await db.AlertHistory.AsNoTracking()
+            .Where(h => h.RuleId == id && (groupId == null || h.GroupId == groupId))
+            .Where(h => scopeKey == null || h.ScopeKey == scopeKey)
+            .OrderByDescending(h => h.Id)
             .Take(Math.Clamp(limit, 1, AlertRunner.MaxHistory)).ToListAsync(cancellationToken);
 
-    /// <summary>A grouped rule's groups: firing first, then by name.</summary>
-    public async Task<IReadOnlyList<AlertGroupState>> GroupsAsync(int id, CancellationToken cancellationToken = default) =>
-        [.. (await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == id).ToListAsync(cancellationToken))
+    /// <summary>A grouped rule's groups (with <paramref name="scopeKey"/> only those read through that scope): firing first, then by name.</summary>
+    public async Task<IReadOnlyList<AlertGroupState>> GroupsAsync(int id, string? scopeKey = null, CancellationToken cancellationToken = default) =>
+        [.. (await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == id && (scopeKey == null || g.ScopeKey == scopeKey)).ToListAsync(cancellationToken))
             .OrderBy(g => g.Status == AlertStatus.Firing ? 0 : 1).ThenBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal)];
 
-    /// <summary>How many groups each rule has, and how many of them are firing (rules without groups are left out).</summary>
-    public async Task<IReadOnlyDictionary<int, (int Count, int Firing)>> GroupCountsAsync(int? id = null, CancellationToken cancellationToken = default) =>
-        (await db.AlertGroups.AsNoTracking().Where(g => id == null || g.RuleId == id)
+    /// <summary>
+    /// How many groups each of <paramref name="rules"/> has, and how many of them are firing (rules without groups are left
+    /// out); with <paramref name="ownScope"/> only those read through the scope of its <see cref="AlertRule.RunScopeKey"/>.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, (int Count, int Firing)>> GroupCountsAsync(
+        IReadOnlyList<AlertRule> rules, bool ownScope = false, CancellationToken cancellationToken = default)
+    {
+        var id = rules.Count == 1 ? rules[0].Id : (int?)null;
+        var scopes = rules.ToDictionary(r => r.Id, r => r.RunScopeKey);
+        return (await db.AlertGroups.AsNoTracking().Where(g => id == null || g.RuleId == id)
+                .GroupBy(g => new { g.RuleId, g.ScopeKey })
+                .Select(g => new { g.Key.RuleId, g.Key.ScopeKey, Count = g.Count(), Firing = g.Count(x => x.Status == AlertStatus.Firing) })
+                .ToListAsync(cancellationToken))
+            .Where(g => scopes.TryGetValue(g.RuleId, out var scope) && (!ownScope || g.ScopeKey == scope))
             .GroupBy(g => g.RuleId)
-            .Select(g => new { RuleId = g.Key, Count = g.Count(), Firing = g.Count(x => x.Status == AlertStatus.Firing) })
-            .ToListAsync(cancellationToken))
-        .ToDictionary(g => g.RuleId, g => (g.Count, g.Firing));
+            .ToDictionary(g => g.Key, g => (g.Sum(x => x.Count), g.Sum(x => x.Firing)));
+    }
 
     /// <summary>
     /// Each anomaly rule's stored baselines in brief (no slots), by rule: what they were learned for, when, from when
@@ -127,10 +153,10 @@ public sealed class AlertRuleService(
         .GroupBy(b => b.RuleId)
         .ToDictionary(g => g.Key, g => g.Select(b => (b.Basis, b.ComputedAt, b.HistoryFrom, b.LearnedFrom, b.Shortened)).ToList());
 
-    /// <summary>Mutes or unmutes one group of a rule; null if the rule or group doesn't exist.</summary>
-    public async Task<AlertGroupState?> SetGroupMutedAsync(int id, string groupId, bool muted, CancellationToken cancellationToken = default)
+    /// <summary>Mutes or unmutes one group of a rule; null if the rule or group doesn't exist (with <paramref name="scopeKey"/>: read through that scope).</summary>
+    public async Task<AlertGroupState?> SetGroupMutedAsync(int id, string groupId, bool muted, string? scopeKey = null, CancellationToken cancellationToken = default)
     {
-        var updated = await db.AlertGroups.Where(g => g.RuleId == id && g.Id == groupId)
+        var updated = await db.AlertGroups.Where(g => g.RuleId == id && g.Id == groupId && (scopeKey == null || g.ScopeKey == scopeKey))
             .ExecuteUpdateAsync(set => set.SetProperty(g => g.Muted, muted), cancellationToken);
         return updated == 0 ? null : await db.AlertGroups.AsNoTracking().SingleOrDefaultAsync(g => g.RuleId == id && g.Id == groupId, cancellationToken);
     }
@@ -141,12 +167,12 @@ public sealed class AlertRuleService(
     /// <summary>
     /// Removes one group of a rule (its state, mute and deliveries; no resolve is sent, and the group starts afresh if
     /// the results have it again), records that in the history and summarizes the rule's state from the groups left;
-    /// null if the rule or group doesn't exist (or went meanwhile).
+    /// null if the rule or group doesn't exist (with <paramref name="scopeKey"/>: read through that scope), or went meanwhile.
     /// </summary>
-    public async Task<AlertGroupState?> DeleteGroupAsync(int id, string groupId, CancellationToken cancellationToken = default)
+    public async Task<AlertGroupState?> DeleteGroupAsync(int id, string groupId, string? scopeKey = null, CancellationToken cancellationToken = default)
     {
         var rule = await db.AlertRules.Include(r => r.Groups).AsSingleQuery().SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
-        if (rule?.Groups.FirstOrDefault(g => g.Id == groupId) is not { } group)
+        if (rule?.Groups.FirstOrDefault(g => g.Id == groupId && (scopeKey == null || g.ScopeKey == scopeKey)) is not { } group)
         {
             return null;
         }
@@ -164,6 +190,7 @@ public sealed class AlertRuleService(
             Detail = GroupRemovedDetail,
             GroupId = group.Id,
             GroupName = group.Name,
+            ScopeKey = group.ScopeKey,
         });
         try
         {
@@ -178,14 +205,18 @@ public sealed class AlertRuleService(
         return group;
     }
 
-    /// <summary>The new rule, or why the input is invalid.</summary>
-    public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, CancellationToken cancellationToken = default)
+    /// <summary>The new rule, or why the input is invalid; it reads everything.</summary>
+    public Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, CancellationToken cancellationToken = default) =>
+        CreateAsync(input, null, cancellationToken);
+
+    /// <summary>The new rule, run as <paramref name="runAs"/> (null: it reads everything), or why the input is invalid.</summary>
+    public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, AlertRunAs? runAs, CancellationToken cancellationToken = default)
     {
         // One that uses computed fields is checked and saved holding their lock, so none it uses goes meanwhile.
         await using var locked = ComputedFieldStore.UseComputedFields(input.Query) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var now = time.GetUtcNow();
         var rule = new AlertRule { Title = "", Query = "", CreatedAt = now };
-        if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, rule, runAs, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
@@ -199,8 +230,13 @@ public sealed class AlertRuleService(
     /// Replaces the rule's settings (its state is kept; it is evaluated again on the next scheduler pass). Also returns
     /// the rule as read for this update (for the audit entry). All null if it doesn't exist.
     /// </summary>
+    public Task<(AlertRule? Before, AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(
+        int id, AlertRuleInput input, CancellationToken cancellationToken = default) =>
+        UpdateAsync(id, input, null, cancellationToken);
+
+    /// <summary><see cref="UpdateAsync(int, AlertRuleInput, CancellationToken)"/>, the rule run as <paramref name="runAs"/> from now on (null: it reads everything).</summary>
     public async Task<(AlertRule? Before, AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(
-        int id, AlertRuleInput input, CancellationToken cancellationToken = default)
+        int id, AlertRuleInput input, AlertRunAs? runAs, CancellationToken cancellationToken = default)
     {
         await using var locked = ComputedFieldStore.UseComputedFields(input.Query) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
@@ -233,7 +269,7 @@ public sealed class AlertRuleService(
             Channels = [.. rule.Channels],
             Signals = [.. rule.Signals],
         };
-        if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, rule, runAs, cancellationToken) is { } errors)
         {
             return (null, null, errors);
         }
@@ -325,8 +361,70 @@ public sealed class AlertRuleService(
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>
         await db.AlertRules.Where(r => r.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
 
+    /// <summary>What a restricted user can't save a rule for: refused for an error-group rule.</summary>
+    public const string ErrorGroupsDenied = "Error-group rules aren't available to you: an access policy limits what you can read.";
+
+    /// <summary>What a restricted user can't save a rule for: refused for a metric query.</summary>
+    public const string MetricsDenied = "Metric rules aren't available to you: an access policy limits what you can read.";
+
+    /// <summary>
+    /// Adds what a rule run as <paramref name="scope"/> can't read to <paramref name="errors"/>: an error-group rule with
+    /// a row filter or hiding what error groups are made from, a metric query, or a query or chosen signal reading a hidden
+    /// attribute. Returns where in the query.
+    /// </summary>
+    private static TextSpan? CheckRunAs(
+        AccessScope scope, bool errorGroupRule, string query, ComputedFields? computed, List<Signal> signals, Dictionary<string, string[]> errors)
+    {
+        if (scope.Problem is { } problem)
+        {
+            errors[errorGroupRule ? "kind" : "query"] = [problem];
+            return null;
+        }
+
+        if (errorGroupRule)
+        {
+            if (scope.FiltersRows || AccessScope.ErrorGroupSources.Any(scope.HidesAttribute))
+            {
+                errors["kind"] = [ErrorGroupsDenied];
+            }
+
+            return null;
+        }
+
+        if (AlertQuery.IsMetric(query))
+        {
+            errors["query"] = [MetricsDenied];
+            return null;
+        }
+
+        var parsed = AlertQuery.Parse(query, computed);
+        try
+        {
+            scope.CheckReads(parsed);
+        }
+        catch (TqlException ex)
+        {
+            errors["query"] = [ex.Message];
+            return ex.Span;
+        }
+
+        if (signals.Count > 0 && !errors.ContainsKey("signalIds") && SignalFilter.Narrow(signals, parsed, computed).Query is { } narrowed)
+        {
+            try
+            {
+                scope.CheckReads(narrowed);
+            }
+            catch (TqlException ex)
+            {
+                errors["signalIds"] = [$"A chosen signal can't be used: {ex.Message}"];
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Copies valid input onto <paramref name="rule"/>; returns the errors instead if any field is invalid.</summary>
-    private async Task<AlertRuleErrors?> ApplyAsync(AlertRuleInput input, AlertRule rule, CancellationToken cancellationToken)
+    private async Task<AlertRuleErrors?> ApplyAsync(AlertRuleInput input, AlertRule rule, AlertRunAs? runAs, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         TextSpan? querySpan = null;
@@ -465,6 +563,11 @@ public sealed class AlertRuleService(
             errors["signalIds"] = [tooLarge];
         }
 
+        if (runAs is { Scope.IsRestricted: true } && !errors.ContainsKey("query"))
+        {
+            querySpan = CheckRunAs(runAs.Scope, errorGroupRule, query, computed, signals, errors) ?? querySpan;
+        }
+
         if (errors.Count > 0)
         {
             return new AlertRuleErrors(errors, querySpan);
@@ -479,6 +582,19 @@ public sealed class AlertRuleService(
             {
                 link.FiringNotified = false;
             }
+        }
+
+        // Run as who saved it (AlertReads), who accepts its channels as they are (WithheldAsync). Its state stays the one of
+        // the scope it was read through, until an evaluation reads it through this one (AlertScopes); a new one has none yet.
+        rule.RunAsUserId = runAs?.UserId;
+        if (rule.Id == 0)
+        {
+            rule.RunScopeKey = runAs is null ? null : AlertScopes.KeyOf(runAs.Scope);
+        }
+
+        foreach (var link in rule.ChannelStates)
+        {
+            (link.ChangedByUserId, link.ChangedUnderPolicies) = (null, null);
         }
 
         rule.Kind = kind.Value;

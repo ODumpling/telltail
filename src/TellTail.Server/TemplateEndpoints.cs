@@ -28,7 +28,7 @@ public static class TemplateEndpoints
     public static RouteGroupBuilder MapTemplateEndpoints(this RouteGroupBuilder api)
     {
         // Editors: channel settings (URLs, recipients) are only shown to Editors, and importing changes Editor resources.
-        var templates = api.MapGroup("/templates").RequireAuthorization(UserAuthentication.EditorPolicy);
+        var templates = api.MapGroup("/templates").RequireAuthorization(UserAuthentication.EditorPolicy).WithDataAccess(DataAccess.Scoped);
         templates.MapGet("/export", Export).WithName("ExportTemplates");
         templates.MapPost("/import", Import).WithName("ImportTemplates");
         return api;
@@ -38,7 +38,7 @@ public static class TemplateEndpoints
     /// A bundle of <c>kinds</c> (comma-separated <c>signals</c>, <c>dashboards</c>, <c>channels</c>, <c>alerts</c>;
     /// default all), sorted by name. 409 if two objects of a kind share a name (an import couldn't tell them apart).
     /// </summary>
-    private static async Task<IResult> Export(string? kinds, TemplateService templates, CancellationToken cancellationToken)
+    private static async Task<IResult> Export(string? kinds, TemplateService templates, AlertAccess alerts, CancellationToken cancellationToken)
     {
         if (ParseKinds(kinds) is not { } parsed)
         {
@@ -47,7 +47,7 @@ public static class TemplateEndpoints
                 title: "Invalid export");
         }
 
-        var (bundle, duplicates) = await templates.ExportAsync(parsed, cancellationToken);
+        var (bundle, duplicates) = await templates.ExportAsync(parsed, alerts, cancellationToken);
         if (bundle is null)
         {
             return TypedResults.Problem(
@@ -65,7 +65,7 @@ public static class TemplateEndpoints
     /// 422 with it if any object is invalid (nothing is saved). <c>createOnly=true</c> skips objects that exist.
     /// </summary>
     private static async Task<IResult> Import(
-        HttpRequest request, bool? dryRun, bool? createOnly, TemplateService templates, CancellationToken cancellationToken)
+        HttpRequest request, bool? dryRun, bool? createOnly, TemplateService templates, AlertAccess alerts, CancellationToken cancellationToken)
     {
         if (await ReadBodyAsync(request, cancellationToken) is not { } body)
         {
@@ -91,7 +91,7 @@ public static class TemplateEndpoints
         }
 
         var result = await templates.ImportAsync(
-            bundle, new TemplateImportOptions(DryRun: dryRun ?? false, CreateOnly: createOnly ?? false), cancellationToken);
+            bundle, new TemplateImportOptions(DryRun: dryRun ?? false, CreateOnly: createOnly ?? false, Alerts: alerts), cancellationToken);
         return result.Valid ? TypedResults.Ok(result) : TypedResults.UnprocessableEntity(result);
     }
 

@@ -17,7 +17,7 @@ public static class QueryHistoryEndpoints
 {
     public static RouteGroupBuilder MapQueryHistoryEndpoints(this RouteGroupBuilder api)
     {
-        var history = api.MapGroup("/query-history").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var history = api.MapGroup("/query-history").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         history.MapGet("", List).WithName("ListQueryHistory");
         history.MapPost("", Record).WithName("RecordQuery");
         history.MapDelete("", Clear).WithName("ClearQueryHistory");
@@ -97,7 +97,7 @@ public static class QueryHistoryEndpoints
         var scope = parsed.Count == 0 ? "all kinds" : string.Join(", ", parsed.Order().Select(Name));
         await audit.RecordAsync(
             AuditActions.QueryHistoryClear,
-            userId is null ? null : new AuditTarget(AuditTargets.User, userId, http.User.Identity?.Name),
+            userId is null ? null : new AuditTarget(AuditTargets.User, userId, http.User.GetUserName()),
             $"{count} {(count == 1 ? "query" : "queries")} ({scope})",
             cancellationToken: CancellationToken.None);
         return TypedResults.NoContent();
@@ -105,7 +105,7 @@ public static class QueryHistoryEndpoints
 
     /// <summary>The signed-in user's id; null while sign-in is off, even for a browser still holding a sign-in cookie.</summary>
     internal static string? UserId(ClaimsPrincipal user, IOptions<AuthOptions> auth) =>
-        auth.Value.Enabled && user.GetRole() is not null ? user.FindFirstValue(ClaimTypes.NameIdentifier) : null;
+        auth.Value.Enabled && user.GetRole() is not null ? user.GetUserId() : null;
 
     /// <summary>
     /// Why <paramref name="query"/> isn't valid TQL of <paramref name="kind"/> (with the <paramref name="computed"/> fields), or

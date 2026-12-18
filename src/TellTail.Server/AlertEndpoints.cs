@@ -25,7 +25,7 @@ public static class AlertEndpoints
 {
     public static RouteGroupBuilder MapAlertEndpoints(this RouteGroupBuilder api)
     {
-        var alerts = api.MapGroup("/alerts").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var alerts = api.MapGroup("/alerts").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Scoped);
         alerts.MapGet("", List).WithName("ListAlerts");
         alerts.MapGet("/{id:int}", Get).WithName("GetAlert");
         alerts.MapGet("/{id:int}/history", History).WithName("GetAlertHistory");
@@ -46,43 +46,49 @@ public static class AlertEndpoints
     }
 
     private static async Task<IResult> List(
-        AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db, CancellationToken cancellationToken)
+        AlertRuleService rules, AlertAccess access, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db,
+        CancellationToken cancellationToken)
     {
-        var editor = await IsEditor(authorization, user);
-        var counts = await rules.GroupCountsAsync(cancellationToken: cancellationToken);
-        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
-        var baselines = await rules.BaselinesAsync(cancellationToken: cancellationToken);
-        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback)));
+        var visible = await access.VisibleAsync(await rules.ListAsync(cancellationToken), cancellationToken);
+        return TypedResults.Ok(await ToDtosAsync(visible, await IsEditor(authorization, user), rules, db, cancellationToken));
     }
 
     private static async Task<IResult> Get(
-        int id, AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db, CancellationToken cancellationToken) =>
-        await rules.GetAsync(id, cancellationToken) is { } rule
-            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(id, cancellationToken), rules.AnomalyLookback))
-            : TypedResults.NotFound();
+        int id, AlertRuleService rules, AlertAccess access, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db,
+        CancellationToken cancellationToken)
+    {
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view)
+        {
+            return TypedResults.NotFound();
+        }
+
+        return TypedResults.Ok(await ToDtoAsync(view, await IsEditor(authorization, user), rules, db, cancellationToken));
+    }
 
     /// <summary>Newest first: <c>limit</c> entries (default 50, at most 200); <c>group</c>: only those about that group.</summary>
     private static async Task<IResult> History(
-        int id, AlertRuleService rules, int? limit, string? group, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
+        int id, AlertRuleService rules, AlertAccess access, int? limit, string? group, IAuthorizationService authorization, ClaimsPrincipal user,
+        CancellationToken cancellationToken)
     {
-        if (await rules.GetAsync(id, cancellationToken) is null)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view)
         {
             return TypedResults.NotFound();
         }
 
         var editor = await IsEditor(authorization, user);
-        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, string.IsNullOrEmpty(group) ? null : group, cancellationToken)).Select(e => ToDto(e, editor)));
+        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, string.IsNullOrEmpty(group) ? null : group, view.ScopeKey, cancellationToken))
+            .Select(e => ToDto(e, editor)));
     }
 
     /// <summary>A grouped rule's groups with their state, firing first (none for an ungrouped rule).</summary>
-    private static async Task<IResult> Groups(int id, AlertRuleService rules, CancellationToken cancellationToken)
+    private static async Task<IResult> Groups(int id, AlertRuleService rules, AlertAccess access, CancellationToken cancellationToken)
     {
-        if (await rules.GetAsync(id, cancellationToken) is null)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view)
         {
             return TypedResults.NotFound();
         }
 
-        return TypedResults.Ok((await rules.GroupsAsync(id, cancellationToken)).Select(ToDto));
+        return TypedResults.Ok((await rules.GroupsAsync(id, view.ScopeKey, cancellationToken)).Select(g => ToDto(g, view)));
     }
 
     /// <summary>
@@ -90,10 +96,10 @@ public static class AlertEndpoints
     /// default 3) with its stored baseline's band and the buckets that deviate. 400 for a threshold rule.
     /// </summary>
     private static async Task<IResult> Anomaly(
-        int id, string? group, int? days, AlertRuleService rules, AnomalyBaselines baselines, MetadataDbContext db, TimeProvider time,
-        CancellationToken cancellationToken)
+        int id, string? group, int? days, AlertRuleService rules, AlertAccess access, AlertReads reads, AnomalyBaselines baselines, MetadataDbContext db,
+        TimeProvider time, CancellationToken cancellationToken)
     {
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { Rule: var rule } view)
         {
             return TypedResults.NotFound();
         }
@@ -118,8 +124,12 @@ public static class AlertEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["query"] = [ex.Message] });
         }
 
+        // Read as the rule reads now (its user's scope: for a restricted caller, the one they were let see it by), with the
+        // baselines learned through that scope.
+        var scope = view.Scope ?? await reads.ScopeAsync(rule, cancellationToken);
+        rule.RunScopeKey = AlertScopes.KeyOf(scope);
         return TypedResults.Ok(await baselines.ChartAsync(
-            db, rule, query, computed, string.IsNullOrEmpty(group) ? null : group, days ?? AnomalyCharts.DefaultDays, time.GetUtcNow(), cancellationToken));
+            db, rule, query, scope, computed, string.IsNullOrEmpty(group) ? null : group, days ?? AnomalyCharts.DefaultDays, time.GetUtcNow(), cancellationToken));
     }
 
     /// <summary>
@@ -128,8 +138,8 @@ public static class AlertEndpoints
     /// buckets that would have fired. Read-only: nothing is saved.
     /// </summary>
     private static async Task<IResult> Preview(
-        AnomalyPreviewRequest request, AnomalyBaselines baselines, MetadataDbContext db, IOptions<AlertOptions> options, TimeProvider time,
-        CancellationToken cancellationToken)
+        AnomalyPreviewRequest request, AnomalyBaselines baselines, AlertAccess access, MetadataDbContext db, IOptions<AlertOptions> options,
+        TimeProvider time, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var anomaly = request.Anomaly ?? new AlertAnomalyInput();
@@ -197,26 +207,28 @@ public static class AlertEndpoints
         }
 
         var settings = new AnomalySettings(sensitivity, direction!.Value, minHistory, minDeviation);
+        // As the rule would read once saved: as the caller.
         return TypedResults.Ok(await baselines.PreviewAsync(
-            query!, window, settings, string.IsNullOrEmpty(request.Group) ? null : request.Group, request.Days ?? AnomalyCharts.DefaultDays,
+            query!, await access.CallerAsync(cancellationToken), window, settings, string.IsNullOrEmpty(request.Group) ? null : request.Group, request.Days ?? AnomalyCharts.DefaultDays,
             time.GetUtcNow(), options.Value.GroupCap, cancellationToken));
     }
 
     private static async Task<IResult> MuteGroup(
-        int id, string groupId, MuteRequest request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, string groupId, MuteRequest request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db,
+        CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule
-            || await rules.SetGroupMutedAsync(id, groupId, request.Muted, cancellationToken) is not { } group)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
+            || await rules.SetGroupMutedAsync(id, groupId, request.Muted, view.ScopeKey, cancellationToken) is not { } group)
         {
             return TypedResults.NotFound();
         }
 
         await audit.RecordAsync(
-            request.Muted ? AuditActions.AlertGroupMute : AuditActions.AlertGroupUnmute, Target(rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
+            request.Muted ? AuditActions.AlertGroupMute : AuditActions.AlertGroupUnmute, Target(view.Rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(group));
+        return TypedResults.Ok(ToDto(group, view));
     }
 
     /// <summary>
@@ -224,27 +236,28 @@ public static class AlertEndpoints
     /// good but would never resolve, such as one firing on no events. It starts afresh if the results have it again.
     /// </summary>
     private static async Task<IResult> DeleteGroup(
-        int id, string groupId, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, string groupId, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule
-            || await rules.DeleteGroupAsync(id, groupId, cancellationToken) is not { } group)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
+            || await rules.DeleteGroupAsync(id, groupId, view.ScopeKey, cancellationToken) is not { } group)
         {
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.AlertGroupDelete, Target(rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.AlertGroupDelete, Target(view.Rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
 
     private static async Task<IResult> Create(
-        AlertRuleInput request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        AlertRuleInput request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        var runAs = await access.RunAsAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var (rule, errors) = await rules.CreateAsync(request, cancellationToken);
+        var (rule, errors) = await rules.CreateAsync(request, runAs, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
@@ -255,15 +268,22 @@ public static class AlertEndpoints
         var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}{anomaly}";
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), created, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
+        return TypedResults.Created($"/api/alerts/{rule.Id}", await SavedAsync(rule.Id, rules, access, db, cancellationToken));
     }
 
     private static async Task<IResult> Update(
-        int id, AlertRuleInput request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, AlertRuleInput request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // A restricted Editor changes only rules they can see; the rule then runs as whoever saves it (RunAs in the answer).
+        var runAs = await access.RunAsAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var (before, rule, errors) = await rules.UpdateAsync(id, request, cancellationToken);
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        var (before, rule, errors) = await rules.UpdateAsync(id, request, runAs, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
@@ -276,35 +296,43 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
+        return TypedResults.Ok(await SavedAsync(id, rules, access, db, cancellationToken));
     }
 
+    // The rule just saved, as its Editor sees it (read afresh: not the tracked one, whose state would be cut to it). Null
+    // when it went meanwhile, or the caller may no longer see it.
+    private static async Task<AlertRuleDto?> SavedAsync(int id, AlertRuleService rules, AlertAccess access, MetadataDbContext db, CancellationToken cancellationToken) =>
+        await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is { } view
+            ? await ToDtoAsync(view, editor: true, rules, db, cancellationToken)
+            : null;
+
     private static async Task<IResult> Mute(
-        int id, MuteRequest request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, MuteRequest request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await rules.SetMutedAsync(id, request.Muted, cancellationToken) is not { } rule)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null
+            || await rules.SetMutedAsync(id, request.Muted, cancellationToken) is not { } rule)
         {
             return TypedResults.NotFound();
         }
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
+        return TypedResults.Ok(await SavedAsync(id, rules, access, db, cancellationToken));
     }
 
-    private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(
+        int id, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var rule = await rules.GetAsync(id, cancellationToken);
-        if (rule is null || !await rules.DeleteAsync(id, cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view || !await rules.DeleteAsync(id, cancellationToken))
         {
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.AlertDelete, Target(rule), cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.AlertDelete, Target(view.Rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
@@ -357,9 +385,9 @@ public static class AlertEndpoints
 
     /// <summary>Sends a test notification to the rule's channels; 400 if it has none.</summary>
     private static async Task<IResult> Test(
-        int id, AlertRuleService rules, AlertRunner runner, IAuditLog audit, CancellationToken cancellationToken)
+        int id, AlertRuleService rules, AlertAccess access, AlertRunner runner, IAuditLog audit, CancellationToken cancellationToken)
     {
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { Rule: var rule })
         {
             return TypedResults.NotFound();
         }
@@ -404,13 +432,33 @@ public static class AlertEndpoints
     private static async Task<bool> IsEditor(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
 
+    private static async Task<AlertRuleDto> ToDtoAsync(AlertView view, bool editor, AlertRuleService rules, MetadataDbContext db, CancellationToken cancellationToken) =>
+        (await ToDtosAsync([view], editor, rules, db, cancellationToken))[0];
+
+    private static async Task<IReadOnlyList<AlertRuleDto>> ToDtosAsync(
+        IReadOnlyList<AlertView> views, bool editor, AlertRuleService rules, MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        if (views.Count == 0)
+        {
+            return [];
+        }
+
+        var shown = views.Select(v => v.Rule).ToList();
+        var counts = await rules.GroupCountsAsync(shown, ownScope: views[0].Scope is not null, cancellationToken);
+        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
+        var baselines = await rules.BaselinesAsync(shown.Count == 1 ? shown[0].Id : null, cancellationToken);
+        var runners = editor ? await RunnerNamesAsync(db, shown, cancellationToken) : new Dictionary<string, string>();
+        return [.. shown.Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback, runners))];
+    }
+
     private static AlertRuleDto ToDto(
         AlertRule rule,
         bool editor,
         IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts,
         ComputedFields computed,
         IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)>> baselines,
-        TimeSpan lookback)
+        TimeSpan lookback,
+        IReadOnlyDictionary<string, string> runners)
     {
         var groups = AlertQuery.IsGrouped(rule.Query, computed)
             ? new AlertGroupsDto(groupCounts.GetValueOrDefault(rule.Id).Count, groupCounts.GetValueOrDefault(rule.Id).Firing, rule.GroupsCapped)
@@ -444,7 +492,17 @@ public static class AlertEndpoints
         rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
         rule.ErrorGroupService,
         rule.ErrorGroupEnvironment,
-        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null);
+        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null,
+        rule.RunAsUserId is { } runner ? runners.GetValueOrDefault(runner) : null);
+    }
+
+    // The user names of who the rules run as, by user id (those gone are missing).
+    private static async Task<IReadOnlyDictionary<string, string>> RunnerNamesAsync(MetadataDbContext db, IEnumerable<AlertRule> rules, CancellationToken cancellationToken)
+    {
+        var ids = rules.Select(r => r.RunAsUserId).OfType<string>().Distinct().ToList();
+        return ids.Count == 0
+            ? new Dictionary<string, string>()
+            : await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id)).ToDictionaryAsync(u => u.Id, u => u.UserName ?? "", cancellationToken);
     }
 
     /// <summary>An anomaly rule's settings and how far its baselines have got.</summary>
@@ -490,17 +548,26 @@ public static class AlertEndpoints
     /// <summary>What Viewers see when some of a rule's channels failed.</summary>
     internal const string SomeDeliveriesFailed = "Delivery failed for some channels.";
 
-    private static AlertGroupDto ToDto(AlertGroupState group) => new(
-        group.Id,
-        group.Name,
-        JsonElement.Parse(group.Values),
-        group.Status == AlertStatus.Firing ? "firing" : "ok",
-        group.LastValue,
-        group.LastSeenAt,
-        group.FiringSince,
-        group.LastNotifiedAt,
-        group.Muted,
-        group.LastExpected);
+    // A group (not tracked) as the rule's caller sees it: one restricted, nothing from before the rule read through its scope.
+    private static AlertGroupDto ToDto(AlertGroupState group, AlertView view)
+    {
+        if (view.Scope is not null)
+        {
+            AlertScopes.ShowOnly(group, view.Rule.RunScopeSince);
+        }
+
+        return new(
+            group.Id,
+            group.Name,
+            JsonElement.Parse(group.Values),
+            group.Status == AlertStatus.Firing ? "firing" : "ok",
+            group.LastValue,
+            group.LastSeenAt,
+            group.FiringSince,
+            group.LastNotifiedAt,
+            group.Muted,
+            group.LastExpected);
+    }
 
     private static AlertHistoryDto ToDto(AlertHistoryEntry entry, bool editor) => new(
         entry.Id,
@@ -527,6 +594,10 @@ public static class AlertEndpoints
     /// <param name="Service">An error-group rule's service; null for any (and for a query rule).</param>
     /// <param name="Environment">An error-group rule's environment; null for any (and for a query rule).</param>
     /// <param name="Anomaly">An anomaly rule's settings and baseline state; null for a threshold rule.</param>
+    /// <param name="RunAs">
+    /// Who the rule reads as (#181): the user who last saved it, as saving it makes it read as the one who saves. Null when
+    /// it reads everything (saved with sign-in off, or before access policies), when that user is gone, and for Viewers.
+    /// </param>
     public sealed record AlertRuleDto(
         int Id,
         string Title,
@@ -545,7 +616,8 @@ public static class AlertEndpoints
         string Kind = "query",
         string? Service = null,
         string? Environment = null,
-        AlertAnomalyDto? Anomaly = null);
+        AlertAnomalyDto? Anomaly = null,
+        string? RunAs = null);
 
     /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
     /// <param name="MinHistory">How much history its baseline needs before it fires (<c>14d</c>).</param>

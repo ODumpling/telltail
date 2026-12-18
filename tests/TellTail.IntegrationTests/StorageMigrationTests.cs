@@ -6,6 +6,7 @@ using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
@@ -132,7 +133,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             // Until the restart, new events are written to ClickHouse first (and still to the embedded store).
             await IngestAsync(server, "after the cutover", T0.AddDays(1));
             Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'after the cutover'"));
-            embedded = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 100 }, Ct);
+            embedded = await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Limit = 100 }, Ct);
             Assert.Contains(embedded, e => e.Message == "after the cutover");
 
             var audit = await admin.GetStringAsync("/api/audit?action=storage", Ct);
@@ -153,7 +154,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         await using (var server = TellTailFactory.WithDataPath(_dataPath))
         {
             Assert.IsType<ClickHouseEventStore>(server.Services.GetRequiredService<IEventStore>());
-            var migrated = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 100 }, Ct);
+            var migrated = await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Limit = 100 }, Ct);
             Assert.Equal(embedded.Select(e => (e.Id, e.Timestamp, e.Message)), migrated.Select(e => (e.Id, e.Timestamp, e.Message)));
 
             var admin = server.CreateAuthenticatedClient();
@@ -277,7 +278,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Equal(MigrationPhases.CutOver, status.Phase);
         Assert.All(status.Verification!.Days, d => Assert.Equal(d.Embedded, d.ClickHouse));
 
-        var embedded = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 1000 }, Ct);
+        var embedded = await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Limit = 1000 }, Ct);
         foreach (var message in acknowledged)
         {
             Assert.Equal(1L, await CountAsync(ch, $"SELECT count() FROM events WHERE message = '{message}'"));
@@ -301,7 +302,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
 
         proxy.Down();
         Assert.Equal(HttpStatusCode.InternalServerError, (await PostEventAsync(server, "while ClickHouse is down", T0)).StatusCode);
-        var query = server.Services.GetRequiredService<IEventQuery>();
+        var query = server.Services.GetRequiredService<StoreReads>().Events;
         Assert.DoesNotContain(await query.SearchAsync(new EventSearch { Limit = 100 }, Ct), e => e.Message == "while ClickHouse is down");
 
         // The client's retry, once ClickHouse is back.

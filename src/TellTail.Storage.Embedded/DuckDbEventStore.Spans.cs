@@ -155,8 +155,12 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     /// (e.g. a client retry after a lost response) is returned once, the first ingested (<see cref="FirstCopyOrder"/>;
     /// copies equal in all of it, by <see cref="CopyTieBreak"/>).
     /// </summary>
-    public async Task<IReadOnlyList<Span>> GetTraceAsync(
-        string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
+        GetTraceAsync(traceId, limit, null, cancellationToken);
+
+    /// <inheritdoc cref="GetTraceAsync(string, int, CancellationToken)"/>
+    /// <remarks>The filter tests the copy of each span that is returned, after the copies are told apart.</remarks>
+    public async Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit, Predicate? filter, CancellationToken cancellationToken)
     {
         // Entered before the catalog is read: segment files this query lists aren't deleted until it ends.
         using var lease = EnterQuery();
@@ -193,6 +197,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         // Spans stored once are read as they are; only the copies are sorted, by FirstCopyOrder and CopyTieBreak (#320).
         // Sorting every span by both took three times as long as reading the trace twice, as here (a million spans of a
         // trace, in Parquet: 1.8 to 2.6 s against 0.3 to 0.4 s; 1.0 to 1.6 s sorting by FirstCopyOrder alone).
+        var scope = filter is null ? null : SqlTranslator.Translate(filter, DuckDbDialect.Instance, "scope", TqlTarget.Spans);
         await using var command = connection.CreateCommand();
         command.CommandText =
             $"""
@@ -201,11 +206,16 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
                 UNION ALL
                 SELECT {SpanColumns} FROM (SELECT {SpanColumns} FROM ({source}) QUALIFY count(*) OVER (PARTITION BY span_id) > 1)
                 QUALIFY row_number() OVER (PARTITION BY span_id ORDER BY {FirstCopyOrder}, {CopyTieBreak}) = 1)
+            {(scope is null ? "" : "WHERE " + scope.Sql)}
             ORDER BY start, span_id
             LIMIT $limit
             """;
         command.Parameters.Add(new DuckDBParameter("trace_id", traceId));
         command.Parameters.Add(new DuckDBParameter("limit", limit));
+        foreach (var parameter in scope?.Parameters ?? [])
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
 
         var spans = new List<Span>();
         await using var rows = await command.ExecuteReaderAsync(cancellationToken);
@@ -241,8 +251,8 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     /// <remarks>
     /// First the ids of traces with a matching span in range (hot spans plus the span segments that overlap the range),
     /// then those traces' spans from hot and every span segment (row-group stats prune by trace id), so a trace that
-    /// straddles the range or a seal is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once,
-    /// as the copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range (of copies
+    /// straddles the range or a seal is summarized whole, like <see cref="GetTraceAsync(string, int, CancellationToken)"/>. A span stored twice counts once,
+    /// as the copy <see cref="GetTraceAsync(string, int, CancellationToken)"/> returns, for the summary as well as for the filter and range (of copies
     /// alike in all of <see cref="FirstCopyOrder"/>, any one: they summarize the same, but the filter may test another
     /// than the waterfall shows).
     /// </remarks>
@@ -278,8 +288,13 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             conditions.Add(tql.Sql);
         }
 
+        // The caller's scope: only spans within it are matched (candidates), summarized or the root (in_scope, below).
+        var scope = search.Scope is null ? null : SqlTranslator.Translate(search.Scope, DuckDbDialect.Instance, "scope", TqlTarget.Spans, now: search.Now ?? DateTimeOffset.UtcNow);
+        var parameters = (tql?.Parameters ?? []).Concat(scope?.Parameters ?? []).ToList();
+
         var order = search.Sort == TraceSort.Duration ? "duration_ns DESC, trace_id" : "start DESC, trace_id DESC";
-        var where = conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions);
+        var candidateConditions = scope is null ? conditions : [.. conditions, scope.Sql];
+        var where = candidateConditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidateConditions);
         var inRange = segments.Select(s => s.Path).ToHashSet(StringComparer.Ordinal);
         segments = await FetchAsync(segments, cancellationToken);
 
@@ -298,7 +313,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
                 {
                     candidates.CommandText = $"SELECT DISTINCT trace_id FROM ({Source(SpanColumns, segments)}) {where}";
                     AddTimeParameters(candidates, search.From, search.To);
-                    foreach (var parameter in tql?.Parameters ?? [])
+                    foreach (var parameter in parameters)
                     {
                         candidates.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
                     }
@@ -347,11 +362,13 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
                        bool_or(parent_span_id IS NULL) AS has_root
                 FROM (
                     SELECT trace_id, span_id, parent_span_id, name, service, start, duration_ns, status,
-                           {(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match
+                           {(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match,
+                           {scope?.Sql ?? "true"} AS in_scope
                     FROM ({Source(SpanColumns, allSegments)})
                     WHERE trace_id IN (SELECT trace_id FROM candidates)
                     QUALIFY row_number() OVER (PARTITION BY trace_id, span_id ORDER BY {FirstCopyOrder}) = 1
                 )
+                WHERE in_scope
                 GROUP BY trace_id
                 HAVING bool_or(is_match)
             )
@@ -365,7 +382,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         }
 
         AddTimeParameters(command, search.From, search.To);
-        foreach (var parameter in tql?.Parameters ?? [])
+        foreach (var parameter in parameters)
         {
             command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
         }

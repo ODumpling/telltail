@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
 using TellTail.Core.Errors;
 using TellTail.Core.Traces;
 using TellTail.Ingest.Errors;
@@ -94,7 +95,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     public async Task Error_groups_list_counts_services_samples_and_trends_over_a_range()
     {
         var data = await ErrorDataAsync();
-        var store = data.Server.Services.GetRequiredService<IErrorGroupQuery>();
+        var store = data.Server.Services.GetRequiredService<StoreReads>().ErrorGroups;
         var events = await data.AllAsync();
         var placing = GroupOf(PlaceFailed);
         var span = (await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct)).Single(s => s.ErrorGroup is not null);

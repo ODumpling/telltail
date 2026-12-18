@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { ServicePage } from '@/components/service-page'
 import type { PerformanceSort } from '@/lib/api'
 import { parsePerformanceSort } from '@/lib/service-performance'
@@ -23,6 +24,10 @@ export const Route = createFileRoute('/services/$service')({
   component: function ServiceRoute() {
     const { service } = Route.useParams()
     // Keyed so the page's state resets when another service opens.
-    return <ServicePage key={service} service={service} />
+    return (
+      <AccessGate need="unfiltered">
+        <ServicePage key={service} service={service} />
+      </AccessGate>
+    )
   },
 })

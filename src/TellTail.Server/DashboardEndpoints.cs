@@ -11,7 +11,7 @@ public static class DashboardEndpoints
 {
     public static RouteGroupBuilder MapDashboardEndpoints(this RouteGroupBuilder api)
     {
-        var dashboards = api.MapGroup("/dashboards").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var dashboards = api.MapGroup("/dashboards").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         dashboards.MapGet("", List).WithName("ListDashboards");
         dashboards.MapGet("/{id:int}", Get).WithName("GetDashboard");
 
