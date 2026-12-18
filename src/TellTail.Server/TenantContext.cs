@@ -80,13 +80,59 @@ internal static class TenantContainer
     }
 }
 
-/// <summary>In a tenant, whose Admins may not be the operator's: only messages written for users, not those of stores and files.</summary>
-internal sealed class TenantFailureText : FailureText
+/// <summary>
+/// In a tenant, whose Admins may not be the operator's: only messages written for users, not those of stores and files. What
+/// is kept from them is logged here, whoever caught it, as that is where they are told it is.
+/// </summary>
+internal sealed partial class TenantFailureText(TimeProvider time, ILogger<TenantFailureText> logger) : FailureText
 {
     public const string Unexplained = "It failed on the server, whose log says why.";
 
-    public override string Of(Exception exception) =>
-        exception is TqlException or QueryTimeoutException or QueryTooLargeException or AccessDeniedException ? exception.Message : Unexplained;
+    /// <summary>How often the same failure is logged at most: what fails every minute would fill the log.</summary>
+    internal static readonly TimeSpan LogInterval = TimeSpan.FromHours(1);
+
+    private const int MaxRemembered = 100;
+
+    private readonly Lock _lock = new();
+    private readonly Dictionary<string, long> _logged = new(StringComparer.Ordinal);
+
+    public override string Of(Exception exception)
+    {
+        if (exception is TqlException or QueryTimeoutException or QueryTooLargeException or AccessDeniedException)
+        {
+            return exception.Message;
+        }
+
+        if (IsNews($"{exception.GetType().FullName}: {exception.Message}"))
+        {
+            LogUnexplained(exception);
+        }
+
+        return Unexplained;
+    }
+
+    private bool IsNews(string failure)
+    {
+        var now = time.GetTimestamp();
+        lock (_lock)
+        {
+            if (_logged.TryGetValue(failure, out var at) && time.GetElapsedTime(at, now) < LogInterval)
+            {
+                return false;
+            }
+
+            if (_logged.Count >= MaxRemembered)
+            {
+                _logged.Clear();
+            }
+
+            _logged[failure] = now;
+            return true;
+        }
+    }
+
+    [LoggerMessage(LogLevel.Warning, "A failure that users are only told is explained here (logged once an hour)")]
+    private partial void LogUnexplained(Exception exception);
 }
 
 /// <summary>

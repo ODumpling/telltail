@@ -3584,7 +3584,7 @@ export type Tenant = {
   slug: string
   name: string
   url: string
-  state: 'provisioning' | 'active' | 'disabled' | 'deleting'
+  state: 'provisioning' | 'adopting' | 'active' | 'disabled' | 'deleting'
   status: 'stopped' | 'starting' | 'running' | 'failed'
   error: string | null
   nextAttemptAt: string | null
@@ -3600,7 +3600,7 @@ export type Tenant = {
 /** `limit`: the most tenants there can be; null without one. */
 export type TenantList = { tenants: Tenant[]; limit: number | null }
 
-const isChanging = ({ state, status }: Tenant) => status === 'starting' || state === 'provisioning' || state === 'deleting'
+const isChanging = ({ state, status }: Tenant) => status === 'starting' || state === 'provisioning' || state === 'adopting' || state === 'deleting'
 
 export const tenantsQuery = queryOptions({
   queryKey: ['tenants'],

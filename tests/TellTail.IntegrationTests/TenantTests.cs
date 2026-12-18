@@ -11,9 +11,12 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
+using TellTail.Alerts;
+using TellTail.Alerts.Anomaly;
 using TellTail.Core.Events;
 using TellTail.Data.Tenants;
 using TellTail.Server;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
@@ -584,9 +587,117 @@ public sealed class TenantTests : IDisposable
             }
         }
 
-        // What was written for users still is.
-        Assert.Equal("Too much.", new TenantFailureText().Of(new QueryTooLargeException("Too much.")));
         Directory.Delete(elsewhere, recursive: true);
+    }
+
+    [Fact]
+    public async Task A_store_that_cant_be_read_tells_a_tenants_viewers_no_paths_through_its_alerts()
+    {
+        await using var server = Server();
+        var acme = await server.CreateTenantAsync(await server.SuperAdminAsync(), "acme");
+        var services = server.TenantServices("acme");
+        Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("acme"), await Tenancy.ApiKeyAsync(acme), "one", "two"));
+        await services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        var channel = await AlertTests.CreateChannel(acme, "Hook", "webhook", "https://hooks.example.com/x");
+        var threshold = await RuleAsync(new { title = "Any", query = "@Message = 'one'", @operator = ">", threshold = 0, window = "1h", interval = "1m", suppressFor = "0s", channelIds = new[] { channel } });
+        var anomaly = await RuleAsync(new { title = "Odd", query = "@Message = 'one'", window = "1h", interval = "1m", suppressFor = "5m", channelIds = new[] { channel }, anomaly = new { sensitivity = 4, direction = "above", minHistory = "3d" } });
+        // Its baselines are learned once it has been evaluated.
+        await services.GetRequiredService<AlertRunner>().EvaluateAsync(anomaly, DateTimeOffset.UtcNow, Ct);
+        foreach (var segment in Directory.GetFiles(_data, "*.parquet", SearchOption.AllDirectories))
+        {
+            File.Delete(segment);
+        }
+
+        await services.GetRequiredService<AlertRunner>().EvaluateAsync(threshold, DateTimeOffset.UtcNow, Ct);
+        await using (var scope = services.CreateAsyncScope())
+        {
+            // Learned from whole windows: by then the events' is over.
+            Assert.True(await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().RefreshAsync(anomaly, DateTimeOffset.UtcNow.AddHours(2), Ct));
+        }
+
+        foreach (var id in new[] { threshold, anomaly })
+        {
+            var rule = await acme.GetStringAsync($"/api/alerts/{id}", Ct);
+            Assert.True(rule.Contains(TenantFailureText.Unexplained, StringComparison.Ordinal), rule);
+            Assert.DoesNotContain("parquet", rule, StringComparison.Ordinal);
+        }
+
+        async Task<int> RuleAsync(object rule)
+        {
+            var created = await acme.PostAsJsonAsync("/api/alerts", rule, Ct);
+            Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Ct));
+            return (await created.JsonAsync()).GetProperty("id").GetInt32();
+        }
+    }
+
+    [Fact]
+    public void What_a_tenants_users_arent_told_is_in_the_log_once_an_hour()
+    {
+        var clock = new MovableClock();
+        var log = new Lines();
+        var texts = new TenantFailureText(clock, log);
+        Assert.Equal("Too much.", texts.Of(new QueryTooLargeException("Too much.")));
+        Assert.Empty(log.Errors);
+        foreach (var path in new[] { "/data/a", "/data/a", "/data/b", "/data/a" })
+        {
+            Assert.Equal(TenantFailureText.Unexplained, texts.Of(new IOException(path)));
+        }
+
+        clock.Advance(TenantFailureText.LogInterval);
+        texts.Of(new IOException("/data/a"));
+        Assert.Equal(["/data/a", "/data/b", "/data/a"], log.Errors);
+    }
+
+    private sealed class Lines : ILogger<TenantFailureText>
+    {
+        public List<string> Errors { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) => Errors.Add(exception!.Message);
+    }
+
+    [Fact]
+    public async Task A_tenant_isnt_deleted_while_the_server_cant_reach_its_data()
+    {
+        await using (var server = Server())
+        {
+            await server.CreateTenantAsync(await server.SuperAdminAsync(), "acme");
+        }
+
+        // As if it had been created while events were in ClickHouse.
+        await SetProviderAsync("ClickHouse");
+        await using (var server = Server())
+        {
+            var root = await server.SuperAdminAsync();
+            JsonElement tenant = default;
+            await Tenancy.EventuallyAsync(
+                async () => (tenant = await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString() == "failed", "acme to fail");
+            Assert.EndsWith("change the settings back (to delete the tenant too).", tenant.GetProperty("error").GetString(), StringComparison.Ordinal);
+            (await root.PostAsync("/api/tenants/acme/disable", null, Ct)).EnsureSuccessStatusCode();
+            var refused = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("Set Storage:Provider (and its connection string) back", (await refused.JsonAsync()).GetProperty("detail").GetString(), StringComparison.Ordinal);
+            Assert.Equal("disabled", (await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("state").GetString());
+            Assert.Single(TenantFolders());
+
+            await SetProviderAsync("Embedded");
+            Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
+            Assert.Empty(TenantFolders());
+        }
+
+        async Task SetProviderAsync(string provider)
+        {
+            await using var registry = new SqliteConnection($"Data Source={Path.Combine(_data, TenantStorage.FolderName, "registry.db")};Pooling=False");
+            await registry.OpenAsync(Ct);
+            await using var command = registry.CreateCommand();
+            command.CommandText = "UPDATE Tenants SET StorageProvider = $provider";
+            command.Parameters.AddWithValue("$provider", provider);
+            Assert.Equal(1, await command.ExecuteNonQueryAsync(Ct));
+        }
     }
 
     [Fact]

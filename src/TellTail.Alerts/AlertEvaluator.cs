@@ -342,7 +342,6 @@ public sealed partial class AlertEvaluator(
         var message = Truncate(exception is TqlException ? $"Invalid query: {exception.Message}" : failures.Of(exception))!;
         if (rule.LastError != message)
         {
-            LogEvaluationFailed(exception, rule.Id);
             var entry = Entry(rule, null, now, AlertHistoryKind.Error, null, AlertDelivery.None, message);
             entry.ScopeKey = scope is null ? entry.ScopeKey : AlertScopes.KeyOf(scope);
             entries.Add(entry);
@@ -1350,9 +1349,6 @@ public sealed partial class AlertEvaluator(
 
     private static string? Truncate(string? text) =>
         text is { Length: > AlertRule.MaxErrorLength } ? text[..AlertRule.MaxErrorLength] : text;
-
-    [LoggerMessage(LogLevel.Warning, "Evaluating alert rule {RuleId} failed")]
-    private partial void LogEvaluationFailed(Exception exception, int ruleId);
 
     [LoggerMessage(LogLevel.Warning, "Alert rule {RuleId} has too many groups: at most {Cap} are evaluated (Alerts:MaxGroupsPerRule) and {Limit} kept")]
     private partial void LogCapped(int ruleId, int cap, int limit);

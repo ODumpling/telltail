@@ -80,7 +80,7 @@ Super-admins are accounts of the console, not of any tenant. No Admin of a tenan
 
 **Disabling** stops a tenant: its address answers `404`, agents' data is refused, its alerts and reports don't run. Its data stays, and enabling it brings everything back. Other nodes follow within `Tenants:RefreshInterval` (5 seconds); one that can't reach PostgreSQL stops serving tenants after a minute.
 
-**Deleting** removes a disabled tenant with all its data: folder, databases, users, keys. There is no undo, so it asks for the tenant's name. A removal that fails or is cut off is finished by deleting the tenant again. A folder or database that holds data but has lost its mark (`tenant.json`, the PostgreSQL database's comment, the ClickHouse table `telltail_tenant`) is never removed: check that it is the tenant's, remove it yourself, then delete the tenant. In scaled mode it is refused for a minute after the disable, while nodes may still be stopping it. What a tenant keeps elsewhere isn't removed: [backups](/operations/backup), [snapshots](/operations/snapshots) and segments in [object storage](/operations/tiered-storage).
+**Deleting** removes a disabled tenant with all its data: folder, databases, users, keys. There is no undo, so it asks for the tenant's name. A removal that fails or is cut off is finished by deleting the tenant again. A folder or database that holds data but has lost its mark (`tenant.json`, the PostgreSQL database's comment, the ClickHouse table `telltail_tenant`) is never removed: check that it is the tenant's, remove it yourself, then delete the tenant. In scaled mode it is refused for a minute after the disable, while nodes may still be stopping it, and a node that is down when a tenant is deleted keeps that tenant's folder, `<data>/tenants/<name>-<id>` (data not yet forwarded, caches): remove it by hand. What a tenant keeps elsewhere isn't removed: [backups](/operations/backup), [snapshots](/operations/snapshots) and segments in [object storage](/operations/tiered-storage).
 
 ## Settings
 
@@ -136,7 +136,7 @@ Works as with one tenant: see [Scaling](/operations/scaling). The PostgreSQL use
 
 A tenant stays where it was created:
 
-- After a change of `Storage:Provider` it doesn't start, and says so in the console. Change the setting back, or delete it.
+- After a change of `Storage:Provider` it doesn't start, and says so in the console. Change the setting back. From embedded to ClickHouse you can also delete it; the other way round deleting is refused, as its databases are out of the server's reach.
 - The registry is kept where metadata is, so after a change of `Metadata:Provider` the server has another one. From SQLite to PostgreSQL, it refuses to start while the old one, `<data>/tenants/registry.db`, lists tenants: change the setting back, or move that file away to go on without them. From PostgreSQL to SQLite it can't tell: the tenants and super-admins are gone from the console until you change it back. Their data stays.
 
 ## Backups
@@ -160,6 +160,7 @@ TellTail.Server tenants adopt acme --metadata-database acme_meta --events-databa
 - Both must keep their data the same way: an embedded install can't become a tenant on ClickHouse in one step. [Migrate](/operations/migration) it first.
 - Its users sign in again, at the new address, and its agents send there, with the keys they have.
 - Its settings (single sign-on, email, inputs, plugins) were its server's: set them again under `Tenants:Settings:<tenant>`.
+- If it is cut off (a crash, a kill), run the same command again after 5 minutes: it goes on where it stopped. Until then the console says **Being adopted**, and the tenant can't be deleted.
 - Refused, with its data left as it is (though its event store is opened to check it, which brings one written by an older version up to this one's format): an install that is running, is being migrated, has segments in object storage or tenants of its own, or a name that is taken.
 
 ## Monitoring

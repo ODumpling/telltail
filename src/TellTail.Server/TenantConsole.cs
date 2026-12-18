@@ -540,8 +540,8 @@ internal static class TenantConsole
     internal sealed record TenantList(IReadOnlyList<TenantDto> Tenants, int? Limit);
 
     /// <summary>
-    /// <see cref="State"/>: <c>provisioning</c>, <c>active</c>, <c>disabled</c> or <c>deleting</c>; <see cref="Status"/>, on
-    /// the node that answered: <c>stopped</c>, <c>starting</c>, <c>running</c> or <c>failed</c> (<see cref="Error"/> says why,
+    /// <see cref="State"/>: <c>provisioning</c>, <c>adopting</c>, <c>active</c>, <c>disabled</c> or <c>deleting</c>; <see cref="Status"/>,
+    /// on the node that answered: <c>stopped</c>, <c>starting</c>, <c>running</c> or <c>failed</c> (<see cref="Error"/> says why,
     /// <see cref="NextAttemptAt"/> when it is tried again). <see cref="Errors"/>: since the tenant last started there.
     /// <see cref="Overview"/> is null while it isn't running.
     /// </summary>

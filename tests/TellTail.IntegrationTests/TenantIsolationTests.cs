@@ -172,16 +172,29 @@ public abstract class TenantIsolationFixture : IAsyncLifetime
         home.Ids["signal"] = await Id("/api/signals", new { title = mark, filter = $"@Service = '{mark}'" });
         home.Ids["alert"] = await Id("/api/alerts", new
         {
-            title = mark, query = "select count(*) group by @Service", @operator = ">", threshold = 100000, window = "1h", interval = "1m", suppressFor = "0s", channelIds = new[] { int.Parse(channel, null) },
+            title = mark,
+            query = "select count(*) group by @Service",
+            @operator = ">",
+            threshold = 100000,
+            window = "1h",
+            interval = "1m",
+            suppressFor = "0s",
+            channelIds = new[] { int.Parse(channel, null) },
         });
         await Services(home).GetRequiredService<AlertRunner>().EvaluateAsync(int.Parse(home.Ids["alert"], null), DateTimeOffset.UtcNow.AddSeconds(1), Ct);
         home.Ids["anomaly"] = await Id("/api/alerts", new
         {
-            title = $"{mark} anomaly", query = "select count(*) group by @Service", window = "1h", interval = "1m", suppressFor = "5m", anomaly = new { sensitivity = 4, direction = "above", minHistory = "3d" },
+            title = $"{mark} anomaly",
+            query = "select count(*) group by @Service",
+            window = "1h",
+            interval = "1m",
+            suppressFor = "5m",
+            anomaly = new { sensitivity = 4, direction = "above", minHistory = "3d" },
         });
         home.Ids["dashboard"] = await Id("/api/dashboards", new
         {
-            title = mark, panels = new[] { new { title = mark, query = "select count(*) group by @Service", visualization = "table", width = 6, height = 2 } },
+            title = mark,
+            panels = new[] { new { title = mark, query = "select count(*) group by @Service", visualization = "table", width = 6, height = 2 } },
         });
         home.Ids["field"] = await Id("/api/computed-fields", new { name = "who", kind = "expression", expression = "@Service", description = mark });
         home.Ids["rollup"] = await Id("/api/rollups", new { name = mark, query = "select count(*) group by @Service", interval = "5m", retainDays = 400 });
@@ -190,11 +203,21 @@ public abstract class TenantIsolationFixture : IAsyncLifetime
         home.Ids["check"] = await Id("/api/http-checks", new { name = mark, url = $"http://localhost:9/{mark}", enabled = false });
         home.Ids["report"] = await Id("/api/reports", new
         {
-            title = mark, kind = "query", query = "select count(*) group by @Service", format = "csv", intervalMinutes = 60, timeRange = "24h", recipients = $"{mark}@example.com", enabled = true,
+            title = mark,
+            kind = "query",
+            query = "select count(*) group by @Service",
+            format = "csv",
+            intervalMinutes = 60,
+            timeRange = "24h",
+            recipients = $"{mark}@example.com",
+            enabled = true,
         });
         home.Ids["workspace"] = await Id("/api/workspaces", new
         {
-            title = mark, shared = true, signalIds = new[] { int.Parse(home.Ids["signal"], null) }, queries = new[] { new { title = mark, kind = "events", query = "@Level = 'Error'" } },
+            title = mark,
+            shared = true,
+            signalIds = new[] { int.Parse(home.Ids["signal"], null) },
+            queries = new[] { new { title = mark, kind = "events", query = "@Level = 'Error'" } },
         });
         await Post("/api/pins", new { eventId = home.Ids["event"], note = mark });
         (await admin.PostAsJsonAsync("/api/query-history", new { kind = "events", query = $"@Service = '{mark}'" }, Ct)).EnsureSuccessStatusCode();
@@ -466,8 +489,10 @@ public abstract class TenantIsolationTests(TenantIsolationFixture fixture)
                 await Assert.ThrowsAnyAsync<Exception>(() => Connect(home, ("Authorization", $"Bearer {other.AccessToken}")));
 
                 // A user of the other, with the right password, isn't one here.
-                var login = await home.Anonymous.PostAsJsonAsync("/api/auth/login", new { userName = other.Marker, password = TellTailFactory.AdminPassword }, Ct);
-                Assert.Equal(HttpStatusCode.Unauthorized, login.StatusCode);
+                // In capitals (names are the same in any case): this tenant's audit log keeps what was typed, and other tests look for the marker in it.
+                var account = new { userName = other.Marker.ToUpperInvariant(), password = TellTailFactory.AdminPassword };
+                Assert.Equal(HttpStatusCode.OK, (await other.Anonymous.PostAsJsonAsync("/api/auth/login", account, Ct)).StatusCode);
+                Assert.Equal(HttpStatusCode.Unauthorized, (await home.Anonymous.PostAsJsonAsync("/api/auth/login", account, Ct)).StatusCode);
                 Assert.Equal(before, await Tenancy.MessagesAsync(home.Admin));
             }
 

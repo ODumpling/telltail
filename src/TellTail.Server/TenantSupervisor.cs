@@ -196,10 +196,16 @@ internal sealed partial class TenantSupervisor(
             var tenants = await registry.ListAsync(cancellationToken);
             Interlocked.Exchange(ref _readAt, time.GetTimestamp());
             var routes = new Dictionary<string, Slot>(StringComparer.Ordinal);
-            foreach (var tenant in tenants.Where(t => t.State == TenantState.Active))
+            foreach (var tenant in tenants)
             {
+                // Those that don't run too: what this node holds of one goes when it is deleted on another.
                 var slot = _slots.GetOrAdd(tenant.Id, _ => new Slot(tenant));
                 slot.Tenant = tenant;
+                if (tenant.State != TenantState.Active)
+                {
+                    continue;
+                }
+
                 slot.Wanted = true;
                 routes[tenant.Slug] = slot;
                 if (slot.App is null && !slot.Busy && (slot.NextAttemptAt is not { } at || at <= time.GetUtcNow()))
@@ -430,6 +436,7 @@ internal sealed partial class TenantSupervisor(
         string slug, string name, string? userName, string? password, AuditActor actor, CancellationToken cancellationToken)
     {
         Tenant? tenant;
+        Slot slot;
         await _deciding.WaitAsync(cancellationToken);
         try
         {
@@ -441,20 +448,20 @@ internal sealed partial class TenantSupervisor(
             }
 
             tenant = await registry.AddAsync(slug, name, cancellationToken);
+            if (tenant is null)
+            {
+                return (null, new(StatusCodes.Status409Conflict, $"There is a tenant {slug} already"), null);
+            }
+
+            // From here on the end of the request doesn't stop it: it finishes, or is undone.
+            slot = new Slot(tenant) { Creating = true, Wanted = true };
+            _slots[tenant.Id] = slot;
         }
         finally
         {
             _deciding.Release();
         }
 
-        if (tenant is null)
-        {
-            return (null, new(StatusCodes.Status409Conflict, $"There is a tenant {slug} already"), null);
-        }
-
-        // From here on the end of the request doesn't stop it: it finishes, or is undone.
-        var slot = new Slot(tenant) { Creating = true, Wanted = true };
-        _slots[tenant.Id] = slot;
         var stores = storage.Of(tenant);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
         timeout.CancelAfter(CreateTimeout);
@@ -645,6 +652,19 @@ internal sealed partial class TenantSupervisor(
             return new(StatusCodes.Status409Conflict, $"The tenant {tenant.Slug} is being created");
         }
 
+        if (tenant.State == TenantState.Adopting
+            && (tenant.StateChangedAt + CreateTimeout > time.GetUtcNow() || await storage.AnyExistsAsync(storage.Of(tenant), cancellationToken)))
+        {
+            return new(
+                StatusCodes.Status409Conflict, $"The tenant {tenant.Slug} is being adopted",
+                "If that was cut off, run the same tenants adopt command again to finish it: what it moved may be the only copy.");
+        }
+
+        if (storage.OutOfReach(tenant) is { } outOfReach)
+        {
+            return new(StatusCodes.Status409Conflict, $"The data of {tenant.Slug} can't be removed now", outOfReach);
+        }
+
         // Other nodes stop a tenant within a minute of its disable (or of losing the registry), and may be making one.
         var wait = !_cluster ? TimeSpan.Zero : tenant.State switch
         {
@@ -664,7 +684,7 @@ internal sealed partial class TenantSupervisor(
         try
         {
             if (await registry.SetStateAsync(
-                tenant.Id, [TenantState.Disabled, TenantState.Provisioning, TenantState.Deleting], TenantState.Deleting, cancellationToken) is null)
+                tenant.Id, [TenantState.Disabled, TenantState.Provisioning, TenantState.Adopting, TenantState.Deleting], TenantState.Deleting, cancellationToken) is null)
             {
                 return new(StatusCodes.Status409Conflict, $"Disable the tenant {tenant.Slug} first", "Only a disabled tenant can be deleted.");
             }
@@ -821,7 +841,7 @@ internal sealed partial class TenantSupervisor(
             set => _overview = value;
         }
 
-        public TenantStatus Status { get; set; } = TenantStatus.Starting;
+        public TenantStatus Status { get; set; } = tenant.State == TenantState.Active ? TenantStatus.Starting : TenantStatus.Stopped;
 
         public string? Error { get; set; }
 

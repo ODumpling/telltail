@@ -136,14 +136,40 @@ public static class TenantCommand
             return false;
         }
 
+        // One that was cut off (a crash) is taken up where it stopped. Until then its entry can't be deleted.
+        var tenant = await registry.FindAsync(command.Name, cancellationToken);
+        if (tenant?.State == TenantState.Adopting)
+        {
+            if (tenant.StateChangedAt + TenantSupervisor.CreateTimeout is var until && until > TimeProvider.System.GetUtcNow())
+            {
+                await error.WriteLineAsync($"{tenant.Slug} is being adopted. If that was cut off, run this again after {until.ToLocalTime():t}.");
+                return false;
+            }
+
+            if (!await storage.AnyExistsAsync(storage.Of(tenant), cancellationToken))
+            {
+                // Nothing was moved yet.
+                await registry.RemoveAsync(tenant.Id, cancellationToken);
+                tenant = null;
+            }
+        }
+        else if (tenant is not null)
+        {
+            await error.WriteLineAsync($"There is a tenant {command.Name} already.");
+            return false;
+        }
+
+        var resumed = tenant is not null;
         var folder = command.Data is null ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(command.Data));
-        if (folder is not null && Refuse(folder, storage) is { } refused)
+        var moved = resumed && Directory.Exists(storage.Of(tenant!).DataPath);
+        if (folder is not null && !moved && Refuse(folder, storage) is { } refused)
         {
             await error.WriteLineAsync(refused);
             return false;
         }
 
-        if (await registry.AddAsync(command.Name, command.DisplayName ?? command.Name, cancellationToken) is not { } tenant)
+        tenant ??= await registry.AddAsync(command.Name, command.DisplayName ?? command.Name, cancellationToken, TenantState.Adopting);
+        if (tenant is null)
         {
             await error.WriteLineAsync($"There is a tenant {command.Name} already.");
             return false;
@@ -164,7 +190,7 @@ public static class TenantCommand
                 undo.Push(($"the ClickHouse database {tenant.DatabaseName} (was {events})", await storage.AdoptClickHouseAsync(events, tenant, CancellationToken.None)));
             }
 
-            if (folder is not null)
+            if (folder is not null && !moved)
             {
                 Directory.Move(folder, stores.DataPath);
                 undo.Push(($"the folder {stores.DataPath} (was {folder})", () =>
@@ -172,16 +198,18 @@ public static class TenantCommand
                     File.Delete(Path.Combine(stores.DataPath, TenantStorage.OwnerFileName));
                     Directory.Move(stores.DataPath, folder);
                     return Task.CompletedTask;
-                }));
+                }
+                ));
             }
-            else
+            else if (!moved)
             {
                 Directory.CreateDirectory(stores.DataPath);
                 undo.Push(($"the folder {stores.DataPath}", () =>
                 {
                     Directory.Delete(stores.DataPath, recursive: true);
                     return Task.CompletedTask;
-                }));
+                }
+                ));
             }
 
             TenantStorage.WriteOwner(stores);
@@ -195,14 +223,15 @@ public static class TenantCommand
                 {
                     Directory.Move(keys + OldKeysSuffix, keys);
                     return Task.CompletedTask;
-                }));
+                }
+                ));
             }
 
             await storage.CheckAsync(stores, CancellationToken.None);
             await AuditAsync(registry, TenantAuditActions.TenantAdopt, TenantConsole.TargetOf(tenant), Sources(command, folder), CancellationToken.None);
-            if (await registry.SetStateAsync(tenant.Id, [TenantState.Provisioning], TenantState.Active, CancellationToken.None) is null)
+            if (await registry.SetStateAsync(tenant.Id, [TenantState.Adopting], TenantState.Active, CancellationToken.None) is null)
             {
-                throw new TenantStorageException("The tenant was deleted meanwhile.");
+                throw new TenantStorageException("The entry of the tenant was changed meanwhile.");
             }
         }
         catch (Exception e)
@@ -220,8 +249,16 @@ public static class TenantCommand
                 }
             }
 
-            // Whatever happened to its stores: an entry left behind could be deleted, and they with it.
-            await registry.RemoveAsync(tenant.Id, CancellationToken.None);
+            if (resumed)
+            {
+                // What the run before moved is still there.
+                await error.WriteLineAsync("Solve that, then run the same command again to finish.");
+            }
+            else
+            {
+                await registry.RemoveAsync(tenant.Id, CancellationToken.None);
+            }
+
             return false;
         }
 

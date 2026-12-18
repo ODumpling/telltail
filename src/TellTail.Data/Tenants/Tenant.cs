@@ -17,6 +17,12 @@ public enum TenantState
 
     /// <summary>Its data is being removed; a removal that failed is finished by deleting it again.</summary>
     Deleting,
+
+    /// <summary>
+    /// Another install's data is being moved in. Once any is, it can't be deleted: an adoption that was cut off is finished by
+    /// running it again, and what was moved by then may be the only copy.
+    /// </summary>
+    Adopting,
 }
 
 /// <summary>

@@ -5,6 +5,7 @@ using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
@@ -35,6 +36,7 @@ public sealed partial class AnomalyBaselines(
     MetadataRestoreGate restores,
     IOptions<AlertOptions> options,
     IOptions<QueryLimitOptions> limits,
+    FailureText failures,
     ILogger<AnomalyBaselines> logger)
 {
     /// <summary>
@@ -240,7 +242,7 @@ public sealed partial class AnomalyBaselines(
                     ? $"Learning took longer than Alerts:Anomaly:RefreshTimeout ({AlertDuration.Format(timeout)}): " + (kept
                         ? "the baselines learned before are kept."
                         : "it has no baselines for the rule as it is now yet (never learned, or not since it changed), so its series aren't judged until a refresh finishes.")
-                : ex.Message);
+                : failures.Of(ex));
             LogRefreshFailed(ex, ruleId);
         }
 

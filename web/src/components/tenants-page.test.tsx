@@ -143,6 +143,7 @@ describe('Super-admins’ console: tenants', () => {
             overview: null,
           }),
           tenant({ slug: 'dust', name: 'Dust', url: 'https://dust.logs.example.com/', state: 'deleting', status: 'stopped', overview: null }),
+          tenant({ slug: 'echo', name: 'Echo', url: 'https://echo.logs.example.com/', state: 'adopting', status: 'stopped', overview: null }),
         ),
     })
     renderApp('/tenants')
@@ -179,6 +180,10 @@ describe('Super-admins’ console: tenants', () => {
     const dust = await rowOf('Dust')
     expect(dust).toHaveTextContent('Being deleted')
     expect(actions(dust)).toEqual(['Delete'])
+
+    const echo = await rowOf('Echo')
+    expect(echo).toHaveTextContent('Being adopted')
+    expect(echo).toHaveTextContent('run the same tenants adopt command on the server again')
   })
 
   it('adds a tenant with its first Admin, and shows what is wrong with it', async () => {

@@ -5,6 +5,9 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using TellTail.Core.Access;
+using TellTail.Core.Events;
+using TellTail.Data.Tenants;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -146,17 +149,76 @@ public sealed class TenantCommandTests : IDisposable
         var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
         Assert.True(exitCode == 0, output);
         Assert.Empty(Directory.GetDirectories(Assert.Single(Directory.GetDirectories(Path.Combine(Data, "tenants"))), "keys*"));
+    }
 
-        async Task RegistryAsync(string sql)
-        {
-            await using var registry = new SqliteConnection($"Data Source={Path.Combine(Data, "tenants", "registry.db")};Pooling=False");
-            await registry.OpenAsync(Ct);
-            await using var command = registry.CreateCommand();
+    private async Task RegistryAsync(string sql)
+    {
+        await using var registry = new SqliteConnection($"Data Source={Path.Combine(Data, "tenants", "registry.db")};Pooling=False");
+        await registry.OpenAsync(Ct);
+        await using var command = registry.CreateCommand();
 #pragma warning disable CA2100 // the test's own text
-            command.CommandText = sql;
+        command.CommandText = sql;
 #pragma warning restore CA2100
-            await command.ExecuteNonQueryAsync(Ct);
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
+    [Theory]
+    [InlineData("before anything was moved")]
+    [InlineData("after its folder was")]
+    [InlineData("at the end")]
+    public async Task An_adoption_that_was_cut_off_is_finished_by_running_it_again_not_deleted(string when)
+    {
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(install.CreateClient(), null, "kept"));
         }
+
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        var root = await server.SuperAdminAsync();
+        var tenant = (await server.Services.GetRequiredService<TenantRegistry>().AddAsync("acme", "Acme", Ct, TenantState.Adopting))!;
+        var stores = server.Services.GetRequiredService<TenantStorage>().Of(tenant);
+        if (when != "before anything was moved")
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Move(Other, stores.DataPath);
+        }
+
+        if (when == "at the end")
+        {
+            TenantStorage.WriteOwner(stores);
+            Directory.Move(Path.Combine(stores.DataPath, "keys"), Path.Combine(stores.DataPath, "keys.before-adoption"));
+        }
+
+        // It may still be going on.
+        var (early, why) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(early == 1 && why.Contains("is being adopted", StringComparison.Ordinal), why);
+        await RegistryAsync($"UPDATE Tenants SET StateChangedAt = StateChangedAt - {TenantSupervisor.CreateTimeout.Ticks}");
+
+        Assert.Equal("adopting", (await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("state").GetString());
+        if (when != "before anything was moved")
+        {
+            var refused = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("run the same tenants adopt command again", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        }
+
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(exitCode == 0, output);
+        await Tenancy.EventuallyAsync(async () => (await server.Tenant("acme").GetAsync("/api/version", Ct)).IsSuccessStatusCode, "the adopted tenant");
+        var kept = await server.TenantServices("acme").GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Limit = 10 }, Ct);
+        Assert.Equal("kept", Assert.Single(kept).Message);
+        Assert.False(Directory.Exists(Path.Combine(stores.DataPath, "keys.before-adoption")));
+    }
+
+    [Fact]
+    public async Task An_adoption_that_moved_nothing_can_be_given_up()
+    {
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        var root = await server.SuperAdminAsync();
+        await server.Services.GetRequiredService<TenantRegistry>().AddAsync("acme", "Acme", Ct, TenantState.Adopting);
+        Assert.Equal(HttpStatusCode.Conflict, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
+        await RegistryAsync($"UPDATE Tenants SET StateChangedAt = StateChangedAt - {TenantSupervisor.CreateTimeout.Ticks}");
+        Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
     }
 
     [Fact]

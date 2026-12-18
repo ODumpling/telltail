@@ -119,8 +119,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         return await db.Tenants.AsNoTracking().SingleOrDefaultAsync(t => t.Slug == slug, cancellationToken);
     }
 
-    /// <summary>A new entry in state <see cref="TenantState.Provisioning"/>, or null when the slug is taken (in any state).</summary>
-    public async Task<Tenant?> AddAsync(string slug, string name, CancellationToken cancellationToken)
+    /// <summary>A new entry, or null when the slug is taken (in any state).</summary>
+    public async Task<Tenant?> AddAsync(string slug, string name, CancellationToken cancellationToken, TenantState state = TenantState.Provisioning)
     {
         var id = Guid.NewGuid();
         var now = time.GetUtcNow();
@@ -129,7 +129,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             Id = id,
             Slug = slug,
             Name = name,
-            State = TenantState.Provisioning,
+            State = state,
             StorageName = Tenant.StorageNameOf(slug, id),
             StorageProvider = storage.StorageProvider,
             MetadataProvider = storage.MetadataProvider,

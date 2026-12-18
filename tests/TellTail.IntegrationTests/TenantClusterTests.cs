@@ -37,8 +37,10 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
     {
         var settings = Settings();
         var clock = new MovableClock();
+        var dataOfB = Directory.CreateTempSubdirectory("telltail-node-b-").FullName;
         await using var a = Node(settings, clock);
-        await using var b = Node(settings);
+        await using var firstB = TellTailFactory.WithDataPath(dataOfB, settings);
+        var b = firstB;
         var root = await a.SuperAdminAsync();
         await b.ConsoleAsync();
 
@@ -95,6 +97,12 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         var tenant = (await a.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!;
         var folders = new[] { a, b }.Select(node => Path.Combine(node.DataPath, "tenants", tenant.StorageName)).ToList();
         Assert.All(folders, folder => Assert.True(Directory.Exists(folder)));
+
+        // One that starts while a tenant is disabled knows it too.
+        await firstB.DisposeAsync();
+        await using var secondB = TellTailFactory.WithDataPath(dataOfB, settings);
+        await secondB.ConsoleAsync();
+        await Served(secondB, "globex", HttpStatusCode.OK);
         Assert.Equal(1, await DatabasesAsync(settings, tenant.DatabaseName));
         clock.Advance(TenantSupervisor.StaleAfter);
         var deleted = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
@@ -103,6 +111,8 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
 
         // The node that didn't delete it forgets its queues.
         await Tenancy.EventuallyAsync(() => Task.FromResult(!folders.Any(Directory.Exists)), "both nodes' folders of the tenant to go");
+        await secondB.DisposeAsync();
+        Directory.Delete(dataOfB, recursive: true);
     }
 
     [Fact]
@@ -204,6 +214,12 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
 
         await using var server = Node(settings);
         var root = await server.SuperAdminAsync();
+
+        // An earlier try was cut off once it had renamed the first one.
+        var begun = (await server.Services.GetRequiredService<TenantRegistry>().AddAsync("acme", "Acme", Ct, TenantState.Adopting))!;
+        await ExecuteAsync(settings, $"ALTER DATABASE \"{metadata}\" RENAME TO {begun.DatabaseName}");
+        Assert.Contains("is being adopted", (await AdoptAsync("--metadata-database", metadata, "--events-database", events)).Output, StringComparison.Ordinal);
+        await ExecuteAsync(settings, $"""UPDATE {PostgresTenantRegistryDbContext.Schema}."Tenants" SET "StateChangedAt" = "StateChangedAt" - interval '1 hour'""");
         var (exitCode, output) = await AdoptAsync("--metadata-database", metadata, "--events-database", events);
         Assert.True(exitCode == 0, output);
         await Served(server, "acme", HttpStatusCode.OK);

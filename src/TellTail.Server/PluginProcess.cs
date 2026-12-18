@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using TellTail.Core;
 using TellTail.Plugins;
 
 namespace TellTail.Server;
@@ -23,7 +24,8 @@ internal sealed record PluginStart(
     JsonObject Settings,
     PluginOptions Options,
     Func<JsonElement, CancellationToken, Task<JsonNode>> OnEvents,
-    PluginLog Log);
+    PluginLog Log,
+    FailureText Failures);
 
 /// <summary>
 /// One running plugin process and its <see cref="PluginConnection"/>: started with a scrubbed environment (no
@@ -147,7 +149,7 @@ internal sealed class PluginProcess : IAsyncDisposable
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            throw new PluginStartException($"Couldn't start {Path.GetFileName(start.Plugin.CommandPath)}: {ex.Message}");
+            throw new PluginStartException($"Couldn't start {Path.GetFileName(start.Plugin.CommandPath)}: {start.Failures.Of(ex)}");
         }
 
         var plugin = new PluginProcess(process, PluginProcessTree.Track(process, ownSession), start);
@@ -200,7 +202,7 @@ internal sealed class PluginProcess : IAsyncDisposable
                 PluginRpcException rpc => new PluginStartException($"initialize failed: {Truncate(rpc.Message, 500)}"),
                 PluginConnectionClosedException => new PluginStartException($"{exited} while starting."),
                 OperationCanceledException => ex,
-                _ => new PluginStartException($"Starting failed: {ex.Message}"),
+                _ => new PluginStartException($"Starting failed: {start.Failures.Of(ex)}"),
             };
         }
     }

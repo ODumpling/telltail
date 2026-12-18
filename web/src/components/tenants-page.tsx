@@ -305,10 +305,19 @@ function DeleteForm({ tenant, errors, pending, onSubmit, onCancel }: FormProps &
 function statusOf({ state, status }: Tenant): { label: string; variant: 'secondary' | 'outline' | 'destructive' } {
   if (status === 'failed') return { label: 'Failed', variant: 'destructive' }
   if (state === 'provisioning') return { label: 'Being created', variant: 'outline' }
+  if (state === 'adopting') return { label: 'Being adopted', variant: 'outline' }
   if (state === 'deleting') return { label: 'Being deleted', variant: 'outline' }
   if (state === 'disabled') return { label: 'Disabled', variant: 'outline' }
   if (status === 'running') return { label: 'Running', variant: 'secondary' }
   return { label: status === 'starting' ? 'Starting' : 'Stopped', variant: 'outline' }
+}
+
+/** What to do about a tenant whose creation, adoption or removal didn’t finish. */
+function leftOver(state: Tenant['state']): string | null {
+  if (state === 'provisioning') return 'its creation was cut off: delete it'
+  if (state === 'adopting') return 'its adoption was cut off: run the same tenants adopt command on the server again'
+  if (state === 'deleting') return 'delete it again'
+  return null
 }
 
 function TenantRow({
@@ -329,7 +338,7 @@ function TenantRow({
   const { overview } = tenant
   const status = statusOf(tenant)
   const waiting = busy || change.isPending
-  const left = tenant.state === 'provisioning' || tenant.state === 'deleting'
+  const left = leftOver(tenant.state)
   const number = 'text-right tabular-nums'
 
   return (
@@ -352,7 +361,7 @@ function TenantRow({
         {tenant.nextAttemptAt && <p className="mt-1 text-xs">Tried again at {formatDateTime(tenant.nextAttemptAt)}.</p>}
         {left && !busy && (
           <p className="mt-1 text-xs">
-            If it stays like this, {tenant.state === 'provisioning' ? 'its creation was cut off: delete it' : 'delete it again'}.
+            If it stays like this, {left}.
           </p>
         )}
       </TableCell>

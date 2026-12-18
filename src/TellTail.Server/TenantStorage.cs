@@ -40,6 +40,8 @@ internal sealed class TenantStorage
     /// <summary>The table in a tenant's ClickHouse database that holds its id.</summary>
     public const string OwnerTable = "telltail_tenant";
 
+    private const string PostgresProvider = "Postgres";
+
     private const string CommentPrefix = "TellTail tenant ";
 
     /// <summary>Most connections a tenant's pool opens to Postgres: each tenant has a pool, and the server's limit is shared.</summary>
@@ -67,7 +69,7 @@ internal sealed class TenantStorage
 
         var metadata = configuration.GetSection(MetadataOptions.SectionName).Get<MetadataOptions>() ?? new();
         _postgres = metadata.IsPostgres ? metadata.ConnectionString : null;
-        MetadataProvider = metadata.IsPostgres ? "Postgres" : "Sqlite";
+        MetadataProvider = metadata.IsPostgres ? PostgresProvider : "Sqlite";
     }
 
     /// <summary>The process's data folder.</summary>
@@ -135,7 +137,8 @@ internal sealed class TenantStorage
         {
             throw new TenantStorageException(
                 $"This tenant was created with its events in {tenant.StorageProvider} and its metadata in {tenant.MetadataProvider}, and the server is now configured for "
-                + $"{StorageProvider} and {MetadataProvider}. Moving a tenant's data between them isn't supported: change the settings back, or delete the tenant.");
+                + $"{StorageProvider} and {MetadataProvider}. Moving a tenant's data between them isn't supported: change the settings back"
+                + (OutOfReach(tenant) is null ? ", or delete the tenant." : " (to delete the tenant too)."));
         }
 
         if (!stores.KeptInFolder && !File.Exists(Path.Combine(stores.DataPath, OwnerFileName)))
@@ -156,6 +159,26 @@ internal sealed class TenantStorage
         }
     }
 
+    /// <summary>Why the tenant's data can't be removed with the settings the server has now, or null.</summary>
+    public string? OutOfReach(Tenant tenant)
+    {
+        var (setting, what) = (tenant.StorageProvider == StorageOptions.ClickHouseProvider && _clickHouse is null, tenant.MetadataProvider == PostgresProvider && _postgres is null) switch
+        {
+            (true, _) => ("Storage:Provider", "ClickHouse"),
+            (_, true) => ("Metadata:Provider", "Postgres"),
+            _ => (null, null),
+        };
+        return setting is null
+            ? null
+            : $"Data of it is in the {what} database {tenant.DatabaseName}, and the server isn't set to use {what} any more. Set {setting} (and its connection string) back, then delete the tenant.";
+    }
+
+    /// <summary>Whether any store of the tenant's name is there.</summary>
+    public async Task<bool> AnyExistsAsync(TenantStores stores, CancellationToken cancellationToken) =>
+        Directory.Exists(stores.DataPath)
+        || (stores.Postgres is not null && (await OwnerOfPostgresAsync(stores.Tenant.DatabaseName, cancellationToken)).Exists)
+        || (stores.ClickHouse is not null && (await OwnerOfClickHouseAsync(stores.Tenant.DatabaseName, cancellationToken)).Exists);
+
     /// <summary>
     /// Removes the stores that are there, databases first, after checking that each is this tenant's. Nothing may have them
     /// open in this process. Cut off at any point, it can be done again.
@@ -163,6 +186,11 @@ internal sealed class TenantStorage
     public async Task DropAsync(TenantStores stores, CancellationToken cancellationToken)
     {
         var tenant = stores.Tenant;
+        if (OutOfReach(tenant) is { } outOfReach)
+        {
+            throw new TenantStorageException(outOfReach);
+        }
+
         if (stores.ClickHouse is not null && await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken) is { Exists: true } events)
         {
             using var client = ClickHouseServer();
@@ -245,10 +273,17 @@ internal sealed class TenantStorage
         }
     }
 
-    // Moving an existing install's stores in (TenantCommand): they are renamed, then marked. Each returns what undoes it.
+    // Moving an existing install's stores in (TenantCommand): they are renamed, then marked. Each returns what undoes it. One
+    // renamed already, by an adoption that was cut off, is only marked, and stays.
 
     public async Task<Func<Task>> AdoptPostgresAsync(string database, Tenant tenant, CancellationToken cancellationToken)
     {
+        if ((await OwnerOfPostgresAsync(tenant.DatabaseName, cancellationToken)).Exists)
+        {
+            await MarkPostgresAsync(tenant, cancellationToken);
+            return () => Task.CompletedTask;
+        }
+
         if (new NpgsqlConnectionStringBuilder(_postgres).Database == database)
         {
             throw new TenantStorageException($"The Postgres database {database} is this server's own (the default tenant's).");
@@ -269,7 +304,7 @@ internal sealed class TenantStorage
         await ExecutePostgresAsync($"ALTER DATABASE {QuotePostgres(database)} RENAME TO {tenant.DatabaseName}", cancellationToken);
         try
         {
-            await ExecutePostgresAsync($"COMMENT ON DATABASE {tenant.DatabaseName} IS '{CommentPrefix}{Id(tenant)}'", cancellationToken);
+            await MarkPostgresAsync(tenant, cancellationToken);
         }
         catch
         {
@@ -303,6 +338,17 @@ internal sealed class TenantStorage
 
     public async Task<Func<Task>> AdoptClickHouseAsync(string database, Tenant tenant, CancellationToken cancellationToken)
     {
+        using var client = ClickHouseServer();
+        if (await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken) is { Exists: true } moved)
+        {
+            if (moved.Owner is null)
+            {
+                await MarkClickHouseAsync(client, tenant, cancellationToken);
+            }
+
+            return () => Task.CompletedTask;
+        }
+
         if (new ClickHouseClientSettings(_clickHouse!).Database == database)
         {
             throw new TenantStorageException($"The ClickHouse database {database} is this server's own (the default tenant's).");
@@ -314,7 +360,6 @@ internal sealed class TenantStorage
             throw new TenantStorageException(exists ? $"The ClickHouse database {database} is a tenant's already." : $"There is no ClickHouse database {database}.");
         }
 
-        using var client = ClickHouseServer();
         await client.ExecuteNonQueryAsync($"RENAME DATABASE {QuoteClickHouse(database)} TO {tenant.DatabaseName}", null, null, cancellationToken);
         try
         {
@@ -420,7 +465,7 @@ internal sealed class TenantStorage
         await ExecutePostgresAsync($"CREATE DATABASE {tenant.DatabaseName}", cancellationToken);
         try
         {
-            await ExecutePostgresAsync($"COMMENT ON DATABASE {tenant.DatabaseName} IS '{CommentPrefix}{Id(tenant)}'", cancellationToken);
+            await MarkPostgresAsync(tenant, cancellationToken);
         }
         catch
         {
@@ -428,6 +473,9 @@ internal sealed class TenantStorage
             throw;
         }
     }
+
+    private Task MarkPostgresAsync(Tenant tenant, CancellationToken cancellationToken) =>
+        ExecutePostgresAsync($"COMMENT ON DATABASE {tenant.DatabaseName} IS '{CommentPrefix}{Id(tenant)}'", cancellationToken);
 
     private async Task CreateClickHouseAsync(Tenant tenant, CancellationToken cancellationToken)
     {
@@ -446,7 +494,7 @@ internal sealed class TenantStorage
 
     private static async Task MarkClickHouseAsync(ClickHouseClient client, Tenant tenant, CancellationToken cancellationToken)
     {
-        await client.ExecuteNonQueryAsync($"CREATE TABLE {tenant.DatabaseName}.{OwnerTable} (id String) ENGINE = MergeTree ORDER BY id", null, null, cancellationToken);
+        await client.ExecuteNonQueryAsync($"CREATE TABLE IF NOT EXISTS {tenant.DatabaseName}.{OwnerTable} (id String) ENGINE = MergeTree ORDER BY id", null, null, cancellationToken);
         await client.ExecuteNonQueryAsync($"INSERT INTO {tenant.DatabaseName}.{OwnerTable} (id) VALUES ('{Id(tenant)}')", null, null, cancellationToken);
     }
 
