@@ -1,5 +1,7 @@
+using System.Data.Common;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts;
 using TellTail.Alerts.Email;
@@ -450,6 +452,36 @@ public sealed class ReportService(
     public static async Task<IReadOnlyList<string>> TitlesAsync(
         MetadataDbContext db, System.Linq.Expressions.Expression<Func<Report, bool>> where, CancellationToken cancellationToken) =>
         [.. (await db.Reports.Where(where).Select(r => r.Title).ToListAsync(cancellationToken)).Order(StringComparer.CurrentCultureIgnoreCase)];
+
+    /// <summary>
+    /// Deletes something reports can use (<paramref name="uses"/>) with <paramref name="delete"/>, or returns the 409
+    /// naming those that do: also one saved since they were looked for, whose foreign key then refuses the delete
+    /// (<paramref name="transaction"/> is then rolled back).
+    /// </summary>
+    public static async Task<(T? Result, IResult? InUse)> DeleteUnusedAsync<T>(
+        MetadataDbContext db, IDbContextTransaction transaction, string what, System.Linq.Expressions.Expression<Func<Report, bool>> uses, Func<Task<T>> delete,
+        CancellationToken cancellationToken)
+    {
+        if (await TitlesAsync(db, uses, cancellationToken) is { Count: > 0 } reports)
+        {
+            return (default, InUse(what, reports));
+        }
+
+        try
+        {
+            return (await delete(), null);
+        }
+        catch (Exception ex) when (ex is DbUpdateException or DbException)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            if (await TitlesAsync(db, uses, cancellationToken) is { Count: > 0 } since)
+            {
+                return (default, InUse(what, since));
+            }
+
+            throw;
+        }
+    }
 
     /// <summary>The 409 for deleting something reports still use.</summary>
     public static IResult InUse(string what, IReadOnlyList<string> reports) => TypedResults.Problem(

@@ -650,7 +650,7 @@ public static class DashboardRenderer
 
         var rough = (max - min) / count;
         var power = Math.Pow(10, Math.Floor(Math.Log10(rough)));
-        var step = new[] { 1, 2, 2.5, 5, 10 }.Select(s => s * power).First(s => s >= rough);
+        var step = new[] { 1, 2, 2.5, 5 }.Select(s => s * power).FirstOrDefault(s => s >= rough, 10 * power);
         return (Math.Floor(min / step) * step, Math.Ceiling(max / step) * step, step);
     }
 
@@ -844,6 +844,13 @@ public static class DashboardRenderer
 
     private static void DrawBars(SKCanvas canvas, SKRect body, CategoryData data, PanelOptions? options)
     {
+        if (data.Items.Count == 0)
+        {
+            // Groups, none with a number (an average of a property that is never one).
+            Text(canvas, "No data in this time range.", body.MidX, body.MidY, 12, Muted, align: SKTextAlign.Center);
+            return;
+        }
+
         var baseColor = Color(options?.Colors.FirstOrDefault(), Palette[0]);
         SKColor ColorOf(Category c) => c.Other ? Muted : ThresholdFor(c.Value, options?.Thresholds) is { } t ? Color(t.Color, baseColor) : baseColor;
         var max = Math.Max(0, data.Items.Max(c => c.Value));

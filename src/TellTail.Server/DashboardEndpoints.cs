@@ -77,12 +77,19 @@ public static class DashboardEndpoints
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var dashboard = await dashboards.GetAsync(id, cancellationToken);
-        if (dashboard is not null && await ReportService.TitlesAsync(db, r => r.DashboardId == id, cancellationToken) is { Count: > 0 } reports)
+        if (dashboard is null)
         {
-            return ReportService.InUse("dashboard", reports);
+            return TypedResults.NotFound();
         }
 
-        if (dashboard is null || !await dashboards.DeleteAsync(id, cancellationToken))
+        var (deleted, inUse) = await ReportService.DeleteUnusedAsync(
+            db, transaction, "dashboard", r => r.DashboardId == id, () => dashboards.DeleteAsync(id, cancellationToken), cancellationToken);
+        if (inUse is not null)
+        {
+            return inUse;
+        }
+
+        if (!deleted)
         {
             return TypedResults.NotFound();
         }

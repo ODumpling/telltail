@@ -163,6 +163,18 @@ describe('Reports', () => {
     expect(within(other).getByRole('link', { name: 'Open what Hourly errors sends' })).toHaveAttribute('href', expect.stringContaining('/events?'))
   })
 
+  it('opens a metric query’s report on Metrics', async () => {
+    const query = 'metric rate(http.server.requests) group by time(1m)'
+    stub({ reports: [{ ...errorsCsv, query, signals: [] }] })
+
+    renderApp('/reports')
+
+    const link = await screen.findByRole('link', { name: 'Open what Hourly errors sends' })
+    const url = new URL(link.getAttribute('href')!, 'http://localhost')
+    expect(url.pathname).toBe('/metrics')
+    expect(url.searchParams.get('query')).toBe(query)
+  })
+
   it('shows Viewers the reports without the controls to change or send them', async () => {
     stub({ auth: () => signedInAs('Viewer'), reports: [{ ...daily, recipients: null, lastError: null }] })
 

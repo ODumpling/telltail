@@ -285,6 +285,42 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     }
 
     [Fact]
+    public async Task What_a_report_picks_up_as_it_is_deleted_stays_on_postgres()
+    {
+        var race = new RaceOnDelete();
+        var settings = new Dictionary<string, string>(PostgresSettings(NewDatabase()))
+        {
+            ["Alerts:Enabled"] = "false",
+            ["Reports:Enabled"] = "false",
+            ["Alerts:Email:Host"] = "127.0.0.1",
+            ["Alerts:Email:From"] = "alerts@example.com",
+        };
+        await using var server = TellTailFactory.WithDataPath(
+            _dataPath, settings, services: services => services.ConfigureDbContext<PostgresMetadataDbContext>(o => o.AddInterceptors(race)));
+        var admin = server.CreateAuthenticatedClient();
+        var dashboard = await CreateDashboard(admin, "Ops");
+        var signal = (await (await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct))
+            .GetProperty("id").GetInt32();
+        var channel = await AlertTests.CreateChannel(admin, "Ops mail", "email", recipients: "team@example.com");
+        async Task SaveAsync(object report) => Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/reports", report, Ct)).StatusCode);
+
+        foreach (var (what, table, path, report) in new (string, string, string, object)[]
+        {
+            ("dashboard", "Dashboards", $"/api/dashboards/{dashboard}", new { title = "R1", kind = "dashboard", dashboardId = dashboard, format = "pdf", intervalMinutes = 60, timeRange = "1h", recipients = "a@example.com" }),
+            ("signal", "Signals", $"/api/signals/{signal}", new { title = "R2", kind = "query", query = "", signals = new[] { signal }, format = "csv", intervalMinutes = 60, timeRange = "1h", recipients = "a@example.com" }),
+            ("channel", "NotificationChannels", $"/api/alerts/channels/{channel}", new { title = "R3", kind = "query", query = "", format = "csv", intervalMinutes = 60, timeRange = "1h", channels = new[] { channel } }),
+        })
+        {
+            race.Arm(table, () => SaveAsync(report));
+            var response = await admin.DeleteAsync(path, Ct);
+            Assert.False(race.Armed);
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            Assert.StartsWith($"Scheduled reports still use this {what}: ", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString(), StringComparison.Ordinal);
+            Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync(what == "dashboard" ? path : path[..path.LastIndexOf('/')], Ct)).StatusCode);
+        }
+    }
+
+    [Fact]
     public async Task Server_keeps_its_metadata_in_postgres()
     {
         var settings = PostgresSettings(NewDatabase());
@@ -485,6 +521,40 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
 
     private static PostgresMetadataDbContext Postgres(string connection) =>
         new(new DbContextOptionsBuilder<PostgresMetadataDbContext>().UseNpgsql(connection).Options);
+
+    /// <summary>Once armed, runs an action just before the next delete from a table is executed.</summary>
+    private sealed class RaceOnDelete : DbCommandInterceptor
+    {
+        private string _table = "";
+        private Func<Task>? _action;
+
+        public bool Armed => _action is not null;
+
+        public void Arm(string table, Func<Task> action) => (_table, _action) = (table, action);
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            System.Data.Common.DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            await RunAsync(command);
+            return result;
+        }
+
+        public override async ValueTask<InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, CommandEventData eventData, InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            await RunAsync(command);
+            return result;
+        }
+
+        private async Task RunAsync(System.Data.Common.DbCommand command)
+        {
+            if (_action is { } action && command.CommandText.Contains($"DELETE FROM \"{_table}\"", StringComparison.Ordinal))
+            {
+                _action = null;
+                await action();
+            }
+        }
+    }
 
     /// <summary>Once armed, commits an action on its own connection just before the next save that touches <c>table</c>.</summary>
     internal sealed class RaceOnSave(string table) : SaveChangesInterceptor

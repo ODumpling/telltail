@@ -16,6 +16,7 @@ import {
   dashboardsQuery,
   deleteReport,
   errorsFrom,
+  isMetricQuery,
   previewReport,
   reportConfigQuery,
   reportsQuery,
@@ -58,17 +59,25 @@ const durations = ['1h', '24h', '7d', '30d']
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const timeZones = (): string[] => (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.('timeZone') ?? []
 
-/** The link to what a report sends: its dashboard, or its query on Events. */
+/** The link to what a report sends: its dashboard, or its query on Events (Metrics for a metric query). */
 function openLink(report: Report) {
-  return report.kind === 'dashboard' && report.dashboardId !== null ? (
-    <Link
-      to="/dashboards/$dashboardId"
-      params={{ dashboardId: String(report.dashboardId) }}
-      search={{ range: undefined, from: undefined, to: undefined, signals: undefined, vars: report.variables, filters: undefined }}
-    >
-      Open
-    </Link>
-  ) : (
+  if (report.kind === 'dashboard' && report.dashboardId !== null)
+    return (
+      <Link
+        to="/dashboards/$dashboardId"
+        params={{ dashboardId: String(report.dashboardId) }}
+        search={{ range: undefined, from: undefined, to: undefined, signals: undefined, vars: report.variables, filters: undefined }}
+      >
+        Open
+      </Link>
+    )
+  if (report.query && isMetricQuery(report.query))
+    return (
+      <Link to="/metrics" search={{ query: report.query }}>
+        Open
+      </Link>
+    )
+  return (
     <Link to="/events" search={{ filter: report.query ?? undefined, signals: formatSignalIds(report.signals) }}>
       Open
     </Link>

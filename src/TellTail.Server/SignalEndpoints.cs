@@ -82,12 +82,19 @@ public static class SignalEndpoints
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var signal = await signals.GetAsync(id, cancellationToken);
-        if (signal is not null && await ReportService.TitlesAsync(db, r => r.Signals.Any(s => s.Id == id), cancellationToken) is { Count: > 0 } reports)
+        if (signal is null)
         {
-            return ReportService.InUse("signal", reports);
+            return TypedResults.NotFound();
         }
 
-        if (signal is null || await signals.DeleteAsync(id, cancellationToken) is not { } result)
+        var (deleted, inUse) = await ReportService.DeleteUnusedAsync(
+            db, transaction, "signal", r => r.Signals.Any(s => s.Id == id), () => signals.DeleteAsync(id, cancellationToken), cancellationToken);
+        if (inUse is not null)
+        {
+            return inUse;
+        }
+
+        if (deleted is not { } result)
         {
             return TypedResults.NotFound();
         }

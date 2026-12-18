@@ -710,6 +710,50 @@ public sealed class ReportTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_report_saved_while_sign_in_is_off_runs_until_it_is_on()
+    {
+        await using (var open = Server(("Auth:Enabled", "false")))
+        {
+            var client = open.CreateClient();
+            client.DefaultRequestHeaders.Add("X-TellTail-Csrf", "1");
+            var ownerless = await CreateAsync(QueryReport("@Level = 'Error'"), client);
+            Assert.Null(ownerless.OwnerName);
+            var sent = (await (await client.PostAsync($"/api/reports/{ownerless.Id}/send", null, Ct)).Content.ReadFromJsonAsync<ReportSendDto>(Ct))!;
+            Assert.Equal("sent", sent.Status);
+            Sent();
+        }
+
+        var report = await CreateAsync(QueryReport("@Level = 'Error'"));
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports
+                .ExecuteUpdateAsync(u => u.SetProperty(r => r.OwnerId, (string?)null).SetProperty(r => r.OwnerName, (string?)null), Ct);
+        }
+
+        var outcome = await SendAsync(report.Id);
+        Assert.Equal("failed", outcome.Status);
+        Assert.Contains("saved while sign-in was off", outcome.Error, StringComparison.Ordinal);
+        Assert.Empty(_mailer.Messages);
+    }
+
+    [Fact]
+    public async Task A_report_with_no_one_to_go_to_has_failed_not_sent()
+    {
+        var report = await CreateAsync(QueryReport("@Level = 'Error'"));
+        foreach (var (recipients, message) in new[] { (null, "no one to go to"), ("not an address", "not a list of email addresses") })
+        {
+            await using (var scope = _server.Services.CreateAsyncScope())
+            {
+                await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.ExecuteUpdateAsync(u => u.SetProperty(r => r.Recipients, recipients), Ct);
+            }
+
+            var outcome = await SendAsync(report.Id);
+            Assert.Equal("failed", outcome.Status);
+            Assert.Contains(message, outcome.Error, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task An_empty_query_sends_every_event()
     {
         await IngestAsync();

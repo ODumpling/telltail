@@ -35,7 +35,10 @@ namespace TellTail.Server;
 /// The seam for row and field access control: every query a report runs goes through
 /// <see cref="ReportRunner"/>'s one query path with this reader, so scoping what a user may read applies to reports by
 /// scoping that path by <see cref="Principal"/>. Today every user reads every event, so it only decides whether the
-/// report runs at all (its owner must still exist, be enabled and be an Editor).
+/// report runs at all (its owner must still exist, be enabled and be an Editor; a report saved while sign-in was off
+/// doesn't run once it is on). What scoping must also settle: a report's dashboard, signals and channels can be edited by
+/// any Editor without saving the report, so one who reads less than its owner could change what it runs as the owner, or
+/// who gets it.
 /// </remarks>
 public sealed record ReportReader(string? UserId, string? UserName, ClaimsPrincipal Principal)
 {
@@ -98,6 +101,7 @@ public sealed partial class ReportRunner(
     IOptions<ReportOptions> options,
     IOptions<AlertOptions> alerts,
     IOptions<QueryLimitOptions> limits,
+    IOptions<AuthOptions> auth,
     TimeProvider time,
     ILogger<ReportRunner> logger)
 {
@@ -122,7 +126,9 @@ public sealed partial class ReportRunner(
     {
         if (report.OwnerId is null)
         {
-            return (ReportReader.Server, null);
+            return auth.Value.Enabled
+                ? (null, "It was saved while sign-in was off, so it has no owner to read as: save it to make yourself its owner.")
+                : (ReportReader.Server, null);
         }
 
         await using var scope = scopes.CreateAsyncScope();
@@ -281,7 +287,15 @@ public sealed partial class ReportRunner(
         var problems = new List<string>();
         if (!string.IsNullOrWhiteSpace(report.Recipients))
         {
-            destinations.Add(("recipients", EmailNotifier.ParseRecipients(report.Recipients).Addresses));
+            var (addresses, invalid) = EmailNotifier.ParseRecipients(report.Recipients);
+            if (invalid is null)
+            {
+                destinations.Add(("recipients", addresses));
+            }
+            else
+            {
+                problems.Add($"Recipients: {invalid}");
+            }
         }
 
         foreach (var channel in report.Channels.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ThenBy(c => c.Id))
@@ -300,6 +314,11 @@ public sealed partial class ReportRunner(
             }
 
             destinations.Add(($"channel “{channel.Name}”", addresses));
+        }
+
+        if (destinations.Count == 0 && problems.Count == 0)
+        {
+            problems.Add("It has no one to go to: add a recipient or an email channel.");
         }
 
         var delivered = 0;

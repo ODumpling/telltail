@@ -38,7 +38,7 @@ The cluster's leader looks for reports that are due every 15 seconds (`Reports:T
 
 ## Who a report reads as
 
-A report's queries read as its **owner**: the Editor or Admin who last saved it (the server itself while sign-in is off). If the owner is deleted, disabled or no longer an Editor, the report fails (*It reads as …, who is disabled*) until an Editor saves it, which makes them its owner. A preview reads as whoever asks for it.
+A report's queries read as its **owner**: the Editor or Admin who last saved it (the server itself while sign-in is off; once it is turned on, such a report fails until an Editor saves it). If the owner is deleted, disabled or no longer an Editor, the report fails (*It reads as …, who is disabled*) until an Editor saves it, which makes them its owner. A preview reads as whoever asks for it.
 
 ## What is sent
 

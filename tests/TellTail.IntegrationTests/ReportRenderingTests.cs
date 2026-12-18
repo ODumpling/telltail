@@ -142,6 +142,33 @@ public sealed partial class ReportRenderingTests
         Assert.NotEmpty(DashboardRenderer.RenderPdf(document, To));
     }
 
+    // Groups matched but none has a number, as select avg(Elapsed) group by @Service where no Elapsed is one.
+    [Fact]
+    public void Panels_whose_values_are_all_none_still_draw()
+    {
+        var group = new ResultColumn("@Service", ColumnType.String, ColumnKind.Group);
+        var time = new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group);
+        var average = new ResultColumn("avg(Elapsed)", ColumnType.Number, ColumnKind.Aggregate);
+        AggregateResult[] results =
+        [
+            new([average], [[null]], false),
+            new([group, average], [["api", null], ["web", null]], false),
+            new([time, average], [[From, null], [From.AddHours(1), null]], false),
+            new([time, group, average], [[From, "api", null], [From.AddHours(1), "web", null]], false),
+        ];
+        foreach (var orientation in Enum.GetValues<BarOrientation>())
+        {
+            var panels = (from result in results
+                          from v in Enum.GetValues<PanelVisualization>()
+                          select new ReportPanel(
+                              new DashboardPanel { Title = v.ToString(), Query = "", Visualization = v, Width = 3, Height = 1, Options = new PanelOptions { Orientation = orientation } },
+                              new PanelResult(result, From, To, false, false),
+                              null)).ToList();
+            var document = new ReportDocument("", [], "", TimeZoneInfo.Utc, panels);
+            Assert.NotEmpty(DashboardRenderer.RenderPng(document));
+        }
+    }
+
     // A query report's CSV (ReportRunner.AggregateCsv): an empty cell keeps its place, first in the line too.
     [Fact]
     public void An_aggregate_csv_keeps_empty_cells_in_place()
