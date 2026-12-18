@@ -76,8 +76,8 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// 8 million types on 4 cores, against 178.1 to 179.4 MiB at four million; 78.7 to 79.7 against 183.7 to 187.7 MiB on
     /// 16 cores). Where it's false (25.8, where merging the spilled sums back grows with the types and the cores, and with
     /// when the aggregation happens to spill), the two can't be told apart by a run: over 36 CI runs it peaked at 0.43 to
-    /// 1.25 times that query, 100.7 to 243.9 MiB (#365). It must only peak under the 349 to 370 MiB it takes without
-    /// spilling there.
+    /// 1.25 times that query, 90.1 to 258.8 MiB (#365). It must only peak a tenth under what it takes without spilling
+    /// there: 345.5 to 370.2 MiB, and on 16 cores 339 to 380 MiB against 263 to 287 MiB with it.
     /// </summary>
     protected abstract bool UsageByEventTypeStaysFlat { get; }
 
@@ -403,7 +403,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         // reported either way.
         ClickHouseQueryLog.Note("ClickHouse usage by event type, peak over the query before #330",
             Ratio(spill.Spill.MemoryBytes, previous.Spill.MemoryBytes));
-        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes, $"without spilling: {free.Spill}; with: {spill.Spill}");
+        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes * 9 / 10, $"without spilling: {free.Spill}; with: {spill.Spill}");
         if (UsageByEventTypeStaysFlat)
         {
             Assert.True(spill.Spill.MemoryBytes < previous.Spill.MemoryBytes / 2, $"before #330: {previous.Spill}; now: {spill.Spill}");
