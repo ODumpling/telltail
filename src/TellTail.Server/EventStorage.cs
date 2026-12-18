@@ -117,6 +117,9 @@ public static partial class EventStorage
     [LoggerMessage(LogLevel.Warning, "The ClickHouse server's settings couldn't be read ({Reason}), so heavy queries take the shapes that run on every release until a restart: {Spilling}")]
     private static partial void LogServerSpillingUnread(ILogger logger, string reason, string spilling);
 
+    [LoggerMessage(LogLevel.Warning, "{Limits} are at or above the most memory a ClickHouse query may use, this user's cap or the server's limit ({Spilling}): those queries reach it before they spill, and fail. Set them well below it")]
+    private static partial void LogSpillLimitsPastCap(ILogger logger, string limits, string spilling);
+
     [LoggerMessage(LogLevel.Information, "Converted {Rows} hot profile samples to frame ids (stored before this version as frame names)")]
     private static partial void LogHotProfilesUpgraded(ILogger logger, long rows);
 
@@ -167,6 +170,11 @@ public static partial class EventStorage
             else
             {
                 LogServerSpilling(logger, store.ServerSpilling);
+            }
+
+            if (store.SpillLimitsPastCap is [_, ..] past)
+            {
+                LogSpillLimitsPastCap(logger, string.Join(", ", past.Select(name => $"{ClickHouseOptions.SectionName}:{name}")), store.ServerSpilling);
             }
 
             return store;

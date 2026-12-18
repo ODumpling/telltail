@@ -94,37 +94,68 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// How far, as a multiple of its limit, a query whose aggregations spill by their keys may grow before they spill
-    /// anyway (<c>group_by_two_level_threshold_bytes</c>). Before 26.9 that threshold is compared with the query's growth
-    /// since the aggregation began, not the aggregation's own size: at its default (50 MB), once a query is over its
-    /// limit and its spilled sort's merge alone holds more, an aggregation spills after every block it receives. At 0,
-    /// the key count alone decided, and an aggregation of fewer, wider keys never became two-level, so never spilled: a
-    /// few operations' or calls' quantile states over millions of requests, or a few thousand traces with long root
-    /// names (council r1, #321). At twice the limit it spills by its keys until the query has grown to twice its limit,
-    /// then after each block, as before #321; no further than halfway from the limit to the most a query may use
-    /// (<see cref="QueryMemoryLimit"/>), which the aggregation of few, wide keys would otherwise reach first. Settable so
-    /// tests compare.
+    /// anyway (<c>group_by_two_level_threshold_bytes</c>). Before 26.9 that threshold is compared with the query's memory
+    /// since its pipeline was built (a sort before the aggregation included), not the aggregation's own size: at its
+    /// default (50 MB), once a query is over its limit and its spilled sort's merge alone holds more, an aggregation
+    /// spills after every block it receives. At 0, the key count alone decided, and an aggregation of fewer, wider keys
+    /// never became two-level, so never spilled: a few operations' or calls' quantile states over millions of requests,
+    /// or a few thousand traces with long root names (council r1, #321). At twice the limit it spills by its keys until
+    /// the query has grown to twice its limit, then after each block, as before #321; no further than the memory caps
+    /// leave room for (<see cref="BatchRoom"/>), and with no batches at all where that is no further than the limit.
+    /// Settable so tests compare.
     /// </summary>
     internal long AggregationSpillGrowth { get; set; } = 2;
 
     /// <summary>
-    /// The setting that caps a query's memory (<c>max_memory_usage</c>; 0, none, by default), read when the store opens
-    /// (<see cref="QueryMemoryLimit"/>).
+    /// The settings that cap a query's memory: its own (<c>max_memory_usage</c>) and all of the user's queries' together
+    /// (<c>max_memory_usage_for_user</c>); 0, none, by default. Read when the store opens (<see cref="QueryMemoryLimit"/>).
     /// </summary>
     internal const string QueryMemorySetting = "max_memory_usage";
 
+    /// <inheritdoc cref="QueryMemorySetting"/>
+    internal const string UserMemorySetting = "max_memory_usage_for_user";
+
     /// <summary>
-    /// The most memory one of this user's queries may use (<see cref="QueryMemorySetting"/> as its profile has it), found
-    /// when the store opens; 0 for none or unknown. Key batches end halfway from a query's limit to it
-    /// (<see cref="AggregationSpillGrowth"/>): on ClickHouse 25.8, an aggregation of 7,000 keys of 32 KiB at a 96 MiB limit
-    /// failed under a 180 MiB cap with the batches until twice the limit; ending them halfway (138 MiB), it spilled and
-    /// peaked at 157 MiB, as with the server's defaults (council r2). Settable so tests set it.
+    /// The server's memory limit, shared by all of its queries and caches (<c>max_server_memory_usage</c> in
+    /// system.server_settings, which shows the limit in effect: 90% of the server's memory by default). Read when the
+    /// store opens (<see cref="ServerMemoryLimit"/>).
+    /// </summary>
+    internal const string ServerMemorySetting = "max_server_memory_usage";
+
+    /// <summary>
+    /// The most memory one of this user's queries may use, as its profile has it, found when the store opens: the lower
+    /// of <see cref="QueryMemorySetting"/> and <see cref="UserMemorySetting"/> set (the user's is shared with its other
+    /// queries); 0 for none or unknown. Settable so tests set it.
     /// </summary>
     internal long QueryMemoryLimit { get; set; }
 
     /// <summary>
+    /// The server's memory limit (<see cref="ServerMemorySetting"/>), found when the store opens; 0 if unknown (a user
+    /// that may not read it). Settable so tests set it.
+    /// </summary>
+    internal long ServerMemoryLimit { get; set; }
+
+    /// <summary>
+    /// How far a query may grow before key batches end, whatever <see cref="AggregationSpillGrowth"/>: half of
+    /// <see cref="QueryMemoryLimit"/>, since an aggregation's memory grows in steps of up to as much again as it holds (a
+    /// hash table doubles, an arena adds up to 128 MiB at a time), and a quarter of <see cref="ServerMemoryLimit"/>, shared
+    /// with every other query and cache (from 25.1 the server spills an aggregation itself at half the memory free, which
+    /// batches mustn't pass); 0 for no cap known. Measured on ClickHouse 25.8 (4 cores), aggregating after a sort: 7,000
+    /// keys of 32 KiB at a 96 MiB limit under a 180 MiB <c>max_memory_usage</c> passed with the server's defaults (157 MiB)
+    /// and failed at the cap with batches until twice the limit (council r2); so did 128 MiB under a 256 MiB cap once a
+    /// hash table doubled past it, and 512 MiB under a 300 MB cap (council r3). On a server with 1 GiB (a 966 MB limit),
+    /// 4,500 keys of 128 KiB at 512 MiB passed with the defaults (546 to 564 MiB) and failed with batches until twice the
+    /// limit; until half the server's limit, 1 run of 2 passed, until a quarter, 3 of 3.
+    /// </summary>
+    internal long BatchRoom => Lowest(QueryMemoryLimit / 2, ServerMemoryLimit / 4);
+
+    // The lower of two caps, 0 for none.
+    private static long Lowest(long a, long b) => a > 0 && b > 0 ? Math.Min(a, b) : Math.Max(a, b);
+
+    /// <summary>
     /// The settings that have an aggregation spill by its keys (<see cref="AggregationSpillKeys"/>): the key count, and
-    /// the byte threshold at <see cref="AggregationSpillGrowth"/> times the query's limit, so that the key count decides
-    /// until the query has grown that far. They go together: the key count alone leaves the byte threshold at 50 MB, which
+    /// the byte threshold at <see cref="AggregationSpillGrowth"/> times the query's limit (or <see cref="BatchRoom"/>, if
+    /// less), so that the key count decides until the query has grown that far. They go together: the key count alone leaves the byte threshold at 50 MB, which
     /// the query's growth passes, and the byte threshold alone leaves the key count at 100,000. A server that rejects
     /// either gets the query again without both (<see cref="ReadSpillingSortAsync"/>).
     /// </summary>
@@ -152,43 +183,53 @@ public sealed partial class ClickHouseEventStore
     /// Whether the aggregations of the queries that spill (trace search, the ranked service performance lists, the
     /// service map) hold <see cref="AggregationSpillKeys"/> keys before they spill, on a server whose aggregations don't
     /// measure their own size (<see cref="AggregationMemoryTrackerSetting"/> unknown or off; found when the store opens),
-    /// until the query has grown to <see cref="AggregationSpillGrowth"/> times its limit. Its trace search also runs the
+    /// until the query has grown to <see cref="AggregationSpillGrowth"/> times its limit (or <see cref="BatchRoom"/>). Its
+    /// trace search also runs the
     /// aggregation after the window that keeps the first copies on one thread, so it holds that many keys once, not once
     /// per thread. Settable so tests run both on any server.
     /// </summary>
     internal bool SpillAggregationsByKeys { get; set; } = true;
 
     // On a server whose aggregations don't measure their own size, has them spill by their keys (SpillAggregationsByKeys)
-    // until the query has grown to AggregationSpillGrowth times its limit, or halfway from it to QueryMemoryLimit if that
-    // is less (at least the limit); none without a limit (0: the server's settings decide).
+    // until the query has grown to AggregationSpillGrowth times its limit, or BatchRoom if that is less; none where that
+    // is no further than the limit (the server's defaults, as before #321), nor without a limit (0: the server's settings
+    // decide).
     private void AddAggregationSpill(Dictionary<string, object> settings, long limit)
     {
-        if (SpillAggregationsByKeys && limit > 0)
+        if (!SpillAggregationsByKeys || limit <= 0)
         {
-            settings[AggregationKeysSetting] = AggregationSpillKeys;
-            var growth = AggregationSpillGrowth;
-            var bytes = growth > 0 && limit > long.MaxValue / growth ? long.MaxValue : limit * growth;
-            if (QueryMemoryLimit > 0)
-            {
-                bytes = Math.Min(bytes, limit + Math.Max(0, QueryMemoryLimit - limit) / 2);
-            }
-
-            settings[AggregationBytesSetting] = bytes;
+            return;
         }
+
+        var growth = AggregationSpillGrowth;
+        var bytes = growth > 0 && limit > long.MaxValue / growth ? long.MaxValue : limit * growth;
+        if (BatchRoom is > 0 and var room)
+        {
+            bytes = Math.Min(bytes, room);
+            if (bytes <= limit)
+            {
+                return;
+            }
+        }
+
+        settings[AggregationKeysSetting] = AggregationSpillKeys;
+        settings[AggregationBytesSetting] = bytes;
     }
 
     /// <summary>
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
     /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), and the most memory a query
-    /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them). A server that won't
-    /// show them, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the shapes
-    /// that give the same results everywhere, with no cap known; a cancelled open is cancelled. Called when the store
-    /// opens; internal for tests.
+    /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them), and the server's
+    /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it). A server that won't show
+    /// its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the
+    /// shapes that give the same results everywhere, with no cap known; a cancelled open is cancelled. Called when the
+    /// store opens; internal for tests.
     /// </summary>
     internal async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
     {
         var on = new HashSet<string>(StringComparer.Ordinal);
         long memory = 0;
+        long serverMemory = 0;
         string? unread = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(ServerSpillingTimeout);
@@ -200,21 +241,38 @@ public sealed partial class ClickHouseEventStore
             parameters.AddParameter("limit_by", LimitByInOrderSetting);
             parameters.AddParameter("tracker", AggregationMemoryTrackerSetting);
             parameters.AddParameter("memory", QueryMemorySetting);
+            parameters.AddParameter("user_memory", UserMemorySetting);
             using var reader = await _client.ExecuteReaderAsync(
-                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String})",
+                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String})",
                 parameters, null, deadline.Token);
             while (await reader.ReadAsync(deadline.Token))
             {
                 var (name, value) = (reader.GetString(0), reader.GetString(1));
-                if (name == QueryMemorySetting)
+                if (name is QueryMemorySetting or UserMemorySetting)
                 {
-                    // In bytes (a UInt64); anything else, or more than a long holds, is as good as none.
-                    memory = long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
+                    memory = Lowest(memory, Bytes(value));
                 }
                 else if (value is "1" or "true")
                 {
                     on.Add(name);
                 }
+            }
+
+            try
+            {
+                var server = new ClickHouseParameterCollection();
+                server.AddParameter("server_memory", ServerMemorySetting);
+                using var serverReader = await _client.ExecuteReaderAsync(
+                    "SELECT name, value FROM system.server_settings WHERE name = {server_memory:String}", server, null, deadline.Token);
+                while (await serverReader.ReadAsync(deadline.Token))
+                {
+                    serverMemory = Bytes(serverReader.GetString(1));
+                }
+            }
+            catch (Exception) when (!deadline.IsCancellationRequested)
+            {
+                // A user that may not read the server's own settings (select_from_system_db_requires_grant): the caps
+                // its profile has.
             }
         }
         catch (Exception e)
@@ -224,7 +282,7 @@ public sealed partial class ClickHouseEventStore
             // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
             cancellationToken.ThrowIfCancellationRequested();
             on.Clear();
-            memory = 0;
+            (memory, serverMemory) = (0, 0);
             unread = deadline.IsCancellationRequested
                 ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
                 : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
@@ -232,9 +290,13 @@ public sealed partial class ClickHouseEventStore
 
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
-        QueryMemoryLimit = memory;
+        (QueryMemoryLimit, ServerMemoryLimit) = (memory, serverMemory);
         ServerSpillingUnread = unread;
     }
+
+    // A memory setting's value (bytes, a UInt64) as a cap: 0 (none) for 0, more than a long holds, or not a number of bytes.
+    private static long Bytes(string value) =>
+        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
 
     /// <summary>
     /// Why the server's settings couldn't be read when the store opened (then its queries take the shapes that run
@@ -244,12 +306,28 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// How the store's heavy queries spill on its server, as found when it opened: how trace search keeps first copies,
-    /// whether aggregations spill in key batches, and the query memory cap known. For the server's startup log.
+    /// whether aggregations spill in key batches, and the memory caps known. For the server's startup log.
     /// </summary>
     public string ServerSpilling => string.Create(CultureInfo.InvariantCulture,
         $"trace search keeps first copies with {(LimitByInOrder ? "LIMIT 1 BY" : "a window")}; aggregations spill " +
-        $"{(SpillAggregationsByKeys ? "in key batches" : "by the server's settings")}; max_memory_usage " +
-        $"{(QueryMemoryLimit > 0 ? QueryMemoryLimit.ToString(CultureInfo.InvariantCulture) : "none")}");
+        $"{(SpillAggregationsByKeys ? "in key batches" : "by the server's settings")}; query memory cap " +
+        $"{(QueryMemoryLimit > 0 ? QueryMemoryLimit.ToString(CultureInfo.InvariantCulture) : "none")}; server memory " +
+        $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}");
+
+    /// <summary>
+    /// The spill limits (<see cref="ClickHouseOptions"/> names) at or above the most memory a query may use, as found when
+    /// the store opened (the lower of <see cref="QueryMemoryLimit"/> and <see cref="ServerMemoryLimit"/>): their queries
+    /// reach it before they spill, and fail. For the server's startup log; empty with no cap known.
+    /// </summary>
+    public IReadOnlyList<string> SpillLimitsPastCap =>
+        Lowest(QueryMemoryLimit, ServerMemoryLimit) is > 0 and var cap
+            ? [.. new (string Name, long Bytes)[]
+                {
+                    (nameof(ClickHouseOptions.TraceSpillBytes), TraceSpillBytes),
+                    (nameof(ClickHouseOptions.ServicePerformanceSpillBytes), ServicePerformanceSpillBytes),
+                    (nameof(ClickHouseOptions.ServiceMapSpillBytes), ServiceMapSpillBytes),
+                }.Where(limit => limit.Bytes >= cap).Select(limit => limit.Name)]
+            : [];
 
     /// <summary>How long <see cref="ReadServerSpillingAsync"/> waits for the server's settings. Settable for tests.</summary>
     internal TimeSpan ServerSpillingTimeout { get; set; } = TimeSpan.FromSeconds(10);

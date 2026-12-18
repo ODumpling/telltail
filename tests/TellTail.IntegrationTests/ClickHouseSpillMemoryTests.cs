@@ -104,6 +104,8 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         var (store, connectionString) = await OpenAsync();
         using var _ = store;
         Assert.Equal(ServerSpilling, (store.LimitByInOrder, store.SpillAggregationsByKeys));
+        // The server's memory limit, from system.server_settings (the default user may read it); the profile sets no cap.
+        Assert.True(store.ServerMemoryLimit > 0 && store.QueryMemoryLimit == 0, store.ServerSpilling);
         await SeedAsync(store, Enumerable.Range(1, 120_000).SelectMany(i =>
         {
             var trace = i.ToString("x32", CultureInfo.InvariantCulture);
@@ -275,8 +277,9 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes, $"without spilling: {free.Spill}; with: {spill.Spill}");
         if (ServerSpilling.SpillAggregationsByKeys)
         {
-            // Where the store sends key batches (from 26.9 it sends neither shape change, so nothing differs).
-            store.AggregationSpillGrowth = 0;
+            // Where the store sends key batches (from 26.9 it sends neither shape change, so nothing differs). No memory
+            // cap known, or a threshold of 0 would leave no room above the limit and send no batches.
+            (store.AggregationSpillGrowth, store.QueryMemoryLimit, store.ServerMemoryLimit) = (0, 0, 0);
             var keysAlone = await RunAsync(connectionString, SpillBytes, Search);
             AssertSpilled("trace search, long root names, key batches alone (council r1)", free, keysAlone);
             Assert.Equal(0, keysAlone.Spill.AggregationParts);
