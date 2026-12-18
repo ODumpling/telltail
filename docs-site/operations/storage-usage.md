@@ -35,7 +35,7 @@ A breakdown adds up the range's events per group (service, level, event type or 
 | 4 million | 92–124 MiB | 210–211 MiB | 57 MiB | 178–179 MiB |
 | 8 million | 199–201 MiB | 414–417 MiB | 56–61 MiB | 348–349 MiB |
 
-Up to about two million types the two cost about the same, and which is lower depends on when the sums spill (one run on 25.8 measured 123 MiB, against 110 MiB for the earlier query). Past that, earlier versions grow with the types; this version stays flat on 26.11 and takes about half on 25.8. What remains on 25.8 is merging the spilled sums back, which grows with the types and with the server's cores: on 16 cores, four million types took 282–285 MiB against 361–362 MiB for the earlier query (26.11: 79–80 MiB against 184–188 MiB). Services, levels and time buckets are few, and are totalled as before.
+Up to about two million types the two cost about the same, and which is lower depends on when the sums spill (one run on 25.8 measured 123 MiB, against 110 MiB for the earlier query). Past that, earlier versions grow with the types, and this version stays flat on 26.11. On 25.8 it usually takes less, often about half, but not always: merging the spilled sums back grows with the types and with the server's cores, and depends on when they spill. Over 36 more runs at four million types it took 90–259 MiB, 0.43 to 1.25 times the earlier query, and more than 0.9 times in 10 of them. On 16 cores, four million types took 282–285 MiB against 361–362 MiB for the earlier query (26.11: 79–80 MiB against 184–188 MiB). Services, levels and time buckets are few, and are totalled as before.
 
 ## API
 
