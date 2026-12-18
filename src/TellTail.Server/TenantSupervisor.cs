@@ -66,6 +66,7 @@ internal sealed partial class TenantSupervisor(
     private static readonly TimeSpan OverviewLifetime = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan OverviewTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan RateWindow = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan PruneInterval = TimeSpan.FromHours(6);
 
     private readonly bool _cluster = ClusterOptions.From(configuration).Enabled;
     private readonly ConcurrentDictionary<Guid, Slot> _slots = new();
@@ -116,6 +117,7 @@ internal sealed partial class TenantSupervisor(
             }
         });
 
+        var pruned = DateTimeOffset.MinValue;
         while (!stoppingToken.IsCancellationRequested)
         {
             if (_console is null)
@@ -137,6 +139,19 @@ internal sealed partial class TenantSupervisor(
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
                 LogRegistryUnreadable(ex);
+            }
+
+            if (time.GetUtcNow() is var now && now - pruned >= PruneInterval)
+            {
+                pruned = now;
+                try
+                {
+                    await registry.PruneAuditAsync(stoppingToken);
+                }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    LogPruneFailed(ex);
+                }
             }
 
             await Task.Delay(options.RefreshInterval, time, stoppingToken);
@@ -825,6 +840,9 @@ internal sealed partial class TenantSupervisor(
 
     [LoggerMessage(LogLevel.Error, "The tenant registry couldn't be read; tenants go on as last read")]
     private partial void LogRegistryUnreadable(Exception exception);
+
+    [LoggerMessage(LogLevel.Warning, "Old entries of the super-admins' audit log couldn't be removed")]
+    private partial void LogPruneFailed(Exception exception);
 
     [LoggerMessage(LogLevel.Error, "The super-admins' console couldn't start; trying again shortly")]
     private partial void LogConsoleFailed(Exception exception);

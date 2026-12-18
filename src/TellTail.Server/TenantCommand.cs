@@ -22,9 +22,9 @@ public static class TenantCommand
 
     public const string Usage =
         $"""
-        Usage: telltail tenants super-admin add <name> [--password-file <file>]
-               telltail tenants super-admin set-password <name> [--password-file <file>]
-               telltail tenants adopt <slug> [--name <name>] [--data <folder>]
+        Usage: TellTail.Server tenants super-admin add <name> [--password-file <file>]
+               TellTail.Server tenants super-admin set-password <name> [--password-file <file>]
+               TellTail.Server tenants adopt <slug> [--name <name>] [--data <folder>]
                                       [--metadata-database <database>] [--events-database <database>]
 
         The password is read from --password-file, the variable {PasswordVariable}, or standard input.

@@ -39,6 +39,7 @@ Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Passwor
 - [Object storage](/ingest/object-storage#scaled-deployments) inputs run on the leader only, carrying on from progress kept in PostgreSQL when the leader changes. Give every node the same `Ingest:S3` settings.
 - [Event forwarding](/operations/forwarding#scaled-mode) runs on every node: each forwards the events it ingested itself, from queues in its own data folder. Give nodes persistent storage if queued events must survive losing a node.
 - [Plugins](/features/plugins#scaled-mode) must be installed on every node, at the same path. Inputs run on the leader only; outputs and notifiers on every node.
+- [Tenants](/operations/tenants#scaled-mode) run on every node, each with databases of its own on the same servers.
 
 ## Docker Compose
 

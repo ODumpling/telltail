@@ -19,6 +19,9 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | --- | --- | --- |
 | `Storage:Provider` | `Embedded` | Event and span store: `Embedded` (DuckDB + Parquet in the data folder) or `ClickHouse`. Unset after a completed [migration](/operations/migration) means ClickHouse |
 | `Storage:DataPath` | `data` | Data folder; relative paths resolve against the content root (the app folder for services). The Docker image sets `/data`, the Linux service `/var/lib/telltail`, the Windows service `C:\ProgramData\TellTail` |
+| `Storage:MaxBytes` | — | Most the event store holds, on disk and in object storage: events, spans, metrics and profiles. Past it, ingest is refused (`507`; gRPC `RESOURCE_EXHAUSTED`) until [retention](/operations/retention) makes room; syslog and GELF messages are dropped and counted, Kafka and object storage inputs wait. Measured every 30 seconds, so it can be passed by what comes in meanwhile. Unset: no limit |
+| `Storage:MemoryBytes` | — | Most memory the embedded store's database takes, at least `671088640` (640 MiB), which sealing needs. Unset: 80% of the machine's (or container's), or 40% with [tenants](/operations/tenants#limits) on |
+| `Storage:Threads` | — | Threads of the embedded store's database. Unset: one per core |
 | `Storage:Seal:Interval` | `00:15:00` | Seal the hot table into a Parquet segment once its oldest unsealed row has waited this long (embedded store) |
 | `Storage:Seal:MaxRows` | `1000000` | ... or once the hot table holds this many rows |
 | `Storage:Seal:MaxProfileStackBytes` | `1073741824` | ... and profile samples also once their stacks' sizes (names' UTF-8 bytes plus 32 a frame) add up to this many bytes (1 GiB): a seal sorts the whole hot table, so sealing 1 GiB of stacks can take a few GB of memory; lower it on hosts with little RAM. Values of 0 or less count as 1 (a seal at every check, about each second, while there are hot profile samples), as `MaxRows` does |
@@ -320,6 +323,21 @@ See [Scaling](/operations/scaling).
 | `Cluster:Redis` | — | Redis connection string, e.g. `redis:6379`; carries live tail between nodes |
 | `Cluster:NodeName` | — | This node's name in logs (default: the machine name) |
 | `Cluster:LeaderCheckInterval` | `00:00:05` | How often a node tries to take the leader lock, and the leader checks it still holds it |
+
+## Tenants
+
+See [Tenants](/operations/tenants). Read at startup.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Tenants:Enabled` | `false` | Host several isolated tenants in this server, each at a host name of its own. The server's own data becomes the default tenant's, where it is |
+| `Tenants:BaseDomain` | — | The domain tenants are under, e.g. `logs.example.com`: `acme.logs.example.com` is the tenant `acme`, `admin.logs.example.com` the super-admins' console, `logs.example.com` the default tenant. Required while enabled |
+| `Tenants:DefaultHosts` | — | More host names of the default tenant (`Tenants:DefaultHosts:0`, ...). The base domain, `localhost` and IP addresses always are; unknown names get `404` |
+| `Tenants:RefreshInterval` | `00:00:05` | How often a node reads which tenants there are, for changes made on another one (`00:00:01` to `00:00:30`) |
+| `Tenants:MaxTenants` | — | Most tenants there can be. Unset, with the embedded store: as many as `MemoryBytes` each fit in 40% of the machine's memory, at least one; with ClickHouse, no limit |
+| `Tenants:MemoryBytes` | `1073741824` | Most memory each tenant's embedded store takes (its `Storage:MemoryBytes`), at least `671088640` (640 MiB) |
+
+`Tenants:Defaults` holds settings of this page for every tenant (`Tenants__Defaults__Query__Timeout=00:00:10`), and `Tenants:Settings` those of one, by its name (`Tenants__Settings__acme__Query__Timeout=00:01:00`). [What a tenant is configured with](/operations/tenants#settings) lists what it takes from the server without them, and what can't be set.
 
 ## Alerts
 

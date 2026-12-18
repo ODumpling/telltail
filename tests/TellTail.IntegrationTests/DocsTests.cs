@@ -38,14 +38,19 @@ public sealed partial class DocsTests : IAsyncDisposable
         ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
         ["Auth:Windows:Enabled"] = "true",
         ["Auth:Windows:Realms:0"] = "CORP.EXAMPLE.COM",
+        // Tenants on, so there is a console, whose endpoints are documented too.
+        ["Tenants:Enabled"] = "true",
+        ["Tenants:BaseDomain"] = Tenancy.Domain,
     });
 
     public ValueTask DisposeAsync() => _server.DisposeAsync();
 
     [Fact]
-    public void Api_reference_lists_exactly_the_mapped_endpoints()
+    public async Task Api_reference_lists_exactly_the_mapped_endpoints()
     {
-        var endpoints = _server.Services.GetRequiredService<EndpointDataSource>().Endpoints
+        await _server.ConsoleAsync();
+        var console = _server.Services.GetRequiredService<TenantSupervisor>().Console!.Services;
+        var endpoints = new[] { _server.Services, console }.SelectMany(s => s.GetRequiredService<EndpointDataSource>().Endpoints)
             .OfType<RouteEndpoint>()
             // The SPA fallback and gRPC's catch-alls for unknown services/methods aren't API.
             .Where(e => !e.RoutePattern.RawText!.Contains('*') && !e.RoutePattern.RawText.Contains("unimplemented", StringComparison.OrdinalIgnoreCase))

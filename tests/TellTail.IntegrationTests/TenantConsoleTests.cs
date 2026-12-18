@@ -4,6 +4,8 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data.Audit;
 using TellTail.Data.Tenants;
@@ -29,6 +31,34 @@ public sealed class TenantConsoleTests : IAsyncDisposable
     private static string NameOf(RouteEndpoint endpoint) => endpoint.Metadata.GetMetadata<EndpointNameMetadata>()!.EndpointName;
 
     private static string MethodOf(RouteEndpoint endpoint) => Assert.Single(endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods);
+
+    [Fact]
+    public async Task The_audit_log_goes_back_a_year()
+    {
+        var folder = Directory.CreateTempSubdirectory("telltail-registry-").FullName;
+        try
+        {
+            var clock = new ShiftedTime();
+            var registry = new TenantRegistry(new TenantStorage(new ConfigurationBuilder().Build(), folder), clock);
+            await registry.InitializeAsync(Ct);
+            await AppendAsync("old");
+            clock.Advance(TimeSpan.FromDays(300));
+            await AppendAsync("newer");
+            await registry.PruneAuditAsync(Ct);
+            Assert.Equal(["newer", "old"], (await registry.AuditAsync(null, 10, Ct)).Select(e => e.ActorName));
+            clock.Advance(TimeSpan.FromDays(66));
+            await registry.PruneAuditAsync(Ct);
+            Assert.Equal(["newer"], (await registry.AuditAsync(null, 10, Ct)).Select(e => e.ActorName));
+
+            Task AppendAsync(string name) => registry.AppendAsync(
+                new AuditEntry { Timestamp = clock.GetUtcNow(), ActorType = AuditActorType.Anonymous, ActorName = name, Action = TenantAuditActions.SignIn, Outcome = AuditOutcome.Failure }, Ct);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(folder, recursive: true);
+        }
+    }
 
     [Fact]
     public async Task Every_endpoint_but_the_sign_in_needs_a_super_admin_and_every_change_the_csrf_header()

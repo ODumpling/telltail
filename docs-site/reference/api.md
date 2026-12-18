@@ -12,6 +12,7 @@ Everything the UI does goes through this JSON API, so scripts can do the same. A
 | Public | No sign-in |
 | Ingest | An API key with ingest permission (`Authorization: Bearer <key>`, the compat header or `?apiKey=<key>`), or none when `Ingest:RequireApiKey=false` |
 | Read | A signed-in user (cookie or access token), or an API key with read permission |
+| Super-admin | On the [console's host](#tenants) only: a super-admin (the console's cookie, or an access token `Authorization: Bearer tts_…`) |
 | Viewer, Editor, Admin | A signed-in user (cookie or [access token](#access-tokens)) with at least that role |
 
 - **Sign-in** is the `TellTail.Auth` cookie from `POST /api/auth/login`, or for scripts a personal [access token](#access-tokens) (`Authorization: Bearer ttu_…`). Cookie requests with any method but `GET`, `HEAD` and `OPTIONS` (`POST /api/query` included), and every `POST /api/auth/*` without an access token, need the `X-TellTail-Csrf` header; ingest, the SAML assertion consumer (`POST /api/auth/saml/acs`), and access token requests without the cookie, are exempt ([Security](/operations/security#csrf-header)).
@@ -386,6 +387,33 @@ See [Plugins](/features/plugins). Plugins are installed as folders on each node,
 | `PUT` | `/api/plugins/instances/{id}` | Admin | Same body (`pluginId` can't change). Within `settings`, a secret left out or null keeps its value, `""` removes it; any other setting left out is unset. Leaving `settings` out (or null) keeps them all as saved: they are checked against the manifest again when the plugin is installed, and an instance whose plugin isn't installed (on this node) can only be renamed, enabled or disabled that way. Every change restarts the instance on every node |
 | `DELETE` | `/api/plugins/instances/{id}` | Admin | Delete and stop it (`409` while forwarding outputs or alert channels use it) |
 | `POST` | `/api/plugins/instances/{id}/restart` | Admin | Restart on every node, also out of `failed` → `204` |
+
+## Tenants
+
+See [Tenants](/operations/tenants). With `Tenants:Enabled`, the console's host (`admin.<base domain>`) serves these endpoints and the web app, and nothing else of this page. No other host has them. Requests but `GET` without an access token need the `X-TellTail-Csrf` header, the sign-in too. An access token (`tts_…`) acts as the super-admin who made it, less what says `403` below.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/version` | Public | `{ name, version, commit }` |
+| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, console }`, `user` always null; `console` (only on this host): `{ user: { userName }, baseDomain, noSuperAdmins }`, `user` null while signed out |
+| `POST` | `/api/console/session` | Public | `{ userName, password }` → `{ userName }` and the console's cookie (8 hours); `401`, the same for an unknown name, a wrong password and a locked account; rate limited |
+| `DELETE` | `/api/console/session` | Super-admin | Sign out |
+| `GET` | `/api/tenants` | Super-admin | `{ tenants: [tenant], limit }` (most tenants there can be, or null). A tenant: `{ slug, name, url, state, status, error, nextAttemptAt, storageProvider, metadataProvider, createdAt, stateChangedAt, errors, lastErrorAt, overview }`. `state`: `provisioning`, `active`, `disabled`, `deleting`; `status`, on the node that answers: `stopped`, `starting`, `running`, `failed`. `overview`, while running: `{ users, events, storageBytes, eventsPerMinute, lastEventAt }` |
+| `POST` | `/api/tenants` | Super-admin | `{ slug, name?, admin: { userName, password } }` → `201` the tenant, running, with that first Admin; `409` for a name that is taken, or at the limit |
+| `GET` | `/api/tenants/{slug}` | Super-admin | One tenant |
+| `PUT` | `/api/tenants/{slug}` | Super-admin | `{ name }`: the display name |
+| `POST` | `/api/tenants/{slug}/disable` | Super-admin | Stop serving it; its data stays → the tenant |
+| `POST` | `/api/tenants/{slug}/enable` | Super-admin | Serve it again → the tenant (its `status` says whether it started) |
+| `POST` | `/api/tenants/{slug}/admins` | Super-admin | `{ userName, password }`: add an Admin to a running tenant, recorded in its own audit log too; `403` with an access token |
+| `DELETE` | `/api/tenants/{slug}` | Super-admin | Remove a disabled tenant and all its data. Needs `?confirm=<slug>`; `409` while it is active, or in scaled mode within a minute of its disable |
+| `GET` | `/api/console/super-admins` | Super-admin | `[{ id, userName, createdAt }]` |
+| `POST` | `/api/console/super-admins` | Super-admin | `{ userName, password }` → `201`; `403` with an access token |
+| `PUT` | `/api/console/super-admins/{id}/password` | Super-admin | `{ password }`; ends their sessions and access tokens; `403` with an access token |
+| `DELETE` | `/api/console/super-admins/{id}` | Super-admin | Remove one; `409` for the last; `403` with an access token |
+| `GET` | `/api/console/tokens` | Super-admin | Your access tokens: `[{ id, name, prefix, createdAt, expiresAt }]` |
+| `POST` | `/api/console/tokens` | Super-admin | `{ name, expiresInDays? }` (1 to 365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token |
+| `DELETE` | `/api/console/tokens/{id}` | Super-admin | Revoke one of your tokens |
+| `GET` | `/api/console/audit` | Super-admin | What super-admins did, newest first: `before` (the last id seen), `limit` → `{ entries, next }`, entries as in [the audit log](#settings) |
 
 ## Example: script a search
 

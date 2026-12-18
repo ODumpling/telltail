@@ -79,7 +79,7 @@ public sealed class TenantCommandTests : IDisposable
     {
         var (exitCode, output) = await Run("hunter2", commandLine.Split(' '));
         Assert.Equal(2, exitCode);
-        Assert.Contains("Usage: telltail tenants super-admin add", output, StringComparison.Ordinal);
+        Assert.Contains("Usage: TellTail.Server tenants super-admin add", output, StringComparison.Ordinal);
         Assert.False(Directory.Exists(Data));
     }
 

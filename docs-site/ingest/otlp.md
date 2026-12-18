@@ -42,7 +42,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20tt_...
 ```
 
-Status codes: malformed request → `INVALID_ARGUMENT`; too large → `RESOURCE_EXHAUSTED`; queue full or stopping → `UNAVAILABLE` (exporters retry); missing or invalid key → `UNAUTHENTICATED`; key without ingest permission → `PERMISSION_DENIED`.
+Status codes: malformed request → `INVALID_ARGUMENT`; too large, or `Storage:MaxBytes` reached → `RESOURCE_EXHAUSTED`; queue full or stopping → `UNAVAILABLE` (exporters retry); missing or invalid key → `UNAUTHENTICATED`; key without ingest permission → `PERMISSION_DENIED`.
 
 ## OpenTelemetry Collector
 

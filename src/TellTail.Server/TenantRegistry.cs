@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
+using TellTail.Data.Retention;
 using TellTail.Data.Tenants;
 
 namespace TellTail.Server;
@@ -28,6 +29,9 @@ internal enum SuperAdminSignIn
 internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 {
     public static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
+
+    /// <summary>How long the audit log goes back, as a tenant's does unless its Admins change it.</summary>
+    public static readonly TimeSpan AuditLifetime = TimeSpan.FromDays(RetentionSettings.DefaultAuditDays);
 
     /// <summary>Wrong passwords in a row that lock a super-admin out for <see cref="LockoutTime"/>, as for users.</summary>
     public const int MaxFailedSignIns = 5;
@@ -339,6 +343,14 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         await using var db = Open();
         db.AuditEntries.Add(entry.Truncated());
         await db.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>Forgets entries older than <see cref="AuditLifetime"/>: failed sign-ins are recorded too, and anyone can make those.</summary>
+    public async Task PruneAuditAsync(CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        var cutoff = time.GetUtcNow() - AuditLifetime;
+        await db.AuditEntries.Where(e => e.Timestamp < cutoff).ExecuteDeleteAsync(cancellationToken);
     }
 
     /// <summary>Newest first; <paramref name="before"/> is the id of the last entry already seen.</summary>

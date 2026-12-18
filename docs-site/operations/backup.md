@@ -34,6 +34,8 @@ Not included:
   gone, and queries over their time range fail. Turn on the bucket's versioning (and keep old versions as long as you
   keep data folder backups), so a deleted object can be restored to its key. Snapshots copy archived segments, so they
   don't have this problem.
+- **Other [tenants](/operations/tenants#backups).** A backup holds the metadata of the tenant it is made in. The list of
+  tenants and super-admins is in none.
 - **GeoIP databases.** The `.mmdb` files [`Enrichment:GeoIp`](/ingest/enrichment#databases) points at are files on
   each node, not metadata: download them again, or back up the data folder.
 - **The audit log.** It is the record of what happened on this server, so a restore never rewrites it: the restore itself
