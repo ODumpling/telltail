@@ -27,9 +27,10 @@ public sealed class RetentionSettings
 
     /// <summary>
     /// How far earlier policies may have deleted events: on each save, the policy replaced (its events age and each of
-    /// its rules) as of then, the latest per filter. Rollups don't build late events in again before these (a longer
-    /// retention doesn't bring back what a shorter one deleted). At most <see cref="MaxDeletedBefore"/>: past that, the
-    /// oldest filters' boundaries are folded into the one for every event (later of the two).
+    /// its rules), deleting further as time passes until a retention pass has applied a later one, which settles it
+    /// (<see cref="RetentionSettingsService.SettleAsync"/>). Rollups that may have built buckets before a boundary
+    /// settled don't build late events in again before it (a longer retention doesn't bring back what a shorter one
+    /// deleted from buckets that count them). At most <see cref="MaxDeletedBefore"/> (<see cref="Merge"/>).
     /// </summary>
     public List<RetentionBoundary> DeletedBefore { get; set; } = [];
 
@@ -45,41 +46,83 @@ public sealed class RetentionSettings
     public static List<RetentionBoundary> DeletedBeforeAfter(RetentionSettings replaced, DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(replaced);
-        var added = replaced.EventRules.Select(r => new RetentionBoundary(r.Filter, now - TimeSpan.FromDays(r.Days)));
+        var added = replaced.EventRules.Select(r => new RetentionBoundary(r.Filter, now - TimeSpan.FromDays(r.Days), null, r.Days));
         if (replaced.EventsDays is { } days)
         {
-            added = added.Append(new RetentionBoundary(null, now - TimeSpan.FromDays(days)));
+            added = added.Append(new RetentionBoundary(null, now - TimeSpan.FromDays(days), null, days));
         }
 
         return Merge(replaced.DeletedBefore.Concat(added));
     }
 
     /// <summary>
-    /// <paramref name="boundaries"/>, the latest per filter, at most <see cref="MaxDeletedBefore"/>: past that, the oldest
-    /// filters' are folded into the one for every event (a later boundary only ever builds less again).
+    /// <paramref name="boundaries"/> without those another of the same filter makes redundant (as late, and settled no
+    /// earlier; those still unsettled made one), at most <see cref="MaxDeletedBefore"/>: past that, each filter's are made
+    /// one (the latest, settled when the last of them was), then the oldest filters' folded into the one for every event.
+    /// Either only ever holds back more rollups, further.
     /// </summary>
     public static List<RetentionBoundary> Merge(IEnumerable<RetentionBoundary> boundaries)
     {
-        var latest = boundaries.GroupBy(b => b.Filter, StringComparer.Ordinal).Select(g => g.MaxBy(b => b.Before)!).ToList();
-        var filtered = latest.Where(b => b.Filter is not null).OrderByDescending(b => b.Before).ToList();
-        var all = latest.Find(b => b.Filter is null);
-        if (latest.Count > MaxDeletedBefore)
+        var kept = new List<RetentionBoundary>();
+        foreach (var group in boundaries.GroupBy(b => b.Filter, StringComparer.Ordinal))
         {
-            var kept = filtered.Take(MaxDeletedBefore - 1).ToList();
-            var folded = filtered.Skip(MaxDeletedBefore - 1).Max(b => b.Before);
-            all = new RetentionBoundary(null, all is { } a && a.Before > folded ? a.Before : folded);
-            filtered = kept;
+            // Latest first, each kept only when settled after every later one (unsettled: after all of them).
+            var unsettled = group.Where(b => b.Settled is null).ToList();
+            var candidates = group.Where(b => b.Settled is not null).Concat(unsettled.Count > 0 ? [Combine(group.Key, unsettled)] : []);
+            DateTimeOffset? settled = null;
+            foreach (var boundary in candidates.OrderByDescending(b => b.Before).ThenByDescending(b => b.Settled ?? DateTimeOffset.MaxValue))
+            {
+                var at = boundary.Settled ?? DateTimeOffset.MaxValue;
+                if (settled is null || at > settled)
+                {
+                    kept.Add(boundary);
+                    settled = at;
+                }
+            }
         }
 
-        return [.. (all is null ? filtered : filtered.Append(all)).OrderByDescending(b => b.Before)];
+        if (kept.Count > MaxDeletedBefore)
+        {
+            kept = [.. kept.GroupBy(b => b.Filter, StringComparer.Ordinal).Select(g => Combine(g.Key, g))];
+        }
+
+        if (kept.Count > MaxDeletedBefore)
+        {
+            var filtered = kept.Where(b => b.Filter is not null).OrderByDescending(b => b.Before).ToList();
+            var folded = Combine(null, filtered.Skip(MaxDeletedBefore - 1).Concat(kept.Where(b => b.Filter is null)));
+            kept = [.. filtered.Take(MaxDeletedBefore - 1), folded];
+        }
+
+        return [.. kept.OrderByDescending(b => b.Before)];
+    }
+
+    // One boundary for all of these: the latest, settled once the last of them is (until then, still deleting by the
+    // shortest age of those that may).
+    private static RetentionBoundary Combine(string? filter, IEnumerable<RetentionBoundary> boundaries)
+    {
+        var all = boundaries.ToList();
+        var unsettled = all.Where(b => b.Settled is null).ToList();
+        return unsettled.Count > 0
+            ? new(filter, all.Max(b => b.Before), null, unsettled.Min(b => b.Days))
+            : new(filter, all.Max(b => b.Before), all.Max(b => b.Settled));
     }
 }
 
 /// <summary>
 /// Events matching <see cref="Filter"/> (TQL; null: any event) may have been deleted when stamped before
-/// <see cref="Before"/>.
+/// <see cref="Before"/>, by a policy no retention pass applies since <see cref="Settled"/>. Until then (null) one may
+/// still, further as time passes when it kept events <see cref="Days"/> days (ClickHouse's TTL deletes by it until a pass
+/// replaces it): <see cref="BeforeAt"/>.
 /// </summary>
-public sealed record RetentionBoundary(string? Filter, DateTimeOffset Before);
+public sealed record RetentionBoundary(string? Filter, DateTimeOffset Before, DateTimeOffset? Settled = null, int? Days = null)
+{
+    /// <summary>How far it may have deleted as of <paramref name="now"/>.</summary>
+    public DateTimeOffset BeforeAt(DateTimeOffset now) =>
+        Settled is null && Days is { } days && now - TimeSpan.FromDays(days) > Before ? now - TimeSpan.FromDays(days) : Before;
+
+    /// <summary>Settled at <paramref name="now"/> (unless it is), as far as it may have deleted until then.</summary>
+    public RetentionBoundary Settle(DateTimeOffset now) => Settled is null ? new(Filter, BeforeAt(now), now) : this;
+}
 
 /// <summary>Events matching <see cref="Filter"/> (TQL) are kept <see cref="Days"/> days.</summary>
 public sealed record EventRetentionRule(string Filter, int Days)

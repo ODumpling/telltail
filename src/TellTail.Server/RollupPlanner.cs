@@ -221,18 +221,25 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         return down == time ? down : down + interval;
     }
 
-    // Where the range starts before one's first bucket (Since: where it started, or its first not expired; more than a
-    // bucket apart: not just aligned differently), the one whose buckets go back further (holding events since deleted,
-    // where the other holds what the events still do) wins; then covering
-    // more of the range (from the start beats any start); then the longer interval (fewer rows).
+    // Where the range starts before one's first bucket (Since: where it started, or its first not expired), the one whose
+    // buckets surely go back further (its first bucket ends by the other's first starts: not just aligned differently)
+    // wins, holding events since deleted where the other reads what the events still hold; then covering more of the
+    // range (from the start beats any start); then the longer interval (fewer rows).
     private static bool Better(
         DateTimeOffset? start, (DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) a, TimeSpan aInterval,
         (DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) b, TimeSpan bInterval)
     {
-        var bucket = aInterval > bInterval ? aInterval : bInterval;
-        if ((a.Since - b.Since).Duration() > bucket && (start is null || start < (a.Since > b.Since ? a.Since : b.Since)))
+        if (start is null || start < (a.Since > b.Since ? a.Since : b.Since))
         {
-            return a.Since < b.Since;
+            if (a.Since + aInterval <= b.Since)
+            {
+                return true;
+            }
+
+            if (b.Since + bInterval <= a.Since)
+            {
+                return false;
+            }
         }
 
         if ((a.From is null) != (b.From is null))

@@ -42,10 +42,11 @@ Not included:
 - **The [object storage inputs'](/ingest/object-storage) progress** (which objects each has read). Restoring an older copy
   would read, and store again, every object finished since, so a restore leaves it as it is.
 - **[Rollup](/features/rollups) buckets**, which are in event storage, and the hours of late events the rollups are still
-  to build again (restoring older ones would forget those noted since). A restored rollup reads the buckets event storage
-  has for it, or builds them again from the events. How far retention may have deleted events (which rollups never
-  build late events in again before) is about the events stored here, so the restore keeps it, adding what the
-  restored retention policy's own record says.
+  to build again (restoring older ones would forget those noted since). A restored rollup this server still builds
+  reads the buckets event storage has for it; one deleted or changed since the backup (which missed the late events
+  noted meanwhile) is built again from the events, as is one event storage holds nothing for. How far retention may
+  have deleted events (which rollups never build late events in again before) is about the events stored here, so the
+  restore keeps it, adding what the restored retention policy's own record says.
 - Configuration (`appsettings.json`, environment variables), installed [plugins](/features/plugins) and TLS certificates.
 
 ## Back up

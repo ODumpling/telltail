@@ -1469,6 +1469,9 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<Guid>("DataKey")
                         .HasColumnType("uuid");
 
+                    b.Property<DateTimeOffset>("DataKeyAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Description")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
@@ -1520,6 +1523,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasColumnType("bigint");
 
                     b.Property<long>("Hour")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("Queued")
                         .HasColumnType("bigint");
 
                     b.HasKey("Id");

@@ -440,8 +440,17 @@ public sealed class RollupTests : IAsyncDisposable
             new() { EventsDays = 5, EventRules = [new("@Service = 'debug'", 1)], DeletedBefore = [new(null, now - TimeSpan.FromDays(9)), new("@Level = 'Debug'", now - TimeSpan.FromDays(3))] },
             now);
         Assert.Equal(
-            [new(null, now - TimeSpan.FromDays(5)), new("@Level = 'Debug'", now - TimeSpan.FromDays(3)), new("@Service = 'debug'", now - TimeSpan.FromDays(1))],
+            [new(null, now - TimeSpan.FromDays(5), null, 5), new("@Level = 'Debug'", now - TimeSpan.FromDays(3)), new("@Service = 'debug'", now - TimeSpan.FromDays(1), null, 1)],
             replaced.OrderBy(b => b.Filter, StringComparer.Ordinal));
+
+        // Until a pass applies the policy that replaced it, one may still delete by its age (ClickHouse's TTL does): as of
+        // now; settled, as of then.
+        var pending = new TellTail.Data.Retention.RetentionBoundary(null, now - TimeSpan.FromDays(10), null, 1);
+        Assert.Equal(now - TimeSpan.FromDays(1) + TimeSpan.FromHours(1), RollupRunner.Horizon(new() { DeletedBefore = [pending] }, null, now));
+        var applied = pending.Settle(now - TimeSpan.FromDays(2));
+        Assert.Equal(new TellTail.Data.Retention.RetentionBoundary(null, now - TimeSpan.FromDays(3), now - TimeSpan.FromDays(2)), applied);
+        Assert.Equal(now - TimeSpan.FromDays(3) + TimeSpan.FromHours(1), RollupRunner.Horizon(new() { DeletedBefore = [applied] }, null, now));
+        Assert.Equal(applied, applied.Settle(now));
 
         // Past the most kept, the oldest filters' boundaries are folded into the one for every event.
         var many = TellTail.Data.Retention.RetentionSettings.Merge(
@@ -450,6 +459,35 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal(TellTail.Data.Retention.RetentionSettings.MaxDeletedBefore, many.Count);
         Assert.Equal(now - TimeSpan.FromDays(100 - 10), Assert.Single(many, b => b.Filter is null).Before);
         Assert.Equal(Enumerable.Range(11, 49).Select(i => $"Shard = {i}").Order(StringComparer.Ordinal), many.Where(b => b.Filter is not null).Select(b => b.Filter!).Order(StringComparer.Ordinal));
+
+        // A boundary settled an hour or more before the rollup's data key was given doesn't hold it back; one settled
+        // later, or not yet, does (and every one, without a start).
+        var settledAt = now - TimeSpan.FromDays(3);
+        var settledEarlier = new TellTail.Data.Retention.RetentionSettings
+        {
+            DeletedBefore = [new(null, now - TimeSpan.FromDays(10), settledAt), new(null, now - TimeSpan.FromDays(20))],
+        };
+        Assert.Equal(now - TimeSpan.FromDays(20) + TimeSpan.FromHours(1), RollupRunner.Horizon(settledEarlier, null, now, settledAt + TimeSpan.FromHours(1)));
+        Assert.Equal(now - TimeSpan.FromDays(10) + TimeSpan.FromHours(1), RollupRunner.Horizon(settledEarlier, null, now, settledAt + TimeSpan.FromMinutes(59)));
+        Assert.Equal(now - TimeSpan.FromDays(10) + TimeSpan.FromHours(1), RollupRunner.Horizon(settledEarlier, null, now));
+        Assert.Null(RollupRunner.Horizon(new() { DeletedBefore = [new(null, now - TimeSpan.FromDays(10), settledAt)] }, null, now, now));
+
+        // Of one filter's, those another is as late as and settled no later than go; past the most kept, each filter's are
+        // made one (the latest, settled once all are).
+        Assert.Equal(
+            [new(null, now - TimeSpan.FromDays(10), settledAt), new(null, now - TimeSpan.FromDays(20))],
+            TellTail.Data.Retention.RetentionSettings.Merge(
+            [
+                new(null, now - TimeSpan.FromDays(20)), new(null, now - TimeSpan.FromDays(25)), new(null, now - TimeSpan.FromDays(10), settledAt),
+                new(null, now - TimeSpan.FromDays(30), settledAt - TimeSpan.FromDays(1)),
+            ]));
+        var steps = TellTail.Data.Retention.RetentionSettings.Merge(
+            Enumerable.Range(1, 60).Select(i => new TellTail.Data.Retention.RetentionBoundary("@Level = 'Debug'", now - TimeSpan.FromDays(i), settledAt + TimeSpan.FromHours(i))));
+        Assert.Equal(new TellTail.Data.Retention.RetentionBoundary("@Level = 'Debug'", now - TimeSpan.FromDays(1), settledAt + TimeSpan.FromHours(60)), Assert.Single(steps));
+        Assert.Equal(
+            new TellTail.Data.Retention.RetentionBoundary("@Level = 'Debug'", now - TimeSpan.FromDays(1)),
+            Assert.Single(TellTail.Data.Retention.RetentionSettings.Merge(Enumerable.Range(1, 60).Select(i => new TellTail.Data.Retention.RetentionBoundary(
+                "@Level = 'Debug'", now - TimeSpan.FromDays(i), i == 60 ? null : settledAt + TimeSpan.FromHours(i))))));
 
         var server = Server();
         var client = server.CreateAuthenticatedClient();
@@ -480,6 +518,18 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal((RollupRunner.MaxLateHoursPerPass, (string?)null), (pass.LateHours, pass.Error));
         Assert.Equal((100 - RollupRunner.MaxLateHoursPerPass) * 2, await db.RollupLateHours.CountAsync(Ct));
         Assert.Equal(first + RollupRunner.MaxLateHoursPerPass, await db.RollupLateHours.MinAsync(h => h.Hour, Ct));
+
+        // An hour noted again (its notes replaced by one) keeps its turn: the next pass takes it with the 47 after it.
+        var waiting = first + RollupRunner.MaxLateHoursPerPass;
+        var late = new RollupLateEvents(
+            server.Services.GetRequiredService<IServiceScopeFactory>(), Microsoft.Extensions.Options.Options.Create(new RollupOptions()), TimeProvider.System,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<RollupLateEvents>.Instance);
+        late.OnCommitted([Event(RollupLateEvents.HourStart(waiting).AddMinutes(30))]);
+        await late.FlushAsync(Ct);
+        Assert.Single(await db.RollupLateHours.Where(h => h.Hour == waiting).ToListAsync(Ct));
+        pass = await runner.RunAsync(cancellationToken: Ct);
+        Assert.Equal((RollupRunner.MaxLateHoursPerPass, (string?)null), (pass.LateHours, pass.Error));
+        Assert.Equal(waiting + RollupRunner.MaxLateHoursPerPass, await db.RollupLateHours.MinAsync(h => h.Hour, Ct));
     }
 
     // A rollup whose writes fail says so (status failing, why) while the others build; one failing to build late events
@@ -573,11 +623,14 @@ public sealed class RollupTests : IAsyncDisposable
         (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 2 }, Ct)).EnsureSuccessStatusCode();
         await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct);
         (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 7 }, Ct)).EnsureSuccessStatusCode();
+        // Applied since (settled): the rollup had built its buckets before, so it still counts what was deleted.
+        await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct);
         using var scope = server.Services.CreateScope();
         var retention = await scope.ServiceProvider.GetRequiredService<TellTail.Data.Retention.RetentionSettingsService>().GetAsync(Ct);
         var deleted = Assert.Single(retention.DeletedBefore);
         Assert.Null(deleted.Filter);
         Assert.InRange(deleted.Before, now.AddDays(-2), DateTimeOffset.UtcNow.AddDays(-2));
+        Assert.NotNull(deleted.Settled);
 
         // A late event five days back, in an hour retention emptied: noted, and left out.
         var late = now.AddDays(-5);
@@ -588,6 +641,53 @@ public sealed class RollupTests : IAsyncDisposable
         var pass = await runner.RunAsync(now, Ct);
         Assert.Equal((1, 0, (string?)null), (pass.LateHours, pass.Written, pass.Error));
         Assert.Equal(built.GetProperty("rows").GetRawText(), (await QueryAsync(client, range)).GetProperty("rows").GetRawText());
+    }
+
+    // A rollup started (its data key given) an hour or more after retention applied a longer policy never counted what
+    // the shorter one deleted: late events before that boundary are built into it, so it answers as the events do. The
+    // boundary settles only once a pass has applied the policy that is still saved.
+    [Fact]
+    public async Task Late_events_are_built_into_a_rollup_started_after_retention_was_made_longer()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-6), now.AddDays(-1));
+        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        var retentionRunner = server.Services.GetRequiredService<RetentionRunner>();
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 2 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await retentionRunner.RunAsync(Ct)).Error);
+        (await client.PutAsJsonAsync("/api/retention", new { }, Ct)).EnsureSuccessStatusCode();
+        using var scope = server.Services.CreateScope();
+        var settings = scope.ServiceProvider.GetRequiredService<TellTail.Data.Retention.RetentionSettingsService>();
+        var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+        Assert.Null(Assert.Single((await settings.GetAsync(Ct)).DeletedBefore).Settled);
+
+        // Not by a pass of the policy replaced (read before the save), only by one of the policy saved.
+        Assert.False(await settings.SettleAsync(new() { EventsDays = 2 }, DateTimeOffset.UtcNow, Ct));
+        Assert.Null(Assert.Single((await settings.GetAsync(Ct)).DeletedBefore).Settled);
+        var applying = DateTimeOffset.UtcNow;
+        Assert.Null((await retentionRunner.RunAsync(Ct)).Error);
+        var settled = Assert.Single((await settings.GetAsync(Ct)).DeletedBefore).Settled;
+        Assert.NotNull(settled);
+        Assert.InRange(settled.Value, applying, DateTimeOffset.UtcNow);
+        Assert.False(await settings.SettleAsync(await settings.GetAsync(Ct), DateTimeOffset.UtcNow, Ct));
+
+        // A rollup made two hours after that pass (its data key given then).
+        await CreateAsync(client, new { name = "count", query = "select count(*)", interval = "1h" });
+        await db.Rollups.ExecuteUpdateAsync(s => s.SetProperty(r => r.DataKeyAt, settled.Value.AddHours(2)), Ct);
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+
+        // A late event five days back, before the boundary: built in.
+        var late = now.AddDays(-5);
+        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = RollupLateEvents.HourOf(late) });
+        await db.SaveChangesAsync(Ct);
+        var pass = await runner.RunAsync(now, Ct);
+        Assert.Equal((1, 1, (string?)null), (pass.LateHours, pass.Written, pass.Error));
+        await AssertFromRollupAsync(client, "select count(*)", now.AddDays(-7), now.AddDays(-2));
+        await AssertFromRollupAsync(client, "select count(*) group by time(1h)", now.AddDays(-7), now.AddDays(-2));
     }
 
     // Of two rollups matching a query that starts before both, the one whose buckets go back further answers: one that
@@ -630,6 +730,49 @@ public sealed class RollupTests : IAsyncDisposable
         var result = await QueryAsync(client, new { query = "select count(*)", from = now.AddDays(-7), to = now.AddHours(-1) });
         Assert.Equal("all", result.GetProperty("rollup").GetProperty("name").GetString());
         await AssertFromRollupAsync(client, "select count(*)", now.AddDays(-7), now.AddHours(-1));
+    }
+
+    // Of two rollups of one interval started a bucket apart, the earlier answers a range from before both: its first bucket
+    // counts events retention has deleted since, though the other, built further, covers as much of the range.
+    [Fact]
+    public async Task A_query_reads_the_rollup_started_a_bucket_earlier()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var hour = TimeSpan.FromHours(1);
+        var start = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-6), hour);
+        (await client.PostAsJsonAsync(
+            "/api/ingest/json",
+            new[] { new { timestamp = start.AddMinutes(10), service = "a", message = "m" }, new { timestamp = start.AddMinutes(70), service = "a", message = "m" } },
+            Ct)).EnsureSuccessStatusCode();
+        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        await CreateAsync(client, new { name = "earlier", query = "select count(*)", interval = "1h" });
+        await CreateAsync(client, new { name = "later", query = "select count(*)", interval = "1h" });
+        Dictionary<string, Guid> keys;
+        using (var scope = server.Services.CreateScope())
+        {
+            keys = await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.ToDictionaryAsync(r => r.Name, r => r.DataKey, Ct);
+        }
+
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        var shape = RollupShape.Parse("select count(*)", hour);
+        async Task BuildAsync(Guid key, DateTimeOffset from, DateTimeOffset to)
+        {
+            await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+            await store.WriteRollupAsync(new RollupWrite(key, shape, from, to, Advance: true), Ct);
+        }
+
+        // "earlier" counts both events, which retention then deletes; "later" starts a bucket on, and is built further.
+        await BuildAsync(keys["earlier"], start, start.AddHours(3));
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 2 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct)).Error);
+        await BuildAsync(keys["later"], start.AddHours(1), start.AddHours(5));
+        server.Services.GetRequiredService<RollupCatalog>().ProgressChanged();
+
+        var result = await QueryAsync(client, new { query = "select count(*)", from = start, to = start.AddHours(5) });
+        Assert.Equal("earlier", result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal("[[2]]", result.GetProperty("rows").GetRawText());
+        Assert.Equal("[[0]]", (await QueryAsync(client, new { query = "select count(*)", from = start, to = start.AddHours(5), rollups = false })).GetProperty("rows").GetRawText());
     }
 
     // A rollup kept for less than it builds behind starts where it builds to, with nothing to build; one whose leader was

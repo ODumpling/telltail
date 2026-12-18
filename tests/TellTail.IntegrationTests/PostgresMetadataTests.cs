@@ -207,6 +207,46 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     }
 
     [Fact]
+    public async Task A_rollup_name_taken_by_another_request_mid_save_is_refused_on_postgres()
+    {
+        var connection = NewDatabase();
+        var race = new RaceOnSave("Rollups");
+        await using var server = TellTailFactory.WithDataPath(
+            _dataPath, PostgresSettings(connection), services: services => services.ConfigureDbContext<PostgresMetadataDbContext>(o => o.AddInterceptors(race)));
+        var admin = server.CreateAuthenticatedClient();
+        async Task<int> Create(string name)
+        {
+            var created = await admin.PostAsJsonAsync("/api/rollups", new { name, query = "select count(*)", interval = "1h" }, Ct);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            return (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        }
+
+        var mine = await Create("Mine");
+        var theirs = await Create("Theirs");
+        // Another request takes the name after this one checked it; the unique index refuses the save, and the request's
+        // transaction (rolled back to EF Core's savepoint) must still answer whether the name is taken.
+        Func<PostgresMetadataDbContext, Task<int>> Rename(string name) => db => db.Rollups.Where(r => r.Id == theirs)
+            .ExecuteUpdateAsync(set => set.SetProperty(r => r.Name, name).SetProperty(r => r.NormalizedName, name.ToUpperInvariant()), Ct);
+        async Task AssertTaken(HttpResponseMessage response, string name)
+        {
+            Assert.Equal(1, race.Changed);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.Equal($"There's already a rollup called {name} (names ignore case).", problem.GetProperty("errors").GetProperty("name")[0].GetString());
+        }
+
+        race.Arm(connection, Rename("Errors"));
+        await AssertTaken(await admin.PutAsJsonAsync($"/api/rollups/{mine}", new { name = "errors", query = "select count(*)", interval = "1h" }, Ct), "errors");
+        race.Arm(connection, Rename("Warnings"));
+        await AssertTaken(await admin.PostAsJsonAsync("/api/rollups", new { name = "warnings", query = "select count(*)", interval = "1h" }, Ct), "warnings");
+
+        var names = (await admin.GetFromJsonAsync<JsonElement>("/api/rollups", Ct)).EnumerateArray().Select(r => r.GetProperty("name").GetString()).ToList();
+        Assert.Equal(["Mine", "Warnings"], names);
+        var audit = await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=rollup.update", Ct);
+        Assert.Empty(audit.GetProperty("entries").EnumerateArray());
+    }
+
+    [Fact]
     public async Task An_alert_rule_whose_channel_is_deleted_mid_save_is_a_conflict_on_postgres()
     {
         var connection = NewDatabase();

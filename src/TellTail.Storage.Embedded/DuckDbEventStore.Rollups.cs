@@ -110,8 +110,11 @@ public sealed partial class DuckDbEventStore : IRollupStore
             segments = [.. segments.Where(s => mayMatch(s.Path))];
         }
 
+        // The segments archived as listed: the parts are sized by them, and those archived since are read from their local
+        // files (kept while this write runs), so a later part never downloads more than it was sized for.
+        var archived = segments.Where(s => _archived.ContainsKey(s.Path)).Select(s => s.Path).ToHashSet(StringComparer.Ordinal);
         var budget = _archiveCache?.Capacity ?? long.MaxValue;
-        var archivedBytes = segments.Sum(s => _archived.GetValueOrDefault(s.Path)?.Bytes ?? 0);
+        var archivedBytes = segments.Sum(s => archived.Contains(s.Path) ? _archived.GetValueOrDefault(s.Path)?.Bytes ?? 0 : 0);
         var watermark = await RollupWatermarkAsync(connection, write.Key, cancellationToken)
             ?? throw new InvalidOperationException($"Rollup {write.Key} isn't in the store (deleted meanwhile).");
         if (write.Advance ? watermark != write.From : write.To > watermark)
@@ -119,7 +122,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
             throw new InvalidOperationException($"Rollup {write.Key} reaches {watermark:O}: can't write {write.From:O} to {write.To:O} (advance: {write.Advance}).");
         }
 
-        List<List<SegmentFile>> parts = archivedBytes > budget ? [.. SegmentBatches(segments, budget)] : [segments];
+        List<List<SegmentFile>> parts = archivedBytes > budget ? [.. SegmentBatches(segments, archived, budget)] : [segments];
         var partial = parts.Count > 1;
         if (partial)
         {
@@ -136,7 +139,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
         {
             // Each part's downloads held only while it is read (the whole write's lease keeps the segment files).
             using var partLease = partial ? EnterMaintenance() : null;
-            var fetched = await FetchAsync(parts[i], cancellationToken);
+            var fetched = await FetchAsync(parts[i], cancellationToken, archived);
             var source = new QuerySource(read, fetched);
             var (relation, relationParameters) = source.Relation(this, hot: i == 0, fetched);
             var states = SqlTranslator.TranslateRollupStates(
@@ -200,13 +203,13 @@ public sealed partial class DuckDbEventStore : IRollupStore
             ("key", write.Key), ("w_from", write.From), ("w_to", write.To));
 
     // Segments in order, in batches of at most budget archived bytes (local ones count nothing); one bigger goes alone.
-    private IEnumerable<List<SegmentFile>> SegmentBatches(List<SegmentFile> segments, long budget)
+    private IEnumerable<List<SegmentFile>> SegmentBatches(List<SegmentFile> segments, IReadOnlySet<string> archived, long budget)
     {
         var batch = new List<SegmentFile>();
         long bytes = 0;
         foreach (var segment in segments)
         {
-            var size = _archived.GetValueOrDefault(segment.Path)?.Bytes ?? 0;
+            var size = archived.Contains(segment.Path) ? _archived.GetValueOrDefault(segment.Path)?.Bytes ?? 0 : 0;
             if (batch.Count > 0 && bytes + size > budget)
             {
                 yield return batch;

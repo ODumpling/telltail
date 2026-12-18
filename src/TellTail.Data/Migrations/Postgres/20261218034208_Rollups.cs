@@ -27,7 +27,8 @@ namespace TellTail.Data.Migrations.Postgres
                         .Annotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn),
                     Hour = table.Column<long>(type: "bigint", nullable: false),
                     FromTicks = table.Column<long>(type: "bigint", nullable: false),
-                    DataKey = table.Column<Guid>(type: "uuid", nullable: true)
+                    DataKey = table.Column<Guid>(type: "uuid", nullable: true),
+                    Queued = table.Column<long>(type: "bigint", nullable: true)
                 },
                 constraints: table =>
                 {
@@ -47,6 +48,7 @@ namespace TellTail.Data.Migrations.Postgres
                     Interval = table.Column<TimeSpan>(type: "interval", nullable: false),
                     RetainDays = table.Column<int>(type: "integer", nullable: true),
                     DataKey = table.Column<Guid>(type: "uuid", nullable: false),
+                    DataKeyAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
                     BuildError = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)

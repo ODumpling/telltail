@@ -1432,6 +1432,9 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<Guid>("DataKey")
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTimeOffset>("DataKeyAt")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Description")
                         .HasMaxLength(500)
                         .HasColumnType("TEXT");
@@ -1481,6 +1484,9 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasColumnType("INTEGER");
 
                     b.Property<long>("Hour")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("Queued")
                         .HasColumnType("INTEGER");
 
                     b.HasKey("Id");

@@ -301,7 +301,7 @@ public sealed partial class RollupRunner(
 
         // Read again before each write: a policy shortened (and run) since the pass started, or since the last write, may
         // have deleted events the write would otherwise drop from buckets that count them.
-        async Task<DateTimeOffset?> HorizonAsync(Predicate? where, DateTimeOffset? floor)
+        async Task<DateTimeOffset?> HorizonAsync(Predicate? where, DateTimeOffset? floor, DateTimeOffset started)
         {
             var retention = await settings.GetAsync(cancellationToken);
             if (parsed is not { } p || !p.Settings.EventRules.SequenceEqual(retention.EventRules) || !p.Settings.DeletedBefore.SequenceEqual(retention.DeletedBefore))
@@ -309,7 +309,7 @@ public sealed partial class RollupRunner(
                 parsed = (retention, RuleFilters(retention));
             }
 
-            return Later(Horizon(retention, parsed.Value.Filters, where, clock()), floor);
+            return Later(Horizon(retention, parsed.Value.Filters, where, clock(), started), floor);
         }
 
         var built = definitions
@@ -323,7 +323,7 @@ public sealed partial class RollupRunner(
         }
 
         // The hours noted first (each once, however many nodes or saves noted it), and every note of them read now.
-        var hours = await db.RollupLateHours.GroupBy(h => h.Hour).Select(g => new { Hour = g.Key, First = g.Min(h => h.Id) })
+        var hours = await db.RollupLateHours.GroupBy(h => h.Hour).Select(g => new { Hour = g.Key, First = g.Min(h => h.Queued ?? h.Id) })
             .OrderBy(h => h.First).Take(MaxLateHoursPerPass).Select(h => h.Hour).ToListAsync(cancellationToken);
         if (hours.Count == 0)
         {
@@ -376,7 +376,7 @@ public sealed partial class RollupRunner(
                     for (var at = from; at < to;)
                     {
                         // Only buckets from the horizon on (whole ones).
-                        if (await HorizonAsync(shape.Where, floor) is { } horizon && at < RollupPlanner.AlignUp(horizon, shape.Interval))
+                        if (await HorizonAsync(shape.Where, floor, entry.Definition.DataKeyAt) is { } horizon && at < RollupPlanner.AlignUp(horizon, shape.Interval))
                         {
                             at = RollupPlanner.AlignUp(horizon, shape.Interval);
                             if (at >= to)
@@ -458,21 +458,29 @@ public sealed partial class RollupRunner(
     /// (<see cref="RetentionSettings.DeletedBefore"/>), so a rewrite never drops events retention deleted; null when they
     /// are kept for good and always were. A rule (or an earlier one) is left out only when its filter and
     /// <paramref name="where"/> can't both hold (<see cref="PredicateOverlap.Disjoint"/>, such as
-    /// <c>@Service = 'debug'</c> and <c>@Service = 'payments'</c>).
+    /// <c>@Service = 'debug'</c> and <c>@Service = 'payments'</c>), and an earlier one also when it settled an hour or
+    /// more before <paramref name="started"/> (when the rollup's data key was given, for clocks a little apart): no
+    /// bucket of it was built before retention stopped deleting by that policy, so none counts what it deleted.
     /// </summary>
-    public static DateTimeOffset? Horizon(RetentionSettings retention, Predicate? where, DateTimeOffset now) =>
-        Horizon(retention, RuleFilters(retention), where, now);
+    public static DateTimeOffset? Horizon(RetentionSettings retention, Predicate? where, DateTimeOffset now, DateTimeOffset? started = null) =>
+        Horizon(retention, RuleFilters(retention), where, now, started);
 
-    private static DateTimeOffset? Horizon(RetentionSettings retention, RetentionFilters filters, Predicate? where, DateTimeOffset now)
+    private static DateTimeOffset? Horizon(RetentionSettings retention, RetentionFilters filters, Predicate? where, DateTimeOffset now, DateTimeOffset? started)
     {
         var days = retention.EventRules.Where((_, i) => !PredicateOverlap.Disjoint(filters.Rules[i], where)).Select(r => r.Days)
             .Concat(retention.EventsDays is { } d ? [d] : []).ToList();
         var horizon = days.Count == 0 ? (DateTimeOffset?)null : now - TimeSpan.FromDays(days.Min()) + RetentionMargin;
         for (var i = 0; i < retention.DeletedBefore.Count; i++)
         {
-            if (retention.DeletedBefore[i].Filter is null || !PredicateOverlap.Disjoint(filters.DeletedBefore[i], where))
+            var boundary = retention.DeletedBefore[i];
+            if (boundary.Settled is { } settled && started is { } start && settled + RetentionMargin <= start)
             {
-                horizon = Later(horizon, retention.DeletedBefore[i].Before + RetentionMargin);
+                continue;
+            }
+
+            if (boundary.Filter is null || !PredicateOverlap.Disjoint(filters.DeletedBefore[i], where))
+            {
+                horizon = Later(horizon, boundary.BeforeAt(now) + RetentionMargin);
             }
         }
 
@@ -643,17 +651,24 @@ public sealed partial class RollupLateEvents(IServiceScopeFactory scopes, IOptio
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             var noted = hours.Keys.ToList();
             var earlier = await db.RollupLateHours.Where(h => h.DataKey == null && noted.Contains(h.Hour))
-                .Select(h => new { h.Id, h.Hour, h.FromTicks }).ToListAsync(cancellationToken);
+                .Select(h => new { h.Id, h.Hour, h.FromTicks, Queued = h.Queued ?? h.Id }).ToListAsync(cancellationToken);
             var notes = hours.ToDictionary(h => h.Key, h => new RollupLateHour { Hour = h.Key, FromTicks = h.Value });
             foreach (var note in earlier)
             {
-                notes[note.Hour].FromTicks = Math.Min(notes[note.Hour].FromTicks, note.FromTicks);
+                // From the earliest late event, in the earliest place in the queue.
+                var replacing = notes[note.Hour];
+                replacing.FromTicks = Math.Min(replacing.FromTicks, note.FromTicks);
+                replacing.Queued = replacing.Queued is { } place && place < note.Queued ? place : note.Queued;
             }
 
             db.RollupLateHours.AddRange(notes.Values);
             await db.SaveChangesAsync(cancellationToken);
-            var replaced = earlier.Select(h => h.Id).ToList();
-            await db.RollupLateHours.Where(h => replaced.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
+            if (earlier.Count > 0)
+            {
+                var replaced = earlier.Select(h => h.Id).ToList();
+                await db.RollupLateHours.Where(h => replaced.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
+            }
+
             await transaction.CommitAsync(cancellationToken);
         }
         catch

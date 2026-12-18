@@ -26,7 +26,8 @@ namespace TellTail.Data.Migrations.Sqlite
                         .Annotation("Sqlite:Autoincrement", true),
                     Hour = table.Column<long>(type: "INTEGER", nullable: false),
                     FromTicks = table.Column<long>(type: "INTEGER", nullable: false),
-                    DataKey = table.Column<Guid>(type: "TEXT", nullable: true)
+                    DataKey = table.Column<Guid>(type: "TEXT", nullable: true),
+                    Queued = table.Column<long>(type: "INTEGER", nullable: true)
                 },
                 constraints: table =>
                 {
@@ -46,6 +47,7 @@ namespace TellTail.Data.Migrations.Sqlite
                     Interval = table.Column<TimeSpan>(type: "TEXT", nullable: false),
                     RetainDays = table.Column<int>(type: "INTEGER", nullable: true),
                     DataKey = table.Column<Guid>(type: "TEXT", nullable: false),
+                    DataKeyAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
                     BuildError = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false)

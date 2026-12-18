@@ -145,6 +145,58 @@ public sealed class BackupTests : IDisposable
         Assert.InRange(debug.Before, before.AddDays(-1), after.AddDays(-1));
     }
 
+    // A rollup deleted since the backup missed late events meanwhile (noted only for rollups there are): restored, it is
+    // built again from the events under a new data key, not read from the buckets it left; one built all along keeps its.
+    [Fact]
+    public async Task A_restored_rollup_no_longer_built_here_is_built_again_from_the_events()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var hour = TellTail.Server.RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-5), TimeSpan.FromHours(1));
+        (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(10), service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+        async Task<int> CreateRollupAsync(string name, string query)
+        {
+            var created = await admin.PostAsJsonAsync("/api/rollups", new { name, query, interval = "1h" }, Ct);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            return (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        }
+
+        var deleted = await CreateRollupAsync("count", "select count(*)");
+        await CreateRollupAsync("services", "select count(*) group by @Service");
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        Dictionary<string, Guid> KeysNow()
+        {
+            using var scope = server.Services.CreateScope();
+            return scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.AsNoTracking().ToDictionary(r => r.Name, r => r.DataKey);
+        }
+
+        var before = KeysNow();
+        var archive = await CreateAsync(admin);
+        (await admin.DeleteAsync($"/api/rollups/{deleted}", Ct)).EnsureSuccessStatusCode();
+
+        // A late event in a bucket both built, built in again for the rollup there is only.
+        (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(20), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
+        var pass = await runner.RunAsync(cancellationToken: Ct);
+        Assert.Equal((1, 1, (string?)null), (pass.LateHours, pass.Written, pass.Error));
+
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
+        var after = KeysNow();
+        Assert.NotEqual(before["count"], after["count"]);
+        Assert.Equal(before["services"], after["services"]);
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        admin = server.CreateAuthenticatedClient();
+        foreach (var query in new[] { "select count(*)", "select count(*) group by @Service" })
+        {
+            var body = new { query, from = hour.AddHours(-1), to = hour.AddHours(2) };
+            var raw = await (await admin.PostAsJsonAsync("/api/query", new { body.query, body.from, body.to, rollups = false }, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+            var fast = await (await admin.PostAsJsonAsync("/api/query", body, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.True(fast.TryGetProperty("rollup", out _), $"No rollup answered {query}.");
+            Assert.Equal(raw.GetProperty("rows").GetRawText(), fast.GetProperty("rows").GetRawText());
+        }
+    }
+
     // Preflights answer from cached origins: a restore drops them on this node, so a public key it removes stops at once.
     [Fact]
     public async Task A_restore_drops_the_cached_preflight_origins()

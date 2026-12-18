@@ -43,6 +43,12 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
     /// <summary>Adds a rollup; inside the caller's transaction, which holds the count's lock (Postgres) until it commits.</summary>
     public async Task<RollupChange> CreateAsync(RollupInput input, CancellationToken cancellationToken = default)
     {
+        if (db.Database.CurrentTransaction is null)
+        {
+            // Without one, the lock would be released before the count.
+            throw new InvalidOperationException("Create a rollup inside a transaction.");
+        }
+
         await db.Database.WaitForTransactionLockAsync(RollupDefinition.LockKey, cancellationToken);
         if (await db.Rollups.CountAsync(cancellationToken) >= RollupDefinition.MaxCount)
         {
@@ -56,7 +62,7 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
             return refused;
         }
 
-        rollup.DataKey = Guid.NewGuid();
+        (rollup.DataKey, rollup.DataKeyAt) = (Guid.NewGuid(), now);
         db.Rollups.Add(rollup);
         return await SaveAsync(rollup, null, cancellationToken);
     }
@@ -78,7 +84,7 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         if (Signature(before) is not { } signature || signature != Signature(rollup))
         {
             // Its buckets would hold something else: build them again.
-            rollup.DataKey = Guid.NewGuid();
+            (rollup.DataKey, rollup.DataKeyAt) = (Guid.NewGuid(), time.GetUtcNow());
             rollup.BuildError = null;
         }
 
@@ -96,9 +102,10 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         }
 
         var before = Copy(rollup);
-        rollup.DataKey = Guid.NewGuid();
+        var now = time.GetUtcNow();
+        (rollup.DataKey, rollup.DataKeyAt) = (Guid.NewGuid(), now);
         rollup.BuildError = null;
-        rollup.UpdatedAt = time.GetUtcNow();
+        rollup.UpdatedAt = now;
         return await SaveAsync(rollup, before, cancellationToken);
     }
 
@@ -154,7 +161,8 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         }
         catch (DbUpdateException) when (before is null || rollup.NormalizedName != before.NormalizedName)
         {
-            // The name's unique index: another change took it meanwhile.
+            // The name's unique index: another change took it meanwhile. EF Core rolled the caller's transaction back to
+            // the savepoint it took before saving, so the transaction can still be asked (Postgres included).
             db.ChangeTracker.Clear();
             if (!await NameTakenAsync(rollup.NormalizedName, rollup.Id, CancellationToken.None))
             {
@@ -252,6 +260,7 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         Interval = rollup.Interval,
         RetainDays = rollup.RetainDays,
         DataKey = rollup.DataKey,
+        DataKeyAt = rollup.DataKeyAt,
         BuildError = rollup.BuildError,
         CreatedAt = rollup.CreatedAt,
         UpdatedAt = rollup.UpdatedAt,

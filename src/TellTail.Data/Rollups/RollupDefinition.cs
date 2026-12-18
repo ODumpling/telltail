@@ -51,6 +51,12 @@ public sealed class RollupDefinition
     public Guid DataKey { get; set; }
 
     /// <summary>
+    /// When <see cref="DataKey"/> was given: its buckets were all built after this, so retention boundaries settled well
+    /// before (<c>RetentionSettings.DeletedBefore</c>) don't hold it back.
+    /// </summary>
+    public DateTimeOffset DataKeyAt { get; set; }
+
+    /// <summary>
     /// Why the leader's last pass couldn't build the buckets of <see cref="DataKey"/> (it tries again each pass); null
     /// once one could, and when <see cref="DataKey"/> changes.
     /// </summary>
@@ -86,4 +92,10 @@ public sealed class RollupLateHour
     /// failed, tried again; null for every rollup.
     /// </summary>
     public Guid? DataKey { get; set; }
+
+    /// <summary>
+    /// Its place in the leader's queue, carried by a save that replaces earlier notes of the hour (the earliest of their
+    /// places), so an hour noted again keeps its turn; null: its own <see cref="Id"/>.
+    /// </summary>
+    public long? Queued { get; set; }
 }
