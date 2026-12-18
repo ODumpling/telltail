@@ -266,8 +266,8 @@ public sealed partial class ReportRunner(
 
     /// <summary>
     /// Emails a report that was made: one message to its recipients, one to each email channel (in name order), each
-    /// without the addresses an earlier one was delivered to (whatever the name written with them). Failures, and running
-    /// out of time, are in the outcome, never thrown.
+    /// without the addresses an earlier one was, or may have been, delivered to (whatever the name written with them).
+    /// Failures, and running out of time, are in the outcome, never thrown.
     /// </summary>
     private async Task<ReportOutcome> DeliverAsync(Report report, ReportBuild build, CancellationToken cancellationToken)
     {
@@ -341,6 +341,11 @@ public sealed partial class ReportRunner(
             {
                 var result = await mailer.SendAsync(Compose(report, build, attachment, from, to), $"report “{report.Title}” to {name}", cancellationToken);
                 error = result.Delivered ? null : result.Error;
+                if (result.Unanswered)
+                {
+                    // It may have arrived: a later destination doesn't send it to them again either.
+                    reached.UnionWith(to.Select(a => a.Address));
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -433,6 +438,15 @@ public sealed partial class ReportRunner(
     public bool IsSending(DateTimeOffset? since, DateTimeOffset now) => since is { } at && now - at <= options.Value.RunTimeout + ReportScheduler.InterruptedAfter;
 
     /// <summary>
+    /// How the report's latest run ended; null before the first. One sent by hand whose node stopped mid-way never said:
+    /// its mark (<see cref="Report.SendingSince"/>) outlived it, so it failed, unless another run ended since.
+    /// </summary>
+    public ReportOutcome? LatestRun(Report report, DateTimeOffset now) =>
+        report.SendingSince is { } since && !IsSending(since, now) && !(report.LastRunAt > since)
+            ? new ReportOutcome(ReportRunStatus.Failed, "The node sending it (Send now) stopped before it finished, so it may not have been sent.", since)
+            : report is { LastStatus: { } status, LastRunAt: { } at } ? new ReportOutcome(status, report.LastError, at) : null;
+
+    /// <summary>
     /// Marks the report as being sent by hand, in one conditional update; false if it already is. A report that is gone
     /// (or metadata restored) counts as marked: the run then finds that out.
     /// </summary>
@@ -461,10 +475,12 @@ public sealed partial class ReportRunner(
     public string TookTooLong() =>
         $"It took longer than {QueryLimitOptions.Describe(options.Value.RunTimeout)} (Reports:RunTimeout) and was stopped.";
 
-    private static string Clip(string? text)
+    /// <summary>The text as <see cref="Report.LastError"/> holds it. A cut never splits a surrogate pair: half of one can't be saved to Postgres.</summary>
+    internal static string Clip(string? text)
     {
+        const int Kept = Report.MaxErrorLength - 1;
         text ??= "";
-        return text.Length <= Report.MaxErrorLength ? text : string.Concat(text.AsSpan(0, Report.MaxErrorLength - 1), "…");
+        return text.Length <= Report.MaxErrorLength ? text : string.Concat(text.AsSpan(0, char.IsHighSurrogate(text[Kept - 1]) ? Kept - 1 : Kept), "…");
     }
 
     // ---- Dashboards ----

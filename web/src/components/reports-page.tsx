@@ -121,7 +121,6 @@ export function ReportsPage() {
   const { data: config } = useQuery(reportConfigQuery)
   const { data: auth } = useQuery(authStateQuery)
   const canEdit = hasRole(auth, 'Editor')
-  const queryClient = useQueryClient()
   const [opening, setOpening] = useState<Opening | null>(null)
   const atLimit = config !== undefined && (data?.length ?? 0) >= config.maxReports
   // A link's report opens once the user is known to be an Editor; closing it drops the link's parameters.
@@ -146,11 +145,10 @@ export function ReportsPage() {
         replace: true,
       })
   }
-  // Someone else saved the report being edited: start again from theirs (refetched by then).
-  const reload = (from: Opening) => {
-    const latest = queryClient.getQueryData(reportsQuery.queryKey)?.find((r) => r.id === from.report?.id)
-    if (latest) setOpening({ report: latest })
-    else close(from)
+  // Someone else saved the report being edited: start again from theirs (deleted since: nothing to edit).
+  const reopen = (from: Opening, latest: Report | undefined) => {
+    if (!latest) close(from)
+    else if (current.current === from) setOpening({ report: latest })
   }
 
   return (
@@ -189,7 +187,7 @@ export function ReportsPage() {
           report={shown.report}
           link={opening === null ? search : undefined}
           onDone={() => close(shown)}
-          onReload={() => reload(shown)}
+          onReload={(latest) => reopen(shown, latest)}
         />
       )}
 
@@ -359,21 +357,28 @@ type FormState = {
   enabled: boolean
 }
 
-/** The form's choices for `dashboard`'s variables from saved or linked values (by name, ignoring case). */
+/**
+ * The form's choices for `dashboard`'s variables from saved or linked values (by name, ignoring case), as the variables
+ * are now (see `resolveVariable`): an option since removed, a second value of one that takes one, or All where it is no
+ * longer offered would be refused, and the form has no control to remove it. With nothing left, a run uses the default.
+ */
 function choicesFor(dashboard: Dashboard | undefined, values: Record<string, string[]> | undefined): Record<string, VariableChoice> {
   const choices: Record<string, VariableChoice> = {}
   for (const variable of dashboard?.variables ?? []) {
     const key = Object.keys(values ?? {}).find((k) => k.toLowerCase() === variable.name.toLowerCase())
     const given = key === undefined ? undefined : values![key]
-    choices[variable.name] =
-      given === undefined
-        ? { mode: 'default', values: [], text: '' }
-        : given.length === 0
-          ? { mode: 'all', values: [], text: '' }
-          : { mode: 'values', values: given, text: given.join('\n') }
+    const known = variable.kind === 'list' ? given?.filter((v) => variable.options.includes(v)) : given
+    const kept = variable.multi ? known : known?.slice(0, 1)
+    choices[variable.name] = kept?.length
+      ? { mode: 'values', values: kept, text: kept.join('\n') }
+      : given?.length === 0 && offersAll(variable)
+        ? { mode: 'all', values: [], text: '' }
+        : { mode: 'default', values: [], text: '' }
   }
   return choices
 }
+
+const offersAll = (variable: DashboardVariable) => variable.includeAll || variable.kind === 'text'
 
 function variablesInput(dashboard: Dashboard | undefined, choices: Record<string, VariableChoice>): Record<string, string[]> {
   const result: Record<string, string[]> = {}
@@ -405,7 +410,15 @@ function validate(form: FormState, dashboard: Dashboard | undefined): Record<str
  * The form once the dashboards are loaded, as they are now: a report's variable values are filled in from its dashboard's
  * variables, so a form made without them (or from an old copy) would save the report without its values.
  */
-function ReportFormLoader({ onDone, ...form }: { report: Report | null; link?: ReportsSearch; onDone: () => void; onReload: () => void }) {
+function ReportFormLoader({
+  onDone,
+  ...form
+}: {
+  report: Report | null
+  link?: ReportsSearch
+  onDone: () => void
+  onReload: (latest: Report | undefined) => void
+}) {
   const [opened] = useState(() => Date.now())
   const dashboards = useQuery({ ...dashboardsQuery, refetchOnMount: 'always' })
   if (dashboards.data && dashboards.dataUpdatedAt >= opened) return <ReportForm {...form} dashboards={dashboards.data} onDone={onDone} />
@@ -480,7 +493,7 @@ function ReportForm({
   link?: ReportsSearch
   dashboards: Dashboard[]
   onDone: () => void
-  onReload: () => void
+  onReload: (latest: Report | undefined) => void
 }) {
   const mounted = useMounted()
   const queryClient = useQueryClient()
@@ -522,12 +535,17 @@ function ReportForm({
       void queryClient.invalidateQueries({ queryKey: reportsQuery.queryKey })
       onDone()
     },
-    onError: async (error) => {
-      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t save the report. Try again.'))
-      if (report && error instanceof ApiError && error.status === 409) {
-        await queryClient.invalidateQueries({ queryKey: reportsQuery.queryKey })
-        if (mounted()) setConflict(true)
-      }
+    onError: (error) => {
+      if (!mounted()) return
+      setErrors(errorsFrom(error, 'Couldn’t save the report. Try again.'))
+      setConflict(report !== null && error instanceof ApiError && error.status === 409)
+    },
+  })
+  const reload = useMutation({
+    mutationFn: () => queryClient.fetchQuery({ ...reportsQuery, staleTime: 0 }),
+    onSuccess: (reports) => onReload(reports.find((r) => r.id === report?.id)),
+    onError: (error) => {
+      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t load their version. Try again.'))
     },
   })
   const makePreview = useMutation({
@@ -540,7 +558,7 @@ function ReportForm({
       if (mounted()) setErrors(errorsFrom(error, 'Couldn’t make the preview. Try again.'))
     },
   })
-  const busy = save.isPending || makePreview.isPending
+  const busy = save.isPending || makePreview.isPending || reload.isPending
 
   function check(): boolean {
     const next = validate(form, dashboard)
@@ -866,8 +884,8 @@ function ReportForm({
       )}
       {conflict && (
         <div>
-          <Button type="button" size="sm" variant="outline" onClick={onReload}>
-            Load their version (drops your changes)
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => reload.mutate()}>
+            {reload.isPending ? 'Loading…' : 'Load their version (drops your changes)'}
           </Button>
         </div>
       )}
@@ -909,7 +927,6 @@ function VariableField({
 }) {
   const id = useId()
   const label = variableLabel(variable)
-  const offersAll = variable.includeAll || variable.kind === 'text'
   const defaultText = variable.default.length > 0 ? variable.default.join(', ') : variable.includeAll ? 'All' : 'first value'
   return (
     <div className="flex flex-col gap-2">
@@ -926,7 +943,7 @@ function VariableField({
           aria-describedby={error ? `${id}-error` : undefined}
         >
           <option value="default">Default ({defaultText})</option>
-          {offersAll && <option value="all">All</option>}
+          {offersAll(variable) && <option value="all">All</option>}
           <option value="values">{variable.kind === 'text' ? 'Text' : 'Choose'}</option>
         </select>
         {choice.mode === 'values' &&

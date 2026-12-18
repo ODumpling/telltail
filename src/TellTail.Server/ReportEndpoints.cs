@@ -240,7 +240,9 @@ public static class ReportEndpoints
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
     }
 
-    private static ReportDto ToDto(Report report, bool editor, DateTimeOffset now, ReportRunner runner) => new(
+    private static ReportDto ToDto(Report report, bool editor, DateTimeOffset now, ReportRunner runner) => ToDto(report, editor, now, runner, runner.LatestRun(report, now));
+
+    private static ReportDto ToDto(Report report, bool editor, DateTimeOffset now, ReportRunner runner, ReportOutcome? latest) => new(
         report.Id,
         report.Title,
         ReportService.KindName(report.Kind),
@@ -262,9 +264,9 @@ public static class ReportEndpoints
         report.CreatedAt,
         report.UpdatedAt,
         report.Version,
-        report.LastRunAt,
-        ReportService.StatusName(report.LastStatus),
-        editor ? report.LastError : null,
+        latest?.At,
+        ReportService.StatusName(latest?.Status),
+        editor ? latest?.Error : null,
         ReportService.NextRun(report, now),
         report.RunningSince is not null || runner.IsSending(report.SendingSince, now));
 }

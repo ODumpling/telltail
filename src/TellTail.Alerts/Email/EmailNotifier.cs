@@ -8,6 +8,7 @@ using MailKit.Security;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MimeKit;
+using MimeKit.IO;
 using TellTail.Data.Alerts;
 
 namespace TellTail.Alerts.Email;
@@ -82,7 +83,11 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
             message.Notification.AttemptsFor(channel, _options.MaxAttempts),
             _options.RetryDelay,
             time,
-            ct => AttemptAsync(mime, ct),
+            async ct =>
+            {
+                var (error, retry, _) = await AttemptAsync(mime, _options.Timeout, upload: null, ct);
+                return (error, retry);
+            },
             (attempt, error) => LogAttemptFailed(channel.Name, attempt, error),
             gate,
             cancellationToken);
@@ -99,20 +104,50 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
         return MailboxAddress.TryParse(_options.From, out var from) ? (from, null) : (null, "Alerts:Email:From is not an email address.");
     }
 
+    /// <summary>What a large message gets on top of <c>Alerts:Email:Timeout</c>: a second for each of this many bytes, to upload it and for the server to check it.</summary>
+    private const int BytesPerSecond = 128 * 1024;
+
     /// <summary>
-    /// Sends a composed message (scheduled reports) as alert email is sent: through the SMTP server in
-    /// <c>Alerts:Email:*</c>, each attempt within its timeout, connection errors, timeouts and 4xx replies retried with
-    /// backoff up to <c>MaxAttempts</c>. <paramref name="destination"/> names it in the log. Failures are returned.
+    /// Sends a composed message (scheduled reports) through the SMTP server in <c>Alerts:Email:*</c>, as alert email is
+    /// sent: connection errors, timeouts and 4xx replies are retried with backoff up to <c>MaxAttempts</c>. Two things
+    /// differ, as a report can be megabytes and must not arrive twice: an attempt gets more time the larger the message
+    /// is, and one that had gone out in full when the server failed to answer isn't sent again, as the server may have
+    /// taken it (<see cref="DeliveryResult.Unanswered"/>). <paramref name="destination"/> names it in the log. Failures
+    /// are returned.
     /// </summary>
-    public Task<DeliveryResult> SendMessageAsync(MimeMessage mime, string destination, CancellationToken cancellationToken) =>
-        DeliveryRetry.RunAsync(
+    public async Task<DeliveryResult> SendMessageAsync(MimeMessage mime, string destination, CancellationToken cancellationToken)
+    {
+        using var measured = new MeasuringStream();
+        await mime.WriteToAsync(measured, cancellationToken);
+        var timeout = _options.Timeout + TimeSpan.FromSeconds(measured.Length / BytesPerSecond);
+        var unanswered = false;
+        var result = await DeliveryRetry.RunAsync(
             _options.MaxAttempts,
             _options.RetryDelay,
             time,
-            ct => AttemptAsync(mime, ct),
+            async ct =>
+            {
+                var upload = new UploadProgress();
+                var (error, retry, answered) = await AttemptAsync(mime, timeout, upload, ct);
+                unanswered = error is not null && !answered && upload.Done;
+                return unanswered ? ($"{error} It had been sent in full by then, so it may have arrived: it isn't sent again.", false) : (error, retry);
+            },
             (attempt, error) => LogMessageAttemptFailed(destination, attempt, error),
             gate: null,
             cancellationToken);
+        return result with { Unanswered = unanswered };
+    }
+
+    /// <summary>Whether a message's content was written in full (from then on the server may take it, answered or not).</summary>
+    private sealed class UploadProgress : ITransferProgress
+    {
+        public bool Done { get; private set; }
+
+        public void Report(long bytesTransferred, long totalSize) => Done |= bytesTransferred >= totalSize;
+
+        // Without the size, any of it may be all of it.
+        public void Report(long bytesTransferred) => Done = true;
+    }
 
     /// <summary>The message: subject = the summary line, a plain-text part and an HTML part.</summary>
     public static MimeMessage Compose(AlertMessage m, MailboxAddress from, IEnumerable<string> recipients)
@@ -251,11 +286,13 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
         return html.Append("<p style=\"color: #777; font-size: 12px;\">Sent by TellTail</p>\n</body></html>\n").ToString();
     }
 
-    private async Task<(string? Error, bool Retry)> AttemptAsync(MimeMessage mime, CancellationToken cancellationToken)
+    /// <summary>One attempt, within <paramref name="limit"/>: why it failed (null: sent), whether another may do better, and whether the server answered.</summary>
+    private async Task<(string? Error, bool Retry, bool Answered)> AttemptAsync(
+        MimeMessage mime, TimeSpan limit, ITransferProgress? upload, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(_options.Timeout);
-        using var client = new SmtpClient { Timeout = (int)Math.Min(int.MaxValue, _options.Timeout.TotalMilliseconds) };
+        timeout.CancelAfter(limit);
+        using var client = new SmtpClient { Timeout = (int)Math.Min(int.MaxValue, limit.TotalMilliseconds) };
         try
         {
             await client.ConnectAsync(_options.Host!.Trim(), _options.Port, _options.Security, timeout.Token);
@@ -264,28 +301,28 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
                 await client.AuthenticateAsync(_options.UserName, _options.Password ?? "", timeout.Token);
             }
 
-            await client.SendAsync(mime, timeout.Token);
+            await client.SendAsync(mime, timeout.Token, upload);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is TimeoutException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", true);
+            return ($"No response within {AlertDuration.Format(limit)}.", true, false);
         }
         catch (AuthenticationException ex)
         {
-            return ($"SMTP sign-in failed: {ex.Message}", false);
+            return ($"SMTP sign-in failed: {ex.Message}", false, true);
         }
         catch (SslHandshakeException ex)
         {
-            return ($"TLS failed: {FirstLine(ex.Message)}", false);
+            return ($"TLS failed: {FirstLine(ex.Message)}", false, true);
         }
         catch (SmtpCommandException ex)
         {
             var code = (int)ex.StatusCode;
-            return ($"SMTP {code}: {ex.Message}", code is >= 400 and < 500);
+            return ($"SMTP {code}: {ex.Message}", code is >= 400 and < 500, true);
         }
-        catch (Exception ex) when (ex is SmtpProtocolException or IOException or SocketException or ServiceNotConnectedException or TimeoutException)
+        catch (Exception ex) when (ex is SmtpProtocolException or IOException or SocketException or ServiceNotConnectedException)
         {
-            return (ex is SocketException socket ? $"{ex.Message} ({socket.SocketErrorCode})" : ex.Message, true);
+            return (ex is SocketException socket ? $"{ex.Message} ({socket.SocketErrorCode})" : ex.Message, true, false);
         }
 
         // Sent: a failed goodbye must not send it again.
@@ -297,7 +334,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
         {
         }
 
-        return (null, false);
+        return (null, false, true);
     }
 
     private static string FirstLine(string text) => text.Split('\n', 2)[0].Trim();

@@ -977,6 +977,86 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Equal("\"'@Level\",count(*)\r\nError,1\r\n", Encoding.UTF8.GetString(content));
     }
 
+    // A server slow to answer for a large message (a relay that scans it, say) has taken it: sending it again, or to the
+    // same address from a channel, would deliver it twice.
+    [Fact]
+    public async Task A_report_the_mail_server_took_without_answering_is_not_sent_twice()
+    {
+        await using var smtp = new SmtpReceiver();
+        await using var server = TellTailFactory.With(Merge(Merge(Settings(), smtp.Settings()), new() { ["Alerts:Email:Timeout"] = "00:00:01" }));
+        var admin = server.CreateAuthenticatedClient();
+        (await server.CreateClient().PostAsJsonAsync("/api/ingest/json", new[] { new { level = "Error", message = "boom" } }, Ct)).EnsureSuccessStatusCode();
+        var channel = await AlertTests.CreateChannel(admin, "Ops mail", "email", recipients: "ops@example.com, team@example.com");
+        var created = await admin.PostAsJsonAsync(
+            "/api/reports",
+            new { title = "Levels", kind = "query", query = "select count(*) group by @Level", format = "csv", intervalMinutes = 60, timeRange = "24h", recipients = "ops@example.com", channels = new[] { channel } },
+            Ct);
+        var report = (await created.Content.ReadFromJsonAsync<ReportDto>(Ct))!;
+
+        smtp.LeaveUnanswered(1);
+        var outcome = (await (await admin.PostAsync($"/api/reports/{report.Id}/send", null, Ct)).Content.ReadFromJsonAsync<ReportSendDto>(Ct))!;
+
+        Assert.Equal("partial", outcome.Status);
+        Assert.Contains("Recipients: No response within 1s. It had been sent in full by then, so it may have arrived", outcome.Error, StringComparison.Ordinal);
+        Assert.Equal(["ops@example.com", "team@example.com"], smtp.Messages.Select(m => Assert.Single(m.To)));
+    }
+
+    // What the server can't have taken is tried again: one refused for now, and one cut off before it was all sent.
+    [Fact]
+    public async Task A_report_the_mail_server_did_not_take_is_sent_again()
+    {
+        await using var smtp = new SmtpReceiver();
+        var options = new TellTail.Alerts.AlertOptions
+        {
+            Email = new() { Host = "127.0.0.1", Port = smtp.Port, Security = MailKit.Security.SecureSocketOptions.None, From = "reports@telltail.test", RetryDelay = TimeSpan.FromMilliseconds(10) },
+        };
+        var email = new TellTail.Alerts.Email.EmailNotifier(
+            Microsoft.Extensions.Options.Options.Create(options), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<TellTail.Alerts.Email.EmailNotifier>.Instance);
+        var message = new MimeKit.MimeMessage { Subject = "Large" };
+        message.From.Add(MimeKit.MailboxAddress.Parse("reports@telltail.test"));
+        message.To.Add(MimeKit.MailboxAddress.Parse("ops@example.com"));
+        var body = new MimeKit.BodyBuilder { TextBody = "Attached." };
+        body.Attachments.Add("large.csv", new byte[10 * 1024 * 1024]);
+        message.Body = body.ToMessageBody();
+
+        smtp.CutOff(1);
+        smtp.RespondToData("451 try later");
+        var result = await email.SendMessageAsync(message, "a report", Ct);
+
+        Assert.True(result.Delivered, result.Error);
+        Assert.Equal(3, result.Attempts);
+        Assert.Single(smtp.Messages);
+    }
+
+    [Fact]
+    public async Task A_send_whose_node_stopped_reads_as_failed_until_another_run_ends()
+    {
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+        var since = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.ExecuteUpdateAsync(
+                u => u.SetProperty(r => r.SendingSince, since).SetProperty(r => r.LastRunAt, since.AddDays(-1)), Ct);
+        }
+
+        var cut = await GetAsync(report.Id);
+        Assert.Equal(("failed", false), (cut.LastStatus, cut.Running));
+        Assert.Contains("stopped before it finished", cut.LastError, StringComparison.Ordinal);
+        Assert.Equal(since.ToUnixTimeMilliseconds(), cut.LastRunAt!.Value.ToUnixTimeMilliseconds());
+
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(3), Ct);
+        Assert.Equal("sent", (await GetAsync(report.Id)).LastStatus);
+    }
+
+    // Postgres refuses half a surrogate pair, so the outcome couldn't be saved.
+    [Fact]
+    public void A_long_error_is_not_cut_inside_a_character()
+    {
+        Assert.Equal(new string('a', 1998) + "…", ReportRunner.Clip(new string('a', 1998) + "😀" + new string('b', 100)));
+        Assert.Equal(new string('a', 1997) + "😀…", ReportRunner.Clip(new string('a', 1997) + "😀" + new string('b', 100)));
+    }
+
     /// <summary>What to do as the next search starts, and the limits of those that ran.</summary>
     private sealed class SearchHook
     {

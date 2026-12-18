@@ -409,14 +409,50 @@ describe('Reports', () => {
     expect(sent(fetchMock, 'PUT', '/api/reports/4')[0]).toMatchObject({ variables: { env: ['prod'] } })
   })
 
+  it('fits a report’s values to its dashboard’s variables as they are now', async () => {
+    const user = userEvent.setup()
+    const services = ops.variables![1]
+    const changed: Dashboard = {
+      ...ops,
+      variables: [
+        // "old" was an option of each.
+        { ...services, name: 'some' },
+        { ...services, name: 'none' },
+        // Took several values, and offered All.
+        { ...services, name: 'one', multi: false, includeAll: false },
+        { ...services, name: 'all', includeAll: false, default: ['web'] },
+      ],
+    }
+    const report: Report = { ...daily, variables: { some: ['api', 'old'], none: ['old'], one: ['web', 'api'], all: [] } }
+    const fetchMock = stub({
+      reports: [report],
+      routes: { 'GET /api/dashboards': () => Response.json([changed]), 'PUT /api/reports/4': () => Response.json(report) },
+    })
+
+    renderApp('/reports')
+    await user.click(await screen.findByRole('button', { name: 'Edit Daily ops' }))
+    const form = await screen.findByRole('form', { name: 'Edit Daily ops' })
+    expect(within(form).getByLabelText('none')).toHaveValue('default')
+    expect(within(form).getByLabelText('one value')).toHaveValue('web')
+    expect(within(form).getByLabelText('all')).toHaveValue('default')
+    await user.click(within(form).getByRole('checkbox', { name: 'Enabled' }))
+    await user.click(within(form).getByRole('button', { name: 'Save report' }))
+
+    await waitFor(() => expect(sent(fetchMock, 'PUT', '/api/reports/4')).toHaveLength(1))
+    expect(sent(fetchMock, 'PUT', '/api/reports/4')[0]).toMatchObject({ enabled: false, variables: { some: ['api'], one: ['web'] } })
+    expect((sent(fetchMock, 'PUT', '/api/reports/4')[0] as { variables: object }).variables).toEqual({ some: ['api'], one: ['web'] })
+  })
+
   it('loads the version saved meanwhile when a save is refused over it', async () => {
     const user = userEvent.setup()
     const theirs: Report = { ...daily, title: 'Daily ops (EU)', variables: { env: ['staging'] }, version: 4 }
     const reports = [daily]
     let refused = false
+    let offline = true
     const fetchMock = stub({
-      reports,
       routes: {
+        // The list can't be fetched again until later.
+        'GET /api/reports': () => (refused && offline ? new Response(null, { status: 500 }) : Response.json(reports)),
         'PUT /api/reports/4': () => {
           if (refused) return Response.json(theirs)
           refused = true
@@ -434,6 +470,11 @@ describe('Reports', () => {
     expect(await within(form).findByRole('alert')).toHaveTextContent('Someone else saved this report')
     expect(within(form).getByLabelText('Title')).toHaveValue('Daily ops!')
 
+    await user.click(await within(form).findByRole('button', { name: /^Load their version/ }))
+    await waitFor(() => expect(within(form).getByRole('alert')).toHaveTextContent('Couldn’t load their version. Try again.'))
+    expect(within(form).getByLabelText('Title')).toHaveValue('Daily ops!')
+
+    offline = false
     await user.click(await within(form).findByRole('button', { name: /^Load their version/ }))
     const again = await screen.findByRole('form', { name: 'Edit Daily ops (EU)' })
     expect(within(again).getByLabelText('Title')).toHaveValue('Daily ops (EU)')
