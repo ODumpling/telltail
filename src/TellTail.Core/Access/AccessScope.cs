@@ -62,17 +62,17 @@ public sealed class AccessScope
         var text = new StringBuilder();
         foreach (var rule in rules)
         {
-            text.Append(rule.Id.ToString(CultureInfo.InvariantCulture)).Append('\u001f').Append(rule.Filter?.Trim() ?? "");
-            foreach (var name in rule.Hidden.Order(StringComparer.Ordinal))
-            {
-                text.Append('\u001f').Append(name);
-            }
-
-            text.Append('\u001e');
+            text.Append(rule.Id.ToString(CultureInfo.InvariantCulture)).Append('\u001f').Append(ContentOf(rule)).Append('\u001e');
         }
 
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())))[..KeyLength];
+        return Hash(text.ToString());
     }
+
+    // A policy's filter and hidden names (not its id or name).
+    private static string ContentOf(AccessRule rule) =>
+        string.Join('\u001f', rule.Hidden.Order(StringComparer.Ordinal).Prepend(rule.Filter?.Trim() ?? ""));
+
+    private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..KeyLength];
 
     /// <summary>No policy: everything is readable.</summary>
     public static AccessScope Unrestricted { get; } = new([], null, null, NoNames, NoNames, null);
@@ -110,6 +110,12 @@ public sealed class AccessScope
 
     /// <summary>The policy ids, ascending.</summary>
     public IEnumerable<int> PolicyIds => Rules.Select(r => r.Id);
+
+    /// <summary>
+    /// What each policy says (its filter and hidden names), hashed as <see cref="Key"/> is: a scope with every one of
+    /// another's reads no more than that one, whatever became of the policies (edited, deleted, made again) since.
+    /// </summary>
+    public IEnumerable<string> PolicyKeys => Rules.Select(r => Hash(ContentOf(r))).Distinct(StringComparer.Ordinal);
 
     /// <summary>
     /// The scope <paramref name="rules"/> make together (each policy once). A filter that doesn't parse for events and

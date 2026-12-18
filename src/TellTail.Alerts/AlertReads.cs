@@ -44,9 +44,10 @@ public sealed class AlertReads(StoreReads store, AccessPolicyService policies, I
     /// The channels <paramref name="rule"/> (with its <see cref="AlertRule.ChannelStates"/>), reading through
     /// <paramref name="scope"/>, sends nothing to: those a restricted user pointed somewhere else since the rule was saved
     /// (<see cref="AlertRuleChannel.ChangedByUserId"/>; they could see everything the rule read then), now that it reads
-    /// more than they may, say because the rule's user is no longer under their policy. Neither the policies they were
-    /// under then (those that still exist) nor, while they exist, those they are under now cover what it reads. Saving the
-    /// rule accepts its channels as they are.
+    /// more than they may, say because the rule's user is no longer under their policy. It may send there while it reads
+    /// through every policy they were under then, each saying what it said then (so no more than they could read when they
+    /// moved it, whatever became of them or the policies), or through every one they are under now. Saving the rule accepts
+    /// its channels as they are.
     /// </summary>
     public async Task<IReadOnlySet<int>> WithheldAsync(AlertRule rule, AccessScope scope, CancellationToken cancellationToken)
     {
@@ -56,10 +57,10 @@ public sealed class AlertReads(StoreReads store, AccessPolicyService policies, I
             return new HashSet<int>();
         }
 
-        var existing = (await policies.RulesAsync(cancellationToken)).Select(p => p.Id).ToHashSet();
+        var keys = scope.PolicyKeys.ToHashSet(StringComparer.Ordinal);
         var users = await policies.ScopesForStoredUsersAsync([.. changed.Select(l => l.ChangedByUserId!).Distinct()], includeDisabled: true, cancellationToken);
         return changed
-            .Where(l => !(l.ChangedUnderPolicies ?? []).Where(existing.Contains).All(scope.PolicyIds.Contains)
+            .Where(l => !(l.ChangedUnderPolicies is { Count: > 0 } then && then.All(keys.Contains))
                 && !(users.TryGetValue(l.ChangedByUserId!, out var user) && AccessPolicyService.Covers(user, scope)))
             .Select(l => l.ChannelId).ToHashSet();
     }

@@ -167,7 +167,7 @@ public sealed partial class NotificationChannelService(
 
         if (changedBy is null || NewReceiver(before, channel))
         {
-            var (user, policies) = (changedBy?.UserId, changedBy?.Scope.PolicyIds.ToList());
+            var (user, policies) = (changedBy?.UserId, changedBy?.Scope.PolicyKeys.ToList());
             await db.Set<AlertRuleChannel>().Where(l => l.ChannelId == id).ExecuteUpdateAsync(
                 set => set.SetProperty(l => l.ChangedByUserId, user).SetProperty(l => l.ChangedUnderPolicies, policies), cancellationToken);
         }

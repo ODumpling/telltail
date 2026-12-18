@@ -183,6 +183,39 @@ describe('Access policies for a restricted user', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('An access policy hides attributes this page is made from')
   })
 
+  it('hide the links to those pages from the ones they can open', async () => {
+    const id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    const common = { ingestedAt: '2026-12-03T12:00:01Z', service: 'checkout', environment: null, traceId, spanId: '00f067aa0ba902b7', attributes: {}, resource: {}, apiKeyId: null }
+    const event = { ...common, id, timestamp: '2026-12-03T12:00:00Z', level: 'Error', messageTemplate: 'failed', message: 'failed', templateHash: 1, exception: 'System.Exception: boom', errorGroup: 'aaaaaaaaaaaaaaaa' }
+    const span = { ...common, parentSpanId: null, name: 'render', kind: 'Server', start: '2026-12-03T12:00:00Z', durationNs: 40_000_000, status: 'Unset', statusMessage: null, events: [], links: [] }
+    const routes = {
+      [`GET /api/events/${id}`]: () => Response.json(event),
+      [`GET /api/events/${id}/computed`]: () => Response.json([]),
+      [`GET /api/traces/${traceId}`]: () => Response.json({ traceId, spans: [span], truncated: false }),
+    }
+    const opened = async (path: string, ready: () => Promise<HTMLElement>, auth: () => Response) => {
+      stubApi(routes, auth)
+      const { unmount } = renderApp(path)
+      await ready()
+      // The navigation tells when the sign-in (and its policies) is known.
+      await waitFor(() => expect(screen.getByRole('navigation', { name: 'Main' })).toHaveTextContent('Events'))
+      const links = screen.getAllByRole('link').map((link) => `${link.textContent} ${link.getAttribute('href')}`)
+      unmount()
+      return links.filter((link) => /^(Open its error group|View profile) |^Service map .*range/.test(link)).length
+    }
+    const pages: [string, () => Promise<HTMLElement>][] = [
+      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom')],
+      [`/traces/${traceId}`, () => screen.findByRole('complementary', { name: 'Span details' })],
+      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' })],
+    ]
+
+    for (const [path, ready] of pages) {
+      expect({ path, links: await opened(path, ready, signedIn) }).toEqual({ path, links: 1 })
+      expect({ path, links: await opened(path, ready, restricted(true)) }).toEqual({ path, links: 0 })
+    }
+  })
+
   it('explain a page opened directly', async () => {
     stubApi({}, restricted(true))
 

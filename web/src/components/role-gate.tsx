@@ -15,6 +15,12 @@ export function RoleGate({ minimum, children }: { minimum: Role; children: React
   )
 }
 
+/** Renders `children` (a link to a page) only when the user's access policies allow what that page `need`s; others get nothing. */
+export function IfAllowed({ need, children }: { need: AccessNeed; children: ReactNode }) {
+  const { data } = useQuery(authStateQuery)
+  return accessAllows(data, need) ? children : null
+}
+
 /**
  * Renders `children` only when the user's access policies allow what the page `need`s (`accessAllows`); others get a
  * short explanation (UI only: the server refuses the reads).

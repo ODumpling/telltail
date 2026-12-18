@@ -40,6 +40,9 @@ public sealed class AlertRuleChannel : IChannelDelivery
     /// </summary>
     public string? ChangedByUserId { get; set; }
 
-    /// <summary>The access policies <see cref="ChangedByUserId"/> was under then (ids); null when that is.</summary>
-    public List<int>? ChangedUnderPolicies { get; set; }
+    /// <summary>
+    /// What the access policies <see cref="ChangedByUserId"/> was under then said (<c>AccessScope.PolicyKeys</c>, not ids:
+    /// a policy can be edited or deleted since); null when that is.
+    /// </summary>
+    public List<string>? ChangedUnderPolicies { get; set; }
 }

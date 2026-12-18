@@ -137,7 +137,7 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
     }
 
     /// <summary>Every policy as a scope reads it.</summary>
-    public async Task<IReadOnlyList<AccessPolicy>> RulesAsync(CancellationToken cancellationToken = default) =>
+    private async Task<IReadOnlyList<AccessPolicy>> RulesAsync(CancellationToken cancellationToken = default) =>
         await db.AccessPolicies.AsNoTracking().ToListAsync(cancellationToken);
 
     /// <summary>The scope of a user of <paramref name="role"/> under <paramref name="policies"/>.</summary>

@@ -227,10 +227,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                 j.Property(x => x.ChangedByUserId).HasMaxLength(450);
                 j.Property(x => x.ChangedUnderPolicies).HasConversion(
                     v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
-                    v => JsonSerializer.Deserialize<List<int>>(v!, (JsonSerializerOptions?)null),
-                    new ValueComparer<List<int>?>(
+                    v => JsonSerializer.Deserialize<List<string>>(v!, (JsonSerializerOptions?)null),
+                    new ValueComparer<List<string>?>(
                         (a, b) => a == null ? b == null : b != null && a.SequenceEqual(b),
-                        v => v == null ? 0 : v.Aggregate(0, (hash, i) => HashCode.Combine(hash, i)),
+                        v => v == null ? 0 : v.Aggregate(0, (hash, key) => HashCode.Combine(hash, key)),
                         v => v == null ? null : v.ToList()));
             });
 

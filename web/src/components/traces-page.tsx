@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { FilterForm } from '@/components/events-page'
+import { IfAllowed } from '@/components/role-gate'
 import { SaveQueryButton } from '@/components/save-query-button'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { InvalidFilterError, isTraceId, queryErrorMessage, tracesQuery, type TraceSort } from '@/lib/api'
@@ -56,12 +57,14 @@ export function TracesPage() {
         <div className="flex shrink-0 gap-2">
           <TimeRangePicker value={range} onChange={applyRange} />
           <SaveQueryButton key={filter} query={filter} kind="traces" />
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/service-map" search={{ range: preset, from, to }}>
-              <Network aria-hidden />
-              Service map
-            </Link>
-          </Button>
+          <IfAllowed need="serviceMap">
+            <Button variant="outline" size="sm" asChild>
+              <Link to="/service-map" search={{ range: preset, from, to }}>
+                <Network aria-hidden />
+                Service map
+              </Link>
+            </Button>
+          </IfAllowed>
           <Button variant="outline" size="sm" onClick={reload} disabled={isFetching}>
             <RefreshCw className={isFetching ? 'animate-spin' : undefined} aria-hidden />
             Refresh

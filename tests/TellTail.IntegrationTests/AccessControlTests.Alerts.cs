@@ -173,6 +173,55 @@ public sealed partial class AccessControlTests
         Assert.Equal(JsonValueKind.Null, (await AlertStateAsync(_admin, id)).GetProperty("notificationError").ValueKind);
     }
 
+    [Theory]
+    [InlineData("the policy is replaced by another for the mover", false)]
+    [InlineData("the mover and then the policy are deleted", false)]
+    [InlineData("the policy says something else, and another keeps the mover where they were", false)]
+    [InlineData("the policy is deleted and nothing restricts the mover", true)]
+    [InlineData("the mover is deleted and the policy stays as it was", true)]
+    public async Task A_channel_a_restricted_editor_moved_gets_only_what_they_could_read_whatever_becomes_of_the_policy(string change, bool sends)
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var evaId = await CreateUserAsync("eva", Role.Editor);
+        var policy = await PolicyAsync(TenantA(users: [edId, evaId], roles: []));
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateAlertAsync(await SignInAsync("eva"), new Rule("Eva's", "@Service = 'api'", hook));
+        (await (await SignInAsync("ed")).PutAsJsonAsync($"/api/alerts/channels/{hook}", new { name = "Hook", kind = "webhook", url = receiver.Url + "/eds" }, Ct)).EnsureSuccessStatusCode();
+
+        Task ReplaceForEdAsync() => PolicyAsync(new { name = "Ed's", filter = "Tenant = 'a'", userIds = new[] { edId } });
+        async Task DeleteAsync(string path) => (await _admin.DeleteAsync(path, Ct)).EnsureSuccessStatusCode();
+        switch (change)
+        {
+            case "the policy is replaced by another for the mover":
+                await ReplaceForEdAsync();
+                await DeleteAsync($"/api/access-policies/{policy}");
+                break;
+            case "the mover and then the policy are deleted":
+                await DeleteAsync($"/api/users/{edId}");
+                await DeleteAsync($"/api/access-policies/{policy}");
+                break;
+            case "the policy says something else, and another keeps the mover where they were":
+                await ReplaceForEdAsync();
+                (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Tenants", filter = "Tenant in ['a', 'b']", userIds = new[] { evaId } }, Ct)).EnsureSuccessStatusCode();
+                break;
+            case "the policy is deleted and nothing restricts the mover":
+                await DeleteAsync($"/api/access-policies/{policy}");
+                break;
+            default:
+                await DeleteAsync($"/api/users/{edId}");
+                break;
+        }
+
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+
+        Assert.Equal(change.EndsWith("stays as it was", StringComparison.Ordinal) ? 1 : 2, (await AlertStateAsync(_admin, id)).GetProperty("lastValue").GetDouble());
+        Assert.Equal(sends ? ["/eds"] : [], receiver.Deliveries.Select(d => d.Path));
+        var error = (await AlertStateAsync(_admin, id)).GetProperty("notificationError").GetString();
+        Assert.Equal(!sends, error?.Contains(AlertReads.ChannelWithheld, StringComparison.Ordinal) == true);
+    }
+
     [Fact]
     public async Task A_retry_stops_once_the_rules_user_may_no_longer_read_what_it_tells()
     {
