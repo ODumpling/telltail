@@ -1,17 +1,19 @@
 # Query language reference
 
-TQL (TellTail query language) has two forms:
+TQL (TellTail query language) has three forms:
 
 - A **filter** is a condition. It selects events on the Events page, in `GET /api/events`, live tail, signals and alert rules, and spans on the Traces page.
 - An **aggregate query** starts with `select` and returns a table of numbers: charts on the Events page, dashboard panels and alert rules.
+- A **piped query** is a filter followed by stages, each after a `|`, that compute, parse, look up, group, sort and pick columns: a table of the rows it makes, on the Events page and dashboard panels ([piped queries](#piped-queries)).
 
 ```tql
 @Level >= 'Warning' and @Service = 'checkout' and Elapsed > 500
 select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by time(5m)
 Bytes / 1024 > 10 and Retries > MaxRetries
+@Service = 'checkout' | stats count(*), percentile(Elapsed, 95) by time(5m)
 ```
 
-Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `search`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct`, `having`, `order`, `asc`, `desc`, `limit` and the aggregate names) and [function](#functions) names are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `search`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct`, `having`, `order`, `asc`, `desc`, `limit`, the stages of piped queries (`eval`, `parse`, `lookup`, `stats`, `sort`, `fields`) with `as` and `on`, and the aggregate names) and [function](#functions) names are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
 
 ## Properties
 
@@ -148,7 +150,7 @@ select count(*) where StatusCode >= {{min_status}} and @Message ci_contains {{se
 | Literal | Examples |
 | --- | --- |
 | String | `'text'` or `"text"`; double the quote to include it: `'it''s'` |
-| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, except that an integer written as digits (no decimal point or exponent, at most 20 digits after leading zeros) compares exactly with a stored integer in the 64-bit integer range (−2^63 to 2^64 − 1): `n = 9007199254740993` doesn't match `9007199254740992`. Against a non-integer stored number (`9007199254740992.0` too), a stored number outside that range, or a number written with a decimal point or exponent (`9.007199254740993e15`, which rounds to `9007199254740992`), it is a 64-bit floating-point comparison |
+| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, except that an integer written as digits (no decimal point or exponent, at most 20 digits after leading zeros) compares exactly with a stored integer in the 64-bit integer range (−2^63 to 2^64 − 1): `n = 9007199254740993` doesn't match `9007199254740992`. Against a non-integer stored number (`9007199254740992.0` too), a stored number outside that range, or a number written with a decimal point or exponent (`9.007199254740993e15`, which rounds to `9007199254740992`), it is a 64-bit floating-point comparison. ClickHouse 25.8 reads some numbers written in a query a double away from the nearest one (`0.000098` as `0.00009800000000000001`, so `n = 0.000098` doesn't match a stored `0.000098`), and some closer to 0 than about 2.2e-308 as 0; 26.x reads them exactly |
 | Boolean | `true`, `false` |
 | Null | `null` |
 
@@ -326,6 +328,7 @@ not has(UserId)
 | `day_of_week(@Timestamp)` | The day of the week, 0 (Sunday) to 6 (Saturday), in UTC |
 | `typeof(p)` | The JSON type of attribute `p`: `'string'`, `'number'`, `'boolean'`, `'null'`, `'object'` or `'array'`; null when it is missing |
 | `extract(text, 'regex')` | The text a [regular expression](#regular-expressions) picks out of `text`: of its first match, the first capturing group `(...)`, or the whole match when it has none; null when it doesn't match |
+| `to_number(text)` | The number `text` spells: digits, with an optional leading `-`, fraction (`.` and digits) and exponent (`e3`, `E-2`), and nothing else (`'42'`, `'-1.5e3'`); null for anything else (`' 42'`, `'+1'`, `'.5'`, `'0x1F'`, `'inf'`) and for a number too large to hold. The text is read to the nearest double on every store and in Live mode (a number written in the query itself is read as under [Values](#values): ClickHouse 25.8 misreads some) |
 | `now()` | The current time, to compare with `@Timestamp`; see [now()](#now) |
 
 ```tql
@@ -337,6 +340,7 @@ index_of(UserAgent, 'bot') >= 0
 hour_of_day(@Timestamp) >= 22 or hour_of_day(@Timestamp) < 6
 typeof(Elapsed) = 'string'
 extract(@Message, 'order (\d+)') = '1042'
+to_number(extract(@Message, 'took (\d+)ms')) > 500
 @Timestamp > now() - 15m
 ```
 
@@ -346,6 +350,7 @@ extract(@Message, 'order (\d+)') = '1042'
 - **`substring`** takes its start and length as whole numbers written in the query (0 or more), not expressions.
 - **`hour_of_day` and `day_of_week`** take `@Timestamp` (a span's start on the Traces page) and count in UTC. Group by them to see when events happen: `select count(*) group by hour_of_day(@Timestamp)`.
 - **`extract`** takes its pattern as a quoted string written in the query, with the syntax of `matches`. The match is the leftmost one, chosen as the stores and live tail both choose it: alternatives in order, each repeat taking as much as it can (as little with `*?`, `+?`, `??` or `(?U)`). Groups are numbered by their `(`, and `(?:...)` doesn't count; a group that took no part in the match (`(a)|b` on `b`) gives `''`. The result is text, so compare it with strings (`extract(@Message, 'took (\d+) ms') = '12'`); to reuse it, define a [computed field](#computed-fields). A capturing group that can match empty text can't be inside a repeat (`*`, `+`, `{n,}` or `{n,m}` with m over 1) that can match empty text and run more than once, as in `([a-z]*)+=`, `(a?)+`, `(x|)*` or `(?:b|(\b))+`: on many such patterns the stores keep the group's last non-empty text and live tail its last, empty, one, so every such pattern is an error, whether or not it would pick out different text. Give the group at least one character (`([a-z]+)+=`), put the repeat inside it (`((?:[a-z]*)+)=`), or use `(?:...)`; under `?` such a group is fine (`user(?:=(\w*))?`), and so is one in a repeat that can't match empty text (`(?:(a?)b)+`). Not to be confused with a [parsing pipeline](/ingest/pipelines)'s `extract` processor, which stores fields on events as they arrive.
+- **`to_number`** reads text as a number, so what `extract()` or a [`parse`](#fields) stage picks out can be compared, added up and averaged as one: `avg(to_number(extract(@Message, 'took (\d+)ms')))`. An attribute that holds a number is one already; `to_number` of it is null, as of any value that isn't text.
 - **`typeof`** takes an attribute; built-ins and resource attributes have fixed types. `typeof(p) = null` matches events without `p`, and `typeof(p) = 'null'` events where it is JSON `null`. A number too large for 64 bits is still a `'number'`.
 - Functions are values like properties: compare them, do arithmetic with numeric ones, use them in `if`, aggregate, count and group by them. `like`, `ci_contains`, `matches` and `in` take a property, not a function (`starts_with(lower(Path), '/api')` rather than `lower(Path) like '/api%'`).
 - A name is only a function when `(` follows it and it isn't quoted, so attributes can still be called `length` or `lower` (`length = 1`).
@@ -477,6 +482,62 @@ select count(*) group by if Status >= 500 then 'error' else 'ok'
 
 A word like `select`, `where`, `group`, `by`, `time`, `having`, `order` or `limit` is only a keyword where the aggregate syntax expects it, so filters can still name attributes called `select` or `time` (and `select = 1` is a filter on an attribute named `select`). The aggregate names (`count(`, `sum(`, ...) are aggregates wherever a call is written; to name such an attribute, quote it: `` `count` ``.
 
+## Piped queries
+
+```text
+[<filter>] | <stage> | <stage> ...
+```
+
+A piped query takes the events its filter selects (every event in the time range without one) through stages, in order, each written after a `|`: compute fields, parse text, look values up, group and aggregate, filter, sort and pick the columns. It returns a table, like an [aggregate query](#aggregate-queries), and runs where one does: the Events page, dashboard panels, `POST /api/query` and `telltail query`. The whole query runs as one query on the store.
+
+```tql
+@Level = 'Error' | parse @Message 'took (\d+)ms' as ms | eval n = to_number(ms) | stats avg(n) as avg_ms, count(*) by @Service | where avg_ms > 100 | sort avg_ms desc | limit 10
+@Service = 'checkout' | stats count(*) by time(5m), @Level
+| eval kb = Bytes / 1024 | where kb > 100 | fields @Timestamp, @Service, kb | sort kb desc | limit 20
+| lookup owners on service = @Service | stats count(*) by team | sort count(*) desc
+```
+
+| Stage | Does |
+| --- | --- |
+| `where <condition>` | Keeps the events (after `stats`, the rows) for which the condition is true |
+| `eval <name> = <value>, ...` | Gives each event (or row) a field: a number or text expression, or a property |
+| `parse <text> '<regex>' as <name>, ...` | Gives each event a field for each capturing group of a [regular expression](#regular-expressions): the text it picks out of `text` |
+| `lookup <table> on <column> = <value>` | Gives each event the other columns of a [lookup table](/ingest/enrichment#lookup-tables-lookup) as fields: those of the row whose `column` is `value` |
+| `stats <aggregate> [as <name>], ... [by <key> [as <name>], ...]` | Groups the events: a row for each group, with a column for each key, then for each aggregate |
+| `sort <value> [asc\|desc], ...` | Sorts the rows |
+| `limit <n>` | Keeps the first `n` rows (1 to 10000) |
+| `fields <value> [as <name>], ...` | Makes the result these columns |
+
+Stage names, `as`, `on`, `by`, `asc` and `desc` are keywords only where a stage expects them, so attributes can still be called `stats` or `fields`; a `|` in a string or a quoted name (`'a|b'`, `` `a|b` ``) is just a character. Put conditions on the events in the filter, before the first `|`, where you can: the embedded store skips the stored segments a search of `@Message` there rules out (`'timeout'`, `@Message search 'card declined'`), which it doesn't do for a `where` stage.
+
+### Fields
+
+A field that `eval`, `parse` or `lookup` gives is named in the stages after it by its name: one word (letters, digits and `_`, not starting with a digit), or anything quoted with backticks (`` eval `kb sent` = Bytes / 1024 ``). Names are case-sensitive, like attributes, and a field hides the attribute of its name (`a.b` is still key `b` of attribute `a`). Defining a field again replaces it from there on, and its definition can use the one it replaces: `eval n = n + 1`. A field is computed where the query uses it, never stored: its definition counts toward the [limits](#limits) each time it is used.
+
+- **`eval`** gives a number or text: any [arithmetic](#arithmetic), [function](#functions) or `if`, or a property (an attribute keeps its JSON value). A condition is an error; make it a value with `if`: `eval slow = if Elapsed > 500 then 'slow' else 'ok'`.
+- **`parse`** takes text (a text property or expression) and a regular expression, with the syntax and rules of [`extract()`](#functions), and names a field for each capturing group, in order (one for the whole match when it has none; at most 8 groups, as the embedded store extracts no more: make others non-capturing with `(?:...)`). Each is what `extract()` gives for its group: the text of the first match, `''` when the group took no part in it, null when nothing matches. `parse @Message 'user=(\w+) took (\d+)ms' as user, ms` gives `user` and `ms`; `to_number(ms)` is it as a number.
+- **`lookup`** names an uploaded lookup table (quote a name with `-` in it: `` lookup `geo-ip` on ... ``), its key column and the value to look up, which is text: a text property or expression (an attribute holding a number finds nothing). The value matches a row when it equals the key exactly (case-sensitive); a key that appears twice matches its first row, and rows with an empty key never match. Each other column becomes a field of its name, holding the matching row's text; with no matching row, or an empty cell, it is null. A query can look up at most 4 tables, of at most 10,000 rows and 1 MB as uploaded, and send at most 256 KB of their rows with it (32 KB a row), counted as sent: URL-encoded, so each quote, bracket, comma, space and non-ASCII byte takes three characters, often three times a table's size as CSV or more (a table looked up twice by the same column counts once). Anyone who can run queries can read a table's rows this way, though only admins can list and download them. A query saved before its table is uploaded (a dashboard panel, say) is checked as far as it can be: the fields of a table not there yet may be any of its columns, so they aren't checked until it runs.
+
+### Stats
+
+`stats` takes the aggregates of an aggregate query's `select` (`count(*)`, `avg(Elapsed)`, `percentile(n, 95)`, ...) and its `group by` keys after `by` (`time(5m)`, properties, expressions), of the events and fields before it, and gives a row for each group, as [group by](#group-by) does. `as` names a column: `stats count(*) as n by @Service as service`.
+
+After `stats`, the stages work on its rows, and can name only its columns: a key or aggregate as written in `stats` (`@Service`, `time(5m)`, `count(*)`), or its `as` name, and fields made of them. A key that is an expression is named only by its `as` name (`by Bytes / 1024 as kb`): its text reads `Bytes`, which isn't a column. `| stats count(*), sum(Bytes) by @Service | where sum(Bytes) > 1000000 | eval avg_bytes = sum(Bytes) / count(*)`. A column that holds an attribute's JSON value compares and sorts as one: numbers by value, text as text. An integer in the 64-bit range sorts exactly, and compares exactly with an integer written as digits, as a property does (see [Values](#values)); compared with another column or an expression, it is a 64-bit floating-point comparison. A key holds the value it groups by, and a whole number stored with a decimal point or exponent (`9007199254740992.0`, `1e3`) groups as the integer it equals: so it compares exactly after `stats`, as an integer, where before it compares as a double (a stored `9007199254740992.0` matches `F = 9007199254740993` before `stats`, but its group doesn't after). A column of `@Level` (a key, or its `first` or `last`) compares with `<`, `<=`, `>` and `>=` by severity, as `@Level` does (`where @Level >= 'Warning'`). `typeof()` of an attribute's column gives the type of the value it holds (a JSON `null` groups with the missing values: null). A `time()` column is a bucket: sort by it or list it, but it isn't compared or computed with (filter `@Timestamp` before `stats`). A query has at most one `stats`. `lookup`, and a word search (a lone string, such as `'timeout'`), go before it.
+
+### Order and columns
+
+`stats` can't follow `sort` or `limit`, and `where` and `sort` can't follow `limit`. Only the last `sort` counts, and of two `limit`s the smaller.
+
+- **Without `stats`**, there is a row for each event: its `@Timestamp`, `@Level` and `@Message`, then each field in the order it was first given. Rows are the newest events first, unless sorted; events that sort the same are newest first.
+- **With `stats`**, its columns, then each field given after it. Rows are in the order of an aggregate query's [results](#results) unless sorted (which breaks ties).
+- **`fields`** makes the result its columns, in order: a property, a field, a column of `stats` (after it), or an expression, named by `as` or as written (`count(*)`, `` `kb sent` ``). Fields named with `as` can be used after it. A name may not appear twice.
+
+Column types are those of [results](#results), and `@Timestamp` is a `time`, `@Id` a `string`. A `stats` column named by `as` charts as what it is: a count's empty buckets are 0, and a `time()` bucket keeps its width (`POST /api/query` gives its text as `of`). A result with a `time()` key charts on the Events page; any other is a table. Without a `limit`, `POST /api/query` returns at most 1000 rows (its own `limit` can ask for more).
+
+### Where they don't run
+
+A piped query returns rows, not events, so it is an error (saying so) wherever a filter is expected: Live mode, signals, ingest filters and the like. Alert rules take a filter or a `select` query, not a piped one. Its rows don't open the events they count: there is no [drilldown](/features/dashboards-alerts#drilldowns) for them.
+
 ## Metric queries
 
 ```text
@@ -528,7 +589,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | --- | --- |
 | Query length | 4096 characters |
 | Nesting of parentheses, `not`, `if`, function calls and a leading `-` | 64 levels |
-| Nesting of arithmetic, `if` and functions (`a + b + c` is two levels) | 64 levels |
+| Nesting of arithmetic, `if`, functions and their conditions (`a + b + c` is two levels; a `not`, or an `and` inside an `or`, is one more) | 64 levels |
 | Aggregates in one `select` | 16 |
 | `group by` keys | 8 |
 | `order by` keys | 8 |
@@ -541,6 +602,14 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | Computed fields | 100 |
 | Computed field definitions one query's references add (each reference counts its definition's length) | 4096 characters |
 | `[?]` and `[*]` in one property path | 4 |
+| Terms of a piped query as it runs (each field counted at each use) | 10000 |
+| Attribute reads of a piped query as it runs (each field counted at each use) | 512 |
+| Columns of a piped query | 64 |
+| Capturing groups of a `parse` stage's regular expression | 8 |
+| `lookup` stages in one query | 4 |
+| Rows of a table a query looks up | 10000 |
+| Size of a table a query looks up (as uploaded) | 1 MB |
+| Lookup table rows one query sends | 256 KB |
 | `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
 | Terms in one `search` | 16 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |

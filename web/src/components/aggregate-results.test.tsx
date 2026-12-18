@@ -167,6 +167,15 @@ describe('Aggregate queries', () => {
     ['selected = 1', false],
     ["'select count(*)'", false],
     ['select', false],
+    // Piped queries: a | outside strings and quoted names.
+    ["@Level = 'Error' | stats count(*)", true],
+    ['| stats count(*)', true],
+    ["a = 'x|y'", false],
+    ['`a|b` = 1 or "c|d" = e', false],
+    ["a = 'it''s' | limit 5", true],
+    ["a = 'it''s | x'", false],
+    ["a = 'unterminated | stats count(*)", false],
+    ['a # b | x', true],
   ])('isAggregateQuery(%j) is %s', (text, expected) => {
     expect(isAggregateQuery(text)).toBe(expected)
   })

@@ -40,6 +40,26 @@ describe('toTimeSeries', () => {
     })
   })
 
+  // Sol r3: a piped query's `count(*) as n by time(5m) as t` was neither filled nor read as 5-minute buckets.
+  it('reads columns named with as by what they hold', () => {
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: 't', type: 'time', kind: 'group', of: 'time(5m)' },
+        { name: 'n', type: 'number', kind: 'aggregate', of: 'count(*)' },
+      ],
+      rows: [[iso(t0 + 5 * minute), 3]],
+      truncated: false,
+      from: iso(t0 + 2 * minute),
+      to: iso(t0 + 15 * minute),
+    }
+
+    expect(toTimeSeries(result)).toEqual({
+      times: [t0, t0 + 5 * minute, t0 + 10 * minute],
+      hidden: 0,
+      series: [{ label: 'n', aggregate: 1, values: [0, 3, 0], filled: [true, false, true] }],
+    })
+  })
+
   it('leaves gaps for counts too when having or limit may have dropped buckets', () => {
     const result: AggregateQueryResult = {
       columns: [
@@ -139,6 +159,11 @@ describe('hasOrderBy', () => {
     ['select count(*) where order = 1 and by = 2', false],
     ["select count(*) where Path = 'C:\\' group by @S order by sum(if @Level = 'Error' then 1 else 0)", true],
     ["select count(*) where m = 'it''s order by' group by a", false],
+    ['| stats count(*) by a | sort count(*) desc', true],
+    ['| stats count(*) by a | SORT a', true],
+    ["| stats count(*) by a | where a = '| sort x'", false],
+    ['| stats count(*) by sort | where sort = 1', false],
+    ['@Level = 1 | stats count(*) group by order by', false],
   ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
 })
 
@@ -167,6 +192,10 @@ describe('dropsGroups', () => {
     ['select count(*) group by a', false],
     ["select count(*) where Path = 'C:\\' group by time(5m) having sum(if @Level = 'Error' then 1 else 0) > 0", true],
     ["select count(*) where m = 'it''s limit 5' group by time(5m)", false],
+    ['| stats count(*) by time(5m) | limit 10', true],
+    ['| stats count(*) by time(5m) | where count(*) > 1', true],
+    ['@Level = 1 | where a = 1 | stats count(*) by time(5m)', false],
+    ["| stats count(*) by time(5m), a | eval b = 'having x limit 5'", false],
   ])('%s', (query, expected) => expect(dropsGroups(query)).toBe(expected))
 })
 
@@ -189,6 +218,26 @@ describe('toTimeSeries edge cases', () => {
 
   it('is null for a truncated result, whose missing rows would read as empty buckets', () => {
     expect(toTimeSeries({ columns: [...columns], rows: [[iso(t0), 200, 1]], truncated: true })).toBeNull()
+  })
+
+  it('is null when rows share a bucket and keys, as a piped query that leaves a key out gives them', () => {
+    // | stats count(*) by time(1m), @Service | fields time(1m), count(*): two services in one minute.
+    const result: AggregateQueryResult = {
+      columns: [columns[0], columns[2]],
+      rows: [[iso(t0), 4], [iso(t0), 2], [iso(t0 + minute), 1]],
+      truncated: false,
+    }
+    expect(toTimeSeries(result)).toBeNull()
+  })
+
+  it('is null when the result has two time columns, which no chart places rows by', () => {
+    // | stats count(*) as n by time(1m) as t | fields t, t as tt, n: tt isn't a group of lines.
+    const result: AggregateQueryResult = {
+      columns: [columns[0], { ...columns[0], name: 'tt' }, columns[2]],
+      rows: [[iso(t0), iso(t0), 4], [iso(t0 + minute), iso(t0 + minute), 1]],
+      truncated: false,
+    }
+    expect(toTimeSeries(result)).toBeNull()
   })
 
   it('keeps empty neighbour buckets when the range has too many buckets to fill', () => {

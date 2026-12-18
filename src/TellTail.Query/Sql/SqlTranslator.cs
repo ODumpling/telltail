@@ -72,6 +72,11 @@ public static partial class SqlTranslator
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, TqlTarget.Events, columns, now ?? DateTimeOffset.UtcNow);
+        if (query.Pipeline is { } pipeline)
+        {
+            return context.Pipeline(query, pipeline, source, conditions, limit);
+        }
+
         context.Query(query);
 
         // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
@@ -161,7 +166,7 @@ public static partial class SqlTranslator
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 
-    private sealed class Context(ISqlDialect dialect, string prefix, TqlTarget target, AttributeColumns? columns, DateTimeOffset now)
+    private sealed partial class Context(ISqlDialect dialect, string prefix, TqlTarget target, AttributeColumns? columns, DateTimeOffset now)
     {
         public List<SqlParameter> Parameters { get; } = [];
 
@@ -340,6 +345,15 @@ public static partial class SqlTranslator
             if (c.Left is NullLiteral || c.Right is NullLiteral)
             {
                 var other = c.Left is NullLiteral ? c.Right : c.Left;
+                if (Unaliased(other) is StatsColumn column)
+                {
+                    // A column of a piped query's stats rows: NULL whatever its type; a number also when it isn't finite
+                    // (an overflowed sum), as the result shows it.
+                    return column.Type == ColumnType.Number
+                        ? $"({StatsValue(column, SqlType.Number)} IS NULL)"
+                        : $"({StatsAlias(column)} IS NULL)";
+                }
+
                 var value = other.Types() switch
                 {
                     ValueTypes.Number => Number(other),
@@ -348,6 +362,18 @@ public static partial class SqlTranslator
                     _ => null,
                 };
                 return value is null ? "true" : (SqlFragment)$"({value} IS NULL)";
+            }
+
+            if (c.Operator.IsOrdering() && Unaliased(c.Left) is StatsColumn { Level: true } level && c.Right is StringLiteral name)
+            {
+                // A stats column of @Level orders by severity, as @Level does (the parser checked the name).
+                var rank = BuiltInExtensions.Severity(name.Value);
+                return $"coalesce({LevelRank(StatsAlias(level))} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
+            }
+
+            if ((StatsInteger(c.Left, c.Operator, c.Right) ?? StatsInteger(c.Right, c.Operator.Flip(), c.Left)) is { } exact)
+            {
+                return exact;
             }
 
             var types = new[] { (ValueTypes.String, SqlType.String), (ValueTypes.Number, SqlType.Number), (ValueTypes.Boolean, SqlType.Boolean) }
@@ -365,6 +391,22 @@ public static partial class SqlTranslator
             // A property compared as more than one type (a = b: text, number and boolean) is read once for all of them.
             var read = types.Count > 1 ? new[] { c.Left, c.Right }.Select(Resolve).OfType<Property>().Where(IsJson).ToList() : [];
             return read.Count > 0 ? ReadEach(read, exact: false, Terms) : Terms();
+        }
+
+        // column op value, when column is a JSON column of a piped query's stats rows (an attribute's group) and value an
+        // integer of 2^53 or more in size, which a double may round: a key that is an integer compares with it exactly,
+        // any other number as a double (as the attribute does before stats). Else null.
+        private SqlFragment? StatsInteger(Operand column, ComparisonOperator op, Operand value)
+        {
+            if (Unaliased(column) is not StatsColumn { Type: ColumnType.Json } stats
+                || value is not NumberLiteral { IsBeyondDouble: true, Integer: { } integer })
+            {
+                return null;
+            }
+
+            var text = Bind(integer.ToString(CultureInfo.InvariantCulture), SqlType.String);
+            var exact = $"{dialect.JsonTextInteger(StatsAlias(stats))} {Symbol(op)} {dialect.ExactInteger(text)}";
+            return $"coalesce({exact}, {Number(column)} {Symbol(op)} {Number(value)}, false)";
         }
 
         // The OR of terms: false for none.
@@ -498,6 +540,10 @@ public static partial class SqlTranslator
                 case AggregateValue a when type == SqlType.Number:
                     // A selected aggregate from its column; finite or NULL, as the result holds it.
                     return dialect.NullIfNotFinite(dialect.Double(AggregateAliases.GetValueOrDefault(a.Aggregate.ToString()) ?? Aggregate(a.Aggregate)));
+                case StatsColumn s:
+                    return StatsValue(s, type);
+                case LookupColumn l when type == SqlType.String:
+                    return LookupColumnName(l);
                 case Conditional c when (c.Types() & Flag(type)) != 0:
                     return $"CASE WHEN {Condition(c.Condition)} THEN {Typed(c.Then, type) ?? "NULL"} ELSE {Typed(c.Else, type) ?? "NULL"} END";
 
@@ -536,6 +582,10 @@ public static partial class SqlTranslator
                         });
                     }
 
+                case TqlFunction.Length when Unaliased(arguments[0]) is StatsColumn { Type: ColumnType.Json } column:
+                    // A piped query's stats column of an attribute: as the attribute's length, text's code points, else an array's elements.
+                    return $"coalesce({dialect.Length(Text(arguments[0]))}, {dialect.JsonTextArrayLength(StatsAlias(column))})";
+
                 case TqlFunction.Length:
                     return dialect.Length(Text(arguments[0]));
                 case TqlFunction.Substring:
@@ -553,6 +603,8 @@ public static partial class SqlTranslator
                     return dialect.HourOfDay(Column(BuiltIn.Timestamp).Column);
                 case TqlFunction.DayOfWeek:
                     return dialect.DayOfWeek(Column(BuiltIn.Timestamp).Column);
+                case TqlFunction.TypeOf when Unaliased(arguments[0]) is StatsColumn column:
+                    return dialect.JsonTextTypeName(StatsAlias(column));
                 case TqlFunction.TypeOf:
                     {
                         var (column, path, _) = Json((Property)Resolve(arguments[0]));
@@ -561,10 +613,14 @@ public static partial class SqlTranslator
 
                 case TqlFunction.Extract:
                     {
+                        // The group a parse stage's field takes (see TqlFunction.Extract), else the first (or the match).
                         var pattern = ((StringLiteral)arguments[1]).Value;
-                        var groups = TqlRegex.CompileExtract(pattern).Groups;
-                        return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), groups, NextName());
+                        var group = arguments.Count > 2 ? (int)((NumberLiteral)arguments[2]).Value : TqlRegex.CompileExtract(pattern).Groups > 0 ? 1 : 0;
+                        return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), group, NextName());
                     }
+
+                case TqlFunction.ToNumber:
+                    return dialect.ToNumber(Text(arguments[0]), NextName());
                 default:
                     throw new NotSupportedException($"Unsupported function {f.Function}.");
             }
@@ -864,10 +920,11 @@ public static partial class SqlTranslator
             _ => (SqlFragment)$"({SqlFragment.Join(" AND ", terms)})",
         };
 
-        // Severity rank of the level column; NULL for a level outside LevelsBySeverity. Names are ours, not query text.
-        private static string LevelRank()
+        // Severity rank of the level column (or a piped query's stats column of it); NULL for a level outside
+        // LevelsBySeverity. Names are ours, not query text.
+        private static string LevelRank(string column = "level")
         {
-            var rank = new StringBuilder("CASE level");
+            var rank = new StringBuilder("CASE ").Append(column);
             for (var i = 0; i < BuiltInExtensions.LevelsBySeverity.Count; i++)
             {
                 rank.Append(" WHEN '").Append(BuiltInExtensions.LevelsBySeverity[i]).Append("' THEN ").Append(i);
@@ -912,8 +969,17 @@ public static partial class SqlTranslator
 
         private static bool IsJson(Property property) => property is AttributeProperty or ElementProperty;
 
-        // The property a computed field stands for, when it is one; else the operand itself.
-        private static Operand Resolve(Operand operand) => operand is ComputedProperty { Alias: { } alias } ? alias : operand;
+        // The property a computed field stands for, when it is one (through a piped query's fields of fields); else the
+        // operand itself.
+        private static Operand Resolve(Operand operand)
+        {
+            while (operand is ComputedProperty { Alias: { } alias })
+            {
+                operand = alias;
+            }
+
+            return operand;
+        }
 
         // Operands written once as a type, as the name they are bound to (see WithValue).
         private readonly Dictionary<Operand, (SqlType Type, string Name)> _values = new(ReferenceEqualityComparer.Instance);

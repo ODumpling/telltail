@@ -9,6 +9,7 @@ using TellTail.Data;
 using TellTail.Data.Assistant;
 using TellTail.Data.Audit;
 using TellTail.Data.Computed;
+using TellTail.Data.LookupTables;
 using TellTail.Query;
 
 namespace TellTail.Server;
@@ -130,7 +131,7 @@ public static class AssistantEndpoints
                     continue;
                 }
 
-                if (Check(query, spans, computed) is not { } error)
+                if (Check(query, spans, computed, spans ? null : await db.LoadLookupColumnsAsync([query], cancellationToken)) is not { } error)
                 {
                     return TypedResults.Ok(new AskResponse(query, explanation));
                 }
@@ -171,7 +172,7 @@ public static class AssistantEndpoints
 
         // The error is the server's own, not the caller's text.
         var computed = spans ? null : await db.LoadComputedFieldsAsync(cancellationToken);
-        if (Check(query, spans, computed) is not { } error)
+        if (Check(query, spans, computed, spans ? null : await db.LoadLookupColumnsAsync([query], cancellationToken)) is not { } error)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["query"] = ["This query has no error to explain."] });
         }
@@ -409,7 +410,7 @@ public static class AssistantEndpoints
         title: "The assistant settings were saved elsewhere since you opened them. Reload them, then make your changes again.");
 
     /// <summary>Whether a query parses where it would run; null if it does, else the parser's message (with where).</summary>
-    internal static string? Check(string query, bool spans, ComputedFields? computed)
+    internal static string? Check(string query, bool spans, ComputedFields? computed, QueryLookups? lookups = null)
     {
         try
         {
@@ -423,7 +424,7 @@ public static class AssistantEndpoints
             }
             else if (TqlParser.IsAggregate(query))
             {
-                _ = TqlParser.ParseAggregate(query, computed);
+                _ = TqlParser.ParseAggregate(query, computed, lookups: lookups);
             }
             else
             {

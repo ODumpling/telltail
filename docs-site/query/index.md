@@ -20,6 +20,12 @@ A query that starts with `select` is an [aggregate query](/query/reference#aggre
 select count(*) group by time(5m), @Level
 ```
 
+So is a [piped query](/query/reference#piped-queries), a filter followed by stages that parse, compute, look up, group and sort: a table of its rows, or a chart when its `stats` groups by `time(...)`.
+
+```tql
+@Level = 'Error' | parse @Message 'took (\d+)ms' as ms | stats avg(to_number(ms)) as avg_ms by @Service | sort avg_ms desc
+```
+
 ### Recent queries
 
 Each query you run is kept in your query history, so you don't have to type it again. Open the clock button in the query box to pick a recent query and run it, or press <kbd>↑</kbd> and <kbd>↓</kbd> in the query box to step through them (Enter runs the one shown). **Clear history** at the bottom of the list deletes them.

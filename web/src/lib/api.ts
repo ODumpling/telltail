@@ -473,8 +473,14 @@ export const eventContextQuery = (id: string, same: readonly ContextNarrowing[])
 
 export type ColumnType = 'time' | 'string' | 'number' | 'json'
 
-/** A result column: a `group by` key or an aggregate, named by its TQL text (`time(5m)`, `count(*)`). */
-export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'aggregate' }
+/**
+ * A result column: a `group by` key or an aggregate, named by its TQL text (`time(5m)`, `count(*)`). `of`, for a piped
+ * query's column of a stats key or aggregate named otherwise (`count(*) as n`), is that key's or aggregate's text.
+ */
+export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'aggregate'; of?: string }
+
+/** What a result column holds, as TQL: its key's or aggregate's text, even when `as` named it otherwise. */
+export const columnText = (column: ResultColumn) => column.of ?? column.name
 
 /**
  * An aggregate query's result: group keys then aggregates, one row (values in column order) per group.
@@ -518,11 +524,18 @@ export type Drilldown = {
 }
 
 /**
- * Same rule as the server: `select` followed by a name other than `like`/`ci_contains`/`matches`/`search`/`in`/`not` (so `select = 1`
- * and `select like 'x'` stay filters on an attribute called select).
+ * Same rule as the server (`TqlParser.IsPipeline`): a piped query (`filter | stage | ...`) has a `|` outside strings and
+ * quoted names (a quote that isn't closed runs to the end).
+ */
+export const isPipelineQuery = (text: string) => text.replace(/'(?:[^']|'')*(?:'|$)|"(?:[^"]|"")*(?:"|$)|`(?:[^`]|``)*(?:`|$)/g, ' ').includes('|')
+
+/**
+ * Whether the query returns a table (runs with `POST /api/query`), as the server decides: a piped query, or `select`
+ * followed by a name other than `like`/`ci_contains`/`matches`/`search`/`in`/`not` (so `select = 1` and
+ * `select like 'x'` stay filters on an attribute called select).
  */
 export const isAggregateQuery = (text: string) =>
-  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches|search|in|not)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
+  isPipelineQuery(text) || /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches|search|in|not)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
 
 /** Same rule as the server: `metric`, a function name and `(` (so `metric = 1` stays a filter on an attribute called metric). */
 export const isMetricQuery = (text: string) => /^\s*metric\s+[\p{L}_][\p{L}\p{N}_]*\s*\(/iu.test(text)
@@ -539,15 +552,29 @@ export type AggregateQueryResult = AggregateResult & { from?: string; to?: strin
 /** The query without its strings and quoted names (a quote inside one is doubled, as the server's lexer reads them). */
 export const unquoted = (query: string) => query.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, ' ')
 
-/** Whether an aggregate query has `order by` (outside strings and quoted names). */
-export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
+/** A piped query's stages, by their keywords (lower case), in order. */
+const stagesOf = (query: string) => unquoted(query).split('|').slice(1).map((stage) => /^\s*([\p{L}_]+)/u.exec(stage)?.[1].toLowerCase())
+
+/** Whether an aggregate query has `order by` (outside strings and quoted names), or a piped one a `sort` stage. */
+export const hasOrderBy = (query: string) =>
+  isPipelineQuery(query) ? stagesOf(query).includes('sort') : /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
 
 /**
- * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), which drop groups. `having`
- * is the clause unless what follows makes it an attribute's name (an operator, a comma, `and`, `in`, `asc`, ... or the
- * end); a false positive only shows empty chart buckets as gaps. `limit` is the clause when a number follows.
+ * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), or a piped query a `limit`
+ * stage or a `where` after its `stats`, which drop groups. `having` is the clause unless what follows makes it an
+ * attribute's name (an operator, a comma, `and`, `in`, `asc`, ... or the end); a false positive only shows empty chart
+ * buckets as gaps. `limit` is the clause when a number follows.
  */
-export const dropsGroups = (query: string) =>
+export const dropsGroups = (query: string) => (isPipelineQuery(query) ? pipelineDropsRows(query) : selectDropsGroups(query))
+
+/** A piped query's `limit` stage, or `where` after its `stats`, drops rows. */
+function pipelineDropsRows(query: string) {
+  const stages = stagesOf(query)
+  const stats = stages.indexOf('stats')
+  return stages.includes('limit') || (stats >= 0 && stages.slice(stats + 1).includes('where'))
+}
+
+const selectDropsGroups = (query: string) =>
   /(?<![\p{L}\p{N}_.@`])(?:having(?![\p{L}\p{N}_.@`])(?!\s*(?:(?:and|or|asc|desc|in|like|ci_contains|matches|search|not\s+in)(?![\p{L}\p{N}_.])|[=<>!,)+*/%[]|$))|limit\s+\d)/iu.test(
     unquoted(query),
   )
@@ -1558,7 +1585,28 @@ export type MigrationPhase =
   | 'cutOver'
 
 /** Rows of one signal on one UTC day, in each store. */
-export type DayCount = { signal: string; day: string; embedded: number; clickHouse: number; duplicates: number }
+export type DayCount = {
+  signal: string
+  day: string
+  embedded: number
+  clickHouse: number
+  /** Copies of rows ClickHouse has more of than the embedded store (found when the day was checked row by row). */
+  duplicates: number
+  /** Copies of rows the embedded store has and ClickHouse still lacks after the check. */
+  missing: number
+  /** Copies of rows the check copied because ClickHouse lacked them. */
+  inserted: number
+  /** Rows only ClickHouse holds beside a row the segments hold with the same ids and ingest time: stored differently. */
+  changed: number
+  /** Rows only ClickHouse holds, deleted from the embedded store since their copy (e.g. by retention). */
+  deleted: number
+  /** Rows missing in ClickHouse, stored twice or stored differently: the cutover refuses. */
+  failed: boolean
+  /** ClickHouse holds rows deleted from the embedded store since their copy: a warning, never a refusal. */
+  moreInClickHouse: boolean
+  /** A few of the rows that differ: light key, then the copies in each store. */
+  samples?: string[] | null
+}
 
 export type SegmentCheckpoint = { signal: string; path: string; rows: number; inserted: number; copiedAt: string }
 
@@ -1580,7 +1628,8 @@ export type MigrationStatus = {
   /** Newest first; each was verified present in ClickHouse. */
   recentSegments: SegmentCheckpoint[]
   error: string | null
-  verification: { passed: boolean; at: string; days: DayCount[]; message: string | null } | null
+  /** The last cutover's check; `recovery` says what to do when it failed. */
+  verification: { passed: boolean; at: string; days: DayCount[]; message: string | null; recovery?: string | null } | null
   /** This server cut over: new events go to ClickHouse, reads move at the next restart. */
   restartRequired: boolean
   /**

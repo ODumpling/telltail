@@ -117,9 +117,10 @@ the token stops working (revoked or expired).
 ```sh
 telltail query "select count(*) group by @Level" --range 1d
 telltail query "select percentile(Elapsed, 95) group by time(1h), @Service" --range 1d --output csv
+telltail query "@Level = 'Error' | stats count(*) by @Service | sort count(*) desc | limit 5" --range 1d
 ```
 
-Runs a TQL [aggregate query](/query/reference#aggregate-queries) and prints a table, `--output csv` or `json` (the API's
+Runs a TQL [aggregate query](/query/reference#aggregate-queries) or [piped query](/query/reference#piped-queries) and prints a table, `--output csv` or `json` (the API's
 response: columns, rows and whether it was truncated). `--range` / `--from` / `--to`, `--signals` and `--limit` work as
 in search, except that a range without `--to` (`--range 1d`, or only `--from`) ends at the instant the query ran, so
 events stamped later (from a clock running ahead) aren't counted; search lists them. Give `--to` (a time in the future)

@@ -56,15 +56,15 @@ jobs:
     env:
       # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release, and on 26.9, which refuses the old
       # analyzer: #210, #327; and the spill memory tests on the current release, #320), migrated and migrated-current (the
-      # migrated suite on that current release, #327) each start their own ClickHouse containers. Each conformance class
-      # runs its tests one after another (one xUnit collection), so the six embedded ones are split over two shards to keep
-      # the longest chain short.
+      # migrated suite and the event migration tests on that current release, #327, #334) each start their own ClickHouse
+      # containers. Each conformance class runs its tests one after another (one xUnit collection), so the six embedded ones
+      # are split over two shards to keep the longest chain short.
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
-        migrated-current: CurrentMigratedConformanceTests
+        migrated-current: CurrentMigratedConformanceTests CurrentClickHouseEventMigrationTests
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
         browser: BrowserIngestTests MinioSnapshotTests

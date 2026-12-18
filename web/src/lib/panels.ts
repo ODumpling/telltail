@@ -1,5 +1,5 @@
-import type { AggregateQueryResult, PanelOptions, PanelThreshold, PanelVisualization } from '@/lib/api'
-import { bucketTimes, formatValue, groupValues } from '@/lib/time-series'
+import { columnText, type AggregateQueryResult, type PanelOptions, type PanelThreshold, type PanelVisualization } from '@/lib/api'
+import { bucketTimes, formatValue, groupValues, timeColumn } from '@/lib/time-series'
 import { isRawJson } from '@/lib/json'
 
 /** Each visualization's name in the UI. */
@@ -117,15 +117,15 @@ export function toCategories(result: AggregateQueryResult, limit: number): Categ
   const shown: Category[] = all.slice(0, limit).map(({ label, value, group }) => ({ label, value, ...(group && { group }) }))
   const rest = all.slice(limit)
   const name = result.columns[aggregate].name
-  const additive = isAdditive(name)
+  const additive = isAdditive(columnText(result.columns[aggregate]))
   if (rest.length > 0 && additive) shown.push({ label: 'Other', value: rest.reduce((sum, c) => sum + c.value, 0), other: true })
   return { items: shown, aggregate: name, hidden: additive ? 0 : rest.length }
 }
 
 /**
  * Whether groups of an aggregate add up to the aggregate over their union: `count(…)` and `sum(…)`, but not
- * `count(distinct …)` (a value in two groups is still one value). Result columns are named by the aggregate itself,
- * in its canonical form (TQL has no aliases).
+ * `count(distinct …)` (a value in two groups is still one value). Takes the aggregate's canonical TQL text (a result
+ * column's {@link columnText}, also when `as` named it otherwise).
  */
 export const isAdditive = (aggregate: string) => /^(count\((?!distinct\s)|sum\()/i.test(aggregate)
 
@@ -144,17 +144,18 @@ export const maxHeatmapCells = 20_000
 /**
  * A result grouped by `time()` and one other key (a number bucket such as `Elapsed - Elapsed % 100`, or text) as a
  * heatmap: columns are time buckets (gap-filled like charts), rows the other key's values (numbers ascending, then
- * text, then none). Null without exactly that shape or when truncated; `'too-large'` past {@link maxHeatmapCells}.
+ * text, then none). Null without exactly that shape, with two rows for one cell, or when truncated; `'too-large'` past
+ * {@link maxHeatmapCells}.
  */
 export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' | null {
-  const timeIndex = result.columns.findIndex((c) => c.type === 'time')
+  const timeIndex = timeColumn(result)
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' && i !== timeIndex ? [i] : []))
   const aggregate = numberAggregate(result)
   if (timeIndex < 0 || groups.length !== 1 || aggregate < 0 || result.truncated || result.rows.length === 0) return null
   const keyIndex = groups[0]
 
   const buckets = new Map<string, HeatmapBucket>()
-  const values = new Map<string, Map<number, number>>()
+  const values = new Map<string, Map<number, number | null>>()
   for (const row of result.rows) {
     const raw = row[keyIndex] ?? null
     const key = JSON.stringify(raw)
@@ -162,10 +163,11 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
     const number = typeof raw === 'number' ? raw : isRawJson(raw) ? Number(raw.rawJSON) : null
     if (!buckets.has(key)) buckets.set(key, { key, label: formatValue(raw), number, value: raw })
     const value = row[aggregate]
-    if (typeof value !== 'number' || !Number.isFinite(value)) continue
     const time = Date.parse(String(row[timeIndex]))
-    const cells = values.get(key) ?? new Map<number, number>()
-    cells.set(time, value)
+    const cells = values.get(key) ?? new Map<number, number | null>()
+    // Two rows for one cell (a piped query whose fields dropped a key), of no value too (Sol r4): not a heatmap.
+    if (cells.has(time)) return null
+    cells.set(time, typeof value === 'number' && Number.isFinite(value) ? value : null)
     values.set(key, cells)
   }
 
@@ -177,7 +179,7 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' |
     return a.label.localeCompare(b.label)
   })
   if (times.length * sorted.length > maxHeatmapCells) return 'too-large'
-  const empty = !result.partial && result.columns[aggregate].name.startsWith('count(') ? 0 : null
+  const empty = !result.partial && columnText(result.columns[aggregate]).startsWith('count(') ? 0 : null
   const cells = sorted.map((b) => times.map((t) => values.get(b.key)?.get(t) ?? empty))
   const max = Math.max(0, ...cells.flat().map((v) => v ?? 0))
   return { times, buckets: sorted, cells, max, aggregate: result.columns[aggregate].name, bucket: result.columns[keyIndex].name }

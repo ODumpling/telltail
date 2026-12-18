@@ -231,6 +231,20 @@ public sealed class ClickHouseTranslatorTests
         Assert.Null(ShadowedLambda(sql));
     }
 
+    /// <summary>As <see cref="No_lambda_reuses_the_name_of_one_it_sits_inside"/>, for piped queries: fields of fields, stats columns, lookups.</summary>
+    [Theory]
+    [InlineData("| parse @Message '(a+)(b+)' as x, y | eval n = to_number(x) + to_number(y), m = n % n | where m > 1 and a[?] = n | stats sum(m % 2), max(a % a) by if n > 1 then x else y | where sum(m % 2) > 1 | sort max(a % a)")]
+    [InlineData("| stats last(a) as l, count(*) by a.b as k, time(1m) | where l = 1 and k > 2 and k = 'x' | eval r = count(*) / (count(*) % 3) | sort k desc, r")]
+    [InlineData("| eval a = b % 2 | eval a = a % a | lookup t on k = extract(c, '(x)') | where v = 'x' and a > 0 | fields a, v, @Timestamp | sort a % a")]
+    public void No_lambda_in_a_piped_query_reuses_the_name_of_one_it_sits_inside(string tql)
+    {
+        var lookups = new QueryLookups().Add("t", ["k", "v"], [["x", "y"]]);
+        var sql = SqlTranslator.TranslateAggregate(TqlParser.ParseAggregate(tql, lookups: lookups), ClickHouseDialect.Instance, "events", [], "1").Sql;
+
+        Assert.Contains("->", sql);
+        Assert.Null(ShadowedLambda(sql));
+    }
+
     [Fact]
     public void A_lambda_that_reuses_the_name_of_one_it_sits_inside_is_found()
     {

@@ -80,7 +80,7 @@ export function EventsPage() {
   const signals = useMemo(() => selectSignals(selectedIds, trustedList), [selectedIds, trustedList])
   // Wait for the list so the first search already knows which ids still exist.
   const signalsReady = selectedIds.length === 0 || (!signalList.isPending && (!unknownIds || checkedNow))
-  // A `select ...` runs as an aggregate query (chart/table) instead of an event search.
+  // A `select ...` or piped query runs as an aggregate query (chart/table) instead of an event search.
   const aggregate = isAggregateQuery(filter)
   // The log patterns of the matching events instead of the events (not for an aggregate query).
   const patterns = view === 'patterns' && !aggregate

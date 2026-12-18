@@ -436,7 +436,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             var sent = new ConcurrentQueue<string>();
             using var store = ClickHouseEventStore.Connect(connection.ConnectionString, request => sent.Enqueue(request.RequestUri!.Query));
             var budget = store.ParameterBudget();
-            Assert.Equal(ClickHouseParameters.MaxFields - ClickHouseParameters.DriverFields - 9 - 1, budget);
+            Assert.Equal(ClickHouseParameters.MaxFields - ClickHouseParameters.DriverFields - 10 - 1, budget);
 
             // The fields of the search of n in 0 to count - 1 (lists of 250 on the one path): all, and the parameters.
             async Task<(string[] Fields, string[] Parameters)> SearchAsync(int count)

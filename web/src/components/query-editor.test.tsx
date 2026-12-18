@@ -129,6 +129,48 @@ describe('QueryEditor', () => {
     expect(text('.tql-keyword')).toEqual(['select', 'where', 'not', 'in'])
   })
 
+  it('highlights the stages of a piped query and the words each takes', async () => {
+    renderEditor({
+      value:
+        "@Level = 'Error' | parse @Message 'took (\\d+)ms' as ms | eval n = to_number(ms) | stats count(*) as c, avg(n) by @Service as s " +
+        "| where c > 1 and s != 'a|b' | sort c desc | lookup t on k = s | fields s as `as`, c | limit 5",
+    })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-builtin')).toEqual(['@Level', '@Message', '@Service']))
+    expect(text('.tql-keyword')).toEqual(['parse', 'as', 'eval', 'stats', 'as', 'by', 'as', 'where', 'and', 'sort', 'desc', 'lookup', 'on', 'fields', 'as', 'limit'])
+    expect(text('.tql-function')).toEqual(['to_number', 'count', 'avg'])
+    expect(text('.tql-operator')).toEqual(['=', '|', '|', '=', '|', '*', '|', '>', '!=', '|', '|', '=', '|', '|'])
+    expect(text('.tql-property')).toEqual(['ms', 'n', 'ms', 'c', 'n', 's', 'c', 's', 'c', 't', 'k', 's', 's', '`as`', 'c'])
+  })
+
+  it('keeps stage names as properties where they are no stage', async () => {
+    renderEditor({ value: "stats = 1 and `where` = 'x | sort' | where sort = 1 | `stats`" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-keyword')).toEqual(['and', 'where']))
+    expect(text('.tql-property')).toEqual(['stats', '`where`', 'sort', '`stats`'])
+  })
+
+  it('completes the stages of a piped query after |, then what each takes', async () => {
+    renderEditor()
+    await screen.findByRole('textbox', { name: 'Filter' })
+    const view = editorView()
+
+    setEditorText("@Level = 'Error' | st")
+    startCompletion(view)
+    await waitFor(() => expect(currentCompletions(view.state).map((c) => c.label)).toEqual(['stats']))
+    await settle()
+    await userEvent.setup().keyboard('{ArrowDown}{Enter}')
+    expect(editorText()).toBe("@Level = 'Error' | stats ")
+
+    setEditorText("@Level = 'Error' | stats count(*) ")
+    startCompletion(view)
+    await waitFor(() => expect(currentCompletions(view.state).map((c) => c.label)).toEqual(['as', 'by']))
+  })
+
   it('steps through recent queries with up and down, back to the typed text', async () => {
     const { onChange, onSubmit } = renderEditor({ value: 'draft', history: { queries: ['b = 2', 'draft', 'a = 1'], onClear: vi.fn<() => void>() } })
     const user = userEvent.setup()

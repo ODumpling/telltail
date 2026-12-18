@@ -11,6 +11,7 @@ import {
   storageMigrationQuery,
   testClickHouseConnection,
   type ClickHouseConnection,
+  type DayCount,
   type MigrationStatus,
   type StorageMigration,
 } from '@/lib/api'
@@ -343,8 +344,9 @@ function Progress({ status }: { status: MigrationStatus }) {
       {status.phase === 'failed' && status.lostFrameNames && (
         <p className="max-w-prose text-sm text-muted-foreground">
           Resume with placeholders copies frames whose names are lost as &lt;unknown frame …&gt;, as profile reads show
-          them now, for every lost frames file this run reaches, not only the one named above; nothing else of those
-          segments is lost. Restoring the frames files from a backup of the data folder, then resuming, keeps the names.
+          them now, for every lost frames file this run reaches (after a cutover stopped here, the next cutover's too),
+          not only the one named above; nothing else of those segments is lost. Restoring the frames files from a backup
+          of the data folder, then resuming, keeps the names.
         </p>
       )}
     </div>
@@ -437,16 +439,43 @@ function Done({ status, overridden }: { status: MigrationStatus; overridden: boo
   )
 }
 
+// What the check found on a day. The server says whether it failed, and whether ClickHouse holds rows deleted here
+// since their copy (a warning).
+function dayResult(day: DayCount) {
+  const notes = [
+    day.missing > 0
+      ? `${formatCount(day.missing)} missing`
+      : day.clickHouse < day.embedded
+        ? `${formatCount(day.embedded - day.clickHouse)} missing`
+        : null,
+    day.changed > 0 ? `${formatCount(day.changed)} stored differently` : null,
+    day.duplicates > 0 ? `${formatCount(day.duplicates)} stored twice` : null,
+    day.inserted > 0 ? `${formatCount(day.inserted)} copied by the check` : null,
+    day.moreInClickHouse ? `${formatCount(day.deleted)} more in ClickHouse (deleted here since)` : null,
+  ].filter(Boolean)
+  return notes.length > 0 ? notes.join('; ') : 'Match'
+}
+
+// A passed check's summary: days where ClickHouse also holds rows deleted here since their copy don't match, though
+// nothing is missing.
+function passedSummary(days: DayCount[]) {
+  const more = days.filter((d) => d.moreInClickHouse).length
+  return more === 0
+    ? 'Every segment and every day matches.'
+    : `Every row of the embedded store is in ClickHouse, as often as here; ${formatCount(more)} ${more === 1 ? 'day also holds' : 'days also hold'} rows deleted here since their copy.`
+}
+
 function Verification({ verification }: { verification: NonNullable<MigrationStatus['verification']> }) {
-  const failed = verification.days.filter((d) => d.clickHouse < d.embedded || d.duplicates > 0)
+  const failed = verification.days.filter((d) => d.failed)
   return (
     <div className="flex max-w-3xl flex-col gap-2">
       <h4 className="text-sm font-semibold">Verification, {new Date(verification.at).toLocaleString()}</h4>
       {verification.passed ? (
-        <p className="text-sm text-muted-foreground">Every segment and every day matches.</p>
+        <p className="text-sm text-muted-foreground">{passedSummary(verification.days)}</p>
       ) : (
         <Notice tone="error">
           {verification.message} {failed.length} {failed.length === 1 ? 'day differs' : 'days differ'}: listed first below.
+          {verification.recovery ? ` ${verification.recovery}` : null}
         </Notice>
       )}
       <Table>
@@ -467,13 +496,14 @@ function Verification({ verification }: { verification: NonNullable<MigrationSta
               <TableCell className="text-right tabular-nums">{formatCount(day.embedded)}</TableCell>
               <TableCell className="text-right tabular-nums">{formatCount(day.clickHouse)}</TableCell>
               <TableCell className={failed.includes(day) ? 'text-destructive' : 'text-muted-foreground'}>
-                {day.duplicates > 0
-                  ? `${formatCount(day.duplicates)} stored twice`
-                  : day.clickHouse < day.embedded
-                    ? `${formatCount(day.embedded - day.clickHouse)} missing`
-                    : day.clickHouse > day.embedded
-                      ? 'More in ClickHouse (deleted here since)'
-                      : 'Match'}
+                <span>{dayResult(day)}</span>
+                {day.samples && day.samples.length > 0 && (failed.includes(day) || day.inserted > 0) ? (
+                  <ul className="mt-1 text-xs break-all">
+                    {day.samples.map((sample, i) => (
+                      <li key={`${i} ${sample}`}>e.g. {sample}</li>
+                    ))}
+                  </ul>
+                ) : null}
               </TableCell>
             </TableRow>
           ))}

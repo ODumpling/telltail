@@ -78,6 +78,12 @@ public sealed partial class StorageMigration(
     private Task _copy = Task.CompletedTask;
     private string? _error;
     private bool _lostFrameNames;
+
+    // A cutover stopped by lost frame names: a name lost since its segment's copy (staged again to check it) leaves the
+    // resume the wizard then offers nothing to copy, so its choice is for the next cutover too (#334); a resume after a
+    // copy's error chooses for that copy only.
+    private bool _cutOverLostFrameNames;
+    private UnknownFrameNames _cutOverFrames;
     private string? _current;
     private DateTimeOffset _runStartedAt;
     private long _runRows;
@@ -287,6 +293,9 @@ public sealed partial class StorageMigration(
 
         File.Delete(PausedPath);
         _verification = null;
+        // A migration started over (its state file deleted) is told nothing an earlier one's cutover was.
+        _cutOverFrames = UnknownFrameNames.Fail;
+        _cutOverLostFrameNames = false;
         LaunchCopy(migration.Migration);
         return null;
     });
@@ -336,6 +345,8 @@ public sealed partial class StorageMigration(
         }
 
         File.Delete(PausedPath);
+        _cutOverFrames = _cutOverLostFrameNames ? unknownFrames : UnknownFrameNames.Fail;
+        _cutOverLostFrameNames = false;
         LaunchCopy(migration.Migration, unknownFrames);
         return null;
     });
@@ -376,6 +387,9 @@ public sealed partial class StorageMigration(
         }
 
         using var migration = opened.Migration!;
+        migration.UnknownFrames = _cutOverFrames;
+        _cutOverFrames = UnknownFrameNames.Fail;
+        _cutOverLostFrameNames = false;
         _stopRequested = false;
         _error = null;
         _lostFrameNames = false;
@@ -393,7 +407,7 @@ public sealed partial class StorageMigration(
             {
             }
 
-            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken);
+            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken, store);
             TimeSpan held;
             using (await writes.HoldWritesAsync(cancellationToken))
             {
@@ -412,8 +426,8 @@ public sealed partial class StorageMigration(
         }
         catch (VerificationFailedException e)
         {
-            _verification = new MigrationVerification(false, time.GetUtcNow(), e.Days, e.Message);
-            return Conflict($"{e.Message} Ingest has resumed; fix the cause and try again.");
+            _verification = new MigrationVerification(false, time.GetUtcNow(), e.Days, e.Summary, e.Recovery);
+            return Conflict($"{e.Message} Ingest has resumed. {e.Recovery}");
         }
         catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
         {
@@ -430,6 +444,7 @@ public sealed partial class StorageMigration(
                 // Shown with the status, so the wizard offers resuming with placeholders (then cutting over again).
                 _error = Describe(e);
                 _lostFrameNames = true;
+                _cutOverLostFrameNames = true;
             }
 
             return new MigrationRefusal(
@@ -489,7 +504,8 @@ public sealed partial class StorageMigration(
             state.StartedAt,
             state.CutOverAt,
             new MigrationProgress(done.Count, catalog.Count, rowsDone, rowsTotal, rate, eta, _current),
-            [.. state.Copied.Values.OrderByDescending(c => c.CopiedAt).Take(20)],
+            // Without the frame ids copied as placeholders (only the state needs them; possibly many).
+            [.. state.Copied.Values.OrderByDescending(c => c.CopiedAt).Take(20).Select(c => c with { PlaceholderFrames = null })],
             _error,
             _verification,
             _cutOverHere)
@@ -534,8 +550,15 @@ public sealed partial class StorageMigration(
         }
     }
 
+    // Every signal's segments, for the catch-up (metric points and profile samples are dual-written too).
     private async Task<List<string>> ListSegmentsAsync(CancellationToken cancellationToken) =>
-        [.. (await store.ListSegmentsAsync(cancellationToken)).Concat(await store.ListSpanSegmentsAsync(cancellationToken)).OrderBy(s => s.MinTimestamp).Select(s => s.Path)];
+    [
+        .. (await store.ListSegmentsAsync(cancellationToken))
+            .Concat(await store.ListSpanSegmentsAsync(cancellationToken))
+            .Concat(await store.ListMetricSegmentsAsync(cancellationToken))
+            .Concat(await store.ListProfileSegmentsAsync(cancellationToken))
+            .OrderBy(s => s.MinTimestamp).Select(s => s.Path),
+    ];
 
     private async Task<(ClickHouseMigration? Migration, MigrationRefusal? Refusal)> OpenAsync(string? connectionString, CancellationToken cancellationToken)
     {
@@ -717,8 +740,11 @@ public static class MigrationPhases
 public sealed record MigrationProgress(
     int SegmentsDone, int SegmentsTotal, long RowsDone, long RowsTotal, double? RowsPerSecond, double? EtaSeconds, string? Current);
 
-/// <summary>The cutover's per-day counts; <paramref name="Message"/> says why it failed.</summary>
-public sealed record MigrationVerification(bool Passed, DateTimeOffset At, IReadOnlyList<DayCount> Days, string? Message);
+/// <summary>
+/// The cutover's per-day counts; <paramref name="Message"/> says why it failed and <paramref name="Recovery"/> what to do
+/// (<see cref="VerificationFailedException.Recovery"/>).
+/// </summary>
+public sealed record MigrationVerification(bool Passed, DateTimeOffset At, IReadOnlyList<DayCount> Days, string? Message, string? Recovery = null);
 
 /// <param name="RecentSegments">The newest per-segment checkpoints: each was verified present in ClickHouse.</param>
 /// <param name="RestartRequired">This process cut over: new events go to ClickHouse, reads move at the next start.</param>

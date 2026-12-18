@@ -26,6 +26,11 @@ public static class AlertQuery
             return new AggregateQuery([new Aggregate(AggregateFunction.Count, null, null, span)], filter, [], span);
         }
 
+        if (TqlParser.IsPipeline(text))
+        {
+            throw new TqlException("Alert rules take a filter or a select query; piped queries can't be alerted on.", new TextSpan(0, text.Length));
+        }
+
         var query = TqlParser.ParseAggregate(text, computed ?? ComputedFields.Empty);
         foreach (var key in query.GroupBy)
         {

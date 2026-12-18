@@ -570,6 +570,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             ["max_ast_elements"] = 5_000_000,
             ["max_expanded_ast_elements"] = 50_000_000,
             ["max_parser_backtracks"] = 20_000_000,
+
+            // Text read as a number (to_number, a JSON number past the 64-bit range) to the nearest double, as the
+            // embedded store and live tail read it: 25.8's default fast parsing is off by one for some (6.15e-2), and reads
+            // a number with 20 leading zeros or a subnormal one wrongly; 26.x has it on by default.
+            ["precise_float_parsing"] = 1,
         };
         if (extra is not null)
         {

@@ -86,7 +86,7 @@ public sealed class DocsReferenceTests
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "search", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct", "having", "order", "asc", "desc", "limit"]))
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "search", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct", "having", "order", "asc", "desc", "limit", .. TqlParser.PipeStages, "as", "on"]))
         {
             Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
         }
@@ -107,7 +107,7 @@ public sealed class DocsReferenceTests
         var limits = Rows.Where(r => r.Length == 2).ToDictionary(r => r[0], r => r[1]);
         Assert.Equal($"{TqlParser.MaxLength} characters", limits["Query length"]);
         Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses, `not`, `if`, function calls and a leading `-`"]);
-        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of arithmetic, `if` and functions (`a + b + c` is two levels)"]);
+        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of arithmetic, `if`, functions and their conditions (`a + b + c` is two levels; a `not`, or an `and` inside an `or`, is one more)"]);
         Assert.Equal($"{NowLiteral.MaxOffset.TotalDays:0} days either way", limits["`now()` offset"]);
         Assert.Equal($"{TqlParser.MaxAggregates}", limits["Aggregates in one `select`"]);
         Assert.Equal($"{TqlParser.MaxGroupKeys}", limits["`group by` keys"]);
@@ -116,6 +116,14 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);
         Assert.Equal($"{QueryVariables.MaxValues}", limits["Values of one dashboard variable (a query is given)"]);
         Assert.Equal($"{TqlParser.MaxElementSteps}", limits["`[?]` and `[*]` in one property path"]);
+        Assert.Equal($"{TqlParser.MaxPipelineSize}", limits["Terms of a piped query as it runs (each field counted at each use)"]);
+        Assert.Equal($"{TqlParser.MaxPipelineReads}", limits["Attribute reads of a piped query as it runs (each field counted at each use)"]);
+        Assert.Equal($"{TqlParser.MaxColumns}", limits["Columns of a piped query"]);
+        Assert.Equal($"{TqlParser.MaxParseGroups}", limits["Capturing groups of a `parse` stage's regular expression"]);
+        Assert.Equal($"{QueryLookups.MaxLookups}", limits["`lookup` stages in one query"]);
+        Assert.Equal($"{QueryLookups.MaxRows}", limits["Rows of a table a query looks up"]);
+        Assert.Equal($"{QueryLookups.MaxTableBytes / 1024 / 1024} MB", limits["Size of a table a query looks up (as uploaded)"]);
+        Assert.Equal($"{QueryLookups.MaxLength / 1024} KB", limits["Lookup table rows one query sends"]);
         Assert.Equal($"{SearchQuery.MaxTerms}", limits["Terms in one `search`"]);
         Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);
         Assert.Equal($"{ComputedFields.MaxDefinitionLength} characters", limits["Computed field definition"]);

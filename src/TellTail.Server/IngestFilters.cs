@@ -120,7 +120,7 @@ public sealed partial class IngestFilters(
     /// <exception cref="TqlException">It isn't a valid filter.</exception>
     internal static Predicate Parse(string filter) =>
         TqlParser.IsAggregate(filter)
-            ? throw new TqlException("Expected a filter, not a select query.", new TextSpan(0, filter.Length))
+            ? throw new TqlException("Expected a filter, not a select or piped query.", new TextSpan(0, filter.Length))
             : TqlParser.Parse(filter);
 
     /// <summary>Why the text can't be a filter tested on arriving events (it must parse, and be testable in memory), or null.</summary>
