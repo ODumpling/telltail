@@ -136,8 +136,9 @@ public sealed partial class AlertEvaluator(
         AlertGroupResult? groups = null;
         try
         {
-            // As the rule's user, if an access policy restricts them (AlertReads).
+            // As the rule's user (AlertReads); results read through another scope before start over (AlertScopes).
             var scope = await reads.ScopeAsync(rule, cancellationToken);
+            AlertScopes.Pin(rule, AlertScopes.KeyOf(scope));
             var (events, metrics) = (reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope));
             if (AlertQuery.IsMetric(rule.Query))
             {
@@ -237,7 +238,12 @@ public sealed partial class AlertEvaluator(
         {
             found = await QueryTimeout.RunAsync(
                 limits.Value.AlertTimeout,
-                async ct => await errorGroups.FindAsync(rule, await reads.ScopeAsync(rule, ct), now, ct),
+                async ct =>
+                {
+                    var scope = await reads.ScopeAsync(rule, ct);
+                    AlertScopes.Pin(rule, AlertScopes.KeyOf(scope));
+                    return await errorGroups.FindAsync(rule, scope, now, ct);
+                },
                 cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -1211,6 +1217,7 @@ public sealed partial class AlertEvaluator(
             Detail = Truncate(detail),
             GroupId = group?.Id,
             GroupName = group?.Name,
+            ScopeKey = rule.RunScopeKey,
         };
 
     private static string? Truncate(string? text) =>

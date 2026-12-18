@@ -203,6 +203,32 @@ public static class TqlTree
         return reads;
     }
 
+    /// <summary>Whether <paramref name="node"/> uses <c>now()</c> anywhere (also in a computed field's definition): what it matches changes with time.</summary>
+    public static bool UsesNow(this TqlNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        var seen = new HashSet<TqlNode>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TqlNode>();
+        pending.Push(node);
+        while (pending.TryPop(out var next))
+        {
+            if (next is NowLiteral)
+            {
+                return true;
+            }
+
+            if (seen.Add(next))
+            {
+                foreach (var child in EveryChild(next))
+                {
+                    pending.Push(child);
+                }
+            }
+        }
+
+        return false;
+    }
+
     // Children as Properties walks them: Children, and what it leaves out because it doesn't run (the sides of an
     // All-variable part, a condition on an All variable, the stages of a pipeline whose fields aren't used).
     private static IEnumerable<TqlNode> EveryChild(TqlNode node) => node switch

@@ -152,16 +152,7 @@ public sealed class ScopedTraceQuery(ITraceQuery inner, IAccessScopeSource sourc
 
     public async Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default)
     {
-        var scope = await source.GetAsync(cancellationToken);
-        if (scope.IsRestricted)
-        {
-            scope.Demand(AccessNeed.Unfiltered);
-            if (ServiceMapAttributes.Any(scope.HidesAttribute))
-            {
-                throw new AccessDeniedException(AccessScope.DeniedMessage);
-            }
-        }
-
+        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered, ServiceMapAttributes);
         return await inner.GetServiceMapAsync(query, cancellationToken);
     }
 }
@@ -245,19 +236,30 @@ public sealed class ScopedServicePerformanceQuery(IServicePerformanceQuery inner
 
 /// <summary>
 /// Error groups through a caller's <see cref="AccessScope"/>: refused to a scope that filters rows (their counts and
-/// services span every event and span; they carry no attributes, so hiding some leaves them readable).
+/// services span every event and span) or hides an attribute they are made from (<see cref="SourceAttributes"/>: their
+/// titles, types and culprits show them).
 /// </summary>
 public sealed class ScopedErrorGroupQuery(IErrorGroupQuery inner, IAccessScopeSource source) : IErrorGroupQuery
 {
+    /// <summary>The attributes (of events, and of spans' exception events) an error group's title, type and culprit come from.</summary>
+    public static readonly IReadOnlyList<string> SourceAttributes = ["exception.type", "exception.message", "exception.stacktrace"];
+
+    /// <summary>Refuses error groups to <paramref name="scope"/> when it filters rows or hides a <see cref="SourceAttributes"/> one.</summary>
+    public static void Demand(AccessScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        scope.Demand(AccessNeed.Unfiltered, SourceAttributes);
+    }
+
     public async Task<ErrorGroupList> ListErrorGroupsAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
+        Demand(await source.GetAsync(cancellationToken));
         return await inner.ListErrorGroupsAsync(search, cancellationToken);
     }
 
     public async Task<IReadOnlyList<ErrorGroupBucket>> ErrorGroupTrendAsync(ErrorGroupTrendQuery query, CancellationToken cancellationToken = default)
     {
-        (await source.GetAsync(cancellationToken)).Demand(AccessNeed.Unfiltered);
+        Demand(await source.GetAsync(cancellationToken));
         return await inner.ErrorGroupTrendAsync(query, cancellationToken);
     }
 }

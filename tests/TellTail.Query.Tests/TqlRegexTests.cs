@@ -222,6 +222,27 @@ public sealed class TqlRegexTests
         Assert.True(matcher.LinearIsMatch(new string('é', 150)));
     }
 
+    /// <summary>A pattern too large for the linear-time engine, on a value the backtracking one runs out of time on.</summary>
+    public static readonly (string Pattern, string Value) Undecidable =
+        (string.Concat(Enumerable.Repeat("[ab]{1000}[cd]", 10)), new string('a', 200_000));
+
+    [Fact]
+    public void A_value_neither_engine_can_judge_in_time_is_undecided()
+    {
+        var matcher = TqlRegex.Compile(Undecidable.Pattern);
+
+        Assert.Null(matcher.Decide(Undecidable.Value));
+        Assert.False(matcher.IsMatch(Undecidable.Value));
+        Assert.False(matcher.TryExtract(Undecidable.Value, 1, out _));
+        Assert.Null(matcher.Extract(Undecidable.Value));
+
+        // Decided values: a match, and no match.
+        Assert.True(matcher.Decide(string.Concat(Enumerable.Repeat(new string('a', 1000) + "c", 10))));
+        Assert.False(matcher.Decide("abc"));
+        Assert.True(matcher.TryExtract("abc", 1, out var none));
+        Assert.Null(none);
+    }
+
     [Fact]
     public void After_a_timeout_later_values_skip_the_backtracking_engine()
     {

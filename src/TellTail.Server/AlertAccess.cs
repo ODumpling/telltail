@@ -1,6 +1,8 @@
 using System.Security.Claims;
+using Microsoft.EntityFrameworkCore;
 using TellTail.Alerts;
 using TellTail.Core.Access;
+using TellTail.Data;
 using TellTail.Data.Access;
 using TellTail.Data.Alerts;
 
@@ -8,13 +10,19 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Alert rules under access policies (#181). A rule's values, groups and history come from what it reads, as the user who
-/// last saved it if a policy restricted them (<see cref="AlertRule.RunAsUserId"/>), else unrestricted. A caller a policy
-/// restricts sees (and changes) only rules that read no more than they may: run as a user under at least every policy
-/// that applies to the caller. Others see every rule. A restricted user's save runs the rule as them
-/// (<see cref="RunAsAsync"/>).
+/// last saved it (<see cref="AlertRule.RunAsUserId"/>, <see cref="AlertReads"/>). A caller a policy restricts sees (and
+/// changes) only rules that read no more than they may: run as a user under at least every policy that applies to the
+/// caller, with results read through the scope that user has now (<see cref="AlertRule.RunScopeKey"/>, so none from
+/// before that user's access changed). Others see every rule. A save runs the rule as the caller (<see cref="RunAsAsync"/>),
+/// and a restricted caller changes a notification channel only if they see every rule that notifies it
+/// (<see cref="MayChangeChannelAsync"/>).
 /// </summary>
-public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService policies, IHttpContextAccessor http)
+public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService policies, MetadataDbContext db, IHttpContextAccessor http)
 {
+    /// <summary>What refusing a change to a channel says.</summary>
+    public const string ChannelDenied =
+        "This channel notifies alert rules an access policy keeps from you, so you can't change or delete it: ask someone who can see them.";
+
     /// <summary>The caller's scope (refused, 403, when a policy of theirs is broken).</summary>
     public async Task<AccessScope> CallerAsync(CancellationToken cancellationToken)
     {
@@ -32,16 +40,16 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
             return rules;
         }
 
-        var runners = await policies.ScopesForStoredUsersAsync([.. rules.Select(r => r.RunAsUserId).OfType<string>().Distinct()], cancellationToken);
-        return [.. rules.Where(r => r.RunAsUserId is { } user && runners.TryGetValue(user, out var runner) && AccessPolicyService.Covers(caller, runner))];
+        var runners = await RunnersAsync(rules.Select(r => r.RunAsUserId), cancellationToken);
+        return [.. rules.Where(r => Sees(caller, runners, r.RunAsUserId, r.RunScopeKey))];
     }
 
     /// <summary>Whether the caller may see <paramref name="rule"/> (null: no such rule).</summary>
     public async Task<bool> CanSeeAsync(AlertRule? rule, CancellationToken cancellationToken) =>
         rule is not null && (await VisibleAsync([rule], cancellationToken)).Count == 1;
 
-    /// <summary>Who a rule the caller saves runs as: them, when a policy restricts them; else null (it reads everything).</summary>
-    public async Task<AlertRunAs?> RunAsAsync(CancellationToken cancellationToken)
+    /// <summary>The ids of the rules the caller may see; null when they see every rule.</summary>
+    public async Task<IReadOnlySet<int>?> VisibleIdsAsync(CancellationToken cancellationToken)
     {
         var caller = await CallerAsync(cancellationToken);
         if (!caller.IsRestricted)
@@ -49,8 +57,48 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
             return null;
         }
 
-        var user = http.HttpContext?.User.FindFirstValue(ClaimTypes.NameIdentifier)
-            ?? throw new AccessDeniedException("Sign in again: your session doesn't say who you are.");
-        return new AlertRunAs(user, caller);
+        var rules = await db.AlertRules.AsNoTracking().Where(r => r.RunAsUserId != null)
+            .Select(r => new { r.Id, r.RunAsUserId, r.RunScopeKey }).ToListAsync(cancellationToken);
+        var runners = await RunnersAsync(rules.Select(r => r.RunAsUserId), cancellationToken);
+        return rules.Where(r => Sees(caller, runners, r.RunAsUserId, r.RunScopeKey)).Select(r => r.Id).ToHashSet();
     }
+
+    /// <summary>
+    /// Whether the caller may change or delete the channel <paramref name="channelId"/>: a restricted caller only when they
+    /// see every rule that notifies it, as otherwise they could send what those rules read somewhere else.
+    /// </summary>
+    public async Task<bool> MayChangeChannelAsync(int channelId, CancellationToken cancellationToken)
+    {
+        if (await VisibleIdsAsync(cancellationToken) is not { } visible)
+        {
+            return true;
+        }
+
+        var notifying = await db.AlertRules.AsNoTracking().Where(r => r.Channels.Any(c => c.Id == channelId)).Select(r => r.Id).ToListAsync(cancellationToken);
+        return notifying.All(visible.Contains);
+    }
+
+    /// <summary>
+    /// Who a rule the caller saves runs as: the signed-in user, with their scope as it is now; null with sign-in off (it
+    /// reads everything, as everyone does then).
+    /// </summary>
+    public async Task<AlertRunAs?> RunAsAsync(CancellationToken cancellationToken)
+    {
+        var caller = await CallerAsync(cancellationToken);
+        if (http.HttpContext?.User is not { } user || user.GetRole() is null || user.FindFirstValue(ClaimTypes.NameIdentifier) is not { } id)
+        {
+            return caller.IsRestricted ? throw new AccessDeniedException("Sign in again: your session doesn't say who you are.") : null;
+        }
+
+        return new AlertRunAs(id, caller);
+    }
+
+    // The current scopes of the rules' users (those gone or disabled are missing).
+    private Task<IReadOnlyDictionary<string, AccessScope>> RunnersAsync(IEnumerable<string?> users, CancellationToken cancellationToken) =>
+        policies.ScopesForStoredUsersAsync([.. users.OfType<string>().Distinct()], cancellationToken);
+
+    // Whether a restricted caller sees a rule run as user whose results were read through key: run as a user under at least
+    // every policy that applies to the caller, through the scope that user has now.
+    private static bool Sees(AccessScope caller, IReadOnlyDictionary<string, AccessScope> runners, string? user, string? key) =>
+        user is not null && runners.TryGetValue(user, out var runner) && AccessPolicyService.Covers(caller, runner) && AlertScopes.KeyOf(runner) == key;
 }

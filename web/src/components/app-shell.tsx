@@ -23,7 +23,7 @@ const navItems: NavItem[] = [
   { to: '/dashboards', label: 'Dashboards', icon: LayoutDashboard },
   { to: '/workspaces', label: 'Workspaces', icon: Layers },
   { to: '/alerts', label: 'Alerts', icon: Bell },
-  { to: '/checks', label: 'Checks', icon: Activity },
+  { to: '/checks', label: 'Checks', icon: Activity, need: 'unfiltered' },
   { to: '/settings', label: 'Settings', icon: Settings },
 ]
 

@@ -170,13 +170,20 @@ public static class TqlRegex
                 group)
             : this;
 
-        /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>.</summary>
-        public bool IsMatch(string value)
+        /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>; false when that can't be told (<see cref="Decide"/>).</summary>
+        public bool IsMatch(string value) => Decide(value) ?? false;
+
+        /// <summary>
+        /// Whether the pattern matches somewhere in <paramref name="value"/>; null when that can't be told (the linear-time
+        /// engine ran past <see cref="MatchTimeout"/>, or the pattern is too large for it), for a test that must not let
+        /// through a value it couldn't judge (an access policy's).
+        /// </summary>
+        public bool? Decide(string value)
         {
             ArgumentNullException.ThrowIfNull(value);
             if (_linearFirst)
             {
-                return LinearIsMatch(value);
+                return LinearDecide(value);
             }
 
             try
@@ -186,16 +193,18 @@ public static class TqlRegex
             catch (RegexMatchTimeoutException)
             {
                 _linearFirst = _linear.Value is not null;
-                return LinearIsMatch(value);
+                return LinearDecide(value);
             }
         }
 
         // The linear-time engine alone (what IsMatch falls back to), for tests.
-        internal bool LinearIsMatch(string value)
+        internal bool LinearIsMatch(string value) => LinearDecide(value) ?? false;
+
+        private bool? LinearDecide(string value)
         {
             if (_linear.Value is not { } linear)
             {
-                return false;
+                return null;
             }
 
             // The engine builds its automaton as it goes, so a first run can time out where a second (warm) one doesn't.
@@ -210,7 +219,7 @@ public static class TqlRegex
                 }
                 catch (RegexMatchTimeoutException)
                 {
-                    return false;
+                    return null;
                 }
             }
         }
@@ -218,47 +227,58 @@ public static class TqlRegex
         /// <summary>
         /// What the pattern extracts from <paramref name="value"/> (see <see cref="TqlRegex"/>): of its first match, the
         /// capturing group <paramref name="group"/> (1 for the first; empty when that group didn't take part), or the whole
-        /// match when the pattern has no group; null when it doesn't match, or the match timed out.
+        /// match when the pattern has no group; null when it doesn't match, or that can't be told (<see cref="TryExtract"/>).
         /// </summary>
-        public string? Extract(string value, int group = 1)
+        public string? Extract(string value, int group = 1) => TryExtract(value, group, out var extracted) ? extracted : null;
+
+        /// <summary>
+        /// <see cref="Extract"/>, false when whether the pattern matches can't be told (as for <see cref="Decide"/>); true
+        /// with <paramref name="extracted"/> null when it doesn't match.
+        /// </summary>
+        public bool TryExtract(string value, int group, out string? extracted)
         {
             ArgumentNullException.ThrowIfNull(value);
             if (_linearFirstExtract)
             {
-                return LinearExtract(value, group);
+                return LinearTryExtract(value, group, out extracted);
             }
 
             try
             {
-                return Extracted(_capturing.Value.Backtracking.Match(value), group);
+                extracted = Extracted(_capturing.Value.Backtracking.Match(value), group);
+                return true;
             }
             catch (RegexMatchTimeoutException)
             {
                 _linearFirstExtract = _capturing.Value.Linear.Value is not null;
-                return LinearExtract(value, group);
+                return LinearTryExtract(value, group, out extracted);
             }
         }
 
         // The linear-time engine alone (what Extract falls back to), for tests.
-        internal string? LinearExtract(string value, int group = 1)
+        internal string? LinearExtract(string value, int group = 1) => LinearTryExtract(value, group, out var extracted) ? extracted : null;
+
+        private bool LinearTryExtract(string value, int group, out string? extracted)
         {
+            extracted = null;
             if (_capturing.Value.Linear.Value is not { } linear)
             {
-                return null;
+                return false;
             }
 
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
-                    return Extracted(linear.Match(value), group);
+                    extracted = Extracted(linear.Match(value), group);
+                    return true;
                 }
                 catch (RegexMatchTimeoutException) when (attempt == 0)
                 {
                 }
                 catch (RegexMatchTimeoutException)
                 {
-                    return null;
+                    return false;
                 }
             }
         }

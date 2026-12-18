@@ -12,7 +12,8 @@ namespace TellTail.Server;
 /// Notification channels, shared by alert rules: <c>/api/alerts/channels</c>. Viewers see names and kinds; Editors
 /// also see and change the URL, secret, recipients and other settings (URLs of Slack and Teams webhooks are
 /// credentials), set the token of the paging and issue kinds (write-only: only whether one is saved is returned),
-/// test-send and delete unused channels.
+/// test-send and delete unused channels. Under an access policy (#181), a channel lists only the rules the caller may see,
+/// and an Editor changes or deletes only a channel whose rules they all see (<see cref="AlertAccess.MayChangeChannelAsync"/>).
 /// </summary>
 public static class AlertChannelEndpoints
 {
@@ -30,10 +31,11 @@ public static class AlertChannelEndpoints
     }
 
     private static async Task<IResult> List(
-        NotificationChannelService channels, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
+        NotificationChannelService channels, AlertAccess access, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
     {
         var editor = (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
-        return TypedResults.Ok((await channels.ListAsync(cancellationToken)).Select(c => ToDto(c, editor)));
+        var visible = await access.VisibleIdsAsync(cancellationToken);
+        return TypedResults.Ok((await channels.ListAsync(cancellationToken)).Select(c => ToDto(c, editor, visible)));
     }
 
     private static async Task<IResult> Create(
@@ -53,10 +55,16 @@ public static class AlertChannelEndpoints
     }
 
     private static async Task<IResult> Update(
-        int id, NotificationChannelInput request, NotificationChannelService channels, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, NotificationChannelInput request, NotificationChannelService channels, AlertAccess access, IAuditLog audit, MetadataDbContext db,
+        CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeChannelAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(AlertAccess.ChannelDenied);
+        }
+
         var (before, channel, errors) = await channels.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
@@ -75,10 +83,15 @@ public static class AlertChannelEndpoints
 
     /// <summary>409 with the rules that use it if any do.</summary>
     private static async Task<IResult> Delete(
-        int id, NotificationChannelService channels, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, NotificationChannelService channels, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeChannelAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(AlertAccess.ChannelDenied);
+        }
+
         var channel = await channels.GetAsync(id, cancellationToken);
         if (channel is null || await channels.DeleteAsync(id, cancellationToken) is not { } result)
         {
@@ -148,7 +161,8 @@ public static class AlertChannelEndpoints
     private static IResult Invalid(IReadOnlyDictionary<string, string[]> errors) =>
         TypedResults.ValidationProblem(errors, title: "Invalid channel");
 
-    private static ChannelDto ToDto(NotificationChannel channel, bool editor) => new(
+    // visible: the rules the caller may see (null: all), the only ones listed.
+    private static ChannelDto ToDto(NotificationChannel channel, bool editor, IReadOnlySet<int>? visible = null) => new(
         channel.Id,
         channel.Name,
         NotificationChannelService.KindName(channel.Kind),
@@ -165,7 +179,7 @@ public static class AlertChannelEndpoints
         editor ? channel.TitleTemplate : null,
         editor ? channel.BodyTemplate : null,
         editor ? NotificationChannelService.MissingSecret(channel) : null,
-        [.. channel.Rules.Select(r => r.Id).Order()],
+        [.. channel.Rules.Select(r => r.Id).Where(id => visible?.Contains(id) != false).Order()],
         channel.CreatedAt,
         channel.UpdatedAt);
 
@@ -189,7 +203,7 @@ public static class AlertChannelEndpoints
     /// The secret the channel still needs before it can deliver (<c>url</c> or <c>token</c>): imported from a template,
     /// which never carries secrets; null if none (and for Viewers).
     /// </param>
-    /// <param name="RuleIds">Rules that notify this channel.</param>
+    /// <param name="RuleIds">Rules that notify this channel (of those the caller may see, under an access policy).</param>
     public sealed record ChannelDto(
         int Id,
         string Name,

@@ -52,10 +52,9 @@ public sealed record AlertAnomalyInput(double? Sensitivity = null, string? Direc
 public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan, bool Conflict = false);
 
 /// <summary>
-/// The user saving a rule when an access policy restricts them (#181): the rule runs as them
-/// (<see cref="AlertRule.RunAsUserId"/>, through their scope when it runs), so it may only read what
-/// <paramref name="Scope"/> lets them; a query reading a hidden attribute, a metric query and (with a row filter) an
-/// error-group rule are refused.
+/// The user saving a rule (#181): the rule runs as them (<see cref="AlertRule.RunAsUserId"/>, through their scope when it
+/// runs), so it may only read what <paramref name="Scope"/> lets them; when an access policy restricts them, a query
+/// reading a hidden attribute, a metric query and an error-group rule they can't read error groups for are refused.
 /// </summary>
 public sealed record AlertRunAs(string UserId, AccessScope Scope);
 
@@ -106,9 +105,17 @@ public sealed class AlertRuleService(
         db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
-    /// <summary>Newest first; only the entries about group <paramref name="groupId"/>, if given.</summary>
-    public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(int id, int limit, string? groupId = null, CancellationToken cancellationToken = default) =>
-        await db.AlertHistory.AsNoTracking().Where(h => h.RuleId == id && (groupId == null || h.GroupId == groupId)).OrderByDescending(h => h.Id)
+    /// <summary>
+    /// Newest first; only the entries about group <paramref name="groupId"/>, if given, and with
+    /// <paramref name="currentScope"/> only those read through the scope the rule reads through now
+    /// (<see cref="AlertRule.RunScopeKey"/>: what a user an access policy restricts is shown).
+    /// </summary>
+    public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(
+        int id, int limit, string? groupId = null, bool currentScope = false, CancellationToken cancellationToken = default) =>
+        await db.AlertHistory.AsNoTracking()
+            .Where(h => h.RuleId == id && (groupId == null || h.GroupId == groupId))
+            .Where(h => !currentScope || h.ScopeKey == db.AlertRules.Where(r => r.Id == id).Select(r => r.RunScopeKey).FirstOrDefault())
+            .OrderByDescending(h => h.Id)
             .Take(Math.Clamp(limit, 1, AlertRunner.MaxHistory)).ToListAsync(cancellationToken);
 
     /// <summary>A grouped rule's groups: firing first, then by name.</summary>
@@ -173,6 +180,7 @@ public sealed class AlertRuleService(
             Detail = GroupRemovedDetail,
             GroupId = group.Id,
             GroupName = group.Name,
+            ScopeKey = rule.RunScopeKey,
         });
         try
         {
@@ -344,14 +352,15 @@ public sealed class AlertRuleService(
         await db.AlertRules.Where(r => r.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
 
     /// <summary>What a restricted user can't save a rule for: refused for an error-group rule.</summary>
-    public const string ErrorGroupsDenied = "Error-group rules aren't available to you: an access policy limits which events you can read.";
+    public const string ErrorGroupsDenied = "Error-group rules aren't available to you: an access policy limits what you can read.";
 
     /// <summary>What a restricted user can't save a rule for: refused for a metric query.</summary>
     public const string MetricsDenied = "Metric rules aren't available to you: an access policy limits what you can read.";
 
     /// <summary>
     /// Adds what a rule run as <paramref name="scope"/> can't read to <paramref name="errors"/>: an error-group rule with
-    /// a row filter, a metric query, or a query or chosen signal reading a hidden attribute. Returns where in the query.
+    /// a row filter or hiding what error groups are made from, a metric query, or a query or chosen signal reading a hidden
+    /// attribute. Returns where in the query.
     /// </summary>
     private static TextSpan? CheckRunAs(
         AccessScope scope, bool errorGroupRule, string query, ComputedFields? computed, List<Signal> signals, Dictionary<string, string[]> errors)
@@ -364,7 +373,7 @@ public sealed class AlertRuleService(
 
         if (errorGroupRule)
         {
-            if (scope.FiltersRows)
+            if (scope.FiltersRows || ScopedErrorGroupQuery.SourceAttributes.Any(scope.HidesAttribute))
             {
                 errors["kind"] = [ErrorGroupsDenied];
             }
@@ -565,7 +574,15 @@ public sealed class AlertRuleService(
             }
         }
 
-        rule.RunAsUserId = runAs is { Scope.IsRestricted: true } ? runAs.UserId : null;
+        // Run as who saved it (AlertReads); results read through another scope start over (AlertScopes).
+        var scopeKey = runAs is null ? null : AlertScopes.KeyOf(runAs.Scope);
+        if (rule.Id != 0 && rule.RunScopeKey != scopeKey)
+        {
+            await db.Entry(rule).Collection(r => r.Groups).LoadAsync(cancellationToken);
+        }
+
+        rule.RunAsUserId = runAs?.UserId;
+        AlertScopes.Pin(rule, scopeKey);
         rule.Kind = kind.Value;
         rule.ErrorGroupService = service;
         rule.ErrorGroupEnvironment = environment;

@@ -304,7 +304,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients, plugin instance and the settings below only for Editors). The token is never returned: `hasToken` says whether one is saved; `needsSecret` (`url` or `token`) names the secret (`url` also for a Jira channel without its site) a channel [imported from a template](/features/templates#secrets) still needs before it can deliver |
 | `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients?, pluginInstanceId?, token?, severity?, project?, issueType?, labels?, username?, titleTemplate?, bodyTemplate? }`; kinds `email`, `slack`, `teams`, `webhook`, `plugin` (a [plugin](/features/plugins) instance with the `notifier` capability), `pagerduty`, `opsgenie`, `github` and `jira` ([paging and issue channels](/features/dashboards-alerts#paging-and-issue-channels): `token` is the routing key, API key or token; `url` the API address, empty for the default, required for Jira; `severity` the PagerDuty severity or Opsgenie priority; `project` the GitHub `owner/repo` or Jira project key; `issueType` and `username` for Jira; `labels` comma-separated; `titleTemplate` and `bodyTemplate` with placeholders) |
 | `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel (`token` left out or null keeps the saved one only if the kind and the address it is sent to stay the same: an empty `url` and the service's own address count as the same; otherwise it must be given again) |
-| `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
+| `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it). Under an [access policy](/operations/access-policies#alert-rules), changing or deleting a channel that notifies a rule the caller can't see is `403`, and a channel's `ruleIds` list only the rules they see |
 | `POST` | `/api/alerts/channels/{id}/test` | Editor | Send a test notification → `{ delivered, error }` |
 
 ## Templates
@@ -318,7 +318,7 @@ Config as code: signals, dashboards, notification channels and alert rules as po
 
 ## HTTP checks
 
-See [HTTP checks](/features/http-checks). Header values are never returned: checks list `headerNames`.
+See [HTTP checks](/features/http-checks). Header values are never returned: checks list `headerNames`. Their results are events too, so a caller whose [access policy](/operations/access-policies) filters rows (or hides an attribute of the results) is refused all of these (`403`).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |

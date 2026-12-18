@@ -31,8 +31,11 @@ public enum DataAccess
     None,
 }
 
-/// <summary>An endpoint's <see cref="DataAccess"/>.</summary>
-public sealed record DataAccessMetadata(DataAccess Access);
+/// <summary>
+/// An endpoint's <see cref="DataAccess"/>; for <see cref="DataAccess.Unfiltered"/>, the attributes what it returns is made
+/// from (<paramref name="Sources"/>): refused too when the caller's scope hides one.
+/// </summary>
+public sealed record DataAccessMetadata(DataAccess Access, IReadOnlyList<string>? Sources = null);
 
 /// <summary>
 /// Access policies at request time (#181): the caller's <see cref="AccessScope"/> (<see cref="RequestAccessScope"/>), the
@@ -42,10 +45,13 @@ public sealed record DataAccessMetadata(DataAccess Access);
 /// </summary>
 public static class AccessControl
 {
-    /// <summary>Declares how the endpoint (or every endpoint of the group) reads stored telemetry.</summary>
-    public static TBuilder WithDataAccess<TBuilder>(this TBuilder builder, DataAccess access)
+    /// <summary>
+    /// Declares how the endpoint (or every endpoint of the group) reads stored telemetry, and for
+    /// <see cref="DataAccess.Unfiltered"/> the attributes what it returns is made from (<paramref name="sources"/>).
+    /// </summary>
+    public static TBuilder WithDataAccess<TBuilder>(this TBuilder builder, DataAccess access, IReadOnlyList<string>? sources = null)
         where TBuilder : IEndpointConventionBuilder =>
-        builder.WithMetadata(new DataAccessMetadata(access));
+        builder.WithMetadata(new DataAccessMetadata(access, sources));
 
     /// <summary>
     /// Registers the access policies and the read services: the store's own as <see cref="StoreReads"/> (registered by
@@ -79,13 +85,13 @@ public static class AccessControl
     {
         app.Use(async (http, next) =>
         {
-            var access = http.GetEndpoint()?.Metadata.GetMetadata<DataAccessMetadata>()?.Access;
+            var metadata = http.GetEndpoint()?.Metadata.GetMetadata<DataAccessMetadata>();
             try
             {
-                if (access is DataAccess.Unfiltered or DataAccess.Unrestricted)
+                if (metadata?.Access is DataAccess.Unfiltered or DataAccess.Unrestricted)
                 {
                     var scope = await http.RequestServices.GetRequiredService<RequestAccessScope>().GetAsync(http.RequestAborted);
-                    scope.Demand(access == DataAccess.Unfiltered ? AccessNeed.Unfiltered : AccessNeed.Unrestricted);
+                    scope.Demand(metadata.Access == DataAccess.Unfiltered ? AccessNeed.Unfiltered : AccessNeed.Unrestricted, metadata.Sources ?? []);
                 }
 
                 await next(http);

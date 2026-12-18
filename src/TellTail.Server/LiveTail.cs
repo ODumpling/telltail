@@ -40,8 +40,9 @@ public sealed class LiveTailOptions
 
 /// <summary>
 /// One message to a live tail subscriber: newly committed events (those matching its filter), and how many committed
-/// events were dropped for it since the previous message because it fell behind. Drops happen before filtering, so
-/// with a filter they are an upper bound on the matching events missed.
+/// events were dropped for it since the previous message because it fell behind. Drops happen before its filter (but
+/// after an access policy's: only events the subscriber may read are counted), so with a filter they are an upper bound
+/// on the matching events missed.
 /// </summary>
 public sealed record LiveTailBatch(IReadOnlyList<LogEvent> Events, long Dropped)
 {
@@ -68,15 +69,16 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
     /// <summary>
     /// Starts buffering committed events for <paramref name="owner"/> (a connection) of <paramref name="client"/> (a user
     /// or API key; null when sign-in is off); dispose to stop. Reads return only the events <paramref name="filter"/>
-    /// accepts (all if null).
+    /// accepts (all if null). Only events <paramref name="admit"/> accepts (an access policy's filter, #181) are held at all,
+    /// so drops count only those; it runs on the writer's loop, so it must be cheap.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The owner already has <see cref="MaxPerConnection"/> subscriptions, the client <see cref="LiveTailOptions.MaxSubscriptionsPerClient"/>,
     /// or the server <see cref="LiveTailOptions.MaxSubscriptions"/>.
     /// </exception>
-    public LiveTailSubscription Subscribe(string owner, Func<LogEvent, bool>? filter = null, string? client = null)
+    public LiveTailSubscription Subscribe(string owner, Func<LogEvent, bool>? filter = null, string? client = null, Func<LogEvent, bool>? admit = null)
     {
-        var subscription = new LiveTailSubscription(this, owner, client, options.Value.BufferSize, filter);
+        var subscription = new LiveTailSubscription(this, owner, client, options.Value.BufferSize, filter, admit);
         lock (_gate)
         {
             if (_subscriptions.Count(s => s.Owner == owner) >= MaxPerConnection)
@@ -122,13 +124,15 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
 /// A subscriber's bounded buffer of committed events. Offering a commit is O(1) (the batch is queued by reference),
 /// so subscribers add almost nothing to the ingest loop; once more than <c>capacity</c> events are held, the oldest
 /// are dropped (and counted). The filter runs on the reader's side, outside the lock, so it never slows ingest; the
-/// buffer and the drop count are in committed events, before filtering.
+/// buffer and the drop count are in committed events, before filtering. An access policy's filter (admit) runs on the
+/// writer's side, so a restricted subscriber's buffer and drops hold only what it may read: drops never count others.
 /// </summary>
 public sealed class LiveTailSubscription : IDisposable
 {
     private readonly LiveTailBroadcaster _broadcaster;
     private readonly int _capacity;
     private readonly Func<LogEvent, bool>? _filter;
+    private readonly Func<LogEvent, bool>? _admit;
     private readonly Lock _gate = new();
     private readonly Queue<IReadOnlyList<LogEvent>> _batches = new();
     private readonly Channel<bool> _signal = Channel.CreateBounded<bool>(
@@ -139,11 +143,13 @@ public sealed class LiveTailSubscription : IDisposable
     private int _count;
     private long _dropped;
 
-    internal LiveTailSubscription(LiveTailBroadcaster broadcaster, string owner, string? client, int capacity, Func<LogEvent, bool>? filter)
+    internal LiveTailSubscription(
+        LiveTailBroadcaster broadcaster, string owner, string? client, int capacity, Func<LogEvent, bool>? filter, Func<LogEvent, bool>? admit)
     {
         _broadcaster = broadcaster;
         _capacity = capacity;
         _filter = filter;
+        _admit = admit;
         Owner = owner;
         Client = client;
     }
@@ -155,6 +161,11 @@ public sealed class LiveTailSubscription : IDisposable
 
     internal void Offer(IReadOnlyList<LogEvent> events)
     {
+        if (_admit is not null)
+        {
+            events = Admitted(events, _admit);
+        }
+
         if (events.Count == 0)
         {
             return;
@@ -187,6 +198,25 @@ public sealed class LiveTailSubscription : IDisposable
         }
 
         _signal.Writer.TryWrite(true);
+    }
+
+    // The events admit accepts: the same list when it accepts them all (each tested once).
+    private static IReadOnlyList<LogEvent> Admitted(IReadOnlyList<LogEvent> events, Func<LogEvent, bool> admit)
+    {
+        List<LogEvent>? kept = null;
+        for (var i = 0; i < events.Count; i++)
+        {
+            if (admit(events[i]))
+            {
+                kept?.Add(events[i]);
+            }
+            else
+            {
+                kept ??= [.. events.Take(i)];
+            }
+        }
+
+        return kept ?? events;
     }
 
     /// <summary>
@@ -303,20 +333,23 @@ public sealed class TailHub(
     public async IAsyncEnumerable<LiveTailBatch> Tail(
         string? filter, int[]? signals, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        // A new stream on an open connection (a new filter) keeps the connection's re-check clock.
-        var check = (SignInCheck)Context.Items[typeof(SignInCheck)]!;
-        if (!await SignInHoldsAsync(check, null))
+        // A new stream on an open connection (a new filter) can't put off the connection's re-check. Each stream then
+        // re-checks on its own clock, started from the connection's, so its own scope is compared at its re-check: one
+        // stream's re-check never stands in for another's.
+        var connection = (SignInCheck)Context.Items[typeof(SignInCheck)]!;
+        if (!await SignInHoldsAsync(connection, null, null))
         {
             Context.Abort();
             yield break;
         }
 
+        var check = new SignInCheck { At = Volatile.Read(ref connection.At) };
         var access = await ScopeAsync(Context.User, cancellationToken);
-        var predicate = await CompileFilterAsync(filter, signals ?? [], access, cancellationToken);
+        var (predicate, admit) = await CompileFilterAsync(filter, signals ?? [], access, cancellationToken);
         LiveTailSubscription subscription;
         try
         {
-            subscription = broadcaster.Subscribe(Context.ConnectionId, predicate, ClientOf(Context.User));
+            subscription = broadcaster.Subscribe(Context.ConnectionId, predicate, ClientOf(Context.User), admit);
         }
         catch (InvalidOperationException ex)
         {
@@ -333,7 +366,7 @@ public sealed class TailHub(
                 var due = interval - time.GetElapsedTime(Volatile.Read(ref check.At));
                 var min = interval > TimeSpan.Zero ? 0 : IdleRecheckWait.Ticks;
                 var batch = await ReadAsync(subscription, Math.Clamp(due.Ticks, min, MaxRecheckWait.Ticks), cancellationToken);
-                if (!await SignInHoldsAsync(check, access))
+                if (!await SignInHoldsAsync(check, access, connection))
                 {
                     Context.Abort();
                     yield break;
@@ -354,7 +387,7 @@ public sealed class TailHub(
         : ApiKeyAuthentication.GetApiKeyId(user) is { } key ? $"key:{key.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
         : null;
 
-    // When this connection's sign-in was last checked; shared by its streams.
+    // When a connection's (or a stream's) sign-in was last checked.
     private sealed class SignInCheck
     {
         public long At;
@@ -364,7 +397,8 @@ public sealed class TailHub(
     // deleted user, one whose sessions or token were ended, one who lost the Viewer role, or a revoked key stops receiving events. (Expiry:
     // CloseOnAuthenticationExpiration.)
     // With a stream's scope (access), it must also be the caller's still: a stream never goes on under a policy changed since.
-    private async Task<bool> SignInHoldsAsync(SignInCheck check, AccessScope? access)
+    // A stream's re-check also counts for its connection's clock (a new stream gets its own scope as it starts).
+    private async Task<bool> SignInHoldsAsync(SignInCheck check, AccessScope? access, SignInCheck? connection)
     {
         if (time.GetElapsedTime(Volatile.Read(ref check.At)) < options.Value.RecheckInterval)
         {
@@ -381,7 +415,13 @@ public sealed class TailHub(
             return false;
         }
 
-        Volatile.Write(ref check.At, time.GetTimestamp());
+        var now = time.GetTimestamp();
+        Volatile.Write(ref check.At, now);
+        if (connection is not null)
+        {
+            Volatile.Write(ref connection.At, now);
+        }
+
         return true;
     }
 
@@ -436,7 +476,10 @@ public sealed class TailHub(
         }
     }
 
-    private async Task<Func<LogEvent, bool>?> CompileFilterAsync(string? filter, int[] signals, AccessScope access, CancellationToken cancellationToken)
+    // The caller's filter (with the signals'), and the scope's (admit: what the caller may read, on the writer's side; strict, so
+    // an event a regular expression of the policy can't be decided on isn't let through).
+    private async Task<(Func<LogEvent, bool>? Filter, Func<LogEvent, bool>? Admit)> CompileFilterAsync(
+        string? filter, int[] signals, AccessScope access, CancellationToken cancellationToken)
     {
         // Read now, from the shared store, as the search endpoints read them: computed fields (as they are when the
         // subscription starts) and the signals' filters.
@@ -482,12 +525,9 @@ public sealed class TailHub(
             }
         }
 
-        // Only what the caller may read: the scope's filter first, on every event, as the search endpoints apply it.
-        predicate = access.RestrictEvents(predicate);
-
-        if (predicate is null)
+        if (predicate is null && access.EventFilter is null)
         {
-            return null;
+            return (null, null);
         }
 
         // ci_contains, lower() and upper() change case as the store does, so live tail matches what a search matches;
@@ -495,7 +535,7 @@ public sealed class TailHub(
         CaseMapping? caseMapping = null;
         try
         {
-            if (EventPredicate.ChangesCase(predicate))
+            if ((predicate is not null && EventPredicate.ChangesCase(predicate)) || (access.EventFilter is { } scoped && EventPredicate.ChangesCase(scoped)))
             {
                 caseMapping = await reads.Events.CaseMappingAsync(cancellationToken);
             }
@@ -512,7 +552,9 @@ public sealed class TailHub(
             throw new HubException("Couldn't read how the event store lower-cases text (for ci_contains, lower() and upper()); the server log has the details.");
         }
 
-        return EventPredicate.Compile(predicate, caseMapping, time);
+        return (
+            predicate is null ? null : EventPredicate.Compile(predicate, caseMapping, time),
+            access.EventFilter is null ? null : EventPredicate.CompileStrict(access.EventFilter, caseMapping, time));
     }
 
     // A read API key must still be active with read permission; a user (cookie or access token) still enabled with the

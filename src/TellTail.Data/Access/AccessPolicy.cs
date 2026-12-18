@@ -1,4 +1,3 @@
-using System.Globalization;
 using TellTail.Core.Access;
 
 namespace TellTail.Data.Access;
@@ -54,5 +53,5 @@ public sealed class AccessPolicy
     public int Version { get; set; }
 
     /// <summary>The policy as a scope reads it.</summary>
-    public AccessRule ToRule() => new(Id, Name, Version.ToString(CultureInfo.InvariantCulture), Filter, HiddenAttributes);
+    public AccessRule ToRule() => new(Id, Name, Filter, HiddenAttributes);
 }

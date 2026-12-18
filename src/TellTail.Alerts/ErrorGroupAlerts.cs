@@ -46,11 +46,10 @@ public sealed class ErrorGroupAlerts(MetadataDbContext db, StoreReads store)
     /// <summary>Where a rule that just became an error-group rule starts reading.</summary>
     public static DateTimeOffset Start(DateTimeOffset now) => now - Settle;
 
-    /// <summary>What <paramref name="rule"/> finds now, reading as <paramref name="scope"/> (refused to one that filters rows: groups span every event).</summary>
+    /// <summary>What <paramref name="rule"/> finds now, reading as <paramref name="scope"/> (refused as <see cref="ScopedErrorGroupQuery.Demand"/> refuses it: groups span every event).</summary>
     public async Task<ErrorGroupFind> FindAsync(AlertRule rule, AccessScope scope, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(scope);
-        scope.Demand(AccessNeed.Unfiltered);
+        ScopedErrorGroupQuery.Demand(scope);
         var reads = store.ErrorGroupsFor(scope);
         var until = now - Settle;
         var since = rule.ErrorGroupsCheckedUntil ?? until;

@@ -11,7 +11,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261218030540_AccessPolicies")]
+    [Migration("20261218041624_AccessPolicies")]
     partial class AccessPolicies
     {
         /// <inheritdoc />
@@ -396,6 +396,10 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<int>("RuleId")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("ScopeKey")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
                     b.Property<double?>("Value")
                         .HasColumnType("REAL");
 
@@ -508,6 +512,10 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<string>("RunAsUserId")
                         .HasMaxLength(450)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RunScopeKey")
+                        .HasMaxLength(32)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Status")

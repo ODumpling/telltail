@@ -12,14 +12,14 @@ Applies to:         Viewer, Editor; the users alice and bob; the read key "billi
 ## What a policy holds
 
 - **Filter**: a TQL [filter](/query/reference), ANDed into every read of the callers it applies to, events and spans alike, so it may only use what both have: attributes, `@Service`, `@Environment`, `@Resource.<key>`, `@Timestamp`, `@TraceId`, `@SpanId` (not `@Message`, `@Level`, span built-ins such as `@Duration`, computed fields or dashboard variables; not a `select`, piped or metric query). Saving checks it. Leave it empty to read every row.
-- **Hidden attributes**: names as TQL writes them. `Email` hides the whole top-level attribute, with everything in it (`Email.domain` too); a name with dots in it is one attribute, quoted: `` `user.email` `` (the attribute named `user.email`, as OTLP sends them); `@Resource.host.name` hides a resource attribute. Nested keys (`User.Email`) can't be hidden on their own: hide `User`. Built-ins (`@Message`, `@Service`, ...) can't be hidden.
+- **Hidden attributes**: names as TQL writes them. `Email` hides the whole top-level attribute, with everything in it (`Email.domain` too); a name with dots in it is one attribute, quoted: `` `user.email` `` (the attribute named `user.email`, as OTLP sends them); `@Resource.host.name` hides a resource attribute. Nested keys (`User.Email`) can't be hidden on their own: hide `User`. Built-ins (`@Message`, `@Service`, ...) can't be hidden, nor the resource attributes ingest copies to them (`@Resource.service.name` to `@Service`, `@Resource.deployment.environment.name` and `@Resource.deployment.environment` to `@Environment`): filter rows on the built-in instead.
 - **Applies to**: roles (Viewer, Editor), users (also when their role isn't listed) and read API keys. An **Admin is never restricted**, whatever is listed, and with sign-in off (`Auth:Enabled=false`) nobody is.
 
 ## Several policies
 
 A caller several policies apply to gets **all of them**: their filters ANDed, every attribute any of them hides hidden. Policies only take away; there is no policy that grants more. A user listed by name and also by role gets each policy once.
 
-A change applies at once, on every node: each request works out the caller's policies again. A [live tail](/features/live-tail-signals) stream checks them every `LiveTail:RecheckInterval` (10 seconds) and ends when they changed, as it does when the user is disabled; start it again to tail with the new ones.
+A change applies at once, on every node: each request works out the caller's policies again. A [live tail](/features/live-tail-signals) stream checks them every `LiveTail:RecheckInterval` (10 seconds; each stream of a connection on its own) and ends when they changed, as it does when the user is disabled; start it again to tail with the new ones.
 
 ## What a restricted caller reads
 
@@ -31,27 +31,28 @@ Every read goes through the caller's policies on the server, on both stores:
 | Queries (`/api/query`, dashboard panels, `telltail query`): aggregate and piped queries, ad-hoc filters, signals | Counted, grouped and sorted over the allowed rows only | Refused when the query, a filter, a signal or a computed field it uses reads one (in any stage: `where`, `eval`, `parse`, `stats`, `sort`, `fields`, ...) |
 | Autocomplete (`/api/properties`) | Sampled from the allowed rows | Not listed |
 | Traces: search, one trace (waterfall) | Only the allowed spans: a trace's summary counts only them, a trace without any isn't found | Removed from spans, their events and links |
-| Live tail | Only the allowed events | Removed; a filter or signal reading one is refused |
+| Live tail | Only the allowed events; the count of events a stream missed by falling behind counts only those; a regular expression of the filter that can't be decided in time on a value (live tail gives each value a time limit) keeps the event out | Removed; a filter or signal reading one is refused |
 | Pinned events | Only pins of allowed events (pinning one outside the scope is `404`, as if it didn't exist) | Removed from the pinned copy |
 | Alert rules | See [Alert rules](#alert-rules) | |
 | [Assistant](/features/assistant) | Asks and explains with the caller's reads | Attribute names it suggests come from the caller's autocomplete |
 
-Some reads can't be narrowed by a row filter, so they are refused (`403`, `code: access_policy`) to a caller whose policies filter rows, and the UI hides them: [error groups](/features/error-groups), [service performance](/features/service-performance), the [service map](/features/service-map), [profiles](/features/profiles) and the storage overview. A policy that only hides attributes keeps them (the service map not when it hides an attribute it reads: `peer.service`, `db.system.name`, `db.system`, `messaging.system`, `server.address` or `net.peer.name`). [Metrics](/features/metrics) aren't events or spans, so no filter applies to them: they are refused to any caller a policy restricts.
+Some reads can't be narrowed by a row filter, so they are refused (`403`, `code: access_policy`) to a caller whose policies filter rows, and the UI hides them: [error groups](/features/error-groups), [service performance](/features/service-performance), the [service map](/features/service-map), [profiles](/features/profiles), [HTTP checks](/features/http-checks) (their results are events too) and the storage overview. A policy that only hides attributes keeps them, except one made from an attribute it hides: error groups when it hides `exception.type`, `exception.message` or `exception.stacktrace`; the service map when it hides `peer.service`, `db.system.name`, `db.system`, `messaging.system`, `server.address` or `net.peer.name`; HTTP checks when it hides an attribute of their results (`CheckName`, `Url`, `StatusCode`, `Error`, ...). [Metrics](/features/metrics) aren't events or spans, so no filter applies to them: they are refused to any caller a policy restricts.
 
 **Reading a hidden attribute is refused, not treated as missing.** Treating `Email = 'x'` as false would still tell values apart (`not Email = 'x'`, `has(Email)`, a group or an order), so a query, filter or signal that reads one, directly or through a computed field, is a `400` pointing at it: `Email is hidden from you by an access policy.`
 
 **A policy that can't be applied** (its filter or a hidden name no longer parses, say after an upgrade changed TQL) lets its callers read nothing (`403`) until an Admin fixes it: **Settings › Access policies** shows the problem. Callers are told only the policy's name.
 
-What a restricted user can still see: definitions, which hold no stored data (signals, dashboards and their queries, computed fields, workspaces, alert rules they may see, HTTP checks), and their own query history.
+What a restricted user can still see: definitions, which hold no stored data (signals, dashboards and their queries, computed fields, workspaces, alert rules they may see, notification channels), and their own query history.
 
 ## Alert rules
 
-A rule saved by a restricted user (created, edited or imported in a [template](/features/templates)) **runs as that user**: it reads through their policies as they are when it runs, so it counts what they could. Saved by an Admin, an unrestricted user, a config file or at startup, it runs unrestricted. So:
+A rule **runs as the user who last saved it** (created, edited or imported in a [template](/features/templates)): it reads through their policies as they are when it runs, so it counts what they could, and an Admin's (or an unrestricted user's) reads everything. With sign-in off, and for rules saved before access policies existed, until they are saved again, it reads everything. So:
 
 - A restricted user sees a rule (its state, history and groups) only if it runs as someone restricted by at least their own policies. They don't see rules that run unrestricted, or under other policies, nor can they change them: they are `404`, and a template import that would update one is refused.
-- Restricted users can't save metric rules, error-group rules (with a row filter), or rules whose query or signals read a hidden attribute.
+- A rule's results are read through the policies its user has now. When those change (a policy is edited, added or taken away, or someone else saves the rule), its state and groups start over at its next evaluation, without a resolve, and restricted users don't see it until then; its history from before stays for unrestricted users only. An anomaly rule learns its baseline again.
+- Restricted users can't save metric rules, error-group rules (when their policies filter rows or hide `exception.type`, `exception.message` or `exception.stacktrace`), or rules whose query or signals read a hidden attribute.
+- A restricted Editor changes or deletes a notification channel only when they see every rule that notifies it (else the rules they can't see could be sent elsewhere): `403`, and a template import that would update it is refused. The channels list only the rules they see.
 - A rule whose user is deleted or disabled stops evaluating, with the error *This rule runs as a user who no longer exists or is disabled*: save it again to run it as you.
-- History recorded before a policy changed stays as it was recorded. An anomaly rule's baseline is relearned when its user's policies change, at the next hourly refresh.
 
 ## Read API keys
 

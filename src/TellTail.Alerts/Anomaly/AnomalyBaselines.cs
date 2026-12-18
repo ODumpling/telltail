@@ -38,17 +38,18 @@ public sealed partial class AnomalyBaselines(
     ILogger<AnomalyBaselines> logger)
 {
     /// <summary>
-    /// What a rule's baselines are learned from, as 32 hex digits: its query, window, the user it runs as (<see cref="AlertRule.RunAsUserId"/>), signals (their filters and groups)
+    /// What a rule's baselines are learned from, as 32 hex digits: its query, window, the scope it reads through
+    /// (<see cref="AlertRule.RunScopeKey"/>), signals (their filters and groups)
     /// and the definitions of the computed fields those use (<paramref name="computed"/>, as they are now). Baselines of
     /// another basis are stale (the rule, or a computed field it uses, changed) and aren't used. Needs the rule's signals.
     /// </summary>
     public static string Basis(AlertRule rule, ComputedFields computed)
     {
         var text = new StringBuilder(rule.Query).Append('\n').Append(rule.Window.Ticks.ToString(CultureInfo.InvariantCulture));
-        if (rule.RunAsUserId is { } runAs)
+        if (rule.RunScopeKey is { } scope)
         {
-            // Read as another user, it reads other rows.
-            text.Append("\nas ").Append(runAs);
+            // Read through another scope, it reads other rows.
+            text.Append("\nscope ").Append(scope);
         }
 
         foreach (var signal in rule.Signals.OrderBy(s => s.Id))
@@ -67,6 +68,9 @@ public sealed partial class AnomalyBaselines(
 
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())))[..AlertBaseline.BasisLength];
     }
+
+    /// <summary>The baseline error of a rule whose user's access changed since it was last evaluated.</summary>
+    public const string ScopeChanged = "The access policies of the user this rule runs as changed: it learns again after its next evaluation.";
 
     /// <summary>How far back baselines learn: <c>Alerts:Anomaly:Lookback</c>, no wider than <c>Query:MaxRange</c>.</summary>
     public static TimeSpan Lookback(AlertOptions options, QueryLimitOptions limits) =>
@@ -209,6 +213,13 @@ public sealed partial class AnomalyBaselines(
             var hint = await db.AlertBaselines.CountAsync(b => b.RuleId == ruleId, deadline.Token);
             kept = await db.AlertBaselines.AnyAsync(b => b.RuleId == ruleId && b.Basis == basis, deadline.Token);
             var scope = await reads.ScopeAsync(rule, deadline.Token);
+            if (AlertScopes.KeyOf(scope) != rule.RunScopeKey)
+            {
+                // Learned now, they would be read through another scope than the rule's results: once it is evaluated, it reads
+                // through that one (AlertScopes.Pin) and learns again.
+                throw new InvalidOperationException(ScopeChanged);
+            }
+
             var learned = await LearnAsync(query, scope, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);
             rows = [.. learned.Series.Select(s => new AlertBaseline
             {

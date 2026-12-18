@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Access;
 using TellTail.Core.Events;
+using TellTail.Query;
 
 namespace TellTail.Server;
 
@@ -25,7 +26,8 @@ public static class PropertyEndpoints
 /// The <see cref="PropertyCatalog"/> of the newest <c>Query:Properties:SampleSize</c> events (default 1000), reused
 /// for <c>Query:Properties:CacheDuration</c> (default 1 minute). Concurrent requests share one refresh, bounded by
 /// <c>Query:Timeout</c> (a caller that leaves doesn't stop it); a failed refresh isn't cached. One per access scope (#181):
-/// a restricted caller's is sampled from what they may read (<see cref="StoreReads.EventsFor"/>).
+/// a restricted caller's is sampled from what they may read (<see cref="StoreReads.EventsFor"/>), never reused when their
+/// scope's filter uses <c>now()</c>.
 /// </summary>
 public sealed class PropertyCatalogCache(StoreReads reads, TimeProvider time, IConfiguration configuration, IOptions<QueryLimitOptions> limits)
 {
@@ -46,6 +48,12 @@ public sealed class PropertyCatalogCache(StoreReads reads, TimeProvider time, IC
         ArgumentNullException.ThrowIfNull(scope);
         scope.Demand(AccessNeed.Scoped);
         var events = reads.EventsFor(scope);
+        if (scope.EventFilter?.UsesNow() == true)
+        {
+            // A filter on time (@Timestamp >= now() - 1h) reads other events as time passes: never reused.
+            return QueryTimeout.RunAsync(limits.Value.Timeout, ct => events.ListPropertiesAsync(_sampleSize, ct), cancellationToken);
+        }
+
         Task<PropertyCatalog> catalog;
         lock (_lock)
         {

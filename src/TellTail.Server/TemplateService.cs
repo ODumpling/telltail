@@ -668,6 +668,11 @@ public sealed partial class TemplateService(
             {
                 errors["name"] = [problem];
             }
+            else if (match is not null && options.Alerts is { } alerts && !await alerts.MayChangeChannelAsync(match.Id, cancellationToken))
+            {
+                // Not one they may change (it notifies rules that read what they can't): another name creates their own.
+                errors["name"] = ["A channel with this name notifies alert rules an access policy keeps from you: give yours another name."];
+            }
 
             if (template.Secrets?.FirstOrDefault(s => s is not (TemplateFormat.SecretUrl or TemplateFormat.SecretSigningSecret or TemplateFormat.SecretToken)) is { } unknown)
             {

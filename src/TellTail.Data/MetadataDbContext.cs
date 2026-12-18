@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using TellTail.Core.Access;
 using TellTail.Core.Filters;
 using TellTail.Core.Pipelines;
 using TellTail.Core.Redaction;
@@ -211,6 +212,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         rule.Property(r => r.ErrorGroupService).HasMaxLength(AlertRule.MaxErrorGroupFilterLength);
         rule.Property(r => r.ErrorGroupEnvironment).HasMaxLength(AlertRule.MaxErrorGroupFilterLength);
         rule.Property(r => r.RunAsUserId).HasMaxLength(450);
+        rule.Property(r => r.RunScopeKey).HasMaxLength(AccessScope.KeyLength);
 
         // Rule ↔ channel links (with each channel's delivery state): deleting a rule drops its links; a channel still
         // linked to a rule can't be deleted.
@@ -290,6 +292,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         history.Property(h => h.Delivery).HasConversion<string>().HasMaxLength(16);
         history.Property(h => h.GroupId).HasMaxLength(AlertGroupState.IdLength);
         history.Property(h => h.GroupName).HasMaxLength(AlertGroupState.MaxNameLength);
+        history.Property(h => h.ScopeKey).HasMaxLength(AccessScope.KeyLength);
         history.HasIndex(h => new { h.RuleId, h.Id });
         history.HasOne<AlertRule>().WithMany().HasForeignKey(h => h.RuleId).OnDelete(DeleteBehavior.Cascade);
 

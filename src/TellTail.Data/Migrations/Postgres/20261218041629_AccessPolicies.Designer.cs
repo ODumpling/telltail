@@ -12,7 +12,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Postgres
 {
     [DbContext(typeof(PostgresMetadataDbContext))]
-    [Migration("20261218030544_AccessPolicies")]
+    [Migration("20261218041629_AccessPolicies")]
     partial class AccessPolicies
     {
         /// <inheritdoc />
@@ -411,6 +411,10 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<int>("RuleId")
                         .HasColumnType("integer");
 
+                    b.Property<string>("ScopeKey")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
                     b.Property<double?>("Value")
                         .HasColumnType("double precision");
 
@@ -526,6 +530,10 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<string>("RunAsUserId")
                         .HasMaxLength(450)
                         .HasColumnType("character varying(450)");
+
+                    b.Property<string>("RunScopeKey")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
 
                     b.Property<string>("Status")
                         .IsRequired()

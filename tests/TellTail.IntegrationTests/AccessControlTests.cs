@@ -325,7 +325,7 @@ public sealed class AccessControlTests : IAsyncDisposable
         foreach (var path in new[]
         {
             "/api/errors", "/api/traces/service-map", "/api/traces/services", "/api/traces/services/api/operations", "/api/profiles/types",
-            "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
+            "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x", "/api/http-checks",
         })
         {
             var response = await viewer.GetAsync(path, Ct);
@@ -347,6 +347,7 @@ public sealed class AccessControlTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/errors", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/traces/services", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/admin/storage", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/http-checks", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/metrics", Ct)).StatusCode);
     }
 
@@ -500,6 +501,197 @@ public sealed class AccessControlTests : IAsyncDisposable
         });
         Assert.Contains("hidden from you by an access policy", (refused.InnerException ?? refused).Message, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task A_rule_reads_as_who_saved_it_also_once_they_are_restricted_and_shows_only_results_read_so()
+    {
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var ed = await SignInAsync("ed");
+        var runner = _server.Services.GetRequiredService<AlertRunner>();
+        var rule = new { title = "Api", query = "@Service = 'api'", @operator = ">", threshold = 0, window = "1m", interval = "10s", suppressFor = "5m", channelIds = Array.Empty<int>() };
+        var id = await CreateAlertAsync(ed, rule);
+        await runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+        Assert.Equal(2, (await AlertStateAsync(_admin, id)).GetProperty("lastValue").GetDouble());
+
+        // Ed (unrestricted when saving it) and the Viewers come under Tenant A.
+        await PolicyAsync(TenantA(users: [edId]));
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        // Until it runs through Ed's scope now, what it holds was read more widely: kept from them.
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/alerts/{id}", Ct)).StatusCode);
+        Assert.Empty((await viewer.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+
+        await runner.EvaluateAsync(id, T0.AddSeconds(40), Ct);
+        Assert.Equal(1, (await AlertStateAsync(viewer, id)).GetProperty("lastValue").GetDouble());
+        var history = await viewer.GetFromJsonAsync<List<AlertEndpoints.AlertHistoryDto>>($"/api/alerts/{id}/history", Ct);
+        Assert.Equal([1d], history!.Where(e => e.Value is not null).Select(e => e.Value!.Value));
+        var all = await _admin.GetFromJsonAsync<List<AlertEndpoints.AlertHistoryDto>>($"/api/alerts/{id}/history", Ct);
+        Assert.Equal([1d, 2d], all!.Where(e => e.Value is not null).Select(e => e.Value!.Value));
+    }
+
+    [Fact]
+    public async Task A_restricted_editor_cant_change_a_channel_that_notifies_rules_they_cant_see()
+    {
+        await PolicyAsync(TenantA(roles: [Role.Editor]));
+        await CreateUserAsync("ed", Role.Editor);
+        var ed = await SignInAsync("ed");
+        var shared = await AlertTests.CreateChannel(_admin, "Shared", "webhook", "http://127.0.0.1:9/shared");
+        var own = await AlertTests.CreateChannel(ed, "Own", "webhook", "http://127.0.0.1:9/own");
+        var rule = new { title = "Api", query = "@Service = 'api'", @operator = ">", threshold = 0, window = "1m", interval = "10s", suppressFor = "5m", channelIds = new[] { shared } };
+        var admins = await CreateAlertAsync(_admin, rule);
+        var mine = await CreateAlertAsync(ed, rule with { title = "Mine", channelIds = new[] { shared, own } });
+
+        // Listed with only the rules they see.
+        var channels = (await ed.GetFromJsonAsync<JsonElement>("/api/alerts/channels", Ct)).EnumerateArray().ToList();
+        Assert.Equal([mine], channels.Single(c => c.GetProperty("id").GetInt32() == shared).GetProperty("ruleIds").EnumerateArray().Select(r => r.GetInt32()));
+        var everyRule = (await _admin.GetFromJsonAsync<JsonElement>("/api/alerts/channels", Ct)).EnumerateArray().Single(c => c.GetProperty("id").GetInt32() == shared);
+        Assert.Equal([admins, mine], everyRule.GetProperty("ruleIds").EnumerateArray().Select(r => r.GetInt32()));
+
+        // Not pointed somewhere else, deleted, or changed by a template: the Admin's rule notifies it.
+        var moved = await ed.PutAsJsonAsync($"/api/alerts/channels/{shared}", new { name = "Shared", kind = "webhook", url = "http://127.0.0.1:9/mine" }, Ct);
+        Assert.Equal(HttpStatusCode.Forbidden, moved.StatusCode);
+        Assert.Contains(AlertAccess.ChannelDenied, await moved.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Forbidden, (await ed.DeleteAsync($"/api/alerts/channels/{shared}", Ct)).StatusCode);
+        var imported = await ed.PostAsync(
+            "/api/templates/import",
+            new StringContent("""{"kind":"Channel","version":1,"spec":{"name":"Shared","kind":"webhook","secrets":["url"]}}""", Encoding.UTF8, "application/json"),
+            Ct);
+        Assert.Contains("notifies alert rules an access policy keeps from you", await imported.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal("http://127.0.0.1:9/shared", (await _admin.GetFromJsonAsync<JsonElement>("/api/alerts/channels", Ct)).EnumerateArray()
+            .Single(c => c.GetProperty("id").GetInt32() == shared).GetProperty("url").GetString());
+
+        // One only their rules notify: theirs to change.
+        (await ed.PutAsJsonAsync($"/api/alerts/channels/{own}", new { name = "Own", kind = "webhook", url = "http://127.0.0.1:9/elsewhere" }, Ct)).EnsureSuccessStatusCode();
+        (await _admin.DeleteAsync($"/api/alerts/{admins}", Ct)).EnsureSuccessStatusCode();
+        (await ed.PutAsJsonAsync($"/api/alerts/channels/{shared}", new { name = "Shared", kind = "webhook", url = "http://127.0.0.1:9/mine" }, Ct)).EnsureSuccessStatusCode();
+    }
+
+    [Fact]
+    public async Task Error_groups_are_refused_when_a_policy_hides_what_they_are_made_from()
+    {
+        await PolicyAsync(new { name = "No exception messages", hiddenAttributes = new[] { "`exception.message`" }, roles = new[] { Role.Viewer, Role.Editor } });
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/errors", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/errors/0123456789abcdef", Ct)).StatusCode);
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var errorGroups = await editor.PostAsJsonAsync("/api/alerts", new { title = "New errors", kind = "errorGroups", interval = "1m", channelIds = Array.Empty<int>() }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, errorGroups.StatusCode);
+        Assert.Contains(AlertRuleService.ErrorGroupsDenied, await errorGroups.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        // Hiding another attribute leaves them readable.
+        var id = (await _admin.GetFromJsonAsync<List<AccessPolicyEndpoints.AccessPolicyDto>>("/api/access-policies", Ct))!.Single().Id;
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{id}", new { name = "No emails", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/errors", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Resource_attributes_copied_to_built_in_properties_cant_be_hidden()
+    {
+        await AssertInvalidAsync(new { name = "No services", hiddenAttributes = new[] { "@Resource.service.name" }, roles = new[] { Role.Viewer } }, "hiddenAttributes", "@Service");
+        await AssertInvalidAsync(new { name = "No environments", hiddenAttributes = new[] { "@Resource.deployment.environment.name" }, roles = new[] { Role.Viewer } }, "hiddenAttributes", "@Environment");
+    }
+
+    [Fact]
+    public async Task Autocomplete_under_a_filter_on_time_is_read_afresh()
+    {
+        await SeedAsync();
+        await PolicyAsync(new { name = "Until now", filter = "@Timestamp <= now()", roles = new[] { Role.Viewer } });
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        Assert.DoesNotContain("Fresh", await viewer.GetStringAsync("/api/properties", Ct), StringComparison.Ordinal);
+
+        const string Later = """[{ "timestamp": "2026-12-03T10:00:05Z", "message": "later", "Tenant": "a", "Fresh": "yes" }]""";
+        (await _admin.PostAsync("/api/ingest/json", new StringContent(Later, Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
+
+        // What the filter reads changes with time, so its catalog isn't reused (another scope's is, for a minute).
+        Assert.Contains("Fresh", await viewer.GetStringAsync("/api/properties", Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Scopes_are_told_apart_by_what_their_policies_say()
+    {
+        var a = AccessScope.Of([new AccessRule(1, "A", "Tenant = 'a'", ["Email"])]);
+
+        Assert.Equal(a.Key, AccessScope.Of([new AccessRule(1, "Renamed", "Tenant = 'a'", ["Email"])]).Key);
+        // The same id saying something else (deleted and made again, or a backup restored): another scope.
+        Assert.NotEqual(a.Key, AccessScope.Of([new AccessRule(1, "A", "Tenant = 'b'", ["Email"])]).Key);
+        Assert.NotEqual(a.Key, AccessScope.Of([new AccessRule(1, "A", "Tenant = 'a'", ["Phone"])]).Key);
+        Assert.Equal(AccessScope.KeyLength, a.Key.Length);
+        Assert.Equal("", AccessScope.Unrestricted.Key);
+
+        // A rule's baselines are learned through its scope.
+        var rule = new TellTail.Data.Alerts.AlertRule { Title = "", Query = "select count(*)" };
+        var unrestricted = AnomalyBaselines.Basis(rule, TellTail.Query.ComputedFields.Empty);
+        rule.RunScopeKey = a.Key;
+        Assert.NotEqual(unrestricted, AnomalyBaselines.Basis(rule, TellTail.Query.ComputedFields.Empty));
+    }
+
+    [Fact]
+    public void A_policy_filter_lets_through_nothing_it_cant_judge()
+    {
+        // Too large for the linear-time engine, and the backtracking one runs out of time on the value: undecided.
+        var pattern = string.Concat(Enumerable.Repeat("[ab]{1000}[cd]", 10));
+        var scope = AccessScope.Of([new AccessRule(1, "No codes", $"not (Code matches '{pattern}')", [])]);
+        var undecided = Event("coded", "api") with { Attributes = new Dictionary<string, JsonElement> { ["Code"] = JsonSerializer.SerializeToElement(new string('a', 200_000)) } };
+        Assert.Null(scope.Problem);
+
+        Assert.False(scope.Allows(undecided));
+        Assert.True(scope.Allows(Event("fine", "api")));
+        // The caller's own filter: undecided is no match, as in live tail before.
+        Assert.True(EventPredicate.Compile(scope.EventFilter!)(undecided));
+    }
+
+    [Fact]
+    public async Task Live_tail_drops_count_only_events_the_subscriber_may_read()
+    {
+        var broadcaster = new LiveTailBroadcaster(Microsoft.Extensions.Options.Options.Create(new LiveTailOptions { BufferSize = 2 }));
+        using var restricted = broadcaster.Subscribe("c", admit: e => e.Service == "a");
+
+        broadcaster.OnCommitted([.. Enumerable.Range(0, 10).Select(i => Event($"b{i}", "b"))]);
+        broadcaster.OnCommitted([Event("a1", "a"), Event("a2", "a"), Event("a3", "a")]);
+
+        var batch = await restricted.ReadAsync(100, Ct);
+        Assert.Equal(["a2", "a3"], batch.Events.Select(e => e.Message));
+        Assert.Equal(1, batch.Dropped);
+    }
+
+    [Fact]
+    public async Task A_live_tail_stream_ends_once_the_scope_it_started_with_changes_whatever_else_runs()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["LiveTail:RecheckInterval"] = "00:00:00.300" });
+        var admin = server.CreateAuthenticatedClient();
+        var created = await admin.PostAsJsonAsync("/api/access-policies", TenantA(), Ct);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        await using var hub = LiveTailTests.Hub(server, await server.SignInCookieAsync(Role.Viewer, "tailer"));
+        await hub.StartAsync(Ct);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Closed += _ =>
+        {
+            closed.TrySetResult();
+            return Task.CompletedTask;
+        };
+        _ = await LiveTailTests.TailAsync(hub, Ct);
+
+        // Widened, then a new stream on the same connection (with the new scope) before the first one's re-check: the first
+        // must not go on under the scope it started with.
+        (await admin.PutAsJsonAsync($"/api/access-policies/{id}", new { name = "Tenant A", filter = "Tenant = 'b'", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        _ = await LiveTailTests.TailAsync(hub, Ct);
+
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+    }
+
+    private static LogEvent Event(string message, string service) => new()
+    {
+        Timestamp = T0,
+        IngestedAt = T0,
+        Id = Guid.CreateVersion7(),
+        Level = "Information",
+        MessageTemplate = message,
+        Message = message,
+        TemplateHash = 0,
+        Service = service,
+    };
 
     /// <summary>
     /// Like <see cref="AuditTests"/> for audit entries: every endpoint a non-Admin can call says how it reads stored

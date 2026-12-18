@@ -1,5 +1,6 @@
 using System.Buffers;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Traces;
 using TellTail.Query;
@@ -16,7 +17,7 @@ public static class TraceEndpoints
     public static RouteGroupBuilder MapTraceEndpoints(this RouteGroupBuilder api)
     {
         api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
-        api.MapGet("/traces/service-map", GetServiceMap).WithName("GetServiceMap").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
+        api.MapGet("/traces/service-map", GetServiceMap).WithName("GetServiceMap").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered, ScopedTraceQuery.ServiceMapAttributes);
         api.MapGet("/traces/{traceId}", GetTrace).WithName("GetTrace").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }

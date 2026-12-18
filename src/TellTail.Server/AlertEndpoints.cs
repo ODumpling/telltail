@@ -74,7 +74,10 @@ public static class AlertEndpoints
         }
 
         var editor = await IsEditor(authorization, user);
-        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, string.IsNullOrEmpty(group) ? null : group, cancellationToken)).Select(e => ToDto(e, editor)));
+        // A restricted caller: only entries read through the scope the rule reads through now (AlertScopes).
+        var restricted = (await access.CallerAsync(cancellationToken)).IsRestricted;
+        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, string.IsNullOrEmpty(group) ? null : group, restricted, cancellationToken))
+            .Select(e => ToDto(e, editor)));
     }
 
     /// <summary>A grouped rule's groups with their state, firing first (none for an ungrouped rule).</summary>

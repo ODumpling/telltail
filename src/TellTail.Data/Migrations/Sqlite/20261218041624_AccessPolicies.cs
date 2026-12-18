@@ -18,6 +18,20 @@ namespace TellTail.Data.Migrations.Sqlite
                 maxLength: 450,
                 nullable: true);
 
+            migrationBuilder.AddColumn<string>(
+                name: "RunScopeKey",
+                table: "AlertRules",
+                type: "TEXT",
+                maxLength: 32,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "ScopeKey",
+                table: "AlertHistory",
+                type: "TEXT",
+                maxLength: 32,
+                nullable: true);
+
             migrationBuilder.CreateTable(
                 name: "AccessPolicies",
                 columns: table => new
@@ -56,6 +70,14 @@ namespace TellTail.Data.Migrations.Sqlite
             migrationBuilder.DropColumn(
                 name: "RunAsUserId",
                 table: "AlertRules");
+
+            migrationBuilder.DropColumn(
+                name: "RunScopeKey",
+                table: "AlertRules");
+
+            migrationBuilder.DropColumn(
+                name: "ScopeKey",
+                table: "AlertHistory");
         }
     }
 }

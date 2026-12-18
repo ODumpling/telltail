@@ -71,4 +71,10 @@ public sealed class AlertHistoryEntry
 
     /// <summary>The group in words (<see cref="AlertGroupState.Name"/>), kept with the entry.</summary>
     public string? GroupName { get; set; }
+
+    /// <summary>
+    /// The access scope the rule read through when this was written (<see cref="AlertRule.RunScopeKey"/>): only entries of
+    /// the rule's current one are shown to users an access policy restricts.
+    /// </summary>
+    public string? ScopeKey { get; set; }
 }

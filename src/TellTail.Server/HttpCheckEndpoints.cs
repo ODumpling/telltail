@@ -37,7 +37,7 @@ public static partial class HttpCheckEndpoints
 
     public static RouteGroupBuilder MapHttpCheckEndpoints(this RouteGroupBuilder api)
     {
-        var checks = api.MapGroup("/http-checks").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
+        var checks = api.MapGroup("/http-checks").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Unfiltered, HttpCheckRunner.EventAttributes);
         checks.MapGet("", List).WithName("ListHttpChecks");
         checks.MapGet("/config", Config).WithName("GetHttpCheckConfig");
         checks.MapGet("/{id:int}", Get).WithName("GetHttpCheck");

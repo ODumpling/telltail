@@ -1,5 +1,7 @@
 using System.Collections.Frozen;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using TellTail.Core.Events;
 using TellTail.Core.Traces;
 using TellTail.Query;
@@ -9,10 +11,9 @@ namespace TellTail.Core.Access;
 /// <summary>
 /// One access policy as a scope reads it (stored as <c>TellTail.Data.Access.AccessPolicy</c>).
 /// </summary>
-/// <param name="Stamp">Changes whenever the policy does, so a scope made from it can tell it is stale.</param>
 /// <param name="Filter">A TQL filter on events and spans; null or blank for every row.</param>
 /// <param name="Hidden">Attributes (<c>Email</c>, <c>`user.email`</c>) and resource attributes (<c>@Resource.host.name</c>) it hides, as TQL names them.</param>
-public sealed record AccessRule(int Id, string Name, string Stamp, string? Filter, IReadOnlyList<string> Hidden);
+public sealed record AccessRule(int Id, string Name, string? Filter, IReadOnlyList<string> Hidden);
 
 /// <summary>
 /// What a caller may read (#181): the access policies that apply to them, combined. A caller no policy applies to (and
@@ -43,7 +44,34 @@ public sealed class AccessScope
         HiddenAttributes = attributes;
         HiddenResources = resources;
         Problem = problem;
-        Key = string.Join(',', rules.Select(r => r.Id.ToString(CultureInfo.InvariantCulture) + ":" + r.Stamp));
+        Key = KeyOf(rules);
+    }
+
+    /// <summary>Length of a restricted scope's <see cref="Key"/>: 32 hex digits.</summary>
+    public const int KeyLength = 32;
+
+    // What the policies say (ids, filters, hidden names), hashed: a version number can repeat with other content (a policy
+    // deleted and another made with its id, a backup restored), and two scopes that read alike are the same.
+    private static string KeyOf(IReadOnlyList<AccessRule> rules)
+    {
+        if (rules.Count == 0)
+        {
+            return "";
+        }
+
+        var text = new StringBuilder();
+        foreach (var rule in rules)
+        {
+            text.Append(rule.Id.ToString(CultureInfo.InvariantCulture)).Append('\u001f').Append(rule.Filter?.Trim() ?? "");
+            foreach (var name in rule.Hidden.Order(StringComparer.Ordinal))
+            {
+                text.Append('\u001f').Append(name);
+            }
+
+            text.Append('\u001e');
+        }
+
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())))[..KeyLength];
     }
 
     /// <summary>No policy: everything is readable.</summary>
@@ -74,8 +102,9 @@ public sealed class AccessScope
     public string? Problem { get; }
 
     /// <summary>
-    /// Identifies the policies and their versions: equal keys are the same scope. Empty when unrestricted. For caches and
-    /// for telling that a live tail's scope changed.
+    /// Identifies what the policies say (their ids, filters and hidden names), in <see cref="KeyLength"/> hex digits: equal
+    /// keys are the same scope. Empty when unrestricted. For caches, for telling that a live tail's scope changed, and for
+    /// the scope an alert rule's results were read through.
     /// </summary>
     public string Key { get; }
 
@@ -151,6 +180,14 @@ public sealed class AccessScope
         return TqlParser.Parse(text, target);
     }
 
+    // Resource attributes ingest copies to a built-in property (which can't be hidden), so hiding them would hide nothing.
+    private static readonly FrozenDictionary<string, string> BuiltInCopies = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["service.name"] = "@Service",
+        ["deployment.environment.name"] = "@Environment",
+        ["deployment.environment"] = "@Environment",
+    }.ToFrozenDictionary(StringComparer.Ordinal);
+
     /// <summary>
     /// A hidden name as TQL writes it: one attribute (<c>Email</c>, <c>`user.email`</c>: a whole top-level attribute,
     /// with whatever it holds) or a resource attribute (<c>@Resource.host.name</c>); else the error.
@@ -178,6 +215,8 @@ public sealed class AccessScope
             AttributeProperty { Path: [var key] } => ((false, key), null),
             AttributeProperty a => (null,
                 $"Hide a whole attribute: {TqlNames.Quote(a.Path[0])} (all of it), or quote a name with dots in it ({TqlNames.Quote(string.Join('.', a.Path))})."),
+            ResourceProperty r when BuiltInCopies.TryGetValue(r.Key, out var copy) => (null,
+                $"{r} is also copied to {copy}, a built-in property, which can't be hidden; filter rows on {copy} instead."),
             ResourceProperty r => ((true, r.Key), null),
             BuiltInProperty => (null, "Built-in properties can't be hidden; hide attributes or resource attributes."),
             _ => (null, "Hide an attribute (Email, `user.email`) or a resource attribute (@Resource.host.name), not an expression or computed field."),
@@ -243,6 +282,20 @@ public sealed class AccessScope
         }
     }
 
+    /// <summary>
+    /// <see cref="Demand(AccessNeed)"/>, and refuses data made from <paramref name="sources"/> (attributes, as their first
+    /// key) when the scope hides one of them: what such data shows can't be stripped of it.
+    /// </summary>
+    public void Demand(AccessNeed need, IEnumerable<string> sources)
+    {
+        ArgumentNullException.ThrowIfNull(sources);
+        Demand(need);
+        if (HiddenAttributes.Count > 0 && sources.Any(HiddenAttributes.Contains))
+        {
+            throw new AccessDeniedException(DeniedMessage);
+        }
+    }
+
     /// <summary>What a refused read says.</summary>
     public const string DeniedMessage = "This isn't available to you: an access policy limits what you can read.";
 
@@ -261,7 +314,7 @@ public sealed class AccessScope
             return true;
         }
 
-        var matcher = _matcher ??= EventPredicate.Compile(EventFilter, caseMapping);
+        var matcher = _matcher ??= EventPredicate.CompileStrict(EventFilter, caseMapping);
         return matcher(e);
     }
 

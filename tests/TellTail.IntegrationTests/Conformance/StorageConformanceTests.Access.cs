@@ -31,7 +31,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     ];
 
     // Tenant a only, without email or the host resource attribute.
-    private static readonly AccessScope TenantA = AccessScope.Of([new AccessRule(1, "Tenant A", "1", "tenant = 'a'", ["email", "@Resource.host"])]);
+    private static readonly AccessScope TenantA = AccessScope.Of([new AccessRule(1, "Tenant A", "tenant = 'a'", ["email", "@Resource.host"])]);
 
     [Fact]
     public async Task Scoped_searches_return_only_allowed_rows_without_hidden_attributes()
@@ -130,7 +130,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     public async Task A_scope_hiding_only_attributes_reads_every_row()
     {
         var data = await Backend.DatasetAsync("access", AccessData());
-        var hidden = AccessScope.Of([new AccessRule(2, "No email", "1", null, ["email"])]);
+        var hidden = AccessScope.Of([new AccessRule(2, "No email", null, ["email"])]);
         var events = new ScopedEventQuery(data.Query, new FixedAccessScope(hidden));
 
         var found = await events.SearchAsync(new EventSearch { Limit = 100 }, Ct);
@@ -146,7 +146,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = await Backend.DatasetAsync("access-traces",
             new[] { Span(TraceA, "0000000000000001", T0, 400, service: "api"), Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, service: "db") },
             new[] { Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 100, parent: "0000000000000001", name: "SELECT orders", service: "db", status: SpanStatuses.Error) });
-        var scope = AccessScope.Of([new AccessRule(1, "API only", "1", "@Service = 'api'", ["`http.route`", "@Resource.host"])]);
+        var scope = AccessScope.Of([new AccessRule(1, "API only", "@Service = 'api'", ["`http.route`", "@Resource.host"])]);
         var traces = new ScopedTraceQuery(data.Traces, new FixedAccessScope(scope));
 
         var spans = await traces.GetTraceAsync(TraceA, cancellationToken: Ct);
