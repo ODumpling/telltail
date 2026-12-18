@@ -61,9 +61,41 @@ public static partial class PanelData
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
     };
 
-    /// <summary>A number as JavaScript writes it (shortest round trip; <c>1E+21</c> style past 21 digits).</summary>
-    public static string Number(double value) =>
-        double.IsNaN(value) ? "NaN" : double.IsInfinity(value) ? (value > 0 ? "Infinity" : "-Infinity") : value.ToString("R", CultureInfo.InvariantCulture);
+    /// <summary>
+    /// A number as JavaScript writes it, and so the web app: the shortest digits that read back as it, in full up to 21
+    /// digits and down to 0.000001, else as <c>1e+21</c>.
+    /// </summary>
+    public static string Number(double value)
+    {
+        if (!double.IsFinite(value))
+        {
+            return double.IsNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
+        }
+
+        if (value == 0)
+        {
+            return "0";
+        }
+
+        // .NET has the same digits, but writes them with an exponent from 1E+15 and 1E-05 on.
+        var text = value.ToString("R", CultureInfo.InvariantCulture);
+        var e = text.IndexOf('E', StringComparison.Ordinal);
+        if (e < 0)
+        {
+            return text;
+        }
+
+        var sign = value < 0 ? "-" : "";
+        var digits = text[sign.Length..e].Replace(".", "", StringComparison.Ordinal);
+        var exponent = int.Parse(text.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        return sign + exponent switch
+        {
+            >= 0 and < 21 when digits.Length <= exponent + 1 => digits.PadRight(exponent + 1, '0'),
+            >= 0 and < 21 => $"{digits[..(exponent + 1)]}.{digits[(exponent + 1)..]}",
+            < 0 and >= -6 => $"0.{new string('0', -exponent - 1)}{digits}",
+            _ => string.Create(CultureInfo.InvariantCulture, $"{digits[0]}{(digits.Length > 1 ? "." : "")}{digits[1..]}e{(exponent < 0 ? "-" : "+")}{Math.Abs(exponent)}"),
+        };
+    }
 
     /// <summary>A number for display: up to 3 decimals, grouped, with the unit after it.</summary>
     public static string FormatNumber(double value, string? unit = null)

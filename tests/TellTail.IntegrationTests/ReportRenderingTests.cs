@@ -265,6 +265,41 @@ public sealed partial class ReportRenderingTests
         Assert.Equal("\"'@Service\",Region,count(*)\r\n,eu,540\r\napi,,3\r\nweb,us,\r\n", Encoding.UTF8.GetString(csv));
     }
 
+    // Guarded as a formula would be, a negative number becomes text, which a spreadsheet's SUM leaves out without a word.
+    [Fact]
+    public void An_aggregate_csv_keeps_negative_numbers_as_numbers()
+    {
+        using var number = System.Text.Json.JsonDocument.Parse("-12345678901234567890");
+        var result = new AggregateResult(
+            [new ResultColumn("Offset", ColumnType.Number, ColumnKind.Group), new ResultColumn("Account", ColumnType.Json, ColumnKind.Group), new ResultColumn("sum(Delta)", ColumnType.Number, ColumnKind.Aggregate)],
+            [[-5.0, number.RootElement.Clone(), -1.5], [2.0, "-1+1", -1e20], [0.0, "x", double.NegativeInfinity]],
+            false);
+
+        var csv = TellTail.Server.ReportRunner.AggregateCsv(result, 1_000_000, out _);
+
+        Assert.Equal(
+            "Offset,Account,sum(Delta)\r\n-5,-12345678901234567890,-1.5\r\n2,\"'-1+1\",-100000000000000000000\r\n0,x,\"'-Infinity\"\r\n",
+            Encoding.UTF8.GetString(csv));
+    }
+
+    // Expected: what String(value) gives in JavaScript.
+    [Theory]
+    [InlineData(0, "0")]
+    [InlineData(12.5, "12.5")]
+    [InlineData(1e15, "1000000000000000")]
+    [InlineData(123456789012345680, "123456789012345680")]
+    [InlineData(-1234567890123456.75, "-1234567890123456.8")]
+    [InlineData(1e20, "100000000000000000000")]
+    [InlineData(1e21, "1e+21")]
+    [InlineData(-1.5e300, "-1.5e+300")]
+    [InlineData(0.0001, "0.0001")]
+    [InlineData(0.00001, "0.00001")]
+    [InlineData(-0.00000123, "-0.00000123")]
+    [InlineData(1.23e-7, "1.23e-7")]
+    [InlineData(5e-324, "5e-324")]
+    [InlineData(double.NaN, "NaN")]
+    public void Numbers_read_as_in_the_web_app(double value, string expected) => Assert.Equal(expected, PanelData.Number(value));
+
     [GeneratedRegex(@"/Type /Page\b(?!s)")]
     private static partial Regex PageObject();
 

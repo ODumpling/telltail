@@ -826,7 +826,9 @@ public sealed partial class ReportRunner(
             line.Clear();
             for (var i = 0; i < result.Columns.Count; i++)
             {
-                EventExportWriter.AppendCsvCell(line, Cell(i < row.Length ? row[i] : null), first: i == 0);
+                var value = i < row.Length ? row[i] : null;
+                var number = value is JsonElement { ValueKind: JsonValueKind.Number } || (value is double d && double.IsFinite(d));
+                EventExportWriter.AppendCsvCell(line, Cell(value), first: i == 0, number);
             }
 
             if (output.WrittenCount + Encoding.UTF8.GetByteCount(line.ToString()) + 2 > maxBytes)

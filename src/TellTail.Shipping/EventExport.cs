@@ -151,9 +151,10 @@ public sealed partial class EventExportWriter : IDisposable
 
     /// <summary>
     /// Appends one RFC 4180 cell to a CSV line, after a <c>,</c> unless it is the line's <paramref name="first"/>, defused as
-    /// the export's cells are: a formula start gets a leading <c>'</c> (also after a <c>;</c> or line break inside the value).
+    /// the export's cells are: a formula start gets a leading <c>'</c> (also after a <c>;</c> or line break inside the
+    /// value). Not for a <paramref name="number"/>, written as it is: a negative one would become text, left out of sums.
     /// </summary>
-    public static void AppendCsvCell(StringBuilder line, string? value, bool first)
+    public static void AppendCsvCell(StringBuilder line, string? value, bool first, bool number = false)
     {
         if (!first)
         {
@@ -165,7 +166,7 @@ public sealed partial class EventExportWriter : IDisposable
             return;
         }
 
-        var guarded = FormulaStart.Contains(value[0]);
+        var guarded = !number && FormulaStart.Contains(value[0]);
         if (value.AsSpan().IndexOfAny(";\r\n") >= 0)
         {
             // Excel in locales whose list separator is ';' splits lines there and, as quotes only count at a field's
