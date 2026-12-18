@@ -6,6 +6,7 @@ using TellTail.Core.Errors;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
+using TellTail.Core.Rollups;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Migration.Events;
@@ -18,7 +19,7 @@ public static partial class EventStorage
 {
     /// <summary>
     /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/>, <see cref="ISpanStore"/>,
-    /// <see cref="IMetricStore"/> and <see cref="IProfileStore"/>, and its read side as <see cref="StoreReads"/> (requests read
+    /// <see cref="IMetricStore"/>, <see cref="IProfileStore"/> and <see cref="IRollupStore"/>, and its read side as <see cref="StoreReads"/> (requests read
     /// through the caller's access policy: <see cref="AccessControl.AddAccessControl"/>) (plus the autocomplete <see cref="PropertyCatalogCache"/>
     /// and the retention job). Embedded (default): DuckDB, with the background jobs that seal hot events and spans into
     /// Parquet segments and compact them; its writes go through <see cref="DualWriteStore"/>. ClickHouse: one database, no sealing. Without a
@@ -66,6 +67,7 @@ public static partial class EventStorage
             builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<IMetricStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<DualWriteStore>());
+            builder.Services.AddSingleton<IRollupStore>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddHostedService<SegmentSealer>();
             builder.Services.AddSingleton<SegmentCompactor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentCompactor>());
@@ -181,6 +183,7 @@ public static partial class EventStorage
         builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IMetricStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
+        builder.Services.AddSingleton<IRollupStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
     }
 
     private static StoreReads StoreReadsOf<TStore>(TStore store)

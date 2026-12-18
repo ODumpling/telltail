@@ -226,6 +226,12 @@ public interface ISqlDialect
     SqlFragment NullIfZero(SqlFragment expression);
 
     /// <summary>
+    /// Whether a sum, minimum, maximum or average of no rows is NULL here, as of a number that can be NULL. Where it isn't
+    /// (a number that can't be NULL gives 0), a query over a rollup's rows with none asks the events what theirs would be.
+    /// </summary>
+    bool AggregatesOfNoRowsAreNull { get; }
+
+    /// <summary>
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is NaN. It must read
     /// <paramref name="expression"/> once (see <see cref="NullIfZero"/>).
     /// </summary>

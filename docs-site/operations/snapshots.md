@@ -25,7 +25,7 @@ likewise, events retention deletes from the store stay in the snapshots that hol
 snapshots under the same access rules as the data folder, and set `Snapshots:Retain` and `MaxAge` with your data
 retention obligations in mind.
 
-Not included: the metadata (see [Pairing with metadata backups](#pairing-with-metadata-backups)), the archive cache,
+Not included: the metadata (see [Pairing with metadata backups](#pairing-with-metadata-backups)), [rollup](/features/rollups) buckets (built again from the restored events), the archive cache,
 an event migration's state, and configuration.
 
 ## How a snapshot is consistent

@@ -71,3 +71,10 @@ public sealed record RetentionResult(
     /// <summary>Events among <see cref="RowsDeleted"/>.</summary>
     public long EventsDeleted => RowsDeleted - SpansDeleted - MetricPointsDeleted - ProfileSamplesDeleted;
 }
+
+/// <summary>
+/// A retention pass that failed part-way (<see cref="Exception.InnerException"/>: its first failure, whose message it
+/// has) after the events' policy was in force: nothing deletes events by an earlier policy any more (such as a
+/// ClickHouse TTL), though another table's step failed.
+/// </summary>
+public sealed class RetentionIncompleteException(Exception failure) : Exception(failure.Message, failure);

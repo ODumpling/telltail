@@ -1,0 +1,315 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
+using TellTail.Core.Rollups;
+using TellTail.Query;
+using TellTail.Query.Rollups;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Rollups through <c>POST /api/query</c>: a query a rollup answers gives the result the events give, over aligned and
+/// unaligned ranges, an open end and all time, with the rollup's buckets built over the whole data, part of it (the rest
+/// read from the events), and again after late events.
+/// </summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    // Built a day after the data: every bucket of it is closed.
+    private static readonly DateTimeOffset RollupsBuiltAt = DateTimeOffset.Parse("2026-11-03T00:00:00Z", CultureInfo.InvariantCulture);
+
+    private static readonly Batch[] RollupData = [RollupBatch(0, 20), RollupBatch(20, 40), RollupBatch(40, 60)];
+
+    private static readonly (string Name, string Query, string Interval)[] RollupDefinitions =
+    [
+        ("levels", "select count(*), count(Elapsed), sum(Elapsed), avg(Elapsed), min(Elapsed), max(Elapsed) group by @Service, @Level", "5m"),
+        ("errors", "select count(*), sum(Bytes) where @Level = 'Error' group by Http.Route", "1h"),
+        ("buckets", "select count(*) group by Elapsed / 100, @Resource.host", "15m"),
+        ("status", "select count(*), max(Bytes) group by Status, @Resource.host", "10m"),
+        ("types", "select sum(@EventType + 1), min(@EventType + 1), max(@EventType + 1), avg(@EventType + 1)", "30m"),
+    ];
+
+    // From, to: aligned, unaligned, open-ended (to: now) and all time.
+    private static readonly (string? From, string? To)[] RollupRanges =
+    [
+        ("2026-11-02T00:00:00Z", "2026-11-02T06:00:00Z"),
+        ("2026-11-02T00:07:30Z", "2026-11-02T05:52:10Z"),
+        ("2026-11-01T22:13:00Z", null),
+        (null, null),
+    ];
+
+    [Theory]
+    [InlineData("select count(*)", true)]
+    [InlineData("select count(*) group by @Service", true)]
+    [InlineData("select count(*), count(Elapsed), sum(Elapsed), avg(Elapsed), min(Elapsed), max(Elapsed) group by @Service, @Level", true)]
+    [InlineData("select avg(Elapsed), count(*) group by time(1h), @Level", true)]
+    [InlineData("select count(*) where @Service = 'api' group by @Level", true)]
+    [InlineData("select count(*) where @Service in ['api', 'web'] and not (@Level = 'Debug') group by time(30m)", true)]
+    [InlineData("select count(*) where @Level >= 'Warning' group by @Service", true)]
+    [InlineData("select count(*) where @Service = null group by @Level", true)]
+    [InlineData("select count(*) group by @Service having count(*) > 15", true)]
+    [InlineData("select count(*), max(Elapsed) group by @Level order by max(Elapsed) limit 2", true)]
+    [InlineData("select count(*), sum(Bytes) where @Level = 'Error' group by Http.Route", true)]
+    [InlineData("select sum(Bytes) where @Level = 'Error'", true)]
+    [InlineData("select count(*) group by Elapsed / 100", true)]
+    [InlineData("select count(*) where @Resource.host = 'h1' group by Elapsed / 100, time(1h)", true)]
+    [InlineData("select count(*), max(Bytes) group by Status", true)]
+    [InlineData("select count(*) where Elapsed > 100", false)]
+    [InlineData("select count(distinct @Service)", false)]
+    [InlineData("select count(*) group by time(7m)", false)]
+    [InlineData("select count(*) where @Message = 'a1'", false)]
+    [InlineData("select sum(Bytes) group by @Service", false)]
+    public async Task Rollups_give_the_events_result(string query, bool fromRollup)
+    {
+        var data = await RollupDatasetAsync();
+        foreach (var (from, to) in RollupRanges)
+        {
+            await AssertRollupResultAsync(data, query, from, to, fromRollup);
+        }
+    }
+
+    // Over a range without events (aligned, or with ends the events answer): what the events give for none, also where a
+    // store gives 0 for a number expression's sum, minimum or maximum of no rows.
+    [Theory]
+    [InlineData("select sum(@EventType + 1), min(@EventType + 1), max(@EventType + 1), avg(@EventType + 1)")]
+    [InlineData("select sum(@EventType + 1) group by time(1h)")]
+    [InlineData("select count(*), sum(Elapsed), min(Elapsed), avg(Elapsed) where @Service = 'none'")]
+    public async Task Rollups_of_no_events_give_the_events_result(string query)
+    {
+        var data = await RollupDatasetAsync();
+        await AssertRollupResultAsync(data, query, "2026-11-02T12:00:00Z", "2026-11-02T18:00:00Z", fromRollup: true);
+        await AssertRollupResultAsync(data, query, "2026-11-02T12:07:00Z", "2026-11-02T17:53:00Z", fromRollup: true);
+    }
+
+    // Of the rollups that match, the one covering the most of the range, then the longest interval.
+    [Fact]
+    public async Task A_query_reads_the_rollup_covering_the_most()
+    {
+        var data = await RollupDatasetAsync();
+
+        // All of 00:00-06:00 is covered by each that answers it: the longest interval (30m).
+        var whole = await RollupQueryAsync(data, new { query = "select count(*)", from = "2026-11-02T00:00:00Z", to = "2026-11-02T06:00:00Z" });
+        Assert.Equal("types", whole.GetProperty("rollup").GetProperty("name").GetString());
+
+        // Up to now: the 5m one has built the furthest.
+        var open = await RollupQueryAsync(data, new { query = "select count(*)", from = "2026-11-02T00:00:00Z" });
+        Assert.Equal("levels", open.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal(DateTimeOffset.Parse("2026-11-02T23:55:00Z", CultureInfo.InvariantCulture), open.GetProperty("rollup").GetProperty("to").GetDateTimeOffset());
+    }
+
+    // Built up to 03:00 only: the rest of each range from the events.
+    [Theory]
+    [InlineData("select count(*), sum(Bytes), avg(Bytes) group by @Service")]
+    [InlineData("select count(*), avg(Bytes) group by time(1h)")]
+    [InlineData("select min(Bytes), max(Bytes) where @Service = 'web'")]
+    public async Task Rollups_built_part_way_read_the_rest_from_the_events(string query)
+    {
+        var data = await Backend.DatasetAsync("rollups-partial", RollupData);
+        if (await RollupCountAsync(data) == 0)
+        {
+            await CreateRollupAsync(data, "partial", "select count(*), sum(Bytes), avg(Bytes), min(Bytes), max(Bytes) group by @Service", "5m");
+            var pass = await data.Server.Services.GetRequiredService<RollupRunner>().RunAsync(DateTimeOffset.Parse("2026-11-02T03:07:00Z", CultureInfo.InvariantCulture), Ct);
+            Assert.Null(pass.Error);
+        }
+
+        foreach (var (from, to) in RollupRanges)
+        {
+            var fast = await AssertRollupResultAsync(data, query, from, to, fromRollup: true);
+            Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), fast.GetProperty("rollup").GetProperty("to").GetDateTimeOffset());
+        }
+    }
+
+    // Events committed after their buckets were built (late, or backfilled before the first event) are counted once the
+    // leader builds their hours again.
+    [Fact]
+    public async Task Late_events_are_rolled_up_again()
+    {
+        var data = Backend.New(new Dictionary<string, string> { ["Rollups:Enabled"] = "true", ["Rollups:Interval"] = "1.00:00:00" });
+        await Backend.SeedAsync(data, RollupData);
+        await CreateRollupAsync(data, "late", "select count(*), sum(Bytes) group by @Service, @Level", "10m");
+        var runner = data.Server.Services.GetRequiredService<RollupRunner>();
+        var late = data.Server.Services.GetRequiredService<RollupLateEvents>();
+        await late.FlushAsync(Ct);
+        Assert.Null((await runner.RunAsync(RollupsBuiltAt, Ct)).Error);
+
+        const string Query = "select count(*), sum(Bytes) group by @Service, @Level";
+        await AssertRollupResultAsync(data, Query, null, null, fromRollup: true);
+
+        await data.PostAsync(
+            """
+            [
+              { "timestamp": "2026-11-02T01:03:00Z", "service": "api", "level": "Error", "message": "late", "Bytes": 7 },
+              { "timestamp": "2026-11-02T04:59:59Z", "service": "new", "level": "Information", "message": "late", "Bytes": 9 },
+              { "timestamp": "2026-11-01T10:00:00Z", "service": "web", "message": "backfill", "Bytes": 11 }
+            ]
+            """);
+
+        // Until the hours are built again, the rollup doesn't have them.
+        var stale = await RollupQueryAsync(data, new { query = Query });
+        var raw = await RollupQueryAsync(data, new { query = Query, rollups = false });
+        Assert.NotEqual(raw.GetProperty("rows").GetRawText(), stale.GetProperty("rows").GetRawText());
+
+        await late.FlushAsync(Ct);
+        var pass = await runner.RunAsync(RollupsBuiltAt.AddMinutes(1), Ct);
+        Assert.Null(pass.Error);
+        Assert.True(pass.LateHours >= 3, $"{pass.LateHours} late hours");
+        foreach (var (from, to) in RollupRanges)
+        {
+            await AssertRollupResultAsync(data, Query, from, to, fromRollup: true);
+        }
+
+        // A pass that writes the same hours again (a leader that failed over part-way) changes nothing.
+        await data.PostAsync("""[{ "timestamp": "2026-11-02T01:04:00Z", "service": "api", "level": "Error", "message": "late", "Bytes": 1 }]""");
+        await late.FlushAsync(Ct);
+        await runner.RunAsync(RollupsBuiltAt.AddMinutes(2), Ct);
+        await late.FlushAsync(Ct);
+        await runner.RunAsync(RollupsBuiltAt.AddMinutes(3), Ct);
+        await AssertRollupResultAsync(data, Query, null, null, fromRollup: true);
+    }
+
+    // Buckets a rollup's retention deleted are never read as covered, even once it keeps them longer again: the events
+    // answer there. A read of a range the rollup no longer covers (expired, or deleted since it was chosen) is refused.
+    [Fact]
+    public async Task Expired_buckets_are_read_from_the_events()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, RollupData);
+        var created = await data.Client.PostAsJsonAsync("/api/rollups", new { name = "expiring", query = "select count(*), sum(Bytes) group by @Service", interval = "10m", retainDays = 1 }, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var runner = data.Server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(RollupsBuiltAt, Ct)).Error);
+
+        // A day and 4 hours on (and the hour's margin): the buckets before 03:00 expire.
+        Assert.Null((await runner.RunAsync(RollupsBuiltAt.AddHours(4), Ct)).Error);
+        var store = data.Server.Services.GetRequiredService<IRollupStore>();
+        var (key, progress) = Assert.Single(await store.ListRollupsAsync(Ct));
+        Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), progress.Floor);
+
+        // Kept for years now (the same buckets): those before 03:00 come from the events.
+        (await data.Client.PutAsJsonAsync($"/api/rollups/{id}", new { name = "expiring", query = "select count(*), sum(Bytes) group by @Service", interval = "10m", retainDays = 3650 }, Ct)).EnsureSuccessStatusCode();
+        const string Query = "select count(*), sum(Bytes) group by @Service";
+        var fast = await AssertRollupResultAsync(data, Query, "2026-11-02T00:00:00Z", "2026-11-02T06:00:00Z", fromRollup: true);
+        Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), fast.GetProperty("rollup").GetProperty("from").GetDateTimeOffset());
+        await AssertRollupResultAsync(data, Query, null, null, fromRollup: false);
+
+        var shape = RollupShape.Parse(Query, TimeSpan.FromMinutes(10));
+        var match = RollupMatcher.Match(TqlParser.ParseAggregate(Query), shape)!;
+        var aggregation = new RollupAggregation
+        {
+            Key = key,
+            Match = match,
+            Events = new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture) },
+            RowsFrom = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture),
+            RowsTo = DateTimeOffset.Parse("2026-11-02T06:00:00Z", CultureInfo.InvariantCulture),
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation, Ct));
+        await store.AggregateRollupAsync(aggregation with { RowsFrom = progress.Floor }, Ct);
+
+        // Nor read in another layout (a node with an older one's progress).
+        var other = RollupMatcher.Match(TqlParser.ParseAggregate(Query), RollupShape.Parse(Query, TimeSpan.FromMinutes(5)))!;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation with { Match = other, RowsFrom = progress.Floor }, Ct));
+        await store.DeleteRollupAsync(key, Ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation with { RowsFrom = progress.Floor }, Ct));
+    }
+
+    // The data set with every definition built a day after its events.
+    private async Task<Dataset> RollupDatasetAsync()
+    {
+        var data = await Backend.DatasetAsync("rollups", RollupData);
+        if (await RollupCountAsync(data) == 0)
+        {
+            foreach (var (name, query, interval) in RollupDefinitions)
+            {
+                await CreateRollupAsync(data, name, query, interval);
+            }
+
+            var pass = await data.Server.Services.GetRequiredService<RollupRunner>().RunAsync(RollupsBuiltAt, Ct);
+            Assert.Null(pass.Error);
+            Assert.Equal(RollupDefinitions.Length, pass.Started);
+        }
+
+        return data;
+    }
+
+    // The query from the events and as a rollup may answer it: the same columns and rows; whether a rollup did.
+    private static async Task<JsonElement> AssertRollupResultAsync(Dataset data, string query, string? from, string? to, bool fromRollup)
+    {
+        var raw = await RollupQueryAsync(data, new { query, from, to, rollups = false });
+        var fast = await RollupQueryAsync(data, new { query, from, to });
+        var range = $"{query} from {from ?? "start"} to {to ?? "now"}";
+        Assert.False(raw.TryGetProperty("rollup", out _), range);
+        Assert.True(fast.TryGetProperty("rollup", out _) == fromRollup, $"{range}: rollup {(fromRollup ? "not used" : "used")}");
+        Assert.Equal(raw.GetProperty("columns").GetRawText(), fast.GetProperty("columns").GetRawText());
+        Assert.True(
+            raw.GetProperty("rows").GetRawText() == fast.GetProperty("rows").GetRawText(),
+            $"{range}:\nevents: {raw.GetProperty("rows").GetRawText()}\nrollup: {fast.GetProperty("rows").GetRawText()}");
+        Assert.Equal(raw.GetProperty("truncated").GetBoolean(), fast.GetProperty("truncated").GetBoolean());
+        return fast;
+    }
+
+    private static async Task<JsonElement> RollupQueryAsync(Dataset data, object body)
+    {
+        var response = await data.Client.PostAsJsonAsync("/api/query", body, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
+        return await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+    }
+
+    private static async Task<int> RollupCountAsync(Dataset data) =>
+        (await data.Client.GetFromJsonAsync<JsonElement>("/api/rollups", Ct)).GetArrayLength();
+
+    private static async Task CreateRollupAsync(Dataset data, string name, string query, string interval)
+    {
+        var response = await data.Client.PostAsJsonAsync("/api/rollups", new { name, query, interval }, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+    }
+
+    // Events index from..to-1, every 6 minutes (plus a few seconds) from 2026-11-02 00:00: services, levels, numbers
+    // that are sometimes text or missing, attribute and resource keys.
+    private static Batch RollupBatch(int from, int to)
+    {
+        var start = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
+        var events = new List<Dictionary<string, object?>>();
+        for (var i = from; i < to; i++)
+        {
+            var e = new Dictionary<string, object?>
+            {
+                ["timestamp"] = (start + TimeSpan.FromMinutes(6 * i) + TimeSpan.FromSeconds(i % 7 * 13)).ToString("O", CultureInfo.InvariantCulture),
+                ["level"] = new[] { "Information", "Warning", "Error", "Debug" }[i % 4],
+                ["message"] = $"a{i}",
+                ["Bytes"] = i * 101 % 4096,
+                ["Status"] = new object[] { 200, 404, "500", 500 }[(i / 2) % 4],
+            };
+            if (i % 3 != 2)
+            {
+                e["service"] = i % 3 == 0 ? "api" : "web";
+            }
+
+            if (i % 5 == 0)
+            {
+                e["Elapsed"] = "slow";
+            }
+            else if (i % 11 != 0)
+            {
+                e["Elapsed"] = i * 37 % 500;
+            }
+
+            if (i % 4 != 3)
+            {
+                e["Http"] = new Dictionary<string, object> { ["Route"] = i % 2 == 0 ? "/a" : "/b" };
+            }
+
+            if (i % 9 != 0)
+            {
+                e["resource"] = new Dictionary<string, object> { ["host"] = i % 2 == 0 ? "h1" : "h2" };
+            }
+
+            events.Add(e);
+        }
+
+        return JsonSerializer.Serialize(events);
+    }
+}

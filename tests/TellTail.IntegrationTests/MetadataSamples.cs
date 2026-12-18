@@ -14,6 +14,7 @@ using TellTail.Data.Alerts;
 using TellTail.Data.Errors;
 using TellTail.Data.Inputs;
 using TellTail.Data.Reports;
+using TellTail.Data.Rollups;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -61,7 +62,11 @@ internal static class MetadataSamples
             "/api/apikeys",
             new { title = "web", @public = true, allowedOrigins = new[] { "https://shop.example.com", "https://*.example.org" }, requestsPerMinute = 300, clientRequestsPerMinute = 20 },
             Ct)).StatusCode);
+        // Saved twice: the first's limits are noted as what retention may have deleted, and settled by a pass applying the
+        // second.
+        (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 60, eventRules = new[] { new { filter = "@Level = 'Debug'", days = 7 } } }, Ct)).EnsureSuccessStatusCode();
         (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await server.Services.GetRequiredService<TellTail.Server.RetentionRunner>().RunAsync(Ct)).Error);
         (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters = new[] { new { filter = "Noise = true", mode = "drop" } } }, Ct)).EnsureSuccessStatusCode();
         // A lookup table, and a pipeline using it (on events the sample doesn't send, so they are stored as sent).
         Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync(
@@ -124,6 +129,9 @@ internal static class MetadataSamples
         Assert.Equal(
             HttpStatusCode.Created,
             (await admin.PostAsJsonAsync("/api/computed-fields", new { name = "user", kind = "regex", source = "@Message", pattern = @"user=(\w+)", description = "Who" }, Ct)).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Created,
+            (await admin.PostAsJsonAsync("/api/rollups", new { name = "Levels", query = "select count(*), avg(Elapsed) group by @Level", interval = "5m", retainDays = 400, description = "By level" }, Ct)).StatusCode);
         var narrowed = await admin.PutAsJsonAsync(
             $"/api/alerts/{alertId}",
             new { channelIds = new[] { channelId }, signalIds = new[] { signalId }, title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m" },
@@ -208,6 +216,11 @@ internal static class MetadataSamples
             Samples = 672,
             Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2), new DateTimeOffset(2026, 11, 28, 6, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 11, 5, 18, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.Zero)),
         });
+
+        // Late-event marks for the rollups' leader job (2026-12-01 12:00): for every rollup, and one to try again for one.
+        var lateHour = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds() / 3600;
+        db.RollupLateHours.Add(new RollupLateHour { Hour = lateHour, FromTicks = TimeSpan.FromMinutes(17).Ticks, Queued = 3 });
+        db.RollupLateHours.Add(new RollupLateHour { Hour = lateHour, DataKey = Guid.Parse("8d2c47b3-6f1e-4a09-b5d8-3c7e91a0f264") });
 
         // An error group (the sample ingests no exception), with every status column set.
         db.ErrorGroups.Add(new ErrorGroup

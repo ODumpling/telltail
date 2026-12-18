@@ -819,6 +819,7 @@ public sealed partial class ReportRunner(
                     time,
                     services.GetRequiredService<LookupTableService>(),
                     services.GetRequiredService<LookupTableCache>(),
+                    services.GetRequiredService<RollupPlanner>(),
                     new FixedAccessScope(reader.Scope),
                     at,
                     token),

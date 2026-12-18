@@ -3,6 +3,7 @@ using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using TellTail.Core;
 using TellTail.Core.Cluster;
+using TellTail.Core.Rollups;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Migration;
@@ -149,7 +150,7 @@ public sealed partial class MetadataBackups(
                     try
                     {
                         await using var held = await gate.EnterAsync(db, cancellationToken);
-                        await MetadataBackup.RestoreAsync(db, contents, cancellationToken);
+                        await MetadataBackup.RestoreAsync(db, contents, time, cancellationToken);
                         await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
                             AuditActions.BackupRestore,
                             BackupEndpoints.Target,
@@ -350,6 +351,7 @@ public sealed partial class MetadataBackups(
         services.GetService<ParsingPipelines>()?.Invalidate();
         services.GetService<IngestRedaction>()?.Invalidate();
         services.GetService<HttpCheckScheduler>()?.Invalidate();
+        services.GetService<RollupCatalog>()?.Invalidate();
         if (services.GetService<PluginSupervisor>() is { } plugins)
         {
             try

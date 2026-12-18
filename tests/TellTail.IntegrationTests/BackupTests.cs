@@ -39,11 +39,11 @@ public sealed class BackupTests : IDisposable
         "AspNetUserClaims", "AspNetUserLogins", "AspNetUserRoles", "AspNetUserTokens", "AspNetUsers", "ComputedFields", "Dashboards",
         "AssistantSettings", "ErrorGroups",
         "ForwardingOutputs", "HttpChecks", "IngestFilterSettings", "LookupTables", "NotificationChannels", "PinnedEvents", "PipelineSettings",
-        "PluginInstances", "QueryHistory", "RedactionSettings", "ReportChannels", "ReportSignals", "Reports", "RetentionSettings", "Signals", "UserAccessTokens", "WorkspaceDashboards",
+        "PluginInstances", "QueryHistory", "RedactionSettings", "ReportChannels", "ReportSignals", "Reports", "RetentionSettings", "Rollups", "Signals", "UserAccessTokens", "WorkspaceDashboards",
         "WorkspaceDefaults", "WorkspaceSignals", "Workspaces",
     ];
 
-    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "S3InputObjects", "S3Inputs", "UsedSamlMessages"];
+    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "RollupLateHours", "S3InputObjects", "S3Inputs", "UsedSamlMessages"];
 
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
 
@@ -119,6 +119,87 @@ public sealed class BackupTests : IDisposable
         // New rows get new ids (no id handed out twice).
         var dashboard = await admin.PostAsJsonAsync("/api/dashboards", new { title = "After", panels = Array.Empty<object>() }, Ct);
         Assert.True((await dashboard.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32() > sample.DashboardId);
+    }
+
+    // How far retention may have deleted events is about the events stored here, not the backup's: a restore keeps it, with
+    // what the retention it replaces may have deleted, so rollups never build late events in again before it.
+    [Fact]
+    public async Task A_restore_keeps_how_far_retention_may_have_deleted_events()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var archive = await CreateAsync(admin);
+        (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 7 }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 7, eventRules = new[] { new { filter = "@Level = 'Debug'", days = 1 } } }, Ct)).EnsureSuccessStatusCode();
+        var before = DateTimeOffset.UtcNow;
+
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
+
+        var after = DateTimeOffset.UtcNow;
+        using var scope = server.Services.CreateScope();
+        var retention = await scope.ServiceProvider.GetRequiredService<TellTail.Data.Retention.RetentionSettingsService>().GetAsync(Ct);
+        Assert.Empty(retention.EventRules);
+        var events = Assert.Single(retention.DeletedBefore, b => b.Filter is null);
+        Assert.InRange(events.Before, before.AddDays(-7).AddMinutes(-1), after.AddDays(-7));
+        var debug = Assert.Single(retention.DeletedBefore, b => b.Filter == "@Level = 'Debug'");
+        Assert.InRange(debug.Before, before.AddDays(-1), after.AddDays(-1));
+    }
+
+    // A rollup deleted since the backup missed late events meanwhile (noted only for rollups there are): restored, it is
+    // built again from the events under a new data key, not read from the buckets it left; one built all along keeps its.
+    [Fact]
+    public async Task A_restored_rollup_no_longer_built_here_is_built_again_from_the_events()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var hour = TellTail.Server.RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-5), TimeSpan.FromHours(1));
+        (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(10), service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+        async Task<int> CreateRollupAsync(string name, string query)
+        {
+            var created = await admin.PostAsJsonAsync("/api/rollups", new { name, query, interval = "1h" }, Ct);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            return (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        }
+
+        var deleted = await CreateRollupAsync("count", "select count(*)");
+        await CreateRollupAsync("services", "select count(*) group by @Service");
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        Dictionary<string, Guid> KeysNow()
+        {
+            using var scope = server.Services.CreateScope();
+            return scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.AsNoTracking().ToDictionary(r => r.Name, r => r.DataKey);
+        }
+
+        // One nothing has built yet: were it only kept if event storage lists nothing for it, it could still have been built,
+        // missed late events and gone between that listing and the restore.
+        var unbuilt = await CreateRollupAsync("levels", "select count(*) group by @Level");
+        var before = KeysNow();
+        var archive = await CreateAsync(admin);
+        (await admin.DeleteAsync($"/api/rollups/{deleted}", Ct)).EnsureSuccessStatusCode();
+        (await admin.DeleteAsync($"/api/rollups/{unbuilt}", Ct)).EnsureSuccessStatusCode();
+
+        // A late event in a bucket both built, built in again for the rollup there is only.
+        (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(20), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
+        var pass = await runner.RunAsync(cancellationToken: Ct);
+        Assert.Equal((1, 1, (string?)null), (pass.LateHours, pass.Written, pass.Error));
+
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
+        var after = KeysNow();
+        Assert.NotEqual(before["count"], after["count"]);
+        Assert.NotEqual(before["levels"], after["levels"]);
+        Assert.Equal(before["services"], after["services"]);
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        admin = server.CreateAuthenticatedClient();
+        foreach (var query in new[] { "select count(*)", "select count(*) group by @Service" })
+        {
+            var body = new { query, from = hour.AddHours(-1), to = hour.AddHours(2) };
+            var raw = await (await admin.PostAsJsonAsync("/api/query", new { body.query, body.from, body.to, rollups = false }, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+            var fast = await (await admin.PostAsJsonAsync("/api/query", body, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.True(fast.TryGetProperty("rollup", out _), $"No rollup answered {query}.");
+            Assert.Equal(raw.GetProperty("rows").GetRawText(), fast.GetProperty("rows").GetRawText());
+        }
     }
 
     // Preflights answer from cached origins: a restore drops them on this node, so a public key it removes stops at once.
@@ -671,8 +752,8 @@ public sealed class BackupTests : IDisposable
         var entries = (await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=backup", Ct)).GetProperty("entries").EnumerateArray().ToList();
         Assert.Equal([AuditActions.BackupRestore, AuditActions.BackupCreate], entries.Select(e => e.GetProperty("action").GetString()));
         Assert.All(entries, e => Assert.Equal("admin", e.GetProperty("actor").GetProperty("name").GetString()));
-        Assert.Matches(@"^\d+ rows in 39 tables; schema \w+$", entries[1].GetProperty("details").GetString());
-        Assert.Matches(@"^\d+ rows in 39 tables from a backup taken .+ \(schema \w+, Sqlite\)$", entries[0].GetProperty("details").GetString());
+        Assert.Matches(@"^\d+ rows in 40 tables; schema \w+$", entries[1].GetProperty("details").GetString());
+        Assert.Matches(@"^\d+ rows in 40 tables from a backup taken .+ \(schema \w+, Sqlite\)$", entries[0].GetProperty("details").GetString());
         Assert.DoesNotContain(Passphrase, string.Join("\n", entries.Select(e => e.GetRawText())), StringComparison.Ordinal);
     }
 
@@ -834,8 +915,10 @@ public sealed class BackupTests : IDisposable
     }
 
     /// <summary>
-    /// Every table a backup holds (not the audit log, which each request adds to, the sign-in keys, the used SAML messages or
-    /// the object storage inputs' progress) as sorted JSON rows.
+    /// Every table a backup holds (not the audit log, which each request adds to, the sign-in keys, the used SAML messages,
+    /// the object storage inputs' progress or the late events' hours) as sorted JSON rows; the retention settings without
+    /// how far retention may have deleted events (about the server's own events: a restore keeps it, adding the backup's), and
+    /// rollups without their data key (a restore gives a new one to each the server doesn't build).
     /// </summary>
     internal static async Task<Dictionary<string, List<string>>> DumpAsync(TellTailFactory server)
     {
@@ -846,6 +929,19 @@ public sealed class BackupTests : IDisposable
         dump.Remove("UsedSamlMessages");
         dump.Remove("S3Inputs");
         dump.Remove("S3InputObjects");
+        dump.Remove("RollupLateHours");
+        void Without(string table, params string[] columns) => dump[table] = [.. dump[table].Select(row =>
+        {
+            var values = JsonNode.Parse(row)!.AsObject();
+            foreach (var column in columns)
+            {
+                values.Remove(column);
+            }
+
+            return values.ToJsonString();
+        })];
+        Without("RetentionSettings", nameof(TellTail.Data.Retention.RetentionSettings.DeletedBefore));
+        Without("Rollups", nameof(TellTail.Data.Rollups.RollupDefinition.DataKey), nameof(TellTail.Data.Rollups.RollupDefinition.DataKeyAt));
         return dump;
     }
 

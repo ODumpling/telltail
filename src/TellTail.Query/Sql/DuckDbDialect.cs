@@ -167,6 +167,8 @@ public sealed class DuckDbDialect : ISqlDialect
     // nullif(x, 0) is CASE WHEN x = 0 THEN NULL ELSE x END with x copied, so a lambda over a one-element list reads it once.
     public SqlFragment NullIfZero(SqlFragment expression) => $"list_filter([{expression}], lambda v: v <> 0)[1]";
 
+    public bool AggregatesOfNoRowsAreNull => true;
+
     // DuckDB orders NaN above every number and equal to itself; isnan(NULL) is NULL, which the filter drops too.
     public SqlFragment NullIfNaN(SqlFragment expression) => $"list_filter([{expression}], lambda v: NOT isnan(v))[1]";
 

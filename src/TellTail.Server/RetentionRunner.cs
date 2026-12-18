@@ -70,7 +70,24 @@ public sealed partial class RetentionRunner(
                     }
                 }
 
-                var result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
+                RetentionResult result;
+                try
+                {
+                    result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
+                }
+                catch (RetentionIncompleteException)
+                {
+                    // Another table's step failed (one that keeps failing would otherwise hold the boundaries open for
+                    // good), but the events' policy is in force.
+                    await SettleAsync(settings, cancellationToken);
+                    throw;
+                }
+
+                if (!result.Paused)
+                {
+                    await SettleAsync(settings, cancellationToken);
+                }
+
                 run = new RetentionRun(
                     startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, auditDeleted,
                     null, result.SegmentsRewritten, result.SpansDeleted, result.Paused, result.MetricPointsDeleted, result.ProfileSamplesDeleted);
@@ -107,6 +124,22 @@ public sealed partial class RetentionRunner(
         finally
         {
             _gate.Release();
+        }
+    }
+
+    // The policy applied in full (still holding the lock across nodes, before any later pass): the boundaries of those it
+    // replaced are settled, so rollups started from now on build late events in before them again (RollupRunner.Horizon).
+    // Left unsettled if this fails: they then hold back rollups longer, and the next pass tries again.
+    private async Task SettleAsync(RetentionSettings applied, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<RetentionSettingsService>().SettleAsync(applied, time.GetUtcNow(), cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogSettleFailed(ex);
         }
     }
 
@@ -178,6 +211,9 @@ public sealed partial class RetentionRunner(
 
     [LoggerMessage(LogLevel.Error, "Retention pass failed")]
     private partial void LogFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Warning, "Couldn't record that retention applied the policy; the next pass tries again")]
+    private partial void LogSettleFailed(Exception exception);
 }
 
 /// <summary>

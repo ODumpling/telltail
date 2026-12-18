@@ -1098,9 +1098,11 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Type[] unscopedReads = [typeof(StoreReads), typeof(DuckDbEventStore), typeof(TellTail.Storage.ClickHouse.ClickHouseEventStore), typeof(IEventStore)];
         // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are filtered.
         string[] readsAroundScope = ["PinEvent", "GetStorage"];
+        // These take the rollup store (the event store, which is one) for how far each rollup is built: no events, nor counts of them.
+        string[] readsProgress = ["ListRollups", "GetRollup", "CreateRollup", "UpdateRollup", "RebuildRollup", "DeleteRollup"];
         var misdeclared = endpoints
             .Where(e => NonAdminCanCall(e) && e.Metadata.GetMetadata<MethodInfo>() is { } handler && handler.GetParameters().Any(p =>
-                (Reads(p.ParameterType, []) && e.Metadata.GetMetadata<DataAccessMetadata>()?.Access == DataAccess.None)
+                (Reads(p.ParameterType, []) && e.Metadata.GetMetadata<DataAccessMetadata>()?.Access == DataAccess.None && !readsProgress.Contains(Name(e)))
                 || (unscopedReads.Contains(p.ParameterType) && !readsAroundScope.Contains(Name(e)))))
             .Select(Name).Distinct().Order(StringComparer.Ordinal).ToList();
         Assert.Empty(misdeclared);

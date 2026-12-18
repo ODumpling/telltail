@@ -153,7 +153,7 @@ function event(level: string): LogEvent {
   }
 }
 
-type QueryBody = { query: string; from?: string; to?: string; signals?: number[] }
+type QueryBody = { query: string; from?: string; to?: string; signals?: number[]; rollups?: boolean }
 
 function stubApi(query: (body: QueryBody) => Response) {
   const queries: QueryBody[] = []
@@ -230,6 +230,8 @@ describe('Event histogram', () => {
     expect(queries[0].query).toBe("select count(*) where (@Level = 'Error' or 'x') group by time(30s), @Level")
     expect(queries[0].from).toBe(searches[0].get('from'))
     expect(queries[0].to).toBe(searches[0].get('to'))
+    // Never from a rollup, whose buckets may count events retention has since deleted from the list.
+    expect(queries[0].rollups).toBe(false)
     await waitFor(() => expect(plots).toHaveLength(1))
     // Top of the stack first; the legend shows each level's own count.
     const series = plots[0].options.series.slice(1)

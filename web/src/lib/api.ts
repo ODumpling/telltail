@@ -506,6 +506,8 @@ export type AggregateResult = {
   query?: string
   /** How a row opens what it counts (see `drillDown`); missing when its rows can't be opened. */
   drilldown?: Drilldown
+  /** The rollup whose buckets answered for part of the range (the rest from the events); missing when read from the events alone. */
+  rollup?: RollupUse
 }
 
 /**
@@ -696,7 +698,8 @@ export const variableOptionsQuery = ({ query, range = {}, variables }: { query: 
 /**
  * `POST /api/query` over concrete bounds; `signals` ids are ANDed with the query's `where` by the server, as are
  * `filters`; `variables` are what its `{{name}}` stand for. Without `to`, the server ends the range at the instant
- * the query ran, unless `openEnd`: then events stamped after now count too, as the event list shows them.
+ * the query ran, unless `openEnd`: then events stamped after now count too, as the event list shows them. A rollup
+ * that matches answers for the buckets it has built (`rollup` in the result), unless `rollups` is false.
  */
 async function runAggregate(
   query: string,
@@ -707,7 +710,8 @@ async function runAggregate(
     filters = [],
     limit = aggregateRowLimit,
     openEnd = false,
-  }: { variables?: VariableValues; filters?: AdHocFilter[]; limit?: number; openEnd?: boolean } = {},
+    rollups = true,
+  }: { variables?: VariableValues; filters?: AdHocFilter[]; limit?: number; openEnd?: boolean; rollups?: boolean } = {},
 ): Promise<AggregateResult> {
   const response = await fetch('/api/query', {
     method: 'POST',
@@ -721,6 +725,7 @@ async function runAggregate(
       ...(variables && { variables }),
       ...(filters.length > 0 && { filters }),
       ...(openEnd && { openEnd }),
+      ...(!rollups && { rollups }),
     }),
   })
   if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
@@ -754,7 +759,8 @@ async function runAggregate(
  * Event counts per level over time for the list's filter and the bounds its first page was searched with, so the
  * bars add up to exactly the events the list pages through (selected `signals` included). Without `to` the range is
  * left open (`openEnd`), as the list's is, so events stamped after now are counted too. With no `from` (all time) a
- * coarse pass finds where the data starts first. Reset `['histogram']` to rerun.
+ * coarse pass finds where the data starts first. Never from a rollup, which may count events retention has since
+ * deleted from the list. Reset `['histogram']` to rerun.
  */
 export const eventHistogramQuery = ({
   filter,
@@ -774,7 +780,7 @@ export const eventHistogramQuery = ({
       let start = from ? Date.parse(from) : undefined
       let end = to ? Date.parse(to) : Date.now()
       if (start === undefined) {
-        const days = await runAggregate(histogramQuery(filter, extentBucket.tql, false), { to }, signals.ids, { openEnd: true })
+        const days = await runAggregate(histogramQuery(filter, extentBucket.tql, false), { to }, signals.ids, { openEnd: true, rollups: false })
         const times = days.rows.map((row) => Date.parse(String(row[0])))
         if (times.length === 0) return { times: [], width: 0, levels: [], total: 0, bucket: extentBucket.tql, truncated: false }
         // Sized to the days with data (the query keeps the list's bounds), not stretched to now; rows come oldest
@@ -783,7 +789,7 @@ export const eventHistogramQuery = ({
         if (!days.truncated) end = Math.min(Math.max(...times) + extentBucket.ms, end)
       }
       let bucket = bucketFor(start, end)
-      let result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids, { openEnd: true })
+      let result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids, { openEnd: true, rollups: false })
       // Data outside the expected range (e.g. events dated after now) would draw more than the maximum bars: once more,
       // sized to all of it, before drawing any. Over ~120 years even the widest bar can't fit; the same query again
       // wouldn't help.
@@ -791,7 +797,7 @@ export const eventHistogramQuery = ({
       const wider = bucketCount(bucket.ms, low, high) > maxBuckets ? bucketFor(low, high) : bucket
       if (wider.tql !== bucket.tql) {
         bucket = wider
-        result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids, { openEnd: true })
+        result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids, { openEnd: true, rollups: false })
       }
       const histogram = toHistogram(result, bucket.ms, start, end)
       return { ...histogram, bucket: bucket.tql, truncated: result.truncated, ...(result.drilldown && { drilldown: result.drilldown }) }
@@ -2786,6 +2792,64 @@ export async function updateComputedField(id: number, field: ComputedFieldInput)
 /** Refused (409, {@link ApiError} `title` naming them) while signals, alert rules or dashboard panels use it. */
 export async function deleteComputedField(id: number): Promise<void> {
   await send('DELETE', `/api/computed-fields/${id}`)
+}
+
+/** A result's rollup: its buckets were read from `from` (null: from the start) to `to`. */
+export type RollupUse = { id: number; name: string; from: string | null; to: string }
+
+/** Most rollups the server keeps. */
+export const maxRollups = 50
+
+export type RollupInput = {
+  name: string
+  query: string
+  /** The bucket width: `5m`, `1h`, `1d`. */
+  interval: string
+  /** Days of buckets kept; null keeps them for good. */
+  retainDays?: number | null
+  description?: string | null
+}
+
+/**
+ * Counts, sums, minimums and maximums of a `select` query per bucket of `interval`, which long-range queries read.
+ * `status`: `pending` (not started), `building` (catching up), `ready`, `failing` (the last pass couldn't build it;
+ * `error` says why, and each pass tries again), or `error` (`error` says why its query no longer parses); `builtTo`:
+ * every bucket before it is built.
+ */
+export type Rollup = {
+  id: number
+  name: string
+  description: string | null
+  query: string
+  interval: string
+  retainDays: number | null
+  status: 'pending' | 'building' | 'ready' | 'failing' | 'error'
+  builtTo: string | null
+  error: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export const rollupsQuery = queryOptions({
+  queryKey: ['rollups'],
+  queryFn: () => getJson<Rollup[]>('/api/rollups'),
+})
+
+export async function createRollup(rollup: RollupInput): Promise<Rollup> {
+  return (await (await send('POST', '/api/rollups', rollup)).json()) as Rollup
+}
+
+export async function updateRollup(id: number, rollup: RollupInput): Promise<Rollup> {
+  return (await (await send('PUT', `/api/rollups/${id}`, rollup)).json()) as Rollup
+}
+
+/** Builds the rollup's buckets again from the events stored now. */
+export async function rebuildRollup(id: number): Promise<Rollup> {
+  return (await (await send('POST', `/api/rollups/${id}/rebuild`)).json()) as Rollup
+}
+
+export async function deleteRollup(id: number): Promise<void> {
+  await send('DELETE', `/api/rollups/${id}`)
 }
 
 /** One computed field's value for an event: JSON value, number or text, null when it has none; `error` if it can't be computed. */

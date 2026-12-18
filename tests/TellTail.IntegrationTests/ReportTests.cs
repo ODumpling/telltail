@@ -1269,6 +1269,37 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Equal("count(*)\r\n2\r\n", await PreviewAsync(_admin));
     }
 
+    /// <summary>As a dashboard's panels do, a report's queries read a rollup that matches with its owner's policies in them (#180).</summary>
+    [Fact]
+    public async Task A_report_reads_rollups_as_its_owner_may()
+    {
+        var old = DateTimeOffset.UtcNow.AddDays(-3);
+        async Task IngestOldAsync() => (await _server.CreateClient().PostAsJsonAsync(
+            "/api/ingest/json",
+            new[] { "api", "api", "web" }.Select(service => new { timestamp = old.ToString("O", System.Globalization.CultureInfo.InvariantCulture), service, message = "m" }),
+            Ct)).EnsureSuccessStatusCode();
+        await IngestOldAsync();
+        var created = await _admin.PostAsJsonAsync("/api/rollups", new { name = "Services", query = "select count(*) group by @Service", interval = "1h" }, Ct);
+        Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Ct));
+        Assert.Null((await _server.Services.GetRequiredService<RollupRunner>().RunAsync(DateTimeOffset.UtcNow, Ct)).Error);
+        var editor = await RestrictedEditorAsync();
+
+        // Events that arrived since, not built in yet: only a query that reads the events counts them.
+        await IngestOldAsync();
+        const string Query = "select count(*) group by @Service order by @Service";
+        var all = await CreateAsync(QueryReport(Query, timeRange: "7d"));
+        Assert.Equal("sent", (await SendAsync(all.Id)).Status);
+        Assert.Equal("\"'@Service\",count(*)\r\napi,2\r\nweb,1\r\n", Csv(Sent()));
+        var theirs = await CreateAsync(QueryReport(Query, title: "Theirs", timeRange: "7d"), editor);
+        Assert.Equal("sent", (await SendAsync(theirs.Id)).Status);
+        Assert.Equal("\"'@Service\",count(*)\r\nweb,1\r\n", Csv(Sent()));
+
+        // The rollup can't apply this filter: the events answer.
+        var events = await CreateAsync(QueryReport("select count(*) where @Message = 'm'", title: "Events", timeRange: "7d"), editor);
+        Assert.Equal("sent", (await SendAsync(events.Id)).Status);
+        Assert.Equal("count(*)\r\n2\r\n", Csv(Sent()));
+    }
+
     [Fact]
     public async Task A_report_whose_owners_access_changes_while_it_is_made_is_made_again()
     {
