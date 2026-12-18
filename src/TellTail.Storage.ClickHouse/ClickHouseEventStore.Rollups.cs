@@ -101,14 +101,24 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         await SetStateAsync(key, progress with { Watermark = to }, version, cancellationToken);
     }
 
+    public async Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default)
+    {
+        if (await RollupStateAsync(key, cancellationToken) is ({ } progress, var version) && progress.Watermark > to)
+        {
+            await SetStateAsync(key, progress with { Watermark = to }, version, cancellationToken);
+        }
+    }
+
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("r_key", key);
 
-        // The watermark first: a rollup without one is never read, whatever rows are left.
-        await WriteAsync("DELETE FROM rollup_state WHERE key = {r_key:UUID}", parameters, cancellationToken);
+        // The rows first: until the watermark goes too, the key is still listed (an orphan's deleted again next pass), so
+        // a failure between leaves no rows behind for good. Nothing reads a key being deleted: no definition has it, or
+        // (started again) its layout changed.
         await WriteAsync("DELETE FROM rollup_rows WHERE key = {r_key:UUID}", parameters, cancellationToken);
+        await WriteAsync("DELETE FROM rollup_state WHERE key = {r_key:UUID}", parameters, cancellationToken);
     }
 
     public async Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default)

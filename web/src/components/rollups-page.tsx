@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus } from 'lucide-react'
 import { QueryEditor } from '@/components/query-editor'
@@ -23,8 +23,14 @@ import { hasRole } from '@/lib/auth'
 import { formatDateTime } from '@/lib/format'
 import { useMounted } from '@/lib/use-mounted'
 
-/** How often the list is read again while a rollup is still catching up, to show how far it has got. */
+/** How often the list is read again while a rollup is still catching up (or failing), to show how far it has got. */
 const buildingRefresh = 10_000
+
+/**
+ * One opened form, with its own id (the form's `key`): a save that settles after its form was closed (or another opened)
+ * leaves the form shown now alone.
+ */
+type Opening = { id: number; rollup: Rollup | null }
 
 /**
  * Settings › Rollups: per-bucket counts, sums, minimums and maximums of a `select` query that long-range queries (dashboard
@@ -34,12 +40,27 @@ const buildingRefresh = 10_000
 export function RollupsPage() {
   const { data, isPending, isError } = useQuery({
     ...rollupsQuery,
-    refetchInterval: (query) => (query.state.data?.some((r) => r.status === 'pending' || r.status === 'building') ? buildingRefresh : false),
+    refetchInterval: (query) =>
+      query.state.data?.some((r) => r.status === 'pending' || r.status === 'building' || r.status === 'failing') ? buildingRefresh : false,
   })
   const { data: auth } = useQuery(authStateQuery)
   const canEdit = hasRole(auth, 'Editor')
-  const [editing, setEditing] = useState<Rollup | 'new' | null>(null)
+  const mounted = useMounted()
+  const openings = useRef(0)
+  const [editing, setEditing] = useState<Opening | null>(null)
+  // A save that failed after its form was closed: said here, as the form is gone.
+  const [failedLate, setFailedLate] = useState<string | null>(null)
   const atLimit = (data?.length ?? 0) >= maxRollups
+  const open = (rollup: Rollup | null) => {
+    setFailedLate(null)
+    setEditing({ id: ++openings.current, rollup })
+  }
+  const close = (from: Opening) => {
+    if (mounted()) setEditing((shown) => (shown?.id === from.id ? null : shown))
+  }
+  const failLate = (from: Opening, message: string) => {
+    if (mounted()) setFailedLate(`Couldn’t save the rollup${from.rollup ? ` ${from.rollup.name}` : ''}: ${message}`)
+  }
 
   return (
     <section aria-labelledby="rollups-heading" className="flex flex-col gap-4">
@@ -57,7 +78,7 @@ export function RollupsPage() {
           </p>
         </div>
         {canEdit && editing === null && data && (
-          <Button size="sm" disabled={atLimit} onClick={() => setEditing('new')}>
+          <Button size="sm" disabled={atLimit} onClick={() => open(null)}>
             <Plus aria-hidden />
             New rollup
           </Button>
@@ -68,8 +89,19 @@ export function RollupsPage() {
         <p className="text-sm text-muted-foreground">There are {maxRollups} rollups, the most there can be. Delete one to add another.</p>
       )}
 
+      {failedLate && (
+        <p role="alert" className="text-sm text-destructive">
+          {failedLate}
+        </p>
+      )}
+
       {editing !== null && (
-        <RollupForm key={editing === 'new' ? 'new' : editing.id} rollup={editing === 'new' ? null : editing} onDone={() => setEditing(null)} />
+        <RollupForm
+          key={editing.id}
+          rollup={editing.rollup}
+          onDone={() => close(editing)}
+          onFailedLate={(message) => failLate(editing, message)}
+        />
       )}
 
       {isPending ? (
@@ -98,7 +130,7 @@ export function RollupsPage() {
           </TableHeader>
           <TableBody>
             {data.map((rollup) => (
-              <RollupRow key={rollup.id} rollup={rollup} canEdit={canEdit} editing={editing !== null} onEdit={() => setEditing(rollup)} />
+              <RollupRow key={rollup.id} rollup={rollup} canEdit={canEdit} editing={editing !== null} onEdit={() => open(rollup)} />
             ))}
           </TableBody>
         </Table>
@@ -113,6 +145,13 @@ function Status({ rollup }: { rollup: Rollup }) {
   switch (rollup.status) {
     case 'error':
       return <Badge variant="destructive">Invalid</Badge>
+    case 'failing':
+      return (
+        <span className="text-sm whitespace-normal">
+          <Badge variant="destructive">Failing</Badge>
+          {rollup.builtTo && <span className="mt-1 block text-xs text-muted-foreground">Built to {formatDateTime(rollup.builtTo)}</span>}
+        </span>
+      )
     case 'pending':
       return <span className="text-muted-foreground">Not started</span>
     case 'building':
@@ -159,7 +198,7 @@ function RollupRow({ rollup, canEdit, editing, onEdit }: { rollup: Rollup; canEd
         <code className="font-mono text-sm break-all whitespace-normal">{rollup.query}</code>
         {rollup.error && (
           <p role="alert" className="mt-1 text-sm whitespace-normal text-destructive">
-            {rollup.error}
+            {rollup.status === 'failing' ? `Building it failed (tried again shortly): ${rollup.error}` : rollup.error}
           </p>
         )}
       </TableCell>
@@ -221,7 +260,11 @@ function validate(form: FormState): Record<string, string> {
   return errors
 }
 
-function RollupForm({ rollup, onDone }: { rollup: Rollup | null; onDone: () => void }) {
+/**
+ * Creates or edits a rollup. `onDone` closes it (after a save, even one that outlived the form: the parent checks it's
+ * still the form shown); `onFailedLate` reports a save that failed after the form was closed.
+ */
+function RollupForm({ rollup, onDone, onFailedLate }: { rollup: Rollup | null; onDone: () => void; onFailedLate: (message: string) => void }) {
   const mounted = useMounted()
   const queryClient = useQueryClient()
   const id = useId()
@@ -242,7 +285,9 @@ function RollupForm({ rollup, onDone }: { rollup: Rollup | null; onDone: () => v
       onDone()
     },
     onError: (error) => {
-      if (mounted()) setErrors(errorsFrom(error, 'Couldn’t save the rollup. Try again.'))
+      const errors = errorsFrom(error, 'Couldn’t save the rollup. Try again.')
+      if (mounted()) setErrors(errors)
+      else onFailedLate(errors.form ?? Object.values(errors)[0] ?? 'Try again.')
     },
   })
 

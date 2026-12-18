@@ -427,6 +427,12 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Equal(["api"], (string[])rows[0]!);
         Assert.Equal([2.0], (double[])rows[1]!);
 
+        // Moved back (never forward), whatever the version clock, and built forward again from there.
+        await store.RewindRollupAsync(key, from.AddHours(1), Ct);
+        await store.RewindRollupAsync(key, from.AddHours(3), Ct);
+        Assert.Equal(from.AddHours(1), (await store.ListRollupsAsync(Ct))[key].Watermark);
+        await store.AdvanceRollupAsync(key, from.AddHours(1), from.AddHours(2), Ct);
+
         // Expired buckets: the floor moves first, and stays (a later, older expiry never moves it back).
         await store.ExpireRollupAsync(key, from.AddHours(1), Ct);
         await store.ExpireRollupAsync(key, from, Ct);

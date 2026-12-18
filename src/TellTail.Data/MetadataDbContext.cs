@@ -338,6 +338,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         rollup.HasIndex(r => r.NormalizedName).IsUnique();
         rollup.Property(r => r.Description).HasMaxLength(RollupDefinition.MaxDescriptionLength);
         rollup.Property(r => r.Query).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
+        rollup.Property(r => r.BuildError).HasMaxLength(RollupDefinition.MaxBuildErrorLength);
 
         modelBuilder.Entity<RollupLateHour>().ToTable("RollupLateHours");
 

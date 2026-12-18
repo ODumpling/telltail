@@ -393,6 +393,65 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal(first + RollupRunner.MaxLateHoursPerPass, await db.RollupLateHours.MinAsync(h => h.Hour, Ct));
     }
 
+    // A rollup whose writes fail says so (status failing, why) while the others build; one failing to build late events
+    // in is built forward again from there (read from the events meanwhile), the hours' notes deleted all the same.
+    [Fact]
+    public async Task A_failing_rollup_says_why_and_holds_up_neither_the_others_nor_late_events()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-3), now.AddMinutes(-10));
+        await CreateAsync(client, new { name = "good", query = "select count(*) group by @Service", interval = "1h" });
+        var bad = await CreateAsync(client, new { name = "bad", query = "select count(*), sum(Bytes)", interval = "1h" });
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        var built = await store.ListRollupsAsync(Ct);
+        var badKey = built.Single(p => p.Value.Signature == RollupShape.Parse(bad.Query, TimeSpan.FromHours(1)).Signature).Key;
+        var goodKey = built.Keys.Single(k => k != badKey);
+
+        // Late events two days back; building them into "bad" fails.
+        var hour = (long)(now.AddDays(-2) - DateTimeOffset.UnixEpoch).TotalHours;
+        using (var scope = server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+            db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = hour });
+            await db.SaveChangesAsync(Ct);
+        }
+
+        store.Failing = w => w.Key == badKey;
+        var pass = await runner.RunAsync(now, Ct);
+        Assert.Equal("bad: Disk on fire.", pass.Error);
+        Assert.Equal(1, pass.LateHours);
+        using (var scope = server.Services.CreateScope())
+        {
+            Assert.Equal(0, await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().RollupLateHours.CountAsync(Ct));
+        }
+
+        var progress = await store.ListRollupsAsync(Ct);
+        Assert.Equal(DateTimeOffset.UnixEpoch + TimeSpan.FromHours(hour), progress[badKey].Watermark);
+        Assert.Equal(built[goodKey].Watermark, progress[goodKey].Watermark);
+        var listed = (await client.GetFromJsonAsync<RollupDto[]>("/api/rollups", Ct))!;
+        Assert.Equal(("failing", "Disk on fire."), listed.Where(r => r.Name == "bad").Select(r => (r.Status, r.Error)).Single());
+        Assert.Equal(("ready", (string?)null), listed.Where(r => r.Name == "good").Select(r => (r.Status, r.Error)).Single());
+        var raw = await QueryAsync(client, new { query = bad.Query, from = now.AddDays(-4), rollups = false });
+        Assert.Equal(raw.GetProperty("rows").GetRawText(), (await QueryAsync(client, new { query = bad.Query, from = now.AddDays(-4) })).GetProperty("rows").GetRawText());
+
+        // Still failing (now building forward): still said; then built again, and no longer.
+        Assert.Equal("bad: Disk on fire.", (await runner.RunAsync(now, Ct)).Error);
+        Assert.Equal("failing", (await client.GetFromJsonAsync<RollupDto[]>("/api/rollups", Ct))!.Single(r => r.Name == "bad").Status);
+        store.Failing = null;
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        Assert.Equal(built[badKey].Watermark, (await store.ListRollupsAsync(Ct))[badKey].Watermark);
+        Assert.Equal(("ready", (string?)null), (await client.GetFromJsonAsync<RollupDto[]>("/api/rollups", Ct))!.Where(r => r.Name == "bad").Select(r => (r.Status, r.Error)).Single());
+        await AssertFromRollupAsync(client, bad.Query, now.AddDays(-4));
+
+        // A rewind never moves a watermark forward.
+        await store.RewindRollupAsync(badKey, built[badKey].Watermark + TimeSpan.FromDays(1), Ct);
+        Assert.Equal(built[badKey].Watermark, (await store.ListRollupsAsync(Ct))[badKey].Watermark);
+    }
+
     // A query no bucket boundary fits before (year 1) reads the events; orphaned buckets outlast a long query timeout.
     [Fact]
     public async Task Queries_the_rollups_cant_plan_read_the_events()
@@ -421,6 +480,34 @@ public sealed class RollupTests : IAsyncDisposable
         Message = "m",
         TemplateHash = 1,
     };
+
+    /// <summary>The store's rollups, with writes failing while <see cref="Failing"/> says so.</summary>
+    private sealed class FlakyRollupStore(IRollupStore inner) : IRollupStore
+    {
+        public Func<RollupWrite, bool>? Failing { get; set; }
+
+        public Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default) => inner.ListRollupsAsync(cancellationToken);
+
+        public Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default) => inner.FirstEventAsync(after, cancellationToken);
+
+        public Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken = default) =>
+            inner.StartRollupAsync(key, signature, watermark, cancellationToken);
+
+        public Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default) =>
+            Failing?.Invoke(write) == true ? throw new IOException("Disk on fire.") : inner.WriteRollupAsync(write, cancellationToken);
+
+        public Task AdvanceRollupAsync(Guid key, DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken = default) =>
+            inner.AdvanceRollupAsync(key, from, to, cancellationToken);
+
+        public Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default) => inner.RewindRollupAsync(key, to, cancellationToken);
+
+        public Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default) => inner.DeleteRollupAsync(key, cancellationToken);
+
+        public Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default) => inner.ExpireRollupAsync(key, before, cancellationToken);
+
+        public Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default) =>
+            inner.AggregateRollupAsync(aggregation, cancellationToken);
+    }
 
     /// <summary>Runs an action while a save is under way (once armed).</summary>
     private sealed class SaveHook(Action during) : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor

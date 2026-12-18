@@ -38,6 +38,7 @@ namespace TellTail.Data.Migrations.Postgres
                     Interval = table.Column<TimeSpan>(type: "interval", nullable: false),
                     RetainDays = table.Column<int>(type: "integer", nullable: true),
                     DataKey = table.Column<Guid>(type: "uuid", nullable: false),
+                    BuildError = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
                 },

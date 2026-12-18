@@ -196,9 +196,9 @@ public static class RollupEndpoints
             rollup.Query,
             AlertDuration.Format(rollup.Interval),
             rollup.RetainDays,
-            shape is null ? "error" : status,
+            shape is null ? "error" : rollup.BuildError is null ? status : "failing",
             builtTo,
-            error,
+            error ?? rollup.BuildError,
             rollup.CreatedAt,
             rollup.UpdatedAt);
     }
@@ -206,7 +206,8 @@ public static class RollupEndpoints
     /// <param name="Interval">The bucket width as a duration (<c>5m</c>, <c>1h</c>).</param>
     /// <param name="Status">
     /// <c>pending</c> (not started yet), <c>building</c> (catching up with the events), <c>ready</c> (up to the newest
-    /// closed buckets), or <c>error</c> (its query no longer parses: see <c>Error</c>).
+    /// closed buckets), <c>failing</c> (the leader's last pass couldn't build it: see <c>Error</c>; each pass tries
+    /// again), or <c>error</c> (its query no longer parses: see <c>Error</c>).
     /// </param>
     /// <param name="BuiltTo">Every bucket before this time is built; null until it starts.</param>
     public sealed record RollupDto(

@@ -37,6 +37,7 @@ namespace TellTail.Data.Migrations.Sqlite
                     Interval = table.Column<TimeSpan>(type: "TEXT", nullable: false),
                     RetainDays = table.Column<int>(type: "INTEGER", nullable: true),
                     DataKey = table.Column<Guid>(type: "TEXT", nullable: false),
+                    BuildError = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false)
                 },

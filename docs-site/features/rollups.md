@@ -74,12 +74,24 @@ The cluster leader builds them, every `Rollups:Interval` (a minute):
 
 Writes are idempotent: each reads a range of events and replaces that range's buckets, and the rollup's progress
 (`builtTo`, its watermark) only moves past a range once it is written, so a leader that fails over part-way and the
-next one that writes the same range again leave it right.
+next one that writes the same range again leave it right. In the embedded store, a range whose
+[archived](/operations/tiered-storage) segments are more than the archive cache holds is written in parts, so a build
+downloads a cacheful at a time and isn't held to `Storage:Archive:MaxQueryBytes`.
+
+**Failures.** A rollup that can't be built (its writes fail) is shown as **Failing** (`status: failing`, with `error`
+saying why) until a pass builds it again; each pass tries, and the other rollups build meanwhile. Queries read its
+buckets as far as they're built, and the events for the rest.
+
+**Clocks.** The leader builds the buckets that closed `Rollups:Lag` ago by its own clock, and each node notes late
+events by its own: keep the nodes' clocks well within half of `Rollups:Lag` of each other (NTP does), or a node whose
+clock is behind the leader's may not note an event the leader has already built past.
 
 **Late events.** An event that arrives after its bucket was built (an agent catching up, a backfill, a clock behind)
 would be missing from the rollup. Every node notes the hours of events committed more than half of `Rollups:Lag`
 after their timestamp, and saves them every 2 seconds; the leader then builds those hours again in each rollup that has
-passed them, the first 48 hours noted each pass (a day of buckets per write). Limits: a node that stops within those 2
+passed them, the first 48 hours noted each pass (a day of buckets per write). A rollup that fails to build them is
+built again from the first of them onwards, as it was built the first time (the events answer for those buckets
+until then), so no hour waits on it. Limits: a node that stops within those 2
 seconds loses its notes; events imported with the `migrate events` command bypass ingest and aren't noted; and a
 rollup doesn't build again hours older than the event retention that may apply to its events (less an hour), since
 retention may have deleted some of them: the **Events** setting, and each [retention rule](/operations/retention#rules-by-level-or-filter)

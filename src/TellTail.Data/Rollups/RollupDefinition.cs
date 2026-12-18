@@ -17,6 +17,9 @@ public sealed class RollupDefinition
     /// <summary>The longest <see cref="RetainDays"/>: ten years.</summary>
     public const int MaxRetainDays = 3650;
 
+    /// <summary>The longest <see cref="BuildError"/> kept (longer ones are cut).</summary>
+    public const int MaxBuildErrorLength = 1000;
+
     public int Id { get; set; }
 
     public required string Name { get; set; }
@@ -40,6 +43,12 @@ public sealed class RollupDefinition
     /// interval) or it is rebuilt: the buckets are then built again from the events, and the old ones deleted.
     /// </summary>
     public Guid DataKey { get; set; }
+
+    /// <summary>
+    /// Why the leader's last pass couldn't build the buckets of <see cref="DataKey"/> (it tries again each pass); null
+    /// once one could, and when <see cref="DataKey"/> changes.
+    /// </summary>
+    public string? BuildError { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; }
 

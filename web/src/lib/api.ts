@@ -2631,8 +2631,9 @@ export type RollupInput = {
 
 /**
  * Counts, sums, minimums and maximums of a `select` query per bucket of `interval`, which long-range queries read.
- * `status`: `pending` (not started), `building` (catching up), `ready`, or `error` (`error` says why its query no longer
- * parses); `builtTo`: every bucket before it is built.
+ * `status`: `pending` (not started), `building` (catching up), `ready`, `failing` (the last pass couldn't build it;
+ * `error` says why, and each pass tries again), or `error` (`error` says why its query no longer parses); `builtTo`:
+ * every bucket before it is built.
  */
 export type Rollup = {
   id: number
@@ -2641,7 +2642,7 @@ export type Rollup = {
   query: string
   interval: string
   retainDays: number | null
-  status: 'pending' | 'building' | 'ready' | 'error'
+  status: 'pending' | 'building' | 'ready' | 'failing' | 'error'
   builtTo: string | null
   error: string | null
   createdAt: string

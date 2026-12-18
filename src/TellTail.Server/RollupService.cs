@@ -76,6 +76,7 @@ public sealed class RollupService(MetadataDbContext db, RollupCatalog catalog, T
         {
             // Its buckets would hold something else: build them again.
             rollup.DataKey = Guid.NewGuid();
+            rollup.BuildError = null;
         }
 
         rollup.UpdatedAt = time.GetUtcNow();
@@ -93,6 +94,7 @@ public sealed class RollupService(MetadataDbContext db, RollupCatalog catalog, T
 
         var before = Copy(rollup);
         rollup.DataKey = Guid.NewGuid();
+        rollup.BuildError = null;
         rollup.UpdatedAt = time.GetUtcNow();
         return await SaveAsync(rollup, before, cancellationToken);
     }
@@ -249,6 +251,7 @@ public sealed class RollupService(MetadataDbContext db, RollupCatalog catalog, T
         Interval = rollup.Interval,
         RetainDays = rollup.RetainDays,
         DataKey = rollup.DataKey,
+        BuildError = rollup.BuildError,
         CreatedAt = rollup.CreatedAt,
         UpdatedAt = rollup.UpdatedAt,
     };

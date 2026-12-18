@@ -42,7 +42,7 @@ const broken: Rollup = {
   error: 'A rollup can’t group by a computed field.',
 }
 
-type Handler = (body: unknown) => Response
+type Handler = (body: unknown) => Response | Promise<Response>
 
 function stub({ rollups = [requests, bytes, broken], auth = signedIn, routes = {} }: { rollups?: Rollup[]; auth?: () => Response; routes?: Record<string, Handler> } = {}) {
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
@@ -210,6 +210,46 @@ describe('Rollups', () => {
 
     expect(sent(fetchMock, 'POST', '/api/rollups/1/rebuild')).toEqual([])
     expect(sent(fetchMock, 'DELETE', '/api/rollups/1')).toEqual([])
+  })
+
+  it('says when a rollup is failing and why; it can still be rebuilt', async () => {
+    const failing: Rollup = { ...bytes, status: 'failing', error: 'Couldn’t read the segment 2026/06/01.parquet.' }
+    stub({ rollups: [failing], auth: () => signedInAs('Editor') })
+
+    renderApp('/settings/rollups')
+
+    const table = await screen.findByRole('table', { name: 'Rollups' })
+    const row = within(table).getAllByRole('row')[1]
+    expect(row).toHaveTextContent(`FailingBuilt to ${new Date(bytes.builtTo!).toLocaleString()}`)
+    expect(within(row).getByRole('alert')).toHaveTextContent('Building it failed (tried again shortly): Couldn’t read the segment 2026/06/01.parquet.')
+    expect(within(row).getByRole('button', { name: 'Rebuild Bytes' })).toBeEnabled()
+  })
+
+  it('a save that settles after its form was closed leaves the form shown alone, and says if it failed', async () => {
+    const settle: Record<string, (response: Response) => void> = {}
+    const pending = (route: string) => () => new Promise<Response>((resolve) => (settle[route] = resolve))
+    const fetchMock = stub({ routes: { 'PUT /api/rollups/2': pending('bytes'), 'PUT /api/rollups/1': pending('requests') } })
+    const lists = () => fetchMock.mock.calls.filter(([input, init]) => String(input) === '/api/rollups' && (init?.method ?? 'GET') === 'GET').length
+    const actor = userEvent.setup()
+
+    renderApp('/settings/rollups')
+    await actor.click(await screen.findByRole('button', { name: 'Edit Bytes' }))
+    await actor.click(within(screen.getByRole('form', { name: 'Edit Bytes' })).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(settle.bytes).toBeDefined())
+    await actor.click(within(screen.getByRole('form', { name: 'Edit Bytes' })).getByRole('button', { name: 'Cancel' }))
+    await actor.click(screen.getByRole('button', { name: 'Edit Requests' }))
+    const listed = lists()
+    settle.bytes(Response.json(bytes))
+    // Saved (the list is read again), and the form opened since stays open.
+    await waitFor(() => expect(lists()).toBeGreaterThan(listed))
+    expect(screen.getByRole('form', { name: 'Edit Requests' })).toBeInTheDocument()
+
+    await actor.click(within(screen.getByRole('form', { name: 'Edit Requests' })).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(settle.requests).toBeDefined())
+    await actor.click(within(screen.getByRole('form', { name: 'Edit Requests' })).getByRole('button', { name: 'Cancel' }))
+    settle.requests(Response.json({ title: 'Couldn’t reach the database.' }, { status: 500 }))
+    expect(await screen.findByText('Couldn’t save the rollup Requests: Couldn’t reach the database.')).toHaveAttribute('role', 'alert')
+    expect(screen.queryByRole('form')).not.toBeInTheDocument()
   })
 
   it('says when there are none', async () => {

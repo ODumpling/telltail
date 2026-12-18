@@ -125,6 +125,7 @@ public sealed partial class RollupRunner(
         var progress = await store.ListRollupsAsync(cancellationToken);
         int written = 0, started = 0, deleted = 0;
         string? error = null;
+        var failures = new Dictionary<Guid, string>();
         var target = RollupPlanner.AlignDown(now - options.Value.Lag, TimeSpan.FromMinutes(1));
         foreach (var entry in definitions)
         {
@@ -143,27 +144,52 @@ public sealed partial class RollupRunner(
             {
                 // The others still move.
                 LogBuildFailed(ex, entry.Definition.Name);
-                error ??= $"{entry.Definition.Name}: {ex.Message}";
+                failures[entry.Definition.DataKey] = ex.Message;
             }
         }
 
-        // As built now (a write that failed part-way still moved the watermark past what it wrote).
-        progress = await store.ListRollupsAsync(cancellationToken);
-        var late = await RebuildLateAsync(definitions, progress, retention, now, cancellationToken);
-        written += late.Written;
+        // Each step on its own: one failing doesn't hold up the next.
+        var late = (Written: 0, Hours: 0);
+        try
+        {
+            // As built now (a write that failed part-way still moved the watermark past what it wrote).
+            progress = await store.ListRollupsAsync(cancellationToken);
+            late = await RebuildLateAsync(definitions, progress, retention, now, failures, cancellationToken);
+            written += late.Written;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The hours' notes are kept: the next pass tries them again.
+            LogLateFailed(ex);
+            error = $"Late events: {ex.Message}";
+        }
 
         // Buckets of data keys no definition has, once every node has read the definitions since.
         var keys = definitions.Select(d => d.Definition.DataKey).ToHashSet();
-        foreach (var orphan in progress.Keys.Where(k => !keys.Contains(k)))
+        try
         {
-            var seen = _orphans.TryGetValue(orphan, out var at) ? at : _orphans[orphan] = now;
-            if (now - seen >= OrphanGrace)
+            foreach (var orphan in progress.Keys.Where(k => !keys.Contains(k)))
             {
-                await store.DeleteRollupAsync(orphan, cancellationToken);
-                _orphans.Remove(orphan);
-                deleted++;
-                LogDeleted(orphan);
+                var seen = _orphans.TryGetValue(orphan, out var at) ? at : _orphans[orphan] = now;
+                if (now - seen >= OrphanGrace)
+                {
+                    await store.DeleteRollupAsync(orphan, cancellationToken);
+                    _orphans.Remove(orphan);
+                    deleted++;
+                    LogDeleted(orphan);
+                }
             }
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogFailed(ex);
+            error ??= $"Deleting unused buckets: {ex.Message}";
+        }
+
+        await RecordErrorsAsync(definitions, failures, cancellationToken);
+        if (definitions.FirstOrDefault(d => failures.ContainsKey(d.Definition.DataKey)) is { } failed)
+        {
+            error = $"{failed.Definition.Name}: {failures[failed.Definition.DataKey]}" + (error is null ? "" : $"; {error}");
         }
 
         foreach (var gone in _orphans.Keys.Where(k => !progress.ContainsKey(k) || keys.Contains(k)).ToList())
@@ -237,10 +263,12 @@ public sealed partial class RollupRunner(
     }
 
     // Builds again, in each rollup that has built past them, the first hours late events were noted in (within the raw
-    // retention that may apply to its events), then deletes the notes of those hours taken.
+    // retention that may apply to its events), then deletes the notes of those hours taken. A rollup whose writes fail
+    // has its watermark moved back to the range that failed (noted in failures): its forward build makes those buckets
+    // again, so no hour's notes wait on one rollup.
     private async Task<(int Written, int Hours)> RebuildLateAsync(
         List<RollupEntry> definitions, IReadOnlyDictionary<Guid, RollupProgress> progress, RetentionSettings retention, DateTimeOffset now,
-        CancellationToken cancellationToken)
+        Dictionary<Guid, string> failures, CancellationToken cancellationToken)
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
@@ -302,20 +330,62 @@ public sealed partial class RollupRunner(
 
             // A day of buckets a write at most, as the forward build.
             var chunk = shape.Interval * Math.Max(1, (long)(TimeSpan.FromDays(1) / shape.Interval));
-            foreach (var (from, to) in ranges)
+            var writing = DateTimeOffset.MinValue;
+            try
             {
-                for (var at = from; at < to; at += chunk)
+                foreach (var (from, to) in ranges)
                 {
-                    var until = to - at > chunk ? at + chunk : to;
-                    await store.WriteRollupAsync(new RollupWrite(entry.Definition.DataKey, shape, at, until, Advance: false), cancellationToken);
-                    written++;
+                    for (var at = from; at < to; at += chunk)
+                    {
+                        writing = at;
+                        var until = to - at > chunk ? at + chunk : to;
+                        await store.WriteRollupAsync(new RollupWrite(entry.Definition.DataKey, shape, at, until, Advance: false), cancellationToken);
+                        written++;
+                    }
                 }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Its buckets from there read as not built (the events instead) until built forward again. If this
+                // fails too, the late step fails, and every note is kept.
+                LogBuildFailed(ex, entry.Definition.Name);
+                failures.TryAdd(entry.Definition.DataKey, ex.Message);
+                await store.RewindRollupAsync(entry.Definition.DataKey, writing, cancellationToken);
+                LogRewound(entry.Definition.Name, writing);
             }
         }
 
         await db.RollupLateHours.Where(h => ids.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
         LogLate(hours.Count, written);
         return (written, hours.Count);
+    }
+
+    // Each rollup's build error as of this pass (null: none) onto its definition, when it changed, and only while the
+    // definition still has that data key (an edit meanwhile starts it over, without one).
+    private async Task RecordErrorsAsync(List<RollupEntry> definitions, Dictionary<Guid, string> failures, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            foreach (var entry in definitions.Where(e => e.Shape is not null))
+            {
+                var (id, key) = (entry.Definition.Id, entry.Definition.DataKey);
+                var error = failures.TryGetValue(key, out var message)
+                    ? message.Length > RollupDefinition.MaxBuildErrorLength ? message[..RollupDefinition.MaxBuildErrorLength] : message
+                    : null;
+                if (entry.Definition.BuildError != error)
+                {
+                    await db.Rollups.Where(r => r.Id == id && r.DataKey == key)
+                        .ExecuteUpdateAsync(s => s.SetProperty(r => r.BuildError, error), cancellationToken);
+                }
+            }
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Shown again by the next pass.
+            LogFailed(ex);
+        }
     }
 
     /// <summary>
@@ -363,6 +433,12 @@ public sealed partial class RollupRunner(
 
     [LoggerMessage(LogLevel.Error, "Building rollup {Rollup} failed; the next pass tries again")]
     private partial void LogBuildFailed(Exception exception, string rollup);
+
+    [LoggerMessage(LogLevel.Error, "Building late events into rollups failed; the next pass tries again")]
+    private partial void LogLateFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Warning, "Rollup {Rollup} is built again from {From}: building its late events failed")]
+    private partial void LogRewound(string rollup, DateTimeOffset from);
 }
 
 /// <summary>

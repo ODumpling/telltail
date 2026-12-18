@@ -39,6 +39,12 @@ public interface IRollupStore
     /// <summary>Moves a rollup's watermark from <paramref name="from"/> to <paramref name="to"/> without writing rows: no event lies between.</summary>
     Task AdvanceRollupAsync(Guid key, DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Moves a rollup's watermark back to <paramref name="to"/> when past it (else nothing): the buckets from there read
+    /// as not built, and are built again by writes that advance it (each replacing its range's rows).
+    /// </summary>
+    Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default);
+
     /// <summary>Deletes a rollup's rows and watermark.</summary>
     Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default);
 

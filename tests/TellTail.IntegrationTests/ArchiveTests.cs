@@ -2,9 +2,11 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Rollups;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Query;
+using TellTail.Query.Rollups;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
@@ -660,6 +662,55 @@ public sealed class ArchiveStoreTests : IDisposable
         var policy = new RetentionPolicy(TimeSpan.FromDays(90), null) { EventRules = [new RetentionRule(TqlParser.Parse("@Service = 'a'"), TimeSpan.FromDays(10))] };
         Assert.Equal(1, (await store.ApplyRetentionAsync(policy, Now, Ct)).SegmentsDeleted);
         Assert.Equal([segments[1].Id], (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
+    }
+
+    [Fact]
+    public async Task A_rollup_builds_over_more_archived_data_than_a_query_may_read_a_cache_full_at_a_time()
+    {
+        var day = new DateTimeOffset(Now.AddDays(-30).UtcDateTime.Date, TimeSpan.Zero);
+        AggregateResult expected;
+        var query = TqlParser.ParseAggregate("select count(*) group by @Service order by @Service");
+        using (var archiving = Open())
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                await Seal(archiving, day.AddHours(i + 1), i % 2 == 0 ? "alpha" : "beta", $"hour {i}");
+            }
+
+            Assert.Equal(4, (await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+            expected = await archiving.AggregateAsync(new EventAggregation { Query = query, Limit = 10 }, Ct);
+        }
+
+        // A cache of one byte and a query limit of one: the day is written a bucket at a time, past the query limit.
+        using var store = Open(cacheBytes: 1, maxQueryBytes: 1);
+        var cache = Path.Combine(_dataPath, "archive-cache");
+        var mostOnDisk = 0;
+        _archive.BeforeDownload = (_, _) =>
+        {
+            mostOnDisk = Math.Max(mostOnDisk, CachedFiles(cache));
+            return Task.CompletedTask;
+        };
+        var downloads = _archive.Downloads;
+        var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
+        var key = Guid.NewGuid();
+        await store.StartRollupAsync(key, shape.Signature, day, Ct);
+
+        await store.WriteRollupAsync(new RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
+
+        Assert.Equal(day.AddDays(1), (await store.ListRollupsAsync(Ct))[key].Watermark);
+        Assert.Equal(downloads + 4, _archive.Downloads);
+        Assert.True(mostOnDisk <= 1, $"{mostOnDisk} archived segments were on disk at once.");
+        var result = await store.AggregateRollupAsync(
+            new RollupAggregation
+            {
+                Key = key,
+                Match = RollupMatcher.Match(query, shape)!,
+                Events = new EventAggregation { Query = query, From = day, To = day.AddDays(1), Limit = 10 },
+                RowsFrom = day,
+                RowsTo = day.AddDays(1),
+            },
+            Ct);
+        Assert.Equal(expected.Rows, result.Rows);
     }
 
     [Fact]

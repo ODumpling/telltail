@@ -94,7 +94,27 @@ public sealed partial class DuckDbEventStore : IRollupStore
     public async Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(write);
-        using var lease = EnterQuery();
+        if (await WriteRollupPartAsync(write, cancellationToken))
+        {
+            return;
+        }
+
+        // More archived data than the cache holds: written in halves (whole buckets), each downloading only its own
+        // segments. Advancing, the first half moves the watermark to where the second starts.
+        var buckets = (write.To - write.From).Ticks / write.Shape.Interval.Ticks;
+        var middle = write.From + (write.Shape.Interval * (buckets / 2));
+        await WriteRollupAsync(write with { To = middle }, cancellationToken);
+        await WriteRollupAsync(write with { From = middle }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes <paramref name="write"/> in one transaction, unless it spans more than a bucket and its archived segments
+    /// are more than the archive cache holds (false, nothing written). Downloads are bounded that way, not by
+    /// <c>MaxQueryBytes</c> (a maintenance lease, as retention's): a bucket bigger than the limit still builds.
+    /// </summary>
+    private async Task<bool> WriteRollupPartAsync(RollupWrite write, CancellationToken cancellationToken)
+    {
+        using var lease = EnterMaintenance();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
@@ -102,6 +122,12 @@ public sealed partial class DuckDbEventStore : IRollupStore
         if (await BloomCheckAsync(connection, write.Shape.Where, cancellationToken) is { } mayMatch)
         {
             segments = [.. segments.Where(s => mayMatch(s.Path))];
+        }
+
+        var archivedBytes = segments.Sum(s => _archived.GetValueOrDefault(s.Path)?.Bytes ?? 0);
+        if (archivedBytes > (_archiveCache?.Capacity ?? long.MaxValue) && write.To - write.From > write.Shape.Interval)
+        {
+            return false;
         }
 
         segments = await FetchAsync(segments, cancellationToken);
@@ -151,6 +177,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
         }
 
         await transaction.CommitAsync(cancellationToken);
+        return true;
     }
 
     public async Task AdvanceRollupAsync(Guid key, DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken = default)
@@ -164,6 +191,13 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
         await RollupCommandAsync(connection, "UPDATE rollup_state SET watermark = $to WHERE key = $key", cancellationToken, ("key", key), ("to", to));
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    public async Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await RollupCommandAsync(
+            connection, "UPDATE rollup_state SET watermark = $to WHERE key = $key AND watermark > $to", cancellationToken, ("key", key), ("to", to));
     }
 
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)

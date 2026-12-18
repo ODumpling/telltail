@@ -230,7 +230,7 @@ Counts, sums, minimums and maximums of a `select` query kept per time bucket, wh
 | `POST` | `/api/rollups/{id}/rebuild` | Editor | Build the buckets again from the events (after events were imported with the `migrate events` command, which bypasses ingest) |
 | `DELETE` | `/api/rollups/{id}` | Editor | Delete; queries read the events at once, and the leader deletes its buckets a few minutes later |
 
-Rollups are returned as `{ id, name, description, query, interval, retainDays, status, builtTo, error, createdAt, updatedAt }`: `status` is `pending` (not started yet), `building` (catching up with the events), `ready` (up to the newest closed buckets) or `error` (its query no longer parses: `error` says why); `builtTo` is the time every bucket before has been built to (null until it starts).
+Rollups are returned as `{ id, name, description, query, interval, retainDays, status, builtTo, error, createdAt, updatedAt }`: `status` is `pending` (not started yet), `building` (catching up with the events), `ready` (up to the newest closed buckets), `failing` (the leader's last pass couldn't build it: `error` says why; each pass tries again) or `error` (its query no longer parses: `error` says why); `builtTo` is the time every bucket before has been built to (null until it starts).
 
 ## Workspaces
 
