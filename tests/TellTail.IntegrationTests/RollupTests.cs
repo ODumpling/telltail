@@ -1212,6 +1212,42 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal(1, counted);
     }
 
+    // What a rollup counted up to the middle of one of its buckets isn't in what it counts further on: it read that bucket's
+    // events then, and reads the bucket now, which may have missed late ones.
+    [Fact]
+    public async Task A_count_that_ends_inside_a_bucket_is_made_again_over_a_longer_range()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        const string Query = "select count(*) group by @Service";
+        await CreateAsync(client, new { name = "widest", query = Query, interval = "2h" });
+        await CreateAsync(client, new { name = "behind", query = Query, interval = "1h" });
+        await CreateAsync(client, new { name = "less", query = Query, interval = "1h", retainDays = 7 });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(cancellationToken: Ct)).Error);
+        using var scope = server.Services.CreateScope();
+        var keys = await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.ToDictionaryAsync(r => r.DataKey, r => r.Name, Ct);
+
+        // At noon, the one behind ends in the middle of a bucket of the widest, within the last day: the two are counted up
+        // to there.
+        var now = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(1), TimeSpan.FromDays(1)).AddHours(12);
+        var (middle, built) = (now.AddHours(-21), now.AddHours(-2));
+        store.Watermarks = key => keys[key] == "behind" ? middle : built;
+        server.Services.GetRequiredService<RollupCatalog>().Invalidate();
+        store.Counting = (read, _) => Task.FromResult<long?>((keys[read.Key], read.Events.To == middle) switch
+        {
+            ("widest", true) => 200,
+            ("widest", false) => 100,
+            ("behind", _) => 50,
+            _ => 105,
+        });
+        await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(
+            new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = now.AddDays(-30), To = now, Now = now }, Ct);
+
+        Assert.Contains(store.Read, r => keys[r.Key] == "widest" && r.Events.To == middle);
+        Assert.Equal("less", keys[Assert.Single(store.Read, r => r.Events.Query.GroupBy.Count > 0).Key]);
+    }
+
     // The widest rollup is quick to count over part of the range and too slow over it all: the one covering less that
     // counted more, and was counted over it all, answers in time.
     [Fact]
@@ -1601,7 +1637,14 @@ public sealed class RollupTests : IAsyncDisposable
 
         public System.Collections.Concurrent.ConcurrentQueue<RollupAggregation> Read { get; } = [];
 
-        public Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default) => inner.ListRollupsAsync(cancellationToken);
+        /// <summary>How far each rollup says it is built; null for how far it is.</summary>
+        public Func<Guid, DateTimeOffset>? Watermarks { get; set; }
+
+        public async Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default)
+        {
+            var rollups = await inner.ListRollupsAsync(cancellationToken);
+            return Watermarks is { } at ? rollups.ToDictionary(r => r.Key, r => r.Value with { Watermark = at(r.Key) }) : rollups;
+        }
 
         public Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default) => inner.FirstEventAsync(after, cancellationToken);
 
@@ -1637,7 +1680,7 @@ public sealed class RollupTests : IAsyncDisposable
             Read.Enqueue(aggregation);
             if (Counting is { } counting && aggregation.Events.Query.GroupBy.Count == 0 && await counting(aggregation, cancellationToken) is { } count)
             {
-                return await inner.AggregateRollupAsync(aggregation, cancellationToken) with { Rows = [[count]] };
+                return new AggregateResult([new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate)], [[(double)count]], false);
             }
 
             if (ReadsStallFor == aggregation.Key && (ReadsStallOver is null || aggregation.RowsTo - aggregation.RowsFrom > ReadsStallOver))

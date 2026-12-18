@@ -190,7 +190,7 @@ public sealed partial class RollupPlanner(
         var count = aggregation with { Query = CountQuery with { Where = aggregation.Query.Where } };
         var whole = ordered.ToLookup(c => (c.From - from ?? TimeSpan.Zero) + (to - c.To) <= MaxBehind);
         var best = ordered[0];
-        var (counting, missed) = (best, false);
+        var (counting, missed, byCount) = (best, false, false);
 
         // What each counted from the start of it all, and up to when.
         var known = new Dictionary<Candidate, (DateTimeOffset End, double Count)>();
@@ -214,7 +214,7 @@ public sealed partial class RollupPlanner(
 
         if (missed)
         {
-            LogChosen(best.Entry.Definition.Name, known.ContainsKey(best) ? "which counted the most events of those that could be" : "which covers the most of the range, as it couldn't be counted over it all");
+            LogChosen(best.Entry.Definition.Name, byCount ? "which counted the most events of those that could be" : "which covers the most of the range");
         }
 
         return best;
@@ -243,7 +243,7 @@ public sealed partial class RollupPlanner(
                     if (await CountAsync(candidate, from, end, part.Token) is { } counted
                         && (most is null || counted > most || (counted == most && ordered.IndexOf(candidate) < ordered.IndexOf(best))))
                     {
-                        (best, most) = (candidate, counted);
+                        (best, most, byCount) = (candidate, counted, true);
                     }
                 }
             }
@@ -271,9 +271,9 @@ public sealed partial class RollupPlanner(
                     continue;
                 }
 
-                // As many were counted for the best already, over it all or a part of that: no need to count again (which
-                // might fail now, or take the time left).
-                if (known.TryGetValue(best, out var counted) && counted.End <= end && all <= counted.Count)
+                // As many were counted for the best already, over it all or a part of that it would count the same in it: no
+                // need to count again (which might fail now, or take the time left).
+                if (known.TryGetValue(best, out var counted) && Holds(best, counted.End, end) && all <= counted.Count)
                 {
                     continue;
                 }
@@ -281,13 +281,18 @@ public sealed partial class RollupPlanner(
                 // The best so far can't be counted over it all (a failed read over part of it isn't enough), or not in the
                 // time left: this one answers.
                 var before = best;
-                best = candidate;
+                (best, byCount) = (candidate, true);
                 if (await CountAsync(before, from, end) is { } most && all <= most)
                 {
                     best = before;
                 }
             }
         }
+
+        // Whether what a rollup counted up to counted is also in what it counts up to end: not where the first ends inside one
+        // of its buckets, whose events it then reads and may hold fewer of (or more) than the bucket.
+        static bool Holds(Candidate candidate, DateTimeOffset counted, DateTimeOffset end) =>
+            counted == end || (counted < end && (counted >= candidate.To || AlignDown(counted, candidate.Interval) == counted));
 
         // Where rollups all reach into the last day, counting stops where each does: from there on, the events are all
         // there for any. Not if that leaves part of a longer interval's bucket from before then to the events.
@@ -327,6 +332,7 @@ public sealed partial class RollupPlanner(
             catch (QueryTooLargeException)
             {
                 // As it would be each time: not worth a warning.
+                missed = true;
                 return null;
             }
             catch (Exception) when (token.IsCancellationRequested && !budget.IsCancellationRequested)
@@ -425,7 +431,7 @@ public sealed partial class RollupPlanner(
     [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup}, to choose one for a query, took too long")]
     private partial void LogTooSlow(string rollup);
 
-    [LoggerMessage(LogLevel.Warning, "The query reads rollup {Chosen}, {Why}; another may hold more")]
+    [LoggerMessage(LogLevel.Information, "The query reads rollup {Chosen}, {Why}; another may hold more")]
     private partial void LogChosen(string chosen, string why);
 
     [LoggerMessage(LogLevel.Warning, "Reading rollup {Rollup} failed; the query reads the events instead")]
