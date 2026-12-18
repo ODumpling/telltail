@@ -23,6 +23,8 @@ public sealed class ClickHouseSpillMemoryTests(ClickHouseBackend fixture) : Clic
     protected override bool MetricWindowsFromTheSeriesStartCostFarMore => true;
 
     protected override bool UsageByEventTypeStaysFlat => false;
+
+    protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (false, true);
 }
 
 /// <summary>The same on a current ClickHouse release (see <see cref="CurrentClickHouseBackend"/>; #320).</summary>
@@ -33,6 +35,8 @@ public sealed class CurrentClickHouseSpillMemoryTests(CurrentClickHouseBackend f
     protected override bool MetricWindowsFromTheSeriesStartCostFarMore => false;
 
     protected override bool UsageByEventTypeStaysFlat => true;
+
+    protected override (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling => (true, false);
 }
 
 /// <summary>The memory tests, on the ClickHouse of <typeparamref name="TBackend"/>.</summary>
@@ -76,39 +80,64 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// </summary>
     protected abstract bool UsageByEventTypeStaysFlat { get; }
 
+    /// <summary>
+    /// What the store reads from this release at open (#321): whether its LIMIT BY streams over sorted input (26.8 on),
+    /// so trace search keeps LIMIT 1 BY for its first copies, and whether its aggregations spill by the query's memory
+    /// (before 26.9), so the heavy reads have them spill by their keys.
+    /// </summary>
+    protected abstract (bool LimitByInOrder, bool SpillAggregationsByKeys) ServerSpilling { get; }
+
     [Fact]
-    public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_default_blocks()
+    public async Task A_trace_search_that_spills_peaks_below_the_same_search_without_spilling_and_below_its_shape_before_321()
     {
-        // 120,000 traces of ten spans: 1.2 million candidate spans for the first-copy step. Its sort spills, but the step
-        // still holds a key per span (LIMIT BY) and the search the candidate trace ids, so the peak grows with the spans
-        // (#321). Merging its spilled files back in the default 16 MiB blocks, the search peaked above the same search
-        // without spilling (464 against 369, 453 against 426, 444 against 361 MiB, #317); in 1 MiB blocks, 55 to 66 % of
-        // the default blocks' peak (runs vary by tens of MiB). 4 MiB blocks are reported, not asserted.
+        // 120,000 traces of ten spans: 1.2 million candidate spans for the first-copy step, whose sort spills. Before #321
+        // the step was LIMIT 1 BY, which on servers before 26.8 holds a key per span until the query ends, and the
+        // aggregation by trace after it, fed by the spilled sort's merge once the query was over its limit, wrote a file
+        // per block (about 260) and held part of each merging them back: the search peaked at 295 MiB in 2.4 s on 25.8 (4
+        // cores), against 185 MiB in 2.0 s now. The key batches end once the query has grown to twice its limit, which
+        // this one passes at 32 MiB; kept throughout, 121 MiB in 0.48 s (353 against 219 MiB, 2.8 s against 0.52, on 16
+        // cores). At the default 512 MiB over 10 million spans, where they hold: 1.8 GiB in 20 s before, 720 to 830 MiB
+        // in 3 to 3.8 s now (830 MiB in 12.5 s with the window alone). Where LIMIT BY streams
+        // over the sorted spans (26.8 on), the step stays it, and the window is reported. In the server's default 16 MiB
+        // blocks, a spilled sort's merge holds each file whole (each smaller than a block): 1 MiB blocks peaked at 31 to 60 %
+        // of that (#317).
         var (store, connectionString) = await OpenAsync();
         using var _ = store;
+        Assert.Equal(ServerSpilling, (store.LimitByInOrder, store.SpillAggregationsByKeys));
+        // The server's memory limit, from system.server_settings (the default user may read it); the profile sets no cap.
+        Assert.True(store.ServerMemoryLimit > 0 && store.QueryMemoryLimit == 0, store.ServerSpilling);
         await SeedAsync(store, Enumerable.Range(1, 120_000).SelectMany(i =>
         {
             var trace = i.ToString("x32", CultureInfo.InvariantCulture);
             return Enumerable.Range(1, 10).Select(s => Span(trace, s, T0.AddMilliseconds(i), parent: s == 1 ? null : s - 1, $"step {s}"));
         }));
         var search = new TraceSearch { Limit = 101 };
+        Task<IReadOnlyList<TraceSummary>> Search() => store.ListTracesAsync(search, Ct);
 
         store.TraceSpillBytes = NoSpillBytes;
-        var free = await RunAsync(connectionString, NoSpillBytes, () => store.ListTracesAsync(search, Ct));
+        var free = await RunAsync(connectionString, NoSpillBytes, Search);
         Assert.Equal(0, free.Spill.SortParts + free.Spill.AggregationParts);
         store.TraceSpillBytes = SpillBytes;
+        var spill = await RunAsync(connectionString, SpillBytes, Search);
         store.SpilledSortBlockBytes = 16L * 1024 * 1024;
-        var defaultBlocks = await RunAsync(connectionString, SpillBytes, () => store.ListTracesAsync(search, Ct));
-        store.SpilledSortBlockBytes = 4L * 1024 * 1024;
-        var middleBlocks = await RunAsync(connectionString, SpillBytes, () => store.ListTracesAsync(search, Ct));
-        store.SpilledSortBlockBytes = 1024 * 1024;
-        var spill = await RunAsync(connectionString, SpillBytes, () => store.ListTracesAsync(search, Ct));
+        var defaultBlocks = await RunAsync(connectionString, SpillBytes, Search);
+        store.SpilledSortBlockBytes = ClickHouseOptions.DefaultSpilledSortBlockBytes;
+        store.LimitByInOrder = !ServerSpilling.LimitByInOrder;
+        var otherShape = await RunAsync(connectionString, SpillBytes, Search);
+        (store.LimitByInOrder, store.SpillAggregationsByKeys) = (true, false);
+        var before = await RunAsync(connectionString, SpillBytes, Search);
 
+        AssertSpilled("trace search", free, spill);
         AssertSpilled("trace search, 16 MiB blocks", free, defaultBlocks);
-        AssertSpilled("trace search, 4 MiB blocks", free, middleBlocks);
-        AssertSpilled("trace search, 1 MiB blocks", free, spill);
+        AssertSpilled($"trace search, {(ServerSpilling.LimitByInOrder ? "the window" : "LIMIT 1 BY")} in place of the server's first copies", free, otherShape);
+        AssertSpilled("trace search as before #321 (LIMIT 1 BY, aggregations spilling by the query's memory)", free, before);
+        ClickHouseQueryLog.Note("ClickHouse trace search, peak against before #321", Ratio(spill.Spill.MemoryBytes, before.Spill.MemoryBytes));
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes && spill.Spill.MemoryBytes < defaultBlocks.Spill.MemoryBytes * 4 / 5,
             $"without spilling: {free.Spill}; 16 MiB blocks: {defaultBlocks.Spill}; 1 MiB blocks: {spill.Spill}");
+        if (!ServerSpilling.LimitByInOrder)
+        {
+            Assert.True(spill.Spill.MemoryBytes < before.Spill.MemoryBytes * 3 / 4, $"before #321: {before.Spill}; now: {spill.Spill}");
+        }
     }
 
     [Fact]
@@ -144,9 +173,119 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
 
         store.SpilledSortBlockBytes = 1024 * 1024;
         var spill = await RunAsync(connectionString, SpillBytes, () => store.GetOperationsAsync(query, Ct));
+        // Aggregations spilling by the query's memory, on a release whose aggregations don't measure their own (before
+        // #321), or in key batches on one that does (which the store doesn't send there: on 26.11 they peaked higher, 394
+        // against 303 MiB on 4 cores).
+        store.SpillAggregationsByKeys = !ServerSpilling.SpillAggregationsByKeys;
+        var otherAggregations = await RunAsync(connectionString, SpillBytes, () => store.GetOperationsAsync(query, Ct));
+        store.SpillAggregationsByKeys = ServerSpilling.SpillAggregationsByKeys;
 
         AssertSpilled("service operations, 1 MiB blocks", free, spill);
+        AssertSpilled($"service operations, aggregations spilling by {(ServerSpilling.SpillAggregationsByKeys ? "the query's memory (before #321)" : "their keys")}", free, otherAggregations);
         Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes / 3, $"without spilling: {free.Spill}; with: {spill.Spill}");
+        if (ServerSpilling.SpillAggregationsByKeys)
+        {
+            // Where the store sends key batches: throughout (the query's growth stays under the byte threshold of a
+            // limit 64 times its own; at twice it, as the store sends, merging the deduplication's spilled files alone
+            // passes it here, and the batches end), against spilling by the query's memory. On 25.8 the second wrote 322
+            // aggregation files against 61 and peaked at 402 MiB against 304, in 2.9 s against 1.5 (4 cores; 348 files
+            // against 81, at about the same peak and time, on 16); at twice the limit, 311 files and 404 MiB in 2.3 s. So
+            // the files are asserted, the peak and time reported.
+            store.AggregationSpillGrowth = 64;
+            var batches = await RunAsync(connectionString, SpillBytes, () => store.GetOperationsAsync(query, Ct));
+            AssertSpilled("service operations, key batches throughout", free, batches);
+            Assert.True(batches.Spill.AggregationParts < otherAggregations.Spill.AggregationParts / 2, $"before #321: {otherAggregations.Spill}; key batches: {batches.Spill}");
+        }
+    }
+
+    [Fact]
+    public async Task A_service_map_that_spills_peaks_below_the_same_map_without_spilling_and_in_default_blocks()
+    {
+        // The trace search's 1.2 million spans: the map's first copies (an aggregation by span) and the window over each
+        // span's children spill. Spilling at 32 MiB on 4 cores (#321), the map peaked at 1,153 MiB on 25.8 and 1,225 on
+        // 26.11 when its window's sort was merged back in the default 16 MiB blocks, above the same map without spilling on
+        // 26.11 (1,674 and 850 MiB without), and at 346 to 353 and 488 to 564 MiB in 1 MiB blocks, in about the same time.
+        // On 25.8, its aggregations spilling by the query's memory wrote 1,028 files and peaked at 663 MiB in 6.1 s,
+        // against 76 files, 353 MiB and 2.1 s in key batches throughout (on 16 cores, 1,106 files against 95, 1,225
+        // against 1,171 MiB, 5.7 s against 1.6): the files are asserted, the peak and time reported. The batches as the
+        // store sends them end once the query has grown to twice its limit, which merging the spilled sort's files alone
+        // passes here (994 files, 668 MiB, 5.9 s); a limit 64 times this one keeps them throughout.
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        await SeedAsync(store, Enumerable.Range(1, 120_000).SelectMany(i =>
+        {
+            var trace = i.ToString("x32", CultureInfo.InvariantCulture);
+            return Enumerable.Range(1, 10).Select(s => Span(trace, s, T0.AddMilliseconds(i), parent: s == 1 ? null : s - 1, $"step {s}"));
+        }));
+        var query = new ServiceMapQuery { From = T0, To = T0.AddHours(1) };
+        Task<ServiceMap> Map() => store.GetServiceMapAsync(query, Ct);
+
+        store.ServiceMapSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, Map);
+        Assert.Equal(0, free.Spill.SortParts + free.Spill.AggregationParts);
+        store.ServiceMapSpillBytes = SpillBytes;
+        var spill = await RunAsync(connectionString, SpillBytes, Map);
+        store.SpilledSortBlockBytes = 0;
+        var defaultBlocks = await RunAsync(connectionString, SpillBytes, Map);
+        store.SpilledSortBlockBytes = ClickHouseOptions.DefaultSpilledSortBlockBytes;
+        store.SpillAggregationsByKeys = !ServerSpilling.SpillAggregationsByKeys;
+        var otherAggregations = await RunAsync(connectionString, SpillBytes, Map);
+        store.SpillAggregationsByKeys = ServerSpilling.SpillAggregationsByKeys;
+
+        AssertSpilled("service map", free, spill);
+        AssertSpilled("service map, default blocks (before #321)", free, defaultBlocks);
+        AssertSpilled($"service map, aggregations spilling by {(ServerSpilling.SpillAggregationsByKeys ? "the query's memory (before #321)" : "their keys")}", free, otherAggregations);
+        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes && spill.Spill.MemoryBytes < defaultBlocks.Spill.MemoryBytes * 3 / 4,
+            $"without spilling: {free.Spill}; default blocks: {defaultBlocks.Spill}; 1 MiB blocks: {spill.Spill}");
+        if (ServerSpilling.SpillAggregationsByKeys)
+        {
+            // Where the store sends key batches: throughout, with a limit 64 times this one.
+            store.AggregationSpillGrowth = 64;
+            var batches = await RunAsync(connectionString, SpillBytes, Map);
+            AssertSpilled("service map, key batches throughout", free, batches);
+            Assert.True(batches.Spill.AggregationParts < otherAggregations.Spill.AggregationParts / 2, $"before #321: {otherAggregations.Spill}; key batches: {batches.Spill}");
+        }
+    }
+
+    [Fact]
+    public async Task A_trace_search_of_a_few_thousand_traces_with_long_root_names_still_spills_its_aggregation()
+    {
+        // 6,000 traces of one span whose name is 32 KiB long (192 MiB of names): fewer traces than the aggregation's key
+        // batches (10,000), so on a release whose aggregations don't measure their own size it spills by the byte
+        // threshold alone, at twice the limit of the query's growth. Council r1 (#321) found the batches as first written,
+        // with that threshold at 0, never let such an aggregation become two-level, so it never spilled and held every root
+        // name; so would a few operations' quantile states over millions of requests. At 32 MiB on 25.8 (4 cores): 232 MiB
+        // in 44 aggregation files, against 500 MiB in none at 0, and 200 MiB before #321 (723 MiB without spilling).
+        var name = new string('n', 32 * 1024);
+        var (store, connectionString) = await OpenAsync();
+        using var _ = store;
+        await SeedAsync(store, Enumerable.Range(1, 6_000).Select(i =>
+            Span(i.ToString("x32", CultureInfo.InvariantCulture), 1, T0.AddMilliseconds(i), parent: null, $"{i:D5} {name}")));
+        var search = new TraceSearch { Limit = 101 };
+        Task<IReadOnlyList<TraceSummary>> Search() => store.ListTracesAsync(search, Ct);
+
+        store.TraceSpillBytes = NoSpillBytes;
+        var free = await RunAsync(connectionString, NoSpillBytes, Search);
+        store.TraceSpillBytes = SpillBytes;
+        var spill = await RunAsync(connectionString, SpillBytes, Search);
+        (store.LimitByInOrder, store.SpillAggregationsByKeys) = (true, false);
+        var before = await RunAsync(connectionString, SpillBytes, Search);
+        (store.LimitByInOrder, store.SpillAggregationsByKeys) = ServerSpilling;
+
+        AssertSpilled("trace search, long root names", free, spill);
+        AssertSpilled("trace search, long root names, as before #321", free, before);
+        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes, $"without spilling: {free.Spill}; with: {spill.Spill}");
+        if (ServerSpilling.SpillAggregationsByKeys)
+        {
+            // Where the store sends key batches (from 26.9 it sends neither shape change, so nothing differs). No memory
+            // cap known, or a threshold of 0 would leave no room above the limit and send no batches.
+            (store.AggregationSpillGrowth, store.QueryMemoryLimit, store.ServerMemoryLimit) = (0, 0, 0);
+            var keysAlone = await RunAsync(connectionString, SpillBytes, Search);
+            AssertSpilled("trace search, long root names, key batches alone (council r1)", free, keysAlone);
+            Assert.Equal(0, keysAlone.Spill.AggregationParts);
+            Assert.True(spill.Spill.AggregationParts > 0 && spill.Spill.MemoryBytes < keysAlone.Spill.MemoryBytes * 3 / 4,
+                $"key batches alone: {keysAlone.Spill}; with the byte threshold: {spill.Spill}");
+        }
     }
 
     [Fact]

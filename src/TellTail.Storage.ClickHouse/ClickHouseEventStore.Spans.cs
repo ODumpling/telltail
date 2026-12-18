@@ -26,9 +26,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// Past this many bytes, a trace search's sort (every span of its candidate traces, to keep each span's first copy)
     /// and its aggregation by trace, and the waterfall's sort of a trace's spans, spill to disk rather than hold those
     /// spans in memory (a sort's limit is shared across its streams, and it spills whatever the server's free memory).
-    /// Settable so tests run the spilling paths on a few spans.
+    /// <see cref="ClickHouseOptions.TraceSpillBytes"/>; 0 sends no limit (the server's settings decide). Settable so
+    /// tests run the spilling paths on a few spans.
     /// </summary>
-    internal long TraceSpillBytes { get; set; } = 512L * 1024 * 1024;
+    internal long TraceSpillBytes { get; set; } = ClickHouseOptions.DefaultSpillBytes;
 
     /// <summary>
     /// From this many characters of filter SQL, a trace search's filter is heavy (#210): the query writes it once, for
@@ -138,7 +139,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <summary>
     /// The trace's spans through the trace id bloom filter. A span stored twice (e.g. a client retry after a lost
     /// response) is returned once, the first ingested (<see cref="FirstCopyOrder"/>; copies equal in all of it, by
-    /// <see cref="CopyTieBreak"/>).
+    /// <see cref="CopyTieBreak"/>), with LIMIT 1 BY on every server, unlike trace search (<see cref="FirstCopies"/>): its
+    /// keys are one trace's spans, and on ClickHouse 25.8 the window took a 10-span trace twice as long (8 ms against 4).
     /// </summary>
     public async Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default)
     {
@@ -157,7 +159,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
         // A trace sent without end (a runaway loop) can have millions of spans, each with its attributes: the sort that keeps
         // the first copies spills past TraceSpillBytes, whatever the server's free memory (ReadSpillingSortAsync).
-        var settings = new Dictionary<string, object> { ["max_bytes_before_external_sort"] = TraceSpillBytes };
+        var settings = new Dictionary<string, object>();
+        AddSpillLimits(settings, TraceSpillBytes, groupBy: false);
         return await ReadSpillingSortAsync(sql, parameters, async reader =>
         {
             var spans = new List<Span>();
@@ -187,7 +190,63 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             }
 
             return spans;
-        }, settings, smallSortBlocks: true, cancellationToken);
+        }, settings, smallSortBlocks: true, cancellationToken, sortByBytes: TraceSpillBytes > 0);
+    }
+
+    /// <summary>
+    /// The first copy of each <paramref name="key"/> (each span) of the rows <paramref name="from"/> (a FROM and WHERE
+    /// clause) gives, as <paramref name="select"/> (whose columns are named <paramref name="names"/>): the rows sorted by
+    /// the key, then <paramref name="order"/>, and of each key the first. On a server that keeps LIMIT BY's first rows of
+    /// sorted input as a stream (<see cref="LimitByInOrder"/>), with LIMIT 1 BY, as before; elsewhere, where LIMIT BY keeps
+    /// a hash entry per key it saw until the query ends (about 800 MiB over 10 million spans on ClickHouse 25.8), with a
+    /// window over the sorted rows that compares each with the one before it (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW,
+    /// so it holds a block or two, #321). The window has no partition, so it reads the one sorted stream, as LIMIT BY
+    /// does, and its sort spills as any other. Of copies equal in all of the key and order, either keeps the one it sorts
+    /// first. The window reads the order's columns from the rows: those not in <paramref name="select"/> are
+    /// <paramref name="orderColumns"/>.
+    /// </summary>
+    private string FirstCopies(string select, string names, string from, string key, string order, string? orderColumns = null)
+    {
+        if (LimitByInOrder)
+        {
+            return $"SELECT {select} {from}\nORDER BY {key}, {order} LIMIT 1 BY {key}";
+        }
+
+        // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query. The
+        // first row (copy_row 1) has no row before it, where lagInFrame gives the type's default.
+        return
+            $"""
+            SELECT {names} FROM (
+                SELECT {names}, lagInFrame(tuple({key})) OVER copies AS previous_key, row_number() OVER copies AS copy_row
+                FROM (SELECT {select}{(orderColumns is null ? "" : ", " + orderColumns)} {from})
+                WINDOW copies AS (ORDER BY {key}, {order} ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+            )
+            WHERE copy_row = 1 OR previous_key != tuple({key})
+            """;
+    }
+
+    // The settings of a query that keeps first copies with FirstCopies: without LimitByInOrder, what follows the window runs
+    // on its one stream (a window without a partition gives one), so an aggregation after it holds AggregationSpillKeys
+    // keys once rather than once per thread before it spills, and a sort spilling there gets the whole limit.
+    private void AddFirstCopySettings(Dictionary<string, object> settings)
+    {
+        if (!LimitByInOrder)
+        {
+            settings[AfterWindowThreadsSetting] = 0;
+        }
+    }
+
+    // A query's spill limits at bytes: its sorts' and its aggregations' (groupBy), none at 0 (the server's settings decide).
+    private static void AddSpillLimits(Dictionary<string, object> settings, long bytes, bool groupBy = true)
+    {
+        if (bytes > 0)
+        {
+            settings["max_bytes_before_external_sort"] = bytes;
+            if (groupBy)
+            {
+                settings["max_bytes_before_external_group_by"] = bytes;
+            }
+        }
     }
 
     // Which copy of a span stored more than once counts (the waterfall and the trace list agree, and the list's filter
@@ -210,11 +269,13 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once, as the
     /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range (of copies alike in
     /// all of <see cref="FirstCopyOrder"/>, any one: they summarize the same, but the filter may test another than the
-    /// waterfall shows). That copy is kept by a sort of every span of the candidate traces (every span in range without
-    /// a filter), which, with the aggregation
-    /// by trace, spills to disk past <see cref="TraceSpillBytes"/>. What still grows with the spans: the candidate ids, a
-    /// LIMIT BY key per span and, merging a spilled sort, a block per file (#321). (A GROUP BY with argMin, as the service
-    /// map keeps its copies, measured four to ten times slower, and four times the memory without spilling.) The filter
+    /// waterfall shows). That copy is kept from a sort of every span of the candidate traces (every span in range without
+    /// a filter; <see cref="FirstCopies"/>), which, with the aggregation by trace, spills to disk past
+    /// <see cref="TraceSpillBytes"/>; on a server whose aggregations don't measure their own size, the aggregation spills
+    /// by its keys (<see cref="SpillAggregationsByKeys"/>), on one thread. What still grows with the data: the candidate
+    /// ids (a set of every candidate trace's id) and, merging a spilled sort, a block and a read buffer per file (the
+    /// sorted spans over the limit's share of a thread). (A GROUP BY with argMin, as the service map keeps its copies,
+    /// measured four to ten times slower, and four times the memory without spilling.) The filter
     /// is written twice, for the candidates and for each first copy; a heavy one (<see cref="TraceFilterWeight"/>)
     /// only for each first copy, the candidates being every trace with a span in range, and it waits for the node's
     /// heavy search before it to end (#210). Over a range dense with spans, a heavy filter that finds few traces then
@@ -246,6 +307,18 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
         parameters.AddParameter("limit", search.Limit);
         var order = search.Sort == TraceSort.Duration ? "trace_duration DESC, trace_id" : "trace_start DESC, trace_id DESC";
+        var copies = FirstCopies(
+            "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, "
+                + $"{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match",
+            "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, is_match",
+            $"""
+            FROM spans
+            WHERE trace_id IN (
+                SELECT DISTINCT trace_id FROM spans
+                {(candidates.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidates))}
+            )
+            """,
+            "trace_id, span_id", FirstCopyOrder, orderColumns: "ingested_at");
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         // Candidates: traces with a matching span in range (any copy). Then their spans, each once (first by
         // FirstCopyOrder: the copy the waterfall shows, but of copies tied on it, any one, which summarizes the same but
@@ -264,15 +337,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                    countIf(status = 'Error') AS error_count,
                    max(parent_span_id IS NULL) AS has_root
             FROM (
-                SELECT trace_id, span_id, parent_span_id, name, service, start, duration_ns, status,
-                       {{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")}} AS is_match
-                FROM spans
-                WHERE trace_id IN (
-                    SELECT DISTINCT trace_id FROM spans
-                    {{(candidates.Count == 0 ? "" : "WHERE " + string.Join(" AND ", candidates))}}
-                )
-                ORDER BY trace_id, span_id, {{FirstCopyOrder}}
-                LIMIT 1 BY trace_id, span_id
+                {{copies}}
             )
             GROUP BY trace_id
             HAVING max(is_match)
@@ -282,11 +347,10 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 
         // The first-copy sort spills once one of its streams holds more than its share of TraceSpillBytes, whatever
         // the server's free memory (ReadSpillingSortAsync); the outer ORDER BY keeps only the LIMIT's rows.
-        var settings = new Dictionary<string, object>
-        {
-            ["max_bytes_before_external_group_by"] = TraceSpillBytes,
-            ["max_bytes_before_external_sort"] = TraceSpillBytes,
-        };
+        var settings = new Dictionary<string, object>();
+        AddSpillLimits(settings, TraceSpillBytes);
+        AddFirstCopySettings(settings);
+        AddAggregationSpill(settings, TraceSpillBytes);
         AddTwoLevelAggregation(settings);
         if (heavy)
         {
@@ -313,7 +377,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                 }
 
                 return traces;
-            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent);
+            }, settings, smallSortBlocks: true, cancellationToken, oldAnalyzer: oldAnalyzer, sending: TraceSearchSent, sortByBytes: TraceSpillBytes > 0);
         }
         catch (ClickHouseServerException e) when (heavy && e.ErrorCode == MemoryLimitExceeded)
         {

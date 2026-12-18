@@ -111,6 +111,15 @@ public static partial class EventStorage
         return store;
     }
 
+    [LoggerMessage(LogLevel.Information, "ClickHouse spilling, from the server's settings: {Spilling}")]
+    private static partial void LogServerSpilling(ILogger logger, string spilling);
+
+    [LoggerMessage(LogLevel.Warning, "The ClickHouse server's settings couldn't be read ({Reason}), so heavy queries take the shapes that run on every release until a restart: {Spilling}")]
+    private static partial void LogServerSpillingUnread(ILogger logger, string reason, string spilling);
+
+    [LoggerMessage(LogLevel.Warning, "Spill limits at or above the most memory a ClickHouse query may use, this user's cap or the server's limit ({Spilling}): {Limits}. Their queries reach it before they spill, and fail: set them well below it")]
+    private static partial void LogSpillLimitsPastCap(ILogger logger, string limits, string spilling);
+
     [LoggerMessage(LogLevel.Information, "Converted {Rows} hot profile samples to frame ids (stored before this version as frame names)")]
     private static partial void LogHotProfilesUpgraded(ILogger logger, long rows);
 
@@ -145,7 +154,31 @@ public static partial class EventStorage
             throw new InvalidOperationException($"Storage:Provider is ClickHouse but {ClickHouseOptions.SectionName}:ConnectionString is not set.");
         }
 
-        builder.Services.AddSingleton(_ => ClickHouseEventStore.OpenAsync(options).GetAwaiter().GetResult());
+        if (options.Validate().ToList() is [_, ..] problems)
+        {
+            throw new InvalidOperationException(string.Join(" ", problems));
+        }
+
+        builder.Services.AddSingleton(sp =>
+        {
+            var store = ClickHouseEventStore.OpenAsync(options).GetAwaiter().GetResult();
+            var logger = sp.GetRequiredService<ILogger<ClickHouseEventStore>>();
+            if (store.ServerSpillingUnread is { } unread)
+            {
+                LogServerSpillingUnread(logger, unread, store.ServerSpilling);
+            }
+            else
+            {
+                LogServerSpilling(logger, store.ServerSpilling);
+            }
+
+            if (store.SpillLimitsPastCap is [_, ..] past)
+            {
+                LogSpillLimitsPastCap(logger, string.Join(", ", past.Select(name => $"{ClickHouseOptions.SectionName}:{name}")), store.ServerSpilling);
+            }
+
+            return store;
+        });
         builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
