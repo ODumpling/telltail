@@ -16,9 +16,10 @@ namespace TellTail.IntegrationTests;
 /// <summary>
 /// The sort settings of the queries whose sorts spill at their limit: <see cref="ClickHouseEventStore.SortRatioSetting"/>
 /// in the service map (#296), the trace search and waterfall, and the services list and operations (#317), and
-/// <see cref="ClickHouseEventStore.SortBlockSetting"/> in all but the map; on a server that rejects either: an older one,
-/// or one whose settings profile forbids it; and <see cref="ClickHouseEventStore.SharedSnapshotSetting"/> in the flame
-/// graph (#320). A local listener stands in for ClickHouse.
+/// <see cref="ClickHouseEventStore.SortBlockSetting"/> in all of them (the map from #321); on a server that rejects either:
+/// an older one, or one whose settings profile forbids it; <see cref="ClickHouseEventStore.SharedSnapshotSetting"/> in the
+/// flame graph (#320); and the limits and first-copy and aggregation settings that the options and the server's own
+/// settings choose (#321). A local listener stands in for ClickHouse.
 /// </summary>
 public sealed class ClickHouseSpillSettingsTests
 {
@@ -56,8 +57,101 @@ public sealed class ClickHouseSpillSettingsTests
         }
 
         Assert.Equal(Enumerable.Repeat<string?>("0", Reads.Count), server.Queries);
-        // The small blocks in all but the service map.
-        Assert.Equal([null, SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks], server.Blocks);
+        // The small blocks in every one, the service map too (#321).
+        Assert.Equal(Enumerable.Repeat<string?>(SmallBlocks, Reads.Count), server.Blocks);
+    }
+
+    private const string SortLimit = "max_bytes_before_external_sort";
+
+    private const string GroupByLimit = "max_bytes_before_external_group_by";
+
+    // The value of a setting in each query the server got (null without it).
+    private static string?[] Sent(FakeClickHouse server, string name, int skip = 0) =>
+        [.. server.Settings.Skip(skip).Select(settings => settings.GetValueOrDefault(name))];
+
+    [Fact]
+    public async Task Each_heavy_read_sends_its_options_limits_and_none_at_0()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        (store.ServiceMapSpillBytes, store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.SpilledSortBlockBytes) =
+            (11L << 20, 22L << 20, 33L << 20, 128L << 10);
+
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // The service map, trace search, trace (which aggregates nothing), services and operations.
+        Assert.Equal(["11534336", "23068672", "23068672", "34603008", "34603008"], Sent(server, SortLimit));
+        Assert.Equal(["11534336", "23068672", null, "34603008", "34603008"], Sent(server, GroupByLimit));
+        Assert.Equal(Enumerable.Repeat<string?>("0", Reads.Count), server.Queries);
+        Assert.Equal(Enumerable.Repeat<string?>("131072", Reads.Count), server.Blocks);
+
+        // At 0, no limit of TellTail's, so none of the ratio that makes a sort spill at it: the server's settings decide.
+        // The small blocks still help a sort that spills by the server's.
+        (store.ServiceMapSpillBytes, store.TraceSpillBytes, store.ServicePerformanceSpillBytes) = (0, 0, 0);
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        Assert.All([.. Sent(server, SortLimit, Reads.Count), .. Sent(server, GroupByLimit, Reads.Count)], Assert.Null);
+        Assert.Equal(Enumerable.Repeat<string?>(null, Reads.Count), server.Queries.Skip(Reads.Count));
+        Assert.Equal(Enumerable.Repeat<string?>("131072", Reads.Count), server.Blocks.Skip(Reads.Count));
+
+        // And no block size at 0: the server's (16 MiB by default).
+        store.SpilledSortBlockBytes = 0;
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        Assert.Equal(Enumerable.Repeat<string?>(null, Reads.Count), server.Blocks.Skip(2 * Reads.Count));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Trace_search_takes_first_copies_from_a_window_on_one_stream_unless_the_server_s_limit_by_streams(bool limitByInOrder)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.LimitByInOrder = limitByInOrder;
+
+        await Reads["trace search"](store);
+        await Reads["trace"](store);
+
+        // LIMIT 1 BY holds a key per span until the query ends where it doesn't stream over sorted input (before 26.8):
+        // there, trace search keeps the first copy of each span as the one whose previous row in the sort is another
+        // span's (#321). The waterfall keeps LIMIT 1 BY, over one trace's spans.
+        var (search, trace) = (server.Sql[0], server.Sql[1]);
+        Assert.Equal(limitByInOrder, search.Contains("LIMIT 1 BY", StringComparison.Ordinal));
+        Assert.Equal(!limitByInOrder, search.Contains("lagInFrame", StringComparison.Ordinal));
+        Assert.Contains("LIMIT 1 BY span_id", trace, StringComparison.Ordinal);
+        Assert.DoesNotContain("lagInFrame", trace, StringComparison.Ordinal);
+        Assert.Equal([limitByInOrder ? null : "0", null], Sent(server, "query_plan_enable_multithreading_after_window_functions"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Aggregations_spill_by_their_keys_on_a_server_whose_aggregations_dont_measure_their_own_size(bool byKeys)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.SpillAggregationsByKeys = byKeys;
+
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // The service map, trace search, trace (which aggregates nothing), services and operations.
+        string?[] keys = byKeys ? ["10000", "10000", null, "10000", "10000"] : [null, null, null, null, null];
+        string?[] bytes = byKeys ? ["0", "0", null, "0", "0"] : [null, null, null, null, null];
+        Assert.Equal(keys, Sent(server, "group_by_two_level_threshold"));
+        Assert.Equal(bytes, Sent(server, "group_by_two_level_threshold_bytes"));
     }
 
     private static readonly ProfileFilter Flames = new() { Type = "cpu", Unit = "nanoseconds", From = Query.From, To = Query.To };
@@ -215,13 +309,13 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ListTracesAsync(new TraceSearch(), Ct);
         await store.GetServiceMapAsync(Query, Ct);
         Assert.Equal(["0", null, null, null], server.Queries);
-        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, null], server.Blocks);
+        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks], server.Blocks);
 
         // After the retry time, the probe tries the ratio alone again.
         time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
         await store.ListTracesAsync(new TraceSearch(), Ct);
         Assert.Equal(["0", null, null, null, "0", null], server.Queries);
-        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, null, SmallBlocks, SmallBlocks], server.Blocks);
+        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks], server.Blocks);
     }
 
     [Fact]
@@ -591,6 +685,7 @@ public sealed class ClickHouseSpillSettingsTests
         private readonly List<string?> _snapshots = [];
         private readonly List<string> _sql = [];
         private readonly List<string?> _groupByLimits = [];
+        private readonly List<IReadOnlyDictionary<string, string>> _settings = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
@@ -656,6 +751,18 @@ public sealed class ClickHouseSpillSettingsTests
             }
         }
 
+        /// <summary>For each query but kills, every setting in it (each URL parameter but the query and parameters' own).</summary>
+        public IReadOnlyList<IReadOnlyDictionary<string, string>> Settings
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _settings];
+                }
+            }
+        }
+
         /// <summary>For each query but kills, its SQL.</summary>
         public IReadOnlyList<string> Sql
         {
@@ -708,6 +815,8 @@ public sealed class ClickHouseSpillSettingsTests
                     server._snapshots.Add(snapshot);
                     server._sql.Add(sql);
                     server._groupByLimits.Add(Setting("max_bytes_before_external_group_by"));
+                    server._settings.Add(context.Request.Query.Where(p => p.Key is not ("query" or "database" or "default_format") && !p.Key.StartsWith("param_", StringComparison.Ordinal))
+                        .ToDictionary(p => p.Key, p => p.Value.ToString()));
                 }
 
                 if (hold is not null)

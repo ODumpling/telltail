@@ -51,6 +51,48 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
+    public void The_spill_options_reach_the_store_and_0_turns_a_limit_off()
+    {
+        var store = fixture.Server(out _, new Dictionary<string, string>
+        {
+            ["Storage:ClickHouse:TraceSpillBytes"] = "1048576",
+            ["Storage:ClickHouse:ServicePerformanceSpillBytes"] = "0",
+            ["Storage:ClickHouse:ServiceMapSpillBytes"] = "2147483648",
+            ["Storage:ClickHouse:SpilledSortBlockBytes"] = "65536",
+        }).Services.GetRequiredService<ClickHouseEventStore>();
+
+        Assert.Equal((1L << 20, 0L, 2L << 30, 64L << 10),
+            (store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.ServiceMapSpillBytes, store.SpilledSortBlockBytes));
+        // And what the server's settings let it do (25.8: LIMIT BY that doesn't stream, aggregations that don't measure
+        // their own size, #321).
+        Assert.Equal((false, true), (store.LimitByInOrder, store.SpillAggregationsByKeys));
+    }
+
+    [Fact]
+    public async Task Spill_options_out_of_range_fail_startup_each_with_its_reason()
+    {
+        // Checked before the store connects: no server needed.
+        var (exitCode, output) = await StartupTests.RunServerAsync(new()
+        {
+            ["Storage:Provider"] = "ClickHouse",
+            ["Storage:ClickHouse:ConnectionString"] = "Host=127.0.0.1;Port=1",
+            ["Storage:ClickHouse:TraceSpillBytes"] = "1048575",
+            ["Storage:ClickHouse:ServicePerformanceSpillBytes"] = "-1",
+            ["Storage:ClickHouse:ServiceMapSpillBytes"] = "4096",
+            ["Storage:ClickHouse:SpilledSortBlockBytes"] = "65535",
+        });
+
+        Assert.True(exitCode == 1, $"exit code {exitCode}:\n{output}");
+        foreach (var (option, value) in new[]
+        {
+            ("TraceSpillBytes", "1048575"), ("ServicePerformanceSpillBytes", "-1"), ("ServiceMapSpillBytes", "4096"), ("SpilledSortBlockBytes", "65535"),
+        })
+        {
+            Assert.Matches($"Storage:ClickHouse:{option} must be 0 \\([^)]*\\) or at least [0-9]+ \\([0-9]+ [KM]iB\\); it is {value}\\.", output);
+        }
+    }
+
+    [Fact]
     public async Task Reads_how_the_server_lower_cases_text()
     {
         var store = fixture.Server(out _).Services.GetRequiredService<ClickHouseEventStore>();

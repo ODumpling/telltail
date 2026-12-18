@@ -52,11 +52,32 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         _killer = new ClickHouseClient(new ClickHouseClientSettings(settings) { Timeout = KillTimeout });
     }
 
-    /// <summary>Migrates the schema (creating the database and tables if needed) and returns a store on it.</summary>
+    /// <summary>
+    /// Migrates the schema (creating the database and tables if needed) and returns a store on it, with the options'
+    /// spill limits and block size, and the ways of spilling the server takes best (<see cref="LimitByInOrder"/>,
+    /// <see cref="SpillAggregationsByKeys"/>).
+    /// </summary>
     public static async Task<ClickHouseEventStore> OpenAsync(ClickHouseOptions options, CancellationToken cancellationToken = default)
     {
         await ClickHouseSchema.MigrateAsync(options, cancellationToken);
-        return new ClickHouseEventStore(options.ConnectionString);
+        var store = new ClickHouseEventStore(options.ConnectionString)
+        {
+            TraceSpillBytes = options.TraceSpillBytes,
+            ServicePerformanceSpillBytes = options.ServicePerformanceSpillBytes,
+            ServiceMapSpillBytes = options.ServiceMapSpillBytes,
+            SpilledSortBlockBytes = options.SpilledSortBlockBytes,
+        };
+        try
+        {
+            await store.ReadServerSpillingAsync(cancellationToken);
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
+
+        return store;
     }
 
     /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>

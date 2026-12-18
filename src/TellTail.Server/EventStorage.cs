@@ -145,6 +145,11 @@ public static partial class EventStorage
             throw new InvalidOperationException($"Storage:Provider is ClickHouse but {ClickHouseOptions.SectionName}:ConnectionString is not set.");
         }
 
+        if (options.Validate().ToList() is [_, ..] problems)
+        {
+            throw new InvalidOperationException(string.Join(" ", problems));
+        }
+
         builder.Services.AddSingleton(_ => ClickHouseEventStore.OpenAsync(options).GetAwaiter().GetResult());
         builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());

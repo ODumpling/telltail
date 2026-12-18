@@ -17,9 +17,10 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
     /// Past this many bytes, a service performance query's deduplicating aggregation, its aggregation by service, name
     /// or step, and the sort that ranks the services or operations spill to disk rather than hold every request (or row)
     /// in memory (the sort's limit is shared across its streams, and it spills whatever the server's free memory).
+    /// <see cref="ClickHouseOptions.ServicePerformanceSpillBytes"/>; 0 sends no limit (the server's settings decide).
     /// Settable so tests run the spilling paths on a few spans.
     /// </summary>
-    internal long ServicePerformanceSpillBytes { get; set; } = 512L * 1024 * 1024;
+    internal long ServicePerformanceSpillBytes { get; set; } = ClickHouseOptions.DefaultSpillBytes;
 
     public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
         (await GetRequestStatsAsync(query, "request_service", null, cancellationToken)).Rows;
@@ -187,21 +188,33 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
-        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken);
+        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken, sortByBytes: ServicePerformanceSpillBytes > 0);
     }
 
     // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to
     // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause), and so
-    // does a ranked read's sort.
+    // does a ranked read's sort. On a server whose aggregations don't measure their own size, the aggregation by name (or
+    // step), fed by the merge of the deduplication's spilled files, spills by its keys rather than after each block it
+    // receives (SpillAggregationsByKeys): ranking 250,000 operations with 2 KiB names at a 32 MiB limit on 25.8 wrote 51
+    // files rather than 319, and peaked at 274 rather than 405 MiB, in half the time.
     private Dictionary<string, object> PerformanceSettings(bool ranked = false)
     {
-        var settings = new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = ServicePerformanceSpillBytes };
+        var settings = new Dictionary<string, object>();
+        if (ServicePerformanceSpillBytes > 0)
+        {
+            settings["max_bytes_before_external_group_by"] = ServicePerformanceSpillBytes;
+            if (ranked)
+            {
+                settings["max_bytes_before_external_sort"] = ServicePerformanceSpillBytes;
+            }
+        }
+
         if (ranked)
         {
-            settings["max_bytes_before_external_sort"] = ServicePerformanceSpillBytes;
             settings["force_grouping_standard_compatibility"] = 1;
         }
 
+        AddAggregationSpill(settings);
         AddTwoLevelAggregation(settings);
         return settings;
     }

@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Text.RegularExpressions;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO.Parameters;
+using ClickHouse.Driver.Utility;
 
 namespace TellTail.Storage.ClickHouse;
 
@@ -52,17 +53,101 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// The size of the blocks a spilled sort writes (prefer_external_sort_block_bytes; 16 MiB by default, and at least
-    /// 128 rows a block either way) in the queries that ask for small ones (trace search and waterfall, the ranked service
-    /// performance lists, metric queries). Its merge of the files back holds one block per file, which is the whole file when its share of
-    /// the limit (the limit divided among the query's threads) is under the block size: at 16 MiB, a trace search spilling
-    /// at 32 MiB on four threads peaked above the same search without spilling (444 against 361 MiB; 287 MiB in 1 MiB
-    /// blocks, #317). Smaller blocks make the query slower when it spills (2.8 times as long as in 16 MiB blocks, measured
-    /// there): the merge reads more blocks, and an aggregation after it, which spills after each block it receives once
-    /// the query is over its limit, writes about ten times as many files (257 against 22). A sort that doesn't spill is
-    /// left as it is. The service map keeps the default: it couldn't be measured spilling within CI's limits (#321).
-    /// Settable so tests compare block sizes.
+    /// 128 rows a block either way) in the queries that ask for small ones (trace search and waterfall, the service map
+    /// (#321), the ranked service performance lists, metric queries; <see cref="ClickHouseOptions.SpilledSortBlockBytes"/>,
+    /// 1 MiB by default; 0 sends none). Its merge of the files back holds one block per file, which is the whole file
+    /// when its share of the limit (the limit divided among the query's threads) is under the block size: at 16 MiB, a
+    /// trace search spilling at 32 MiB on four threads peaked above the same search without spilling (444 against 361
+    /// MiB; 287 MiB in 1 MiB blocks, #317). Smaller blocks cost little time of their own: what made such a search 2.8
+    /// times as slow on ClickHouse 25.8 (#317) was the aggregation after the sort writing a file per block it received,
+    /// which <see cref="SpillAggregationsByKeys"/> ends (#321). A sort that doesn't spill is left as it is. Settable so
+    /// tests compare block sizes.
     /// </summary>
-    internal long SpilledSortBlockBytes { get; set; } = 1024 * 1024;
+    internal long SpilledSortBlockBytes { get; set; } = ClickHouseOptions.DefaultSpilledSortBlockBytes;
+
+    /// <summary>
+    /// The setting with which ClickHouse keeps the first rows of each key of a LIMIT BY over rows sorted by its keys
+    /// without remembering every key it saw (on by default where it exists: 26.8 LTS has it, 26.3 LTS doesn't). Without
+    /// it, LIMIT 1 BY keeps a hash entry per key until the query ends: a trace search over 10 million spans held about
+    /// 800 MiB for it on ClickHouse 25.8, whether its sort spilled or not (#321).
+    /// </summary>
+    internal const string LimitByInOrderSetting = "optimize_limit_by_in_order";
+
+    /// <summary>
+    /// The setting with which an aggregation compares its own size, rather than the whole query's growth since it began,
+    /// with <c>group_by_two_level_threshold_bytes</c> (26.8 LTS has it, off; on from 26.9). Without it, once a query is
+    /// over <c>max_bytes_before_external_group_by</c>, an aggregation that follows a spilled sort or another aggregation
+    /// spills after every block it receives, and merging those files back holds part of each (#321).
+    /// </summary>
+    internal const string AggregationMemoryTrackerSetting = "use_aggregation_memory_tracker";
+
+    /// <summary>
+    /// How many keys an aggregation holds before it spills them, once the query is over its limit, on a server whose
+    /// aggregations don't measure their own size (<see cref="SpillAggregationsByKeys"/>): <c>group_by_two_level_threshold</c>
+    /// (100,000 by default), with <c>group_by_two_level_threshold_bytes</c> at 0. Its files then hold this many keys
+    /// each, rather than a block's. Measured on ClickHouse 25.8 at a 32 MiB limit: 2,000 keys wrote 53 files from a
+    /// trace search's 120,000 traces (162 MiB), 10,000 wrote 12 (132 MiB), 20,000 wrote 6 (136 MiB); with 2 KiB root
+    /// names, 254, 207 and 230 MiB. An aggregation reading the table spills after each block it reads either way
+    /// (a block holds more keys than this).
+    /// </summary>
+    internal const int AggregationSpillKeys = 10_000;
+
+    /// <summary>
+    /// Whether the server keeps a LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrderSetting"/>
+    /// on), found when the store opens. Then trace search keeps each span's first copy with LIMIT 1 BY over the sorted
+    /// copies, as before (the waterfall always does); otherwise with a window over them that compares each copy with the
+    /// one before it (#321). Settable so tests run both on any server.
+    /// </summary>
+    internal bool LimitByInOrder { get; set; }
+
+    /// <summary>
+    /// Whether the aggregations of the queries that spill (trace search, service performance, the service map) hold
+    /// <see cref="AggregationSpillKeys"/> keys before they spill, on a server whose aggregations don't measure their own
+    /// size (<see cref="AggregationMemoryTrackerSetting"/> unknown or off; found when the store opens). Its trace search
+    /// also runs the aggregation after the window that keeps the first copies on one thread, so it holds that many keys
+    /// once, not once per thread. Settable so tests run both on any server.
+    /// </summary>
+    internal bool SpillAggregationsByKeys { get; set; } = true;
+
+    // On a server whose aggregations don't measure their own size, has them spill by their keys (SpillAggregationsByKeys).
+    private void AddAggregationSpill(Dictionary<string, object> settings)
+    {
+        if (SpillAggregationsByKeys)
+        {
+            settings["group_by_two_level_threshold"] = AggregationSpillKeys;
+            settings["group_by_two_level_threshold_bytes"] = 0;
+        }
+    }
+
+    /// <summary>
+    /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
+    /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), from its settings (as
+    /// this user's profile has them). A server that won't show them gets the shapes that work everywhere.
+    /// </summary>
+    private async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
+    {
+        var on = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            var parameters = new ClickHouseParameterCollection();
+            parameters.AddParameter("limit_by", LimitByInOrderSetting);
+            parameters.AddParameter("tracker", AggregationMemoryTrackerSetting);
+            using var reader = await _client.ExecuteReaderAsync(
+                "SELECT name FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}) AND value IN ('1', 'true')",
+                parameters, null, cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                on.Add(reader.GetString(0));
+            }
+        }
+        catch (ClickHouseServerException)
+        {
+            // Such as a server that requires a grant to read system tables: the window and key batching run everywhere.
+        }
+
+        LimitByInOrder = on.Contains(LimitByInOrderSetting);
+        SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
+    }
 
     // The server errors that reject a query's setting, when they name it: UNKNOWN_SETTING (a server before 24.12 or 24.5),
     // SETTING_CONSTRAINT_VIOLATION (a profile's const or readonly, min, max or disallowed values) and READONLY (a readonly
@@ -108,14 +193,14 @@ public sealed partial class ClickHouseEventStore
     /// server can come after max_memory_usage: <see cref="SortRatioSetting"/> at 0 turns that wait off, so the byte limit
     /// alone decides, as before 24.12. It applies to every sort of the query, and so, with
     /// <paramref name="smallSortBlocks"/>, do blocks of <see cref="SpilledSortBlockBytes"/>
-    /// (<see cref="SortBlockSetting"/>) for a sort that spills. A server that rejects either setting gets the query
+    /// (<see cref="SortBlockSetting"/>; none when it is 0) for a sort that spills. A server that rejects either setting gets the query
     /// again without that one, and the queries leave it out for <see cref="SpillSettingsRetryAfter"/>; then one query tries
     /// it again. (An aggregation spills at the lower of its byte limit and that ratio's, so it needs no such setting.) With
     /// <paramref name="oldAnalyzer"/>, the query also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>),
     /// with the same fallback, and with <paramref name="sharedSnapshot"/> for one snapshot of each table it reads
     /// (<see cref="SharedSnapshotSetting"/>). A query whose sorts aren't to spill by bytes (<paramref name="sortByBytes"/>
-    /// false) sends neither sort setting. Each query sent is announced to <paramref name="sending"/> (its id and settings)
-    /// first.
+    /// false: no limit of TellTail's, so the server's own settings decide) doesn't send the ratio. Each query sent is
+    /// announced to <paramref name="sending"/> (its id and settings) first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
@@ -135,7 +220,7 @@ public sealed partial class ClickHouseEventStore
             optional.Add((_sharedSnapshot, 1, snapshot));
         }
 
-        if (sortByBytes && smallSortBlocks && _sortBlocks.ToSend(Time) is { } blocks)
+        if (smallSortBlocks && SpilledSortBlockBytes > 0 && _sortBlocks.ToSend(Time) is { } blocks)
         {
             optional.Add((_sortBlocks, SpilledSortBlockBytes, blocks));
         }

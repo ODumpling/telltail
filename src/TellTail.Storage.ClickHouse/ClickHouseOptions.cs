@@ -5,9 +5,68 @@ public sealed class ClickHouseOptions
 {
     public const string SectionName = "Storage:ClickHouse";
 
+    /// <summary>The spill limits' default: 512 MiB.</summary>
+    public const long DefaultSpillBytes = 512L * 1024 * 1024;
+
+    /// <summary>The least spill limit an operator may set, but for 0 (1 MiB).</summary>
+    public const long MinSpillBytes = 1024 * 1024;
+
+    /// <summary>The spilled sorts' block size by default: 1 MiB (ClickHouse's own is 16 MiB).</summary>
+    public const long DefaultSpilledSortBlockBytes = 1024 * 1024;
+
+    /// <summary>The least spilled-sort block size an operator may set, but for 0 (64 KiB).</summary>
+    public const long MinSpilledSortBlockBytes = 64 * 1024;
+
     /// <summary>
     /// Driver connection string, e.g. <c>Host=localhost;Port=8123;Database=telltail;Username=default;Password=...</c>.
     /// The database is created if missing.
     /// </summary>
     public string ConnectionString { get; set; } = "";
+
+    /// <summary>
+    /// Past this many bytes, a trace search's sort that keeps each span's first copy and its aggregation by trace, and
+    /// the waterfall's sort of a trace's spans, spill to disk (<c>max_bytes_before_external_sort</c> and
+    /// <c>max_bytes_before_external_group_by</c>; a sort's limit is shared among the query's threads). 0 sends no limit,
+    /// so the server's own settings decide. Otherwise at least <see cref="MinSpillBytes"/>.
+    /// </summary>
+    public long TraceSpillBytes { get; set; } = DefaultSpillBytes;
+
+    /// <summary>
+    /// The same for the service performance queries (services, operations, latency histogram and series): the
+    /// aggregations that keep one copy of each request and gather the rows, and the sort that ranks the rows.
+    /// </summary>
+    public long ServicePerformanceSpillBytes { get; set; } = DefaultSpillBytes;
+
+    /// <summary>The same for the service map: its aggregations and the sort under its window.</summary>
+    public long ServiceMapSpillBytes { get; set; } = DefaultSpillBytes;
+
+    /// <summary>
+    /// The size of the blocks a spilled sort writes and merges back (<c>prefer_external_sort_block_bytes</c>; at least
+    /// 128 rows a block either way) in trace search, the waterfall, the service map, the ranked service performance lists
+    /// and metric queries: merging holds one block per spilled file. 0 leaves ClickHouse's default (16 MiB). Otherwise at least
+    /// <see cref="MinSpilledSortBlockBytes"/>.
+    /// </summary>
+    public long SpilledSortBlockBytes { get; set; } = DefaultSpilledSortBlockBytes;
+
+    /// <summary>What is wrong with these settings, one line each (none when they are valid).</summary>
+    public IEnumerable<string> Validate()
+    {
+        foreach (var (name, value) in new[]
+        {
+            (nameof(TraceSpillBytes), TraceSpillBytes),
+            (nameof(ServicePerformanceSpillBytes), ServicePerformanceSpillBytes),
+            (nameof(ServiceMapSpillBytes), ServiceMapSpillBytes),
+        })
+        {
+            if (value != 0 && value < MinSpillBytes)
+            {
+                yield return $"{SectionName}:{name} must be 0 (no limit of TellTail's: the server's settings decide) or at least {MinSpillBytes} (1 MiB); it is {value}.";
+            }
+        }
+
+        if (SpilledSortBlockBytes != 0 && SpilledSortBlockBytes < MinSpilledSortBlockBytes)
+        {
+            yield return $"{SectionName}:{nameof(SpilledSortBlockBytes)} must be 0 (ClickHouse's default) or at least {MinSpilledSortBlockBytes} (64 KiB); it is {SpilledSortBlockBytes}.";
+        }
+    }
 }
