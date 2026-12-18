@@ -26,10 +26,26 @@ public sealed record AlertNotification(
     public Func<NotificationChannel, DeliveryGate>? Gate { get; init; }
 
     /// <summary>
+    /// A resolve's check once <see cref="Gate"/> stopped it because the rule reads through another scope now
+    /// (<see cref="AlertDeliveryGate.ScopeChanged"/>): it is then sent as <see cref="Bare"/>, so the receiver can still
+    /// close what it was told. Null: not sent.
+    /// </summary>
+    public Func<NotificationChannel, DeliveryGate>? BareGate { get; init; }
+
+    /// <summary>This notification without anything the rule read: the rule, the group and since when it fired, as told before.</summary>
+    public AlertNotification Bare => this with { Value = null, Band = null, Reason = null, Gate = BareGate, BareGate = null };
+
+    /// <summary>
     /// Channels (by id) this notification is tried once for, without retries: ones that already failed for another group
     /// in the same evaluation, so a resolve to them costs at most one attempt.
     /// </summary>
     public IReadOnlySet<int>? SingleAttempt { get; init; }
+
+    /// <summary>Attempts already made to the channel it goes to, as a notification this one replaces (<see cref="Bare"/>): they count towards its own.</summary>
+    public int AttemptsMade { get; init; }
+
+    /// <summary>Channels (by id) it isn't sent to: each fails with <see cref="AlertReads.ChannelWithheld"/> (<see cref="AlertReads.WithheldAsync"/>).</summary>
+    public IReadOnlySet<int>? Withheld { get; init; }
 
     /// <summary>
     /// Channels (by id) told another firing start than <see cref="FiringSince"/>: ones that still show an earlier firing
@@ -48,7 +64,8 @@ public sealed record AlertNotification(
 
     /// <summary>
     /// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it
-    /// by, or whose baseline learned the level it fired on as normal), as its history entry says. Null otherwise.
+    /// by, or whose baseline learned the level it fired on as normal; a rule that reads something else now), as its history
+    /// entry says. Null otherwise.
     /// </summary>
     public string? Reason { get; init; }
 
@@ -58,8 +75,12 @@ public sealed record AlertNotification(
     /// </summary>
     public IReadOnlyList<AlertErrorGroup>? ErrorGroups { get; init; }
 
-    /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
-    public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;
+    /// <summary>
+    /// The attempts to make for <paramref name="channel"/>: what is left of <paramref name="configured"/>
+    /// (<see cref="AttemptsMade"/>), or 1 (<see cref="SingleAttempt"/>); at least 1.
+    /// </summary>
+    public int AttemptsFor(NotificationChannel channel, int configured) =>
+        SingleAttempt?.Contains(channel.Id) == true ? 1 : Math.Max(1, configured - AttemptsMade);
 }
 
 /// <summary>The outcome of one delivery.</summary>
@@ -131,10 +152,36 @@ public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IO
         var message = AlertMessage.From(notification, url);
         var shown = notification.ChannelFiringSince?.Values.Distinct()
             .ToDictionary(s => s, s => AlertMessage.From(notification with { FiringSince = s }, url));
-        return await Task.WhenAll(ordered.Select(async c => (c, await SendAsync(MessageFor(c), c, notification.Gate?.Invoke(c), cancellationToken))));
+        return await Task.WhenAll(ordered.Select(async c => (c, notification.Withheld?.Contains(c.Id) == true
+            ? new DeliveryResult(0, AlertReads.ChannelWithheld)
+            : await SendToAsync(c))));
 
-        AlertMessage MessageFor(NotificationChannel channel) =>
-            shown is not null && notification.ChannelFiringSince!.TryGetValue(channel.Id, out var since) ? shown[since] : message;
+        async Task<DeliveryResult> SendToAsync(NotificationChannel channel)
+        {
+            var rescoped = false;
+            var gate = notification.Gate?.Invoke(channel);
+            var result = await SendAsync(MessageFor(channel), channel, gate is null ? null : CheckAsync, cancellationToken);
+            if (!rescoped || notification.BareGate is null || cancellationToken.IsCancellationRequested)
+            {
+                return result;
+            }
+
+            var bare = notification.Bare with { FiringSince = ShownSince(channel) ?? notification.FiringSince, AttemptsMade = result.Attempts };
+            var closed = await SendAsync(AlertMessage.From(bare, url), channel, bare.Gate?.Invoke(channel), cancellationToken);
+            return closed with { Attempts = result.Attempts + closed.Attempts };
+
+            async Task<string?> CheckAsync(CancellationToken ct)
+            {
+                var stop = await gate(ct);
+                rescoped = stop == AlertDeliveryGate.ScopeChanged;
+                return stop;
+            }
+        }
+
+        AlertMessage MessageFor(NotificationChannel channel) => ShownSince(channel) is { } since ? shown![since] : message;
+
+        DateTimeOffset? ShownSince(NotificationChannel channel) =>
+            notification.ChannelFiringSince is { } starts && starts.TryGetValue(channel.Id, out var since) ? since : null;
     }
 
     /// <summary>

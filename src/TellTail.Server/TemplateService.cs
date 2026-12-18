@@ -31,7 +31,13 @@ public enum TemplateKinds
 /// <param name="CreateOnly">Only create what is missing: objects that exist (by name) are skipped, never updated.</param>
 /// <param name="Actor">Who the audit entries name; null: the request's user.</param>
 /// <param name="Source">Where the templates came from, for the audit entry (<c>API</c>, a directory).</param>
-public sealed record TemplateImportOptions(bool DryRun = false, bool CreateOnly = false, AuditActor? Actor = null, string Source = "API");
+/// <param name="Alerts">
+/// The importer's view of alert rules when an access policy may restrict them (#181): the rules they create or update
+/// run as them, and one they can't see is never updated; nor is a signal, channel or dashboard they may not change
+/// (<see cref="ReportAccess"/>). Null (a startup import): rules read everything.
+/// </param>
+public sealed record TemplateImportOptions(
+    bool DryRun = false, bool CreateOnly = false, AuditActor? Actor = null, string Source = "API", AlertAccess? Alerts = null);
 
 /// <summary>One changed field of an object: its path in the template (<c>filter</c>, <c>panels[1].query</c>) and values (null: none).</summary>
 public sealed record TemplateChange(string Field, string? Before, string? After);
@@ -103,7 +109,7 @@ public sealed partial class TemplateService(
     /// so such a template couldn't be imported): <c>signal “Errors” (2)</c>.
     /// </summary>
     public async Task<(TemplateBundle? Bundle, IReadOnlyList<string> Duplicates)> ExportAsync(
-        TemplateKinds kinds, CancellationToken cancellationToken = default)
+        TemplateKinds kinds, AlertAccess? alerts = null, CancellationToken cancellationToken = default)
     {
         var signals = kinds.HasFlag(TemplateKinds.Signals) ? await _db.Signals.AsNoTracking().ToListAsync(cancellationToken) : null;
         var dashboards = kinds.HasFlag(TemplateKinds.Dashboards) ? await _db.Dashboards.AsNoTracking().ToListAsync(cancellationToken) : null;
@@ -111,6 +117,12 @@ public sealed partial class TemplateService(
         var rules = kinds.HasFlag(TemplateKinds.Alerts)
             ? await _db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.Signals).AsSplitQuery().ToListAsync(cancellationToken)
             : null;
+        if (rules is not null && alerts is not null)
+        {
+            // Only the rules the exporter may see (#181).
+            rules = [.. (await alerts.VisibleAsync(rules, cancellationToken)).Select(v => v.Rule)];
+        }
+
         var plugins = channels is null ? null : await PluginNamesAsync(cancellationToken);
 
         var duplicates = new List<string>();
@@ -533,6 +545,12 @@ public sealed partial class TemplateService(
                 return Fail(SignalItem, template.Title, match, field, problem);
             }
 
+            if (match is not null && !options.CreateOnly && options.Alerts is { } alerts && !await alerts.MayChangeSignalAsync(match.Id, cancellationToken))
+            {
+                // Not one they may change (rules they can't see read through it): another title creates their own.
+                return Fail(SignalItem, template.Title, match, "title", "Alert rules or reports that read what an access policy keeps from you use a signal with this title: give yours another title.");
+            }
+
             var input = new SignalInput(template.Title, template.Filter, template.Group);
             return await ApplyAsync<SignalTemplate>(
                 SignalItem,
@@ -604,6 +622,11 @@ public sealed partial class TemplateService(
                 return Fail(DashboardItem, template.Title, match, "title", problem);
             }
 
+            if (match is not null && !options.CreateOnly && options.Alerts is { } access && !await access.Reports.MayChangeDashboardAsync(match.Id, cancellationToken))
+            {
+                return Fail(DashboardItem, template.Title, match, "title", "Reports that read what an access policy keeps from you show a dashboard with this title: give yours another title.");
+            }
+
             var input = new DashboardInput(
                 template.Title,
                 template.TimeRange,
@@ -656,6 +679,11 @@ public sealed partial class TemplateService(
             if ((error ?? ambiguous) is { } problem)
             {
                 errors["name"] = [problem];
+            }
+            else if (match is not null && !options.CreateOnly && options.Alerts is { } alerts && !await alerts.MayChangeChannelAsync(match.Id, cancellationToken))
+            {
+                // Not one they may change (it notifies rules that read what they can't): another name creates their own.
+                errors["name"] = ["A channel with this name notifies alert rules an access policy keeps from you, or gets other users' reports: give yours another name."];
             }
 
             if (template.Secrets?.FirstOrDefault(s => s is not (TemplateFormat.SecretUrl or TemplateFormat.SecretSigningSecret or TemplateFormat.SecretToken)) is { } unknown)
@@ -754,7 +782,8 @@ public sealed partial class TemplateService(
                     }
                     else
                     {
-                        (before, saved, saveErrors) = await service._channels.UpdateAsync(match.Id, input, secretsOptional: true, cancellationToken);
+                        var changedBy = options.Alerts is null ? null : await options.Alerts.ChangedByAsync(cancellationToken);
+                        (before, saved, saveErrors) = await service._channels.UpdateAsync(match.Id, input, secretsOptional: true, changedBy, cancellationToken);
                         saveErrors ??= saved is null ? Gone<object>(null) : null;
                     }
 
@@ -821,6 +850,15 @@ public sealed partial class TemplateService(
                 errors["title"] = [problem];
             }
 
+            var alerts = options.Alerts;
+            if (alerts is not null && match is not null && !options.CreateOnly && !errors.ContainsKey("title") && await alerts.VisibleIdsAsync(cancellationToken) is { } visible && !visible.Contains(match.Id))
+            {
+                // Not one they may change (it reads what they can't): another title creates their own.
+                errors["title"] = ["An alert rule with this title reads what an access policy keeps from you: give yours another title."];
+            }
+
+            var runAs = alerts is null ? null : await alerts.RunAsAsync(cancellationToken);
+
             var signalIds = Resolve(template.Signals, "signals", _failedSignals, "signal", signalNames, errors);
             var channelIds = Resolve(template.Channels, "channels", _failedChannels, "channel", channelNames, errors);
             if (errors.Count > 0)
@@ -858,7 +896,7 @@ public sealed partial class TemplateService(
                     AlertRuleErrors? saveErrors;
                     if (match is null)
                     {
-                        (saved, saveErrors) = await service._rules.CreateAsync(input, cancellationToken);
+                        (saved, saveErrors) = await service._rules.CreateAsync(input, runAs, cancellationToken);
                         if (saved is not null)
                         {
                             existing.Add(saved);
@@ -866,7 +904,7 @@ public sealed partial class TemplateService(
                     }
                     else
                     {
-                        (before, saved, saveErrors) = await service._rules.UpdateAsync(match.Id, input, cancellationToken);
+                        (before, saved, saveErrors) = await service._rules.UpdateAsync(match.Id, input, runAs, cancellationToken);
                     }
 
                     // The rule as saved, with its signals' and channels' names.

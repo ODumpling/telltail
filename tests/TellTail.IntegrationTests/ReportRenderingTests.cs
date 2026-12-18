@@ -513,6 +513,28 @@ public sealed partial class ReportRenderingTests
         Assert.NotEqual(Draw(1_000_000), Draw(1_000_001));
     }
 
+    // A gauge one row high, however wide: its caption names what it shows besides the threshold reached.
+    [Fact]
+    public void A_gauges_caption_keeps_its_name_beside_a_threshold()
+    {
+        static byte[] Draw(string name)
+        {
+            var panel = new DashboardPanel
+            {
+                Title = "",
+                Query = "",
+                Visualization = PanelVisualization.Gauge,
+                Width = 3,
+                Height = 1,
+                Options = new PanelOptions { Unit = "ms", Thresholds = [new PanelThreshold { Value = 1000, Color = "#ff0000" }] },
+            };
+            var result = new AggregateResult([new ResultColumn(name, ColumnType.Number, ColumnKind.Aggregate)], [[1234.0]], false);
+            return DashboardRenderer.RenderPng(new ReportDocument("", [], "", TimeZoneInfo.Utc, [new(panel, new PanelResult(result, From, To, false, false), null)]));
+        }
+
+        Assert.NotEqual(Draw("count(*)"), Draw("count(x)"));
+    }
+
     // Rows apart only in their last digits: their labels tell them apart.
     [Fact]
     public void A_heatmaps_rows_are_labelled_whole_in_a_narrow_panel()

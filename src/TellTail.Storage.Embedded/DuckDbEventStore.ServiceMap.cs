@@ -16,7 +16,7 @@ public sealed partial class DuckDbEventStore
     /// <inheritdoc />
     /// <remarks>
     /// Hot spans plus the span segments that overlap the lookup window, each span once (the first copy, as
-    /// <see cref="GetTraceAsync"/>). Instead of joining spans to their parents, each span is read twice, keyed by its own
+    /// <see cref="GetTraceAsync(string, int, CancellationToken)"/>). Instead of joining spans to their parents, each span is read twice, keyed by its own
     /// id and by its parent's, and a window over (trace, key) gives a child its parent's service and kind, and a span what
     /// its children are: one sort, which DuckDB spills to disk, however many spans the window holds. A call named only by
     /// its address takes the <c>peer.service</c> of the client or producer span around it, and a call without a service

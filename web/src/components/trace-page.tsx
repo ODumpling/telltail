@@ -4,6 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { CircleAlert, Flame, ScrollText } from 'lucide-react'
 import { ExplainWithAssistant } from '@/components/assistant'
 import { LevelBadge } from '@/components/level-badge'
+import { IfAllowed } from '@/components/role-gate'
 import { Badge } from '@/components/ui/badge'
 import {
   eventsPageQuery,
@@ -341,10 +342,12 @@ function SpanDetails({ span, logs }: { span: Span; logs: TraceLogs }) {
         </Field>
       </dl>
       {profile && (
-        <Link to="/profiles" search={profile} className={`mt-3 inline-flex items-center gap-1.5 text-xs ${linkClass}`}>
-          <Flame className="size-3.5" aria-hidden />
-          View profile
-        </Link>
+        <IfAllowed need="unfiltered">
+          <Link to="/profiles" search={profile} className={`mt-3 inline-flex items-center gap-1.5 text-xs ${linkClass}`}>
+            <Flame className="size-3.5" aria-hidden />
+            View profile
+          </Link>
+        </IfAllowed>
       )}
       <section aria-label="Span logs" className="mt-4">
         <div className="mb-1.5 flex items-baseline justify-between gap-2">

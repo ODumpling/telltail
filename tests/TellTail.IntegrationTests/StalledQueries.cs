@@ -1,7 +1,11 @@
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
+using TellTail.Core.Errors;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
+using TellTail.Query;
 using TellTail.Storage.ClickHouse;
 using TellTail.Storage.Embedded;
 
@@ -28,7 +32,8 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
 
     /// <summary>
     /// Puts a <see cref="StalledQueries"/> in front of the store's <see cref="IEventQuery"/> and
-    /// <see cref="ITraceQuery"/> (and <see cref="IServicePerformanceQuery"/>, <see cref="IProfileQuery"/>); resolve it as <see cref="StalledQueries"/>.
+    /// <see cref="ITraceQuery"/> (and <see cref="IServicePerformanceQuery"/>, <see cref="IProfileQuery"/>) in its
+    /// <see cref="StoreReads"/>, which requests (through their access scope) and alerts read; resolve it as <see cref="StalledQueries"/>.
     /// </summary>
     public static void Register(IServiceCollection services)
     {
@@ -38,10 +43,12 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
             var store = (object?)sp.GetService<DuckDbEventStore>() ?? sp.GetRequiredService<ClickHouseEventStore>();
             return new StalledQueries((IEventQuery)store, (ITraceQuery)store, (IServicePerformanceQuery)store, (IProfileQuery)store);
         });
-        services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<StalledQueries>());
-        services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<StalledQueries>());
-        services.AddSingleton<IServicePerformanceQuery>(sp => sp.GetRequiredService<StalledQueries>());
-        services.AddSingleton<IProfileQuery>(sp => sp.GetRequiredService<StalledQueries>());
+        services.AddSingleton(sp =>
+        {
+            var stalled = sp.GetRequiredService<StalledQueries>();
+            var store = (object?)sp.GetService<DuckDbEventStore>() ?? sp.GetRequiredService<ClickHouseEventStore>();
+            return new StoreReads(stalled, stalled, (IMetricQuery)store, stalled, stalled, (IErrorGroupQuery)store);
+        });
     }
 
     public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
@@ -71,6 +78,9 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
 
     public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.GetTraceAsync(traceId, limit, ct), cancellationToken);
+
+    public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit, Predicate? filter, CancellationToken cancellationToken) =>
+        RunAsync(ct => traces.GetTraceAsync(traceId, limit, filter, ct), cancellationToken);
 
     public Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.ListTracesAsync(search, ct), cancellationToken);

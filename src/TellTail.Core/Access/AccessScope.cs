@@ -1,0 +1,474 @@
+using System.Collections.Frozen;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using TellTail.Core.Events;
+using TellTail.Core.Traces;
+using TellTail.Query;
+
+namespace TellTail.Core.Access;
+
+/// <summary>
+/// One access policy as a scope reads it (stored as <c>TellTail.Data.Access.AccessPolicy</c>).
+/// </summary>
+/// <param name="Filter">A TQL filter on events and spans; null or blank for every row.</param>
+/// <param name="Hidden">Attributes (<c>Email</c>, <c>`user.email`</c>) and resource attributes (<c>@Resource.host.name</c>) it hides, as TQL names them.</param>
+public sealed record AccessRule(int Id, string Name, string? Filter, IReadOnlyList<string> Hidden);
+
+/// <summary>
+/// What a caller may read (#181): the access policies that apply to them, combined. A caller no policy applies to (and
+/// every Admin) is <see cref="Unrestricted"/>. A restricted caller reads only the events and spans matching
+/// <see cref="EventFilter"/> / <see cref="SpanFilter"/> (ANDed into every read, before anything else of the query runs),
+/// never sees <see cref="HiddenAttributes"/> or <see cref="HiddenResources"/> (removed from what is returned), and a query
+/// of theirs that reads a hidden one is refused (<see cref="CheckReads"/>). Policies only ever narrow: several together
+/// AND their filters and hide every name any of them hides.
+/// </summary>
+/// <remarks>
+/// Reads go through the scoped read services (<see cref="ScopedEventQuery"/> and its siblings), which apply the scope
+/// whoever calls them. Data that a row filter can't narrow (storage totals, metrics, profiles, error groups, the service
+/// map, service performance) is refused to a caller with one (<see cref="Demand"/>): an <see cref="AccessDeniedException"/>.
+/// A policy that no longer parses refuses everything (<see cref="Problem"/>) rather than being skipped.
+/// </remarks>
+public sealed class AccessScope
+{
+    private static readonly FrozenSet<string> NoNames = FrozenSet<string>.Empty;
+
+    private Func<LogEvent, bool>? _matcher;
+
+    private AccessScope(
+        IReadOnlyList<AccessRule> rules, Predicate? events, Predicate? spans, FrozenSet<string> attributes, FrozenSet<string> resources, string? problem)
+    {
+        Rules = rules;
+        EventFilter = events;
+        SpanFilter = spans;
+        HiddenAttributes = attributes;
+        HiddenResources = resources;
+        Problem = problem;
+        Key = KeyOf(rules);
+    }
+
+    /// <summary>Length of a restricted scope's <see cref="Key"/>: 32 hex digits.</summary>
+    public const int KeyLength = 32;
+
+    // What the policies say (ids, filters, hidden names), hashed: a version number can repeat with other content (a policy
+    // deleted and another made with its id, a backup restored), and two scopes that read alike are the same.
+    private static string KeyOf(IReadOnlyList<AccessRule> rules)
+    {
+        if (rules.Count == 0)
+        {
+            return "";
+        }
+
+        var text = new StringBuilder();
+        foreach (var rule in rules)
+        {
+            text.Append(rule.Id.ToString(CultureInfo.InvariantCulture)).Append('\u001f').Append(ContentOf(rule)).Append('\u001e');
+        }
+
+        return Hash(text.ToString());
+    }
+
+    // A policy's filter and hidden names (not its id or name).
+    private static string ContentOf(AccessRule rule) =>
+        string.Join('\u001f', rule.Hidden.Order(StringComparer.Ordinal).Prepend(rule.Filter?.Trim() ?? ""));
+
+    private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..KeyLength];
+
+    /// <summary>No policy: everything is readable.</summary>
+    public static AccessScope Unrestricted { get; } = new([], null, null, NoNames, NoNames, null);
+
+    /// <summary>The policies this scope combines, by id; empty when unrestricted.</summary>
+    public IReadOnlyList<AccessRule> Rules { get; }
+
+    /// <summary>Whether any policy applies.</summary>
+    public bool IsRestricted => Rules.Count > 0;
+
+    /// <summary>The events a caller may read (all when null): every policy's filter, ANDed.</summary>
+    public Predicate? EventFilter { get; }
+
+    /// <summary>The same filters parsed for spans.</summary>
+    public Predicate? SpanFilter { get; }
+
+    /// <summary>Whether the scope narrows rows (a policy has a filter), not only hides attributes.</summary>
+    public bool FiltersRows => EventFilter is not null || Problem is not null;
+
+    /// <summary>Top-level attribute keys never returned (ordinal: attribute names are case-sensitive).</summary>
+    public IReadOnlySet<string> HiddenAttributes { get; }
+
+    /// <summary>Resource attribute keys never returned.</summary>
+    public IReadOnlySet<string> HiddenResources { get; }
+
+    /// <summary>Why the scope can't be applied (a policy that no longer parses): then every read is refused.</summary>
+    public string? Problem { get; }
+
+    /// <summary>
+    /// Identifies what the policies say (their ids, filters and hidden names), in <see cref="KeyLength"/> hex digits: equal
+    /// keys are the same scope. Empty when unrestricted. For caches, for telling that a live tail's scope changed, and for
+    /// the scope an alert rule's results were read through.
+    /// </summary>
+    public string Key { get; }
+
+    /// <summary>The policy ids, ascending.</summary>
+    public IEnumerable<int> PolicyIds => Rules.Select(r => r.Id);
+
+    /// <summary>
+    /// What each policy says (its filter and hidden names), hashed as <see cref="Key"/> is: a scope with every one of
+    /// another's reads no more than that one, whatever became of the policies (edited, deleted, made again) since.
+    /// </summary>
+    public IEnumerable<string> PolicyKeys => Rules.Select(r => Hash(ContentOf(r))).Distinct(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The scope <paramref name="rules"/> make together (each policy once). A filter that doesn't parse for events and
+    /// spans, or a hidden name that isn't one (<see cref="ParseHidden"/>), sets <see cref="Problem"/>.
+    /// </summary>
+    public static AccessScope Of(IEnumerable<AccessRule> rules)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        var list = rules.DistinctBy(r => r.Id).OrderBy(r => r.Id).ToList();
+        if (list.Count == 0)
+        {
+            return Unrestricted;
+        }
+
+        Predicate? events = null;
+        Predicate? spans = null;
+        var attributes = new HashSet<string>(StringComparer.Ordinal);
+        var resources = new HashSet<string>(StringComparer.Ordinal);
+        string? problem = null;
+        foreach (var rule in list)
+        {
+            if (!string.IsNullOrWhiteSpace(rule.Filter))
+            {
+                try
+                {
+                    events = And(events, ParseFilter(rule.Filter, TqlTarget.Events));
+                    spans = And(spans, ParseFilter(rule.Filter, TqlTarget.Spans));
+                }
+                catch (TqlException)
+                {
+                    problem ??= Broken(rule);
+                }
+            }
+
+            foreach (var name in rule.Hidden)
+            {
+                if (ParseHidden(name).Name is { } h)
+                {
+                    (h.Resource ? resources : attributes).Add(h.Key);
+                }
+                else
+                {
+                    problem ??= Broken(rule);
+                }
+            }
+        }
+
+        return new AccessScope(list, events, spans, attributes.ToFrozenSet(StringComparer.Ordinal), resources.ToFrozenSet(StringComparer.Ordinal), problem);
+    }
+
+    // What the caller is told: not the policy's filter or why it fails (Admins see that on the policy).
+    private static string Broken(AccessRule rule) =>
+        $"The access policy '{rule.Name}' can't be applied, so nothing can be read for now: an Admin must fix it.";
+
+    /// <summary>
+    /// A policy filter as TQL, for <paramref name="target"/>: a plain filter, without computed fields (their definitions
+    /// can change without the policy changing) or dashboard variables; without <c>now()</c> (what was read through the
+    /// policy and kept, such as an alert rule's groups and history, is told by what the policy says: it must stay readable
+    /// as time passes); and without regular expressions the stores and live tail may decide differently
+    /// (<see cref="TqlRegex.Matcher.DependsOnUnicodeTables"/>).
+    /// </summary>
+    /// <exception cref="TqlException">It doesn't parse.</exception>
+    public static Predicate ParseFilter(string text, TqlTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (TqlParser.IsAggregate(text) || TqlParser.IsMetric(text))
+        {
+            throw new TqlException("An access policy's filter is a condition, not a select, piped or metric query.", new TextSpan(0, text.Length));
+        }
+
+        // lower(), upper() and ci comparisons are fine beyond ASCII too: live tail folds case as its store does (CaseMapping).
+        var filter = TqlParser.Parse(text, target);
+        foreach (var node in filter.Nodes())
+        {
+            if (node is NowLiteral)
+            {
+                throw new TqlException("An access policy's filter can't use now(): what it lets through would change with time.", node.Span);
+            }
+
+            var pattern = node switch
+            {
+                TextMatch { Operator: TextMatchOperator.Matches } match => match.Pattern,
+                FunctionCall { Function: TqlFunction.Extract, Arguments: [_, StringLiteral extracted, ..] } => extracted,
+                _ => null,
+            };
+            if (pattern is not null && TqlRegex.Compile(pattern.Value).DependsOnUnicodeTables)
+            {
+                throw new TqlException(
+                    "An access policy's regular expression can't use \\p{...}, or (?i) with characters other than ASCII: the stores and live tail can read them differently.",
+                    pattern.Span);
+            }
+        }
+
+        return filter;
+    }
+
+    /// <summary>
+    /// The attributes (of events, and of spans' exception events) an error's fingerprint (<c>@ErrorGroup</c>) is made from,
+    /// and its group's title, type and culprit.
+    /// </summary>
+    public static readonly IReadOnlyList<string> ErrorGroupSources = ["exception.type", "exception.message", "exception.stacktrace"];
+
+    /// <summary>
+    /// Whether <c>@ErrorGroup</c> is hidden too: an attribute it is made from is, and equal fingerprints would tell equal
+    /// values (or a guessed one).
+    /// </summary>
+    public bool HidesErrorGroup => HiddenAttributes.Count > 0 && ErrorGroupSources.Any(HiddenAttributes.Contains);
+
+    private const string BuiltInsCantBeHidden = "Built-in properties can't be hidden; hide attributes or resource attributes.";
+
+    // Resource attributes ingest copies to a built-in property (which can't be hidden), so hiding them would hide nothing.
+    private static readonly FrozenDictionary<string, string> BuiltInCopies = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["service.name"] = "@Service",
+        ["deployment.environment.name"] = "@Environment",
+        ["deployment.environment"] = "@Environment",
+    }.ToFrozenDictionary(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A hidden name as TQL writes it: one attribute (<c>Email</c>, <c>`user.email`</c>: a whole top-level attribute,
+    /// with whatever it holds) or a resource attribute (<c>@Resource.host.name</c>); else the error.
+    /// </summary>
+    public static ((bool Resource, string Key)? Name, string? Error) ParseHidden(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return (null, "Enter an attribute name.");
+        }
+
+        // Said before parsing: a condition on one (@Timestamp = 'x') would fail on its value, not on what it names.
+        if (name.TrimStart().StartsWith('@') && !name.TrimStart().StartsWith("@Resource.", StringComparison.OrdinalIgnoreCase))
+        {
+            return (null, BuiltInsCantBeHidden);
+        }
+
+        Property property;
+        try
+        {
+            // The property of a condition the dashboards' ad-hoc filters parse: one property, never a value or query.
+            property = ((Comparison)TqlParser.ParseFilterCondition(name.Trim(), "=", "x")).Property;
+        }
+        catch (Exception ex) when (ex is TqlException or InvalidCastException)
+        {
+            return (null, ex is TqlException tql ? tql.Message : "Enter one attribute name.");
+        }
+
+        return property switch
+        {
+            AttributeProperty { Path: [var key] } => ((false, key), null),
+            AttributeProperty a => (null,
+                $"Hide a whole attribute: {TqlNames.Quote(a.Path[0])} (all of it), or quote a name with dots in it ({TqlNames.Quote(string.Join('.', a.Path))})."),
+            ResourceProperty r when BuiltInCopies.TryGetValue(r.Key, out var copy) => (null,
+                $"{r} is also copied to {copy}, a built-in property, which can't be hidden; filter rows on {copy} instead."),
+            ResourceProperty r => ((true, r.Key), null),
+            BuiltInProperty => (null, BuiltInsCantBeHidden),
+            _ => (null, "Hide an attribute (Email, `user.email`) or a resource attribute (@Resource.host.name), not an expression or computed field."),
+        };
+    }
+
+    /// <summary><paramref name="filter"/> narrowed to the events the scope allows (the scope's filter first).</summary>
+    public Predicate? RestrictEvents(Predicate? filter) => And(EventFilter, filter);
+
+    /// <summary><paramref name="filter"/> narrowed to the spans the scope allows.</summary>
+    public Predicate? RestrictSpans(Predicate? filter) => And(SpanFilter, filter);
+
+    /// <summary>
+    /// Refuses a query (filter, expression, aggregate or piped query, for events or spans) that reads a hidden attribute or
+    /// resource attribute, directly or through a computed field or a piped query's field, with a <see cref="TqlException"/>
+    /// pointing at it. Treating it as missing instead would still let the query tell values apart (through
+    /// <c>has()</c>, a comparison's result, a group, an order), so it is never run.
+    /// </summary>
+    public void CheckReads(TqlNode? node)
+    {
+        if (node is null || (HiddenAttributes.Count == 0 && HiddenResources.Count == 0))
+        {
+            return;
+        }
+
+        foreach (var read in node.Properties())
+        {
+            var hidden = read.Property switch
+            {
+                AttributeProperty { Path: [var key, ..] } when HiddenAttributes.Contains(key) => TqlNames.Name(key),
+                ResourceProperty r when HiddenResources.Contains(r.Key) => r.ToString(),
+                BuiltInProperty { Field: BuiltIn.ErrorGroup } b when HidesErrorGroup => b.ToString(),
+                _ => null,
+            };
+            if (hidden is not null)
+            {
+                throw new TqlException(
+                    read.Via is { } via
+                        ? $"{via} reads {hidden}, which an access policy hides from you."
+                        : $"{hidden} is hidden from you by an access policy.",
+                    read.At);
+            }
+        }
+    }
+
+    /// <summary>Whether <paramref name="name"/> (an attribute path's first key) is hidden.</summary>
+    public bool HidesAttribute(string name) => HiddenAttributes.Contains(name);
+
+    /// <summary>
+    /// Refuses (<see cref="AccessDeniedException"/>) what the scope can't be applied to: anything when a policy is
+    /// broken (<see cref="Problem"/>); <see cref="AccessNeed.Unfiltered"/> data when rows are filtered;
+    /// <see cref="AccessNeed.Unrestricted"/> data when any policy applies.
+    /// </summary>
+    public void Demand(AccessNeed need)
+    {
+        if (Problem is not null)
+        {
+            throw new AccessDeniedException(Problem);
+        }
+
+        if ((need == AccessNeed.Unfiltered && FiltersRows) || (need == AccessNeed.Unrestricted && IsRestricted))
+        {
+            throw new AccessDeniedException(DeniedMessage);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Demand(AccessNeed)"/>, and refuses data made from <paramref name="sources"/> (attributes, as their first
+    /// key) when the scope hides one of them: what such data shows can't be stripped of it.
+    /// </summary>
+    public void Demand(AccessNeed need, IEnumerable<string> sources)
+    {
+        ArgumentNullException.ThrowIfNull(sources);
+        Demand(need);
+        if (HiddenAttributes.Count > 0 && sources.Any(HiddenAttributes.Contains))
+        {
+            throw new AccessDeniedException(DeniedMessage);
+        }
+    }
+
+    /// <summary>What a refused read says.</summary>
+    public const string DeniedMessage = "This isn't available to you: an access policy limits what you can read.";
+
+    /// <summary>Whether the scope lets the caller read <paramref name="e"/> (rows only; see <see cref="Strip(LogEvent)"/>).</summary>
+    /// <param name="caseMapping">How the store changes case, when the filter does (<see cref="EventPredicate.ChangesCase(Predicate)"/>).</param>
+    public bool Allows(LogEvent e, CaseMapping? caseMapping = null)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        if (Problem is not null)
+        {
+            return false;
+        }
+
+        if (EventFilter is null)
+        {
+            return true;
+        }
+
+        var matcher = _matcher ??= EventPredicate.CompileStrict(EventFilter, caseMapping);
+        return matcher(e);
+    }
+
+    /// <summary>
+    /// The event without its hidden attributes and resource attributes, nor its error group when that is hidden
+    /// (<see cref="HidesErrorGroup"/>); the same instance when it has none.
+    /// </summary>
+    public LogEvent Strip(LogEvent e)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        var attributes = Without(e.Attributes, HiddenAttributes);
+        var resource = Without(e.Resource, HiddenResources);
+        var group = HidesErrorGroup ? null : e.ErrorGroup;
+        return attributes is null && resource is null && group == e.ErrorGroup
+            ? e
+            : e with { Attributes = attributes ?? e.Attributes, Resource = resource ?? e.Resource, ErrorGroup = group };
+    }
+
+    /// <summary>The events without their hidden attributes (the same list when nothing is hidden).</summary>
+    public IReadOnlyList<LogEvent> Strip(IReadOnlyList<LogEvent> events)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+        return HiddenAttributes.Count == 0 && HiddenResources.Count == 0 ? events : [.. events.Select(Strip)];
+    }
+
+    /// <summary>
+    /// The span without its hidden attributes (also those of its events and links, which share the attribute namespace)
+    /// and resource attributes, nor its error group when that is hidden.
+    /// </summary>
+    public Span Strip(Span span)
+    {
+        ArgumentNullException.ThrowIfNull(span);
+        if (HiddenAttributes.Count == 0 && HiddenResources.Count == 0)
+        {
+            return span;
+        }
+
+        return span with
+        {
+            Attributes = Without(span.Attributes, HiddenAttributes) ?? span.Attributes,
+            Resource = Without(span.Resource, HiddenResources) ?? span.Resource,
+            Events = [.. span.Events.Select(e => Without(e.Attributes, HiddenAttributes) is { } a ? e with { Attributes = a } : e)],
+            ErrorGroup = HidesErrorGroup ? null : span.ErrorGroup,
+            Links = [.. span.Links.Select(l => Without(l.Attributes, HiddenAttributes) is { } a ? l with { Attributes = a } : l)],
+        };
+    }
+
+    /// <summary>The spans without their hidden attributes.</summary>
+    public IReadOnlyList<Span> Strip(IReadOnlyList<Span> spans)
+    {
+        ArgumentNullException.ThrowIfNull(spans);
+        return HiddenAttributes.Count == 0 && HiddenResources.Count == 0 ? spans : [.. spans.Select(Strip)];
+    }
+
+    /// <summary>A property catalog (autocomplete) without the hidden names and their values.</summary>
+    public PropertyCatalog Strip(PropertyCatalog catalog)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        return HiddenAttributes.Count == 0 && HiddenResources.Count == 0 ? catalog : catalog with
+        {
+            Attributes = [.. catalog.Attributes.Where(a => a.Path.Count == 0 || !HiddenAttributes.Contains(a.Path[0]))],
+            Resource = [.. catalog.Resource.Where(r => !HiddenResources.Contains(r.Key))],
+        };
+    }
+
+    // The dictionary without the hidden keys; null when it has none of them (nothing to copy).
+    private static Dictionary<string, T>? Without<T>(IReadOnlyDictionary<string, T> values, IReadOnlySet<string> hidden)
+    {
+        if (hidden.Count == 0 || !values.Keys.Any(hidden.Contains))
+        {
+            return null;
+        }
+
+        var kept = new Dictionary<string, T>(values.Count, StringComparer.Ordinal);
+        foreach (var (key, value) in values)
+        {
+            if (!hidden.Contains(key))
+            {
+                kept[key] = value;
+            }
+        }
+
+        return kept;
+    }
+
+    private static Predicate? And(Predicate? left, Predicate? right) =>
+        left is null ? right : right is null ? left : new AndPredicate(left, right, right.Span);
+}
+
+/// <summary>What a read needs of the caller's <see cref="AccessScope"/> (<see cref="AccessScope.Demand"/>).</summary>
+public enum AccessNeed
+{
+    /// <summary>Reads the scope narrows itself (events, spans): refused only when a policy is broken.</summary>
+    Scoped,
+
+    /// <summary>Data a row filter can't narrow (totals, error groups, profiles): refused when the scope filters rows.</summary>
+    Unfiltered,
+
+    /// <summary>Data neither a row filter nor hidden attributes can be applied to (metrics): refused when any policy applies.</summary>
+    Unrestricted,
+}
+
+/// <summary>A read the caller's access policy doesn't allow: a 403.</summary>
+public sealed class AccessDeniedException(string message) : Exception(message);

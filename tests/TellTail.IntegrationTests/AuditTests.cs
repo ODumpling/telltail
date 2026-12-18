@@ -82,6 +82,7 @@ public sealed class AuditTests : IAsyncDisposable
         var reportId = 0;
         var pluginInstanceId = 0;
         var accessTokenId = 0;
+        var accessPolicyId = 0;
         var accessToken = "";
         byte[] backup = [];
         var eventId = Guid.Empty;
@@ -107,6 +108,16 @@ public sealed class AuditTests : IAsyncDisposable
             ("UpdateUser", AuditActions.UserRoleChange, () => admin.PatchAsJsonAsync($"/api/users/{userId}", new { role = "Editor" }, Ct)),
             ("ResetUserPassword", AuditActions.UserPasswordReset, () => admin.PostAsJsonAsync($"/api/users/{userId}/password", new { password = NewPassword }, Ct)),
             ("DeleteUser", AuditActions.UserDelete, () => admin.DeleteAsync($"/api/users/{userId}", Ct)),
+            ("CreateAccessPolicy", AuditActions.AccessPolicyCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync(
+                    "/api/access-policies", new { name = "Tenant A", filter = "Tenant = 'secret-ish policy filter'", hiddenAttributes = new[] { "Email" }, roles = new[] { "Viewer" } }, Ct);
+                accessPolicyId = (await response.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateAccessPolicy", AuditActions.AccessPolicyUpdate, () => admin.PutAsJsonAsync(
+                $"/api/access-policies/{accessPolicyId}", new { name = "Tenant A", filter = "Tenant = 'secret-ish policy filter 2'", hiddenAttributes = new[] { "Email", "Phone" }, roles = new[] { "Viewer", "Editor" } }, Ct)),
+            ("DeleteAccessPolicy", AuditActions.AccessPolicyDelete, () => admin.DeleteAsync($"/api/access-policies/{accessPolicyId}", Ct)),
             ("CreateApiKey", AuditActions.ApiKeyCreate, async () =>
             {
                 var response = await admin.PostAsJsonAsync(
@@ -370,6 +381,9 @@ public sealed class AuditTests : IAsyncDisposable
         var adminUser = await db.Users.AsNoTracking().SingleAsync(Ct);
         var key = await db.ApiKeys.AsNoTracking().SingleAsync(k => k.Title == "ci", Ct);
         var publicKey = await db.ApiKeys.AsNoTracking().SingleAsync(k => k.Id == publicKeyId, Ct);
+        Assert.Contains(entries, e => e is { Action: AuditActions.AccessPolicyCreate, TargetType: AuditTargets.AccessPolicy, TargetName: "Tenant A", Details: "Filtered; hidden: Email; roles: Viewer; users: 0; API keys: 0" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AccessPolicyUpdate, TargetName: "Tenant A", Details: "Changed filter; Hid: Phone; Added roles: Editor" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AccessPolicyDelete, TargetName: "Tenant A" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter, group" });
@@ -411,7 +425,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.ReportUpdate, TargetName: "Daily ops", Details: "Changed recipients" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ReportSend, TargetName: "Daily ops", Outcome: AuditOutcome.Success, Details: "Send now: sent" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, publicToken, publicKey.TokenHash, publicKey.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", "assistant-api-key-secret", "report-recipient-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, publicToken, publicKey.TokenHash, publicKey.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish policy filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", "assistant-api-key-secret", "report-recipient-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

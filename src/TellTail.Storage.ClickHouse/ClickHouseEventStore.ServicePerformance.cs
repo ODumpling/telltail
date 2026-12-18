@@ -223,7 +223,7 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
 
     /// <summary>
     /// The requests (of the service and operation when set) starting in [<paramref name="from"/>,
-    /// <see cref="ServicePerformanceQuery.To"/>), each once (its first copy, as <see cref="GetTraceAsync"/>: a GROUP BY
+    /// <see cref="ServicePerformanceQuery.To"/>), each once (its first copy, as <see cref="GetTraceAsync(string, int, CancellationToken)"/>: a GROUP BY
     /// rather than a sort), as request_service, request_name, request_start, request_duration, request_status and
     /// is_current (in the range rather than the previous period). The table's order (service, start) prunes by service.
     /// </summary>

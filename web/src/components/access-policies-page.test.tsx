@@ -1,0 +1,226 @@
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import { parseHidden } from '@/lib/access-policies'
+import type { AccessPolicy, SourcedRead, User } from '@/lib/api'
+import { renderApp, signedIn } from '@/test/render-app'
+
+function policy(overrides: Partial<AccessPolicy>): AccessPolicy {
+  return {
+    id: 1,
+    name: 'Tenant A',
+    description: null,
+    filter: "Tenant = 'a'",
+    hiddenAttributes: ['Email'],
+    roles: ['Viewer'],
+    userIds: [],
+    apiKeyIds: [],
+    createdAt: '2026-12-03T10:00:00Z',
+    updatedAt: '2026-12-03T10:00:00Z',
+    version: 1,
+    problem: null,
+    ...overrides,
+  }
+}
+
+const users: User[] = [
+  { id: 'u-admin', userName: 'admin', role: 'Admin', disabled: false },
+  { id: 'u-vic', userName: 'vic', role: 'Viewer', disabled: false },
+]
+
+type Handler = (init: RequestInit | undefined) => Response
+
+function stubApi(routes: Record<string, Handler>, auth: () => Response = signedIn) {
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input)
+    const handler = routes[`${init?.method ?? 'GET'} ${url}`]
+    if (handler) return handler(init)
+    if (url === '/api/auth/state') return auth()
+    if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
+    if (url === '/api/users') return Response.json(users)
+    if (url === '/api/apikeys' || url === '/api/signals' || url === '/api/computed-fields' || url === '/api/workspaces' || url.startsWith('/api/query-history'))
+      return Response.json([])
+    return url.startsWith('/api/events') ? Response.json({ events: [] }) : new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+/** A Viewer whose access policies filter rows (or only hide attributes, some of what `refused` reads are made from). */
+const restricted = (filtersRows: boolean, refused: SourcedRead[] = []) => () =>
+  Response.json({
+    enabled: true,
+    setupRequired: false,
+    user: { userName: 'vic', role: 'Viewer', access: { policies: ['Tenant A'], filtersRows, hidden: ['Email'], refused, problem: null } },
+  })
+
+describe('Settings > Access policies', () => {
+  it('lists policies with whom they apply to and any problem', async () => {
+    stubApi({
+      'GET /api/access-policies': () =>
+        Response.json([
+          policy({ userIds: ['u-vic', 'gone'], description: 'Support for tenant a' }),
+          policy({ id: 2, name: 'Broken', filter: 'Tenant = ', roles: [], problem: 'Its filter no longer parses: Expected a value.' }),
+        ]),
+    })
+
+    renderApp('/settings/access-policies')
+
+    const rows = await screen.findAllByRole('row')
+    expect(rows).toHaveLength(3)
+    expect(within(rows[1]).getByText('Tenant A')).toBeInTheDocument()
+    expect(within(rows[1]).getByText("Tenant = 'a'")).toBeInTheDocument()
+    expect(within(rows[1]).getByText('Email')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('Viewers, vic, 1 more')).toBeInTheDocument()
+    expect(within(rows[2]).getByRole('alert')).toHaveTextContent('Its filter no longer parses')
+    expect(screen.getByRole('link', { name: 'Access policies' })).toHaveAttribute('aria-current', 'page')
+  })
+
+  it('creates a policy and shows the server’s field errors', async () => {
+    const user = userEvent.setup()
+    let policies: AccessPolicy[] = []
+    const bodies: unknown[] = []
+    let refuse = true
+    stubApi({
+      'GET /api/access-policies': () => Response.json(policies),
+      'POST /api/access-policies': (init) => {
+        const body = JSON.parse(String(init?.body)) as AccessPolicy
+        bodies.push(body)
+        if (refuse) {
+          refuse = false
+          return Response.json({ title: 'Invalid access policy', errors: { filter: ['Unexpected end of the query.'] } }, { status: 400 })
+        }
+        policies = [policy({ ...body, id: 5 })]
+        return Response.json(policies[0], { status: 201 })
+      },
+    })
+
+    renderApp('/settings/access-policies')
+    await user.click(await screen.findByRole('button', { name: 'New policy' }))
+    const form = screen.getByRole('form', { name: 'New access policy' })
+    await user.type(within(form).getByLabelText('Name'), 'Tenant A')
+    await user.type(within(form).getByLabelText('Filter (optional)'), "Tenant = 'a")
+    await user.type(within(form).getByLabelText('Hidden attributes (optional)'), 'Email, `a,b`{enter}@Resource.host.name')
+    await user.click(within(form).getByRole('checkbox', { name: 'Every Viewer' }))
+    await user.click(within(form).getByRole('checkbox', { name: 'vic' }))
+    // Admins are never restricted: not offered.
+    expect(within(form).queryByRole('checkbox', { name: /admin/ })).not.toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Create' }))
+
+    expect(await within(form).findByText('Unexpected end of the query.')).toBeInTheDocument()
+    await user.type(within(form).getByLabelText('Filter (optional)'), "'")
+    await user.click(within(form).getByRole('button', { name: 'Create' }))
+
+    await waitFor(() => expect(screen.queryByRole('form')).not.toBeInTheDocument())
+    expect(bodies[1]).toEqual({
+      name: 'Tenant A',
+      description: null,
+      filter: "Tenant = 'a'",
+      hiddenAttributes: ['Email', '`a,b`', '@Resource.host.name'],
+      roles: ['Viewer'],
+      userIds: ['u-vic'],
+      apiKeyIds: [],
+    })
+    expect(await screen.findByText('Tenant A')).toBeInTheDocument()
+  })
+
+  it('saves with the version read and says when someone changed it meanwhile', async () => {
+    const user = userEvent.setup()
+    let sent: unknown
+    stubApi({
+      'GET /api/access-policies': () => Response.json([policy({ version: 3 })]),
+      'PUT /api/access-policies/1': (init) => {
+        sent = JSON.parse(String(init?.body))
+        return Response.json({ title: 'The access policy changed meanwhile; reload and try again.' }, { status: 409 })
+      },
+    })
+
+    renderApp('/settings/access-policies')
+    await user.click(await screen.findByRole('button', { name: 'Edit Tenant A' }))
+    const form = screen.getByRole('form', { name: 'Edit Tenant A' })
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+
+    expect(await within(form).findByRole('alert')).toHaveTextContent('Someone changed this policy meanwhile')
+    expect(sent).toMatchObject({ name: 'Tenant A', version: 3, hiddenAttributes: ['Email'] })
+  })
+
+  it('splits hidden names on lines and commas outside backticks', () => {
+    expect(parseHidden(' Email ,\n\n`user.email`, `a,b`\n@Resource.host.name ')).toEqual(['Email', '`user.email`', '`a,b`', '@Resource.host.name'])
+  })
+})
+
+describe('Access policies for a restricted user', () => {
+  it('hide the pages a row filter can’t narrow, and metrics', async () => {
+    stubApi({}, restricted(true))
+
+    renderApp('/events')
+
+    const nav = await screen.findByRole('navigation', { name: 'Main' })
+    await waitFor(() => expect(nav).toHaveTextContent('Events'))
+    for (const label of ['Errors', 'Services', 'Service map', 'Metrics', 'Profiles']) expect(nav).not.toHaveTextContent(label)
+    expect(nav).toHaveTextContent('Traces')
+  })
+
+  it('keep unfiltered pages for a policy that only hides attributes, but not metrics', async () => {
+    stubApi({}, restricted(false))
+
+    renderApp('/events')
+
+    const nav = await screen.findByRole('navigation', { name: 'Main' })
+    await waitFor(() => expect(nav).toHaveTextContent('Errors'))
+    expect(nav).toHaveTextContent('Service map')
+    expect(nav).not.toHaveTextContent('Metrics')
+  })
+
+  it('hide and explain what a hidden attribute is made into', async () => {
+    stubApi({}, restricted(false, ['serviceMap']))
+
+    renderApp('/service-map')
+
+    const nav = await screen.findByRole('navigation', { name: 'Main' })
+    await waitFor(() => expect(nav).toHaveTextContent('Errors'))
+    expect(nav).not.toHaveTextContent('Service map')
+    expect(await screen.findByRole('alert')).toHaveTextContent('An access policy hides attributes this page is made from')
+  })
+
+  it('hide the links to those pages from the ones they can open', async () => {
+    const id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    const common = { ingestedAt: '2026-12-03T12:00:01Z', service: 'checkout', environment: null, traceId, spanId: '00f067aa0ba902b7', attributes: {}, resource: {}, apiKeyId: null }
+    const event = { ...common, id, timestamp: '2026-12-03T12:00:00Z', level: 'Error', messageTemplate: 'failed', message: 'failed', templateHash: 1, exception: 'System.Exception: boom', errorGroup: 'aaaaaaaaaaaaaaaa' }
+    const span = { ...common, parentSpanId: null, name: 'render', kind: 'Server', start: '2026-12-03T12:00:00Z', durationNs: 40_000_000, status: 'Unset', statusMessage: null, events: [], links: [] }
+    const routes = {
+      [`GET /api/events/${id}`]: () => Response.json(event),
+      [`GET /api/events/${id}/computed`]: () => Response.json([]),
+      [`GET /api/traces/${traceId}`]: () => Response.json({ traceId, spans: [span], truncated: false }),
+    }
+    const opened = async (path: string, ready: () => Promise<HTMLElement>, auth: () => Response) => {
+      stubApi(routes, auth)
+      const { unmount } = renderApp(path)
+      await ready()
+      // The navigation tells when the sign-in (and its policies) is known.
+      await waitFor(() => expect(screen.getByRole('navigation', { name: 'Main' })).toHaveTextContent('Events'))
+      const links = screen.getAllByRole('link').map((link) => `${link.textContent} ${link.getAttribute('href')}`)
+      unmount()
+      return links.filter((link) => /^(Open its error group|View profile) |^Service map .*range/.test(link)).length
+    }
+    const pages: [string, () => Promise<HTMLElement>][] = [
+      [`/events?event=${id}`, () => screen.findByText('System.Exception: boom')],
+      [`/traces/${traceId}`, () => screen.findByRole('complementary', { name: 'Span details' })],
+      ['/traces?range=1h', () => screen.findByRole('heading', { name: 'Traces' })],
+    ]
+
+    for (const [path, ready] of pages) {
+      expect({ path, links: await opened(path, ready, signedIn) }).toEqual({ path, links: 1 })
+      expect({ path, links: await opened(path, ready, restricted(true)) }).toEqual({ path, links: 0 })
+    }
+  })
+
+  it('explain a page opened directly', async () => {
+    stubApi({}, restricted(true))
+
+    renderApp('/metrics')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('An access policy limits what you can read')
+  })
+})

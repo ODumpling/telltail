@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { ErrorsPage } from '@/components/errors-page'
 import type { ErrorGroupSort, ErrorGroupStatusFilter } from '@/lib/api'
 import { parseTimeRange, type TimeRange } from '@/lib/time-range'
@@ -30,5 +31,9 @@ export const Route = createFileRoute('/errors/')({
       to,
     }
   },
-  component: ErrorsPage,
+  component: () => (
+    <AccessGate need="errors">
+      <ErrorsPage />
+    </AccessGate>
+  ),
 })

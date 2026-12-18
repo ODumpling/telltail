@@ -46,6 +46,16 @@ internal static class MetadataSamples
         var admin = server.CreateAuthenticatedClient();
         server.CreateAuthenticatedClient(Role.Viewer);
         token = await CreateApiKey(admin);
+        // An access policy, on a read key of its own and the admin (whom it never restricts), so policies are copied too.
+        var reader = await admin.PostAsJsonAsync("/api/apikeys", new { title = "reports", permissions = new[] { "read" } }, Ct);
+        Assert.Equal(HttpStatusCode.Created, reader.StatusCode);
+        var readerId = (await reader.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("apiKey").GetProperty("id").GetInt32();
+        var adminId = (await admin.GetFromJsonAsync<JsonElement>("/api/users", Ct)).EnumerateArray()
+            .Single(u => u.GetProperty("userName").GetString() == TellTailFactory.AdminUserName).GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync(
+            "/api/access-policies",
+            new { name = "Billing only", description = "Reports", filter = "@Service = 'billing'", hiddenAttributes = new[] { "Secret", "@Resource.host.name" }, userIds = new[] { adminId }, apiKeyIds = new[] { readerId } },
+            Ct)).StatusCode);
         // A public (browser) key, so its origins and rate limits are copied too.
         Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync(
             "/api/apikeys",

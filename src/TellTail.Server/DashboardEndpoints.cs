@@ -6,12 +6,15 @@ using TellTail.Data.Dashboards;
 
 namespace TellTail.Server;
 
-/// <summary>Dashboards: <c>/api/dashboards</c>. Viewers read; Editors create, edit and delete.</summary>
+/// <summary>
+/// Dashboards: <c>/api/dashboards</c>. Viewers read; Editors create, edit and delete. One that a report shows which reads
+/// more than a restricted Editor may can't be changed by them (403, <see cref="ReportAccess"/>).
+/// </summary>
 public static class DashboardEndpoints
 {
     public static RouteGroupBuilder MapDashboardEndpoints(this RouteGroupBuilder api)
     {
-        var dashboards = api.MapGroup("/dashboards").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var dashboards = api.MapGroup("/dashboards").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         dashboards.MapGet("", List).WithName("ListDashboards");
         dashboards.MapGet("/{id:int}", Get).WithName("GetDashboard");
 
@@ -45,10 +48,15 @@ public static class DashboardEndpoints
     }
 
     private static async Task<IResult> Update(
-        int id, DashboardInput request, DashboardService dashboards, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, DashboardInput request, DashboardService dashboards, ReportAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeDashboardAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(ReportAccess.DashboardDenied);
+        }
+
         var (before, dashboard, errors, conflict) = await dashboards.UpdateAsync(id, request, cancellationToken);
         if (conflict)
         {

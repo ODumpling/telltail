@@ -1,0 +1,196 @@
+using System.Globalization;
+using Microsoft.EntityFrameworkCore;
+using TellTail.Data;
+using TellTail.Data.Access;
+using TellTail.Data.Audit;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// Access policies (#181): <c>/api/access-policies</c>, Admins only. A policy's filter is ANDed into every read of the
+/// callers it applies to, and its hidden attributes are kept from them (<see cref="AccessPolicy"/>). A change applies at
+/// once, on every node; an update from an older <c>version</c> is 409.
+/// </summary>
+public static class AccessPolicyEndpoints
+{
+    public static RouteGroupBuilder MapAccessPolicyEndpoints(this RouteGroupBuilder api)
+    {
+        var policies = api.MapGroup("/access-policies").RequireAuthorization(UserAuthentication.AdminPolicy);
+        policies.MapGet("", List).WithName("ListAccessPolicies");
+        policies.MapGet("/{id:int}", Get).WithName("GetAccessPolicy");
+        policies.MapPost("", Create).WithName("CreateAccessPolicy");
+        policies.MapPut("/{id:int}", Update).WithName("UpdateAccessPolicy");
+        policies.MapDelete("/{id:int}", Delete).WithName("DeleteAccessPolicy");
+        return api;
+    }
+
+    private static async Task<IResult> List(AccessPolicyService policies, CancellationToken cancellationToken) =>
+        TypedResults.Ok((await policies.ListAsync(cancellationToken)).Select(ToDto));
+
+    private static async Task<IResult> Get(int id, AccessPolicyService policies, CancellationToken cancellationToken) =>
+        await policies.GetAsync(id, cancellationToken) is { } policy ? TypedResults.Ok(ToDto(policy)) : TypedResults.NotFound();
+
+    private static async Task<IResult> Create(
+        AccessPolicyInput request, AccessPolicyService policies, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        AccessPolicy? policy;
+        Dictionary<string, string[]>? errors;
+        try
+        {
+            (policy, errors) = await policies.CreateAsync(request, cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // Another policy took the name meanwhile (it is unique).
+            return Conflict();
+        }
+
+        if (errors is not null)
+        {
+            return Invalid(errors);
+        }
+
+        await audit.RecordAsync(AuditActions.AccessPolicyCreate, Target(policy!), Describe(policy!), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return TypedResults.Created($"/api/access-policies/{policy!.Id}", ToDto(policy));
+    }
+
+    private static async Task<IResult> Update(
+        int id, AccessPolicyInput request, AccessPolicyService policies, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        (AccessPolicy? Before, AccessPolicy? Policy, Dictionary<string, string[]>? Errors) change;
+        try
+        {
+            change = await policies.UpdateAsync(id, request, cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // Changed (or its name taken) meanwhile: the concurrency token, or the unique name.
+            return Conflict();
+        }
+
+        if (change.Errors is { } errors)
+        {
+            return Invalid(errors);
+        }
+
+        if (change is not { Before: { } before, Policy: { } policy })
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(AuditActions.AccessPolicyUpdate, Target(policy), Changes(before, policy), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return TypedResults.Ok(ToDto(policy));
+    }
+
+    private static async Task<IResult> Delete(int id, AccessPolicyService policies, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await policies.DeleteAsync(id, cancellationToken) is not { } policy)
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(AuditActions.AccessPolicyDelete, Target(policy), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return TypedResults.NoContent();
+    }
+
+    private static IResult Invalid(Dictionary<string, string[]> errors) =>
+        TypedResults.ValidationProblem(errors, title: "Invalid access policy");
+
+    private static IResult Conflict() =>
+        TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "The access policy changed meanwhile; reload and try again.");
+
+    private static AuditTarget Target(AccessPolicy policy) =>
+        new(AuditTargets.AccessPolicy, policy.Id.ToString(CultureInfo.InvariantCulture), policy.Name);
+
+    // What it does, for the audit log: whether it filters (not the filter: its values may be ones the log shouldn't hold,
+    // as with other filters), what it hides and whom it applies to (users and keys by count).
+    private static string Describe(AccessPolicy policy) =>
+        $"{(policy.Filter is null ? "No filter" : "Filtered")}; hidden: {(policy.HiddenAttributes.Count == 0 ? "(none)" : string.Join(", ", policy.HiddenAttributes))}; "
+        + $"roles: {(policy.Roles.Count == 0 ? "(none)" : string.Join(", ", policy.Roles))}; "
+        + string.Create(CultureInfo.InvariantCulture, $"users: {policy.UserIds.Count}; API keys: {policy.ApiKeyIds.Count}");
+
+    private static string Changes(AccessPolicy before, AccessPolicy after)
+    {
+        var parts = new List<string>();
+        if (before.Name != after.Name)
+        {
+            parts.Add($"Renamed from {before.Name}");
+        }
+
+        if (before.Description != after.Description)
+        {
+            parts.Add("Changed description");
+        }
+
+        if (before.Filter != after.Filter)
+        {
+            parts.Add("Changed filter");
+        }
+
+        List(parts, "Hid", after.HiddenAttributes.Except(before.HiddenAttributes, StringComparer.Ordinal));
+        List(parts, "Unhid", before.HiddenAttributes.Except(after.HiddenAttributes, StringComparer.Ordinal));
+        List(parts, "Added roles", after.Roles.Except(before.Roles, StringComparer.Ordinal));
+        List(parts, "Removed roles", before.Roles.Except(after.Roles, StringComparer.Ordinal));
+        Count(parts, "users", after.UserIds.Except(before.UserIds, StringComparer.Ordinal).Count(), before.UserIds.Except(after.UserIds, StringComparer.Ordinal).Count());
+        Count(parts, "API keys", after.ApiKeyIds.Except(before.ApiKeyIds).Count(), before.ApiKeyIds.Except(after.ApiKeyIds).Count());
+        return parts.Count == 0 ? "No change" : string.Join("; ", parts);
+
+        static void List(List<string> parts, string label, IEnumerable<string> names)
+        {
+            var list = names.ToList();
+            if (list.Count > 0)
+            {
+                parts.Add($"{label}: {string.Join(", ", list)}");
+            }
+        }
+
+        static void Count(List<string> parts, string what, int added, int removed)
+        {
+            if (added > 0)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"Added {added} {what}"));
+            }
+
+            if (removed > 0)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"Removed {removed} {what}"));
+            }
+        }
+    }
+
+    private static AccessPolicyDto ToDto(AccessPolicy policy) => new(
+        policy.Id,
+        policy.Name,
+        policy.Description,
+        policy.Filter,
+        policy.HiddenAttributes,
+        policy.Roles,
+        policy.UserIds,
+        policy.ApiKeyIds,
+        policy.CreatedAt,
+        policy.UpdatedAt,
+        policy.Version,
+        AccessPolicyService.Problem(policy));
+
+    /// <param name="Problem">Why it can't be applied (its callers then read nothing); null when it can.</param>
+    public sealed record AccessPolicyDto(
+        int Id,
+        string Name,
+        string? Description,
+        string? Filter,
+        IReadOnlyList<string> HiddenAttributes,
+        IReadOnlyList<string> Roles,
+        IReadOnlyList<string> UserIds,
+        IReadOnlyList<int> ApiKeyIds,
+        DateTimeOffset CreatedAt,
+        DateTimeOffset UpdatedAt,
+        int Version,
+        string? Problem);
+}

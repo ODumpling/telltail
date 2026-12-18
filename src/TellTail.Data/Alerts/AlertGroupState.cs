@@ -103,6 +103,12 @@ public sealed class AlertGroupState : IAlertSeriesState
     public bool Muted { get; set; }
 
     /// <summary>
+    /// The access scope the rule read through when its results last had this group (as <see cref="AlertRule.RunScopeKey"/>):
+    /// a user an access policy restricts is shown only the groups of the scope the rule reads through now.
+    /// </summary>
+    public string? ScopeKey { get; set; }
+
+    /// <summary>
     /// Each channel's delivery state for this group, matched to the rule's links by <see cref="AlertGroupChannel.Revision"/>:
     /// a channel added again or pointed somewhere new starts afresh.
     /// </summary>
@@ -140,7 +146,7 @@ public sealed record AlertGroupChannel : IChannelDelivery
     /// <summary>
     /// While this channel still has its resolve due (<see cref="FiringNotified"/> on an OK group): why the group resolved,
     /// when the resolve said (an anomaly rule's series resolved without a baseline, or by its baseline learning a level
-    /// shift), so the resolve sent again says so too. Null otherwise.
+    /// shift, or what the rule reads changed), so the resolve sent again says so too. Null otherwise.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ResolveReason { get; set; }

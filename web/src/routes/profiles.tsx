@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { ProfilesPage } from '@/components/profiles-page'
 import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -28,5 +29,9 @@ export const Route = createFileRoute('/profiles')({
       to,
     }
   },
-  component: ProfilesPage,
+  component: () => (
+    <AccessGate need="unfiltered">
+      <ProfilesPage />
+    </AccessGate>
+  ),
 })

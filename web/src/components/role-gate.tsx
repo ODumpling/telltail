@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { authStateQuery, type Role } from '@/lib/api'
-import { hasRole } from '@/lib/auth'
+import { accessAllows, hasRole, type AccessNeed } from '@/lib/auth'
 
 /** Renders `children` only for users with at least the `minimum` role; others get a short explanation (UI only: the server enforces). */
 export function RoleGate({ minimum, children }: { minimum: Role; children: ReactNode }) {
@@ -11,6 +11,31 @@ export function RoleGate({ minimum, children }: { minimum: Role; children: React
     <p role="alert" className="text-sm text-muted-foreground">
       Only {minimum === 'Admin' ? 'Admins' : `${minimum}s and Admins`} can use this page. Ask an Admin if you need
       access.
+    </p>
+  )
+}
+
+/** Renders `children` (a link to a page) only when the user's access policies allow what that page `need`s; others get nothing. */
+export function IfAllowed({ need, children }: { need: AccessNeed; children: ReactNode }) {
+  const { data } = useQuery(authStateQuery)
+  return accessAllows(data, need) ? children : null
+}
+
+/**
+ * Renders `children` only when the user's access policies allow what the page `need`s (`accessAllows`); others get a
+ * short explanation (UI only: the server refuses the reads).
+ */
+export function AccessGate({ need, children }: { need: AccessNeed; children: ReactNode }) {
+  const { data } = useQuery(authStateQuery)
+  if (accessAllows(data, need)) return children
+  return (
+    <p role="alert" className="p-6 text-sm text-muted-foreground">
+      {need === 'unrestricted'
+        ? 'An access policy limits what you can read, so this page isn’t available to you.'
+        : data?.user?.access?.filtersRows || data?.user?.access?.problem
+          ? 'An access policy limits which events and spans you can read, so this page isn’t available to you.'
+          : 'An access policy hides attributes this page is made from, so it isn’t available to you.'}{' '}
+      Ask an Admin if you need it.
     </p>
   )
 }

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
 using TellTail.Core.Errors;
 using TellTail.Core.Events;
 using TellTail.Core.Traces;
@@ -36,7 +37,7 @@ public static class ErrorEndpoints
 
     public static RouteGroupBuilder MapErrorEndpoints(this RouteGroupBuilder api)
     {
-        var errors = api.MapGroup("/errors");
+        var errors = api.MapGroup("/errors").WithDataAccess(DataAccess.Unfiltered, AccessScope.ErrorGroupSources);
         errors.MapGet("", List).WithName("ListErrorGroups").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         errors.MapGet("/{fingerprint}", Get).WithName("GetErrorGroup").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         errors.MapPut("/{fingerprint}/status", SetStatus).WithName("SetErrorGroupStatus").RequireAuthorization(UserAuthentication.EditorPolicy).WithQueryLimits();
@@ -275,7 +276,7 @@ public static class ErrorEndpoints
 
         // Changed now, after any storage reads: other nodes read status changes by this time.
         group.StatusChangedAt = time.GetUtcNow();
-        group.StatusChangedBy = http.User.GetRole() is not null ? Cut(http.User.Identity?.Name, ErrorGroup.MaxNameLength) : null;
+        group.StatusChangedBy = http.User.GetRole() is not null ? Cut(http.User.GetUserName(), ErrorGroup.MaxNameLength) : null;
 
         // The status and its audit entry are saved together.
         await using var transaction = await db.Database.BeginTransactionAsync(CancellationToken.None);

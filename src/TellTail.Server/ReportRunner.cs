@@ -1,20 +1,23 @@
 using System.Buffers;
+using System.Data;
 using System.Globalization;
 using System.Net;
-using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using MimeKit;
 using TellTail.Alerts;
 using TellTail.Alerts.Email;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Alerts;
 using TellTail.Data.Dashboards;
 using TellTail.Data.LookupTables;
@@ -28,22 +31,16 @@ using TellTail.Shipping;
 namespace TellTail.Server;
 
 /// <summary>
-/// Who a report's queries read as: its owner (<see cref="Report.OwnerId"/>) for a run, the editor for a preview. Null
-/// <see cref="UserId"/>: the server itself (a report saved while sign-in is off).
+/// Who a report's queries read as, and through which access policies (#181): its owner (<see cref="Report.OwnerId"/>),
+/// through theirs as they are when the run is made, or for a preview the editor. Null <see cref="UserId"/>: the server
+/// itself (sign-in is off, so nobody is restricted).
 /// </summary>
 /// <remarks>
-/// The seam for row and field access control: every query a report runs goes through
-/// <see cref="ReportRunner"/>'s one query path with this reader, so scoping what a user may read applies to reports by
-/// scoping that path by <see cref="Principal"/>. Today every user reads every event, so it only decides whether the
-/// report runs at all (its owner must still exist, be enabled and be an Editor; a report saved while sign-in was off
-/// doesn't run once it is on). What scoping must also settle: a report's dashboard, signals and channels can be edited by
-/// any Editor without saving the report, so one who reads less than its owner could change what it runs as the owner, or
-/// who gets it.
+/// Every query a report runs reads through <see cref="Scope"/> (<see cref="StoreReads.EventsFor"/>,
+/// <see cref="StoreReads.MetricsFor"/>). What it reads through can be changed without saving the report, by any Editor:
+/// <see cref="ReportAccess"/> says who may.
 /// </remarks>
-public sealed record ReportReader(string? UserId, string? UserName, ClaimsPrincipal Principal)
-{
-    public static readonly ReportReader Server = new(null, null, new ClaimsPrincipal(new ClaimsIdentity()));
-}
+public sealed record ReportReader(string? UserId, string? UserName, AccessScope Scope);
 
 /// <summary>A report's attachment.</summary>
 public sealed record ReportAttachment(string FileName, string ContentType, byte[] Content);
@@ -94,6 +91,7 @@ public sealed class EmailReportMailer(EmailNotifier email) : IReportMailer
 /// </summary>
 public sealed partial class ReportRunner(
     IServiceScopeFactory scopes,
+    StoreReads reads,
     IReportMailer mailer,
     MetadataRestoreGate restores,
     IOptions<ReportOptions> options,
@@ -117,16 +115,17 @@ public sealed partial class ReportRunner(
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     /// <summary>
-    /// Who <paramref name="report"/> reads as, or why it can't run: its owner must still exist, be enabled and be allowed
-    /// to send reports, an Editor (whoever saves it becomes its owner).
+    /// Who <paramref name="report"/> reads as (through <paramref name="access"/>, its owner's scope as read with it), or why
+    /// it can't run: its owner must still exist, be enabled and be allowed to send reports, an Editor (whoever saves it
+    /// becomes its owner).
     /// </summary>
-    public async Task<(ReportReader? Reader, string? Error)> ReaderAsync(Report report, CancellationToken cancellationToken)
+    private async Task<(ReportReader? Reader, string? Error)> ReaderAsync(Report report, AccessScope? access, CancellationToken cancellationToken)
     {
         if (report.OwnerId is null)
         {
             return auth.Value.Enabled
                 ? (null, "It was saved while sign-in was off, so it has no owner to read as: save it to make yourself its owner.")
-                : (ReportReader.Server, null);
+                : (new ReportReader(null, null, AccessScope.Unrestricted), null);
         }
 
         await using var scope = scopes.CreateAsyncScope();
@@ -149,8 +148,9 @@ public sealed partial class ReportRunner(
             return (null, $"It reads as {user.UserName}, who is no longer an Editor: save it to make yourself its owner.");
         }
 
-        var principal = await scope.ServiceProvider.GetRequiredService<IUserClaimsPrincipalFactory<TellTailUser>>().CreateAsync(user);
-        return (new ReportReader(user.Id, user.UserName, principal), null);
+        return access is null
+            ? (null, $"It reads as {user.UserName}, whose access changed while it was being made: send it again.")
+            : (new ReportReader(user.Id, user.UserName, access), null);
     }
 
     /// <summary>
@@ -209,26 +209,28 @@ public sealed partial class ReportRunner(
         {
             while (true)
             {
-                if (await LoadAsync(id, at, claim, readIn, making.Token) is not { Report: var report })
+                if (await LoadAsync(id, at, claim, readIn, making.Token) is not { Report: var report, Access: var access })
                 {
                     return null;
                 }
 
-                var (reader, readerError) = await ReaderAsync(report, making.Token);
+                var (reader, readerError) = await ReaderAsync(report, access, making.Token);
                 var build = reader is null ? new ReportBuild(null, readerError, [], at, at, at) : await BuildAsync(report, reader, at, making.Token);
 
                 // The last read before it is sent, of everything that can stop it: making it takes a while, and it may have
-                // been changed, or its owner disabled or demoted, meanwhile.
-                if (await LoadAsync(id, at, claim, readIn, making.Token) is not var (current, ownerMay))
+                // been changed, or its owner disabled, demoted or put under other access policies, meanwhile.
+                if (await LoadAsync(id, at, claim, readIn, making.Token) is not var (current, ownerMay, accessNow))
                 {
                     return null;
                 }
 
-                if (current.Version == report.Version)
+                // Other policies: it is made again, as what they let its owner read now.
+                var sameAccess = reader is null || !ownerMay || (accessNow is not null && AlertScopes.KeyOf(accessNow) == AlertScopes.KeyOf(reader.Scope));
+                if (current.Version == report.Version && sameAccess)
                 {
                     if (reader is not null && !ownerMay)
                     {
-                        var (_, error) = await ReaderAsync(current, making.Token);
+                        var (_, error) = await ReaderAsync(current, accessNow, making.Token);
                         build = new ReportBuild(null, error ?? "Its owner lost access while it was being made.", [], at, at, at);
                     }
 
@@ -257,9 +259,10 @@ public sealed partial class ReportRunner(
     /// <paramref name="claim"/> no longer holds (it was disabled or rescheduled); for one sent by hand, if it isn't marked
     /// as being sent since <paramref name="at"/> any more: another node restored the metadata, where the same id and
     /// version can be another report (<paramref name="readIn"/> tells of restores on this node only). <c>OwnerMay</c>: whether its owner (if it
-    /// has one) is there, enabled and an Editor, as <see cref="ReaderAsync"/> asks.
+    /// has one) is there, enabled and an Editor, as <see cref="ReaderAsync"/> asks. <c>Access</c>: what its owner may read
+    /// (<see cref="AccessScope"/>); null when they are gone, disabled or without a role, or it has none while sign-in is on.
     /// </summary>
-    private async Task<(Report Report, bool OwnerMay)?> LoadAsync(int id, DateTimeOffset at, ReportClaim? claim, long readIn, CancellationToken cancellationToken)
+    private async Task<(Report Report, bool OwnerMay, AccessScope? Access)?> LoadAsync(int id, DateTimeOffset at, ReportClaim? claim, long readIn, CancellationToken cancellationToken)
     {
         using var hold = await restores.TryEnterAsync(readIn, cancellationToken);
         if (hold is null)
@@ -276,6 +279,14 @@ public sealed partial class ReportRunner(
 
         // One query, not split ones: an edit saved between those would mix its recipients with the version before it, and one
         // between the report and its owner would go unseen.
+        // The owner's access policies take queries of their own, as of the same moment: a snapshot (on SQLite a deferred
+        // transaction, which only reads: the default one would wait for, and hold back, every writer).
+        await db.Database.OpenConnectionAsync(cancellationToken);
+        var connection = db.Database.GetDbConnection();
+        await using var snapshot = connection is SqliteConnection sqlite
+            ? sqlite.BeginTransaction(deferred: true)
+            : await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken);
+        await db.Database.UseTransactionAsync(snapshot, cancellationToken);
         var editors = Role.AtLeast(Role.Editor).Select(Role.Id).ToArray();
         var found = await reports.Include(r => r.Dashboard).Include(r => r.Channels).Include(r => r.Signals).AsSingleQuery()
             .Select(r => new
@@ -285,7 +296,16 @@ public sealed partial class ReportRunner(
                     || db.Users.Any(u => u.Id == r.OwnerId && !u.Disabled && db.UserRoles.Any(ur => ur.UserId == u.Id && editors.Contains(ur.RoleId))),
             })
             .SingleOrDefaultAsync(cancellationToken);
-        return found is null ? null : (found.Report, found.OwnerMay);
+        if (found is null)
+        {
+            return null;
+        }
+
+        var access = !auth.Value.Enabled ? AccessScope.Unrestricted
+            : found.Report.OwnerId is { } owner
+                ? await scope.ServiceProvider.GetRequiredService<AccessPolicyService>().ScopeForStoredUserAsync(owner, cancellationToken: cancellationToken)
+                : null;
+        return (found.Report, found.OwnerMay, access);
     }
 
     /// <summary>
@@ -768,13 +788,12 @@ public sealed partial class ReportRunner(
 
     /// <summary>
     /// Runs an aggregate or metric query as <c>POST /api/query</c> does, under <c>Query:Timeout</c>, reading as
-    /// <paramref name="reader"/> (see <see cref="ReportReader"/>), its <c>now()</c> being <paramref name="at"/> (so a
+    /// <paramref name="reader"/>, its <c>now()</c> being <paramref name="at"/> (so a
     /// late run counts what one on time would): the result, or why it failed.
     /// </summary>
     private async Task<(AggregateResult? Result, string? Error)> AggregateAsync(
         ReportReader reader, QueryEndpoints.QueryRequest request, DateTimeOffset at, CancellationToken cancellationToken)
     {
-        _ = reader; // Row and field access control scopes the query here (see ReportReader).
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
         try
@@ -783,13 +802,14 @@ public sealed partial class ReportRunner(
                 limits.Value.Timeout,
                 token => QueryEndpoints.RunAsync(
                     request,
-                    services.GetRequiredService<IEventQuery>(),
-                    services.GetRequiredService<IMetricQuery>(),
+                    reads.EventsFor(reader.Scope),
+                    reads.MetricsFor(reader.Scope),
                     services.GetRequiredService<SignalService>(),
                     limits,
                     time,
                     services.GetRequiredService<LookupTableService>(),
                     services.GetRequiredService<LookupTableCache>(),
+                    new FixedAccessScope(reader.Scope),
                     at,
                     token),
                 cancellationToken);
@@ -801,7 +821,7 @@ public sealed partial class ReportRunner(
                 _ => (null, "The query failed."),
             };
         }
-        catch (Exception ex) when (ex is QueryTimeoutException or QueryTooLargeException)
+        catch (Exception ex) when (ex is QueryTimeoutException or QueryTooLargeException or AccessDeniedException or TqlException)
         {
             return (null, ex.Message);
         }
@@ -903,10 +923,9 @@ public sealed partial class ReportRunner(
         Report report, ReportReader reader, string filter, DateTimeOffset from, DateTimeOffset to, DateTimeOffset at, int rows, List<string> notes,
         CancellationToken cancellationToken)
     {
-        _ = reader; // Row and field access control scopes the search here (see ReportReader).
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
-        var query = services.GetRequiredService<IEventQuery>();
+        var query = reads.EventsFor(reader.Scope);
         var max = options.Value.MaxAttachmentBytes;
         try
         {
@@ -914,7 +933,7 @@ public sealed partial class ReportRunner(
             {
                 var signals = string.Join(',', report.Signals.Select(s => s.Id));
                 var (combined, invalid) = await EventEndpoints.ResolveFilterAsync(
-                    filter, signals, from, to, services.GetRequiredService<SignalService>(), limits.Value, time, token);
+                    filter, signals, from, to, services.GetRequiredService<SignalService>(), limits.Value, time, new FixedAccessScope(reader.Scope), token);
                 if (invalid is not null)
                 {
                     throw new ReportFailedException(invalid switch
@@ -982,7 +1001,7 @@ public sealed partial class ReportRunner(
                 return output.WrittenSpan[..kept].ToArray();
             }, cancellationToken);
         }
-        catch (Exception ex) when (ex is QueryTimeoutException or QueryTooLargeException)
+        catch (Exception ex) when (ex is QueryTimeoutException or QueryTooLargeException or AccessDeniedException or TqlException)
         {
             throw new ReportFailedException(ex.Message);
         }

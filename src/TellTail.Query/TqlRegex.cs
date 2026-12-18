@@ -43,10 +43,13 @@ namespace TellTail.Query;
 /// timeout, not one per value.
 /// </para>
 /// <para>
-/// Known differences: live tail's <c>\b</c>/<c>\B</c> also count non-ASCII letters and digits as word characters; once
-/// a pattern has timed out, the linear-time engine can extract another iteration of a group inside a repeat; and case
-/// folding and <c>\p{...}</c> follow each engine's Unicode tables (.NET's, and the RE2 builds of DuckDB and ClickHouse,
-/// differ in version), so newer or unusual characters can fold or classify differently.
+/// Known differences: once a pattern has timed out, the linear-time engine's <c>\b</c>/<c>\B</c> also count non-ASCII
+/// letters and digits as word characters, and it can extract another iteration of a group inside a repeat
+/// (<see cref="Matcher.Decide"/> and <see cref="Matcher.TryExtract"/> ask the backtracking engine there again, and say that
+/// can't be told when it times out on the value); and case folding
+/// and <c>\p{...}</c> follow each engine's Unicode tables (.NET's, and the RE2 builds of DuckDB and ClickHouse, differ in
+/// version), so newer or unusual characters can fold or classify differently
+/// (<see cref="Matcher.DependsOnUnicodeTables"/>).
 /// </para>
 /// </remarks>
 public static class TqlRegex
@@ -83,7 +86,7 @@ public static class TqlRegex
         }
 
         var parser = new Parser(pattern);
-        var matcher = new Matcher(pattern, parser.Run(), parser.Groups, parser.EmptyGroupInRepeat);
+        var matcher = new Matcher(pattern, parser.Run(), parser);
         if (Cache.Count >= CacheSize)
         {
             Cache.Clear();
@@ -122,18 +125,32 @@ public static class TqlRegex
         // A capturing group that can match empty text, repeated where the engines extract different text (see Parser).
         private readonly TextSpan? _emptyGroupInRepeat;
 
-        internal Matcher(string pattern, string translated, int groups, TextSpan? emptyGroupInRepeat)
+        // Whether the pattern has a \b or \B, which the linear-time engine reads otherwise around non-ASCII letters.
+        private readonly bool _boundaries;
+
+        // translated: the pattern for the backtracking engine, as parser (done) ran it.
+        internal Matcher(string pattern, string translated, Parser parser)
         {
-            Groups = groups;
-            _emptyGroupInRepeat = emptyGroupInRepeat;
+            Groups = parser.Groups;
+            DependsOnUnicodeTables = parser.DependsOnUnicodeTables;
+            _emptyGroupInRepeat = parser.EmptyGroupInRepeat;
+            _boundaries = parser.Boundaries;
             _backtracking = new Regex(translated, RegexOptions.CultureInvariant, BacktrackingTimeout);
-            _linear = new(() => LinearOf(translated));
+            _linear = new(() => LinearOf(_boundaries ? new Parser(pattern, linear: true).Run() : translated));
             _capturing = new(() =>
             {
                 var capturing = new Parser(pattern, capture: true).Run();
-                return (new Regex(capturing, RegexOptions.CultureInvariant, BacktrackingTimeout), new Lazy<Regex?>(() => LinearOf(capturing)));
+                return (
+                    new Regex(capturing, RegexOptions.CultureInvariant, BacktrackingTimeout),
+                    new Lazy<Regex?>(() => LinearOf(_boundaries ? new Parser(pattern, capture: true, linear: true).Run() : capturing)));
             });
         }
+
+        /// <summary>
+        /// Whether what the pattern matches follows an engine's Unicode tables, whose versions differ: it has a
+        /// <c>\p{...}</c>, or a character other than ASCII under <c>(?i)</c>.
+        /// </summary>
+        public bool DependsOnUnicodeTables { get; }
 
         /// <summary>The number of capturing groups <c>(...)</c> in the pattern; <see cref="Extract"/> takes the first, if any.</summary>
         public int Groups { get; }
@@ -170,13 +187,24 @@ public static class TqlRegex
                 group)
             : this;
 
-        /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>.</summary>
-        public bool IsMatch(string value)
+        /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>; false when that can't be told in time.</summary>
+        public bool IsMatch(string value) => Decide(value, strict: false) ?? false;
+
+        /// <summary>
+        /// Whether the pattern matches somewhere in <paramref name="value"/>; null when that can't be told (the linear-time
+        /// engine ran past <see cref="MatchTimeout"/>, the pattern is too large for it, or it would read a <c>\b</c> or
+        /// <c>\B</c> of it otherwise than the stores on this value; and the backtracking one ran out of time), for a test that must not let through a value it
+        /// couldn't judge (an access policy's).
+        /// </summary>
+        public bool? Decide(string value) => Decide(value, strict: true);
+
+        private bool? Decide(string value, bool strict)
         {
             ArgumentNullException.ThrowIfNull(value);
-            if (_linearFirst)
+            // What the linear-time engine may misread, the other still reads as the stores do, when it is done in time.
+            if (_linearFirst && !(strict && MisreadsBoundaries(value)))
             {
-                return LinearIsMatch(value);
+                return LinearDecide(value, strict);
             }
 
             try
@@ -186,16 +214,21 @@ public static class TqlRegex
             catch (RegexMatchTimeoutException)
             {
                 _linearFirst = _linear.Value is not null;
-                return LinearIsMatch(value);
+                return LinearDecide(value, strict);
             }
         }
 
         // The linear-time engine alone (what IsMatch falls back to), for tests.
-        internal bool LinearIsMatch(string value)
+        internal bool LinearIsMatch(string value) => LinearDecide(value, strict: false) ?? false;
+
+        // Whether the linear-time engine may read a \b or \B of the pattern otherwise than the stores on value.
+        private bool MisreadsBoundaries(string value) => _boundaries && !Ascii.IsValid(value);
+
+        private bool? LinearDecide(string value, bool strict)
         {
-            if (_linear.Value is not { } linear)
+            if ((strict && MisreadsBoundaries(value)) || _linear.Value is not { } linear)
             {
-                return false;
+                return null;
             }
 
             // The engine builds its automaton as it goes, so a first run can time out where a second (warm) one doesn't.
@@ -210,7 +243,7 @@ public static class TqlRegex
                 }
                 catch (RegexMatchTimeoutException)
                 {
-                    return false;
+                    return null;
                 }
             }
         }
@@ -218,47 +251,85 @@ public static class TqlRegex
         /// <summary>
         /// What the pattern extracts from <paramref name="value"/> (see <see cref="TqlRegex"/>): of its first match, the
         /// capturing group <paramref name="group"/> (1 for the first; empty when that group didn't take part), or the whole
-        /// match when the pattern has no group; null when it doesn't match, or the match timed out.
+        /// match when the pattern has no group; null when it doesn't match, or that can't be told (<see cref="TryExtract"/>).
         /// </summary>
-        public string? Extract(string value, int group = 1)
+        public string? Extract(string value, int group = 1) => TryExtract(value, group, strict: false, out var extracted) ? extracted : null;
+
+        /// <summary>
+        /// <see cref="Extract"/>, false when whether the pattern matches, or what a group of it holds, can't be told (as for
+        /// <see cref="Decide"/>; the linear-time engine may pick another iteration of a group than the stores); true with
+        /// <paramref name="extracted"/> null when it doesn't match.
+        /// </summary>
+        public bool TryExtract(string value, int group, out string? extracted) => TryExtract(value, group, strict: true, out extracted);
+
+        private bool TryExtract(string value, int group, bool strict, out string? extracted)
         {
             ArgumentNullException.ThrowIfNull(value);
             if (_linearFirstExtract)
             {
-                return LinearExtract(value, group);
+                // What the linear-time engine may read otherwise, the other still reads as the stores do, when it is done in time.
+                return LinearTryExtract(value, group, strict, out extracted) || (strict && BacktrackingTryExtract(value, group, out extracted));
             }
 
+            if (BacktrackingTryExtract(value, group, out extracted))
+            {
+                return true;
+            }
+
+            _linearFirstExtract = _capturing.Value.Linear.Value is not null;
+            return LinearTryExtract(value, group, strict, out extracted);
+        }
+
+        // The backtracking engine alone; false when it runs out of time.
+        private bool BacktrackingTryExtract(string value, int group, out string? extracted)
+        {
             try
             {
-                return Extracted(_capturing.Value.Backtracking.Match(value), group);
+                extracted = Extracted(_capturing.Value.Backtracking.Match(value), group);
+                return true;
             }
             catch (RegexMatchTimeoutException)
             {
-                _linearFirstExtract = _capturing.Value.Linear.Value is not null;
-                return LinearExtract(value, group);
+                extracted = null;
+                return false;
             }
         }
 
         // The linear-time engine alone (what Extract falls back to), for tests.
-        internal string? LinearExtract(string value, int group = 1)
+        internal string? LinearExtract(string value, int group = 1) => LinearTryExtract(value, group, strict: false, out var extracted) ? extracted : null;
+
+        private bool LinearTryExtract(string value, int group, bool strict, out string? extracted)
         {
+            extracted = null;
+            if (strict && MisreadsBoundaries(value))
+            {
+                return false;
+            }
+
             if (_capturing.Value.Linear.Value is not { } linear)
             {
-                return null;
+                return false;
             }
 
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
-                    return Extracted(linear.Match(value), group);
+                    var match = linear.Match(value);
+                    if (strict && match.Success && Groups > 0)
+                    {
+                        return false;
+                    }
+
+                    extracted = Extracted(match, group);
+                    return true;
                 }
                 catch (RegexMatchTimeoutException) when (attempt == 0)
                 {
                 }
                 catch (RegexMatchTimeoutException)
                 {
-                    return null;
+                    return false;
                 }
             }
         }
@@ -295,8 +366,9 @@ public static class TqlRegex
     private readonly record struct Node(string Text, long Size, long Repeats, bool Atomic, bool CannotRepeat = false, bool Empty = false, TextSpan? EmptyGroup = null);
 
     // capture: keeps capturing groups and lazy repeats (for extraction); else every group is non-capturing and every
-    // repeat greedy, which matches the same values.
-    private sealed class Parser(string pattern, bool capture = false)
+    // repeat greedy, which matches the same values. linear: for the linear-time engine, which has no lookaround, so \b
+    // and \B stay .NET's (see Boundary).
+    internal sealed class Parser(string pattern, bool capture = false, bool linear = false)
     {
         private int _position;
 
@@ -307,6 +379,12 @@ public static class TqlRegex
 
         /// <summary>The first capturing group that makes the pattern unfit for extraction (see <see cref="Matcher.ForExtract"/>).</summary>
         public TextSpan? EmptyGroupInRepeat { get; private set; }
+
+        /// <summary>Whether the pattern has a <c>\b</c> or <c>\B</c>.</summary>
+        public bool Boundaries { get; private set; }
+
+        /// <summary>See <see cref="Matcher.DependsOnUnicodeTables"/>.</summary>
+        public bool DependsOnUnicodeTables { get; private set; }
 
         public string Run()
         {
@@ -502,10 +580,17 @@ public static class TqlRegex
                     _position++;
                     return Anchor((flags & Flags.Multiline) != 0 ? "(?m:$)" : @"\z");
                 case '\\':
-                    if (Peek(1) is 'A' or 'z' or 'b' or 'B')
+                    if (Peek(1) is 'A' or 'z')
                     {
                         _position += 2;
                         return Anchor("\\" + pattern[start + 1]);
+                    }
+
+                    if (Peek(1) is 'b' or 'B')
+                    {
+                        _position += 2;
+                        Boundaries = true;
+                        return Anchor(linear ? "\\" + pattern[start + 1] : Boundary(pattern[start + 1] == 'b'));
                     }
 
                     if (Peek(1) is 'd' or 'D' or 'w' or 'W' or 's' or 'S' or 'p' or 'P')
@@ -521,6 +606,16 @@ public static class TqlRegex
                 default:
                     return Set(Fold(CodeSet.Of(ReadRune()), flags));
             }
+        }
+
+        // RE2's \b (word) or \B: between an ASCII word character and anything else. .NET's also counts other letters,
+        // marks and digits as word characters.
+        private static string Boundary(bool word)
+        {
+            const string Word = "[0-9A-Za-z_]";
+            return word
+                ? $"(?:(?<={Word})(?!{Word})|(?<!{Word})(?={Word}))"
+                : $"(?:(?<={Word})(?={Word})|(?<!{Word})(?!{Word}))";
         }
 
         private static Node Anchor(string text) => new(text, 1, 1, Atomic: true, CannotRepeat: true, Empty: true);
@@ -615,7 +710,16 @@ public static class TqlRegex
 
         private static Node Set(CodeSet set) => set.ToNode();
 
-        private static CodeSet Fold(CodeSet set, Flags flags) => (flags & Flags.IgnoreCase) != 0 ? set.Fold() : set;
+        private CodeSet Fold(CodeSet set, Flags flags)
+        {
+            if ((flags & Flags.IgnoreCase) == 0)
+            {
+                return set;
+            }
+
+            DependsOnUnicodeTables |= set.HasNonAscii;
+            return set.Fold();
+        }
 
         // [...]: RE2 syntax; ']' first is literal, '-' first or last is literal, [:alpha:] ASCII classes.
         private CodeSet Class(Flags flags)
@@ -767,6 +871,7 @@ public static class TqlRegex
                 (name, negated) = (name[1..], !negated);
             }
 
+            DependsOnUnicodeTables = true;
             return CodeSet.Category(name)
                 ?? throw Error($"Unknown or unsupported Unicode category '{name}'; use a general category such as L, Lu, N, Nd, P or Zs.", start, _position - start);
         }
@@ -888,6 +993,8 @@ public static class TqlRegex
         }
 
         public static CodeSet All => Range(0, MaxCode);
+
+        public bool HasNonAscii => Ranges.Any(r => r.Hi > 127);
 
         public int Single => Ranges is [var (lo, hi)] && lo == hi ? lo : throw new InvalidOperationException("Not a single character.");
 

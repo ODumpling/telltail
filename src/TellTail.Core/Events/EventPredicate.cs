@@ -22,8 +22,10 @@ public sealed partial class EventPredicate
 {
     private readonly CaseMapping _caseMapping;
     private readonly TimeProvider _time;
+    private readonly bool _strict;
 
-    private EventPredicate(CaseMapping caseMapping, TimeProvider time) => (_caseMapping, _time) = (caseMapping, time);
+    private EventPredicate(CaseMapping caseMapping, TimeProvider time, bool strict = false) =>
+        (_caseMapping, _time, _strict) = (caseMapping, time, strict);
 
     /// <summary>
     /// Builds the test once; it is then cheap to run per event and safe to share across threads.
@@ -36,6 +38,31 @@ public sealed partial class EventPredicate
         var test = new EventPredicate(caseMapping ?? CaseMapping.Embedded, time ?? TimeProvider.System).Build(filter);
         return e => test(new Scope(e, null));
     }
+
+    /// <summary>
+    /// <see cref="Compile"/> for a test that must not let through what it couldn't judge (an access policy's): an event a
+    /// regular expression can't be decided on in time (<see cref="TqlRegex.Matcher.Decide"/>) fails it, whatever is around
+    /// that match (<c>not</c> too).
+    /// </summary>
+    public static Func<LogEvent, bool> CompileStrict(Predicate filter, CaseMapping? caseMapping = null, TimeProvider? time = null)
+    {
+        ArgumentNullException.ThrowIfNull(filter);
+        var test = new EventPredicate(caseMapping ?? CaseMapping.Embedded, time ?? TimeProvider.System, strict: true).Build(filter);
+        return e =>
+        {
+            try
+            {
+                return test(new Scope(e, null));
+            }
+            catch (UndecidedException)
+            {
+                return false;
+            }
+        };
+    }
+
+    // A strict test's regular expression that couldn't be decided on (CompileStrict).
+    private sealed class UndecidedException : Exception;
 
     /// <summary>
     /// Builds a function giving <paramref name="value"/>'s value for an event (a computed field's, for event details), as
@@ -413,7 +440,9 @@ public sealed partial class EventPredicate
                     // A piped query's parse field names its group (see TqlFunction.Extract).
                     var (text, regex) = (Text(f.Arguments[0]), TqlRegex.CompileExtract(((StringLiteral)f.Arguments[1]).Value));
                     var group = f.Arguments.Count > 2 ? (int)((NumberLiteral)f.Arguments[2]).Value : 1;
-                    return e => text(e) is { } t ? regex.Extract(t, group) : null;
+                    return _strict
+                        ? e => text(e) is { } t ? regex.TryExtract(t, group, out var extracted) ? extracted : throw new UndecidedException() : null
+                        : e => text(e) is { } t ? regex.Extract(t, group) : null;
                 }
 
             case StringLiteral { Value: var value }:
@@ -532,7 +561,9 @@ public sealed partial class EventPredicate
         if (m.Operator == TextMatchOperator.Matches)
         {
             var regex = TqlRegex.Compile(m.Pattern.Value);
-            return e => value(e) is { } s && regex.IsMatch(s);
+            return _strict
+                ? e => value(e) is { } s && (regex.Decide(s) ?? throw new UndecidedException())
+                : e => value(e) is { } s && regex.IsMatch(s);
         }
 
         if (m.Operator == TextMatchOperator.Search)

@@ -218,7 +218,7 @@ public sealed class AnomalyHistoryTests
 
         using var scope = server.Services.CreateScope();
         var query = AnomalyQuery.Resolve("select count(*) group by requestId", [], Query.ComputedFields.Empty);
-        var learned = await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().LearnAsync(query, TimeSpan.FromMinutes(10), End, 3, 1, Ct);
+        var learned = await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().LearnAsync(query, TellTail.Core.Access.AccessScope.Unrestricted, TimeSpan.FromMinutes(10), End, 3, 1, Ct);
         Assert.InRange(learned.Read.Series.Count, 3, 6);
         Assert.Equal(3, learned.Series.Count);
         Assert.True(learned.Read.Capped && learned.Capped && learned.Read.Shortened);
@@ -239,7 +239,7 @@ public sealed class AnomalyHistoryTests
 
         using var scope = server.Services.CreateScope();
         var query = AnomalyQuery.Resolve("select count(*) group by @Service", [], Query.ComputedFields.Empty);
-        var learned = await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().LearnAsync(query, TimeSpan.FromHours(1), End, 1, 1, Ct);
+        var learned = await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().LearnAsync(query, TellTail.Core.Access.AccessScope.Unrestricted, TimeSpan.FromHours(1), End, 1, 1, Ct);
         Assert.True(learned.Read.Capped);
         Assert.Equal(["@Service = z1", "@Service = z2"], learned.Read.Series.Select(s => s.Key!.Name).Order());
     }

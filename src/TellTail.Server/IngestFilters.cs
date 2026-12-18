@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Filters;
 using TellTail.Data.ApiKeys;
@@ -312,7 +313,7 @@ public sealed partial class IngestFilters(
     private async ValueTask<(CaseMapping? Mapping, bool Exact)> CaseMappingAsync(CancellationToken cancellationToken)
     {
         // Read when first needed: the store is the one storage registered (none in some test hosts).
-        if (services.GetService<IEventQuery>() is not { } store)
+        if (services.GetService<StoreReads>()?.Events is not { } store)
         {
             return (null, true);
         }

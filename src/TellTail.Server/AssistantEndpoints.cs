@@ -55,10 +55,10 @@ public static class AssistantEndpoints
     public static RouteGroupBuilder MapAssistantEndpoints(this RouteGroupBuilder api)
     {
         var assistant = api.MapGroup("/assistant");
-        assistant.MapGet("", Status).WithName("GetAssistant").RequireAuthorization(UserAuthentication.ViewerPolicy);
-        assistant.MapPost("/query", Ask).WithName("AskAssistant").RequireAuthorization(UserAuthentication.ViewerPolicy);
-        assistant.MapPost("/explain-query", ExplainQuery).WithName("ExplainQueryError").RequireAuthorization(UserAuthentication.ViewerPolicy);
-        assistant.MapPost("/explain", Explain).WithName("ExplainWithAssistant").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        assistant.MapGet("", Status).WithName("GetAssistant").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
+        assistant.MapPost("/query", Ask).WithName("AskAssistant").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Scoped);
+        assistant.MapPost("/explain-query", ExplainQuery).WithName("ExplainQueryError").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
+        assistant.MapPost("/explain", Explain).WithName("ExplainWithAssistant").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Scoped);
         assistant.MapGet("/settings", GetSettings).WithName("GetAssistantSettings").RequireAuthorization(UserAuthentication.AdminPolicy);
         assistant.MapPut("/settings", SaveSettings).WithName("SaveAssistantSettings").RequireAuthorization(UserAuthentication.AdminPolicy);
         return api;
@@ -73,7 +73,7 @@ public static class AssistantEndpoints
 
     private static async Task<IResult> Ask(
         AskRequest request, HttpContext http, MetadataDbContext db, AssistantClient client, AssistantRateLimit limit,
-        PropertyCatalogCache properties, IOptions<AssistantOptions> options, CancellationToken cancellationToken)
+        PropertyCatalogCache properties, RequestAccessScope access, IOptions<AssistantOptions> options, CancellationToken cancellationToken)
     {
         var settings = await LoadAsync(db, cancellationToken);
         if (!IsOn(settings))
@@ -111,7 +111,7 @@ public static class AssistantEndpoints
         }
 
         var computed = spans ? null : await db.LoadComputedFieldsAsync(cancellationToken);
-        var names = spans ? [] : await PropertyNamesAsync(properties, options.Value.MaxPropertyNames, cancellationToken);
+        var names = spans ? [] : await PropertyNamesAsync(properties, access, options.Value.MaxPropertyNames, cancellationToken);
         (string Query, string Error)? previous = null;
 
         // Both attempts (and their retries) share one Assistant:Timeout.
@@ -439,7 +439,8 @@ public static class AssistantEndpoints
         }
     }
 
-    private static async Task<IReadOnlyList<string>> PropertyNamesAsync(PropertyCatalogCache properties, int max, CancellationToken cancellationToken)
+    private static async Task<IReadOnlyList<string>> PropertyNamesAsync(
+        PropertyCatalogCache properties, RequestAccessScope access, int max, CancellationToken cancellationToken)
     {
         if (max == 0)
         {
@@ -448,7 +449,7 @@ public static class AssistantEndpoints
 
         try
         {
-            return AssistantPrompts.PropertyNames(await properties.GetAsync(cancellationToken), max);
+            return AssistantPrompts.PropertyNames(await properties.GetAsync(await access.GetAsync(cancellationToken), cancellationToken), max);
         }
         catch (Exception ex) when (ex is QueryTimeoutException or InvalidOperationException or IOException)
         {
@@ -622,7 +623,7 @@ public sealed class AssistantRateLimit : IDisposable
             return null;
         }
 
-        using var lease = _limiter.AttemptAcquire(user.FindFirstValue(ClaimTypes.NameIdentifier) ?? user.Identity?.Name ?? "");
+        using var lease = _limiter.AttemptAcquire(user.GetUserId() ?? user.Identity?.Name ?? "");
         if (lease.IsAcquired)
         {
             return null;

@@ -142,17 +142,29 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <see cref="CopyTieBreak"/>), with LIMIT 1 BY on every server, unlike trace search (<see cref="FirstCopies"/>): its
     /// keys are one trace's spans, and on ClickHouse 25.8 the window took a 10-span trace twice as long (8 ms against 4).
     /// </summary>
-    public async Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
+        GetTraceAsync(traceId, limit, null, cancellationToken);
+
+    /// <inheritdoc cref="GetTraceAsync(string, int, CancellationToken)"/>
+    /// <remarks>The filter tests the copy of each span that is returned, after the copies are told apart.</remarks>
+    public async Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit, Predicate? filter, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("trace_id", traceId);
         parameters.AddParameter("limit", limit);
+        var scope = filter is null ? null : SqlTranslator.Translate(filter, ClickHouseDialect.Instance, "scope", TqlTarget.Spans);
+        if (scope is not null)
+        {
+            AddParameters(parameters, scope.Parameters);
+        }
+
         var sql =
             $$"""
             SELECT {{SpanColumns}} FROM (
                 SELECT {{SpanColumns}} FROM spans WHERE trace_id = {trace_id:String}
                 ORDER BY span_id, {{FirstCopyOrder}}, {{CopyTieBreak}} LIMIT 1 BY span_id
             )
+            {{(scope is null ? "" : "WHERE " + scope.Sql)}}
             ORDER BY start, span_id
             LIMIT {limit:UInt32}
             """;
@@ -266,8 +278,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     /// <inheritdoc />
     /// <remarks>
     /// The ids of traces with a matching span in range, then every span of those traces (any start), so a trace that
-    /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once, as the
-    /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range (of copies alike in
+    /// straddles the range is summarized whole, like <see cref="GetTraceAsync(string, int, CancellationToken)"/>. A span stored twice counts once, as the
+    /// copy <see cref="GetTraceAsync(string, int, CancellationToken)"/> returns, for the summary as well as for the filter and range (of copies alike in
     /// all of <see cref="FirstCopyOrder"/>, any one: they summarize the same, but the filter may test another than the
     /// waterfall shows). That copy is kept from a sort of every span of the candidate traces (every span in range without
     /// a filter; <see cref="FirstCopies"/>), which, with the aggregation by trace, spills to disk past
@@ -305,12 +317,29 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             AddParameters(parameters, tql.Parameters);
         }
 
+        // The caller's scope: only spans within it are matched (candidates), summarized or the root (in_scope, below).
+        var inScope = "true";
+        if (search.Scope is not null)
+        {
+            var scope = SqlTranslator.Translate(search.Scope, ClickHouseDialect.Instance, "scope", TqlTarget.Spans, now: search.Now);
+            // A heavy one (TraceFilterWeight) is written once too: the candidates are then not narrowed by it, only their spans.
+            var (heavyScope, oldAnalyzerScope) = TraceFilterWeight(search.Scope, scope.Sql.Length);
+            (heavy, oldAnalyzer) = (heavy || heavyScope, oldAnalyzer || oldAnalyzerScope);
+            if (!heavyScope)
+            {
+                candidates.Add(scope.Sql);
+            }
+
+            inScope = scope.Sql;
+            AddParameters(parameters, scope.Parameters);
+        }
+
         parameters.AddParameter("limit", search.Limit);
         var order = search.Sort == TraceSort.Duration ? "trace_duration DESC, trace_id" : "trace_start DESC, trace_id DESC";
         var copies = FirstCopies(
             "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, "
-                + $"{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match",
-            "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, is_match",
+                + $"{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match, ({inScope}) AS in_scope",
+            "trace_id, span_id, parent_span_id, name, service, start, duration_ns, status, is_match, in_scope",
             $"""
             FROM spans
             WHERE trace_id IN (
@@ -339,6 +368,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             FROM (
                 {{copies}}
             )
+            WHERE in_scope
             GROUP BY trace_id
             HAVING max(is_match)
             ORDER BY {{order}}

@@ -18,7 +18,7 @@ public static class WorkspaceEndpoints
 {
     public static RouteGroupBuilder MapWorkspaceEndpoints(this RouteGroupBuilder api)
     {
-        var workspaces = api.MapGroup("/workspaces").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var workspaces = api.MapGroup("/workspaces").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         workspaces.MapGet("", List).WithName("ListWorkspaces");
         workspaces.MapGet("/{id:int}", Get).WithName("GetWorkspace");
         workspaces.MapPost("", Create).WithName("CreateWorkspace");
@@ -223,7 +223,7 @@ public static class WorkspaceEndpoints
 
         await audit.RecordAsync(
             AuditActions.WorkspaceSetDefault,
-            workspace is null ? new AuditTarget(AuditTargets.User, userId, user.Identity?.Name) : Target(workspace.Workspace),
+            workspace is null ? new AuditTarget(AuditTargets.User, userId, user.GetUserName()) : Target(workspace.Workspace),
             workspace is null ? "Cleared" : null,
             cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);

@@ -162,7 +162,7 @@ public static class UserEndpoints
             return TypedResults.Ok(ToDto(user, currentRole, signIns));
         }
 
-        if (id == users.GetUserId(http.User))
+        if (id == http.User.GetUserId())
         {
             return Conflict("You can't change your own role or disable yourself.");
         }
@@ -302,7 +302,7 @@ public static class UserEndpoints
             cancellationToken: cancellationToken);
         await held.CommitAsync(cancellationToken);
 
-        if (id == users.GetUserId(http.User) && http.User.GetAccessTokenId() is null)
+        if (id == http.User.GetUserId() && http.User.GetAccessTokenId() is null)
         {
             // Keep the Admin who reset their own password signed in (by cookie; never for a token, refused above anyway).
             await signIn.SignInAsync(user, isPersistent: false);
@@ -319,6 +319,7 @@ public static class UserEndpoints
         SignInManager<TellTailUser> signIn,
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
+        AlertAccess alerts,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
@@ -334,7 +335,7 @@ public static class UserEndpoints
             return TypedResults.NotFound();
         }
 
-        if (id == users.GetUserId(http.User))
+        if (id == http.User.GetUserId())
         {
             return Conflict("You can't delete yourself.");
         }
@@ -345,13 +346,15 @@ public static class UserEndpoints
             return Conflict("At least one enabled Admin must remain.");
         }
 
+        var stopped = await alerts.UserDeletingAsync(id, cancellationToken);
         var deleted = await users.DeleteAsync(user);
         if (!deleted.Succeeded)
         {
             return ValidationProblem(deleted);
         }
 
-        await audit.RecordAsync(AuditActions.UserDelete, Target(user), role is null ? null : $"Role: {role}", cancellationToken: cancellationToken);
+        var details = new[] { role is null ? null : $"Role: {role}", stopped.Count == 0 ? null : $"Alert rules stopped: {string.Join(", ", stopped)}" }.OfType<string>().ToList();
+        await audit.RecordAsync(AuditActions.UserDelete, Target(user), details.Count == 0 ? null : string.Join("; ", details), cancellationToken: cancellationToken);
         await held.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
@@ -369,7 +372,7 @@ public static class UserEndpoints
             return true;
         }
 
-        var id = signIn.UserManager.GetUserId(http.User);
+        var id = http.User.GetUserId();
         var stamp = http.User.FindFirstValue(signIn.Options.ClaimsIdentity.SecurityStampClaimType);
         var adminId = Role.Id(Role.Admin);
         return id is not null && stamp is not null && await db.Users.AsNoTracking().AnyAsync(

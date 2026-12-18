@@ -6,6 +6,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Reports;
@@ -40,9 +41,11 @@ public sealed class ReportTests : IAsyncDisposable
         TellTailFactory.With(Merge(Settings(), settings.ToDictionary(s => s.Key, s => s.Value)), services =>
         {
             services.AddSingleton<IReportMailer>(_mailer);
-            services.AddSingleton<IEventQuery>(sp => new HookedQuery(sp.GetRequiredService<DuckDbEventStore>(), _searches));
+            services.ReadEventsWith(sp => new HookedQuery(sp.GetRequiredService<DuckDbEventStore>(), _searches));
             services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(_claims));
         });
+
+    private static readonly ReportReader Everything = new(null, null, AccessScope.Unrestricted);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -335,7 +338,7 @@ public sealed class ReportTests : IAsyncDisposable
             new { message = "x", region = "R&D", depth = 12345.678 },
         };
         (await _server.CreateClient().PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
-        var store = _server.Services.GetRequiredService<IEventQuery>();
+        var store = _server.Services.GetRequiredService<StoreReads>().Events;
         async Task<PanelResult> QueryAsync(string tql) =>
             new(await store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate(tql) }, Ct), null, null, Ordered: false, Partial: false);
 
@@ -1152,13 +1155,180 @@ public sealed class ReportTests : IAsyncDisposable
         var runner = server.Services.GetRequiredService<ReportRunner>();
 
         // 25 October 2026, when the clocks went back in Berlin.
-        var build = await runner.BuildAsync(report, ReportReader.Server, new DateTimeOffset(2026, 10, 26, 7, 0, 0, TimeSpan.Zero), Ct);
+        var build = await runner.BuildAsync(report, Everything, new DateTimeOffset(2026, 10, 26, 7, 0, 0, TimeSpan.Zero), Ct);
         Assert.NotNull(build.Attachment);
         Assert.Equal(new DateTimeOffset(2026, 10, 25, 23, 0, 0, TimeSpan.Zero), build.To);
         Assert.Equal(TimeSpan.FromDays(1), build.To - build.From);
         Assert.Contains("clocks went back", Assert.Single(build.Notes), StringComparison.Ordinal);
 
-        Assert.Empty((await runner.BuildAsync(report, ReportReader.Server, new DateTimeOffset(2026, 10, 28, 7, 0, 0, TimeSpan.Zero), Ct)).Notes);
+        Assert.Empty((await runner.BuildAsync(report, Everything, new DateTimeOffset(2026, 10, 28, 7, 0, 0, TimeSpan.Zero), Ct)).Notes);
+    }
+
+    /// <summary>An Editor under a policy: only the web service's events, without <c>email</c>.</summary>
+    private async Task<HttpClient> RestrictedEditorAsync()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var response = await _admin.PostAsJsonAsync(
+            "/api/access-policies", new { name = "Web only", filter = "@Service = 'web'", hiddenAttributes = new[] { "email" }, roles = new[] { Role.Editor } }, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+        return editor;
+    }
+
+    private static string Csv(MimeKit.MimeMessage message) => Encoding.UTF8.GetString(FakeReportMailer.Attachment(message).Content);
+
+    [Fact]
+    public async Task A_report_holds_only_what_its_owner_may_read()
+    {
+        (await _server.CreateClient().PostAsJsonAsync(
+            "/api/ingest/json",
+            new[]
+            {
+                new { level = "Error", service = "api", message = "api boom", email = "a@private.test" },
+                new { level = "Information", service = "web", message = "web page", email = "w@private.test" },
+            },
+            Ct)).EnsureSuccessStatusCode();
+        var editor = await RestrictedEditorAsync();
+
+        // Sent by the Admin, a search, an aggregate and a dashboard read as the editor who saved them.
+        var search = await CreateAsync(QueryReport("", title: "Events"), editor);
+        Assert.Equal("sent", (await SendAsync(search.Id)).Status);
+        var events = Csv(Sent());
+        Assert.Contains("web page", events, StringComparison.Ordinal);
+        Assert.True(!events.Contains("api", StringComparison.Ordinal), events);
+        Assert.DoesNotContain("private", events, StringComparison.Ordinal);
+
+        var counts = await CreateAsync(QueryReport("select count(*) group by @Service"), editor);
+        await SendAsync(counts.Id);
+        Assert.Equal("\"'@Service\",count(*)\r\nweb,1\r\n", Csv(Sent()));
+
+        var dashboard = await _admin.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Mixed",
+                panels = new[]
+                {
+                    new { title = "Values", query = "select count(*) group by email", visualization = "table", width = 6, height = 2 },
+                    new { title = "Series", query = "metric avg(cpu) group by time(1h)", visualization = "chart", width = 6, height = 2 },
+                    new { title = "Fine", query = "select count(*)", visualization = "value", width = 6, height = 2 },
+                },
+            },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, dashboard.StatusCode);
+        var dashboardId = (await dashboard.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var shown = await CreateAsync(DashboardReport(dashboardId), editor);
+        var sent = await SendAsync(shown.Id);
+        Assert.Equal("sent", sent.Status);
+        Assert.Contains("2 panels failed", sent.Error, StringComparison.Ordinal);
+        Assert.Contains("email is hidden from you by an access policy", sent.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain("“Fine”", sent.Error, StringComparison.Ordinal);
+        Sent();
+
+        // What they can't read at all fails, saying so.
+        var hidden = await CreateAsync(QueryReport("select count(*) group by email", title: "Hidden"), editor);
+        Assert.Contains("hidden from you", (await SendAsync(hidden.Id)).Error, StringComparison.Ordinal);
+        Assert.Empty(_mailer.Messages);
+
+        // Saved by the Admin, it reads as them.
+        await UpdateAsync(counts.Id, QueryReport("select count(*) group by @Service order by @Service"));
+        await SendAsync(counts.Id);
+        Assert.Equal("\"'@Service\",count(*)\r\napi,1\r\nweb,1\r\n", Csv(Sent()));
+
+        // A preview reads as who asks for it.
+        async Task<string> PreviewAsync(HttpClient client)
+        {
+            var response = await client.PostAsJsonAsync("/api/reports/preview", QueryReport("select count(*)"), Ct);
+            response.EnsureSuccessStatusCode();
+            return Encoding.UTF8.GetString((await response.Content.ReadFromJsonAsync<ReportPreviewDto>(Ct))!.Content);
+        }
+
+        Assert.Equal("count(*)\r\n1\r\n", await PreviewAsync(editor));
+        Assert.Equal("count(*)\r\n2\r\n", await PreviewAsync(_admin));
+    }
+
+    [Fact]
+    public async Task A_report_whose_owners_access_changes_while_it_is_made_is_made_again()
+    {
+        await IngestAsync();
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var report = await CreateAsync(QueryReport("", title: "Events"), editor);
+        _searches.Next = async () => (await _admin.PostAsJsonAsync(
+            "/api/access-policies", new { name = "Web only", filter = "@Service = 'web'", roles = new[] { Role.Editor } }, Ct)).EnsureSuccessStatusCode();
+
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+        Assert.Null(_searches.Next);
+        var csv = Csv(Sent());
+        Assert.Contains("hello", csv, StringComparison.Ordinal);
+        Assert.DoesNotContain("boom", csv, StringComparison.Ordinal);
+        Assert.Empty(_mailer.Messages);
+    }
+
+    // Any of these could have what the Admin reads sent to the editor, or read something else as the Admin.
+    [Fact]
+    public async Task A_restricted_editor_cant_change_what_reports_that_read_more_go_through()
+    {
+        var editor = await RestrictedEditorAsync();
+        async Task<int> PostAsync(HttpClient client, string path, object body)
+        {
+            var response = await client.PostAsJsonAsync(path, body, Ct);
+            Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+            return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        }
+
+        static object Dashboard(string title, string query) => new { title, panels = new[] { new { title = "P", query, visualization = "table", width = 6, height = 2 } } };
+        static object Field(string name, string expression = "@Service") => new { name, kind = "expression", expression };
+        static object Channel(string name, string recipients) => new { name, kind = "email", recipients };
+        var (inPanel, inQuery, inSignal) = (
+            await PostAsync(_admin, "/api/computed-fields", Field("p")), await PostAsync(_admin, "/api/computed-fields", Field("q")), await PostAsync(_admin, "/api/computed-fields", Field("s")));
+        var signal = await PostAsync(_admin, "/api/signals", new { title = "Mine", filter = "$s = 'web'" });
+        var dashboard = await PostAsync(_admin, "/api/dashboards", Dashboard("Ops", "select count(*) group by $p"));
+        var channel = await PostAsync(_admin, "/api/alerts/channels", Channel("Team", "team@example.com"));
+        var shows = await CreateAsync(DashboardReport(dashboard, channels: [channel]));
+        var reads = await CreateAsync(QueryReport("select count(*) group by $q", [signal]));
+
+        async Task<HttpStatusCode> PutAsync(string path, object body) => (await editor.PutAsJsonAsync(path, body, Ct)).StatusCode;
+        async Task<HttpStatusCode[]> ChangeAllAsync() =>
+        [
+            await PutAsync($"/api/dashboards/{dashboard}", Dashboard("Ops", "select count(*) group by @Message")),
+            await PutAsync($"/api/signals/{signal}", new { title = "Mine", filter = "@Service = 'api' or $s = 'web'" }),
+            await PutAsync($"/api/computed-fields/{inPanel}", Field("p", "@Message")),
+            await PutAsync($"/api/computed-fields/{inQuery}", Field("q", "@Message")),
+            await PutAsync($"/api/computed-fields/{inSignal}", Field("s", "@Message")),
+            await PutAsync($"/api/alerts/channels/{channel}", Channel("Team", "editor@example.com")),
+        ];
+        Assert.All(await ChangeAllAsync(), status => Assert.Equal(HttpStatusCode.Forbidden, status));
+        foreach (var template in new[]
+        {
+            """{"kind":"Dashboard","version":1,"spec":{"title":"Ops","panels":[{"title":"P","query":"select count(*) group by @Message","visualization":"table","width":6,"height":2}]}}""",
+            """{"kind":"Signal","version":1,"spec":{"title":"Mine","filter":"@Level = 'Error'"}}""",
+            """{"kind":"Channel","version":1,"spec":{"name":"Team","kind":"email","recipients":"editor@example.com"}}""",
+        })
+        {
+            var imported = await editor.PostAsync("/api/templates/import", new StringContent(template, Encoding.UTF8, "application/json"), Ct);
+            Assert.Contains("eports", await imported.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        }
+
+        var listed = Assert.Single((await _admin.GetFromJsonAsync<List<JsonElement>>("/api/alerts/channels", Ct))!);
+        Assert.Equal("team@example.com", listed.GetProperty("recipients").GetString());
+
+        // Read as someone under the same policy, all but the channel are theirs to change; read as them, that too.
+        (await _admin.PostAsJsonAsync("/api/users", new { userName = "other", password = TellTailFactory.AdminPassword, role = Role.Editor }, Ct)).EnsureSuccessStatusCode();
+        var other = _server.CreateClient();
+        other.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        (await other.PostAsJsonAsync("/api/auth/login", new { userName = "other", password = TellTailFactory.AdminPassword }, Ct)).EnsureSuccessStatusCode();
+        async Task SaveAsync(HttpClient client)
+        {
+            foreach (var (id, report) in new[] { (shows.Id, DashboardReport(dashboard, channels: [channel])), (reads.Id, QueryReport("select count(*) group by $q", [signal])) })
+            {
+                var saved = await client.PutAsJsonAsync($"/api/reports/{id}", report, Ct);
+                Assert.True(saved.IsSuccessStatusCode, await saved.Content.ReadAsStringAsync(Ct));
+            }
+        }
+
+        await SaveAsync(other);
+        Assert.Equal([.. Enumerable.Repeat(HttpStatusCode.OK, 5), HttpStatusCode.Forbidden], await ChangeAllAsync());
+        await SaveAsync(editor);
+        Assert.All(await ChangeAllAsync(), status => Assert.Equal(HttpStatusCode.OK, status));
     }
 
     [Fact]

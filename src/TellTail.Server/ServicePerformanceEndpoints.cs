@@ -30,10 +30,10 @@ public static class ServicePerformanceEndpoints
 
     public static RouteGroupBuilder MapServicePerformanceEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/traces/services", ListServices).WithName("ListServicePerformance").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/traces/services/{service}/operations", ListOperations).WithName("ListServiceOperations").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/traces/services/{service}/latency", GetLatency).WithName("GetServiceLatency").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/traces/services/{service}/series", GetSeries).WithName("GetServiceSeries").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/traces/services", ListServices).WithName("ListServicePerformance").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
+        api.MapGet("/traces/services/{service}/operations", ListOperations).WithName("ListServiceOperations").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
+        api.MapGet("/traces/services/{service}/latency", GetLatency).WithName("GetServiceLatency").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
+        api.MapGet("/traces/services/{service}/series", GetSeries).WithName("GetServiceSeries").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
         return api;
     }
 

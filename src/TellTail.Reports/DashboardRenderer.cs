@@ -636,7 +636,16 @@ public static class DashboardRenderer
         // A half circle, with the value and the scale's labels under it (as the web app draws it), the whole centred.
         var size = Math.Clamp(body.Height * 0.16f, 12, 26);
         var below = size + 24;
-        var radius = Math.Max(12, Math.Min(body.Width * 0.36f, (body.Height - below - 12) / 1.25f));
+        var reached = step is null ? null : $"≥ {PanelData.FormatNumber(step.Value, options?.Unit)}";
+        var caption = reached is null ? name : $"{name} · {reached}";
+        var ends = Math.Max(MeasureText(PanelData.FormatNumber(min), 10), MeasureText(PanelData.FormatNumber(max), 10)) + 8;
+        float Radius() => Math.Max(12, Math.Min(body.Width * 0.36f, (body.Height - below - 12) / 1.25f));
+        float Room(float r) => (2.2f * r) - (2 * ends);
+
+        // A threshold's caption that doesn't fit between the scale's ends gets a line of its own.
+        var apart = reached is not null && MeasureText(caption, 10) > Room(Radius());
+        below += apart ? 13 : 0;
+        var radius = Radius();
         var center = new SKPoint(body.MidX, body.Top + ((body.Height - (radius * 1.25f) - below) / 2) + (radius * 1.25f));
         var track = radius * 0.2f;
         var oval = new SKRect(center.X - radius, center.Y - radius, center.X + radius, center.Y + radius);
@@ -683,16 +692,14 @@ public static class DashboardRenderer
         var half = radius + (track / 2);
         WholeText(canvas, PanelData.FormatNumber(min), center.X - half, labelY, 10, Muted, half - 3);
         WholeText(canvas, PanelData.FormatNumber(max), center.X + half, labelY, 10, Muted, half - 3, align: SKTextAlign.Right);
-        var reached = step is null ? null : $"≥ {PanelData.FormatNumber(step.Value, options?.Unit)}";
-        var ends = Math.Max(MeasureText(PanelData.FormatNumber(min), 10), MeasureText(PanelData.FormatNumber(max), 10)) + 8;
-        var room = (2 * half) - (2 * ends);
-        if (reached is not null && MeasureText($"{name} · {reached}", 10) > room)
+        if (apart)
         {
-            WholeText(canvas, reached, center.X, labelY, 10, Muted, room, align: SKTextAlign.Center);
+            // Both, if need be smaller; without room for that, the threshold alone, whole.
+            WholeText(canvas, WholeSize(caption, 10, body.Width) >= 7 ? caption : reached!, center.X, labelY + 13, 10, Muted, body.Width, align: SKTextAlign.Center);
         }
-        else if (room >= 20)
+        else if (Room(radius) >= 20)
         {
-            Text(canvas, reached is null ? name : $"{name} · {reached}", center.X, labelY, 10, Muted, align: SKTextAlign.Center, maxWidth: room);
+            Text(canvas, caption, center.X, labelY, 10, Muted, align: SKTextAlign.Center, maxWidth: Room(radius));
         }
     }
 

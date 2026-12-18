@@ -7,13 +7,14 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Signals (saved, shared filters): <c>/api/signals</c>. Viewers read; Editors create, edit and delete. A signal an alert
-/// rule uses can't be deleted (409 naming the rules).
+/// rule uses can't be deleted (409 naming the rules); one that a rule the caller's access policies keep from them uses
+/// can't be changed or deleted by them (403, <see cref="AlertAccess.MayChangeSignalAsync"/>).
 /// </summary>
 public static class SignalEndpoints
 {
     public static RouteGroupBuilder MapSignalEndpoints(this RouteGroupBuilder api)
     {
-        var signals = api.MapGroup("/signals").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var signals = api.MapGroup("/signals").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         signals.MapGet("", List).WithName("ListSignals");
         signals.MapGet("/{id:int}", Get).WithName("GetSignal");
 
@@ -47,10 +48,15 @@ public static class SignalEndpoints
     }
 
     private static async Task<IResult> Update(
-        int id, SignalInput request, SignalService signals, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, SignalInput request, SignalService signals, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeSignalAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(AlertAccess.DefinitionDenied);
+        }
+
         var (before, signal, errors, renamed) = await signals.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
@@ -77,10 +83,15 @@ public static class SignalEndpoints
     /// 409 with the alert rules that use it if any do: deleting it would silently broaden them. 404 if it doesn't exist,
     /// also when another request deleted it meanwhile.
     /// </summary>
-    private static async Task<IResult> Delete(int id, SignalService signals, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(int id, SignalService signals, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeSignalAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(AlertAccess.DefinitionDenied);
+        }
+
         var signal = await signals.GetAsync(id, cancellationToken);
         if (signal is null)
         {

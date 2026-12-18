@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { useEventCopy } from '@/components/event-copy'
 import { ExplainWithAssistant } from '@/components/assistant'
 import { PinControl } from '@/components/pin-control'
+import { IfAllowed } from '@/components/role-gate'
 import { Button } from '@/components/ui/button'
 import { eventComputedQuery, eventQuery, isTraceId, NotFoundError, queryErrorMessage, type LogEvent } from '@/lib/api'
 import { isRawJson } from '@/lib/json'
@@ -135,9 +136,11 @@ export function EventBody({ event, onFilter }: { event: LogEvent; onFilter: OnFi
             {event.exception}
           </pre>
           {event.errorGroup && (
-            <Link to="/errors/$fingerprint" params={{ fingerprint: event.errorGroup }} className="mt-1 inline-block text-xs hover:underline">
-              Open its error group
-            </Link>
+            <IfAllowed need="errors">
+              <Link to="/errors/$fingerprint" params={{ fingerprint: event.errorGroup }} className="mt-1 inline-block text-xs hover:underline">
+                Open its error group
+              </Link>
+            </IfAllowed>
           )}
         </Section>
       )}

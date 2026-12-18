@@ -20,7 +20,8 @@ public static class ReportEndpoints
 {
     public static RouteGroupBuilder MapReportEndpoints(this RouteGroupBuilder api)
     {
-        var reports = api.MapGroup("/reports").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        // A run reads through its owner's scope, a preview through the caller's; the rest returns only settings.
+        var reports = api.MapGroup("/reports").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Scoped);
         reports.MapGet("", List).WithName("ListReports");
         reports.MapGet("/config", Config).WithName("GetReportConfig");
         reports.MapGet("/{id:int}", Get).WithName("GetReport");
@@ -164,8 +165,8 @@ public static class ReportEndpoints
     /// attachment (base64) and what it left out, or a 400 with why it couldn't be made.
     /// </summary>
     private static async Task<IResult> Preview(
-        ReportInput request, ReportService reports, ReportRunner runner, ClaimsPrincipal user, IOptions<ReportOptions> options, TimeProvider time,
-        CancellationToken cancellationToken)
+        ReportInput request, ReportService reports, ReportRunner runner, ClaimsPrincipal user, RequestAccessScope access, IOptions<ReportOptions> options,
+        TimeProvider time, CancellationToken cancellationToken)
     {
         var (report, errors) = await reports.PreviewAsync(request, cancellationToken);
         if (errors is not null)
@@ -178,7 +179,7 @@ public static class ReportEndpoints
         ReportBuild build;
         try
         {
-            build = await runner.BuildAsync(report!, Reader(user), time.GetUtcNow(), timeout.Token);
+            build = await runner.BuildAsync(report!, await ReaderAsync(), time.GetUtcNow(), timeout.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -188,13 +189,17 @@ public static class ReportEndpoints
         return build.Attachment is { } attachment
             ? TypedResults.Ok(new ReportPreviewDto(attachment.FileName, attachment.ContentType, attachment.Content, build.Notes, build.From, build.To))
             : TypedResults.Problem(statusCode: StatusCodes.Status400BadRequest, title: build.Error ?? "The report couldn't be made.");
+
+        async Task<ReportReader> ReaderAsync()
+        {
+            var owner = Owner(user);
+            return new ReportReader(owner.Id, owner.Name, await access.GetAsync(cancellationToken));
+        }
     }
 
     /// <summary>The signed-in user, who the report then reads as; the server while sign-in is off (everyone reads everything then).</summary>
     private static ReportOwner Owner(ClaimsPrincipal user) =>
         user.GetRole() is not null && user.FindFirstValue(ClaimTypes.NameIdentifier) is { } id ? new ReportOwner(id, user.Identity?.Name) : ReportOwner.Server;
-
-    private static ReportReader Reader(ClaimsPrincipal user) => Owner(user) is { Id: { } id } owner ? new ReportReader(id, owner.Name, user) : ReportReader.Server;
 
     private static async Task<bool> IsEditorAsync(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;

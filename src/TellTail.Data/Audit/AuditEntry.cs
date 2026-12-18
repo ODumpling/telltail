@@ -90,6 +90,9 @@ public static class AuditActions
     public const string LookupTableCreate = "lookup_table.create";
     public const string LookupTableUpdate = "lookup_table.update";
     public const string LookupTableDelete = "lookup_table.delete";
+    public const string AccessPolicyCreate = "access_policy.create";
+    public const string AccessPolicyUpdate = "access_policy.update";
+    public const string AccessPolicyDelete = "access_policy.delete";
     public const string RetentionUpdate = "retention.update";
     public const string RetentionRun = "retention.run";
     public const string AlertCreate = "alert.create";
@@ -172,6 +175,7 @@ public static class AuditTargets
     public const string Report = "report";
     public const string PluginInstance = "plugin_instance";
     public const string LookupTable = "lookup_table";
+    public const string AccessPolicy = "access_policy";
     public const string Metadata = "metadata";
     public const string Trace = "trace";
 }

@@ -132,7 +132,8 @@ public sealed partial class AnomalyBaselineJob(
 
     /// <summary>
     /// The rules' bases over one pass (it reloads the rules after each refresh): taken again only for a rule whose query,
-    /// window or signals, or the computed fields, changed since (<see cref="AnomalyBaselines.Basis"/> parses the TQL).
+    /// window, signals or scope (<see cref="AlertRule.RunScopeKey"/>), or the computed fields, changed since
+    /// (<see cref="AnomalyBaselines.Basis"/> parses the TQL).
     /// </summary>
     private sealed class BasisCache
     {
@@ -145,7 +146,7 @@ public sealed partial class AnomalyBaselineJob(
             {
                 var inputs = string.Join(
                     '\u001e',
-                    [rule.Query, rule.Window.Ticks.ToString(CultureInfo.InvariantCulture), fields,
+                    [rule.Query, rule.Window.Ticks.ToString(CultureInfo.InvariantCulture), rule.RunScopeKey ?? "", fields,
                         .. rule.Signals.OrderBy(s => s.Id).Select(s => $"{s.Id}\u001f{s.Filter}\u001f{s.Group}")]);
                 if (!_bases.TryGetValue(rule.Id, out var known) || known.Inputs != inputs)
                 {
