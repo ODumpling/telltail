@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -189,19 +190,22 @@ public sealed partial class RollupPlanner(
         var count = aggregation with { Query = CountQuery with { Where = aggregation.Query.Where } };
         var whole = ordered.ToLookup(c => (c.From - from ?? TimeSpan.Zero) + (to - c.To) <= MaxBehind);
         var best = ordered[0];
+        var counting = best;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (limits.Value.Timeout > TimeSpan.Zero)
+        var allowed = limits.Value.Timeout / ChoosingShare;
+        var started = Stopwatch.GetTimestamp();
+        if (allowed > TimeSpan.Zero)
         {
-            budget.CancelAfter(limits.Value.Timeout / ChoosingShare);
+            budget.CancelAfter(allowed);
         }
 
         try
         {
             await CompareAsync();
         }
-        catch (Exception ex) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (Exception) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            LogOutOfTime(ex, best.Entry.Definition.Name);
+            LogOutOfTime(counting.Entry.Definition.Name, best.Entry.Definition.Name);
         }
 
         return best;
@@ -214,11 +218,20 @@ public sealed partial class RollupPlanner(
                 var end = End(to, compared);
                 double? most = null;
 
-                // The likely quickest first (fewest keys, then the longest interval), so one that takes all the time there
-                // is leaves another to answer.
+                // The likely quickest first (fewest keys, then the longest interval), each with an equal part of the time
+                // left, so one that takes too long is left out and another answers.
+                var waiting = compared.Count;
                 foreach (var candidate in compared.OrderBy(c => c.Match.Shape.Keys.Count).ThenByDescending(c => c.Interval))
                 {
-                    if (await CountAsync(candidate, from, end) is { } counted
+                    using var part = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+                    if (allowed > TimeSpan.Zero && waiting > 1)
+                    {
+                        var left = allowed - Stopwatch.GetElapsedTime(started);
+                        part.CancelAfter(left > TimeSpan.Zero ? left / waiting : TimeSpan.Zero);
+                    }
+
+                    waiting--;
+                    if (await CountAsync(candidate, from, end, part.Token) is { } counted
                         && (most is null || counted > most || (counted == most && ordered.IndexOf(candidate) < ordered.IndexOf(best))))
                     {
                         (best, most) = (candidate, counted);
@@ -261,8 +274,10 @@ public sealed partial class RollupPlanner(
         }
 
         // The events a rollup answers with from start to end; null when it can't be read (it then isn't chosen for them).
-        async Task<double?> CountAsync(Candidate candidate, DateTimeOffset? start, DateTimeOffset end)
+        async Task<double?> CountAsync(Candidate candidate, DateTimeOffset? start, DateTimeOffset end, CancellationToken? within = null)
         {
+            var token = within ?? budget.Token;
+            counting = candidate;
             choosing(candidate.Entry.Definition.Name);
             var over = count with { From = start, To = end };
             if (RollupMatcher.Match(over.Query, candidate.Match.Shape) is not { } match)
@@ -275,8 +290,8 @@ public sealed partial class RollupPlanner(
             try
             {
                 var counted = rowsFrom >= rowsTo
-                    ? await events.AggregateAsync(over, budget.Token)
-                    : await store.AggregateRollupAsync(Read(over, new Candidate(candidate.Entry, match, rowsFrom, rowsTo)), budget.Token);
+                    ? await events.AggregateAsync(over, token)
+                    : await store.AggregateRollupAsync(Read(over, new Candidate(candidate.Entry, match, rowsFrom, rowsTo)), token);
                 return Convert.ToDouble(counted.Rows[0][0], CultureInfo.InvariantCulture);
             }
             catch (QueryTooLargeException)
@@ -284,7 +299,12 @@ public sealed partial class RollupPlanner(
                 // As it would be each time: not worth a warning.
                 return null;
             }
-            catch (Exception ex) when (!budget.IsCancellationRequested && ex is not (OperationCanceledException or QueryTimeoutException))
+            catch (Exception) when (token.IsCancellationRequested && !budget.IsCancellationRequested)
+            {
+                LogTooSlow(candidate.Entry.Definition.Name);
+                return null;
+            }
+            catch (Exception ex) when (!budget.IsCancellationRequested)
             {
                 LogNotCounted(ex, candidate.Entry.Definition.Name);
                 return null;
@@ -370,8 +390,11 @@ public sealed partial class RollupPlanner(
     [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} failed; the query chooses among the others")]
     private partial void LogNotCounted(Exception exception, string rollup);
 
-    [LoggerMessage(LogLevel.Debug, "Counting the events of the rollups a query matches took too long; it reads {Rollup}, the best so far")]
-    private partial void LogOutOfTime(Exception exception, string rollup);
+    [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} took too long; the query chooses among the others, which may hold fewer")]
+    private partial void LogTooSlow(string rollup);
+
+    [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} took too long; the query reads {Chosen}, the best so far, which may hold fewer")]
+    private partial void LogOutOfTime(string rollup, string chosen);
 
     [LoggerMessage(LogLevel.Warning, "Reading rollup {Rollup} failed; the query reads the events instead")]
     private partial void LogFailed(Exception exception, string rollup);

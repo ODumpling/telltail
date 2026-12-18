@@ -1187,16 +1187,17 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal((await QueryAsync(client, new { query.query, query.from, query.to, rollups = false })).GetProperty("rows").GetRawText(), result.GetProperty("rows").GetRawText());
     }
 
-    // A rollup too slow to count doesn't take the query's whole time: one counted before it answers, also where the slow
-    // one (here of more rows, by its key) would be read of those that count the same.
+    // A rollup too slow to count doesn't take the query's whole time: another answers, also where the slow one would
+    // be read of those that count the same, and where it is counted first.
     [Theory]
     [InlineData("hourly", "select count(*)", "1h", "minutes", "select count(*)", "5m")]
     [InlineData("minutes", "select count(*)", "5m", "services", "select count(*) group by @Service", "1h")]
+    [InlineData("services", "select count(*) group by @Service", "5m", "hourly", "select count(*)", "1h")]
     public async Task A_rollup_too_slow_to_count_leaves_the_query_time_to_read_another(
         string quick, string quickQuery, string quickInterval, string slow, string slowQuery, string slowInterval)
     {
         var server = Server(
-            new() { ["Query:Timeout"] = "00:00:12" },
+            new() { ["Query:Timeout"] = "00:00:20" },
             services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();

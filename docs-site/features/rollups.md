@@ -63,11 +63,12 @@ To choose, the query first counts the events in each, up to the 5 covering the m
 over the events of a part of a day at either end it doesn't cover), unless the range is within the last day. One that
 leaves more than two days of what another covers to the events (kept for less, still building, or failing for days) is
 first counted over its own buckets alone, and over everything only if it holds over 1% more there than the others do.
-One that can't be counted (its read fails or is past a limit) is left out. Choosing takes at most a quarter of
-`Query:Timeout`: after that the one that counted the most so far answers, or the one covering the most if none was
-counted yet. The shortcuts (a range within the last day, buckets alone, not counting the last day where the rollups
-all reach into it) don't look for late events waiting to be built in: until they are, the rollup chosen may miss them
-even if another that matches wouldn't.
+One that can't be counted (its read fails, is past a limit or takes more than its part of the time) is left out.
+Choosing takes at most a quarter of `Query:Timeout`: after that the one that counted the most over the whole range so far
+answers, or the one covering the most if none was (the server's log names the one that took too long). The shortcuts (a
+range within the last day, buckets alone, not counting the last day where the rollups all reach into it) don't look for
+late events waiting to be built in: until they are, the rollup chosen may miss them even if another that matches
+wouldn't.
 
 This costs a read or two of each matching rollup's rows, so delete rollups you no longer need. A rollup kept for less
 that still holds events retention has deleted answers longer ranges too, the events answering for the rest: as slow as
@@ -121,7 +122,8 @@ each rollup that has built past it, the first 48 hours noted each pass (a day of
 again keeps its turn, and one noted again while it is built waits behind the rest). The hours a rollup fails to
 build are noted again for it alone, and tried each pass until it builds them, while the others move on. Until an
 hour is built again, queries over it from the rollup miss its late events (a pass or two). Limits: a node that
-stops within those 2 seconds loses its notes; events imported with the `migrate events` command bypass ingest
+stops before its notes are saved (within those 2 seconds, or while the metadata database can't be reached) loses them, and
+only a **Rebuild** counts those events; events imported with the `migrate events` command bypass ingest
 and aren't noted; and a rollup doesn't build again buckets that start before the event retention that may apply
 to its events (less an hour; with a day's interval, a late event up to a day inside that isn't built in either),
 since retention may have deleted some of their events, which a rewrite would drop from buckets that still count
