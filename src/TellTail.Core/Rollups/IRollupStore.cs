@@ -25,9 +25,10 @@ public interface IRollupStore
 
     /// <summary>
     /// Starts a rollup: no rows, covered up to <paramref name="watermark"/> (where it starts reading events, its
-    /// <see cref="RollupProgress.Since"/>), rows in <paramref name="signature"/>'s layout. Replaces whatever the key held.
+    /// <see cref="RollupProgress.Since"/>), rows in <paramref name="signature"/>'s layout, and with
+    /// <paramref name="floor"/> (if any) from the start, all at once. Replaces whatever the key held.
     /// </summary>
-    Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken = default);
+    Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Aggregates the events from <see cref="RollupWrite.From"/> to <see cref="RollupWrite.To"/> (bucket bounds) into
@@ -38,12 +39,6 @@ public interface IRollupStore
 
     /// <summary>Moves a rollup's watermark from <paramref name="from"/> to <paramref name="to"/> without writing rows: no event lies between.</summary>
     Task AdvanceRollupAsync(Guid key, DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Moves a rollup's watermark back to <paramref name="to"/> when past it (else nothing): the buckets from there read
-    /// as not built, and are built again by writes that advance it (each replacing its range's rows).
-    /// </summary>
-    Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default);
 
     /// <summary>Deletes a rollup's rows and watermark.</summary>
     Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default);

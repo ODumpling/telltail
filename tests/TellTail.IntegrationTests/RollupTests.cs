@@ -362,6 +362,22 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal(now - TimeSpan.FromDays(1) + TimeSpan.FromHours(1), RollupRunner.Horizon(retention, null, now));
         Assert.Equal(now - TimeSpan.FromDays(30) + TimeSpan.FromHours(1), RollupRunner.Horizon(debugOnly, TqlParser.Parse("@Service in ['a', 'b']"), now));
 
+        // What earlier policies may have deleted: all events, or those of a filter the rollup's may share.
+        var earlier = new TellTail.Data.Retention.RetentionSettings
+        {
+            EventsDays = 30,
+            DeletedBefore = [new(null, now - TimeSpan.FromDays(10)), new("@Service = 'debug'", now - TimeSpan.FromDays(2))],
+        };
+        Assert.Equal(now - TimeSpan.FromDays(10) + TimeSpan.FromHours(1), RollupRunner.Horizon(earlier, TqlParser.Parse("@Service = 'payments'"), now));
+        Assert.Equal(now - TimeSpan.FromDays(2) + TimeSpan.FromHours(1), RollupRunner.Horizon(earlier, null, now));
+        Assert.Equal(now - TimeSpan.FromDays(10) + TimeSpan.FromHours(1), RollupRunner.Horizon(new() { DeletedBefore = [new(null, now - TimeSpan.FromDays(10))] }, null, now));
+        var replaced = TellTail.Data.Retention.RetentionSettings.DeletedBeforeAfter(
+            new() { EventsDays = 5, EventRules = [new("@Service = 'debug'", 1)], DeletedBefore = [new(null, now - TimeSpan.FromDays(9)), new("@Level = 'Debug'", now - TimeSpan.FromDays(3))] },
+            now);
+        Assert.Equal(
+            [new(null, now - TimeSpan.FromDays(5)), new("@Level = 'Debug'", now - TimeSpan.FromDays(3)), new("@Service = 'debug'", now - TimeSpan.FromDays(1))],
+            replaced.OrderBy(b => b.Filter, StringComparer.Ordinal));
+
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var runner = server.Services.GetRequiredService<RollupRunner>();
@@ -411,45 +427,107 @@ public sealed class RollupTests : IAsyncDisposable
         var badKey = built.Single(p => p.Value.Signature == RollupShape.Parse(bad.Query, TimeSpan.FromHours(1)).Signature).Key;
         var goodKey = built.Keys.Single(k => k != badKey);
 
-        // Late events two days back; building them into "bad" fails.
-        var hour = (long)(now.AddDays(-2) - DateTimeOffset.UnixEpoch).TotalHours;
+        // Late events in two hours, two days back; building them into "bad" fails.
+        var hour = RollupLateEvents.HourOf(now.AddDays(-2));
+        long[] hours = [hour, hour + 5];
+        async Task<List<(long Hour, Guid? Key)>> NotesAsync()
+        {
+            using var scope = server.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+            return [.. (await db.RollupLateHours.ToListAsync(Ct)).Select(n => (n.Hour, n.DataKey)).Order()];
+        }
+
         using (var scope = server.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
-            db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = hour });
+            db.RollupLateHours.AddRange(hours.Select(h => new TellTail.Data.Rollups.RollupLateHour { Hour = h }));
             await db.SaveChangesAsync(Ct);
         }
 
         store.Failing = w => w.Key == badKey;
         var pass = await runner.RunAsync(now, Ct);
         Assert.Equal("bad: Disk on fire.", pass.Error);
-        Assert.Equal(1, pass.LateHours);
-        using (var scope = server.Services.CreateScope())
-        {
-            Assert.Equal(0, await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().RollupLateHours.CountAsync(Ct));
-        }
+        Assert.Equal(2, pass.LateHours);
 
+        // Its hours are noted again for it alone; its watermark and the other's stay, and the other's hours are built.
+        Assert.Equal(hours.Select(h => (h, (Guid?)badKey)), await NotesAsync());
         var progress = await store.ListRollupsAsync(Ct);
-        Assert.Equal(DateTimeOffset.UnixEpoch + TimeSpan.FromHours(hour), progress[badKey].Watermark);
-        Assert.Equal(built[goodKey].Watermark, progress[goodKey].Watermark);
+        Assert.Equal((built[badKey].Watermark, built[goodKey].Watermark), (progress[badKey].Watermark, progress[goodKey].Watermark));
+        Assert.Equal(2, store.Written.Count(w => w.Key == goodKey && !w.Advance));
         var listed = (await client.GetFromJsonAsync<RollupDto[]>("/api/rollups", Ct))!;
         Assert.Equal(("failing", "Disk on fire."), listed.Where(r => r.Name == "bad").Select(r => (r.Status, r.Error)).Single());
         Assert.Equal(("ready", (string?)null), listed.Where(r => r.Name == "good").Select(r => (r.Status, r.Error)).Single());
-        var raw = await QueryAsync(client, new { query = bad.Query, from = now.AddDays(-4), rollups = false });
-        Assert.Equal(raw.GetProperty("rows").GetRawText(), (await QueryAsync(client, new { query = bad.Query, from = now.AddDays(-4) })).GetProperty("rows").GetRawText());
 
-        // Still failing (now building forward): still said; then built again, and no longer.
+        // Still failing: still said, its hours noted again; a new hour noted meanwhile is built into the other.
+        using (var scope = server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+            db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = hour + 10 });
+            await db.SaveChangesAsync(Ct);
+        }
+
         Assert.Equal("bad: Disk on fire.", (await runner.RunAsync(now, Ct)).Error);
+        Assert.Equal(hours.Append(hour + 10).Select(h => (h, (Guid?)badKey)), await NotesAsync());
+        Assert.Equal(3, store.Written.Count(w => w.Key == goodKey && !w.Advance));
         Assert.Equal("failing", (await client.GetFromJsonAsync<RollupDto[]>("/api/rollups", Ct))!.Single(r => r.Name == "bad").Status);
+
+        // Writing again: its hours are built (into it alone), and it's no longer failing.
         store.Failing = null;
         Assert.Null((await runner.RunAsync(now, Ct)).Error);
-        Assert.Equal(built[badKey].Watermark, (await store.ListRollupsAsync(Ct))[badKey].Watermark);
+        Assert.Empty(await NotesAsync());
+        Assert.Equal(3, store.Written.Count(w => w.Key == goodKey && !w.Advance));
         Assert.Equal(("ready", (string?)null), (await client.GetFromJsonAsync<RollupDto[]>("/api/rollups", Ct))!.Where(r => r.Name == "bad").Select(r => (r.Status, r.Error)).Single());
         await AssertFromRollupAsync(client, bad.Query, now.AddDays(-4));
+    }
 
-        // A rewind never moves a watermark forward.
-        await store.RewindRollupAsync(badKey, built[badKey].Watermark + TimeSpan.FromDays(1), Ct);
-        Assert.Equal(built[badKey].Watermark, (await store.ListRollupsAsync(Ct))[badKey].Watermark);
+    // Retention made longer after a shorter one deleted events: a late event in a bucket the shorter one emptied isn't
+    // built in (which would replace the bucket's count with the late event's alone).
+    [Fact]
+    public async Task Late_events_never_replace_buckets_an_earlier_retention_emptied()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-6), now.AddDays(-4));
+        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        await CreateAsync(client, new { name = "count", query = "select count(*)", interval = "1h" });
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        var range = new { query = "select count(*) group by time(1h)", from = now.AddDays(-7), to = now.AddDays(-3) };
+        var built = await QueryAsync(client, range);
+        Assert.True(built.TryGetProperty("rollup", out _));
+
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 2 }, Ct)).EnsureSuccessStatusCode();
+        await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct);
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 7 }, Ct)).EnsureSuccessStatusCode();
+        using var scope = server.Services.CreateScope();
+        var retention = await scope.ServiceProvider.GetRequiredService<TellTail.Data.Retention.RetentionSettingsService>().GetAsync(Ct);
+        var deleted = Assert.Single(retention.DeletedBefore);
+        Assert.Null(deleted.Filter);
+        Assert.InRange(deleted.Before, now.AddDays(-2), DateTimeOffset.UtcNow.AddDays(-2));
+
+        // A late event five days back, in an hour retention emptied: noted, and left out.
+        var late = now.AddDays(-5);
+        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+        db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = RollupLateEvents.HourOf(late) });
+        await db.SaveChangesAsync(Ct);
+        var pass = await runner.RunAsync(now, Ct);
+        Assert.Equal((1, 0, (string?)null), (pass.LateHours, pass.Written, pass.Error));
+        Assert.Equal(built.GetProperty("rows").GetRawText(), (await QueryAsync(client, range)).GetProperty("rows").GetRawText());
+    }
+
+    // An event's hour, from its ticks: one tick before an hour ends is in that hour (as hours of a double, it would be the next).
+    [Theory]
+    [InlineData("2026-11-02T20:59:59.9999999Z", "2026-11-02T20:00:00Z")]
+    [InlineData("2026-11-02T21:00:00Z", "2026-11-02T21:00:00Z")]
+    [InlineData("2026-11-02T21:00:00.0000001Z", "2026-11-02T21:00:00Z")]
+    [InlineData("1969-12-31T23:59:59.9999999Z", "1969-12-31T23:00:00Z")]
+    [InlineData("1969-12-31T23:00:00Z", "1969-12-31T23:00:00Z")]
+    public void Late_events_are_noted_in_the_hour_holding_them(string time, string hourStart)
+    {
+        var hour = RollupLateEvents.HourOf(DateTimeOffset.Parse(time, CultureInfo.InvariantCulture));
+        Assert.Equal(DateTimeOffset.Parse(hourStart, CultureInfo.InvariantCulture), RollupLateEvents.HourStart(hour));
     }
 
     // A rollup read that goes past a query limit fails the query, rather than reading every event (past it again).
@@ -538,22 +616,30 @@ public sealed class RollupTests : IAsyncDisposable
     {
         public Func<RollupWrite, bool>? Failing { get; set; }
 
+        public System.Collections.Concurrent.ConcurrentQueue<RollupWrite> Written { get; } = [];
+
         public Exception? ReadsThrow { get; set; }
 
         public Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default) => inner.ListRollupsAsync(cancellationToken);
 
         public Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default) => inner.FirstEventAsync(after, cancellationToken);
 
-        public Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken = default) =>
-            inner.StartRollupAsync(key, signature, watermark, cancellationToken);
+        public Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default) =>
+            inner.StartRollupAsync(key, signature, watermark, floor, cancellationToken);
 
-        public Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default) =>
-            Failing?.Invoke(write) == true ? throw new IOException("Disk on fire.") : inner.WriteRollupAsync(write, cancellationToken);
+        public async Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default)
+        {
+            if (Failing?.Invoke(write) == true)
+            {
+                throw new IOException("Disk on fire.");
+            }
+
+            await inner.WriteRollupAsync(write, cancellationToken);
+            Written.Enqueue(write);
+        }
 
         public Task AdvanceRollupAsync(Guid key, DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken = default) =>
             inner.AdvanceRollupAsync(key, from, to, cancellationToken);
-
-        public Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default) => inner.RewindRollupAsync(key, to, cancellationToken);
 
         public Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default) => inner.DeleteRollupAsync(key, cancellationToken);
 

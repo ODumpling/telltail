@@ -664,24 +664,36 @@ public sealed class ArchiveStoreTests : IDisposable
         Assert.Equal([segments[1].Id], (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
     }
 
-    [Fact]
-    public async Task A_rollup_builds_over_more_archived_data_than_a_query_may_read_a_cache_full_at_a_time()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(24)]
+    public async Task A_rollup_builds_over_more_archived_data_than_a_query_may_read_a_cache_full_at_a_time(int intervalHours)
     {
         var day = new DateTimeOffset(Now.AddDays(-30).UtcDateTime.Date, TimeSpan.Zero);
         AggregateResult expected;
-        var query = TqlParser.ParseAggregate("select count(*) group by @Service order by @Service");
+        var query = TqlParser.ParseAggregate("select count(*), sum(Bytes), min(Bytes), max(Bytes) group by @Service order by @Service");
         using (var archiving = Open())
         {
             for (var i = 0; i < 4; i++)
             {
-                await Seal(archiving, day.AddHours(i + 1), i % 2 == 0 ? "alpha" : "beta", $"hour {i}");
+                var at = day.AddHours(i + 1);
+                var service = i % 2 == 0 ? "alpha" : "beta";
+                await archiving.AppendAsync(
+                    [.. Enumerable.Range(0, 3).Select(m => Event(at.AddMinutes(m), service, $"hour {i}") with
+                    {
+                        Attributes = new Dictionary<string, JsonElement> { ["Bytes"] = JsonSerializer.SerializeToElement((i * 10) + m) },
+                    })],
+                    Ct);
+                await archiving.SealAsync(Ct);
             }
 
             Assert.Equal(4, (await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
             expected = await archiving.AggregateAsync(new EventAggregation { Query = query, Limit = 10 }, Ct);
+            Assert.Equal(2, expected.Rows.Count);
         }
 
-        // A cache of one byte and a query limit of one: the day is written a bucket at a time, past the query limit.
+        // A cache of one byte and a query limit of one: the day is written a bucket at a time, past the query limit (and a
+        // day's bucket a segment at a time).
         using var store = Open(cacheBytes: 1, maxQueryBytes: 1);
         var cache = Path.Combine(_dataPath, "archive-cache");
         var mostOnDisk = 0;
@@ -691,9 +703,9 @@ public sealed class ArchiveStoreTests : IDisposable
             return Task.CompletedTask;
         };
         var downloads = _archive.Downloads;
-        var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
+        var shape = RollupShape.Parse("select count(*), sum(Bytes), min(Bytes), max(Bytes) group by @Service", TimeSpan.FromHours(intervalHours));
         var key = Guid.NewGuid();
-        await store.StartRollupAsync(key, shape.Signature, day, Ct);
+        await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
 
         await store.WriteRollupAsync(new RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
 

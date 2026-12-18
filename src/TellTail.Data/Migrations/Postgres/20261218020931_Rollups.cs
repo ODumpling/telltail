@@ -12,13 +12,21 @@ namespace TellTail.Data.Migrations.Postgres
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.AddColumn<string>(
+                name: "DeletedBefore",
+                table: "RetentionSettings",
+                type: "text",
+                nullable: false,
+                defaultValue: "[]");
+
             migrationBuilder.CreateTable(
                 name: "RollupLateHours",
                 columns: table => new
                 {
                     Id = table.Column<long>(type: "bigint", nullable: false)
                         .Annotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn),
-                    Hour = table.Column<long>(type: "bigint", nullable: false)
+                    Hour = table.Column<long>(type: "bigint", nullable: false),
+                    DataKey = table.Column<Guid>(type: "uuid", nullable: true)
                 },
                 constraints: table =>
                 {
@@ -47,6 +55,13 @@ namespace TellTail.Data.Migrations.Postgres
                     table.PrimaryKey("PK_Rollups", x => x.Id);
                 });
 
+            migrationBuilder.UpdateData(
+                table: "RetentionSettings",
+                keyColumn: "Id",
+                keyValue: 1,
+                column: "DeletedBefore",
+                value: "[]");
+
             migrationBuilder.CreateIndex(
                 name: "IX_Rollups_NormalizedName",
                 table: "Rollups",
@@ -62,6 +77,10 @@ namespace TellTail.Data.Migrations.Postgres
 
             migrationBuilder.DropTable(
                 name: "Rollups");
+
+            migrationBuilder.DropColumn(
+                name: "DeletedBefore",
+                table: "RetentionSettings");
         }
     }
 }

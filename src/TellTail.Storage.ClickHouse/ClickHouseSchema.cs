@@ -228,8 +228,8 @@ public static class ClickHouseSchema
             SETTINGS allow_nullable_key = 1
             """);
 
-        // Each rollup's watermark (every bucket before it is in rollup_rows), floor (buckets before it expired), where it
-        // started and row layout; the latest version wins (each change a higher one than the last, whatever the clock).
+        // Each rollup's watermark (every bucket before it is in rollup_rows), where it started and row layout; the latest
+        // version wins (each change a higher one than the last, whatever the clock).
         yield return (10,
             """
             CREATE TABLE IF NOT EXISTS rollup_state (
@@ -237,9 +237,19 @@ public static class ClickHouseSchema
                 signature String,
                 watermark DateTime64(9, 'UTC'),
                 since     DateTime64(9, 'UTC'),
-                floor     Nullable(DateTime64(9, 'UTC')),
                 version   UInt64
             ) ENGINE = ReplacingMergeTree(version)
+            ORDER BY key
+            """);
+
+        // Each rollup's floor (its buckets before it expired, or were never built): the highest wins, whatever order
+        // writers insert in, so one acting on an older view (a leader failing over) never moves it back.
+        yield return (11,
+            """
+            CREATE TABLE IF NOT EXISTS rollup_floors (
+                key   UUID,
+                floor DateTime64(9, 'UTC')
+            ) ENGINE = ReplacingMergeTree(floor)
             ORDER BY key
             """);
     }

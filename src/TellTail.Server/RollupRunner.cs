@@ -223,13 +223,7 @@ public sealed partial class RollupRunner(
             var kept = Expiry(entry.Definition, shape, now) is { } expiry && expiry < until ? expiry : (DateTimeOffset?)null;
             var first = await store.FirstEventAsync(kept, cancellationToken);
             var start = RollupPlanner.AlignDown(first is { } f && f < until ? f : until, shape.Interval);
-            await store.StartRollupAsync(key, shape.Signature, start, cancellationToken);
-            if (kept is { } floor)
-            {
-                await store.ExpireRollupAsync(key, floor, cancellationToken);
-                _expired[key] = now;
-            }
-
+            await store.StartRollupAsync(key, shape.Signature, start, kept, cancellationToken);
             built = new RollupProgress(start, shape.Signature, start, kept);
             started = true;
             LogStarted(entry.Definition.Name, start);
@@ -275,9 +269,9 @@ public sealed partial class RollupRunner(
         definition.RetainDays is { } days ? RollupPlanner.AlignDown(now - TimeSpan.FromDays(days) - RetentionMargin, shape.Interval) : null;
 
     // Builds again, in each rollup that has built past them, the first hours late events were noted in (within the raw
-    // retention that may apply to its events), then deletes the notes of those hours taken. A rollup whose writes fail
-    // has its watermark moved back to the range that failed (noted in failures): its forward build makes those buckets
-    // again, so no hour's notes wait on one rollup.
+    // retention that may have applied to its events, now or before: Horizon), then deletes the notes of those hours taken.
+    // A note with a data key is for that rollup alone: one whose writes fail gets its hours from the range that failed
+    // noted again so (behind the hours noted since), tried again next pass, so no other rollup's hours wait on it.
     private async Task<(int Written, int Hours)> RebuildLateAsync(
         List<RollupEntry> definitions, IReadOnlyDictionary<Guid, RollupProgress> progress, RetentionSettings retention, DateTimeOffset now,
         Dictionary<Guid, string> failures, CancellationToken cancellationToken)
@@ -302,21 +296,23 @@ public sealed partial class RollupRunner(
             return (0, 0);
         }
 
-        var ids = await db.RollupLateHours.Where(h => hours.Contains(h.Hour)).Select(h => h.Id).ToListAsync(cancellationToken);
-        hours.Sort();
+        var notes = await db.RollupLateHours.Where(h => hours.Contains(h.Hour)).Select(h => new { h.Id, h.Hour, h.DataKey }).ToListAsync(cancellationToken);
         var filters = RuleFilters(retention);
         var written = 0;
+        var again = new List<RollupLateHour>();
         foreach (var entry in built)
         {
+            var key = entry.Definition.DataKey;
             var shape = entry.Shape!;
-            var (watermark, floor) = (progress[entry.Definition.DataKey].Watermark, progress[entry.Definition.DataKey].Floor);
+            var (watermark, floor) = (progress[key].Watermark, progress[key].Floor);
             var horizon = Later(Horizon(retention, filters, shape.Where, now), floor);
+            var own = notes.Where(n => n.DataKey is null || n.DataKey == key).Select(n => n.Hour).Distinct().Order().ToList();
 
             // Each hour as whole buckets, below the watermark and within the horizon, joined where they meet.
             var ranges = new List<(DateTimeOffset From, DateTimeOffset To)>();
-            foreach (var hour in hours)
+            foreach (var hour in own)
             {
-                var hourStart = DateTimeOffset.UnixEpoch + TimeSpan.FromHours(hour);
+                var hourStart = RollupLateEvents.HourStart(hour);
                 var from = RollupPlanner.AlignDown(hourStart, shape.Interval);
                 var to = RollupPlanner.AlignUp(hourStart + TimeSpan.FromHours(1), shape.Interval);
                 if (horizon is { } h && from < h)
@@ -351,23 +347,30 @@ public sealed partial class RollupRunner(
                     {
                         writing = at;
                         var until = to - at > chunk ? at + chunk : to;
-                        await store.WriteRollupAsync(new RollupWrite(entry.Definition.DataKey, shape, at, until, Advance: false), cancellationToken);
+                        await store.WriteRollupAsync(new RollupWrite(key, shape, at, until, Advance: false), cancellationToken);
                         written++;
                     }
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                // Its buckets from there read as not built (the events instead) until built forward again. If this
-                // fails too, the late step fails, and every note is kept.
+                // Tried again next pass, within the horizon then (never past what retention may have deleted since).
                 LogBuildFailed(ex, entry.Definition.Name);
-                failures.TryAdd(entry.Definition.DataKey, ex.Message);
-                await store.RewindRollupAsync(entry.Definition.DataKey, writing, cancellationToken);
-                LogRewound(entry.Definition.Name, writing);
+                failures.TryAdd(key, ex.Message);
+                again.AddRange(own.Where(h => RollupLateEvents.HourStart(h) + TimeSpan.FromHours(1) > writing).Select(h => new RollupLateHour { Hour = h, DataKey = key }));
             }
         }
 
-        await db.RollupLateHours.Where(h => ids.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
+        // The notes taken go and those to try again come at once: if this fails, every note is kept for the next pass.
+        var ids = notes.Select(n => n.Id).ToList();
+        await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
+        {
+            await db.RollupLateHours.Where(h => ids.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
+            db.RollupLateHours.AddRange(again);
+            await db.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+
         LogLate(hours.Count, written);
         return (written, hours.Count);
     }
@@ -404,34 +407,48 @@ public sealed partial class RollupRunner(
 
     /// <summary>
     /// The oldest time a late event is built into a rollup of <paramref name="where"/> from: within the events' retention
-    /// and every retention rule that may hold its events (less an hour), so a rewrite never drops events retention
-    /// deleted; null when they are kept for good. A rule is left out only when its filter and <paramref name="where"/>
-    /// can't both hold (<see cref="PredicateOverlap.Disjoint"/>, such as <c>@Service = 'debug'</c> and
-    /// <c>@Service = 'payments'</c>).
+    /// and every retention rule that may hold its events (less an hour), and past what earlier policies may have deleted
+    /// (<see cref="RetentionSettings.DeletedBefore"/>), so a rewrite never drops events retention deleted; null when they
+    /// are kept for good and always were. A rule (or an earlier one) is left out only when its filter and
+    /// <paramref name="where"/> can't both hold (<see cref="PredicateOverlap.Disjoint"/>, such as
+    /// <c>@Service = 'debug'</c> and <c>@Service = 'payments'</c>).
     /// </summary>
     public static DateTimeOffset? Horizon(RetentionSettings retention, Predicate? where, DateTimeOffset now) =>
         Horizon(retention, RuleFilters(retention), where, now);
 
-    private static DateTimeOffset? Horizon(RetentionSettings retention, IReadOnlyList<Predicate?> filters, Predicate? where, DateTimeOffset now)
+    private static DateTimeOffset? Horizon(RetentionSettings retention, RetentionFilters filters, Predicate? where, DateTimeOffset now)
     {
-        var days = retention.EventRules.Where((_, i) => !PredicateOverlap.Disjoint(filters[i], where)).Select(r => r.Days)
+        var days = retention.EventRules.Where((_, i) => !PredicateOverlap.Disjoint(filters.Rules[i], where)).Select(r => r.Days)
             .Concat(retention.EventsDays is { } d ? [d] : []).ToList();
-        return days.Count == 0 ? null : now - TimeSpan.FromDays(days.Min()) + RetentionMargin;
+        var horizon = days.Count == 0 ? (DateTimeOffset?)null : now - TimeSpan.FromDays(days.Min()) + RetentionMargin;
+        for (var i = 0; i < retention.DeletedBefore.Count; i++)
+        {
+            if (retention.DeletedBefore[i].Filter is null || !PredicateOverlap.Disjoint(filters.DeletedBefore[i], where))
+            {
+                horizon = Later(horizon, retention.DeletedBefore[i].Before + RetentionMargin);
+            }
+        }
+
+        return horizon;
     }
 
-    // Each event rule's filter, parsed (null: one that no longer parses, taken to hold for any event).
-    private static List<Predicate?> RuleFilters(RetentionSettings retention) =>
-        [.. retention.EventRules.Select(r =>
+    // Each event rule's filter, and each earlier one's, parsed (null: one that doesn't parse, taken to hold for any event).
+    private sealed record RetentionFilters(List<Predicate?> Rules, List<Predicate?> DeletedBefore);
+
+    private static RetentionFilters RuleFilters(RetentionSettings retention) =>
+        new([.. retention.EventRules.Select(r => Filter(r.Filter))], [.. retention.DeletedBefore.Select(b => b.Filter is null ? null : Filter(b.Filter))]);
+
+    private static Predicate? Filter(string text)
+    {
+        try
         {
-            try
-            {
-                return TqlParser.Parse(r.Filter);
-            }
-            catch (TqlException)
-            {
-                return null;
-            }
-        })];
+            return TqlParser.Parse(text);
+        }
+        catch (TqlException)
+        {
+            return null;
+        }
+    }
 
     [LoggerMessage(LogLevel.Information, "Rollup {Rollup} started; built from {Start}")]
     private partial void LogStarted(string rollup, DateTimeOffset start);
@@ -451,8 +468,6 @@ public sealed partial class RollupRunner(
     [LoggerMessage(LogLevel.Error, "Building late events into rollups failed; the next pass tries again")]
     private partial void LogLateFailed(Exception exception);
 
-    [LoggerMessage(LogLevel.Warning, "Rollup {Rollup} is built again from {From}: building its late events failed")]
-    private partial void LogRewound(string rollup, DateTimeOffset from);
 }
 
 /// <summary>
@@ -511,7 +526,7 @@ public sealed partial class RollupLateEvents(IServiceScopeFactory scopes, IOptio
                 continue;
             }
 
-            var hour = (long)Math.Floor((e.Timestamp - DateTimeOffset.UnixEpoch).TotalHours);
+            var hour = HourOf(e.Timestamp);
             if (hour == previous)
             {
                 continue;
@@ -530,6 +545,20 @@ public sealed partial class RollupLateEvents(IServiceScopeFactory scopes, IOptio
             }
         }
     }
+
+    /// <summary>
+    /// The hour holding <paramref name="time"/>, as whole hours since the Unix epoch (in ticks: a double's hours would
+    /// round a time just before an hour's end up into the next).
+    /// </summary>
+    public static long HourOf(DateTimeOffset time)
+    {
+        var ticks = time.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks;
+        var hour = ticks / TimeSpan.TicksPerHour;
+        return ticks % TimeSpan.TicksPerHour < 0 ? hour - 1 : hour;
+    }
+
+    /// <summary>The start of hour <paramref name="hour"/> (<see cref="HourOf"/>).</summary>
+    public static DateTimeOffset HourStart(long hour) => DateTimeOffset.UnixEpoch + TimeSpan.FromTicks(hour * TimeSpan.TicksPerHour);
 
     /// <summary>Saves the hours noted so far (for tests; the loop does this every <see cref="FlushInterval"/>).</summary>
     public async Task FlushAsync(CancellationToken cancellationToken = default)

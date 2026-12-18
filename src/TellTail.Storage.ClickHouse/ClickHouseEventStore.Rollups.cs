@@ -11,12 +11,13 @@ using TellTail.Query.Sql;
 namespace TellTail.Storage.ClickHouse;
 
 /// <summary>
-/// Rollups (<see cref="IRollupStore"/>) in <c>rollup_rows</c> and <c>rollup_state</c> (<see cref="ClickHouseSchema"/>,
-/// steps 9 and 10). Both are ReplacingMergeTree tables read with <c>FINAL</c>, each write with a version above every
-/// earlier one of its rows (so a leader whose clock is behind still replaces them): a range written again replaces its
-/// rows (by the group's keys) and then deletes the older ones left, and a rollup's state is its latest row. A range is
-/// written before the watermark moves past it, and the floor moves before buckets expire, so a read never takes a range
-/// as covered that isn't there.
+/// Rollups (<see cref="IRollupStore"/>) in <c>rollup_rows</c>, <c>rollup_state</c> and <c>rollup_floors</c>
+/// (<see cref="ClickHouseSchema"/>, steps 9 to 11). Rows and state are ReplacingMergeTree tables read with <c>FINAL</c>,
+/// each write with a version above every earlier one of its rows (so a leader whose clock is behind still replaces them):
+/// a range written again replaces its rows (by the group's keys) and then deletes the older ones left, and a rollup's
+/// state is its latest row. Its floor is the highest of its <c>rollup_floors</c> rows, which only ever move it up. A
+/// range is written before the watermark moves past it, and the floor moves before buckets expire; a read checks the
+/// state before and after reading, so it never takes a range as covered that isn't there.
 /// </summary>
 public sealed partial class ClickHouseEventStore : IRollupStore
 {
@@ -32,11 +33,17 @@ public sealed partial class ClickHouseEventStore : IRollupStore
             await reader.ReadAsync(cancellationToken) && !reader.IsDBNull(0) ? Utc(reader.GetValue(0)) : (DateTimeOffset?)null, cancellationToken);
     }
 
-    public async Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken = default)
+    public async Task StartRollupAsync(
+        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
     {
-        // Whatever the key held goes first.
+        // Whatever the key held goes first; the floor is in before the state that a read takes the rollup from.
         var previous = await RollupStateAsync(key, cancellationToken);
         await DeleteRollupAsync(key, cancellationToken);
+        if (floor is { } f)
+        {
+            await AddFloorAsync(key, f, cancellationToken);
+        }
+
         await SetStateAsync(key, new RollupProgress(watermark, signature, watermark), previous?.Version, cancellationToken);
     }
 
@@ -101,14 +108,6 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         await SetStateAsync(key, progress with { Watermark = to }, version, cancellationToken);
     }
 
-    public async Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default)
-    {
-        if (await RollupStateAsync(key, cancellationToken) is ({ } progress, var version) && progress.Watermark > to)
-        {
-            await SetStateAsync(key, progress with { Watermark = to }, version, cancellationToken);
-        }
-    }
-
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
@@ -118,20 +117,22 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         // a failure between leaves no rows behind for good. Nothing reads a key being deleted: no definition has it, or
         // (started again) its layout changed.
         await WriteAsync("DELETE FROM rollup_rows WHERE key = {r_key:UUID}", parameters, cancellationToken);
+        await WriteAsync("DELETE FROM rollup_floors WHERE key = {r_key:UUID}", parameters, cancellationToken);
         await WriteAsync("DELETE FROM rollup_state WHERE key = {r_key:UUID}", parameters, cancellationToken);
     }
 
     public async Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default)
     {
-        // The floor first: a read never takes the buckets being deleted as covered.
-        if (await RollupStateAsync(key, cancellationToken) is not ({ } progress, var version))
+        // The floor first (a row of its own: the highest wins, so no other write moves it back), then the rows: a read
+        // never takes the buckets being deleted as covered.
+        if (await RollupStateAsync(key, cancellationToken) is not ({ } progress, _))
         {
             return;
         }
 
         if (progress.Floor is not { } floor || floor < before)
         {
-            await SetStateAsync(key, progress with { Floor = before }, version, cancellationToken);
+            await AddFloorAsync(key, before, cancellationToken);
         }
 
         var parameters = new ClickHouseParameterCollection();
@@ -146,7 +147,8 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         var query = aggregation.Events.Query;
         var shape = aggregation.Match.Shape;
 
-        // As the caller saw it a moment ago (rows aren't deleted until well after it moves: RollupRunner.OrphanGrace).
+        // As the caller saw it a moment ago, and still so once read (rows go only after the floor moves past them, or
+        // after the state goes: RollupRunner.OrphanGrace), else refused: the caller reads the events.
         if (await RollupStateAsync(aggregation.Key, cancellationToken) is not ({ } state, _) || !state.Covers(aggregation.RowsFrom, aggregation.RowsTo))
         {
             throw new InvalidOperationException($"Rollup {aggregation.Key} no longer covers {aggregation.RowsFrom:O} to {aggregation.RowsTo:O}.");
@@ -196,7 +198,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         parameters.AddParameter("limit", aggregation.Events.RowsToRead);
 
         var columns = query.Columns;
-        return await ReadAsync(statement.Sql, parameters, async reader =>
+        var result = await ReadAsync(statement.Sql, parameters, async reader =>
         {
             var rows = new List<object?[]>();
             while (await reader.ReadAsync(cancellationToken))
@@ -223,6 +225,14 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
             return new AggregateResult(columns, rows, Truncated: false);
         }, cancellationToken);
+
+        if (await RollupStateAsync(aggregation.Key, cancellationToken) is not ({ } later, _)
+            || later.Since != state.Since || later.Signature != state.Signature || !later.Covers(aggregation.RowsFrom, aggregation.RowsTo))
+        {
+            throw new InvalidOperationException($"Rollup {aggregation.Key} changed while read ({aggregation.RowsFrom:O} to {aggregation.RowsTo:O}).");
+        }
+
+        return result;
     }
 
     // Each rollup's latest state (one's, or every one's), with its version.
@@ -234,28 +244,53 @@ public sealed partial class ClickHouseEventStore : IRollupStore
             parameters.AddParameter("r_key", k);
         }
 
-        return await ReadAsync(
-            "SELECT key, watermark, signature, since, floor, version FROM rollup_state FINAL" + (key is null ? "" : " WHERE key = {r_key:UUID}"),
+        var where = key is null ? "" : " WHERE key = {r_key:UUID}";
+        var states = await ReadAsync(
+            "SELECT key, watermark, signature, since, version FROM rollup_state FINAL" + where,
             parameters,
             async reader =>
             {
                 var states = new Dictionary<Guid, (RollupProgress, ulong)>();
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    var progress = new RollupProgress(
-                        Utc(reader.GetValue(1)), reader.GetString(2), Utc(reader.GetValue(3)), reader.IsDBNull(4) ? null : Utc(reader.GetValue(4)));
-                    states[reader.GetGuid(0)] = (progress, Convert.ToUInt64(reader.GetValue(5), CultureInfo.InvariantCulture));
+                    var progress = new RollupProgress(Utc(reader.GetValue(1)), reader.GetString(2), Utc(reader.GetValue(3)));
+                    states[reader.GetGuid(0)] = (progress, Convert.ToUInt64(reader.GetValue(4), CultureInfo.InvariantCulture));
                 }
 
                 return states;
             },
             cancellationToken);
+
+        // After the state: a floor added since only makes the read more careful.
+        var floors = await ReadAsync(
+            "SELECT key, max(floor) FROM rollup_floors" + where + " GROUP BY key",
+            parameters,
+            async reader =>
+            {
+                var floors = new Dictionary<Guid, DateTimeOffset>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    floors[reader.GetGuid(0)] = Utc(reader.GetValue(1));
+                }
+
+                return floors;
+            },
+            cancellationToken);
+        foreach (var (rollup, (progress, version)) in states.ToList())
+        {
+            if (floors.TryGetValue(rollup, out var floor))
+            {
+                states[rollup] = (progress with { Floor = floor }, version);
+            }
+        }
+
+        return states;
     }
 
     private async Task<(RollupProgress Progress, ulong Version)?> RollupStateAsync(Guid key, CancellationToken cancellationToken) =>
         (await RollupStatesAsync(key, cancellationToken)).TryGetValue(key, out var state) ? state : null;
 
-    // A state row, at a version above the one it follows (the latest wins).
+    // A state row (its floor aside: AddFloorAsync), at a version above the one it follows (the latest wins).
     private async Task SetStateAsync(Guid key, RollupProgress progress, ulong? after, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
@@ -263,13 +298,20 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         parameters.AddParameter("r_signature", progress.Signature);
         parameters.AddParameter("r_watermark", Microseconds(progress.Watermark));
         parameters.AddParameter("r_since", Microseconds(progress.Since));
-        parameters.AddParameter("r_floor", progress.Floor is { } floor ? Microseconds(floor) : null);
         parameters.AddParameter("r_version", NextVersion(after ?? 0));
         await WriteAsync(
-            "INSERT INTO rollup_state (key, signature, watermark, since, floor, version) "
-            + "VALUES ({r_key:UUID}, {r_signature:String}, {r_watermark:DateTime64(9, 'UTC')}, {r_since:DateTime64(9, 'UTC')}, "
-            + "{r_floor:Nullable(DateTime64(9, 'UTC'))}, {r_version:UInt64})",
+            "INSERT INTO rollup_state (key, signature, watermark, since, version) "
+            + "VALUES ({r_key:UUID}, {r_signature:String}, {r_watermark:DateTime64(9, 'UTC')}, {r_since:DateTime64(9, 'UTC')}, {r_version:UInt64})",
             parameters, cancellationToken);
+    }
+
+    // Moves a rollup's floor up to floor (a lower one than it has changes nothing).
+    private async Task AddFloorAsync(Guid key, DateTimeOffset floor, CancellationToken cancellationToken)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("r_key", key);
+        parameters.AddParameter("r_floor", Microseconds(floor));
+        await WriteAsync("INSERT INTO rollup_floors (key, floor) VALUES ({r_key:UUID}, {r_floor:DateTime64(9, 'UTC')})", parameters, cancellationToken);
     }
 
     // Above the version given, and the clock's (so rows written later by any node win, whatever its clock says).

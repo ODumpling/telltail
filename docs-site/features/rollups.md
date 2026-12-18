@@ -77,7 +77,8 @@ Writes are idempotent: each reads a range of events and replaces that range's bu
 (`builtTo`, its watermark) only moves past a range once it is written, so a leader that fails over part-way and the
 next one that writes the same range again leave it right. In the embedded store, a range whose
 [archived](/operations/tiered-storage) segments are more than the archive cache holds is written in parts, so a build
-downloads a cacheful at a time and isn't held to `Storage:Archive:MaxQueryBytes`.
+downloads a cacheful at a time and isn't held to `Storage:Archive:MaxQueryBytes`; a single bucket bigger than that
+(a day's bucket of a busy day) is summed from the parts.
 
 **Failures.** A rollup that can't be built (its writes fail) is shown as **Failing** (`status: failing`, with `error`
 saying why) until a pass builds it again; each pass tries, and the other rollups build meanwhile. Queries read its
@@ -90,15 +91,17 @@ clock is behind the leader's may not note an event the leader has already built 
 **Late events.** An event that arrives after its bucket was built (an agent catching up, a backfill, a clock behind)
 would be missing from the rollup. Every node notes the hours of events committed more than half of `Rollups:Lag`
 after their timestamp, and saves them every 2 seconds; the leader then builds those hours again in each rollup that has
-passed them, the first 48 hours noted each pass (a day of buckets per write). A rollup that fails to build them is
-built again from the first of them onwards, as it was built the first time (the events answer for those buckets
-until then), so no hour waits on it. Limits: a node that stops within those 2
-seconds loses its notes; events imported with the `migrate events` command bypass ingest and aren't noted; and a
-rollup doesn't build again hours older than the event retention that may apply to its events (less an hour), since
-retention may have deleted some of them: the **Events** setting, and each [retention rule](/operations/retention#rules-by-level-or-filter)
-unless its filter and the rollup's can't match the same event (both compare the same property with `=` or `in` and
-share no value, such as a rule for `@Service = 'debug'` and a rollup of `@Service = 'payments'`). **Rebuild** a
-rollup (its menu, or `POST /api/rollups/{id}/rebuild`) to build it again from the events stored now.
+passed them, the first 48 hours noted each pass (a day of buckets per write). The hours a rollup fails to build are
+noted again for it alone, and tried each pass until it builds them, while the others move on. Limits: a node that
+stops within those 2 seconds loses its notes; events imported with the `migrate events` command bypass ingest and
+aren't noted; and a rollup doesn't build again hours older than the event retention that may apply to its events (less
+an hour), since retention may have deleted some of them, which a rewrite would drop from buckets that still count them:
+the **Events** setting and each [retention rule](/operations/retention#rules-by-level-or-filter), unless its filter and
+the rollup's can't match the same event (both compare the same property with `=` or `in` and share no value, such as
+a rule for `@Service = 'debug'` and a rollup of `@Service = 'payments'`). Retention made longer still counts as the
+shorter one from when it was saved (the server keeps, for the event setting and each rule's filter, the latest time
+before which it may have deleted events), so a late event in an hour the shorter one emptied isn't built in either.
+**Rebuild** a rollup (its menu, or `POST /api/rollups/{id}/rebuild`) to build it again from the events stored now.
 
 **Changing a rollup.** A new query (other than how it is written) or interval builds its buckets again from the
 events, and queries read the events until they are; renaming it, or changing its description or retention, keeps them.
@@ -122,7 +125,7 @@ deleted since.
 ## Storage
 
 The buckets are kept with the events, in the event store: in the embedded store's database (tables `rollup_rows` and
-`rollup_state`), or in ClickHouse (the same tables, `ReplacingMergeTree`). [Snapshots](/operations/snapshots) don't
+`rollup_state`), or in ClickHouse (the same tables, `ReplacingMergeTree`, and `rollup_floors` for where expired buckets end). [Snapshots](/operations/snapshots) don't
 hold them, and an [event migration](/operations/migration) to ClickHouse doesn't copy them: after a restore or
 a cut-over, rollups are built again from the events (buckets of events retention had deleted are gone). The
 definitions are metadata, in [metadata backups](/operations/backup).

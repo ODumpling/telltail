@@ -411,12 +411,12 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
         var key = Guid.NewGuid();
         var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
-        await store.StartRollupAsync(key, shape.Signature, from, Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
         await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct);
 
         using var ch = fixture.Client(database);
         await ch.ExecuteNonQueryAsync("INSERT INTO rollup_rows SELECT key, bucket, texts, numbers, vals, 9000000000000000000 FROM rollup_rows FINAL", null, null, Ct);
-        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, signature, watermark, since, floor, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, signature, watermark, since, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
         await ch.ExecuteNonQueryAsync("DELETE FROM events WHERE service = 'gone'", null, null, Ct);
 
         await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: false), Ct);
@@ -427,17 +427,21 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Equal(["api"], (string[])rows[0]!);
         Assert.Equal([2.0], (double[])rows[1]!);
 
-        // Moved back (never forward), whatever the version clock, and built forward again from there.
-        await store.RewindRollupAsync(key, from.AddHours(1), Ct);
-        await store.RewindRollupAsync(key, from.AddHours(3), Ct);
-        Assert.Equal(from.AddHours(1), (await store.ListRollupsAsync(Ct))[key].Watermark);
-        await store.AdvanceRollupAsync(key, from.AddHours(1), from.AddHours(2), Ct);
-
-        // Expired buckets: the floor moves first, and stays (a later, older expiry never moves it back).
+        // Expired buckets: the floor moves first, and stays: a later, older expiry, a state written after (by a writer
+        // that read it before), or a lower floor written late never move it back.
         await store.ExpireRollupAsync(key, from.AddHours(1), Ct);
         await store.ExpireRollupAsync(key, from, Ct);
-        Assert.Equal(from.AddHours(1), (await store.ListRollupsAsync(Ct))[key].Floor);
+        await store.AdvanceRollupAsync(key, from.AddHours(2), from.AddHours(3), Ct);
+        await ch.ExecuteNonQueryAsync($"INSERT INTO rollup_floors VALUES ('{key}', '2026-11-02 00:00:00')", null, null, Ct);
+        async Task<(DateTimeOffset, DateTimeOffset?)> ProgressAsync() => (await store.ListRollupsAsync(Ct))[key] is var p ? (p.Watermark, p.Floor) : default;
+        Assert.Equal((from.AddHours(3), from.AddHours(1)), await ProgressAsync());
         Assert.Equal(0UL, Convert.ToUInt64((await Row(ch, $"SELECT count() FROM rollup_rows FINAL WHERE key = '{key}'"))[0], CultureInfo.InvariantCulture));
+
+        // Started again: with its floor from the start, or none.
+        await store.StartRollupAsync(key, shape.Signature, from.AddHours(2), from.AddHours(2), Ct);
+        Assert.Equal((from.AddHours(2), from.AddHours(2)), await ProgressAsync());
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+        Assert.Equal((from, (DateTimeOffset?)null), await ProgressAsync());
     }
 
     private async Task AssertStoppedAsync(string queryId)

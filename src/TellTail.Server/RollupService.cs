@@ -40,8 +40,10 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
     public Task<RollupDefinition?> GetAsync(int id, CancellationToken cancellationToken = default) =>
         db.Rollups.AsNoTracking().SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
+    /// <summary>Adds a rollup; inside the caller's transaction, which holds the count's lock (Postgres) until it commits.</summary>
     public async Task<RollupChange> CreateAsync(RollupInput input, CancellationToken cancellationToken = default)
     {
+        await db.Database.WaitForTransactionLockAsync(RollupDefinition.LockKey, cancellationToken);
         if (await db.Rollups.CountAsync(cancellationToken) >= RollupDefinition.MaxCount)
         {
             return new(null, Conflict: $"There are already {RollupDefinition.MaxCount} rollups; delete one first.");

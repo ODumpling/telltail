@@ -1413,6 +1413,12 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<int?>("AuditDays")
                         .HasColumnType("integer");
 
+                    b.Property<string>("DeletedBefore")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("EventRules")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
@@ -1440,6 +1446,7 @@ namespace TellTail.Data.Migrations.Postgres
                         {
                             Id = 1,
                             AuditDays = 365,
+                            DeletedBefore = "[]",
                             EventRules = "[]"
                         });
                 });
@@ -1505,6 +1512,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasColumnType("bigint");
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<Guid?>("DataKey")
+                        .HasColumnType("uuid");
 
                     b.Property<long>("Hour")
                         .HasColumnType("bigint");

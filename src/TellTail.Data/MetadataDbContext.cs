@@ -119,6 +119,12 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             new ValueComparer<List<EventRetentionRule>>(
                 (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, rule) => HashCode.Combine(hash, rule)), v => new List<EventRetentionRule>(v)))
             .HasDefaultValue(new List<EventRetentionRule>());
+        retention.Property(r => r.DeletedBefore).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<List<RetentionBoundary>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<List<RetentionBoundary>>(
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, b) => HashCode.Combine(hash, b)), v => new List<RetentionBoundary>(v)))
+            .HasDefaultValue(new List<RetentionBoundary>());
         retention.HasData(new RetentionSettings());
 
         var redaction = modelBuilder.Entity<RedactionSettings>();

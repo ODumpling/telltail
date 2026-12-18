@@ -14,6 +14,12 @@ public sealed class RollupDefinition
     /// <summary>The most rollups there are: each is kept up as events arrive, and checked for each query.</summary>
     public const int MaxCount = 50;
 
+    /// <summary>
+    /// The advisory lock (Postgres) a new rollup holds from counting them to its commit, so concurrent ones can't pass
+    /// <see cref="MaxCount"/> together.
+    /// </summary>
+    public const long LockKey = 0x5454_4C45_4144_0008;
+
     /// <summary>The longest <see cref="RetainDays"/>: ten years.</summary>
     public const int MaxRetainDays = 3650;
 
@@ -68,4 +74,10 @@ public sealed class RollupLateHour
 
     /// <summary>The hour's start, as whole hours since the Unix epoch.</summary>
     public long Hour { get; set; }
+
+    /// <summary>
+    /// The one rollup (by its <see cref="RollupDefinition.DataKey"/>) to build the hour again in: one whose rewrite of it
+    /// failed, tried again; null for every rollup.
+    /// </summary>
+    public Guid? DataKey { get; set; }
 }

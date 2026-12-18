@@ -72,15 +72,16 @@ public sealed partial class DuckDbEventStore : IRollupStore
         return await reader.ReadAsync(cancellationToken) && !reader.IsDBNull(0) ? reader.GetFieldValue<DateTimeOffset>(0) : null;
     }
 
-    public async Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken = default)
+    public async Task StartRollupAsync(
+        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key", cancellationToken, ("key", key));
         await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
         await RollupCommandAsync(
-            connection, "INSERT INTO rollup_state (key, signature, watermark, since) VALUES ($key, $signature, $watermark, $watermark)", cancellationToken,
-            ("key", key), ("signature", signature), ("watermark", watermark));
+            connection, "INSERT INTO rollup_state (key, signature, watermark, since, floor) VALUES ($key, $signature, $watermark, $watermark, $floor)",
+            cancellationToken, ("key", key), ("signature", signature), ("watermark", watermark), ("floor", floor));
         await transaction.CommitAsync(cancellationToken);
     }
 
@@ -110,7 +111,9 @@ public sealed partial class DuckDbEventStore : IRollupStore
     /// <summary>
     /// Writes <paramref name="write"/> in one transaction, unless it spans more than a bucket and its archived segments
     /// are more than the archive cache holds (false, nothing written). Downloads are bounded that way, not by
-    /// <c>MaxQueryBytes</c> (a maintenance lease, as retention's): a bucket bigger than the limit still builds.
+    /// <c>MaxQueryBytes</c> (a maintenance lease, as retention's): a bucket bigger than the limit still builds. A single
+    /// bucket of more than the cache holds reads its segments a cacheful at a time (each released before the next is
+    /// downloaded), and adds up their partial aggregates once all are read.
     /// </summary>
     private async Task<bool> WriteRollupPartAsync(RollupWrite write, CancellationToken cancellationToken)
     {
@@ -124,19 +127,12 @@ public sealed partial class DuckDbEventStore : IRollupStore
             segments = [.. segments.Where(s => mayMatch(s.Path))];
         }
 
+        var budget = _archiveCache?.Capacity ?? long.MaxValue;
         var archivedBytes = segments.Sum(s => _archived.GetValueOrDefault(s.Path)?.Bytes ?? 0);
-        if (archivedBytes > (_archiveCache?.Capacity ?? long.MaxValue) && write.To - write.From > write.Shape.Interval)
+        if (archivedBytes > budget && write.To - write.From > write.Shape.Interval)
         {
             return false;
         }
-
-        segments = await FetchAsync(segments, cancellationToken);
-        var read = AttributesRead(columns => SqlTranslator.TranslateRollupStates(write.Shape, DuckDbDialect.Instance, new RollupEvents("events", [], columns)));
-        var source = new QuerySource(read, segments);
-        var (relation, relationParameters) = source.Relation(this, hot: true, segments);
-        var states = SqlTranslator.TranslateRollupStates(
-            write.Shape, DuckDbDialect.Instance,
-            new RollupEvents(relation, ["timestamp >= $w_from", "timestamp < $w_to"], source.IsEmpty ? null : source.Column));
 
         var watermark = await RollupWatermarkAsync(connection, write.Key, cancellationToken)
             ?? throw new InvalidOperationException($"Rollup {write.Key} isn't in the store (deleted meanwhile).");
@@ -145,16 +141,39 @@ public sealed partial class DuckDbEventStore : IRollupStore
             throw new InvalidOperationException($"Rollup {write.Key} reaches {watermark:O}: can't write {write.From:O} to {write.To:O} (advance: {write.Advance}).");
         }
 
-        await RollupCommandAsync(
-            connection, "DELETE FROM rollup_rows WHERE key = $key AND bucket >= $w_from AND bucket < $w_to", cancellationToken,
-            ("key", write.Key), ("w_from", write.From), ("w_to", write.To));
-
-        await using (var insert = connection.CreateCommand())
+        List<List<SegmentFile>> parts = archivedBytes > budget ? [.. SegmentBatches(segments, budget)] : [segments];
+        var partial = parts.Count > 1;
+        if (partial)
         {
-            insert.CommandText =
-                $"INSERT INTO rollup_rows (key, bucket, texts, numbers, vals) SELECT $key, bucket, CAST({write.Shape.TextList} AS VARCHAR[]), "
-                + $"CAST({write.Shape.NumberList} AS DOUBLE[]), CAST({write.Shape.StateList} AS DOUBLE[]) FROM ({states.Sql}) AS s";
-            insert.Parameters.Add(new DuckDBParameter("key", write.Key));
+            await RollupCommandAsync(
+                connection, "CREATE OR REPLACE TEMP TABLE rollup_part (bucket TIMESTAMPTZ, texts VARCHAR[], numbers DOUBLE[], vals DOUBLE[])", cancellationToken);
+        }
+        else
+        {
+            await DeleteRollupRowsAsync(connection, write, cancellationToken);
+        }
+
+        var read = AttributesRead(columns => SqlTranslator.TranslateRollupStates(write.Shape, DuckDbDialect.Instance, new RollupEvents("events", [], columns)));
+        for (var i = 0; i < parts.Count; i++)
+        {
+            // Each part's downloads held only while it is read (the whole write's lease keeps the segment files).
+            using var partLease = partial ? EnterMaintenance() : null;
+            var fetched = await FetchAsync(parts[i], cancellationToken);
+            var source = new QuerySource(read, fetched);
+            var (relation, relationParameters) = source.Relation(this, hot: i == 0, fetched);
+            var states = SqlTranslator.TranslateRollupStates(
+                write.Shape, DuckDbDialect.Instance,
+                new RollupEvents(relation, ["timestamp >= $w_from", "timestamp < $w_to"], source.IsEmpty ? null : source.Column));
+            await using var insert = connection.CreateCommand();
+            var columns = $"bucket, CAST({write.Shape.TextList} AS VARCHAR[]), CAST({write.Shape.NumberList} AS DOUBLE[]), CAST({write.Shape.StateList} AS DOUBLE[])";
+            insert.CommandText = partial
+                ? $"INSERT INTO rollup_part SELECT {columns} FROM ({states.Sql}) AS s"
+                : $"INSERT INTO rollup_rows (key, bucket, texts, numbers, vals) SELECT $key, {columns} FROM ({states.Sql}) AS s";
+            if (!partial)
+            {
+                insert.Parameters.Add(new DuckDBParameter("key", write.Key));
+            }
+
             insert.Parameters.Add(new DuckDBParameter("w_from", write.From));
             insert.Parameters.Add(new DuckDBParameter("w_to", write.To));
             foreach (var parameter in states.Parameters)
@@ -170,6 +189,24 @@ public sealed partial class DuckDbEventStore : IRollupStore
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
 
+        if (partial)
+        {
+            // The parts' states added up per group: counts and sums summed, minimums and maximums of theirs.
+            var merged = string.Join(", ", write.Shape.States.Select((state, i) => state.Kind switch
+            {
+                RollupStateKind.Min => $"min(vals[{i + 1}])",
+                RollupStateKind.Max => $"max(vals[{i + 1}])",
+                _ => $"sum(vals[{i + 1}])",
+            }));
+            await DeleteRollupRowsAsync(connection, write, cancellationToken);
+            await RollupCommandAsync(
+                connection,
+                $"INSERT INTO rollup_rows (key, bucket, texts, numbers, vals) SELECT $key, bucket, texts, numbers, CAST([{merged}] AS DOUBLE[]) "
+                + "FROM rollup_part GROUP BY bucket, texts, numbers",
+                cancellationToken, ("key", write.Key));
+            await RollupCommandAsync(connection, "DROP TABLE rollup_part", cancellationToken);
+        }
+
         if (write.Advance)
         {
             await RollupCommandAsync(
@@ -178,6 +215,35 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
         await transaction.CommitAsync(cancellationToken);
         return true;
+    }
+
+    private static Task DeleteRollupRowsAsync(DuckDBConnection connection, RollupWrite write, CancellationToken cancellationToken) =>
+        RollupCommandAsync(
+            connection, "DELETE FROM rollup_rows WHERE key = $key AND bucket >= $w_from AND bucket < $w_to", cancellationToken,
+            ("key", write.Key), ("w_from", write.From), ("w_to", write.To));
+
+    // Segments in order, in batches of at most budget archived bytes (local ones count nothing); one bigger goes alone.
+    private IEnumerable<List<SegmentFile>> SegmentBatches(List<SegmentFile> segments, long budget)
+    {
+        var batch = new List<SegmentFile>();
+        long bytes = 0;
+        foreach (var segment in segments)
+        {
+            var size = _archived.GetValueOrDefault(segment.Path)?.Bytes ?? 0;
+            if (batch.Count > 0 && bytes + size > budget)
+            {
+                yield return batch;
+                (batch, bytes) = ([], 0);
+            }
+
+            batch.Add(segment);
+            bytes += size;
+        }
+
+        if (batch.Count > 0)
+        {
+            yield return batch;
+        }
     }
 
     public async Task AdvanceRollupAsync(Guid key, DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken = default)
@@ -191,13 +257,6 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
         await RollupCommandAsync(connection, "UPDATE rollup_state SET watermark = $to WHERE key = $key", cancellationToken, ("key", key), ("to", to));
         await transaction.CommitAsync(cancellationToken);
-    }
-
-    public async Task RewindRollupAsync(Guid key, DateTimeOffset to, CancellationToken cancellationToken = default)
-    {
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        await RollupCommandAsync(
-            connection, "UPDATE rollup_state SET watermark = $to WHERE key = $key AND watermark > $to", cancellationToken, ("key", key), ("to", to));
     }
 
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
@@ -324,7 +383,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
     }
 
     private static async Task RollupCommandAsync(
-        DuckDBConnection connection, string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
+        DuckDBConnection connection, string sql, CancellationToken cancellationToken, params (string Name, object? Value)[] parameters)
     {
         await using var command = connection.CreateCommand();
         command.CommandText = sql;

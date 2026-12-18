@@ -1378,6 +1378,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<int?>("AuditDays")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("DeletedBefore")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("EventRules")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
@@ -1405,6 +1411,7 @@ namespace TellTail.Data.Migrations.Sqlite
                         {
                             Id = 1,
                             AuditDays = 365,
+                            DeletedBefore = "[]",
                             EventRules = "[]"
                         });
                 });
@@ -1466,6 +1473,9 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<long>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
+
+                    b.Property<Guid?>("DataKey")
+                        .HasColumnType("TEXT");
 
                     b.Property<long>("Hour")
                         .HasColumnType("INTEGER");
