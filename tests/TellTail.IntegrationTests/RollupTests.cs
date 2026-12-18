@@ -452,6 +452,56 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal(built[badKey].Watermark, (await store.ListRollupsAsync(Ct))[badKey].Watermark);
     }
 
+    // A rollup read that goes past a query limit fails the query, rather than reading every event (past it again).
+    [Fact]
+    public async Task A_rollup_read_past_a_query_limit_is_not_read_again_from_the_events()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddHours(-5), now.AddMinutes(-10));
+        await CreateAsync(client, new { name = "count", query = "select count(*)", interval = "10m" });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
+
+        store.ReadsThrow = new QueryTooLargeException("Too much archived data.");
+        var tooLarge = await client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = now.AddHours(-6) }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, tooLarge.StatusCode);
+        Assert.Contains("Too much archived data.", await tooLarge.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        // Any other failure: the events answer.
+        store.ReadsThrow = new InvalidOperationException("Rollup moved.");
+        var raw = await QueryAsync(client, new { query = "select count(*)", from = now.AddHours(-6), rollups = false });
+        var fallback = await QueryAsync(client, new { query = "select count(*)", from = now.AddHours(-6) });
+        Assert.False(fallback.TryGetProperty("rollup", out _));
+        Assert.Equal(raw.GetProperty("rows").GetRawText(), fallback.GetProperty("rows").GetRawText());
+    }
+
+    // One kept for some days starts where its retention leaves it (not at the oldest event), with its floor there: kept
+    // longer later, the events still answer before it.
+    [Fact]
+    public async Task A_rollup_kept_for_days_starts_where_its_retention_leaves_it()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-10), now.AddMinutes(-10));
+        var rollup = await CreateAsync(client, new { name = "recent", query = "select count(*) group by @Service", interval = "1h", retainDays = 2 });
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+
+        var kept = RollupPlanner.AlignDown(now - TimeSpan.FromDays(2) - TimeSpan.FromHours(1), TimeSpan.FromHours(1));
+        var progress = (await server.Services.GetRequiredService<IRollupStore>().ListRollupsAsync(Ct)).Values.Single();
+        Assert.Equal((kept, (DateTimeOffset?)kept), (progress.Since, progress.Floor));
+        await AssertFromRollupAsync(client, rollup.Query, now.AddDays(-1));
+
+        // Kept for good now: the days before it started are read from the events.
+        (await client.PutAsJsonAsync($"/api/rollups/{rollup.Id}", new { name = "recent", query = rollup.Query, interval = "1h", retainDays = (int?)null }, Ct)).EnsureSuccessStatusCode();
+        await AssertFromRollupAsync(client, rollup.Query, now.AddDays(-9));
+        var used = (await QueryAsync(client, new { query = rollup.Query, from = now.AddDays(-9) })).GetProperty("rollup");
+        Assert.Equal(kept, used.GetProperty("from").GetDateTimeOffset());
+    }
+
     // A query no bucket boundary fits before (year 1) reads the events; orphaned buckets outlast a long query timeout.
     [Fact]
     public async Task Queries_the_rollups_cant_plan_read_the_events()
@@ -467,6 +517,8 @@ public sealed class RollupTests : IAsyncDisposable
 
         var all = await QueryAsync(client, new { query = "select count(*)", from = "0001-01-01T00:00:00Z" });
         Assert.False(all.TryGetProperty("rollup", out _));
+        var last = await QueryAsync(client, new { query = "select count(*)", from = "9999-12-31T23:59:00Z", to = "9999-12-31T23:59:59Z" });
+        Assert.False(last.TryGetProperty("rollup", out _));
         Assert.Equal(TimeSpan.FromMinutes(10) + RollupCatalog.DefinitionsMaxAge + RollupCatalog.ProgressMaxAge + TimeSpan.FromSeconds(30), runner.OrphanGrace);
     }
 
@@ -485,6 +537,8 @@ public sealed class RollupTests : IAsyncDisposable
     private sealed class FlakyRollupStore(IRollupStore inner) : IRollupStore
     {
         public Func<RollupWrite, bool>? Failing { get; set; }
+
+        public Exception? ReadsThrow { get; set; }
 
         public Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default) => inner.ListRollupsAsync(cancellationToken);
 
@@ -506,7 +560,7 @@ public sealed class RollupTests : IAsyncDisposable
         public Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default) => inner.ExpireRollupAsync(key, before, cancellationToken);
 
         public Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default) =>
-            inner.AggregateRollupAsync(aggregation, cancellationToken);
+            ReadsThrow is { } error ? throw error : inner.AggregateRollupAsync(aggregation, cancellationToken);
     }
 
     /// <summary>Runs an action while a save is under way (once armed).</summary>
@@ -544,8 +598,9 @@ public sealed class RollupTests : IAsyncDisposable
     [InlineData("2026-11-02T00:10:00Z", "2026-11-02T00:50:00Z", "2026-11-03T00:00:00Z", null, "none", null)]
     [InlineData("2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z", "2026-11-03T00:00:00Z", "2026-11-01T00:00:00Z", "none", null)]
     [InlineData("2026-11-03T00:00:00Z", null, "2026-11-03T00:00:00Z", null, "none", null)]
-    // No bucket boundary before year 1's first hours.
+    // No bucket boundary before year 1's first hours; nothing built from a time at or past the watermark (year 9999's last hour too).
     [InlineData("0001-01-01T00:00:00Z", null, "2026-11-03T00:00:00Z", null, "none", null)]
+    [InlineData("9999-12-31T23:59:00Z", "9999-12-31T23:59:59Z", "2026-11-03T00:00:00Z", null, "none", null)]
     public void A_query_reads_whole_buckets_before_the_watermark_and_after_the_cutoff(
         string? from, string? to, string watermark, string? cutoff, string? rowsFrom, string? rowsTo)
     {

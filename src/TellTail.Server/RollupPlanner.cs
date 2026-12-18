@@ -104,9 +104,10 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         {
             return await AggregateAsync(aggregation, n => name = n, cancellationToken);
         }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not (OperationCanceledException or QueryTimeoutException or QueryTooLargeException))
         {
-            // Read the events instead: a rollup only ever saves time.
+            // Read the events instead: a rollup only ever saves time. Not past a query limit: reading every event would
+            // go past it again, later.
             LogFailed(ex, name ?? "(choosing one)");
             return null;
         }
@@ -170,9 +171,10 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         DateTimeOffset? rowsFrom = null;
         if (from is { } f)
         {
-            if (f.UtcTicks < 2 * interval.Ticks)
+            if (f.UtcTicks < 2 * interval.Ticks || f >= watermark)
             {
-                // No bucket boundary before it (year 1): the events answer.
+                // No bucket boundary before it (year 1), or nothing built from it (nor a bucket bound after the last
+                // there is): the events answer.
                 return null;
             }
 

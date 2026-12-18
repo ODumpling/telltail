@@ -290,6 +290,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         }
 
         using var registration = cancellationToken.Register(Kill);
+        ClickHouseHttp.ReadBodiesWith(cancellationToken);
         var custom = ReadSettings();
         var (text, sent) = WithinFieldLimit(sql, parameters, ParameterBudget(_client.Settings, custom));
         try

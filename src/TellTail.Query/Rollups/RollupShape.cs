@@ -128,9 +128,9 @@ public sealed class RollupShape
 
     /// <summary>
     /// Parses a rollup's definition: a <c>select</c> of <c>count(*)</c>, <c>count(p)</c>, <c>sum</c>, <c>avg</c>,
-    /// <c>min</c> and <c>max</c>, with an optional <c>where</c> (no <c>now()</c>) and up to <see cref="MaxKeys"/>
+    /// <c>min</c> and <c>max</c>, with an optional <c>where</c> and up to <see cref="MaxKeys"/>
     /// <c>group by</c> keys (no <c>time()</c>: the interval is the rollup's bucket), and nothing else. Computed fields and
-    /// dashboard variables can't be named (a <c>$name</c> or <c>{{name}}</c> is an error).
+    /// dashboard variables can't be named (a <c>$name</c> or <c>{{name}}</c> is an error), nor <c>now()</c> anywhere.
     /// </summary>
     /// <exception cref="TqlException">The query can't define a rollup; the exception says why and where.</exception>
     /// <exception cref="ArgumentException">The interval can't be a rollup's (<see cref="IntervalProblem"/>).</exception>
@@ -169,9 +169,11 @@ public sealed class RollupShape
             throw new TqlException("A rollup's query has no limit.", query.LimitSpan ?? whole);
         }
 
-        if (query.Where is { } where && Find<NowLiteral>(where) is { } now)
+        // Anywhere: in an aggregate or a key as much as the filter, buckets would be built with one now() and queries
+        // run with another.
+        if (Find<NowLiteral>(query) is { } now)
         {
-            throw new TqlException("A rollup's filter can't use now(): it would change as time passes.", now.Span);
+            throw new TqlException("A rollup's query can't use now(): it would change as time passes.", now.Span);
         }
 
         var keys = new List<RollupKey>();

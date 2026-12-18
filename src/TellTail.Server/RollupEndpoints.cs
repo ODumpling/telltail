@@ -43,8 +43,8 @@ public static class RollupEndpoints
             : TypedResults.NotFound();
 
     private static async Task<IResult> Create(
-        RollupInput request, RollupService rollups, IAuditLog audit, MetadataDbContext db, IOptions<RollupOptions> options, TimeProvider time,
-        CancellationToken cancellationToken)
+        RollupInput request, RollupService rollups, RollupCatalog catalog, IAuditLog audit, MetadataDbContext db, IOptions<RollupOptions> options,
+        TimeProvider time, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -57,12 +57,13 @@ public static class RollupEndpoints
         var rollup = change.Rollup!;
         await audit.RecordAsync(AuditActions.RollupCreate, Target(rollup), Describe(rollup), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        catalog.Invalidate();
         return TypedResults.Created($"/api/rollups/{rollup.Id}", ToDto(rollup, null, options.Value, time.GetUtcNow()));
     }
 
     private static async Task<IResult> Update(
-        int id, RollupInput request, RollupService rollups, IRollupStore store, IAuditLog audit, MetadataDbContext db, IOptions<RollupOptions> options,
-        TimeProvider time, CancellationToken cancellationToken)
+        int id, RollupInput request, RollupService rollups, RollupCatalog catalog, IRollupStore store, IAuditLog audit, MetadataDbContext db,
+        IOptions<RollupOptions> options, TimeProvider time, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -79,11 +80,12 @@ public static class RollupEndpoints
 
         await audit.RecordAsync(AuditActions.RollupUpdate, Target(rollup), Changes(before, rollup), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        catalog.Invalidate();
         return TypedResults.Ok(ToDto(rollup, await store.ListRollupsAsync(cancellationToken), options.Value, time.GetUtcNow()));
     }
 
     private static async Task<IResult> Rebuild(
-        int id, RollupService rollups, IAuditLog audit, MetadataDbContext db, IOptions<RollupOptions> options, TimeProvider time,
+        int id, RollupService rollups, RollupCatalog catalog, IAuditLog audit, MetadataDbContext db, IOptions<RollupOptions> options, TimeProvider time,
         CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
@@ -96,10 +98,12 @@ public static class RollupEndpoints
 
         await audit.RecordAsync(AuditActions.RollupRebuild, Target(rollup), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        catalog.Invalidate();
         return TypedResults.Ok(ToDto(rollup, null, options.Value, time.GetUtcNow()));
     }
 
-    private static async Task<IResult> Delete(int id, RollupService rollups, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(
+        int id, RollupService rollups, RollupCatalog catalog, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -111,6 +115,7 @@ public static class RollupEndpoints
 
         await audit.RecordAsync(AuditActions.RollupDelete, Target(rollup), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        catalog.Invalidate();
         return TypedResults.NoContent();
     }
 

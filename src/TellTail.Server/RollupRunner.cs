@@ -217,11 +217,20 @@ public sealed partial class RollupRunner(
         if (built is null || built.Signature != shape.Signature)
         {
             // From the oldest event (or where it builds to, with none older), so it covers every bucket before its
-            // watermark; an event committed later before that is late, so noted (RollupLateEvents).
-            var first = await store.FirstEventAsync(null, cancellationToken);
+            // watermark; an event committed later before that is late, so noted (RollupLateEvents). One kept for some
+            // days starts where its retention leaves it, its floor there (the events answer before, even once it's
+            // kept longer), rather than building buckets only to delete them.
+            var kept = Expiry(entry.Definition, shape, now) is { } expiry && expiry < until ? expiry : (DateTimeOffset?)null;
+            var first = await store.FirstEventAsync(kept, cancellationToken);
             var start = RollupPlanner.AlignDown(first is { } f && f < until ? f : until, shape.Interval);
             await store.StartRollupAsync(key, shape.Signature, start, cancellationToken);
-            built = new RollupProgress(start, shape.Signature, start);
+            if (kept is { } floor)
+            {
+                await store.ExpireRollupAsync(key, floor, cancellationToken);
+                _expired[key] = now;
+            }
+
+            built = new RollupProgress(start, shape.Signature, start, kept);
             started = true;
             LogStarted(entry.Definition.Name, start);
         }
@@ -251,16 +260,19 @@ public sealed partial class RollupRunner(
             written++;
         }
 
-        if (entry.Definition.RetainDays is { } days && (!_expired.TryGetValue(key, out var last) || now - last >= ExpireEvery))
+        if (Expiry(entry.Definition, shape, now) is { } before && (!_expired.TryGetValue(key, out var last) || now - last >= ExpireEvery))
         {
-            // Kept an hour past what queries read (RollupPlanner.Cutoff), for clocks a little apart.
-            var before = RollupPlanner.AlignDown(now - TimeSpan.FromDays(days) - RetentionMargin, shape.Interval);
             await store.ExpireRollupAsync(key, before, cancellationToken);
             _expired[key] = now;
         }
 
         return (written, started);
     }
+
+    // The first bucket a rollup keeps (null: all): an hour before what queries read (RollupPlanner.Cutoff), for clocks a
+    // little apart.
+    private static DateTimeOffset? Expiry(RollupDefinition definition, RollupShape shape, DateTimeOffset now) =>
+        definition.RetainDays is { } days ? RollupPlanner.AlignDown(now - TimeSpan.FromDays(days) - RetentionMargin, shape.Interval) : null;
 
     // Builds again, in each rollup that has built past them, the first hours late events were noted in (within the raw
     // retention that may apply to its events), then deletes the notes of those hours taken. A rollup whose writes fail
@@ -297,8 +309,8 @@ public sealed partial class RollupRunner(
         foreach (var entry in built)
         {
             var shape = entry.Shape!;
-            var watermark = progress[entry.Definition.DataKey].Watermark;
-            var horizon = Horizon(retention, filters, shape.Where, now);
+            var (watermark, floor) = (progress[entry.Definition.DataKey].Watermark, progress[entry.Definition.DataKey].Floor);
+            var horizon = Later(Horizon(retention, filters, shape.Where, now), floor);
 
             // Each hour as whole buckets, below the watermark and within the horizon, joined where they meet.
             var ranges = new List<(DateTimeOffset From, DateTimeOffset To)>();
@@ -387,6 +399,8 @@ public sealed partial class RollupRunner(
             LogFailed(ex);
         }
     }
+
+    private static DateTimeOffset? Later(DateTimeOffset? a, DateTimeOffset? b) => a is null ? b : b is null ? a : a > b ? a : b;
 
     /// <summary>
     /// The oldest time a late event is built into a rollup of <paramref name="where"/> from: within the events' retention

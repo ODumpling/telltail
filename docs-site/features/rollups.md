@@ -22,11 +22,11 @@ count, minimum and maximum of `Elapsed`.
 - **Aggregates**: `count(*)`, `count(p)`, `sum`, `avg`, `min` and `max`, of a property or a number expression. These add
   up exactly from bucket to bucket (an average is kept as a sum and a count). `count(distinct ...)`, `percentile()`,
   `first()` and `last()` don't, so a rollup can't keep them, and queries using them read the events.
-- **`where`** (optional): only the events it selects are rolled up. It can't use `now()`.
+- **`where`** (optional): only the events it selects are rolled up.
 - **`group by`**: up to 7 keys (properties, resource attributes, expressions). Leave `time()` out: the interval is the
   rollup's time bucket.
 - No `having`, `order by` or `limit`: those belong to the queries that read it. No computed fields or dashboard
-  variables either.
+  variables either, and no `now()` anywhere: it changes as time passes.
 - **Interval**: whole minutes, from `1m` to `1d`. Buckets start at the Unix epoch, as `time()` buckets do.
 - **Keep for** (optional): how many days of buckets are kept (1–3650). Empty keeps them for good.
 
@@ -44,8 +44,7 @@ every part of it is one the rollup has:
   (`time(1h)` over a `5m` rollup, not `time(7m)`);
 - its **`where`** has every condition of the rollup's `where` (each `and`-ed condition, compared as written:
   `@Level = 'Error'` doesn't match a rollup of `'Error' = @Level`), and any other condition reads only the rollup's
-  built-in and resource keys (`@Service = 'api'` over a rollup grouped by `@Service`), never an attribute, `@Message`
-  or the time. The query's [signals](/features/live-tail-signals), dashboard variables and ad-hoc filters are part of
+  built-in and resource keys (`@Service = 'api'` over a rollup grouped by `@Service`), never an attribute or the time. The query's [signals](/features/live-tail-signals), dashboard variables and ad-hoc filters are part of
   its `where`.
 
 Over a range, the rollup answers for the whole buckets inside it that it has built and still keeps; the events answer
@@ -66,7 +65,9 @@ from a row opens the events, which may hold fewer than the row counted if retent
 
 The cluster leader builds them, every `Rollups:Interval` (a minute):
 
-1. A new rollup (or one whose query or interval changed, or that was rebuilt) starts at the oldest stored event.
+1. A new rollup (or one whose query or interval changed, or that was rebuilt) starts at the oldest stored event, or,
+   kept for some days, where its retention would leave it (queries read the events before that, even once it's kept
+   longer).
 2. Each pass, it builds the buckets that closed at least `Rollups:Lag` ago (5 minutes), a day of buckets per write,
    skipping stretches without events. A rollup catching up with a long history builds a few weeks per pass, so a new
    one over a year of events is ready within the hour; until then queries read its buckets as far as they go.

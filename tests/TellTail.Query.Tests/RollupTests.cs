@@ -27,6 +27,8 @@ public sealed class RollupTests
     [InlineData("select first(@Message)", "can't be rolled up")]
     [InlineData("select count(*) group by time(5m)", "Leave time() out")]
     [InlineData("select count(*) where @Timestamp > now() - 1h", "now()")]
+    [InlineData("select sum(if @Timestamp > now() - 1h then 1 else 0)", "now()")]
+    [InlineData("select count(*) group by if @Timestamp > now() - 1h then 'recent' else 'old'", "now()")]
     [InlineData("select count(*) group by @Service having count(*) > 1", "no having")]
     [InlineData("select count(*) group by @Service order by count(*)", "no order by")]
     [InlineData("select count(*) limit 5", "no limit")]

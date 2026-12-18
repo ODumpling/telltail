@@ -28,9 +28,10 @@ public sealed record RollupChange(
 /// Validates and stores rollup definitions (<see cref="RollupDefinition"/>). A definition whose query or interval changes
 /// so that its buckets hold something else (<see cref="RollupShape.Signature"/>) gets a new data key: its buckets are
 /// built again from the events (by <see cref="RollupRunner"/>), and queries read the events until they are. Renaming it,
-/// or changing its description or retention, keeps its buckets.
+/// or changing its description or retention, keeps its buckets. Callers invalidate the <see cref="RollupCatalog"/> once
+/// a change commits (before, a query could cache the definitions as they were).
 /// </summary>
-public sealed class RollupService(MetadataDbContext db, RollupCatalog catalog, TimeProvider time)
+public sealed class RollupService(MetadataDbContext db, TimeProvider time)
 {
     public async Task<IReadOnlyList<RollupDefinition>> ListAsync(CancellationToken cancellationToken = default) =>
         (await db.Rollups.AsNoTracking().ToListAsync(cancellationToken))
@@ -120,7 +121,6 @@ public sealed class RollupService(MetadataDbContext db, RollupCatalog catalog, T
             return new(null);
         }
 
-        catalog.Invalidate();
         return new(rollup);
     }
 
@@ -162,7 +162,6 @@ public sealed class RollupService(MetadataDbContext db, RollupCatalog catalog, T
             return new(null, Errors: new() { ["name"] = [Taken(rollup.Name)] });
         }
 
-        catalog.Invalidate();
         return new(rollup, before);
     }
 
