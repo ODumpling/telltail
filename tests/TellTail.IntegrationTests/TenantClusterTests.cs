@@ -328,10 +328,12 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
     }
 
     /// <param name="givenUp">Deleted in the console meanwhile: it had been paused for long before it moved anything.</param>
+    /// <param name="taken">And its name is taken just when its entry is put back.</param>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task An_adoption_whose_rename_was_done_but_never_answered_is_finished_by_running_it_again(bool givenUp)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task An_adoption_whose_rename_was_done_but_never_answered_is_finished_by_running_it_again(bool givenUp, bool taken)
     {
         var (settings, source) = (Settings(), cluster.ClusterSettings());
         source["Cluster:Enabled"] = "false";
@@ -345,12 +347,18 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         string[] args = ["--metadata-database", metadata, "--events-database", events];
         var direct = new ClickHouseClientSettings(settings["Storage:ClickHouse:ConnectionString"]);
         await using (var lossy = await RenamesUnansweredAsync(
-            direct, () => givenUp ? ExecuteAsync(settings, $"""DELETE FROM {Schema}."Tenants" """) : Task.CompletedTask))
+            direct, () => givenUp ? ExecuteAsync(settings, $"""DELETE FROM {Schema}."Tenants"; {(taken ? TakeName : "")}""") : Task.CompletedTask))
         {
             var through = new Uri(lossy.Urls.Single());
             var (failed, why) = await RunAdoptAsync(
                 new(settings) { ["Storage:ClickHouse:ConnectionString"] = $"Host={through.Host};Port={through.Port};Database={direct.Database};Username={direct.Username};Password={direct.Password}" }, "acme", args);
             Assert.True(failed == 1 && why.Contains("Part of it is moved, or may be", StringComparison.Ordinal), why);
+            Assert.True(why.Contains("run the same command again", StringComparison.Ordinal) != taken && why.Contains("by hand", StringComparison.Ordinal) == taken, why);
+        }
+
+        if (taken)
+        {
+            return;
         }
 
         // What could be put back was. The entry says where the rest is.
@@ -362,6 +370,13 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         await Served(server, "acme", HttpStatusCode.OK);
         Assert.Equal(["kept"], await Tenancy.MessagesAsync(await server.SignInAsync("acme")));
     }
+
+    /// <summary>Refuses a new entry as the unique index does when another node has just added one of that name.</summary>
+    private const string TakeName =
+        $$"""
+        CREATE FUNCTION {{Schema}}.taken() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE unique_violation; END $f$;
+        CREATE TRIGGER taken BEFORE INSERT ON {{Schema}}."Tenants" FOR EACH ROW EXECUTE FUNCTION {{Schema}}.taken();
+        """;
 
     /// <summary>Passes everything on to ClickHouse, but closes the connection instead of answering a rename that was done.</summary>
     private static async Task<WebApplication> RenamesUnansweredAsync(ClickHouseClientSettings server, Func<Task> renamed)

@@ -216,7 +216,9 @@ internal sealed partial class TenantSupervisor(
     /// </remarks>
     private void StopStale()
     {
-        if (!Stale || _slots.Values.Where(s => !s.Creating && (s.App is not null || s.CancelStart is not null)).ToList() is not { Count: > 0 } running)
+        // One being created isn't active, unless it is served already: then only the answer to that was lost.
+        var routes = _routes;
+        if (!Stale || _slots.Values.Where(s => (!s.Creating || routes.GetValueOrDefault(s.Tenant.Slug) == s) && (s.App is not null || s.CancelStart is not null)).ToList() is not { Count: > 0 } running)
         {
             return;
         }

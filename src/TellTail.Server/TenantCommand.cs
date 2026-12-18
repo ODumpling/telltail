@@ -293,7 +293,8 @@ public static class TenantCommand
                 }
 
                 // Not an entry that was there before: what its run moved may be where this one's settings don't look.
-                if ((added || whose == Held.GivenUp) && undone && await NothingLeftAsync(storage, stores))
+                var nothingLeft = undone && await NothingLeftAsync(storage, stores);
+                if (nothingLeft && (added || whose == Held.GivenUp))
                 {
                     await registry.RemoveAsync(tenant.Id, CancellationToken.None);
                     if (whose == Held.GivenUp)
@@ -303,12 +304,12 @@ public static class TenantCommand
                 }
                 else
                 {
-                    var kept = await KeptAsync(registry, tenant);
+                    var kept = nothingLeft || await KeptAsync(registry, tenant, entryGone: whose == Held.GivenUp);
                     await error.WriteLineAsync(
                         $"Part of it is moved, or may be: to the folder {stores.DataPath} or the database {tenant.DatabaseName}. "
                         + (kept
                             ? $"Solve the problem, then run the same command again after {Until(tenant).ToLocalTime():t}: it goes on from there."
-                            : $"The adoption was given up in the console and there is another tenant {tenant.Slug} now, so running this again can't go on from there: give them back their names by hand, then adopt it under another name."));
+                            : $"The adoption was given up in the console meanwhile, and its entry can't be put back (there may be another tenant {tenant.Slug} now), so running this again doesn't go on from there: give them back their old names by hand, then adopt it again."));
                 }
 
                 return false;
@@ -376,9 +377,10 @@ public static class TenantCommand
 
     /// <summary>
     /// Makes sure that the registry says where what is moved went, also if the adoption was given up in the console meanwhile,
-    /// while it had moved nothing. False when another tenant has its name by now.
+    /// while it had moved nothing. False when it doesn't: another tenant has its name by now, or the entry, which is gone
+    /// (<paramref name="entryGone"/>), can't be written.
     /// </summary>
-    private static async Task<bool> KeptAsync(TenantRegistry registry, Tenant tenant)
+    private static async Task<bool> KeptAsync(TenantRegistry registry, Tenant tenant, bool entryGone)
     {
         try
         {
@@ -386,8 +388,8 @@ public static class TenantCommand
         }
         catch (Exception)
         {
-            // Not to be reached now; the entry is most likely there.
-            return true;
+            // The registry can't be reached now. The entry was there when last seen, unless it is known to be gone.
+            return !entryGone;
         }
     }
 

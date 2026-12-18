@@ -217,15 +217,28 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     /// <summary>Puts the entry of a tenant back if it was removed; false when another tenant has its slug by now.</summary>
     public async Task<bool> KeepAsync(Tenant tenant, CancellationToken cancellationToken)
     {
-        await using var db = Open();
-        if (await db.Tenants.AsNoTracking().SingleOrDefaultAsync(t => t.Slug == tenant.Slug, cancellationToken) is { } there)
+        if (await FindAsync(tenant.Slug, cancellationToken) is { } there)
         {
             return there.Id == tenant.Id;
         }
 
+        await using var db = Open();
         db.Tenants.Add(tenant);
-        await db.SaveChangesAsync(cancellationToken);
-        return true;
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            return true;
+        }
+        catch (DbUpdateException)
+        {
+            // Taken just now, or done without an answer.
+            if (await FindAsync(tenant.Slug, cancellationToken) is { } since)
+            {
+                return since.Id == tenant.Id;
+            }
+
+            throw;
+        }
     }
 
     // Super-admins
