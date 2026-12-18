@@ -65,8 +65,8 @@ leaves more than two days of what another covers to the events (kept for less, s
 first counted over its own buckets alone, and over everything only if it holds over 1% more there than the others do.
 One that can't be counted (its read fails, is past a limit or takes more than its part of the time) is left out.
 Choosing takes at most a quarter of `Query:Timeout`: after that the one that counted the most over the whole range so far
-answers, or the one covering the most if none was (the server's log names the one that took too long). The shortcuts (a
-range within the last day, buckets alone, not counting the last day where the rollups all reach into it) don't look for
+answers (the server's log names the one that took too long). If none could be counted, the one covering the most answers.
+The shortcuts (a range within the last day, buckets alone, not counting the last day where the rollups all reach into it) don't look for
 late events waiting to be built in: until they are, the rollup chosen may miss them even if another that matches
 wouldn't.
 
@@ -123,7 +123,7 @@ again keeps its turn, and one noted again while it is built waits behind the res
 build are noted again for it alone, and tried each pass until it builds them, while the others move on. Until an
 hour is built again, queries over it from the rollup miss its late events (a pass or two). Limits: a node that
 stops before its notes are saved (within those 2 seconds, or while the metadata database can't be reached) loses them, and
-only a **Rebuild** counts those events; events imported with the `migrate events` command bypass ingest
+its rollups miss those events until a later late event has their bucket built again, or a **Rebuild**; events imported with the `migrate events` command bypass ingest
 and aren't noted; and a rollup doesn't build again buckets that start before the event retention that may apply
 to its events (less an hour; with a day's interval, a late event up to a day inside that isn't built in either),
 since retention may have deleted some of their events, which a rewrite would drop from buckets that still count

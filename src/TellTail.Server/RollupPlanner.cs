@@ -256,11 +256,19 @@ public sealed partial class RollupPlanner(
                     continue;
                 }
 
-                // The best so far can't be counted over it all (a failed read over part of it isn't enough): this one answers.
                 var end = End(to, [candidate, best]);
-                if (await CountAsync(candidate, from, end) is { } all && (await CountAsync(best, from, end) is not { } most || all > most))
+                if (await CountAsync(candidate, from, end) is not { } all)
                 {
-                    best = candidate;
+                    continue;
+                }
+
+                // The best so far can't be counted over it all (a failed read over part of it isn't enough), or not in the
+                // time left: this one answers.
+                var before = best;
+                best = candidate;
+                if (await CountAsync(before, from, end) is { } most && all <= most)
+                {
+                    best = before;
                 }
             }
         }
@@ -387,10 +395,10 @@ public sealed partial class RollupPlanner(
         public TimeSpan Interval => Match.Shape.Interval;
     }
 
-    [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} failed; the query chooses among the others")]
+    [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} failed; one that could be counted answers the query, if any")]
     private partial void LogNotCounted(Exception exception, string rollup);
 
-    [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} took too long; the query chooses among the others, which may hold fewer")]
+    [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} took too long; one that could be counted answers the query, if any, and may hold fewer")]
     private partial void LogTooSlow(string rollup);
 
     [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} took too long; the query reads {Chosen}, the best so far, which may hold fewer")]

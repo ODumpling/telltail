@@ -1159,6 +1159,40 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Single(store.Read);
     }
 
+    // The widest rollup is quick to count over part of the range and too slow over it all: the one covering less that
+    // counted more, and was counted over it all, answers in time.
+    [Fact]
+    public async Task A_rollup_covering_less_answers_when_the_widest_is_too_slow_to_count_over_it_all()
+    {
+        var server = Server(
+            new() { ["Query:Timeout"] = "00:00:20" },
+            s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var age in new[] { 25, 20, 15, 0.5 })
+        {
+            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddDays(-age), service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        }
+
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        await CreateAsync(client, new { name = "first", query = "select count(*)", interval = "1h", retainDays = 30 });
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        var first = Assert.Single(await store.ListRollupsAsync(Ct)).Key;
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 7 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct)).Error);
+        await CreateAsync(client, new { name = "second", query = "select count(*)", interval = "1h" });
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+
+        store.ReadsStallFor = Assert.Single(await store.ListRollupsAsync(Ct), r => r.Key != first).Key;
+        store.ReadsStallOver = TimeSpan.FromDays(40);
+        var result = await QueryAsync(client, new { query = "select count(*)", from = now.AddDays(-60), to = now });
+        Assert.Contains(store.Read, r => r.Key == store.ReadsStallFor && r.RowsTo - r.RowsFrom > store.ReadsStallOver);
+        Assert.Equal("first", result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal("[[4]]", result.GetProperty("rows").GetRawText());
+    }
+
     // A rollup whose events can't be counted (its read fails, or goes past a limit) is left out of the choice: the others
     // still answer, also one covering less (kept for a day).
     [Theory]
@@ -1503,6 +1537,9 @@ public sealed class RollupTests : IAsyncDisposable
         /// <summary>The rollup whose reads never end (until cancelled).</summary>
         public Guid? ReadsStallFor { get; set; }
 
+        /// <summary>Only those of more than this of its buckets; null for all.</summary>
+        public TimeSpan? ReadsStallOver { get; set; }
+
         /// <summary>How many of those reads throw, from now on.</summary>
         public int ReadsToThrow { get; set; } = int.MaxValue;
 
@@ -1542,7 +1579,7 @@ public sealed class RollupTests : IAsyncDisposable
         public async Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
         {
             Read.Enqueue(aggregation);
-            if (ReadsStallFor == aggregation.Key)
+            if (ReadsStallFor == aggregation.Key && (ReadsStallOver is null || aggregation.RowsTo - aggregation.RowsFrom > ReadsStallOver))
             {
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             }
