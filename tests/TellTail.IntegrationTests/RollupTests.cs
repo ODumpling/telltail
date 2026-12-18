@@ -1261,6 +1261,37 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.All(store.Read, r => Assert.True(r.EventRanges.Before is not { } before || before.To - before.From <= TimeSpan.FromDays(1)));
     }
 
+    // One failed read while choosing doesn't hand a long range to a rollup kept for less, which holds far fewer events.
+    [Fact]
+    public async Task A_rollup_that_fails_one_count_still_answers_when_it_holds_the_most()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-30), now.AddHours(-1));
+        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        await CreateAsync(client, new { name = "daily", query = "select count(*)", interval = "1d" });
+        await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h", retainDays = 7 });
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 10 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct)).Error);
+        var query = new { query = "select count(*)", from = now.AddDays(-31), to = now };
+        var expected = await QueryAsync(client, query);
+        Assert.Equal("daily", expected.GetProperty("rollup").GetProperty("name").GetString());
+
+        using var scope = server.Services.CreateScope();
+        store.ReadsThrowFor = (await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.SingleAsync(r => r.Name == "daily", Ct)).DataKey;
+        store.ReadsToThrow = 1;
+        store.ReadsThrow = new IOException("Disk on fire.");
+        var result = await QueryAsync(client, query);
+        Assert.Equal(0, store.ReadsToThrow);
+        Assert.Equal("daily", result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal(expected.GetProperty("rows").GetRawText(), result.GetProperty("rows").GetRawText());
+    }
+
     // A rollup kept for less than it builds behind starts where it builds to, with nothing to build; one whose leader was
     // away past its retention skips the buckets that expired meanwhile instead of building them only to delete them.
     [Fact]
@@ -1437,6 +1468,9 @@ public sealed class RollupTests : IAsyncDisposable
         /// <summary>The rollups <see cref="ReadsThrow"/> is for; null for all.</summary>
         public Guid? ReadsThrowFor { get; set; }
 
+        /// <summary>How many of those reads throw, from now on.</summary>
+        public int ReadsToThrow { get; set; } = int.MaxValue;
+
         public System.Collections.Concurrent.ConcurrentQueue<RollupAggregation> Read { get; } = [];
 
         public Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default) => inner.ListRollupsAsync(cancellationToken);
@@ -1473,7 +1507,7 @@ public sealed class RollupTests : IAsyncDisposable
         public Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
         {
             Read.Enqueue(aggregation);
-            return ReadsThrow is { } error && (ReadsThrowFor is null || ReadsThrowFor == aggregation.Key)
+            return ReadsThrow is { } error && (ReadsThrowFor is null || ReadsThrowFor == aggregation.Key) && ReadsToThrow > 0 && ReadsToThrow-- > 0
                 ? throw error
                 : inner.AggregateRollupAsync(aggregation, cancellationToken);
         }

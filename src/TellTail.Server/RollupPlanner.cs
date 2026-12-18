@@ -215,9 +215,9 @@ public sealed partial class RollupPlanner(
                 continue;
             }
 
-            // The best so far can't be counted: this one answers, if it can be.
+            // The best so far can't be counted over it all (a failed read over part of it isn't enough): this one answers.
             var end = End(to, [candidate, best]);
-            if (await CountAsync(candidate, from, end) is { } all && (others is null || await CountAsync(best, from, end) is not { } most || all > most))
+            if (await CountAsync(candidate, from, end) is { } all && (await CountAsync(best, from, end) is not { } most || all > most))
             {
                 best = candidate;
             }
