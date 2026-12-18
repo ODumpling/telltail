@@ -74,9 +74,10 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     /// Whether this release's usage breakdown by event type, spilling at the limit, peaks about the same however many
     /// types there are, so that at four million it must peak under half the query before #330 (26.11: 57.2 MiB from 2 to
     /// 8 million types on 4 cores, against 178.1 to 179.4 MiB at four million; 78.7 to 79.7 against 183.7 to 187.7 MiB on
-    /// 16 cores). Where it's false (25.8, where merging the spilled sums back grows with the types and the cores: 92.4 to
-    /// 123.9 against 209.9 to 211.0 MiB on 4 cores, 281.8 to 285.1 against 361.3 to 361.5 MiB on 16), it must peak under
-    /// nine tenths of it.
+    /// 16 cores). Where it's false (25.8, where merging the spilled sums back grows with the types and the cores, and with
+    /// when the aggregation happens to spill), the two can't be told apart by a run: over 36 CI runs it peaked at 0.43 to
+    /// 1.25 times that query, 100.7 to 243.9 MiB (#365). It must only peak under the 349 to 370 MiB it takes without
+    /// spilling there.
     /// </summary>
     protected abstract bool UsageByEventTypeStaysFlat { get; }
 
@@ -352,7 +353,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
     }
 
     [Fact]
-    public async Task A_usage_breakdown_of_four_million_event_types_spills_and_peaks_well_below_the_same_breakdown_with_windows()
+    public async Task A_usage_breakdown_of_four_million_event_types_spills_and_peaks_lower()
     {
         // Four million event types, one event each: the aggregation by type holds a row per type, and spills past the limit.
         // Measured beside it, at the same limit: the query before #330, whose totals and group count were windows over
@@ -402,9 +403,11 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         // reported either way.
         ClickHouseQueryLog.Note("ClickHouse usage by event type, peak over the query before #330",
             Ratio(spill.Spill.MemoryBytes, previous.Spill.MemoryBytes));
-        Assert.True(
-            spill.Spill.MemoryBytes < previous.Spill.MemoryBytes * (UsageByEventTypeStaysFlat ? 5 : 9) / 10,
-            $"before #330: {previous.Spill}; now: {spill.Spill}");
+        Assert.True(spill.Spill.MemoryBytes < free.Spill.MemoryBytes, $"without spilling: {free.Spill}; with: {spill.Spill}");
+        if (UsageByEventTypeStaysFlat)
+        {
+            Assert.True(spill.Spill.MemoryBytes < previous.Spill.MemoryBytes / 2, $"before #330: {previous.Spill}; now: {spill.Spill}");
+        }
     }
 
     // The usage breakdown by event type before #330, as UsageAsync sent it (no time range: every event is in it), counted
