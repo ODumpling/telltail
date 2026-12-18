@@ -177,21 +177,17 @@ public sealed partial class RollupPlanner(
             return null;
         }
 
-        // What rollups and the store still keep goes by the clock, not by the query's now(): a late report's is the time it
-        // was due, hours ago, and buckets expired since may be deleted while the query reads them.
-        var now = time.GetUtcNow();
-        if (aggregation.Now is { } asked && asked > now)
-        {
-            now = asked;
-        }
-
+        // The query's now() may be earlier than the clock: a scheduled report's is the time it was due. What the store still
+        // keeps goes by the clock.
+        var clock = time.GetUtcNow();
+        var now = aggregation.Now ?? clock;
         var candidates = new List<Candidate>();
         foreach (var entry in definitions)
         {
             if (entry.Shape is { } shape
                 && progress.TryGetValue(entry.Definition.DataKey, out var built) && built.Signature == shape.Signature
                 && RollupMatcher.Match(aggregation.Query, shape) is { } match
-                && Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Later(Cutoff(entry.Definition, now), built.Floor)) is { } covered)
+                && Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Later(Cutoff(entry.Definition, now, clock), built.Floor)) is { } covered)
             {
                 candidates.Add(new Candidate(entry, match, covered.From, covered.To));
             }
@@ -202,7 +198,7 @@ public sealed partial class RollupPlanner(
             return null;
         }
 
-        var chosen = candidates.Count == 1 ? candidates[0] : await ChooseAsync(aggregation, candidates, now, choosing, budget, cancellationToken);
+        var chosen = candidates.Count == 1 ? candidates[0] : await ChooseAsync(aggregation, candidates, now > clock ? now : clock, choosing, budget, cancellationToken);
         choosing(chosen.Entry.Definition.Name);
         var result = await store.AggregateRollupAsync(Read(aggregation, chosen), cancellationToken);
         return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.From, chosen.To) };
@@ -440,9 +436,16 @@ public sealed partial class RollupPlanner(
 
     private static DateTimeOffset? Later(DateTimeOffset? a, DateTimeOffset? b) => a is null ? b : b is null ? a : a > b ? a : b;
 
-    /// <summary>The first bucket a rollup still keeps as of <paramref name="now"/> (null: all of them).</summary>
-    public static DateTimeOffset? Cutoff(RollupDefinition rollup, DateTimeOffset now) =>
-        rollup.RetainDays is { } days ? AlignUp(now - TimeSpan.FromDays(days), rollup.Interval) : null;
+    /// <summary>
+    /// The first bucket of a rollup a query as of <paramref name="now"/> reads (null: all of them): the first one kept as
+    /// of then, so a range as long as the rollup is kept is read whole also a little later (a scheduled report's run), but
+    /// none that is about to be deleted by the <paramref name="clock"/>, half of the margin <see cref="RollupRunner"/>
+    /// leaves before it deletes one.
+    /// </summary>
+    public static DateTimeOffset? Cutoff(RollupDefinition rollup, DateTimeOffset now, DateTimeOffset clock) =>
+        rollup.RetainDays is { } days
+            ? Later(AlignUp(now - TimeSpan.FromDays(days), rollup.Interval), AlignDown(clock - TimeSpan.FromDays(days) - (RollupRunner.RetentionMargin / 2), rollup.Interval))
+            : null;
 
     /// <summary>The start of the bucket of <paramref name="interval"/> holding <paramref name="time"/> (buckets from the Unix epoch).</summary>
     public static DateTimeOffset AlignDown(DateTimeOffset time, TimeSpan interval)

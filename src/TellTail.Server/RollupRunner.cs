@@ -87,7 +87,7 @@ public sealed partial class RollupRunner(
         }
     }
 
-    private static readonly TimeSpan RetentionMargin = TimeSpan.FromHours(1);
+    internal static readonly TimeSpan RetentionMargin = TimeSpan.FromHours(1);
     private static readonly TimeSpan ExpireEvery = TimeSpan.FromHours(1);
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -281,7 +281,7 @@ public sealed partial class RollupRunner(
     }
 
     // The first bucket a rollup keeps (null: all): an hour before what queries read (RollupPlanner.Cutoff), for clocks a
-    // little apart.
+    // little apart and queries as of a little earlier.
     private static DateTimeOffset? Expiry(RollupDefinition definition, RollupShape shape, DateTimeOffset now) =>
         definition.RetainDays is { } days ? RollupPlanner.AlignDown(now - TimeSpan.FromDays(days) - RetentionMargin, shape.Interval) : null;
 
