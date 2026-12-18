@@ -207,7 +207,9 @@ function ReportRow({ report, canEdit, editing, onEdit }: { report: Report; canEd
   const send = useMutation({
     mutationFn: () => sendReport(report.id),
     onMutate: () => setMessage(null),
-    onSuccess: (result) => setMessage(sendMessage(result)),
+    onSuccess: (result) => {
+      if (mounted()) setMessage(sendMessage(result))
+    },
     onError: (e) => {
       if (mounted()) setMessage({ text: errorsFrom(e, 'Couldn’t send the report. Try again.').form ?? 'Couldn’t send the report. Try again.', error: true })
     },
@@ -283,7 +285,10 @@ function ReportRow({ report, canEdit, editing, onEdit }: { report: Report; canEd
   )
 }
 
-/** A variable's value in the form: the dashboard's default, All, or chosen values (`text`: typed, comma-separated). */
+/**
+ * A variable's value in the form: the dashboard's default, All, or chosen `values`. `text` is what the text box shows: a
+ * text variable's text, or a query variable's values, one per line (they can hold commas).
+ */
 type VariableChoice = { mode: 'default' | 'all' | 'values'; values: string[]; text: string }
 
 type FormState = {
@@ -315,7 +320,7 @@ function choicesFor(dashboard: Dashboard | undefined, values: Record<string, str
         ? { mode: 'default', values: [], text: '' }
         : given.length === 0
           ? { mode: 'all', values: [], text: '' }
-          : { mode: 'values', values: given, text: given.join(', ') }
+          : { mode: 'values', values: given, text: given.join('\n') }
   }
   return choices
 }
@@ -325,20 +330,18 @@ function variablesInput(dashboard: Dashboard | undefined, choices: Record<string
   for (const variable of dashboard?.variables ?? []) {
     const choice = choices[variable.name]
     if (!choice || choice.mode === 'default') continue
-    if (choice.mode === 'all') result[variable.name] = []
-    else if (variable.kind === 'list') result[variable.name] = choice.values
-    else if (variable.kind === 'text') result[variable.name] = [choice.text]
-    else
-      result[variable.name] = choice.text
-        .split(',')
-        .map((v) => v.trim())
-        .filter(Boolean)
+    result[variable.name] = choice.mode === 'all' ? [] : variable.kind === 'text' ? [choice.text] : choice.values
   }
   return result
 }
 
-function validate(form: FormState): Record<string, string> {
+function validate(form: FormState, dashboard: Dashboard | undefined): Record<string, string> {
   const errors: Record<string, string> = {}
+  if (form.kind === 'dashboard')
+    for (const variable of dashboard?.variables ?? []) {
+      const choice = form.variables[variable.name]
+      if (choice?.mode === 'values' && variable.kind !== 'text' && choice.values.length === 0) errors[`variables.${variable.name}`] = 'Give a value.'
+    }
   if (!form.title.trim()) errors.title = 'Enter a title.'
   if (form.kind === 'dashboard' && !form.dashboardId) errors.dashboardId = 'Choose a dashboard.'
   if (form.schedule === 'cron' && !form.cron.trim()) errors.cron = 'Enter a cron expression.'
@@ -453,7 +456,9 @@ function ReportForm({
   const makePreview = useMutation({
     mutationFn: previewReport,
     onMutate: () => setPreview(null),
-    onSuccess: (result) => setPreview(result),
+    onSuccess: (result) => {
+      if (mounted()) setPreview(result)
+    },
     onError: (error) => {
       if (mounted()) setErrors(errorsFrom(error, 'Couldn’t make the preview. Try again.'))
     },
@@ -461,7 +466,7 @@ function ReportForm({
   const busy = save.isPending || makePreview.isPending
 
   function check(): boolean {
-    const next = validate(form)
+    const next = validate(form, dashboard)
     setErrors(next)
     return Object.keys(next).length === 0
   }
@@ -876,12 +881,35 @@ function VariableField({
                 ))}
               </select>
             )
+          ) : variable.kind === 'query' && variable.multi ? (
+            <div className="flex flex-col gap-1">
+              <Textarea
+                aria-label={`${label} values`}
+                aria-describedby={`${id}-values-hint`}
+                value={choice.text}
+                onChange={(e) =>
+                  onChange({
+                    ...choice,
+                    text: e.target.value,
+                    values: e.target.value
+                      .split('\n')
+                      .map((v) => v.trim())
+                      .filter(Boolean),
+                  })
+                }
+                rows={2}
+                className="w-64"
+                spellCheck={false}
+              />
+              <p id={`${id}-values-hint`} className="text-xs text-muted-foreground">
+                One value per line.
+              </p>
+            </div>
           ) : (
             <Input
-              aria-label={`${label} ${variable.kind === 'text' ? 'text' : 'values'}`}
+              aria-label={`${label} ${variable.kind === 'text' ? 'text' : 'value'}`}
               value={choice.text}
-              onChange={(e) => onChange({ ...choice, text: e.target.value })}
-              placeholder={variable.kind === 'query' && variable.multi ? 'api, web' : ''}
+              onChange={(e) => onChange({ ...choice, text: e.target.value, values: e.target.value.trim() ? [e.target.value.trim()] : [] })}
               className="w-64"
               autoComplete="off"
               spellCheck={false}

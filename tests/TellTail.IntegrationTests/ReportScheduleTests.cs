@@ -9,7 +9,7 @@ public sealed class ReportScheduleTests
 
     private static ReportSchedule Schedule(string? cron, int? interval = null, string zone = "UTC")
     {
-        var (schedule, errors) = ReportSchedule.Parse(cron, interval, zone, Now);
+        var (schedule, errors) = ReportSchedule.ParseNew(cron, interval, zone, Now);
         Assert.Empty(errors);
         return schedule!;
     }
@@ -43,6 +43,22 @@ public sealed class ReportScheduleTests
 
         Assert.Equal(Utc(3, 29, 1), schedule.Previous(Utc(3, 29, 1)));
         Assert.Equal(Utc(3, 28, 1, 30), schedule.Previous(Utc(3, 29, 0, 59)));
+    }
+
+    [Fact]
+    public void A_schedule_is_accepted_or_not_whatever_the_next_clock_change_does_and_keeps_running_across_it()
+    {
+        // Europe/Berlin goes forward at 02:00 on 29 March 2026: 02:02 is 03:00 that day, two minutes before 03:02. Saved
+        // in April that is further off than the spacing check looks; saved in March it isn't.
+        foreach (var saved in (DateTimeOffset[])[Utc(4, 2, 12), Utc(3, 20, 12, year: 2027)])
+        {
+            Assert.NotNull(ReportSchedule.ParseNew("2 2,3 * * *", null, "Europe/Berlin", saved).Schedule);
+        }
+
+        var schedule = ReportSchedule.Parse("2 2,3 * * *", null, "Europe/Berlin").Schedule!;
+        Assert.Equal(Utc(3, 29, 1), schedule.Next(Utc(3, 29, 0)));
+        Assert.Equal(Utc(3, 29, 1, 2), schedule.Next(Utc(3, 29, 1)));
+        Assert.Equal(new ReportDue(Utc(3, 29, 1, 2), ReportDueAction.Run), schedule.Due(Utc(3, 29, 1), Utc(3, 29, 1, 2), TimeSpan.Zero));
     }
 
     [Fact]
@@ -83,7 +99,7 @@ public sealed class ReportScheduleTests
     [InlineData("0 8 * * *", null, "Mars/Olympus_Mons", "timeZone", "not a time zone")]
     public void Invalid_schedules_say_which_field_is_wrong(string? cron, int? interval, string zone, string field, string message)
     {
-        var (schedule, errors) = ReportSchedule.Parse(cron, interval, zone, Now);
+        var (schedule, errors) = ReportSchedule.ParseNew(cron, interval, zone, Now);
         Assert.Null(schedule);
         Assert.Contains(message, Assert.Single(errors[field]), StringComparison.Ordinal);
     }
@@ -135,6 +151,35 @@ public sealed class ReportScheduleTests
         // 23:00 on Monday in New York is Tuesday in UTC: its previous day is Sunday there.
         var newYork = ReportSchedule.FindZone("America/New_York", out _)!;
         Assert.Equal((Utc(3, 29, 4), Utc(3, 30, 4)), Range("previous-day").Resolve(Utc(3, 31, 3), newYork));
+    }
+
+    [Fact]
+    public void A_period_so_far_is_the_one_that_ended_when_a_run_is_just_as_the_next_starts()
+    {
+        // Midnight in Berlin as Monday 1 June 2026 starts: a new day, week and month.
+        var berlin = ReportSchedule.FindZone("Europe/Berlin", out _)!;
+        var slot = Utc(5, 31, 22);
+        Assert.Equal((Utc(5, 30, 22), slot), Range("today").Resolve(slot, berlin));
+        Assert.Equal((Utc(5, 24, 22), slot), Range("this-week").Resolve(slot, berlin));
+        Assert.Equal((Utc(4, 30, 22), slot), Range("this-month").Resolve(slot, berlin));
+
+        // As the ones before are.
+        foreach (var (soFar, before) in (ReadOnlySpan<(string, string)>)[("today", "previous-day"), ("this-week", "previous-week"), ("this-month", "previous-month")])
+        {
+            Assert.Equal(Range(before).Resolve(slot, berlin), Range(soFar).Resolve(slot, berlin));
+        }
+
+        // A minute later it is the new one.
+        Assert.Equal((slot, slot.AddMinutes(1)), Range("today").Resolve(slot.AddMinutes(1), berlin));
+    }
+
+    [Fact]
+    public void A_range_knows_how_long_it_gets()
+    {
+        Assert.Equal(TimeSpan.FromHours(36), Range("36h").Longest);
+        Assert.Equal(TimeSpan.FromDays(1), Range("today").Longest);
+        Assert.Equal(TimeSpan.FromDays(7), Range("this-week").Longest);
+        Assert.Equal(TimeSpan.FromDays(31), Range("previous-month").Longest);
     }
 
     [Theory]

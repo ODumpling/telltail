@@ -35,7 +35,7 @@ namespace TellTail.Server;
 /// The seam for row and field access control: every query a report runs goes through
 /// <see cref="ReportRunner"/>'s one query path with this reader, so scoping what a user may read applies to reports by
 /// scoping that path by <see cref="Principal"/>. Today every user reads every event, so it only decides whether the
-/// report runs at all (its owner must still exist and be enabled).
+/// report runs at all (its owner must still exist, be enabled and be an Editor).
 /// </remarks>
 public sealed record ReportReader(string? UserId, string? UserName, ClaimsPrincipal Principal)
 {
@@ -52,7 +52,13 @@ public sealed record ReportAttachment(string FileName, string ContentType, byte[
 public sealed record ReportBuild(ReportAttachment? Attachment, string? Error, IReadOnlyList<string> Notes, DateTimeOffset From, DateTimeOffset To, DateTimeOffset At);
 
 /// <summary>How sending a report ended (<see cref="Report.LastStatus"/>, <see cref="Report.LastError"/>).</summary>
-public sealed record ReportOutcome(ReportRunStatus Status, string? Error, DateTimeOffset At, long Bytes = 0);
+public sealed record ReportOutcome(ReportRunStatus Status, string? Error, DateTimeOffset At);
+
+/// <summary>
+/// The scheduler's claim on a slot: the run holds it while the report still has this <see cref="Report.LastSlot"/> and
+/// <see cref="Report.RunningSince"/>. Rescheduling the report ends it.
+/// </summary>
+public sealed record ReportClaim(DateTimeOffset Slot, DateTimeOffset Since);
 
 /// <summary>Sends report email: through <c>Alerts:Email:*</c> (<see cref="EmailNotifier"/>); tests swap it.</summary>
 public interface IReportMailer
@@ -101,11 +107,16 @@ public sealed partial class ReportRunner(
     /// <summary>Rows a dashboard panel reads (the web app's aggregate row limit).</summary>
     private const int PanelRows = 10_000;
 
+    /// <summary>Events a search's CSV reads at first, and then at most, at once (see <see cref="EventsCsvAsync"/>).</summary>
+    private const int FirstEventsPage = 50;
+
+    private const int EventsPage = 1000;
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     /// <summary>
-    /// Who <paramref name="report"/> reads as, or why it can't run: its owner must still exist and be enabled (an editor
-    /// saving it becomes its owner).
+    /// Who <paramref name="report"/> reads as, or why it can't run: its owner must still exist, be enabled and be allowed
+    /// to send reports, an Editor (whoever saves it becomes its owner).
     /// </summary>
     public async Task<(ReportReader? Reader, string? Error)> ReaderAsync(Report report, CancellationToken cancellationToken)
     {
@@ -129,6 +140,11 @@ public sealed partial class ReportRunner(
             return (null, $"It reads as {user.UserName}, who is disabled: save it to make yourself its owner.");
         }
 
+        if (!(await users.GetRolesAsync(user)).Intersect(Role.AtLeast(Role.Editor)).Any())
+        {
+            return (null, $"It reads as {user.UserName}, who is no longer an Editor: save it to make yourself its owner.");
+        }
+
         var principal = await scope.ServiceProvider.GetRequiredService<IUserClaimsPrincipalFactory<TellTailUser>>().CreateAsync(user);
         return (new ReportReader(user.Id, user.UserName, principal), null);
     }
@@ -148,6 +164,13 @@ public sealed partial class ReportRunner(
 
         var (from, to) = range.Resolve(at, zone);
         var notes = new List<string>();
+        if (limits.Value.MaxRange is { } max && range.Longest <= max && to - from > max)
+        {
+            // The day the clocks go back is 25 hours long.
+            from = to - max;
+            notes.Add($"The time range is an hour longer than usual (the clocks went back) and is cut to its last {QueryLimitOptions.Describe(max)} (Query:MaxRange).");
+        }
+
         try
         {
             var attachment = report.Kind == ReportKind.Dashboard
@@ -166,11 +189,82 @@ public sealed partial class ReportRunner(
     }
 
     /// <summary>
-    /// Emails a report that was made: one message to its recipients, one to each email channel (in name order), each
-    /// without the addresses an earlier one went to. Delivery failures are in the outcome, never thrown (but
-    /// cancellation is).
+    /// One run of the saved report <paramref name="id"/> at <paramref name="at"/>, within
+    /// <see cref="ReportOptions.RunTimeout"/>: made as its owner, then sent as it is saved when sending starts. One saved
+    /// meanwhile is made again as it now is, so an edit never sends what it replaced (nor to whom); one deleted meanwhile,
+    /// or restored over, isn't sent, nor (for a scheduled run, <paramref name="claim"/>) one disabled or rescheduled: the
+    /// result is then null. <paramref name="stopping"/> stops making it (thrown), not sending it; any other failure is in
+    /// the outcome, which isn't saved yet (<see cref="SaveAsync"/>).
     /// </summary>
-    public async Task<ReportOutcome> DeliverAsync(Report report, ReportBuild build, CancellationToken cancellationToken)
+    public async Task<ReportOutcome?> RunAsync(int id, DateTimeOffset at, ReportClaim? claim, long readIn, CancellationToken stopping)
+    {
+        using var timeout = new CancellationTokenSource(options.Value.RunTimeout, time);
+        using var making = CancellationTokenSource.CreateLinkedTokenSource(stopping, timeout.Token);
+        try
+        {
+            while (true)
+            {
+                if (await LoadAsync(id, claim, readIn, making.Token) is not { } report)
+                {
+                    return null;
+                }
+
+                var (reader, readerError) = await ReaderAsync(report, making.Token);
+                var build = reader is null ? new ReportBuild(null, readerError, [], at, at, at) : await BuildAsync(report, reader, at, making.Token);
+                if (await LoadAsync(id, claim, readIn, making.Token) is not { } current)
+                {
+                    return null;
+                }
+
+                if (current.Version == report.Version)
+                {
+                    return await DeliverAsync(current, build, timeout.Token);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            return new ReportOutcome(ReportRunStatus.Failed, TookTooLong(), time.GetUtcNow());
+        }
+        catch (Exception ex)
+        {
+            LogRunFailed(ex, id);
+            return new ReportOutcome(ReportRunStatus.Failed, "It failed on the server (see its log).", time.GetUtcNow());
+        }
+    }
+
+    /// <summary>
+    /// The report as it is saved now; null if it was deleted, the metadata was restored since <paramref name="readIn"/>, or
+    /// <paramref name="claim"/> no longer holds (it was disabled or rescheduled).
+    /// </summary>
+    private async Task<Report?> LoadAsync(int id, ReportClaim? claim, long readIn, CancellationToken cancellationToken)
+    {
+        using var hold = await restores.TryEnterAsync(readIn, cancellationToken);
+        if (hold is null)
+        {
+            return null;
+        }
+
+        await using var scope = scopes.CreateAsyncScope();
+        var reports = scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.AsNoTracking().Where(r => r.Id == id);
+        if (claim is var (slot, since))
+        {
+            reports = reports.Where(r => r.Enabled && r.LastSlot == slot && r.RunningSince == since);
+        }
+
+        return await reports.Include(r => r.Dashboard).Include(r => r.Channels).Include(r => r.Signals).AsSplitQuery().SingleOrDefaultAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Emails a report that was made: one message to its recipients, one to each email channel (in name order), each
+    /// without the addresses an earlier one was delivered to (whatever the name written with them). Failures, and running
+    /// out of time, are in the outcome, never thrown.
+    /// </summary>
+    private async Task<ReportOutcome> DeliverAsync(Report report, ReportBuild build, CancellationToken cancellationToken)
     {
         if (build.Attachment is not { } attachment)
         {
@@ -180,15 +274,14 @@ public sealed partial class ReportRunner(
         var (from, senderError) = mailer.Sender();
         if (from is null)
         {
-            return new ReportOutcome(ReportRunStatus.Failed, Clip(senderError), time.GetUtcNow(), attachment.Content.Length);
+            return new ReportOutcome(ReportRunStatus.Failed, Clip(senderError), time.GetUtcNow());
         }
 
         var destinations = new List<(string Name, string[] Addresses)>();
-        var sent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var problems = new List<string>();
         if (!string.IsNullOrWhiteSpace(report.Recipients))
         {
-            destinations.Add(("recipients", Fresh(EmailNotifier.ParseRecipients(report.Recipients).Addresses)));
+            destinations.Add(("recipients", EmailNotifier.ParseRecipients(report.Recipients).Addresses));
         }
 
         foreach (var channel in report.Channels.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ThenBy(c => c.Id))
@@ -206,21 +299,50 @@ public sealed partial class ReportRunner(
                 continue;
             }
 
-            destinations.Add(($"channel “{channel.Name}”", Fresh(addresses)));
+            destinations.Add(($"channel “{channel.Name}”", addresses));
         }
 
         var delivered = 0;
-        foreach (var (name, addresses) in destinations.Where(d => d.Addresses.Length > 0))
+        var reached = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, addresses) in destinations)
         {
-            var message = Compose(report, build, attachment, from, addresses);
-            var result = await mailer.SendAsync(message, $"report “{report.Title}” to {name}", cancellationToken);
-            if (result.Delivered)
+            var to = addresses.Select(MailboxAddress.Parse).DistinctBy(a => a.Address, StringComparer.OrdinalIgnoreCase).Where(a => !reached.Contains(a.Address)).ToList();
+            if (to.Count == 0)
+            {
+                continue;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                problems.Add($"{Capitalized(name)}: not sent. {TookTooLong()}");
+                continue;
+            }
+
+            string? error;
+            try
+            {
+                var result = await mailer.SendAsync(Compose(report, build, attachment, from, to), $"report “{report.Title}” to {name}", cancellationToken);
+                error = result.Delivered ? null : result.Error;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                problems.Add($"{Capitalized(name)}: {TookTooLong()} It may have reached them.");
+                continue;
+            }
+            catch (Exception ex)
+            {
+                LogRunFailed(ex, report.Id);
+                error = "sending it failed on the server (see its log).";
+            }
+
+            if (error is null)
             {
                 delivered++;
+                reached.UnionWith(to.Select(a => a.Address));
             }
             else
             {
-                problems.Add($"{char.ToUpperInvariant(name[0])}{name[1..]}: {result.Error}");
+                problems.Add($"{Capitalized(name)}: {error}");
             }
         }
 
@@ -230,23 +352,22 @@ public sealed partial class ReportRunner(
             LogNotDelivered(report.Title, string.Join(" ", problems));
         }
 
-        var error = problems.Concat(build.Notes).ToList();
-        return new ReportOutcome(status, error.Count == 0 ? null : Clip(string.Join(" ", error)), time.GetUtcNow(), attachment.Content.Length);
+        var errors = problems.Concat(build.Notes).ToList();
+        return new ReportOutcome(status, errors.Count == 0 ? null : Clip(string.Join(" ", errors)), time.GetUtcNow());
 
-        // Addresses not yet sent to.
-        string[] Fresh(IEnumerable<string> addresses) => [.. addresses.Where(sent.Add)];
+        static string Capitalized(string text) => char.ToUpperInvariant(text[0]) + text[1..];
     }
 
     /// <summary>
-    /// Records how a run ended on the report: when it ran, its status and error, and for a scheduled run of
-    /// <paramref name="slot"/> that it no longer runs. Not saved if the metadata was restored since
+    /// Records how a run ended on the report: when it ran, its status and error, and for a scheduled run that it no longer
+    /// runs (if <paramref name="claim"/> is still the one it has). Not saved if the metadata was restored since
     /// <paramref name="readIn"/>; failures are logged, not thrown.
     /// </summary>
-    public async Task SaveAsync(int id, ReportOutcome outcome, long readIn, DateTimeOffset? slot, CancellationToken cancellationToken)
+    public async Task SaveAsync(int id, ReportOutcome outcome, long readIn, ReportClaim? claim)
     {
         try
         {
-            using var hold = await restores.TryEnterAsync(readIn, cancellationToken);
+            using var hold = await restores.TryEnterAsync(readIn, CancellationToken.None);
             if (hold is null)
             {
                 return;
@@ -255,14 +376,14 @@ public sealed partial class ReportRunner(
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var error = outcome.Error is null ? null : Clip(outcome.Error);
-            if (slot is { } ran)
+            if (claim is var (_, since))
             {
                 await db.Reports.Where(r => r.Id == id).ExecuteUpdateAsync(
                     u => u.SetProperty(r => r.LastRunAt, outcome.At)
                         .SetProperty(r => r.LastStatus, outcome.Status)
                         .SetProperty(r => r.LastError, error)
-                        .SetProperty(r => r.RunningSince, r => r.LastSlot == ran ? null : r.RunningSince),
-                    cancellationToken);
+                        .SetProperty(r => r.RunningSince, r => r.RunningSince == since ? null : r.RunningSince),
+                    CancellationToken.None);
             }
             else
             {
@@ -270,40 +391,24 @@ public sealed partial class ReportRunner(
                     u => u.SetProperty(r => r.LastRunAt, outcome.At)
                         .SetProperty(r => r.LastStatus, outcome.Status)
                         .SetProperty(r => r.LastError, error),
-                    cancellationToken);
+                    CancellationToken.None);
             }
         }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex)
         {
             LogSaveFailed(ex, id);
         }
     }
 
-    /// <summary>Makes and sends a report now, reading as its owner (Send now); the outcome is saved.</summary>
-    public async Task<ReportOutcome> SendNowAsync(Report report, long readIn, CancellationToken cancellationToken)
+    /// <summary>
+    /// Makes and sends a report now, reading as its owner (Send now); the outcome is saved. Whoever asked going away
+    /// doesn't stop it: only <see cref="ReportOptions.RunTimeout"/> does, so what was sent is always recorded.
+    /// </summary>
+    public async Task<ReportOutcome> SendNowAsync(int id, long readIn)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(options.Value.RunTimeout);
-        ReportOutcome outcome;
-        try
-        {
-            var (reader, readerError) = await ReaderAsync(report, timeout.Token);
-            if (reader is null)
-            {
-                outcome = new ReportOutcome(ReportRunStatus.Failed, readerError, time.GetUtcNow());
-            }
-            else
-            {
-                var build = await BuildAsync(report, reader, time.GetUtcNow(), timeout.Token);
-                outcome = await DeliverAsync(report, build, timeout.Token);
-            }
-        }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            outcome = new ReportOutcome(ReportRunStatus.Failed, TookTooLong(), time.GetUtcNow());
-        }
-
-        await SaveAsync(report.Id, outcome, readIn, slot: null, CancellationToken.None);
+        var outcome = await RunAsync(id, time.GetUtcNow(), claim: null, readIn, CancellationToken.None)
+            ?? new ReportOutcome(ReportRunStatus.Failed, "It was deleted (or the metadata restored) while it was being made, so it wasn't sent.", time.GetUtcNow());
+        await SaveAsync(id, outcome, readIn, claim: null);
         return outcome;
     }
 
@@ -691,13 +796,16 @@ public sealed partial class ReportRunner(
                     });
                 }
 
+                // Events can be large (a whole request's body), so a page asks for about as many as still fit, going by the
+                // average so far: a few large pages of small events, small ones of large events.
                 var output = new ArrayBufferWriter<byte>();
                 using var writer = new EventExportWriter(ExportFormat.Csv, output);
                 writer.Start();
                 var kept = output.WrittenCount;
                 var count = 0;
                 var remaining = rows;
-                var search = new EventSearch { Limit = remaining, From = from, To = to, Filter = combined, Now = time.GetUtcNow() };
+                var header = kept;
+                var search = new EventSearch { Limit = Math.Min(remaining, FirstEventsPage), From = from, To = to, Filter = combined, Now = time.GetUtcNow() };
                 var full = false;
                 var more = false;
                 while (true)
@@ -728,7 +836,9 @@ public sealed partial class ReportRunner(
                         break;
                     }
 
-                    search = search with { Limit = remaining, After = EventCursor.From(page[^1]) };
+                    var average = Math.Max(1, (kept - header) / count);
+                    var fit = Math.Clamp(((max - kept) / average) + 1, 1, EventsPage);
+                    search = search with { Limit = (int)Math.Min(remaining, fit), After = EventCursor.From(page[^1]) };
                 }
 
                 if (full)
@@ -751,7 +861,7 @@ public sealed partial class ReportRunner(
 
     // ---- Email ----
 
-    private MimeMessage Compose(Report report, ReportBuild build, ReportAttachment attachment, MailboxAddress from, IEnumerable<string> to)
+    private MimeMessage Compose(Report report, ReportBuild build, ReportAttachment attachment, MailboxAddress from, IEnumerable<MailboxAddress> to)
     {
         var zone = ReportSchedule.FindZone(report.TimeZone, out _) ?? TimeZoneInfo.Utc;
         var facts = new List<(string Name, string Value)>
@@ -764,7 +874,7 @@ public sealed partial class ReportRunner(
         }
         else
         {
-            facts.Add(("Query", report.Query ?? ""));
+            facts.Add(("Query", string.IsNullOrEmpty(report.Query) ? "every event" : report.Query));
             if (report.Signals.Count > 0)
             {
                 facts.Add(("Signals", string.Join(", ", report.Signals.Select(s => s.Title))));
@@ -775,7 +885,7 @@ public sealed partial class ReportRunner(
         var link = Link(report, build);
         var mime = new MimeMessage();
         mime.From.Add(from);
-        mime.To.AddRange(to.Select(MailboxAddress.Parse));
+        mime.To.AddRange(to);
         mime.Subject = $"{report.Title} ({ReportSchedule.Format(build.To, zone)})";
         var body = new BodyBuilder { TextBody = Text(report, facts, build.Notes, link), HtmlBody = Html(report, facts, build.Notes, link) };
         body.Attachments.Add(attachment.FileName, attachment.Content, ContentType.Parse(attachment.ContentType));
@@ -831,7 +941,7 @@ public sealed partial class ReportRunner(
         return html.Append("<p style=\"color: #777; font-size: 12px;\">A scheduled report from TellTail</p>\n</body></html>\n").ToString();
     }
 
-    /// <summary>The report's data in TellTail over its range: the dashboard, or the query on Events (Metrics for a metric query); null without <c>Alerts:PublicUrl</c>.</summary>
+    /// <summary>The report's data in TellTail over its range: the dashboard (with its variables), or the query on Events (Metrics for a metric query); null without <c>Alerts:PublicUrl</c>.</summary>
     private string? Link(Report report, ReportBuild build)
     {
         var url = alerts.Value.PublicUrl;
@@ -845,7 +955,8 @@ public sealed partial class ReportRunner(
         var start = root.GetLeftPart(UriPartial.Path).TrimEnd('/');
         if (report.Kind == ReportKind.Dashboard)
         {
-            return string.Create(CultureInfo.InvariantCulture, $"{start}/dashboards/{report.DashboardId}?{range}");
+            var variables = report.Variables.Count > 0 ? $"&vars={Uri.EscapeDataString(JsonSerializer.Serialize(report.Variables))}" : "";
+            return string.Create(CultureInfo.InvariantCulture, $"{start}/dashboards/{report.DashboardId}?{range}{variables}");
         }
 
         var query = report.Query ?? "";
@@ -855,7 +966,8 @@ public sealed partial class ReportRunner(
         }
 
         var signals = report.Signals.Count > 0 ? $"signals={string.Join(',', report.Signals.Select(s => s.Id).Order())}&" : "";
-        return $"{start}/events?filter={Uri.EscapeDataString(query)}&{signals}{range}";
+        var filter = query.Length > 0 ? $"filter={Uri.EscapeDataString(query)}&" : "";
+        return $"{start}/events?{filter}{signals}{range}";
     }
 
     private static string Instant(DateTimeOffset at) =>
@@ -878,6 +990,9 @@ public sealed partial class ReportRunner(
 
     [LoggerMessage(LogLevel.Warning, "Report {Title} wasn't delivered everywhere: {Problems}")]
     private partial void LogNotDelivered(string title, string problems);
+
+    [LoggerMessage(LogLevel.Error, "Report {Id} failed")]
+    private partial void LogRunFailed(Exception ex, int id);
 
     [LoggerMessage(LogLevel.Warning, "Couldn't save the outcome of report {Id}")]
     private partial void LogSaveFailed(Exception ex, int id);

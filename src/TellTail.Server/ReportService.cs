@@ -19,6 +19,7 @@ namespace TellTail.Server;
 /// <summary>A report as submitted for create or update (see <see cref="Report"/>); every field is checked as a whole.</summary>
 /// <param name="Kind"><c>dashboard</c> or <c>query</c>.</param>
 /// <param name="Variables">A dashboard report's variable values by name (an empty list: All); left out: the dashboard's starting values.</param>
+/// <param name="Query">A query report's TQL; empty: every event.</param>
 /// <param name="Signals">A query report's signal ids.</param>
 /// <param name="Format"><c>pdf</c> or <c>png</c> (dashboard), <c>csv</c> (query).</param>
 /// <param name="Cron">A five-field cron expression; or <paramref name="IntervalMinutes"/>.</param>
@@ -93,7 +94,22 @@ public sealed class ReportService(
         (report.OwnerId, report.OwnerName) = (owner.Id, owner.Name);
         report.UpdatedAt = now;
         db.Reports.Add(report);
-        await db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // What it uses was deleted since it was checked (its foreign key no longer holds): checked again, that is an error.
+            db.ChangeTracker.Clear();
+            if (await ApplyAsync(input, new Report { Title = "", TimeRange = "" }, now, cancellationToken) is { } gone)
+            {
+                return (null, gone, false);
+            }
+
+            throw;
+        }
+
         if (locked is not null)
         {
             await locked.CommitAsync(cancellationToken);
@@ -139,6 +155,17 @@ public sealed class ReportService(
         {
             db.ChangeTracker.Clear();
             return (null, null, null, true);
+        }
+        catch (DbUpdateException)
+        {
+            // As when creating one.
+            db.ChangeTracker.Clear();
+            if (await ApplyAsync(input, new Report { Title = "", TimeRange = "" }, now, cancellationToken) is { } gone)
+            {
+                return (null, null, gone, false);
+            }
+
+            throw;
         }
 
         if (locked is not null)
@@ -191,13 +218,12 @@ public sealed class ReportService(
         LastSlot = report.LastSlot,
     };
 
-    /// <summary>The schedule of a saved report (null if it no longer parses, as a time zone this node lacks).</summary>
-    public static ReportSchedule? Schedule(Report report, DateTimeOffset now) =>
-        ReportSchedule.Parse(report.Cron, report.IntervalMinutes, report.TimeZone, now).Schedule;
-
-    /// <summary>When an enabled report runs next: its next slot after the last one (one already due runs at once).</summary>
+    /// <summary>
+    /// When an enabled report runs next: its next slot after the last one (one already due runs at once); null if this node
+    /// can't read its schedule (a time zone it doesn't have).
+    /// </summary>
     public static DateTimeOffset? NextRun(Report report, DateTimeOffset now) =>
-        report.Enabled && Schedule(report, now) is { } schedule ? schedule.Next(report.LastSlot ?? now) : null;
+        report.Enabled && ReportSchedule.Parse(report.Cron, report.IntervalMinutes, report.TimeZone).Schedule is { } schedule ? schedule.Next(report.LastSlot ?? now) : null;
 
     /// <summary>Copies valid input onto <paramref name="report"/>; returns the errors instead if any field is invalid.</summary>
     private async Task<Dictionary<string, string[]>?> ApplyAsync(
@@ -256,12 +282,12 @@ public sealed class ReportService(
         var signals = new List<Signal>();
         if (kind == ReportKind.Query)
         {
-            query = input.Query?.Trim() ?? "";
-            if (query.Length == 0)
+            query = input.Query?.Trim();
+            if (query is null)
             {
-                errors["query"] = ["Enter a query."];
+                errors["query"] = ["Give a query (an empty one: every event)."];
             }
-            else if (await QueryErrorAsync(query, cancellationToken) is { } queryError)
+            else if (query.Length > 0 && await QueryErrorAsync(query, cancellationToken) is { } queryError)
             {
                 errors["query"] = [queryError];
             }
@@ -278,14 +304,14 @@ public sealed class ReportService(
                 {
                     errors["signals"] = ["A signal doesn't exist (deleted meanwhile?)."];
                 }
-                else if (TqlParser.IsMetric(query))
+                else if (query is not null && TqlParser.IsMetric(query))
                 {
                     errors["signals"] = ["Signals filter events; a metric query can't use them."];
                 }
             }
         }
 
-        var (schedule, scheduleErrors) = ReportSchedule.Parse(input.Cron, input.IntervalMinutes, input.TimeZone ?? "UTC", now);
+        var (schedule, scheduleErrors) = ReportSchedule.ParseNew(input.Cron, input.IntervalMinutes, input.TimeZone ?? "UTC", now);
         foreach (var (key, value) in scheduleErrors)
         {
             errors[key] = value;
@@ -298,7 +324,7 @@ public sealed class ReportService(
         {
             errors["timeRange"] = [rangeError];
         }
-        else if (limits.Value.MaxRange is { } maxRange && schedule is not null && range!.Resolve(now, schedule.Zone) is var (from, to) && to - from > maxRange)
+        else if (limits.Value.MaxRange is { } maxRange && range!.Longest > maxRange)
         {
             errors["timeRange"] = [$"Queries can cover at most {QueryLimitOptions.Describe(maxRange)} on this server."];
         }
@@ -372,6 +398,12 @@ public sealed class ReportService(
         {
             report.LastSlot = schedule!.Previous(now) ?? now;
             report.RunningSince = null;
+            if (report.Id != 0)
+            {
+                // Written even if they read the same: the scheduler may have claimed a slot of the old schedule since.
+                db.Entry(report).Property(r => r.LastSlot).IsModified = true;
+                db.Entry(report).Property(r => r.RunningSince).IsModified = true;
+            }
         }
 
         return null;

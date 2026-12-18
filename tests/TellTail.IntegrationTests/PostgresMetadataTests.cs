@@ -230,6 +230,61 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     }
 
     [Fact]
+    public async Task A_scheduled_report_is_claimed_sent_and_released_on_postgres()
+    {
+        var mailer = new FakeReportMailer();
+        var race = new RaceOnSave("ReportChannels");
+        var connection = NewDatabase();
+        var settings = new Dictionary<string, string>(PostgresSettings(connection))
+        {
+            ["Alerts:Enabled"] = "false",
+            ["Reports:Enabled"] = "false",
+            ["Alerts:Email:Host"] = "127.0.0.1",
+            ["Alerts:Email:From"] = "alerts@example.com",
+        };
+        await using var server = TellTailFactory.WithDataPath(_dataPath, settings, services: services =>
+        {
+            services.AddSingleton<IReportMailer>(mailer);
+            services.ConfigureDbContext<PostgresMetadataDbContext>(o => o.AddInterceptors(race));
+        });
+        var admin = server.CreateAuthenticatedClient();
+        object Report(int[] channels) => new
+        {
+            title = "Levels",
+            kind = "query",
+            query = "select count(*) group by @Level",
+            format = "csv",
+            intervalMinutes = 60,
+            timeRange = "24h",
+            recipients = "ops@example.com",
+            channels,
+        };
+
+        // A channel deleted as a report that uses it is saved: an error, not a failure.
+        var channel = await AlertTests.CreateChannel(admin, "Ops mail", "email", recipients: "team@example.com");
+        race.Arm(connection, db => db.NotificationChannels.Where(c => c.Id == channel).ExecuteDeleteAsync(Ct));
+        var gone = await admin.PostAsJsonAsync("/api/reports", Report([channel]), Ct);
+        Assert.Equal(1, race.Changed);
+        Assert.Equal(HttpStatusCode.BadRequest, gone.StatusCode);
+        Assert.Contains("A channel doesn't exist", await gone.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        // The claim is compared with what Postgres keeps of its time (microseconds). A tick's time has more.
+        var report = (await (await admin.PostAsJsonAsync("/api/reports", Report([]), Ct)).Content.ReadFromJsonAsync<ReportDto>(Ct))!;
+        var scheduler = server.Services.GetRequiredService<ReportScheduler>();
+        for (var slot = 0; slot < 2; slot++)
+        {
+            await scheduler.RunDueAsync(report.NextRunAt!.Value.AddSeconds(3).AddTicks(7), Ct);
+            Assert.True(mailer.Messages.TryDequeue(out _));
+            Assert.Empty(mailer.Messages);
+            var next = (await admin.GetFromJsonAsync<ReportDto>($"/api/reports/{report.Id}", Ct))!;
+            Assert.Equal("sent", next.LastStatus);
+            Assert.False(next.Running);
+            Assert.Equal(report.NextRunAt!.Value.AddHours(1), next.NextRunAt);
+            report = next;
+        }
+    }
+
+    [Fact]
     public async Task Server_keeps_its_metadata_in_postgres()
     {
         var settings = PostgresSettings(NewDatabase());

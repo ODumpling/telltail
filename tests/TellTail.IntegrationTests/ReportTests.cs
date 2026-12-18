@@ -4,10 +4,14 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
 using TellTail.Data;
+using TellTail.Data.Reports;
 using TellTail.Data.Users;
 using TellTail.Server;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
@@ -19,14 +23,24 @@ namespace TellTail.IntegrationTests;
 public sealed class ReportTests : IAsyncDisposable
 {
     private readonly FakeReportMailer _mailer = new();
+    private readonly SearchHook _searches = new();
+    private readonly ClaimHook _claims = new();
     private readonly TellTailFactory _server;
     private readonly HttpClient _admin;
 
     public ReportTests()
     {
-        _server = TellTailFactory.With(Settings(), services => services.AddSingleton<IReportMailer>(_mailer));
+        _server = Server();
         _admin = _server.CreateAuthenticatedClient();
     }
+
+    private TellTailFactory Server(params (string Key, string Value)[] settings) =>
+        TellTailFactory.With(Merge(Settings(), settings.ToDictionary(s => s.Key, s => s.Value)), services =>
+        {
+            services.AddSingleton<IReportMailer>(_mailer);
+            services.AddSingleton<IEventQuery>(sp => new HookedQuery(sp.GetRequiredService<DuckDbEventStore>(), _searches));
+            services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(_claims));
+        });
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -105,17 +119,19 @@ public sealed class ReportTests : IAsyncDisposable
         version,
     };
 
-    private static object QueryReport(string query, int[]? signals = null, string title = "Levels") => new
-    {
-        title,
-        kind = "query",
-        query,
-        signals,
-        format = "csv",
-        intervalMinutes = 60,
-        timeRange = "24h",
-        recipients = "ops@example.com",
-    };
+    private static object QueryReport(
+        string? query, int[]? signals = null, string title = "Levels", string recipients = "ops@example.com", int intervalMinutes = 60, string timeRange = "24h", bool enabled = true) => new
+        {
+            title,
+            kind = "query",
+            query,
+            signals,
+            format = "csv",
+            intervalMinutes,
+            timeRange,
+            recipients,
+            enabled,
+        };
 
     private async Task<ReportDto> CreateAsync(object report, HttpClient? client = null)
     {
@@ -131,6 +147,12 @@ public sealed class ReportTests : IAsyncDisposable
         var response = await _admin.PostAsync($"/api/reports/{id}/send", null, Ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<ReportSendDto>(Ct))!;
+    }
+
+    private async Task UpdateAsync(int id, object report)
+    {
+        var response = await _admin.PutAsJsonAsync($"/api/reports/{id}", report, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
     }
 
     private MimeKit.MimeMessage Sent()
@@ -288,8 +310,7 @@ public sealed class ReportTests : IAsyncDisposable
     [Fact]
     public async Task A_csv_is_cut_to_the_rows_that_fit_and_says_so()
     {
-        await using var server = TellTailFactory.With(
-            new Dictionary<string, string>(Settings()) { ["Reports:MaxRows"] = "2" }, services => services.AddSingleton<IReportMailer>(_mailer));
+        await using var server = Server(("Reports:MaxRows", "2"));
         var admin = server.CreateAuthenticatedClient();
         var events = Enumerable.Range(0, 5).Select(i => new { level = "Information", service = $"svc{i}", message = "x" });
         (await server.CreateClient().PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
@@ -314,6 +335,7 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.EndsWith(".pdf", name, StringComparison.Ordinal);
         Assert.StartsWith("%PDF-", Encoding.Latin1.GetString(content), StringComparison.Ordinal);
         Assert.Contains($"https://telltail.example.com/dashboards/{dashboardId}?from=", message.TextBody, StringComparison.Ordinal);
+        Assert.Contains("&vars=%7B%22service%22%3A%5B%22web%22%5D%7D", message.TextBody, StringComparison.Ordinal);
 
         var png = await CreateAsync(DashboardReport(dashboardId, format: "png"));
         Assert.Equal("sent", (await SendAsync(png.Id)).Status);
@@ -434,6 +456,193 @@ public sealed class ReportTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_report_edited_while_it_is_made_is_sent_as_edited()
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport("@Service = 'api'", title: "API events"));
+        _searches.Next = async () => await UpdateAsync(report.Id, QueryReport("@Service = 'web'", title: "Web events", recipients: "new@example.com"));
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(5), Ct);
+
+        var message = Sent();
+        Assert.Empty(_mailer.Messages);
+        Assert.Equal(["new@example.com"], message.To.Mailboxes.Select(m => m.Address));
+        Assert.StartsWith("Web events (", message.Subject, StringComparison.Ordinal);
+        var csv = Encoding.UTF8.GetString(FakeReportMailer.Attachment(message).Content);
+        Assert.Contains("hello", csv, StringComparison.Ordinal);
+        Assert.DoesNotContain("boom", csv, StringComparison.Ordinal);
+        var after = await GetAsync(report.Id);
+        Assert.Equal("sent", after.LastStatus);
+        Assert.False(after.Running);
+    }
+
+    [Theory]
+    [InlineData("disable")]
+    [InlineData("reschedule")]
+    [InlineData("delete")]
+    public async Task A_report_disabled_rescheduled_or_deleted_while_it_is_made_is_not_sent(string change)
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        _searches.Next = async () =>
+        {
+            switch (change)
+            {
+                case "disable":
+                    await UpdateAsync(report.Id, QueryReport("@Service = 'api'", enabled: false));
+                    break;
+                case "reschedule":
+                    await UpdateAsync(report.Id, QueryReport("@Service = 'api'", intervalMinutes: 90));
+                    break;
+                default:
+                    (await _admin.DeleteAsync($"/api/reports/{report.Id}", Ct)).EnsureSuccessStatusCode();
+                    break;
+            }
+        };
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(5), Ct);
+
+        Assert.Empty(_mailer.Messages);
+        if (change != "delete")
+        {
+            var after = await GetAsync(report.Id);
+            Assert.False(after.Running);
+            Assert.Null(after.LastStatus);
+        }
+    }
+
+    [Fact]
+    public async Task A_slot_read_before_a_reschedule_is_not_claimed_after_it()
+    {
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        var due = report.NextRunAt!.Value;
+
+        // Between the scheduler's read of the report and its claim of the slot it found due, the report becomes a daily one
+        // with the same last slot: the one due isn't a slot of it.
+        var daily = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"0 {due.UtcDateTime.AddHours(-1).Hour} * * *");
+        _claims.Next = async () => await UpdateAsync(
+            report.Id, new { title = "Levels", kind = "query", query = "@Service = 'api'", format = "csv", cron = daily, timeRange = "24h", recipients = "ops@example.com" });
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(due.AddSeconds(5), Ct);
+
+        Assert.Null(_claims.Next);
+        Assert.Empty(_mailer.Messages);
+        var after = await GetAsync(report.Id);
+        Assert.False(after.Running);
+        Assert.Null(after.LastStatus);
+        Assert.Equal(due.AddHours(23), after.NextRunAt);
+    }
+
+    [Fact]
+    public async Task A_reschedule_saved_over_a_claim_ends_the_run()
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        var due = report.NextRunAt!.Value;
+
+        // The edit reads the report before the slot is claimed (so it reads as not running) and saves after. The service,
+        // as the endpoint's transaction rules this out on SQLite (not on Postgres).
+        var claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _claims.NextSave = () => claimed.Task;
+        var edit = Task.Run(async () =>
+        {
+            await using var scope = _server.Services.CreateAsyncScope();
+            var (_, updated, _, _) = await scope.ServiceProvider.GetRequiredService<ReportService>().UpdateAsync(
+                report.Id,
+                new ReportInput("Levels", "query", Query: "@Service = 'api'", Format: "csv", IntervalMinutes: 90, TimeRange: "24h", Recipients: "ops@example.com"),
+                ReportOwner.Server,
+                Ct);
+            Assert.NotNull(updated);
+            saved.SetResult();
+        }, Ct);
+        while (_claims.NextSave is not null)
+        {
+            await Task.Delay(10, Ct);
+        }
+
+        _searches.Next = async () =>
+        {
+            claimed.SetResult();
+            await saved.Task;
+        };
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(due.AddSeconds(5), Ct);
+        await edit;
+
+        Assert.Empty(_mailer.Messages);
+        var after = await GetAsync(report.Id);
+        Assert.False(after.Running);
+        Assert.Null(after.LastStatus);
+        Assert.Equal("every 90 minutes", after.Schedule);
+    }
+
+    [Fact]
+    public async Task A_report_waits_its_turn_behind_the_one_due_longest_and_is_not_skipped_for_waiting()
+    {
+        await using var server = Server(("Reports:MaxConcurrency", "1"), ("Reports:MissedRunWindow", "00:00:00"));
+        var admin = server.CreateAuthenticatedClient();
+        var scheduler = server.Services.GetRequiredService<ReportScheduler>();
+        var due = new Dictionary<string, DateTimeOffset>();
+        foreach (var (title, minutes) in new[] { ("Often", 5), ("Hourly", 60), ("Hourly too", 60) })
+        {
+            due[title] = (await CreateAsync(QueryReport("@Service = 'api'", title: title, intervalMinutes: minutes), admin)).NextRunAt!.Value;
+        }
+
+        // On the hour all three are due: one at a time, in order.
+        var term = new ReportScheduler.Term();
+        var hour = due["Hourly"];
+        var held = new TaskCompletionSource();
+        _mailer.Held = held.Task;
+        await scheduler.StartDueAsync(hour.AddSeconds(5), term, Ct);
+        await scheduler.StartDueAsync(hour.AddSeconds(20), term, Ct);
+        Assert.Single(term.Running);
+
+        // Ten minutes on, the frequent one is due again: the hourly ones were first. They are late for a window of none,
+        // but only from waiting.
+        _mailer.Held = Task.CompletedTask;
+        held.SetResult();
+        await Task.WhenAll(term.Running.Values);
+        for (var tick = 0; tick < 3; tick++)
+        {
+            await scheduler.StartDueAsync(hour.AddMinutes(10).AddSeconds(5 + (15 * tick)), term, Ct);
+            await Task.WhenAll(term.Running.Values);
+        }
+
+        Assert.Equal(["Often", "Hourly", "Hourly too", "Often"], _mailer.Messages.Select(m => m.Subject![..m.Subject!.IndexOf(" (", StringComparison.Ordinal)]));
+        Assert.All((await admin.GetFromJsonAsync<List<ReportDto>>("/api/reports", Ct))!, r => Assert.Equal("sent", r.LastStatus));
+    }
+
+    [Fact]
+    public async Task With_no_window_a_run_a_tick_late_still_goes()
+    {
+        await using var server = Server(("Reports:MissedRunWindow", "00:00:00"));
+        var report = await CreateAsync(QueryReport("@Service = 'api'"), server.CreateAuthenticatedClient());
+        await server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(14), Ct);
+        Sent();
+    }
+
+    [Fact]
+    public async Task Send_now_goes_on_and_is_recorded_when_whoever_asked_goes_away()
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        _searches.Next = gone.CancelAsync;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _admin.PostAsync($"/api/reports/{report.Id}/send", null, gone.Token));
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        string? audited = null;
+        while (audited is null)
+        {
+            await Task.Delay(20, timeout.Token);
+            await using var scope = _server.Services.CreateAsyncScope();
+            audited = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries
+                .Where(e => e.Action == "report.send").Select(e => e.Details).SingleOrDefaultAsync(timeout.Token);
+        }
+
+        Assert.Equal("Send now: sent", audited);
+        Sent();
+        Assert.Equal("sent", (await GetAsync(report.Id)).LastStatus);
+    }
+
+    [Fact]
     public async Task A_run_whose_node_stopped_is_recorded_as_failed()
     {
         var dashboardId = await DashboardAsync();
@@ -452,6 +661,118 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Equal("failed", after.LastStatus);
         Assert.Contains("stopped before it finished", after.LastError, StringComparison.Ordinal);
         Assert.Empty(_mailer.Messages);
+    }
+
+    [Fact]
+    public async Task An_address_is_repeated_only_if_it_did_not_get_the_report_yet()
+    {
+        var first = await AlertTests.CreateChannel(_admin, "A team", "email", recipients: "Ops on call <OPS@example.com>, dev@example.com");
+        var second = await AlertTests.CreateChannel(_admin, "B team", "email", recipients: "dev@example.com, boss@example.com");
+        var report = await CreateAsync(new
+        {
+            title = "Levels",
+            kind = "query",
+            query = "select count(*) group by @Level",
+            format = "csv",
+            intervalMinutes = 60,
+            timeRange = "24h",
+            recipients = "ops@example.com, The same <ops@example.com>",
+            channels = new[] { first, second },
+        });
+
+        // However the address is written, one email.
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+        Assert.Equal(["ops@example.com"], Sent().To.Mailboxes.Select(m => m.Address));
+        Assert.Equal(["dev@example.com"], Sent().To.Mailboxes.Select(m => m.Address));
+        Assert.Equal(["boss@example.com"], Sent().To.Mailboxes.Select(m => m.Address));
+
+        // Where the first didn't get through, the next has them still.
+        _mailer.Failing["recipients"] = "451 try later";
+        _mailer.Failing["“A team”"] = "451 try later";
+        var outcome = await SendAsync(report.Id);
+        Assert.Equal("partial", outcome.Status);
+        Assert.Equal(["dev@example.com", "boss@example.com"], Sent().To.Mailboxes.Select(m => m.Address));
+        Assert.Empty(_mailer.Messages);
+    }
+
+    [Fact]
+    public async Task A_report_fails_once_its_owner_is_no_longer_an_editor()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor, "eddie");
+        var report = await CreateAsync(QueryReport("@Level = 'Error'"), editor);
+        var eddie = (await _admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "eddie");
+        (await _admin.PatchAsJsonAsync($"/api/users/{eddie.Id}", new { role = Role.Viewer }, Ct)).EnsureSuccessStatusCode();
+
+        var outcome = await SendAsync(report.Id);
+        Assert.Equal("failed", outcome.Status);
+        Assert.Contains("eddie, who is no longer an Editor", outcome.Error, StringComparison.Ordinal);
+        Assert.Empty(_mailer.Messages);
+    }
+
+    [Fact]
+    public async Task An_empty_query_sends_every_event()
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport(""));
+        Assert.Equal("", report.Query);
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+        var message = Sent();
+        Assert.Equal(4, Encoding.UTF8.GetString(FakeReportMailer.Attachment(message).Content).Split("\r\n", StringSplitOptions.RemoveEmptyEntries).Length);
+        Assert.Contains("Query: every event", message.TextBody, StringComparison.Ordinal);
+        Assert.Contains("https://telltail.example.com/events?from=", message.TextBody, StringComparison.Ordinal);
+
+        // Left out altogether it is a mistake.
+        var none = await _admin.PostAsJsonAsync("/api/reports", QueryReport(null), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, none.StatusCode);
+        Assert.Contains("Give a query", await none.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_search_reads_about_as_many_events_as_still_fit()
+    {
+        await using var server = Server(("Reports:MaxAttachmentBytes", "65536"));
+        var admin = server.CreateAuthenticatedClient();
+        var events = Enumerable.Range(0, 200).Select(i => new { level = "Information", service = "api", message = $"{i:000} " + new string('x', 500) });
+        (await server.CreateClient().PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        var report = await CreateAsync(QueryReport("@Service = 'api'"), admin);
+        _searches.Limits.Clear();
+        var outcome = (await (await admin.PostAsync($"/api/reports/{report.Id}/send", null, Ct)).Content.ReadFromJsonAsync<ReportSendDto>(Ct))!;
+
+        Assert.Equal("sent", outcome.Status);
+        Assert.Contains("as many as fit", outcome.Error, StringComparison.Ordinal);
+        var content = FakeReportMailer.Attachment(Sent()).Content;
+        Assert.InRange(content.Length, 64_000, 65_536);
+        Assert.Equal(50, _searches.Limits.First());
+        Assert.All(_searches.Limits, limit => Assert.InRange(limit, 1, 100));
+        Assert.Equal(2, _searches.Limits.Count);
+    }
+
+    [Fact]
+    public async Task A_time_range_over_the_server_limit_is_refused_but_a_25_hour_day_is_cut()
+    {
+        await using var server = Server(("Query:MaxRange", "1.00:00:00"));
+        var admin = server.CreateAuthenticatedClient();
+        foreach (var tooLong in new[] { "25h", "this-week", "previous-month" })
+        {
+            var refused = await admin.PostAsJsonAsync("/api/reports", QueryReport("@Level = 'Error'", timeRange: tooLong), Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            Assert.Contains("at most 1 day", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        }
+
+        var dto = await CreateAsync(QueryReport("@Level = 'Error'", timeRange: "previous-day"), admin);
+        await using var scope = server.Services.CreateAsyncScope();
+        var report = (await scope.ServiceProvider.GetRequiredService<ReportService>().GetAsync(dto.Id, Ct))!;
+        report.TimeZone = "Europe/Berlin";
+        var runner = server.Services.GetRequiredService<ReportRunner>();
+
+        // 25 October 2026, when the clocks went back in Berlin.
+        var build = await runner.BuildAsync(report, ReportReader.Server, new DateTimeOffset(2026, 10, 26, 7, 0, 0, TimeSpan.Zero), Ct);
+        Assert.NotNull(build.Attachment);
+        Assert.Equal(new DateTimeOffset(2026, 10, 25, 23, 0, 0, TimeSpan.Zero), build.To);
+        Assert.Equal(TimeSpan.FromDays(1), build.To - build.From);
+        Assert.Contains("clocks went back", Assert.Single(build.Notes), StringComparison.Ordinal);
+
+        Assert.Empty((await runner.BuildAsync(report, ReportReader.Server, new DateTimeOffset(2026, 10, 28, 7, 0, 0, TimeSpan.Zero), Ct)).Notes);
     }
 
     [Fact]
@@ -496,5 +817,70 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Contains("Levels", message.Subject, StringComparison.Ordinal);
         var (_, content) = FakeReportMailer.Attachment(message);
         Assert.Equal("\"'@Level\",count(*)\r\nError,1\r\n", Encoding.UTF8.GetString(content));
+    }
+
+    /// <summary>What to do as the next search starts, and the limits of those that ran.</summary>
+    private sealed class SearchHook
+    {
+        public Func<Task>? Next { get; set; }
+
+        public System.Collections.Concurrent.ConcurrentQueue<int> Limits { get; } = new();
+
+        public async Task RunAsync(int limit)
+        {
+            Limits.Enqueue(limit);
+            if (Next is { } next)
+            {
+                Next = null;
+                await next();
+            }
+        }
+    }
+
+    // Reads through the embedded store, after the hook.
+    private sealed class HookedQuery(IEventQuery inner, SearchHook hook) : IEventQuery
+    {
+        public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
+        {
+            await hook.RunAsync(search.Limit);
+            return await inner.SearchAsync(search, cancellationToken);
+        }
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+            inner.AggregateAsync(aggregation, cancellationToken);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            inner.ListPropertiesAsync(sampleSize, cancellationToken);
+    }
+
+    /// <summary>What to do just before the scheduler claims a slot (<see cref="Next"/>), or an edit of a report is saved (<see cref="NextSave"/>).</summary>
+    private sealed class ClaimHook : DbCommandInterceptor, ISaveChangesInterceptor
+    {
+        public Func<Task>? Next { get; set; }
+
+        public Func<Task>? NextSave { get; set; }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            System.Data.Common.DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Next is { } next && command.CommandText.Contains("UPDATE \"Reports\"", StringComparison.Ordinal) && command.CommandText.Contains("\"RunningSince\" IS NULL", StringComparison.Ordinal))
+            {
+                Next = null;
+                await next();
+            }
+
+            return result;
+        }
+
+        public async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (NextSave is { } next && eventData.Context!.ChangeTracker.Entries<Report>().Any(e => e.State == EntityState.Modified))
+            {
+                NextSave = null;
+                await next();
+            }
+
+            return result;
+        }
     }
 }

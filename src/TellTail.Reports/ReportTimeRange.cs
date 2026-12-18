@@ -6,8 +6,9 @@ namespace TellTail.Reports;
 /// <summary>
 /// The range a report's run reads, relative to its slot: a duration ending at the slot (<c>15m</c>, <c>24h</c>,
 /// <c>7d</c>, <c>2w</c>), or a calendar period in the report's time zone: the one before the slot's
-/// (<c>previous-day</c>, <c>previous-week</c> Monday to Monday, <c>previous-month</c>) or the one the slot is in, up to
-/// the slot (<c>today</c>, <c>this-week</c>, <c>this-month</c>).
+/// (<c>previous-day</c>, <c>previous-week</c> Monday to Monday, <c>previous-month</c>) or the one so far, up to the slot
+/// (<c>today</c>, <c>this-week</c>, <c>this-month</c>; a slot just as one starts covers the whole one that ended, never an
+/// empty range).
 /// </summary>
 public sealed partial class ReportTimeRange
 {
@@ -29,6 +30,17 @@ public sealed partial class ReportTimeRange
 
     /// <summary>As saved: lower case, no spaces.</summary>
     public string Text { get; }
+
+    /// <summary>
+    /// The longest it gets, not counting a clock change (which makes a calendar period an hour longer at most): a day, a
+    /// week or 31 days for the calendar periods.
+    /// </summary>
+    public TimeSpan Longest => _duration ?? TimeSpan.FromDays(_period switch
+    {
+        "today" or "previous-day" => 1,
+        "this-week" or "previous-week" => 7,
+        _ => 31,
+    });
 
     [GeneratedRegex("^([1-9][0-9]{0,5})([mhdw])$")]
     private static partial Regex DurationPattern();
@@ -70,7 +82,9 @@ public sealed partial class ReportTimeRange
             return (slot - duration, slot);
         }
 
-        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(slot, zone).DateTime);
+        // The period so far is the one the moment before the slot is in: at midnight, the day that just ended.
+        var soFar = _period is "today" or "this-week" or "this-month";
+        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(soFar ? slot.AddTicks(-1) : slot, zone).DateTime);
         var week = today.AddDays(-(((int)today.DayOfWeek + 6) % 7));
         var month = new DateOnly(today.Year, today.Month, 1);
         return _period switch

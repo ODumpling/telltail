@@ -139,7 +139,8 @@ public static class ReportEndpoints
             return TypedResults.NotFound();
         }
 
-        var outcome = await runner.SendNowAsync(report, readIn, cancellationToken);
+        // Not tied to the request from here: whoever asked going away mustn't leave an email sent but not recorded.
+        var outcome = await runner.SendNowAsync(id, readIn);
 
         // The outcome only: the error can name addresses.
         await audit.RecordAsync(
@@ -147,7 +148,7 @@ public static class ReportEndpoints
             Target(report),
             $"Send now: {ReportService.StatusName(outcome.Status)}",
             outcome.Status == ReportRunStatus.Sent ? AuditOutcome.Success : AuditOutcome.Failure,
-            cancellationToken: cancellationToken);
+            cancellationToken: CancellationToken.None);
         return TypedResults.Ok(new ReportSendDto(ReportService.StatusName(outcome.Status)!, outcome.Error, outcome.At));
     }
 

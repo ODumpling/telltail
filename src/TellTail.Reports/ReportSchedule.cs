@@ -9,7 +9,7 @@ public enum ReportDueAction
     /// <summary>Run the slot.</summary>
     Run,
 
-    /// <summary>The slot was missed by more than the missed-run window: record it as skipped, don't run it.</summary>
+    /// <summary>The slot is later than the missed-run window allows: record it as skipped, don't run it.</summary>
     Skip,
 
     /// <summary>The report has no last slot yet: take this one as it, without running it (slots before don't count).</summary>
@@ -28,7 +28,10 @@ public sealed record ReportDue(DateTimeOffset Slot, ReportDueAction Action, int 
 /// </summary>
 public sealed class ReportSchedule
 {
-    /// <summary>The shortest time between two slots.</summary>
+    /// <summary>
+    /// The shortest time between two slots, checked when a schedule is saved (<see cref="ParseNew"/>). On the day the
+    /// clocks go forward a cron expression's slots can be closer (02:02 moves to 03:00, next to 03:02): they run as they come.
+    /// </summary>
     public static readonly TimeSpan MinInterval = TimeSpan.FromMinutes(5);
 
     /// <summary>The longest interval (31 days); a cron expression may be further apart (a yearly one).</summary>
@@ -53,11 +56,10 @@ public sealed class ReportSchedule
 
     /// <summary>
     /// The schedule, or why it can't be one, keyed by the field at fault (<c>cron</c>, <c>intervalMinutes</c>,
-    /// <c>timeZone</c>): exactly one of <paramref name="cron"/> and <paramref name="intervalMinutes"/>, slots at least
-    /// <see cref="MinInterval"/> apart (checked over a cron expression's next 500 slots after <paramref name="now"/>), and
-    /// a known time zone (<see cref="FindZone"/>).
+    /// <c>timeZone</c>): exactly one of <paramref name="cron"/> and <paramref name="intervalMinutes"/>, and a known time
+    /// zone (<see cref="FindZone"/>). A saved schedule is read with this; a new one also needs <see cref="ParseNew"/>'s checks.
     /// </summary>
-    public static (ReportSchedule? Schedule, Dictionary<string, string[]> Errors) Parse(string? cron, int? intervalMinutes, string? timeZone, DateTimeOffset now)
+    public static (ReportSchedule? Schedule, Dictionary<string, string[]> Errors) Parse(string? cron, int? intervalMinutes, string? timeZone)
     {
         var errors = new Dictionary<string, string[]>();
         var zone = FindZone(timeZone, out _);
@@ -96,30 +98,34 @@ public sealed class ReportSchedule
             return (null, errors);
         }
 
-        if (zone is null)
+        return zone is null ? (null, errors) : (new ReportSchedule(expression, null, zone), errors);
+    }
+
+    /// <summary>
+    /// <see cref="Parse"/> for a schedule being saved: a cron expression must also run some time, and its slots be at
+    /// least <see cref="MinInterval"/> apart, checked over its next 500 after <paramref name="now"/> as written (in UTC,
+    /// so what is accepted doesn't depend on how near the time zone's next clock change is).
+    /// </summary>
+    public static (ReportSchedule? Schedule, Dictionary<string, string[]> Errors) ParseNew(string? cron, int? intervalMinutes, string? timeZone, DateTimeOffset now)
+    {
+        var (schedule, errors) = Parse(cron, intervalMinutes, timeZone);
+        if (schedule?._cron is not { } expression)
         {
-            return (null, errors);
+            return (schedule, errors);
         }
 
-        var schedule = new ReportSchedule(expression, null, zone);
-        var previous = schedule.Next(now);
+        var previous = expression.GetNextOccurrence(now, TimeZoneInfo.Utc);
         if (previous is null)
         {
             errors["cron"] = ["This cron expression never runs."];
             return (null, errors);
         }
 
-        for (var i = 0; i < SpacingSample; i++)
+        for (var i = 0; i < SpacingSample && expression.GetNextOccurrence(previous.Value, TimeZoneInfo.Utc) is { } next; i++)
         {
-            var next = schedule.Next(previous.Value);
-            if (next is null)
+            if (next - previous.Value < MinInterval)
             {
-                break;
-            }
-
-            if (next.Value - previous.Value < MinInterval)
-            {
-                errors["cron"] = [$"Runs must be at least {MinInterval.TotalMinutes:0} minutes apart; this expression runs at {Format(previous.Value, zone)} and again at {Format(next.Value, zone)}."];
+                errors["cron"] = [string.Create(CultureInfo.InvariantCulture, $"Runs must be at least {MinInterval.TotalMinutes:0} minutes apart; this expression runs at {previous:HH:mm} and again at {next:HH:mm}.")];
                 return (null, errors);
             }
 
@@ -195,10 +201,10 @@ public sealed class ReportSchedule
     /// <summary>
     /// What to do at <paramref name="now"/> for a report whose last slot was <paramref name="lastSlot"/>: null when no
     /// slot has come since. Only the latest slot that has come is considered (any before it are passed over, counted in
-    /// <see cref="ReportDue.Missed"/>): it runs, unless it is more than <paramref name="missedWindow"/> old (no node ran
+    /// <see cref="ReportDue.Missed"/>): it runs, unless it is more than <paramref name="allowed"/> late (no node ran
     /// reports then), when it is skipped. Without a last slot, the latest one is the baseline.
     /// </summary>
-    public ReportDue? Due(DateTimeOffset? lastSlot, DateTimeOffset now, TimeSpan missedWindow)
+    public ReportDue? Due(DateTimeOffset? lastSlot, DateTimeOffset now, TimeSpan allowed)
     {
         var latest = Previous(now);
         if (latest is null)
@@ -222,7 +228,7 @@ public sealed class ReportSchedule
             missed++;
         }
 
-        return new ReportDue(latest.Value, now - latest.Value > missedWindow ? ReportDueAction.Skip : ReportDueAction.Run, missed);
+        return new ReportDue(latest.Value, now - latest.Value > allowed ? ReportDueAction.Skip : ReportDueAction.Run, missed);
     }
 
     /// <summary>A time as <c>2026-03-29 02:30 CEST</c>-like text in <paramref name="zone"/>: <c>yyyy-MM-dd HH:mm</c> and its UTC offset.</summary>

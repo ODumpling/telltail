@@ -72,6 +72,16 @@ const ops: Dashboard = {
   version: 1,
 }
 
+const sites: Dashboard = {
+  ...ops,
+  id: 8,
+  title: 'Sites',
+  variables: [
+    { name: 'city', label: 'City', kind: 'query', options: [], query: 'select distinct City', multi: true, includeAll: true, default: [] },
+    { name: 'site', label: 'Site', kind: 'query', options: [], query: 'select distinct Site', multi: false, includeAll: false, default: [] },
+  ],
+}
+
 const signal: Signal = { id: 1, title: 'Errors', filter: "@Level = 'Error'", group: null, createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' }
 
 const channel = (id: number, name: string, kind: Channel['kind']): Channel => ({
@@ -115,7 +125,7 @@ function stub({
     if (method !== 'GET') return new Response(null, { status: 404 })
     if (url === '/api/reports') return Response.json(reports)
     if (url === '/api/reports/config') return Response.json(reportConfig)
-    if (url === '/api/dashboards') return Response.json([ops])
+    if (url === '/api/dashboards') return Response.json([ops, sites])
     if (url === '/api/signals') return Response.json([signal])
     if (url === '/api/alerts/channels') return Response.json([channel(2, 'On call', 'email'), channel(3, 'Hook', 'webhook')])
     return new Response(null, { status: 404 })
@@ -292,6 +302,35 @@ describe('Reports', () => {
 
     await user.click(within(form).getByRole('button', { name: 'Preview' }))
     expect(await within(form).findByRole('alert')).toHaveTextContent('The PNG would be 80 MB: send it as a PDF.')
+  })
+
+  it('keeps commas in a query variable’s values, and asks for one when none is given', async () => {
+    const user = userEvent.setup()
+    const report: Report = { ...daily, dashboardId: 8, dashboardTitle: 'Sites', variables: { city: ['London, UK', 'Paris'], site: ['HQ, main'] } }
+    const fetchMock = stub({ reports: [report], routes: { 'PUT /api/reports/4': () => Response.json(report) } })
+    const variables = (call: number) => (sent(fetchMock, 'PUT', '/api/reports/4')[call] as { variables: unknown }).variables
+
+    renderApp('/reports')
+    await user.click(await screen.findByRole('button', { name: 'Edit Daily ops' }))
+    let form = screen.getByRole('form', { name: 'Edit Daily ops' })
+    expect(within(form).getByLabelText('City values')).toHaveValue('London, UK\nParis')
+    expect(within(form).getByLabelText('Site value')).toHaveValue('HQ, main')
+    await user.click(within(form).getByRole('button', { name: 'Save report' }))
+    await waitFor(() => expect(screen.queryByRole('form', { name: 'Edit Daily ops' })).not.toBeInTheDocument())
+    expect(variables(0)).toEqual({ city: ['London, UK', 'Paris'], site: ['HQ, main'] })
+
+    await user.click(screen.getByRole('button', { name: 'Edit Daily ops' }))
+    form = screen.getByRole('form', { name: 'Edit Daily ops' })
+    await user.type(within(form).getByLabelText('City values'), '\nBath, UK\n')
+    await user.clear(within(form).getByLabelText('Site value'))
+    await user.click(within(form).getByRole('button', { name: 'Save report' }))
+    expect(within(form).getByText('Give a value.')).toBeInTheDocument()
+    expect(sent(fetchMock, 'PUT', '/api/reports/4')).toHaveLength(1)
+
+    await user.type(within(form).getByLabelText('Site value'), 'Depot, north')
+    await user.click(within(form).getByRole('button', { name: 'Save report' }))
+    await waitFor(() => expect(sent(fetchMock, 'PUT', '/api/reports/4')).toHaveLength(2))
+    expect(variables(1)).toEqual({ city: ['London, UK', 'Paris', 'Bath, UK'], site: ['Depot, north'] })
   })
 
   it('sends a report now and says how it went', async () => {

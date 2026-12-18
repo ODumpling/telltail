@@ -21,8 +21,9 @@ public sealed class ReportOptions
     public TimeSpan RunTimeout { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// A slot missed while no node ran reports (the server was down, no leader) still runs, late, if it is at most this
-    /// old; an older one is skipped (recorded, not sent). Only the latest missed slot ever runs.
+    /// A slot missed while no node ran reports (the server was down, no leader) still runs if it is at most this late (and
+    /// two <see cref="TickInterval"/>s, so zero is only on time); an older one is skipped (recorded, not sent). Only the
+    /// latest missed slot ever runs. One that waited for other runs to finish isn't missed.
     /// </summary>
     public TimeSpan MissedRunWindow { get; set; } = TimeSpan.FromHours(12);
 
