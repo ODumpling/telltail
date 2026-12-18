@@ -529,8 +529,8 @@ internal static class TenantConsole
 
     internal sealed record TokenDto(int Id, string Name, string Prefix, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt);
 
-    /// <summary><see cref="Secret"/> is shown this once.</summary>
-    internal sealed record CreatedTokenDto(TokenDto Token, string Secret);
+    /// <summary><see cref="Token"/> is shown this once.</summary>
+    internal sealed record CreatedTokenDto(TokenDto AccessToken, string Token);
 
     internal sealed record CreateTenantRequest(string? Slug, string? Name, CredentialsRequest? Admin);
 
