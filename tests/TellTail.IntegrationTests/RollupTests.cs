@@ -122,6 +122,27 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal("""[["a",5],["b",5]]""", small.GetProperty("rows").GetRawText());
     }
 
+    // Buckets expire an hour after queries stop reading them, so none is deleted under a query: also under a report made
+    // late, whose now() is the time it was due.
+    [Fact]
+    public async Task A_query_as_of_an_earlier_time_reads_only_the_buckets_a_rollup_keeps_now()
+    {
+        var server = Server();
+        var admin = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        var due = now.AddHours(-11);
+        await IngestAsync(admin, now.AddDays(-8), now.AddHours(-12));
+        await CreateAsync(admin, new { name = "week", query = "select count(*)", interval = "1h", retainDays = 7 });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(due, Ct)).Error);
+
+        var aggregation = new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), From = due.AddDays(-7), To = due, Now = due };
+        var planner = server.Services.GetRequiredService<RollupPlanner>();
+        var result = await planner.TryAggregateAsync(aggregation, AccessScope.Unrestricted, Ct);
+        Assert.True(result!.Rollup!.From >= RollupPlanner.AlignUp(now.AddDays(-7), TimeSpan.FromHours(1)), $"{result.Rollup.From}");
+        var events = await server.Services.GetRequiredService<StoreReads>().Events.AggregateAsync(aggregation, Ct);
+        Assert.Equal(JsonSerializer.Serialize(events.Rows), JsonSerializer.Serialize(result.Rows));
+    }
+
     [Fact]
     public async Task Editors_create_list_update_rebuild_and_delete_rollups_that_viewers_read()
     {

@@ -88,7 +88,7 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// that one misses the fewest. Buckets before a rollup's floor (expired) are never read.
 /// </summary>
 /// <remarks>
-/// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) asks, and only for a query with a range
+/// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) and scheduled reports ask, and only for a query with a range
 /// start, or over all time from a rollup that keeps its buckets for good. Piped and metric queries, alert rules and the
 /// event list always read the events. A rollup keeps buckets of events the store has since deleted (its own retention is
 /// separate): over such times the result counts what was stored then.
@@ -177,7 +177,14 @@ public sealed partial class RollupPlanner(
             return null;
         }
 
-        var now = aggregation.Now ?? time.GetUtcNow();
+        // What rollups and the store still keep goes by the clock, not by the query's now(): a late report's is the time it
+        // was due, hours ago, and buckets expired since may be deleted while the query reads them.
+        var now = time.GetUtcNow();
+        if (aggregation.Now is { } asked && asked > now)
+        {
+            now = asked;
+        }
+
         var candidates = new List<Candidate>();
         foreach (var entry in definitions)
         {

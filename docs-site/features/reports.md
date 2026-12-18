@@ -64,6 +64,8 @@ Limitations:
 
 An aggregate or metric query's CSV has a header of column names and a line per row, as the Events page exports it; a search's has the [event export's columns](/query/#export). As in those exports, a text value (not a negative number) starting with `=`, `+`, `-` or `@` gets a leading `'`, so spreadsheets don't run it as a formula. A CSV holds at most 10,000 rows (`Reports:MaxRows`, and at most `Query:MaxRows`) and is cut to the rows that fit in 10 MiB; when it is cut, the email and the latest run say so. Each query runs under `Query:Timeout` and `Query:MaxRange`.
 
+Aggregate queries, of dashboards too, read [rollups](/features/rollups) where one matches, as on the dashboard. The report doesn't say so, and its numbers can then differ from the events stored now: a rollup still counts events retention has deleted, and late events only once they are built in.
+
 ## API and CLI
 
 Reports are under [`/api/reports`](/reference/api#scheduled-reports). The [CLI](/guide/cli) has `telltail reports` (`list`, `get`, `create`, `update`, `delete`, `send`). Reports aren't part of [config as code](/features/templates) yet.
