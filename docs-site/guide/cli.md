@@ -1,7 +1,7 @@
 # Command-line client
 
 `telltail` is the command-line client: search, live tail and aggregate queries from a terminal or script, sending log
-files and command output, managing signals, dashboards, alerts, rollups and API keys, and exporting and importing them as
+files and command output, managing signals, dashboards, alerts, scheduled reports, rollups and API keys, and exporting and importing them as
 [templates](#templates). It talks to the [HTTP API](/reference/api)
 with a personal [access token](/operations/security#access-tokens) (or an API key) and prints text, JSON, CSV or CLEF.
 
@@ -152,7 +152,7 @@ events already read (for up to 5 seconds), prints how many were sent and how man
 - Network failures, `429` and `5xx` answers are retried (5 tries, with back-off); a batch the server finds too large is
   split.
 
-## Signals, dashboards, alerts, rollups and API keys
+## Signals, dashboards, alerts, reports, rollups and API keys
 
 ```sh
 telltail signals list
@@ -164,10 +164,12 @@ EOF
 telltail signals delete 3
 ```
 
-`signals`, `dashboards`, `alerts` and `rollups` each have `list` (a table, or `--output json`), `get <id>`, `create -f <file>`,
+`signals`, `dashboards`, `alerts`, `reports` ([scheduled reports](/features/reports)) and `rollups` each have `list` (a table, or `--output json`), `get <id>`, `create -f <file>`,
 `update <id> -f <file>` and `delete <id>`; `-f -` reads standard input. Bodies are the API's own JSON, passed through:
 `get` prints what `update` takes back (see the [API reference](/reference/api) for the fields). Alerts also have
-`mute <id>` and `unmute <id>`; [rollups](/features/rollups) have `rebuild <id>`, which builds the rollup's buckets again from the events stored now. Creating and changing needs the Editor role.
+`mute <id>` and `unmute <id>`; reports have `send <id>`, which makes and sends the report now and prints how it went
+(`{ status, error, at }`; it exits 1 unless every destination got it);
+[rollups](/features/rollups) have `rebuild <id>`, which builds the rollup's buckets again from the events stored now. Creating, changing and sending needs the Editor role.
 
 API keys (Admin):
 

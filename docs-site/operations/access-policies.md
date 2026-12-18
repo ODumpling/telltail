@@ -34,6 +34,7 @@ Every read goes through the caller's policies on the server, on both stores:
 | Live tail | Only the allowed events; the count of events a stream missed by falling behind counts only those; a regular expression of the filter that can't be decided in time, or for certain, on a value (live tail gives each value a time limit) keeps the event out. A filter that can't keep up with the events arriving (100,000 waiting for it) ends the stream with an error, and never slows ingest | Removed; a filter or signal reading one is refused |
 | Pinned events | Only pins of allowed events (pinning one outside the scope is `404`, as if it didn't exist) | Removed from the pinned copy |
 | Alert rules | See [Alert rules](#alert-rules) | |
+| Scheduled reports | See [Scheduled reports](#scheduled-reports) | |
 | [Assistant](/features/assistant) | Asks and explains with the caller's reads | Attribute names it suggests come from the caller's autocomplete |
 
 Some reads can't be narrowed by a row filter, so they are refused (`403`, `code: access_policy`) to a caller whose policies filter rows, and the UI hides them: [error groups](/features/error-groups), [service performance](/features/service-performance), the [service map](/features/service-map), [profiles](/features/profiles), [HTTP checks](/features/http-checks) (their results are events too) and the storage overview. A policy that only hides attributes keeps them, except one made from an attribute it hides: error groups when it hides `exception.type`, `exception.message` or `exception.stacktrace`; the service map when it hides `peer.service`, `db.system.name`, `db.system`, `messaging.system`, `server.address` or `net.peer.name`; HTTP checks when it hides an attribute of their results (`CheckName`, `Url`, `StatusCode`, `Error`, ...). A property an HTTP check adds to its results is hidden in the check's settings too: an Editor who can't see it can't set it, and their save keeps it. [Metrics](/features/metrics) aren't events or spans, so no filter applies to them: they are refused to any caller a policy restricts.
@@ -42,7 +43,7 @@ Some reads can't be narrowed by a row filter, so they are refused (`403`, `code:
 
 **A policy that can't be applied** (its filter or a hidden name no longer parses, say after an upgrade changed TQL) lets its callers read nothing (`403`) until an Admin fixes it: **Settings › Access policies** shows the problem. Callers are told only the policy's name.
 
-What a restricted user can still see: definitions, which hold no stored data (signals, dashboards and their queries, computed fields, rollups, workspaces, alert rules they may see, notification channels), and their own query history.
+What a restricted user can still see: definitions, which hold no stored data (signals, dashboards and their queries, computed fields, rollups, workspaces, alert rules they may see, notification channels, scheduled reports), and their own query history. How far a rollup is built, while it is first catching up, also gives away roughly how old the oldest stored events are.
 
 ## Alert rules
 
@@ -57,6 +58,15 @@ A rule **runs as the user who last saved it** (created, edited or imported in a 
 - A notification waiting to be retried is checked again before each attempt. It is dropped once what the rule's user may read changes (the next evaluation sends what it reads then), or once its channel may no longer get it (see above). A resolve goes on after what the rule's user may read changes, as long as its channel may still get it: without its value, expected range and reason, only so that the receiver can close what it was told of.
 - Saving a rule makes it read as you: the rule editor says so when it reads as someone else now (`runAs` in the API), since your save may let it read, and its channels receive, more than before.
 - A rule whose user is **disabled** goes on, through the policies that apply to them. When its user is **deleted**, a rule of one no policy applied to goes on reading everything; a rule of one a policy applied to stops, with the error *This rule runs as a user who no longer exists*, as nothing says any more what it may read: save it again to run it as you. The audit entry of the deletion names the rules it stopped.
+
+## Scheduled reports
+
+A [report](/features/reports) **reads as its owner**, the user who last saved it, through their policies as they are at each run, whoever sends it by hand. If they change while it is being made, it is made again. Its recipients get what its owner may read, so a report of someone no policy restricts can show a restricted recipient more than TellTail would. Every user sees every report's settings, and any Editor can save one over: it then reads as them. Why its latest run failed, or what it left out, can quote what it read, so an Editor some policy restricts is told only if the run read through the same policies as theirs.
+
+What a report reads through, and where it goes, can also be changed without saving it. So a restricted Editor can't (`403`, and a template import that would is refused):
+
+- change a dashboard, signal or computed field that a report uses, unless each such report's owner is under at least their own policies;
+- change a notification channel that a report goes to, unless each such report is their own.
 
 ## Read API keys
 

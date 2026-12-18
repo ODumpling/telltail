@@ -99,7 +99,12 @@ public sealed record AlertNotification(
 /// Delivered without sending anything: the channel doesn't take this notification (an issue channel's reminder or
 /// resolve). Counts neither as sent nor as failed in the history.
 /// </param>
-public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Rejected = false, bool NothingSent = false)
+/// <param name="Unanswered">
+/// Failed, but it may have arrived all the same: it had been written to the connection in full when the answer failed to come
+/// (<see cref="Email.EmailNotifier.SendMessageAsync"/> only, which then doesn't send it again).
+/// </param>
+public sealed record DeliveryResult(
+    int Attempts, string? Error, bool Stopped = false, bool Rejected = false, bool NothingSent = false, bool Unanswered = false)
 {
     public bool Delivered => Error is null;
 }

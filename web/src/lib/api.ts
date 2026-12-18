@@ -1464,6 +1464,121 @@ export async function runHttpCheck(id: number): Promise<HttpCheckRun> {
   return (await (await send('POST', `/api/http-checks/${id}/run`)).json()) as HttpCheckRun
 }
 
+/** What a scheduled report sends: a dashboard (PDF or PNG) or a query (CSV). */
+export type ReportKind = 'dashboard' | 'query'
+
+export type ReportFormat = 'pdf' | 'png' | 'csv'
+
+/** How a report's latest run ended. */
+export type ReportStatus = 'sent' | 'partial' | 'failed' | 'skipped'
+
+/**
+ * A scheduled report as saved. `variables`: a dashboard report's values by variable name (`[]`: All); `schedule` the
+ * schedule in words; `recipients` and `lastError` are null for Viewers; `nextRunAt` null when disabled.
+ */
+export type Report = {
+  id: number
+  title: string
+  kind: ReportKind
+  dashboardId: number | null
+  dashboardTitle: string | null
+  variables: Record<string, string[]>
+  query: string | null
+  signals: number[]
+  format: ReportFormat
+  cron: string | null
+  intervalMinutes: number | null
+  timeZone: string
+  timeRange: string
+  schedule: string
+  recipients: string | null
+  channels: number[]
+  enabled: boolean
+  ownerName: string | null
+  createdAt: string
+  updatedAt: string
+  version: number
+  lastRunAt: string | null
+  lastStatus: ReportStatus | null
+  lastError: string | null
+  nextRunAt: string | null
+  running: boolean
+  /** Being sent by hand now (`running` says either way). */
+  sending: boolean
+}
+
+/** A report to save: exactly one of `cron` and `intervalMinutes`; `version` on update (409 if it was saved since). */
+export type ReportInput = {
+  title: string
+  kind: ReportKind
+  dashboardId: number | null
+  variables: Record<string, string[]> | null
+  query: string | null
+  signals: number[]
+  format: ReportFormat
+  cron: string | null
+  intervalMinutes: number | null
+  timeZone: string
+  timeRange: string
+  recipients: string | null
+  channels: number[]
+  enabled: boolean
+  version?: number
+}
+
+/** What reports can do on this server. */
+export type ReportConfig = {
+  emailConfigured: boolean
+  schedulerEnabled: boolean
+  maxReports: number
+  maxRows: number
+  maxAttachmentBytes: number
+  missedRunWindowMinutes: number
+  minIntervalMinutes: number
+  periods: string[]
+}
+
+/** How sending a report now went. */
+export type ReportSendResult = { status: 'sent' | 'partial' | 'failed'; error: string | null; at: string }
+
+/** A report made without saving or sending it: the attachment (base64) and what it left out. */
+export type ReportPreview = { fileName: string; contentType: string; content: string; notes: string[]; from: string; to: string }
+
+export const reportsQuery = queryOptions({
+  queryKey: ['reports'],
+  queryFn: () => getJson<Report[]>('/api/reports'),
+  // While one runs, until it says how it went.
+  refetchInterval: (query) => (query.state.data?.some((report) => report.running) ? 5_000 : false),
+})
+
+export const reportConfigQuery = queryOptions({
+  queryKey: ['reports', 'config'],
+  queryFn: () => getJson<ReportConfig>('/api/reports/config'),
+  staleTime: 60_000,
+})
+
+export async function createReport(report: ReportInput): Promise<Report> {
+  return (await (await send('POST', '/api/reports', report)).json()) as Report
+}
+
+export async function updateReport(id: number, report: ReportInput): Promise<Report> {
+  return (await (await send('PUT', `/api/reports/${id}`, report)).json()) as Report
+}
+
+export async function deleteReport(id: number): Promise<void> {
+  await send('DELETE', `/api/reports/${id}`)
+}
+
+/** Makes and sends the saved report now; its outcome is also saved as its latest run. */
+export async function sendReport(id: number): Promise<ReportSendResult> {
+  return (await (await send('POST', `/api/reports/${id}/send`)).json()) as ReportSendResult
+}
+
+/** Makes a report as given, without saving or sending it; fails with why it can't be made as `ApiError.title`. */
+export async function previewReport(report: ReportInput): Promise<ReportPreview> {
+  return (await (await send('POST', '/api/reports/preview', report)).json()) as ReportPreview
+}
+
 /** A sealed Parquet segment from the catalog. `path` is relative to the data folder. */
 export type Segment = {
   id: string

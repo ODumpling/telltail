@@ -35,8 +35,8 @@ grouped by a key with millions of values (a user id, a trace id) keeps a row for
 
 ## Which queries read a rollup
 
-A `select` query sent to `POST /api/query` (the Events chart, dashboard panels, `telltail query`) reads a rollup when
-every part of it is one the rollup has:
+A `select` query sent to `POST /api/query` (the Events chart, dashboard panels, `telltail query`) or run by a
+[scheduled report](/features/reports) reads a rollup when every part of it is one the rollup has:
 
 - its **aggregates** (in `select`, `having` and `order by`) are ones the rollup keeps: `count(*)`, a `count(p)` it has,
   or `sum`, `avg`, `min` or `max` of a value it has any of these of;

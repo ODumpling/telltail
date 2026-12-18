@@ -16,6 +16,8 @@ public sealed class SmtpReceiver : IAsyncDisposable
     private readonly ConcurrentQueue<string> _dataReplies = new();
     private readonly Task _accepting;
     private int _connections;
+    private int _unanswered;
+    private int _cut;
 
     public SmtpReceiver()
     {
@@ -51,6 +53,12 @@ public sealed class SmtpReceiver : IAsyncDisposable
             _dataReplies.Enqueue(reply);
         }
     }
+
+    /// <summary>The next <paramref name="count"/> messages are taken (recorded) but never answered, as by a server that is too slow to.</summary>
+    public void LeaveUnanswered(int count) => _unanswered = count;
+
+    /// <summary>The next <paramref name="count"/> messages are cut off after their first line: the connection is dropped, nothing is taken.</summary>
+    public void CutOff(int count) => _cut = count;
 
     private async Task AcceptAsync()
     {
@@ -110,10 +118,23 @@ public sealed class SmtpReceiver : IAsyncDisposable
                         break;
                     case "DATA":
                         await writer.WriteLineAsync("354 End data with <CR><LF>.<CR><LF>");
+                        if (Interlocked.Decrement(ref _cut) >= 0)
+                        {
+                            await reader.ReadLineAsync(_stop.Token);
+                            client.Client.LingerState = new LingerOption(true, 0);
+                            return;
+                        }
+
                         var data = new StringBuilder();
                         while (await reader.ReadLineAsync(_stop.Token) is { } dataLine && dataLine != ".")
                         {
                             data.Append(dataLine.StartsWith("..", StringComparison.Ordinal) ? dataLine[1..] : dataLine).Append("\r\n");
+                        }
+
+                        if (Interlocked.Decrement(ref _unanswered) >= 0)
+                        {
+                            Messages.Enqueue(new Message(from ?? "", [.. to], data.ToString()));
+                            break;
                         }
 
                         var reply = _dataReplies.TryDequeue(out var queued) ? queued : "250 OK queued";

@@ -15,6 +15,7 @@ Every table of the metadata store, so a restored server is the one you backed up
 - error groups (their titles and statuses; the occurrences are events and spans, in event storage)
 - alert rules with their state, groups and history, notification channels (with their secrets and tokens)
 - HTTP checks (with their headers and bodies), plugin instances (with their settings), forwarding outputs (with their API keys)
+- scheduled reports (with their recipients and when each last ran)
 - the default redaction rules, global ingest filters, global parsing pipeline and retention policy
 
 Secrets are included as stored (channel secrets and tokens, forwarding API keys, plugin settings, check headers); passwords, API
@@ -91,7 +92,7 @@ ids and the ones used before, so no id is handed out twice. Afterwards:
   keys are the backup's too.
 - This node reloads its parsing pipelines, lookup tables, ingest filters, redaction rules, HTTP checks, plugin instances and forwarding outputs at once;
   other nodes pick the changes up on their next refresh (within seconds).
-- Alert evaluations and HTTP check runs on the node that restores are paused: the restore waits for one that is saving
+- Alert evaluations, HTTP check runs and scheduled report runs on the node that restores are paused: the restore waits for one that is saving
   its result, and an evaluation or run that read its rule or check before the restore finished doesn't save its result
   (its notifications may already have gone out). In [scaled mode](/operations/scaling) alert evaluations and scheduled
   HTTP check runs happen on the leader only, so the pause covers them only when the restore runs on the leader. Restored

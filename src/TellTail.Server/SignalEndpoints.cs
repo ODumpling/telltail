@@ -93,7 +93,19 @@ public static class SignalEndpoints
         }
 
         var signal = await signals.GetAsync(id, cancellationToken);
-        if (signal is null || await signals.DeleteAsync(id, cancellationToken) is not { } result)
+        if (signal is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        var (deleted, inUse) = await ReportService.DeleteUnusedAsync(
+            db, transaction, "signal", r => r.Signals.Any(s => s.Id == id), () => signals.DeleteAsync(id, cancellationToken), cancellationToken);
+        if (inUse is not null)
+        {
+            return inUse;
+        }
+
+        if (deleted is not { } result)
         {
             return TypedResults.NotFound();
         }

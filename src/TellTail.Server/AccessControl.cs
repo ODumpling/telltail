@@ -77,6 +77,7 @@ public static class AccessControl
         builder.Services.TryAddScoped<AccessPolicyService>();
         builder.Services.AddScoped<RequestAccessScope>();
         builder.Services.AddScoped<AlertAccess>();
+        builder.Services.AddScoped<ReportAccess>();
         builder.Services.AddOptions<AlertRunAsOptions>().Configure<IOptions<AuthOptions>>((runAs, auth) => runAs.Enforced = auth.Value.Enabled);
         builder.Services.AddScoped<IEventQuery>(sp => new ScopedEventQuery(sp.GetRequiredService<StoreReads>().Events, sp.GetRequiredService<RequestAccessScope>()));
         builder.Services.AddScoped<ITraceQuery>(sp => new ScopedTraceQuery(sp.GetRequiredService<StoreReads>().Traces, sp.GetRequiredService<RequestAccessScope>()));

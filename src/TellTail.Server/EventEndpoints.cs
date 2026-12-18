@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Computed;
@@ -402,7 +403,7 @@ public static class EventEndpoints
     /// </summary>
     internal static async Task<(Predicate? Filter, IResult? Error)> ResolveFilterAsync(
         string? filter, string? signals, DateTimeOffset? from, DateTimeOffset? to, SignalService signalService,
-        QueryLimitOptions limits, TimeProvider time, RequestAccessScope access, CancellationToken cancellationToken)
+        QueryLimitOptions limits, TimeProvider time, IAccessScopeSource access, CancellationToken cancellationToken)
     {
         var scope = await access.GetAsync(cancellationToken);
         var computed = await signalService.ComputedFieldsAsync(cancellationToken);

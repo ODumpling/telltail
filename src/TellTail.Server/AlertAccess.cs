@@ -18,17 +18,21 @@ namespace TellTail.Server;
 /// nothing from before that user's access changed. Others see every rule, whole. A save runs the rule as the caller (<see cref="RunAsAsync"/>),
 /// and a restricted caller changes a notification channel, a signal or a computed field only if they see every rule that
 /// notifies it or reads through it (<see cref="MayChangeChannelAsync"/>, <see cref="MayChangeSignalAsync"/>,
-/// <see cref="MayChangeComputedFieldAsync"/>), or they could change what such a rule reads or where it sends that.
+/// <see cref="MayChangeComputedFieldAsync"/>), or they could change what such a rule reads or where it sends that. The same
+/// goes for the reports that use one (<see cref="ReportAccess"/>), which these ask too.
 /// </summary>
-public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService policies, MetadataDbContext db, IHttpContextAccessor http)
+public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService policies, MetadataDbContext db, IHttpContextAccessor http, ReportAccess reports)
 {
     /// <summary>What refusing a change to a channel says.</summary>
     public const string ChannelDenied =
-        "This channel notifies alert rules an access policy keeps from you, so you can't change or delete it: ask someone who can see them.";
+        "This channel notifies alert rules an access policy keeps from you, or gets other users' reports, so you can't change or delete it: ask someone no policy restricts.";
 
     /// <summary>What refusing a change to a signal or computed field says.</summary>
     public const string DefinitionDenied =
-        "Alert rules an access policy keeps from you read through this, so you can't change or delete it: ask someone who can see them.";
+        "Alert rules or reports that read what an access policy keeps from you read through this, so you can't change or delete it: ask someone no policy restricts.";
+
+    /// <summary>The same for scheduled reports.</summary>
+    public ReportAccess Reports => reports;
 
     /// <summary>The caller's scope (refused, 403, when a policy of theirs is broken).</summary>
     public async Task<AccessScope> CallerAsync(CancellationToken cancellationToken)
@@ -87,15 +91,17 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
     /// Whether the caller may change or delete the channel <paramref name="channelId"/>: a restricted caller only when they
     /// see every rule that notifies it, as otherwise they could send what those rules read somewhere else.
     /// </summary>
-    public Task<bool> MayChangeChannelAsync(int channelId, CancellationToken cancellationToken) =>
-        SeesEveryRuleAsync(r => r.Channels.Any(c => c.Id == channelId), cancellationToken);
+    public async Task<bool> MayChangeChannelAsync(int channelId, CancellationToken cancellationToken) =>
+        await SeesEveryRuleAsync(r => r.Channels.Any(c => c.Id == channelId), cancellationToken)
+        && await reports.MayChangeChannelAsync(channelId, cancellationToken);
 
     /// <summary>
     /// Whether the caller may change or delete the signal <paramref name="signalId"/>: a restricted caller only when they
     /// see every rule narrowed by it, as otherwise they could change what those rules read (and so what they notify).
     /// </summary>
-    public Task<bool> MayChangeSignalAsync(int signalId, CancellationToken cancellationToken) =>
-        SeesEveryRuleAsync(r => r.Signals.Any(s => s.Id == signalId), cancellationToken);
+    public async Task<bool> MayChangeSignalAsync(int signalId, CancellationToken cancellationToken) =>
+        await SeesEveryRuleAsync(r => r.Signals.Any(s => s.Id == signalId), cancellationToken)
+        && await reports.MayChangeSignalAsync(signalId, cancellationToken);
 
     /// <summary>
     /// Whether the caller may change or delete the computed field <paramref name="fieldId"/> (none: they may, it is then not
@@ -119,7 +125,7 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         var seen = visible.ToArray();
         var hidden = await db.AlertRules.AsNoTracking().Where(r => !seen.Contains(r.Id))
             .Select(r => new { r.Query, Filters = r.Signals.Select(s => s.Filter).ToList() }).ToListAsync(cancellationToken);
-        return !hidden.Any(r => Names(r.Query) || r.Filters.Any(Names));
+        return !hidden.Any(r => Names(r.Query) || r.Filters.Any(Names)) && await reports.MayChangeComputedFieldAsync(name, cancellationToken);
     }
 
     /// <summary>

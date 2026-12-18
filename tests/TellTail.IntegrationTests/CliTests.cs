@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using cli::TellTail.Cli;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data.Users;
 using TellTail.Server;
 using static TellTail.Server.AccessTokenEndpoints;
@@ -296,6 +297,64 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
         Assert.Equal(ExitCodes.Invalid, invalid.Code);
         var notJson = await RunAsync(["signals", "create", "-f", "-", "--token", token], stdin: "{title:");
         Assert.Equal(ExitCodes.Usage, notJson.Code);
+    }
+
+    [Fact]
+    public async Task Reports_round_trip_through_create_get_update_send_and_delete()
+    {
+        // A server with email set up (reports need it), its mail caught.
+        var mailer = new FakeReportMailer();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["Alerts:Enabled"] = "false",
+                ["Reports:Enabled"] = "false",
+                ["Alerts:Email:Host"] = "127.0.0.1",
+                ["Alerts:Email:From"] = "TellTail <alerts@telltail.test>",
+            },
+            services => services.AddSingleton<IReportMailer>(mailer));
+        var tokenResponse = await server.CreateAuthenticatedClient().PostAsJsonAsync("/api/auth/tokens", new { name = "cli test" }, Ct);
+        var token = (await tokenResponse.Content.ReadFromJsonAsync<CreatedToken>(Ct))!.Token;
+        async Task<(int Code, string Out, string Error)> Run(string[] args, string? stdin = null)
+        {
+            var output = new StringWriter();
+            var error = new StringWriter();
+            var host = Host(stdin is null ? [] : Encoding.UTF8.GetBytes(stdin), [], output, error, handler: server.Server.CreateHandler());
+            return (await CliApp.RunAsync([.. args, "--token", token], host, Ct), output.ToString(), error.ToString());
+        }
+
+        var created = await Run(
+            ["reports", "create", "-f", "-"],
+            """{"title":"CLI errors","kind":"query","query":"@Level = 'Error'","format":"csv","intervalMinutes":60,"timeRange":"1h","recipients":"ops@example.com"}""");
+        Assert.True(created.Code == 0, created.Error);
+        var id = JsonDocument.Parse(created.Out).RootElement.GetProperty("id").GetInt32();
+
+        var list = await Run(["reports", "list"]);
+        Assert.StartsWith("ID", list.Out, StringComparison.Ordinal);
+        Assert.Contains("CLI errors", list.Out, StringComparison.Ordinal);
+        Assert.Contains("query (csv)", list.Out, StringComparison.Ordinal);
+
+        // What get prints, update takes back (its version guards against a save in between).
+        var got = await Run(["reports", "get", $"{id}"]);
+        var updated = await Run(["reports", "update", $"{id}", "-f", "-"], got.Out.Replace("CLI errors", "CLI errors v2", StringComparison.Ordinal));
+        Assert.True(updated.Code == 0, updated.Error);
+        Assert.Equal("CLI errors v2", JsonDocument.Parse(updated.Out).RootElement.GetProperty("title").GetString());
+        var stale = await Run(["reports", "update", $"{id}", "-f", "-"], got.Out);
+        Assert.NotEqual(0, stale.Code);
+
+        var sent = await Run(["reports", "send", $"{id}"]);
+        Assert.True(sent.Code == 0, sent.Error);
+        Assert.Equal("sent", JsonDocument.Parse(sent.Out).RootElement.GetProperty("status").GetString());
+        Assert.Equal("ops@example.com", Assert.Single(mailer.Messages).To.ToString());
+
+        // Send now that doesn't reach everyone exits 1, with how it went.
+        mailer.Failing["recipients"] = "mailbox full";
+        var failed = await Run(["reports", "send", $"{id}"]);
+        Assert.Equal(ExitCodes.Error, failed.Code);
+        Assert.Equal("failed", JsonDocument.Parse(failed.Out).RootElement.GetProperty("status").GetString());
+
+        Assert.Equal(0, (await Run(["reports", "delete", $"{id}"])).Code);
+        Assert.Equal(ExitCodes.NotFound, (await Run(["reports", "get", $"{id}"])).Code);
     }
 
     [Fact]

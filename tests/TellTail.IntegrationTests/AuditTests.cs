@@ -25,9 +25,9 @@ public sealed class AuditTests : IAsyncDisposable
     private const string ClientIp = "203.0.113.7";
     private const string UserAgent = "audit-test/1.0";
 
-    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries (an alert preview too), a pipeline test run (nothing saved or sent), recording a run query in the caller's own history, and asking the assistant for a query or about a query error (only the question or query is sent; explaining stored data is audited).</summary>
+    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries (an alert or report preview too), a pipeline test run (nothing saved or sent), recording a run query in the caller's own history, and asking the assistant for a query or about a query error (only the question or query is sent; explaining stored data is audited).</summary>
     private static readonly HashSet<string> Exempt =
-        ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "OtlpMetrics", "OtlpProfiles", "IngestPprof", "RunQuery", "RecordQuery", "TestPipeline", "PreviewAlert", "AskAssistant", "ExplainQueryError"];
+        ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "OtlpMetrics", "OtlpProfiles", "IngestPprof", "RunQuery", "RecordQuery", "TestPipeline", "PreviewAlert", "PreviewReport", "AskAssistant", "ExplainQueryError"];
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -39,6 +39,10 @@ public sealed class AuditTests : IAsyncDisposable
             ["Plugins:Path"] = Path.Combine(AppContext.BaseDirectory, "TestPlugins"),
             ["Assistant:AllowLoopback"] = "true",
 
+            // Email set up, so reports can be saved (they are sent through FakeReportMailer).
+            ["Alerts:Email:Host"] = "127.0.0.1",
+            ["Alerts:Email:From"] = "TellTail <alerts@telltail.test>",
+
             // A destination, so the snapshot recipe takes one (in the temp data folder).
             ["Snapshots:Destination"] = Path.Combine(Path.GetTempPath(), "telltail-audit-snapshots-" + Guid.NewGuid().ToString("N")),
 
@@ -48,7 +52,7 @@ public sealed class AuditTests : IAsyncDisposable
             ["Auth:Saml:IdpCertificate"] = FakeSamlIdp.CreateCertificate("idp.test").ExportCertificatePem(),
             ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
         },
-        services => services.AddSingleton<IStartupFilter>(new FixedClientIp()));
+        services => services.AddSingleton<IStartupFilter>(new FixedClientIp()).AddSingleton<IReportMailer, FakeReportMailer>());
 
     public async ValueTask DisposeAsync()
     {
@@ -76,6 +80,7 @@ public sealed class AuditTests : IAsyncDisposable
         var channelId = 0;
         var outputId = 0;
         var checkId = 0;
+        var reportId = 0;
         var pluginInstanceId = 0;
         var accessTokenId = 0;
         var accessPolicyId = 0;
@@ -196,6 +201,15 @@ public sealed class AuditTests : IAsyncDisposable
                 return response;
             }),
             ("UpdateDashboard", AuditActions.DashboardUpdate, () => admin.PutAsJsonAsync($"/api/dashboards/{dashboardId}", Dashboard("Ops v2"), Ct)),
+            ("CreateReport", AuditActions.ReportCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/reports", Report(dashboardId, "report-recipient-secret@example.com"), Ct);
+                reportId = (await response.Content.ReadFromJsonAsync<ReportDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateReport", AuditActions.ReportUpdate, () => admin.PutAsJsonAsync($"/api/reports/{reportId}", Report(dashboardId, "report-recipient-secret-2@example.com"), Ct)),
+            ("SendReport", AuditActions.ReportSend, () => admin.PostAsync($"/api/reports/{reportId}/send", null, Ct)),
+            ("DeleteReport", AuditActions.ReportDelete, () => admin.DeleteAsync($"/api/reports/{reportId}", Ct)),
             ("DeleteDashboard", AuditActions.DashboardDelete, () => admin.DeleteAsync($"/api/dashboards/{dashboardId}", Ct)),
             ("ImportTemplates", AuditActions.TemplateImport, () => admin.PostAsync(
                 "/api/templates/import",
@@ -418,8 +432,11 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.LookupTableDelete, TargetName: "teams", Details: "2 columns, 1 row, 1 KiB" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AssistantUpdate, TargetName: "Assistant", Details: "Turned on; URL: 127.0.0.1; Model: local; API key set; Data sharing on" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AssistantExplain, TargetType: AuditTargets.Event } && e.Details!.StartsWith("Sent ", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e is { Action: AuditActions.ReportCreate, TargetType: AuditTargets.Report, TargetName: "Daily ops", Details: "dashboard “Ops v2” as pdf, cron 0 8 * * * (Europe/Berlin), over 24h, 1 recipient" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ReportUpdate, TargetName: "Daily ops", Details: "Changed recipients" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ReportSend, TargetName: "Daily ops", Outcome: AuditOutcome.Success, Details: "Send now: sent" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, publicToken, publicKey.TokenHash, publicKey.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish policy filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", "assistant-api-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, publicToken, publicKey.TokenHash, publicKey.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish policy filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", "assistant-api-key-secret", "report-recipient-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {
@@ -623,6 +640,18 @@ public sealed class AuditTests : IAsyncDisposable
         interval = "10s",
         suppressFor = "5m",
         channelIds,
+    };
+
+    private static object Report(int dashboardId, string recipients) => new
+    {
+        title = "Daily ops",
+        kind = "dashboard",
+        dashboardId,
+        format = "pdf",
+        cron = "0 8 * * *",
+        timeZone = "Europe/Berlin",
+        timeRange = "24h",
+        recipients,
     };
 
     private static object Dashboard(string title) => new

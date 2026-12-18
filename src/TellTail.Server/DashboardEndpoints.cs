@@ -6,7 +6,10 @@ using TellTail.Data.Dashboards;
 
 namespace TellTail.Server;
 
-/// <summary>Dashboards: <c>/api/dashboards</c>. Viewers read; Editors create, edit and delete.</summary>
+/// <summary>
+/// Dashboards: <c>/api/dashboards</c>. Viewers read; Editors create, edit and delete. One that a report shows which reads
+/// more than a restricted Editor may can't be changed by them (403, <see cref="ReportAccess"/>).
+/// </summary>
 public static class DashboardEndpoints
 {
     public static RouteGroupBuilder MapDashboardEndpoints(this RouteGroupBuilder api)
@@ -45,10 +48,15 @@ public static class DashboardEndpoints
     }
 
     private static async Task<IResult> Update(
-        int id, DashboardInput request, DashboardService dashboards, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, DashboardInput request, DashboardService dashboards, ReportAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeDashboardAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(ReportAccess.DashboardDenied);
+        }
+
         var (before, dashboard, errors, conflict) = await dashboards.UpdateAsync(id, request, cancellationToken);
         if (conflict)
         {
@@ -77,7 +85,19 @@ public static class DashboardEndpoints
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var dashboard = await dashboards.GetAsync(id, cancellationToken);
-        if (dashboard is null || !await dashboards.DeleteAsync(id, cancellationToken))
+        if (dashboard is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        var (deleted, inUse) = await ReportService.DeleteUnusedAsync(
+            db, transaction, "dashboard", r => r.DashboardId == id, () => dashboards.DeleteAsync(id, cancellationToken), cancellationToken);
+        if (inUse is not null)
+        {
+            return inUse;
+        }
+
+        if (!deleted)
         {
             return TypedResults.NotFound();
         }

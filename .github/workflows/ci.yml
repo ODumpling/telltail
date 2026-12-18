@@ -69,7 +69,7 @@ jobs:
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
         browser: BrowserIngestTests MinioSnapshotTests
-        features: AccessControlTests AlertGroupTests AnomalyAlertTests BackupTests DashboardVariableTests HttpCheckTests PluginTests RoleTests RollupTests S3InputTests SamlTests TemplateTests UnknownPathTests WebhookGuardTests WindowsSignInTests
+        features: AccessControlTests AlertGroupTests AnomalyAlertTests BackupTests DashboardVariableTests HttpCheckTests PluginTests ReportTests RoleTests RollupTests S3InputTests SamlTests TemplateTests UnknownPathTests WebhookGuardTests WindowsSignInTests
     steps:
       - uses: actions/checkout@v7
 

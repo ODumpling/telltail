@@ -39,9 +39,15 @@ public static class QueryEndpoints
     /// the <c>where</c> can't be written out as a filter. Its <c>now()</c> is written in as the instant the query ran
     /// (also given as its <c>now</c>), and so are the signals when they use <c>now()</c> (<c>signalsInWhere</c>).
     /// </summary>
-    private static async Task<IResult> Run(
+    private static Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, RollupPlanner rollups, RequestAccessScope access, CancellationToken cancellationToken)
+        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, RollupPlanner rollups, RequestAccessScope access, CancellationToken cancellationToken) =>
+        RunAsync(request, events, metrics, signals, limits, time, lookupTables, lookupCache, rollups, access, at: null, cancellationToken);
+
+    /// <summary><see cref="Run"/> as of <paramref name="at"/>: what the query's <c>now()</c> is (a scheduled report's slot); null: the time it runs. Reads through <paramref name="access"/>, as <paramref name="events"/> and <paramref name="metrics"/> must.</summary>
+    internal static async Task<IResult> RunAsync(
+        QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
+        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, RollupPlanner rollups, IAccessScopeSource access, DateTimeOffset? at, CancellationToken cancellationToken)
     {
         QueryVariables? variables = null;
         if (request.Variables is { } given)
@@ -56,7 +62,7 @@ public static class QueryEndpoints
 
         if (TqlParser.IsMetric(request.Query ?? ""))
         {
-            return await RunMetricAsync(request, variables, metrics, limits.Value, time, cancellationToken);
+            return await RunMetricAsync(request, variables, metrics, limits.Value, time, at, cancellationToken);
         }
 
         AggregateQuery query;
@@ -108,7 +114,7 @@ public static class QueryEndpoints
         // an end (unless openEnd): events stamped later aren't counted, so a row opened over the result's range lists what
         // it counted. The range is checked as it runs, so the drilldown's range, opened again, passes the same check; a
         // range left open (openEnd) is checked as the event list checks it, against the clock (not now rounded up).
-        var now = Drilldown.Instant(time.GetUtcNow());
+        var now = Drilldown.Instant(at ?? time.GetUtcNow());
         var to = End(request, now);
         if (limits.Value.CheckRange(request.From, to, time) is { } tooWide)
         {
@@ -276,7 +282,8 @@ public static class QueryEndpoints
 
     // A metric query: no signals (they filter events). Its function is checked against the metric's type once that is known.
     private static async Task<IResult> RunMetricAsync(
-        QueryRequest request, QueryVariables? variables, IMetricQuery metrics, QueryLimitOptions limits, TimeProvider time, CancellationToken cancellationToken)
+        QueryRequest request, QueryVariables? variables, IMetricQuery metrics, QueryLimitOptions limits, TimeProvider time, DateTimeOffset? at,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -294,7 +301,7 @@ public static class QueryEndpoints
             }
 
             // As an event query's: one now(), which also ends a range without an end, checked as it runs (open: as listed).
-            var now = Drilldown.Instant(time.GetUtcNow());
+            var now = Drilldown.Instant(at ?? time.GetUtcNow());
             var to = End(request, now);
             if (limits.CheckRange(request.From, to, time) is { } tooWide)
             {

@@ -143,6 +143,10 @@ public static class AuditActions
     public const string HttpCheckUpdate = "http_check.update";
     public const string HttpCheckDelete = "http_check.delete";
     public const string HttpCheckRun = "http_check.run";
+    public const string ReportCreate = "report.create";
+    public const string ReportUpdate = "report.update";
+    public const string ReportDelete = "report.delete";
+    public const string ReportSend = "report.send";
     public const string PluginInstanceCreate = "plugin_instance.create";
     public const string PluginInstanceUpdate = "plugin_instance.update";
     public const string PluginInstanceDelete = "plugin_instance.delete";
@@ -173,6 +177,7 @@ public static class AuditTargets
     public const string Storage = "storage";
     public const string ForwardingOutput = "forwarding_output";
     public const string HttpCheck = "http_check";
+    public const string Report = "report";
     public const string PluginInstance = "plugin_instance";
     public const string LookupTable = "lookup_table";
     public const string AccessPolicy = "access_policy";

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import { InvalidFilterError, QueryLimitError, shouldRetry, type LogEvent } from '@/lib/api'
 import { editorBox, editorText, setEditorText } from '@/test/editor'
+import { parseSignalsParam } from '@/lib/signals'
 
 function event(overrides: Partial<LogEvent>): LogEvent {
   return {
@@ -60,6 +61,19 @@ describe('Events page', () => {
     expect(within(rows[1]).getByText('Error')).toBeInTheDocument()
     expect(within(rows[2]).getByText('User 42 logged in')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=500', expect.anything())
+  })
+
+  it('schedules the search as a report, with its signals and range', async () => {
+    const user = userEvent.setup()
+    stubApi({ '/api/version': version, '/api/events': () => Response.json({ events: [event({})] }) })
+
+    const { router } = renderApp(`/events?filter=${encodeURIComponent("@Level = 'Error'")}&signals=3&range=24h`)
+
+    await user.click(await screen.findByRole('link', { name: 'Schedule' }))
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/reports'))
+    expect(router.state.location.search).toMatchObject({ new: 'query', query: "@Level = 'Error'", range: '24h' })
+    expect(parseSignalsParam(router.state.location.search.signals)).toBe('3')
   })
 
   it('explains how to send events when there are none', async () => {

@@ -33,7 +33,8 @@ public enum TemplateKinds
 /// <param name="Source">Where the templates came from, for the audit entry (<c>API</c>, a directory).</param>
 /// <param name="Alerts">
 /// The importer's view of alert rules when an access policy may restrict them (#181): the rules they create or update
-/// run as them, and one they can't see is never updated. Null (a startup import): rules read everything.
+/// run as them, and one they can't see is never updated; nor is a signal, channel or dashboard they may not change
+/// (<see cref="ReportAccess"/>). Null (a startup import): rules read everything.
 /// </param>
 public sealed record TemplateImportOptions(
     bool DryRun = false, bool CreateOnly = false, AuditActor? Actor = null, string Source = "API", AlertAccess? Alerts = null);
@@ -547,7 +548,7 @@ public sealed partial class TemplateService(
             if (match is not null && !options.CreateOnly && options.Alerts is { } alerts && !await alerts.MayChangeSignalAsync(match.Id, cancellationToken))
             {
                 // Not one they may change (rules they can't see read through it): another title creates their own.
-                return Fail(SignalItem, template.Title, match, "title", "Alert rules an access policy keeps from you use a signal with this title: give yours another title.");
+                return Fail(SignalItem, template.Title, match, "title", "Alert rules or reports that read what an access policy keeps from you use a signal with this title: give yours another title.");
             }
 
             var input = new SignalInput(template.Title, template.Filter, template.Group);
@@ -621,6 +622,11 @@ public sealed partial class TemplateService(
                 return Fail(DashboardItem, template.Title, match, "title", problem);
             }
 
+            if (match is not null && !options.CreateOnly && options.Alerts is { } access && !await access.Reports.MayChangeDashboardAsync(match.Id, cancellationToken))
+            {
+                return Fail(DashboardItem, template.Title, match, "title", "Reports that read what an access policy keeps from you show a dashboard with this title: give yours another title.");
+            }
+
             var input = new DashboardInput(
                 template.Title,
                 template.TimeRange,
@@ -677,7 +683,7 @@ public sealed partial class TemplateService(
             else if (match is not null && !options.CreateOnly && options.Alerts is { } alerts && !await alerts.MayChangeChannelAsync(match.Id, cancellationToken))
             {
                 // Not one they may change (it notifies rules that read what they can't): another name creates their own.
-                errors["name"] = ["A channel with this name notifies alert rules an access policy keeps from you: give yours another name."];
+                errors["name"] = ["A channel with this name notifies alert rules an access policy keeps from you, or gets other users' reports: give yours another name."];
             }
 
             if (template.Secrets?.FirstOrDefault(s => s is not (TemplateFormat.SecretUrl or TemplateFormat.SecretSigningSecret or TemplateFormat.SecretToken)) is { } unknown)

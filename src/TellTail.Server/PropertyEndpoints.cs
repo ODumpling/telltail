@@ -26,8 +26,7 @@ public static class PropertyEndpoints
 /// The <see cref="PropertyCatalog"/> of the newest <c>Query:Properties:SampleSize</c> events (default 1000), reused
 /// for <c>Query:Properties:CacheDuration</c> (default 1 minute). Concurrent requests share one refresh, bounded by
 /// <c>Query:Timeout</c> (a caller that leaves doesn't stop it); a failed refresh isn't cached. One per access scope (#181):
-/// a restricted caller's is sampled from what they may read (<see cref="StoreReads.EventsFor"/>), never reused when their
-/// scope's filter uses <c>now()</c>.
+/// a restricted caller's is sampled from what they may read (<see cref="StoreReads.EventsFor"/>).
 /// </summary>
 public sealed class PropertyCatalogCache(StoreReads reads, TimeProvider time, IConfiguration configuration, IOptions<QueryLimitOptions> limits)
 {
