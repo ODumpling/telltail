@@ -334,12 +334,18 @@ public static class DashboardRenderer
     private static void WholeText(
         SKCanvas canvas, string text, float x, float y, float size, SKColor color, float maxWidth, bool bold = false, SKTextAlign align = SKTextAlign.Left)
     {
-        size = Math.Min(size, size * maxWidth / MeasureText(text, size, bold));
-        if (size >= 5)
+        size = WholeSize(text, size, maxWidth, bold);
+        if (size >= MinWholeSize)
         {
             Text(canvas, text, x, y, size, color, bold, align);
         }
     }
+
+    private const float MinWholeSize = 5;
+
+    // The size at which text is at most maxWidth wide: size, or smaller.
+    private static float WholeSize(string text, float size, float maxWidth, bool bold = false) =>
+        Math.Min(size, size * maxWidth / Math.Max(1, MeasureText(text, size, bold)));
 
     private static float MeasureText(string text, float size, bool bold = false)
     {
@@ -575,7 +581,12 @@ public static class DashboardRenderer
             left += 14;
         }
 
-        var width = Text(canvas, shown, left, middle, size, Foreground, bold: true, maxWidth: body.Right - left);
+        if (number is not null || value is DateTimeOffset)
+        {
+            size = Math.Max(MinWholeSize, WholeSize(shown, size, body.Right - left, bold: true));
+        }
+
+        var width = Text(canvas, shown, left, middle, size, Foreground, bold: true, maxWidth: body.Right - left + 0.1f);
         if (step is not null)
         {
             Text(canvas, "≥ " + PanelData.FormatNumber(step.Value, options?.Unit), left + width + 8, middle, 11, Muted, maxWidth: Math.Max(0, body.Right - left - width - 8));
@@ -655,13 +666,18 @@ public static class DashboardRenderer
 
         var text = value is { } shown ? PanelData.FormatNumber(shown, options?.Unit) : "—";
         var valueY = center.Y + size + 2;
-        Text(canvas, text, center.X, valueY, size, Foreground, bold: true, align: SKTextAlign.Center, maxWidth: body.Width);
+        WholeText(canvas, text, center.X, valueY, size, Foreground, body.Width, bold: true, align: SKTextAlign.Center);
         var labelY = valueY + 16;
-        Text(canvas, PanelData.FormatNumber(min), center.X - radius - (track / 2), labelY, 10, Muted);
-        Text(canvas, PanelData.FormatNumber(max), center.X + radius + (track / 2), labelY, 10, Muted, align: SKTextAlign.Right);
+        var half = radius + (track / 2);
+        WholeText(canvas, PanelData.FormatNumber(min), center.X - half, labelY, 10, Muted, half - 3);
+        WholeText(canvas, PanelData.FormatNumber(max), center.X + half, labelY, 10, Muted, half - 3, align: SKTextAlign.Right);
         var caption = step is null ? name : $"{name} · ≥ {PanelData.FormatNumber(step.Value, options?.Unit)}";
         var ends = Math.Max(MeasureText(PanelData.FormatNumber(min), 10), MeasureText(PanelData.FormatNumber(max), 10)) + 8;
-        Text(canvas, caption, center.X, labelY, 10, Muted, align: SKTextAlign.Center, maxWidth: Math.Max(20, (2 * radius) + track - (2 * ends)));
+        var room = (2 * half) - (2 * ends);
+        if (room >= 20)
+        {
+            Text(canvas, caption, center.X, labelY, 10, Muted, align: SKTextAlign.Center, maxWidth: room);
+        }
     }
 
     private static string TimeLabel(DateTimeOffset time, TimeSpan span, TimeZoneInfo zone)
@@ -994,6 +1010,20 @@ public static class DashboardRenderer
         };
     }
 
+    /// <summary>A number in thousands, millions, billions or trillions (12.35M), as a chart's axis writes one too long for it.</summary>
+    internal static string Compact(double value)
+    {
+        var (unit, suffix) = Math.Abs(value) switch
+        {
+            >= 1e15 or < 1e3 => (1, ""),
+            >= 1e12 => (1e12, "T"),
+            >= 1e9 => (1e9, "B"),
+            >= 1e6 => (1e6, "M"),
+            _ => (1e3, "K"),
+        };
+        return (value / unit).ToString(Math.Abs(value) is >= 1e15 or (> 0 and < 0.01) ? "0.##E+0" : $"#,##0.##{suffix}", CultureInfo.InvariantCulture);
+    }
+
     private static void DrawBars(SKCanvas canvas, SKRect body, CategoryData data, PanelOptions? options)
     {
         if (data.Items.Count == 0)
@@ -1021,6 +1051,17 @@ public static class DashboardRenderer
             var slot = plot.Width / items.Count;
             var bar = Math.Max(2, slot * 0.7f);
             var zero = plot.Bottom - (float)(-min / range * plot.Height);
+
+            // All of a size, so each is whole above its bar; in thousands, millions, … where that would be too small to read,
+            // and left out where that is too.
+            var values = items.Select(c => PanelData.FormatNumber(c.Value)).ToList();
+            float ValueSize() => values.Min(v => WholeSize(v, 10, slot - 2));
+            if (ValueSize() < 6)
+            {
+                values = [.. items.Select(c => Compact(c.Value))];
+            }
+
+            var valueSize = ValueSize();
             for (var i = 0; i < items.Count; i++)
             {
                 var item = items[i];
@@ -1028,7 +1069,11 @@ public static class DashboardRenderer
                 var top = plot.Bottom - (float)((item.Value - min) / range * plot.Height);
                 using var paint = Fill(ColorOf(item));
                 canvas.DrawRect(new SKRect(x, Math.Min(top, zero), x + bar, Math.Max(top, zero)), paint);
-                Text(canvas, PanelData.FormatNumber(item.Value), x + (bar / 2), Math.Min(top, zero) - 3, 10, Muted, align: SKTextAlign.Center, maxWidth: slot);
+                if (valueSize >= MinWholeSize)
+                {
+                    Text(canvas, values[i], x + (bar / 2), Math.Min(top, zero) - 3, valueSize, Muted, align: SKTextAlign.Center);
+                }
+
                 Text(canvas, item.Label, x + (bar / 2), plot.Bottom + 12, 10, Foreground, align: SKTextAlign.Center, maxWidth: slot - 2);
             }
         }
@@ -1062,7 +1107,8 @@ public static class DashboardRenderer
     private static void DrawHeatmap(SKCanvas canvas, SKRect body, HeatmapData data, PanelOptions? options, TimeZoneInfo zone)
     {
         var color = Color(options?.Colors.FirstOrDefault(), Palette[0]);
-        var labelWidth = Math.Min(body.Width * 0.2f, data.Buckets.Max(b => MeasureText(b, 10)) + 6);
+        var widest = data.Buckets.Max(b => MeasureText(b, 10)) + 6;
+        var labelWidth = Math.Min(widest, Math.Max(body.Width * 0.2f, Math.Min(body.Width * 0.45f, widest * 0.6f)));
         var plot = new SKRect(body.Left + labelWidth, body.Top, body.Right, body.Bottom - 32);
         var cellWidth = plot.Width / data.Times.Length;
         var cellHeight = plot.Height / data.Buckets.Count;
@@ -1088,7 +1134,7 @@ public static class DashboardRenderer
         for (var b = 0; b < data.Buckets.Count; b += every)
         {
             var middle = plot.Bottom - ((b + 0.5f) * cellHeight);
-            Text(canvas, data.Buckets[b], plot.Left - 6, middle + 3.5f, 10, Muted, align: SKTextAlign.Right, maxWidth: labelWidth - 6);
+            WholeText(canvas, data.Buckets[b], plot.Left - 6, middle + 3.5f, 10, Muted, labelWidth - 6, align: SKTextAlign.Right);
         }
 
         DrawTimeLabels(canvas, data.Times, plot.Width, i => plot.Left + ((i + 0.5f) * cellWidth), plot.Bottom + 13, zone);
@@ -1199,7 +1245,7 @@ public static class DashboardRenderer
         var natural = columns.Select((c, i) => Math.Max(MeasureText(c.Name, 11, bold: true) + 16, cells.Select(r => r[i]).DefaultIfEmpty().Max())).ToArray();
         var least = columns.Select((_, i) => Math.Max(
             Math.Min(natural[i], 40),
-            cells.Where((_, r) => result.Rows[r][i] is double or DateTimeOffset or JsonElement { ValueKind: JsonValueKind.Number }).Select(r => r[i] - 8).DefaultIfEmpty().Max())).ToArray();
+            cells.Where((_, r) => Whole(result.Rows[r][i])).Select(r => r[i] - 8).DefaultIfEmpty().Max())).ToArray();
         var widths = ColumnWidths(natural, least, body.Width);
         if (widths.Length < columns.Count)
         {
@@ -1210,12 +1256,14 @@ public static class DashboardRenderer
             texts = [.. texts.Take(shownRows)];
         }
 
+        // Between a column and the next one.
+        var gap = widths.Length > 1 ? 8 : 0;
         var x = body.Left;
         var y = top + 12;
         for (var i = 0; i < widths.Length; i++)
         {
             var numeric = columns[i].Type == ColumnType.Number;
-            Text(canvas, columns[i].Name, numeric ? x + widths[i] - 8 : x, y, 11, Muted, bold: true, align: numeric ? SKTextAlign.Right : SKTextAlign.Left, maxWidth: widths[i] - 8);
+            Text(canvas, columns[i].Name, numeric ? x + widths[i] - gap : x, y, 11, Muted, bold: true, align: numeric ? SKTextAlign.Right : SKTextAlign.Left, maxWidth: widths[i] - gap);
             x += widths[i];
         }
 
@@ -1232,7 +1280,17 @@ public static class DashboardRenderer
             for (var i = 0; i < widths.Length; i++)
             {
                 var numeric = columns[i].Type == ColumnType.Number;
-                Text(canvas, row[i], numeric ? x + widths[i] - 8 : x, y, 11, result.Rows[r][i] is null ? Muted : Foreground, align: numeric ? SKTextAlign.Right : SKTextAlign.Left, maxWidth: widths[i] - 8);
+                var (at, align, room) = (numeric ? x + widths[i] - gap : x, numeric ? SKTextAlign.Right : SKTextAlign.Left, widths[i] - gap);
+                if (Whole(result.Rows[r][i]))
+                {
+                    // Smaller only where it is the only column and wider than the panel.
+                    WholeText(canvas, row[i], at, y, 11, Foreground, room, align: align);
+                }
+                else
+                {
+                    Text(canvas, row[i], at, y, 11, result.Rows[r][i] is null ? Muted : Foreground, align: align, maxWidth: room);
+                }
+
                 x += widths[i];
             }
         }
@@ -1250,6 +1308,9 @@ public static class DashboardRenderer
         {
             Text(canvas, "No rows.", body.Left, y + RowHeight, 11, Muted);
         }
+
+        // Numbers and times, which read as others when they are cut.
+        static bool Whole(object? value) => value is double or DateTimeOffset or JsonElement { ValueKind: JsonValueKind.Number };
 
         // The rows there is room for, with a line for how many more there are.
         int Shown()

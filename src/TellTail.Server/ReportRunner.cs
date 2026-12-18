@@ -193,7 +193,8 @@ public sealed partial class ReportRunner(
     }
 
     /// <summary>
-    /// One run of the saved report <paramref name="id"/> at <paramref name="at"/>, within
+    /// One run of the saved report <paramref name="id"/> at <paramref name="at"/> (its slot, or for one sent by hand its
+    /// <see cref="Report.SendingSince"/>), within
     /// <see cref="ReportOptions.RunTimeout"/>: made as its owner, then sent as it is saved when sending starts. One saved
     /// meanwhile is made again as it now is, so an edit never sends what it replaced (nor to whom); one deleted meanwhile,
     /// or restored over, isn't sent, nor (for a scheduled run, <paramref name="claim"/>) one disabled or rescheduled: the
@@ -208,7 +209,7 @@ public sealed partial class ReportRunner(
         {
             while (true)
             {
-                if (await LoadAsync(id, claim, readIn, making.Token) is not { Report: var report })
+                if (await LoadAsync(id, at, claim, readIn, making.Token) is not { Report: var report })
                 {
                     return null;
                 }
@@ -218,7 +219,7 @@ public sealed partial class ReportRunner(
 
                 // The last read before it is sent, of everything that can stop it: making it takes a while, and it may have
                 // been changed, or its owner disabled or demoted, meanwhile.
-                if (await LoadAsync(id, claim, readIn, making.Token) is not var (current, ownerMay))
+                if (await LoadAsync(id, at, claim, readIn, making.Token) is not var (current, ownerMay))
                 {
                     return null;
                 }
@@ -253,10 +254,12 @@ public sealed partial class ReportRunner(
 
     /// <summary>
     /// The report as it is saved now; null if it was deleted, the metadata was restored since <paramref name="readIn"/>, or
-    /// <paramref name="claim"/> no longer holds (it was disabled or rescheduled). <c>OwnerMay</c>: whether its owner (if it
+    /// <paramref name="claim"/> no longer holds (it was disabled or rescheduled); for one sent by hand, if it isn't marked
+    /// as being sent since <paramref name="at"/> any more: another node restored the metadata, where the same id and
+    /// version can be another report (<paramref name="readIn"/> tells of restores on this node only). <c>OwnerMay</c>: whether its owner (if it
     /// has one) is there, enabled and an Editor, as <see cref="ReaderAsync"/> asks.
     /// </summary>
-    private async Task<(Report Report, bool OwnerMay)?> LoadAsync(int id, ReportClaim? claim, long readIn, CancellationToken cancellationToken)
+    private async Task<(Report Report, bool OwnerMay)?> LoadAsync(int id, DateTimeOffset at, ReportClaim? claim, long readIn, CancellationToken cancellationToken)
     {
         using var hold = await restores.TryEnterAsync(readIn, cancellationToken);
         if (hold is null)
@@ -267,10 +270,9 @@ public sealed partial class ReportRunner(
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         var reports = db.Reports.AsNoTracking().Where(r => r.Id == id);
-        if (claim is var (slot, since))
-        {
-            reports = reports.Where(r => r.Enabled && r.LastSlot == slot && r.RunningSince == since);
-        }
+        reports = claim is var (slot, since)
+            ? reports.Where(r => r.Enabled && r.LastSlot == slot && r.RunningSince == since)
+            : reports.Where(r => r.SendingSince == at);
 
         // One query, not split ones: an edit saved between those would mix its recipients with the version before it, and one
         // between the report and its owner would go unseen.

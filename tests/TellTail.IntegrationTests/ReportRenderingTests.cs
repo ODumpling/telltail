@@ -414,6 +414,10 @@ public sealed partial class ReportRenderingTests
     [InlineData(PanelVisualization.Heatmap, 1, false)]
     [InlineData(PanelVisualization.Heatmap, 2, false)]
     [InlineData(PanelVisualization.Table, 2, false)]
+    [InlineData(PanelVisualization.Table, 1, false)]
+    [InlineData(PanelVisualization.Value, 1, false)]
+    [InlineData(PanelVisualization.Value, 3, false)]
+    [InlineData(PanelVisualization.Gauge, 1, false)]
     public void Numbers_are_whole_in_the_narrowest_panels(PanelVisualization visualization, int width, bool label)
     {
         byte[] Draw(string last)
@@ -423,6 +427,8 @@ public sealed partial class ReportRenderingTests
             var result = visualization switch
             {
                 PanelVisualization.Heatmap => new AggregateResult([new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group), new ResultColumn("Size", ColumnType.Number, ColumnKind.Group), count], [[From, 100.0, number]], false),
+                PanelVisualization.Table when width == 1 => new AggregateResult([new ResultColumn("Time", ColumnType.Time, ColumnKind.Group)], [[From.AddSeconds(number % 10)]], false),
+                PanelVisualization.Value or PanelVisualization.Gauge => new AggregateResult([count], [[1_234_567_000 + (number % 10)]], false),
                 PanelVisualization.Table => new AggregateResult(
                     [new ResultColumn("@Service", ColumnType.String, ColumnKind.Group), new ResultColumn("last(RequestId)", ColumnType.Json, ColumnKind.Aggregate)],
                     [["a-service-with-quite-a-long-name", Json("176601600012345" + last)]],
@@ -435,6 +441,53 @@ public sealed partial class ReportRenderingTests
 
         Assert.Equal(Draw("7"), Draw("7"));
         Assert.NotEqual(Draw("7"), Draw("8"));
+    }
+
+    [Fact]
+    public void Values_above_narrow_bars_are_whole()
+    {
+        byte[] Draw(double value, int bars)
+        {
+            var columns = new[] { new ResultColumn("Kind", ColumnType.String, ColumnKind.Group), new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate) };
+            var rows = Enumerable.Range(0, bars).Select(i => new object?[] { $"v{i}", i == 0 ? 900_000.0 : value }).ToList();
+            var panel = new DashboardPanel
+            {
+                Title = "",
+                Query = "",
+                Visualization = PanelVisualization.Bar,
+                Width = 4,
+                Height = 1,
+                Options = new PanelOptions { Orientation = BarOrientation.Vertical },
+            };
+            return DashboardRenderer.RenderPng(new ReportDocument("", [], "", TimeZoneInfo.Utc, [new(panel, new PanelResult(new AggregateResult(columns, rows, false), From, To, false, false), null)]));
+        }
+
+        // The bars are as tall, to a pixel; only the value's last digits tell.
+        Assert.NotEqual(Draw(734_567, 10), Draw(734_568, 10));
+        Assert.Equal("734.57K", DashboardRenderer.Compact(734_567));
+        Assert.Equal("-1.2B", DashboardRenderer.Compact(-1.2e9));
+        Assert.Equal("999", DashboardRenderer.Compact(999));
+        Assert.Equal("0", DashboardRenderer.Compact(0));
+        Assert.Equal("0.5", DashboardRenderer.Compact(0.5));
+        Assert.Equal("4E+17", DashboardRenderer.Compact(4e17));
+    }
+
+    // Rows apart only in their last digits: their labels tell them apart.
+    [Fact]
+    public void A_heatmaps_rows_are_labelled_whole_in_a_narrow_panel()
+    {
+        byte[] Draw(double size) => DashboardRenderer.RenderPng(new ReportDocument("", [], "", TimeZoneInfo.Utc,
+        [
+            new(new DashboardPanel { Title = "", Query = "", Visualization = PanelVisualization.Heatmap, Width = 2, Height = 1 },
+                new PanelResult(
+                    new AggregateResult(
+                        [new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group), new ResultColumn("Size", ColumnType.Number, ColumnKind.Group), new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate)],
+                        [[From, size, 5.0]],
+                        false),
+                    From, To, false, false),
+                null),
+        ]));
+        Assert.NotEqual(Draw(10_100), Draw(10_101));
     }
 
     [Fact]

@@ -739,6 +739,26 @@ public sealed class ReportTests : IAsyncDisposable
         }
     }
 
+    // Another node's restore isn't seen by this one's MetadataRestoreGate: the report in its place, of the same version, was
+    // never asked to be sent.
+    [Fact]
+    public async Task A_report_another_node_restores_over_while_it_is_sent_by_hand_is_not_sent()
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        _searches.Next = async () =>
+        {
+            await using var scope = _server.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.ExecuteUpdateAsync(
+                u => u.SetProperty(r => r.Title, "Restored").SetProperty(r => r.Recipients, "restored@example.com").SetProperty(r => r.SendingSince, (DateTimeOffset?)null), Ct);
+        };
+        var outcome = (await (await _admin.PostAsync($"/api/reports/{report.Id}/send", null, Ct)).Content.ReadFromJsonAsync<ReportSendDto>(Ct))!;
+
+        Assert.Null(_searches.Next);
+        Assert.Empty(_mailer.Messages);
+        Assert.Equal("failed", outcome.Status);
+    }
+
     [Fact]
     public async Task An_outcome_saved_late_does_not_replace_a_later_runs()
     {
