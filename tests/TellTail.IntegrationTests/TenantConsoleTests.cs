@@ -246,6 +246,18 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         clock.Advance(TenantRegistry.SessionLifetime);
         var later = new TenantRegistry(_server.Services.GetRequiredService<TenantStorage>(), clock);
         Assert.Null(await later.CreateTokenAsync(ann.Id, session.Id, "late", TimeSpan.FromDays(1), Ct));
+
+        // Nor when it runs out while the token waits for a change to the super-admin.
+        var waiting = new TenantRegistry(_server.Services.GetRequiredService<TenantStorage>(), new JumpingClock(TenantRegistry.SessionLifetime));
+        Assert.Null(await waiting.CreateTokenAsync(ann.Id, session.Id, "waited", TimeSpan.FromDays(1), Ct));
+    }
+
+    /// <summary>The time now when first asked, and then <paramref name="by"/> later.</summary>
+    private sealed class JumpingClock(TimeSpan by) : TimeProvider
+    {
+        private int _asked;
+
+        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + (Interlocked.Increment(ref _asked) == 1 ? TimeSpan.Zero : by);
     }
 
     /// <summary>As AuditTests does for the server's own endpoints: a new one that changes something needs a recipe here.</summary>

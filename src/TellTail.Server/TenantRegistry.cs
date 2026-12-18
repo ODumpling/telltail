@@ -214,6 +214,20 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         return await tenants.ExecuteDeleteAsync(cancellationToken) == 1;
     }
 
+    /// <summary>Puts the entry of a tenant back if it was removed; false when another tenant has its slug by now.</summary>
+    public async Task<bool> KeepAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        if (await db.Tenants.AsNoTracking().SingleOrDefaultAsync(t => t.Slug == tenant.Slug, cancellationToken) is { } there)
+        {
+            return there.Id == tenant.Id;
+        }
+
+        db.Tenants.Add(tenant);
+        await db.SaveChangesAsync(cancellationToken);
+        return true;
+    }
+
     // Super-admins
 
     public async Task<IReadOnlyList<SuperAdmin>> ListSuperAdminsAsync(CancellationToken cancellationToken)
@@ -388,8 +402,15 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             ExpiresAt = now + lifetime,
         };
         await using var db = Open();
-        var sessions = db.Tokens.Where(t => t.Id == sessionId && t.SuperAdminId == superAdminId && t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt > now);
-        return await IssueAsync(db, token, () => sessions.AnyAsync(cancellationToken), cancellationToken) ? (token, secret) : null;
+        return await IssueAsync(db, token, InSessionAsync, cancellationToken) ? (token, secret) : null;
+
+        // As of when the row is held: waiting for it can take until after the session ran out.
+        Task<bool> InSessionAsync()
+        {
+            var then = time.GetUtcNow();
+            return db.Tokens.AnyAsync(
+                t => t.Id == sessionId && t.SuperAdminId == superAdminId && t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt > then, cancellationToken);
+        }
     }
 
     /// <summary>The unexpired session or token (a <paramref name="kind"/>) with this secret, with its super-admin.</summary>

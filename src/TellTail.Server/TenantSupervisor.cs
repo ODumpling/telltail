@@ -60,7 +60,7 @@ internal sealed partial class TenantSupervisor(
     /// <summary>How long a node that can't read the registry still trusts what it read, when others may have changed it.</summary>
     internal static readonly TimeSpan StaleAfter = TimeSpan.FromMinutes(1);
 
-    /// <summary>How long one read of the registry may take.</summary>
+    /// <summary>How long one read of the registry may take, with the wait for a change to it that is under way.</summary>
     internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
@@ -149,22 +149,27 @@ internal sealed partial class TenantSupervisor(
                 }
             }
 
+            var read = false;
             try
             {
                 await ReconcileAsync(stoppingToken);
+                read = true;
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
                 LogRegistryUnreadable(ex);
-                await StopStaleAsync(stoppingToken);
+                StopStale();
             }
 
-            if (time.GetUtcNow() is var now && now - pruned >= PruneInterval)
+            // Not while the registry can't be read: the next try may be due just in time (NextRead).
+            if (read && time.GetUtcNow() is var now && now - pruned >= PruneInterval)
             {
                 pruned = now;
                 try
                 {
-                    await registry.PruneAuditAsync(stoppingToken);
+                    using var pruning = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    pruning.CancelAfter(ReadTimeout);
+                    await registry.PruneAuditAsync(pruning.Token);
                 }
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
@@ -205,38 +210,34 @@ internal sealed partial class TenantSupervisor(
     /// Once <see cref="Stale"/>, this node takes no requests for its tenants. One of them may have been disabled on another
     /// node, which ends its open live tails and its jobs too: so all are stopped, until the registry can be read again.
     /// </summary>
-    private async Task StopStaleAsync(CancellationToken cancellationToken)
+    /// <remarks>
+    /// Without <see cref="_deciding"/>: a change that hangs on the registry holds that, and others count on this in time. One
+    /// that gets through meanwhile and starts a tenant is looked at again the next time round.
+    /// </remarks>
+    private void StopStale()
     {
-        await _deciding.WaitAsync(cancellationToken);
-        try
+        if (!Stale || _slots.Values.Where(s => !s.Creating && (s.App is not null || s.CancelStart is not null)).ToList() is not { Count: > 0 } running)
         {
-            if (!Stale || _slots.Values.Where(s => !s.Creating && (s.App is not null || s.CancelStart is not null)).ToList() is not { Count: > 0 } running)
-            {
-                return;
-            }
-
-            LogStale(running.Count);
-            foreach (var slot in running)
-            {
-                slot.Wanted = false;
-                InBackground(() => StopAsync(slot, lifetime.ApplicationStopping));
-            }
+            return;
         }
-        finally
+
+        LogStale(running.Count);
+        foreach (var slot in running)
         {
-            _deciding.Release();
+            slot.Wanted = false;
+            InBackground(() => StopAsync(slot, lifetime.ApplicationStopping));
         }
     }
 
     /// <summary>Reads the registry, then starts what should run and stops what shouldn't, without waiting for either.</summary>
     internal async Task ReconcileAsync(CancellationToken cancellationToken)
     {
-        await _deciding.WaitAsync(cancellationToken);
+        // Waiting for a change under way is part of the read's time: it may hang on the registry too.
+        using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        reading.CancelAfter(ReadTimeout);
+        await _deciding.WaitAsync(reading.Token);
         try
         {
-            using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            reading.CancelAfter(ReadTimeout);
-
             // As of when it was asked: what another node changes while the answer is on its way isn't in it.
             var asked = time.GetTimestamp();
             var tenants = await registry.ListAsync(reading.Token);
@@ -603,7 +604,9 @@ internal sealed partial class TenantSupervisor(
                         return false;
                     }
 
+                    // It may have been served here for a moment, if this node read that it was active.
                     kept = true;
+                    Unroute(there);
                     slot.Tenant = there;
                 }
 

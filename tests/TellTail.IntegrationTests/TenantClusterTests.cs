@@ -158,6 +158,38 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
     }
 
     [Fact]
+    public async Task A_change_that_hangs_on_the_registry_doesnt_keep_a_node_from_stopping_its_tenants()
+    {
+        var settings = Settings();
+        settings["Metadata:ConnectionString"] = new NpgsqlConnectionStringBuilder(settings["Metadata:ConnectionString"]) { CommandTimeout = 600 }.ConnectionString;
+        var clock = new MovableClock();
+        await using var node = Node(settings, clock);
+        var root = await node.SuperAdminAsync();
+        await node.CreateTenantAsync(root, "acme");
+        await node.CreateTenantAsync(root, "globex");
+        await Served(node, "acme", HttpStatusCode.OK);
+        var stopping = node.Services.GetRequiredService<TenantSupervisor>().Route("acme").App!.Stopping;
+
+        // Someone holds the row of another tenant that this node disables.
+        await using var connection = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+        await connection.OpenAsync(Ct);
+        await using var transaction = await connection.BeginTransactionAsync(Ct);
+        await using var command = new NpgsqlCommand($"""UPDATE {Schema}."Tenants" SET "Name" = 'held' WHERE "Slug" = 'globex'""", connection, transaction);
+        await command.ExecuteNonQueryAsync(Ct);
+        var disabling = root.PostAsync("/api/tenants/globex/disable", null, Ct);
+        await Task.Delay(1500, Ct);
+        Assert.False(disabling.IsCompleted);
+        Assert.False(stopping.IsCancellationRequested);
+        clock.Advance(TenantSupervisor.StaleAfter);
+        await Tenancy.EventuallyAsync(() => Task.FromResult(stopping.IsCancellationRequested), "acme to be stopped");
+
+        await transaction.RollbackAsync(Ct);
+        (await disabling).EnsureSuccessStatusCode();
+        await Served(node, "globex", HttpStatusCode.NotFound);
+        await Served(node, "acme", HttpStatusCode.OK);
+    }
+
+    [Fact]
     public async Task A_start_that_waits_for_another_node_doesnt_hold_up_a_disable()
     {
         var settings = Settings();
@@ -295,8 +327,11 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         }
     }
 
-    [Fact]
-    public async Task An_adoption_whose_rename_was_done_but_never_answered_is_finished_by_running_it_again()
+    /// <param name="givenUp">Deleted in the console meanwhile: it had been paused for long before it moved anything.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_adoption_whose_rename_was_done_but_never_answered_is_finished_by_running_it_again(bool givenUp)
     {
         var (settings, source) = (Settings(), cluster.ClusterSettings());
         source["Cluster:Enabled"] = "false";
@@ -309,7 +344,8 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         NpgsqlConnection.ClearAllPools();
         string[] args = ["--metadata-database", metadata, "--events-database", events];
         var direct = new ClickHouseClientSettings(settings["Storage:ClickHouse:ConnectionString"]);
-        await using (var lossy = await RenamesUnansweredAsync(direct))
+        await using (var lossy = await RenamesUnansweredAsync(
+            direct, () => givenUp ? ExecuteAsync(settings, $"""DELETE FROM {Schema}."Tenants" """) : Task.CompletedTask))
         {
             var through = new Uri(lossy.Urls.Single());
             var (failed, why) = await RunAdoptAsync(
@@ -328,7 +364,7 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
     }
 
     /// <summary>Passes everything on to ClickHouse, but closes the connection instead of answering a rename that was done.</summary>
-    private static async Task<WebApplication> RenamesUnansweredAsync(ClickHouseClientSettings server)
+    private static async Task<WebApplication> RenamesUnansweredAsync(ClickHouseClientSettings server, Func<Task> renamed)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -351,6 +387,7 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
             if ((await sql.ReadToEndAsync(context.RequestAborted)).Contains("RENAME DATABASE", StringComparison.Ordinal))
             {
                 Assert.True(answer.IsSuccessStatusCode);
+                await renamed();
                 context.Abort();
                 return;
             }

@@ -299,9 +299,12 @@ public static class TenantCommand
                 }
                 else
                 {
+                    var kept = await KeptAsync(registry, tenant);
                     await error.WriteLineAsync(
                         $"Part of it is moved, or may be: to the folder {stores.DataPath} or the database {tenant.DatabaseName}. "
-                        + $"Solve the problem, then run the same command again after {Until(tenant).ToLocalTime():t}: it goes on from there.");
+                        + (kept
+                            ? $"Solve the problem, then run the same command again after {Until(tenant).ToLocalTime():t}: it goes on from there."
+                            : $"The adoption was given up in the console and there is another tenant {tenant.Slug} now, so running this again can't go on from there: give them back their names by hand, then adopt it under another name."));
                 }
 
                 return false;
@@ -361,6 +364,23 @@ public static class TenantCommand
         catch (Exception)
         {
             return Held.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// Makes sure that the registry says where what is moved went, also if the adoption was given up in the console meanwhile,
+    /// while it had moved nothing. False when another tenant has its name by now.
+    /// </summary>
+    private static async Task<bool> KeptAsync(TenantRegistry registry, Tenant tenant)
+    {
+        try
+        {
+            return await registry.KeepAsync(tenant, CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            // Not to be reached now; the entry is most likely there.
+            return true;
         }
     }
 
