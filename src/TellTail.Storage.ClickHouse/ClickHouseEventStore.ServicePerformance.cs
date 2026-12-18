@@ -193,8 +193,8 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
 
     // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to
     // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause), and so
-    // does a ranked read's sort. On a server whose aggregations don't measure their own size, the aggregation by name (or
-    // step), fed by the merge of the deduplication's spilled files, spills by its keys rather than after each block it
+    // does a ranked read's sort. On a server whose aggregations don't measure their own size, the aggregation by service
+    // or name, fed by the merge of the deduplication's spilled files, spills by its keys rather than after each block it
     // receives, in a ranked read (SpillAggregationsByKeys): ranking 250,000 operations with 2 KiB names at a 32 MiB limit
     // on 25.8 (4 cores) wrote 61 files rather than 322, and peaked at 304 rather than 402 to 412 MiB, in half the time.
     // The series and the histogram aggregate a few steps or buckets, which never reach its keys. A ranked read goes

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO.Parameters;
@@ -99,9 +100,26 @@ public sealed partial class ClickHouseEventStore
     /// the key count alone decided, and an aggregation of fewer, wider keys never became two-level, so never spilled: a
     /// few operations' or calls' quantile states over millions of requests, or a few thousand traces with long root
     /// names (council r1, #321). At twice the limit it spills by its keys until the query has grown to twice its limit,
-    /// then after each block, as before #321. Settable so tests compare.
+    /// then after each block, as before #321; no further than halfway from the limit to the most a query may use
+    /// (<see cref="QueryMemoryLimit"/>), which the aggregation of few, wide keys would otherwise reach first. Settable so
+    /// tests compare.
     /// </summary>
     internal long AggregationSpillGrowth { get; set; } = 2;
+
+    /// <summary>
+    /// The setting that caps a query's memory (<c>max_memory_usage</c>; 0, none, by default), read when the store opens
+    /// (<see cref="QueryMemoryLimit"/>).
+    /// </summary>
+    internal const string QueryMemorySetting = "max_memory_usage";
+
+    /// <summary>
+    /// The most memory one of this user's queries may use (<see cref="QueryMemorySetting"/> as its profile has it), found
+    /// when the store opens; 0 for none or unknown. Key batches end halfway from a query's limit to it
+    /// (<see cref="AggregationSpillGrowth"/>): on ClickHouse 25.8, an aggregation of 7,000 keys of 32 KiB at a 96 MiB limit
+    /// failed under a 180 MiB cap with the batches until twice the limit; ending them halfway (138 MiB), it spilled and
+    /// peaked at 157 MiB, as with the server's defaults (council r2). Settable so tests set it.
+    /// </summary>
+    internal long QueryMemoryLimit { get; set; }
 
     /// <summary>
     /// The settings that have an aggregation spill by its keys (<see cref="AggregationSpillKeys"/>): the key count, and
@@ -141,28 +159,37 @@ public sealed partial class ClickHouseEventStore
     internal bool SpillAggregationsByKeys { get; set; } = true;
 
     // On a server whose aggregations don't measure their own size, has them spill by their keys (SpillAggregationsByKeys)
-    // until the query has grown to AggregationSpillGrowth times its limit; none without a limit (0: the server's settings
-    // decide).
+    // until the query has grown to AggregationSpillGrowth times its limit, or halfway from it to QueryMemoryLimit if that
+    // is less (at least the limit); none without a limit (0: the server's settings decide).
     private void AddAggregationSpill(Dictionary<string, object> settings, long limit)
     {
         if (SpillAggregationsByKeys && limit > 0)
         {
             settings[AggregationKeysSetting] = AggregationSpillKeys;
             var growth = AggregationSpillGrowth;
-            settings[AggregationBytesSetting] = growth > 0 && limit > long.MaxValue / growth ? long.MaxValue : limit * growth;
+            var bytes = growth > 0 && limit > long.MaxValue / growth ? long.MaxValue : limit * growth;
+            if (QueryMemoryLimit > 0)
+            {
+                bytes = Math.Min(bytes, limit + Math.Max(0, QueryMemoryLimit - limit) / 2);
+            }
+
+            settings[AggregationBytesSetting] = bytes;
         }
     }
 
     /// <summary>
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
-    /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), from its settings (as
-    /// this user's profile has them). A server that won't show them, or doesn't answer within
-    /// <see cref="ServerSpillingTimeout"/>, gets the shapes that give the same results everywhere; a cancelled open is
-    /// cancelled. Called when the store opens; internal for tests.
+    /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), and the most memory a query
+    /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them). A server that won't
+    /// show them, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the shapes
+    /// that give the same results everywhere, with no cap known; a cancelled open is cancelled. Called when the store
+    /// opens; internal for tests.
     /// </summary>
     internal async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
     {
         var on = new HashSet<string>(StringComparer.Ordinal);
+        long memory = 0;
+        string? unread = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(ServerSpillingTimeout);
         try
@@ -172,26 +199,57 @@ public sealed partial class ClickHouseEventStore
             var parameters = new ClickHouseParameterCollection();
             parameters.AddParameter("limit_by", LimitByInOrderSetting);
             parameters.AddParameter("tracker", AggregationMemoryTrackerSetting);
+            parameters.AddParameter("memory", QueryMemorySetting);
             using var reader = await _client.ExecuteReaderAsync(
-                "SELECT name FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}) AND value IN ('1', 'true')",
+                "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String})",
                 parameters, null, deadline.Token);
             while (await reader.ReadAsync(deadline.Token))
             {
-                on.Add(reader.GetString(0));
+                var (name, value) = (reader.GetString(0), reader.GetString(1));
+                if (name == QueryMemorySetting)
+                {
+                    // In bytes (a UInt64); anything else, or more than a long holds, is as good as none.
+                    memory = long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
+                }
+                else if (value is "1" or "true")
+                {
+                    on.Add(name);
+                }
             }
         }
-        catch (Exception e) when (e is ClickHouseServerException or HttpRequestException or IOException or OperationCanceledException)
+        catch (Exception e)
         {
-            // Such as a server that requires a grant to read system tables, or a stalled answer (a store opening during
-            // ingest, for a migration's dual writes, mustn't wait on it): what runs everywhere. A body read the open's own
-            // cancellation cut short fails as I/O: it ends the open all the same.
+            // Such as a server that requires a grant to read system tables, a stalled answer (a store opening during
+            // ingest, for a migration's dual writes, mustn't wait on it) or a body that can't be decoded: what runs
+            // everywhere. A body read the open's own cancellation cut short fails as I/O: it ends the open all the same.
             cancellationToken.ThrowIfCancellationRequested();
             on.Clear();
+            memory = 0;
+            unread = deadline.IsCancellationRequested
+                ? string.Create(CultureInfo.InvariantCulture, $"no answer within {ServerSpillingTimeout.TotalSeconds:0.#} s")
+                : $"{e.GetType().Name}: {e.Message.Split('\n')[0].Trim()}";
         }
 
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
+        QueryMemoryLimit = memory;
+        ServerSpillingUnread = unread;
     }
+
+    /// <summary>
+    /// Why the server's settings couldn't be read when the store opened (then its queries take the shapes that run
+    /// everywhere: <see cref="ServerSpilling"/>), or null if they were; for the server's startup log.
+    /// </summary>
+    public string? ServerSpillingUnread { get; private set; }
+
+    /// <summary>
+    /// How the store's heavy queries spill on its server, as found when it opened: how trace search keeps first copies,
+    /// whether aggregations spill in key batches, and the query memory cap known. For the server's startup log.
+    /// </summary>
+    public string ServerSpilling => string.Create(CultureInfo.InvariantCulture,
+        $"trace search keeps first copies with {(LimitByInOrder ? "LIMIT 1 BY" : "a window")}; aggregations spill " +
+        $"{(SpillAggregationsByKeys ? "in key batches" : "by the server's settings")}; max_memory_usage " +
+        $"{(QueryMemoryLimit > 0 ? QueryMemoryLimit.ToString(CultureInfo.InvariantCulture) : "none")}");
 
     /// <summary>How long <see cref="ReadServerSpillingAsync"/> waits for the server's settings. Settable for tests.</summary>
     internal TimeSpan ServerSpillingTimeout { get; set; } = TimeSpan.FromSeconds(10);

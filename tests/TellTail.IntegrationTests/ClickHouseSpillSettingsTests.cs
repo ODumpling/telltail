@@ -166,6 +166,32 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal(bytes, Sent(server, "group_by_two_level_threshold_bytes"));
     }
 
+    [Theory]
+    // Halfway from the limit (96 MiB) to the user's max_memory_usage (180 MiB): at twice the limit, an aggregation of
+    // 7,000 keys of 32 KiB on ClickHouse 25.8 never spilled and failed at 180 MiB; at 138 MiB it spilled and peaked at
+    // 157 MiB, as with the server's defaults (council r2).
+    [InlineData(180L << 20, "144703488")]
+    // A cap under the limit: the limit.
+    [InlineData(64L << 20, "100663296")]
+    // A cap past three times the limit, or none: twice the limit.
+    [InlineData(10_000_000_000L, "201326592")]
+    [InlineData(0L, "201326592")]
+    public async Task Key_batches_end_halfway_from_the_limit_to_a_query_s_memory_cap(long cap, string bytes)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        (store.ServiceMapSpillBytes, store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.QueryMemoryLimit) = (96L << 20, 96L << 20, 96L << 20, cap);
+
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // The service map, trace search, trace (which aggregates nothing), services and operations.
+        Assert.Equal(["10000", "10000", null, "10000", "10000"], Sent(server, Keys));
+        Assert.Equal([bytes, bytes, null, bytes, bytes], Sent(server, KeyBytes));
+    }
+
     private const string OneGiB = "1073741824";
 
     private const string Keys = ClickHouseEventStore.AggregationKeysSetting;
@@ -228,27 +254,37 @@ public sealed class ClickHouseSpillSettingsTests
         Assert.Equal([OneGiB, OneGiB, OneGiB], Sent(server, KeyBytes));
     }
 
-    // RowBinaryWithNamesAndTypes: one String column, `name`, with these rows (each shorter than 128 bytes).
-    private static byte[] Names(params string[] names) =>
-        [1, 4, .. "name"u8, 6, .. "String"u8, .. names.SelectMany(n => (byte[])[(byte)Encoding.UTF8.GetByteCount(n), .. Encoding.UTF8.GetBytes(n)])];
+    // RowBinaryWithNamesAndTypes: two String columns, `name` and `value`, with these rows (each part shorter than 128 bytes).
+    private static byte[] SettingRows(params (string Name, string Value)[] rows) =>
+        [2, 4, .. "name"u8, 5, .. "value"u8, 6, .. "String"u8, 6, .. "String"u8,
+            .. rows.SelectMany(row => (string[])[row.Name, row.Value]).SelectMany(s => (byte[])[(byte)Encoding.UTF8.GetByteCount(s), .. Encoding.UTF8.GetBytes(s)])];
+
+    private const string Memory = ClickHouseEventStore.QueryMemorySetting;
 
     [Theory]
-    [InlineData(new string[0], false, true)]
-    [InlineData(new[] { ClickHouseEventStore.LimitByInOrderSetting }, true, true)]
-    [InlineData(new[] { ClickHouseEventStore.AggregationMemoryTrackerSetting }, false, false)]
-    [InlineData(new[] { ClickHouseEventStore.LimitByInOrderSetting, ClickHouseEventStore.AggregationMemoryTrackerSetting }, true, false)]
-    public async Task The_store_reads_how_its_queries_spill_from_the_settings_the_server_has_on(string[] on, bool limitByInOrder, bool byKeys)
+    [InlineData("0", "0", "0", false, true, 0L)]
+    [InlineData("1", "0", "0", true, true, 0L)]
+    [InlineData("0", "1", "10000000000", false, false, 10_000_000_000L)]
+    [InlineData("true", "true", "188743680", true, false, 188_743_680L)]
+    // More than a long holds, or not a number of bytes: as good as no cap.
+    [InlineData("1", "0", "18446744073709551615", true, true, 0L)]
+    [InlineData("1", "0", "10 GiB", true, true, 0L)]
+    public async Task The_store_reads_how_its_queries_spill_from_the_server_s_settings(
+        string limitBy, string tracker, string memory, bool limitByInOrder, bool byKeys, long cap)
     {
         await using var server = await FakeClickHouse.StartAsync(_ => null);
-        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal) ? (Names(on), null) : null;
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, limitBy), (ClickHouseEventStore.AggregationMemoryTrackerSetting, tracker), (Memory, memory)), null)
+            : null;
         using var store = server.Connect(new ManualTime());
-        store.LimitByInOrder = !limitByInOrder;
-        store.SpillAggregationsByKeys = !byKeys;
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit) = (!limitByInOrder, !byKeys, 1);
 
         await store.ReadServerSpillingAsync(Ct);
 
-        Assert.Equal((limitByInOrder, byKeys), (store.LimitByInOrder, store.SpillAggregationsByKeys));
-        Assert.Contains("value IN ('1', 'true')", Assert.Single(server.Sql), StringComparison.Ordinal);
+        Assert.Equal((limitByInOrder, byKeys, cap), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit));
+        Assert.Null(store.ServerSpillingUnread);
+        Assert.EndsWith($"max_memory_usage {(cap > 0 ? cap.ToString(System.Globalization.CultureInfo.InvariantCulture) : "none")}", store.ServerSpilling, StringComparison.Ordinal);
+        Assert.Contains("FROM system.settings", Assert.Single(server.Sql), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -259,12 +295,31 @@ public sealed class ClickHouseSpillSettingsTests
             ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(name, value) ON system.settings. (ACCESS_DENIED)"))
             : null;
         using var store = server.Connect(new ManualTime());
-        store.LimitByInOrder = true;
-        store.SpillAggregationsByKeys = false;
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit) = (true, false, 1);
 
         await store.ReadServerSpillingAsync(Ct);
 
-        Assert.Equal((false, true), (store.LimitByInOrder, store.SpillAggregationsByKeys));
+        Assert.Equal((false, true, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit));
+        Assert.Contains("ACCESS_DENIED", store.ServerSpillingUnread, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_server_whose_settings_cant_be_decoded_gets_the_shapes_that_run_everywhere()
+    {
+        // A proxy that marks a plain body gzip (council r2): the driver's decompression fails, which is no reason not to
+        // open.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (Memory, "188743680")), null)
+            : null;
+        server.Gzip = sql => sql.Contains("system.settings", StringComparison.Ordinal);
+        using var store = server.Connect(new ManualTime());
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit) = (true, false, 1);
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((false, true, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit));
+        Assert.StartsWith(nameof(InvalidDataException), store.ServerSpillingUnread, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -274,15 +329,15 @@ public sealed class ClickHouseSpillSettingsTests
         server.Stall = sql => sql.Contains("system.settings", StringComparison.Ordinal);
         using var store = server.Connect(new ManualTime());
         store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
-        store.LimitByInOrder = true;
-        store.SpillAggregationsByKeys = false;
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit) = (true, false, 1);
 
         // A store opening during ingest (the dual writes of a migration) doesn't wait on the connection for it.
         var timer = System.Diagnostics.Stopwatch.StartNew();
         await store.ReadServerSpillingAsync(Ct);
 
         Assert.InRange(timer.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(30));
-        Assert.Equal((false, true), (store.LimitByInOrder, store.SpillAggregationsByKeys));
+        Assert.Equal((false, true, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit));
+        Assert.Equal("no answer within 1 s", store.ServerSpillingUnread);
     }
 
     [Fact]
@@ -931,6 +986,9 @@ public sealed class ClickHouseSpillSettingsTests
         /// <summary>Whether to stall the answer to a query, given its SQL, after its headers and a byte of its body.</summary>
         public Func<string, bool>? Stall { get; set; }
 
+        /// <summary>Whether to mark the answer to a query, given its SQL, gzip-encoded, though it isn't.</summary>
+        public Func<string, bool>? Gzip { get; set; }
+
         public static Task<FakeClickHouse> StartAsync(Func<string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null) =>
             StartAsync((sortRatio, _, _) => reject(sortRatio), hold);
 
@@ -1007,6 +1065,11 @@ public sealed class ClickHouseSpillSettingsTests
                 }
 
                 context.Response.ContentType = "application/octet-stream";
+                if (server.Gzip?.Invoke(sql) == true)
+                {
+                    context.Response.Headers.ContentEncoding = "gzip";
+                }
+
                 await context.Response.Body.WriteAsync(answer?.Rows ?? NoRows, context.RequestAborted);
             });
             await app.StartAsync(Ct);

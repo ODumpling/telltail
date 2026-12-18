@@ -875,10 +875,15 @@ public abstract partial class StorageConformanceTests<TBackend>
                         Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
                     }
 
+                    // Every search logged (council r2: none would pass Assert.All), with the batches' settings or without.
                     var run = await ClickHouseQueryLog.SpillsAsync(data, since, sortSpillBytes, expected: searches.Length, Ct);
                     ClickHouseQueryLog.Note(
                         $"{ClickHouseQueryLog.Backend(data)} trace search, sort spilling, aggregations {(batches ? "in key batches" : "by the server's defaults")}",
                         string.Join("; ", run));
+                    Assert.Equal(searches.Length, run.Count);
+                    Assert.All(run, spill => Assert.Equal(
+                        batches ? ((long)ClickHouseEventStore.AggregationSpillKeys, 2 * sortSpillBytes) : (0L, 0L),
+                        (spill.AggregationKeys, spill.AggregationKeyBytes)));
                     if (batches && byKeys)
                     {
                         Assert.All(run, spill => Assert.True(spill.AggregationParts > 0, spill.ToString()));
