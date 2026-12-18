@@ -1103,6 +1103,83 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal("[[3]]", (await QueryAsync(client, new { query.query, query.from, query.to, rollups = false })).GetProperty("rows").GetRawText());
     }
 
+    // A rollup that covers much less of the range than another (kept for less, or stuck days behind) still answers while it
+    // holds events retention has deleted that the other, made after, never counted; not once it holds no more.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_query_reads_the_rollup_covering_less_that_holds_deleted_events(bool keptForLess)
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var age in new[] { 25, 20, 15, 0.5 })
+        {
+            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddDays(-age), service = "a", message = "m" } }, Ct)).EnsureSuccessStatusCode();
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        }
+
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        await CreateAsync(client, new { name = "first", query = "select count(*)", interval = "1h", retainDays = keptForLess ? 30 : (int?)null });
+        Assert.Null((await runner.RunAsync(keptForLess ? now : now.AddDays(-3), Ct)).Error);
+        var first = Assert.Single(await store.ListRollupsAsync(Ct)).Key;
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 7 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct)).Error);
+
+        // Stuck: it can't be built on.
+        store.Failing = write => !keptForLess && write.Key == first;
+        await CreateAsync(client, new { name = "second", query = "select count(*)", interval = "1h" });
+        await runner.RunAsync(now, Ct);
+        Assert.Equal(2, (await store.ListRollupsAsync(Ct)).Count);
+
+        var query = new { query = "select count(*)", from = now.AddDays(keptForLess ? -60 : -30), to = now };
+        var result = await QueryAsync(client, query);
+        Assert.Equal("first", result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal("[[4]]", result.GetProperty("rows").GetRawText());
+
+        // A range with nothing deleted: the one covering it, the other counted over its buckets alone.
+        store.Read.Clear();
+        result = await QueryAsync(client, new { query = "select count(*)", from = now.AddDays(-6), to = now });
+        Assert.Equal("[[1]]", result.GetProperty("rows").GetRawText());
+        if (!keptForLess)
+        {
+            Assert.Equal("second", result.GetProperty("rollup").GetProperty("name").GetString());
+            Assert.Equal((null, null), Assert.Single(store.Read, r => r.Key == first).EventRanges);
+        }
+
+        // Within the last day: none is counted.
+        store.Read.Clear();
+        await QueryAsync(client, new { query = "select count(*)", from = now.AddHours(-20), to = now });
+        Assert.Single(store.Read);
+    }
+
+    // A rollup whose events can't be counted (its read fails, or goes past a limit) is left out of the choice: the others
+    // still answer.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_rollup_that_cant_be_counted_leaves_the_others_to_answer(bool limit)
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-5), now.AddHours(-1));
+        await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
+        await CreateAsync(client, new { name = "minutes", query = "select count(*)", interval = "5m" });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
+        var query = new { query = "select count(*)", from = now.AddDays(-4), to = now };
+        var chosen = (await QueryAsync(client, query)).GetProperty("rollup").GetProperty("name").GetString()!;
+
+        using var scope = server.Services.CreateScope();
+        store.ReadsThrowFor = (await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.SingleAsync(r => r.Name == chosen, Ct)).DataKey;
+        store.ReadsThrow = limit ? new QueryTooLargeException("Too much archived data.") : new InvalidOperationException("Rollup moved.");
+        var result = await QueryAsync(client, query);
+        Assert.Equal(chosen == "hourly" ? "minutes" : "hourly", result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal((await QueryAsync(client, new { query.query, query.from, query.to, rollups = false })).GetProperty("rows").GetRawText(), result.GetProperty("rows").GetRawText());
+    }
+
     // A rollup kept for less than it builds behind starts where it builds to, with nothing to build; one whose leader was
     // away past its retention skips the buckets that expired meanwhile instead of building them only to delete them.
     [Fact]
@@ -1276,6 +1353,11 @@ public sealed class RollupTests : IAsyncDisposable
 
         public Exception? ReadsThrow { get; set; }
 
+        /// <summary>The rollups <see cref="ReadsThrow"/> is for; null for all.</summary>
+        public Guid? ReadsThrowFor { get; set; }
+
+        public System.Collections.Concurrent.ConcurrentQueue<RollupAggregation> Read { get; } = [];
+
         public Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default) => inner.ListRollupsAsync(cancellationToken);
 
         public Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default) => inner.FirstEventAsync(after, cancellationToken);
@@ -1307,8 +1389,13 @@ public sealed class RollupTests : IAsyncDisposable
 
         public Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default) => inner.ExpireRollupAsync(key, before, cancellationToken);
 
-        public Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default) =>
-            ReadsThrow is { } error ? throw error : inner.AggregateRollupAsync(aggregation, cancellationToken);
+        public Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
+        {
+            Read.Enqueue(aggregation);
+            return ReadsThrow is { } error && (ReadsThrowFor is null || ReadsThrowFor == aggregation.Key)
+                ? throw error
+                : inner.AggregateRollupAsync(aggregation, cancellationToken);
+        }
     }
 
     /// <summary>Runs an action while a save is under way (once armed).</summary>

@@ -57,10 +57,15 @@ up to floating-point rounding in sums and averages of fractional numbers (which 
 Of several rollups that match, the one that counted the most events of the query's `where` over the range answers: an
 older one may still count events [retention has deleted](#retention) since, a newer one may count
 [late events](#how-rollups-are-built) left out of an older. Of those that counted as many, the one covering the most of
-the range answers, then the one with the longer interval. To choose, the query first counts the events in each (up to
-5; a `count(*)` over its buckets, and over the events of a part of a day at either end it doesn't cover), unless the
-range is within the last day. A rollup that leaves more than two days of what another covers to the events isn't
-compared: one just made that is still building, one failing for days, or one whose older buckets expired.
+the range answers, then the one with the longer interval.
+
+To choose, the query first counts the events in each, up to the 5 covering the most (a `count(*)` over its buckets, and
+over the events of a part of a day at either end it doesn't cover), unless the range is within the last day. One that
+leaves more than two days of what another covers to the events (kept for less, still building, or failing for days) is
+first counted over its own buckets alone, and over everything only if it holds more there than the others do. One that
+can't be counted (its read fails or is past a limit) is left out. So several rollups matching the same queries each cost
+a read of their rows: delete those you no longer need, such as a fine-grained one grouped by a key with many values beside
+the one that replaced it.
 
 A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries)
 (`{ id, name, from, to }`, the buckets' range), and **From rollup _name_** above the results (on a dashboard panel, an
