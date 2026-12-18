@@ -103,6 +103,10 @@ public sealed partial class RollupPlanner(
     // Retention is in whole days, so events of the last day are all there still.
     private static readonly TimeSpan Recent = TimeSpan.FromDays(1);
 
+    // How many times the events of the best another must hold, over what it has, to be counted over all it leaves to the
+    // events: not for a late event or two.
+    private const double Fuller = 1.01;
+
     private static readonly AggregateQuery CountQuery = TqlParser.ParseAggregate("select count(*)");
 
     /// <summary>The query's result from a rollup, or null when none can answer it (read the events instead).</summary>
@@ -195,29 +199,38 @@ public sealed partial class RollupPlanner(
         }
 
         // One that leaves more to the events (kept for less, still building, failing for days) is counted only over what it
-        // has, so reading none of them; counting the best there reads events only where answering from it would. Only if it
-        // has more there (events deleted since) are both counted over it all.
+        // has, reading next to none of them; counting the best there reads events only where answering from it would. Only
+        // if it has more there (events deleted since) are both counted over it all.
         foreach (var candidate in whole[false].Where(c => c != best))
         {
             var there = End(candidate.To, [candidate, best]);
-            if (await CountAsync(candidate, candidate.From, there) is { } own && await CountAsync(best, candidate.From, there) is { } others && own > others)
+            if (await CountAsync(candidate, candidate.From, there) is not { } own)
             {
-                var end = End(to, [candidate, best]);
-                if (await CountAsync(candidate, from, end) is { } all && await CountAsync(best, from, end) is { } most && all > most)
-                {
-                    best = candidate;
-                }
+                continue;
+            }
+
+            var others = await CountAsync(best, candidate.From, there);
+            if (others is { } o && own <= o * Fuller)
+            {
+                continue;
+            }
+
+            // The best so far can't be counted: this one answers, if it can be.
+            var end = End(to, [candidate, best]);
+            if (await CountAsync(candidate, from, end) is { } all && (others is null || await CountAsync(best, from, end) is not { } most || all > most))
+            {
+                best = candidate;
             }
         }
 
         return best;
 
         // Where rollups all reach into the last day, counting stops where each does: from there on, the events are all
-        // there for any.
+        // there for any. Not if that leaves part of a longer interval's bucket from before then to the events.
         DateTimeOffset End(DateTimeOffset until, List<Candidate> all)
         {
             var reached = all.Min(c => c.To);
-            return reached >= recent && reached < until ? reached : until;
+            return reached < until && all.All(c => c.To <= reached ? c.To >= recent : AlignDown(reached, c.Interval) >= recent) ? reached : until;
         }
 
         // The events a rollup answers with from start to end; null when it can't be read (it then isn't chosen for them).
@@ -225,14 +238,24 @@ public sealed partial class RollupPlanner(
         {
             choosing(candidate.Entry.Definition.Name);
             var over = count with { From = start, To = end };
+            if (RollupMatcher.Match(over.Query, candidate.Match.Shape) is not { } match)
+            {
+                return null;
+            }
+
             var rowsFrom = start is { } s ? AlignUp(candidate.From > s ? candidate.From.Value : s, candidate.Interval) : (DateTimeOffset?)null;
             var rowsTo = AlignDown(end < candidate.To ? end : candidate.To, candidate.Interval);
             try
             {
-                var counted = rowsFrom >= rowsTo || RollupMatcher.Match(over.Query, candidate.Match.Shape) is not { } match
+                var counted = rowsFrom >= rowsTo
                     ? await events.AggregateAsync(over, cancellationToken)
                     : await store.AggregateRollupAsync(Read(over, new Candidate(candidate.Entry, match, rowsFrom, rowsTo)), cancellationToken);
                 return Convert.ToDouble(counted.Rows[0][0], CultureInfo.InvariantCulture);
+            }
+            catch (QueryTooLargeException)
+            {
+                // As it would be each time: not worth a warning.
+                return null;
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not (OperationCanceledException or QueryTimeoutException))
             {

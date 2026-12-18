@@ -230,7 +230,8 @@ public static class ClickHouseSchema
             SETTINGS allow_nullable_key = 1
             """);
 
-        // Each rollup's build, watermark (every bucket before it is in rollup_rows) and row layout; the latest version wins (each change a higher one than the last, whatever the clock).
+        // Each rollup's build, watermark (every bucket before it is in rollup_rows) and row layout; the latest version
+        // wins (each change a higher one than the last, whatever the clock).
         yield return (10,
             """
             CREATE TABLE IF NOT EXISTS rollup_state (

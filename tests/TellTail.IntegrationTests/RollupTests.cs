@@ -1147,6 +1147,11 @@ public sealed class RollupTests : IAsyncDisposable
             Assert.Equal("second", result.GetProperty("rollup").GetProperty("name").GetString());
             Assert.Equal((null, null), Assert.Single(store.Read, r => r.Key == first).EventRanges);
         }
+        else
+        {
+            // Both cover it: as many events in each, so the oldest.
+            Assert.Equal("first", result.GetProperty("rollup").GetProperty("name").GetString());
+        }
 
         // Within the last day: none is counted.
         store.Read.Clear();
@@ -1155,11 +1160,13 @@ public sealed class RollupTests : IAsyncDisposable
     }
 
     // A rollup whose events can't be counted (its read fails, or goes past a limit) is left out of the choice: the others
-    // still answer.
+    // still answer, also one covering less (kept for a day).
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_rollup_that_cant_be_counted_leaves_the_others_to_answer(bool limit)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task A_rollup_that_cant_be_counted_leaves_the_others_to_answer(bool limit, bool keptForLess)
     {
         var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
         var client = server.CreateAuthenticatedClient();
@@ -1167,7 +1174,7 @@ public sealed class RollupTests : IAsyncDisposable
         var now = DateTimeOffset.UtcNow;
         await IngestAsync(client, now.AddDays(-5), now.AddHours(-1));
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
-        await CreateAsync(client, new { name = "minutes", query = "select count(*)", interval = "5m" });
+        await CreateAsync(client, new { name = "minutes", query = "select count(*)", interval = "5m", retainDays = keptForLess ? 1 : (int?)null });
         Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
         var query = new { query = "select count(*)", from = now.AddDays(-4), to = now };
         var chosen = (await QueryAsync(client, query)).GetProperty("rollup").GetProperty("name").GetString()!;
@@ -1178,6 +1185,80 @@ public sealed class RollupTests : IAsyncDisposable
         var result = await QueryAsync(client, query);
         Assert.Equal(chosen == "hourly" ? "minutes" : "hourly", result.GetProperty("rollup").GetProperty("name").GetString());
         Assert.Equal((await QueryAsync(client, new { query.query, query.from, query.to, rollups = false })).GetProperty("rows").GetRawText(), result.GetProperty("rows").GetRawText());
+    }
+
+    // A daily rollup, and an hourly one behind it made once retention had deleted some of the day's events: the daily one's
+    // last bucket is counted, though the hourly one ends inside it, within the last day.
+    [Fact]
+    public async Task A_query_counts_whole_buckets_reaching_past_where_another_rollup_ends()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var day = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-10), TimeSpan.FromDays(1));
+        var events = Enumerable.Range(0, 9).Select(i => new { timestamp = day.AddHours(i < 3 ? 3 : 7).AddMinutes(i), service = i < 3 ? "a" : "b", message = "m" });
+        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        foreach (var (name, interval) in new[] { ("daily", "1d"), ("hourly", "1h") })
+        {
+            await CreateAsync(client, new { name, query = "select count(*)", interval });
+        }
+
+        Dictionary<string, Guid> keys;
+        using (var scope = server.Services.CreateScope())
+        {
+            keys = await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.ToDictionaryAsync(r => r.Name, r => r.DataKey, Ct);
+        }
+
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        async Task BuildAsync(string name, TimeSpan interval, DateTimeOffset to)
+        {
+            var shape = RollupShape.Parse("select count(*)", interval);
+            await store.StartRollupAsync(keys[name], shape.Signature, day, cancellationToken: Ct);
+            await store.WriteRollupAsync(new RollupWrite(keys[name], shape, day, to, Advance: true), Ct);
+        }
+
+        async Task DeleteAsync(object retention)
+        {
+            (await client.PutAsJsonAsync("/api/retention", retention, Ct)).EnsureSuccessStatusCode();
+            Assert.Null((await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct)).Error);
+        }
+
+        await BuildAsync("daily", TimeSpan.FromDays(1), day.AddDays(1));
+        await DeleteAsync(new { eventRules = new[] { new { filter = "@Service = 'a'", days = 2 } } });
+        await BuildAsync("hourly", TimeSpan.FromHours(1), day.AddHours(8));
+        await DeleteAsync(new { eventsDays = 2 });
+        server.Services.GetRequiredService<RollupCatalog>().ProgressChanged();
+
+        // The next morning, before the hour the hourly one ends in comes round.
+        var now = day.AddDays(1).AddHours(7.8);
+        var result = await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(
+            new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), From = day, To = now, Now = now }, Ct);
+        Assert.Equal("daily", result?.Rollup?.Name);
+        Assert.Equal(9d, Convert.ToDouble(Assert.Single(result!.Rows)[0], CultureInfo.InvariantCulture));
+    }
+
+    // One event more in a rollup kept for a few days (a late one the other hasn't built in) doesn't make a long range read
+    // the events for all the rest.
+    [Fact]
+    public async Task A_query_doesnt_read_a_rollup_covering_much_less_for_a_late_event()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-30), now.AddHours(-1));
+        await CreateAsync(client, new { name = "daily", query = "select count(*)", interval = "1d" });
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddDays(-3), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h", retainDays = 7 });
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+
+        store.Read.Clear();
+        var result = await QueryAsync(client, new { query = "select count(*)", from = now.AddDays(-31), to = now });
+        Assert.Equal("daily", result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.All(store.Read, r => Assert.True(r.EventRanges.Before is not { } before || before.To - before.From <= TimeSpan.FromDays(1)));
     }
 
     // A rollup kept for less than it builds behind starts where it builds to, with nothing to build; one whose leader was

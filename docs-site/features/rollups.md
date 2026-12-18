@@ -62,10 +62,12 @@ the range answers, then the one with the longer interval.
 To choose, the query first counts the events in each, up to the 5 covering the most (a `count(*)` over its buckets, and
 over the events of a part of a day at either end it doesn't cover), unless the range is within the last day. One that
 leaves more than two days of what another covers to the events (kept for less, still building, or failing for days) is
-first counted over its own buckets alone, and over everything only if it holds more there than the others do. One that
-can't be counted (its read fails or is past a limit) is left out. So several rollups matching the same queries each cost
-a read of their rows: delete those you no longer need, such as a fine-grained one grouped by a key with many values beside
-the one that replaced it.
+first counted over its own buckets alone, and over everything only if it holds over 1% more there than the others do.
+One that can't be counted (its read fails or is past a limit) is left out.
+
+This costs a read or two of each matching rollup's rows, so delete rollups you no longer need. A rollup kept for less
+that still holds events retention has deleted answers longer ranges too, the events answering for the rest: as slow as
+without rollups there, until those buckets expire.
 
 A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries)
 (`{ id, name, from, to }`, the buckets' range), and **From rollup _name_** above the results (on a dashboard panel, an
