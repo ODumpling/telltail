@@ -136,6 +136,21 @@ public static class TenantCommand
             return false;
         }
 
+        // One run at a time with this data folder. The system frees the file when the process ends, however it does: unlike the
+        // time below, which also covers runs on other machines, it holds for one that was suspended.
+        FileStream only;
+        try
+        {
+            only = new FileStream(Path.Combine(storage.Root, "adopt.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException e)
+        {
+            await error.WriteLineAsync($"Another tenants adopt is running on this server. {e.Message}");
+            return false;
+        }
+
+        await using var held = only;
+
         // One that was cut off (a crash) is taken up where it stopped. Its entry stays until it is certain that nothing was moved:
         // without it nobody would find the data.
         var tenant = await registry.FindAsync(command.Name, cancellationToken);
@@ -249,19 +264,19 @@ public static class TenantCommand
         }
         catch (Exception e)
         {
-            var held = await HeldAsync(registry, tenant);
-            if (held == Held.ByAnother)
+            var whose = await HeldAsync(registry, tenant);
+            if (whose == Held.ByAnother)
             {
                 // This one took so long that another run went on with it: what was moved is that one's now.
                 await error.WriteLineAsync($"Another run of this command went on with the adoption of {tenant.Slug}. This one leaves everything to it.");
                 return false;
             }
 
-            if (held != Held.Done)
+            if (whose != Held.Done)
             {
                 await error.WriteLineAsync($"Not adopted: {e.GetBaseException().Message}");
-                var undone = held == Held.ByThis;
-                while (held == Held.ByThis && undo.TryPop(out var step))
+                var undone = whose == Held.ByThis;
+                while (whose == Held.ByThis && undo.TryPop(out var step))
                 {
                     try
                     {

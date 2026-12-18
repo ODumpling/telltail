@@ -124,7 +124,7 @@ public static class Cluster
     /// and also creates the first Data Protection key there: otherwise two nodes could each create one and reject
     /// each other's cookies until their key rings refresh.
     /// </summary>
-    public static WebApplication InitializeMetadata(this WebApplication app)
+    public static WebApplication InitializeMetadata(this WebApplication app, CancellationToken cancellationToken = default)
     {
         if (app.Services.GetService<ClusterOptions>() is null)
         {
@@ -132,10 +132,10 @@ public static class Cluster
         }
 
         var metadata = app.Configuration.GetSection(MetadataOptions.SectionName).Get<MetadataOptions>()!;
-        using var connection = new NpgsqlConnection(PostgresLeaderElection.Dedicated(metadata.ConnectionString!));
+        NpgsqlConnection turn;
         try
         {
-            connection.Open();
+            turn = TakeTurn();
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidCatalogName)
         {
@@ -151,18 +151,20 @@ public static class Cluster
                 }
             }
 
-            connection.Open();
-        }
-
-        using (var command = StartupLock(connection))
-        {
-            command.ExecuteNonQuery();
+            turn = TakeTurn();
         }
 
         // Closing the (unpooled) connection releases the lock.
-        app.MigrateMetadataStorage();
-        app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("TellTail.Cluster.Startup").Protect([0]);
+        using (turn)
+        {
+            app.MigrateMetadataStorage();
+            app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("TellTail.Cluster.Startup").Protect([0]);
+        }
+
         return app;
+
+        // Another node may hold it for long, or hang with it: a start that is cancelled doesn't wait for that.
+        NpgsqlConnection TakeTurn() => TakeStartupTurnAsync(metadata.ConnectionString!, cancellationToken).GetAwaiter().GetResult();
     }
 
     /// <summary>Waits for the lock nodes starting together take turns with; disposing the (unpooled) connection passes it on.</summary>

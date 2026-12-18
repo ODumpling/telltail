@@ -42,9 +42,9 @@ public static class TellTailApp
     }
 
     /// <summary>Brings the metadata store up to date, then builds the request pipeline.</summary>
-    public static WebApplication UseTellTail(this WebApplication app)
+    public static WebApplication UseTellTail(this WebApplication app, CancellationToken cancellationToken = default)
     {
-        app.InitializeMetadata();
+        app.InitializeMetadata(cancellationToken);
         app.SecureKeyStorage();
 
         app.UseHttpsRequirement();

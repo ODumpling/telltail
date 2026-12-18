@@ -257,6 +257,14 @@ public sealed class TenantCommandTests : IDisposable
         Assert.Null(await registry.SetStateAsync(begun.Id, [TenantState.Adopting], TenantState.Adopting, Ct, since: begun.StateChangedAt));
         await registry.RemoveAsync(begun.Id, Ct);
 
+        // On one server a run waits for as long as another one is there, however slow: it may still be putting things back.
+        await using (new FileStream(Path.Combine(Data, "tenants", "adopt.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            var (locked, why) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+            Assert.True(locked == 1 && why.Contains("Another tenants adopt is running", StringComparison.Ordinal), why);
+            Assert.Null(await registry.FindAsync("acme", Ct));
+        }
+
         // One that took so long that the other went on with it (here, just before its last step) undoes nothing under it.
         await RegistryAsync("CREATE TRIGGER taken AFTER INSERT ON AuditEntries BEGIN UPDATE Tenants SET StateChangedAt = StateChangedAt + 1; END");
         var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);

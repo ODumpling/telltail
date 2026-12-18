@@ -291,6 +291,7 @@ describe('Super-admins’ console: tenants', () => {
     renderApp('/tenants')
 
     await user.click(await screen.findByRole('button', { name: 'Delete Acme' }))
+    expect(screen.getByText('Tenants:Settings:acme')).toBeInTheDocument()
     const field = screen.getByLabelText('Type acme to confirm')
     await user.type(field, 'acm{Enter}')
     expect(field).toHaveAccessibleDescription('Type acme to confirm.')

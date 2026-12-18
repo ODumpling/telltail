@@ -89,7 +89,7 @@ internal sealed class TenantApps(TenantOptions options, TenantStorage storage, T
                 builder.AddTellTail();
                 ConfigureServices?.Invoke(builder.Services, tenant.Slug);
             },
-            app => app.UseTellTail(),
+            app => app.UseTellTail(cancellationToken),
             tenant.Errors.Add,
             cancellationToken);
         return (app, tenant.Errors);

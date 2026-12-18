@@ -289,6 +289,10 @@ function DeleteForm({ tenant, errors, pending, onSubmit, onCancel }: FormProps &
         This deletes <strong>{tenant.name}</strong> with its events, users, API keys, dashboards and alerts. It can’t be
         undone.
       </p>
+      <p className="text-sm text-muted-foreground">
+        Settings for it in the server’s configuration (<code>Tenants:Settings:{tenant.slug}</code>) stay: a new tenant of
+        this name would get them, its single sign-on included.
+      </p>
       <TextField
         label={`Type ${tenant.slug} to confirm`}
         value={typed}

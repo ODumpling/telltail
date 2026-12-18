@@ -219,6 +219,25 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, (await root.GetAsync("/api/tenants", Ct)).StatusCode);
     }
 
+    [Fact]
+    public async Task A_sign_in_or_token_that_was_under_way_when_the_password_changed_doesnt_outlive_it()
+    {
+        await _server.SuperAdminAsync();
+        var registry = _server.Services.GetRequiredService<TenantRegistry>();
+        var ann = (await registry.AddSuperAdminAsync("ann", NewPassword, Ct))!;
+
+        // Its password was checked, then changed, and only then the session made; likewise a token made in a session.
+        var (result, checkedAnn) = await registry.CheckPasswordAsync("ann", NewPassword, Ct);
+        Assert.Equal(SuperAdminSignIn.Succeeded, result);
+        var session = (await registry.FindTokenAsync((await registry.CreateSessionAsync(checkedAnn!, Ct))!, SuperAdminTokenKind.Session, Ct))!;
+        Assert.NotNull(await registry.CreateTokenAsync(ann.Id, session.Id, "before", TimeSpan.FromDays(1), Ct));
+        Assert.NotNull(await registry.SetPasswordAsync(ann.Id, NewPassword + "!", Ct));
+        Assert.Null(await registry.CreateSessionAsync(checkedAnn!, Ct));
+        Assert.Null(await registry.CreateTokenAsync(ann.Id, session.Id, "after", TimeSpan.FromDays(1), Ct));
+        Assert.Empty(await registry.ListTokensAsync(ann.Id, Ct));
+        Assert.NotNull(await registry.CreateSessionAsync((await registry.CheckPasswordAsync("ann", NewPassword + "!", Ct)).Admin!, Ct));
+    }
+
     /// <summary>As AuditTests does for the server's own endpoints: a new one that changes something needs a recipe here.</summary>
     [Fact]
     public async Task Every_change_is_recorded_without_secrets()

@@ -127,17 +127,56 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         await using var node = Node(settings, clock);
         await node.CreateTenantAsync(await node.SuperAdminAsync(), "acme");
         await Served(node, "acme", HttpStatusCode.OK);
+        await using var tail = node.Tail($"acme.{Tenancy.Domain}", ("Cookie", await node.CookieAsync($"acme.{Tenancy.Domain}")));
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tail.Closed += _ =>
+        {
+            closed.TrySetResult();
+            return Task.CompletedTask;
+        };
+        await tail.StartAsync(Ct);
 
         await ExecuteAsync(settings, $"ALTER SCHEMA {PostgresTenantRegistryDbContext.Schema} RENAME TO elsewhere");
         await Task.Delay(1500, Ct); // a read that had begun
         Assert.Equal(HttpStatusCode.OK, (await node.Tenant("acme").GetAsync("/api/version", Ct)).StatusCode);
+        Assert.False(closed.Task.IsCompleted);
         clock.Advance(TenantSupervisor.StaleAfter);
 
         // Another node may have disabled it by now. The default tenant isn't in the registry.
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await node.Tenant("acme").GetAsync("/api/version", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await node.CreateClient().GetAsync("/api/version", Ct)).StatusCode);
 
+        // Nor does what had begun go on: it is stopped, with its tails and jobs.
+        await closed.Task.WaitAsync(Timeout, Ct);
+
         await ExecuteAsync(settings, $"ALTER SCHEMA elsewhere RENAME TO {PostgresTenantRegistryDbContext.Schema}");
+        await Served(node, "acme", HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task A_start_that_waits_for_another_node_doesnt_hold_up_a_disable()
+    {
+        var settings = Settings();
+        await using var node = Node(settings);
+        var root = await node.SuperAdminAsync();
+        await node.CreateTenantAsync(root, "acme");
+        var tenant = (await node.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!;
+        Assert.Equal(HttpStatusCode.OK, (await root.PostAsync("/api/tenants/acme/disable", null, Ct)).StatusCode);
+
+        // A node that hangs while it starts the tenant has the lock they take turns with.
+        var database = new NpgsqlConnectionStringBuilder(settings["Metadata:ConnectionString"]) { Database = tenant.DatabaseName }.ConnectionString;
+        await using (await Cluster.TakeStartupTurnAsync(database, Ct))
+        {
+            var enabling = root.PostAsync("/api/tenants/acme/enable", null, Ct);
+            await Tenancy.EventuallyAsync(
+                async () => (await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString() == "starting", "acme to be starting");
+            await Task.Delay(1000, Ct);
+            Assert.False(enabling.IsCompleted);
+            Assert.Equal(HttpStatusCode.OK, (await root.PostAsync("/api/tenants/acme/disable", null, Ct).WaitAsync(Timeout, Ct)).StatusCode);
+            await enabling.WaitAsync(Timeout, Ct);
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await root.PostAsync("/api/tenants/acme/enable", null, Ct)).StatusCode);
         await Served(node, "acme", HttpStatusCode.OK);
     }
 

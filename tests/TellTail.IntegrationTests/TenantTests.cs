@@ -292,6 +292,52 @@ public sealed class TenantTests : IDisposable
     }
 
     [Fact]
+    public async Task A_creation_whose_last_step_was_done_but_not_answered_isnt_undone()
+    {
+        await using var server = Server();
+        var root = await server.SuperAdminAsync();
+
+        // Fails, but keeps what the statement did: the tenant is active, and other nodes may serve it already.
+        await using (var registry = new SqliteConnection($"Data Source={Path.Combine(_data, TenantStorage.FolderName, "registry.db")};Pooling=False"))
+        {
+            await registry.OpenAsync(Ct);
+            await using var command = registry.CreateCommand();
+            command.CommandText = "CREATE TRIGGER unanswered AFTER UPDATE OF State ON Tenants WHEN NEW.State = 'Active' BEGIN SELECT RAISE(FAIL, 'connection lost'); END";
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        await server.CreateTenantAsync(root, "acme");
+        Assert.Equal(HttpStatusCode.OK, await Status(await server.SignInAsync("acme"), "/api/users"));
+        Assert.Equal("active", (await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("state").GetString());
+        Assert.Single(TenantFolders());
+    }
+
+    [Fact]
+    public async Task What_was_decided_about_a_tenant_doesnt_hold_for_one_that_changed_since()
+    {
+        await using var server = Server();
+        var root = await server.SuperAdminAsync();
+        await server.CreateTenantAsync(root, "acme");
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var supervisor = server.Services.GetRequiredService<TenantSupervisor>();
+        (await root.PostAsync("/api/tenants/acme/disable", null, Ct)).EnsureSuccessStatusCode();
+        var seen = (await registry.FindAsync("acme", Ct))!;
+
+        // Enabled and disabled again while a delete looked at it: other nodes may be stopping it just now.
+        (await root.PostAsync("/api/tenants/acme/enable", null, Ct)).EnsureSuccessStatusCode();
+        (await root.PostAsync("/api/tenants/acme/disable", null, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal((int)HttpStatusCode.Conflict, (await supervisor.DeleteAsync(seen, Ct))!.StatusCode);
+        Assert.Single(TenantFolders());
+
+        // Replaced by another of its name: not whom the Admin was meant for.
+        Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
+        var acme = await server.CreateTenantAsync(root, "acme");
+        var (refusal, _) = await supervisor.AddAdminAsync(seen, "mallory", TellTailFactory.AdminPassword, AuditActor.System("test"), Ct);
+        Assert.Equal((int)HttpStatusCode.Conflict, refusal!.StatusCode);
+        Assert.DoesNotContain("mallory", await acme.GetStringAsync("/api/users", Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Turning_tenants_on_leaves_an_existing_install_as_it_was_and_off_again_too()
     {
         string key;

@@ -308,14 +308,36 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
     // Sessions and tokens
 
-    /// <summary>A new browser session for <paramref name="admin"/>; returns what its cookie holds.</summary>
-    public async Task<string> CreateSessionAsync(SuperAdmin admin, CancellationToken cancellationToken)
+    /// <summary>
+    /// Adds a session or token while it holds the super-admin's row, if <paramref name="allowed"/> then. A new password ends
+    /// all there are and changes that row first: so it waits and ends this one too, or was first, and this one isn't allowed.
+    /// </summary>
+    private static async Task<bool> IssueAsync(TenantRegistryDbContext db, SuperAdminToken token, Func<Task<bool>> allowed, CancellationToken cancellationToken)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await db.SuperAdmins.Where(a => a.Id == token.SuperAdminId)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns), cancellationToken) != 1 || !await allowed())
+        {
+            return false;
+        }
+
+        db.Tokens.Add(token);
+        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// A new browser session for <paramref name="admin"/>, as <see cref="CheckPasswordAsync"/> returned them; returns what its
+    /// cookie holds, or null when their password was changed since.
+    /// </summary>
+    public async Task<string?> CreateSessionAsync(SuperAdmin admin, CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
         var secret = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
         await using var db = Open();
         await db.Tokens.Where(t => t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellationToken);
-        db.Tokens.Add(new SuperAdminToken
+        var session = new SuperAdminToken
         {
             SuperAdminId = admin.Id,
             Kind = SuperAdminTokenKind.Session,
@@ -324,12 +346,14 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             TokenPrefix = "",
             CreatedAt = now,
             ExpiresAt = now + SessionLifetime,
-        });
-        await db.SaveChangesAsync(cancellationToken);
-        return secret;
+        };
+        return await IssueAsync(
+            db, session, () => db.SuperAdmins.AnyAsync(a => a.Id == admin.Id && a.PasswordHash == admin.PasswordHash, cancellationToken), cancellationToken) ? secret : null;
     }
 
-    public async Task<(SuperAdminToken Token, string Secret)> CreateTokenAsync(int superAdminId, string name, TimeSpan lifetime, CancellationToken cancellationToken)
+    /// <summary>A new access token, made in the session <paramref name="sessionId"/>; null when that has ended.</summary>
+    public async Task<(SuperAdminToken Token, string Secret)?> CreateTokenAsync(
+        int superAdminId, int sessionId, string name, TimeSpan lifetime, CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
         var secret = SuperAdminToken.Prefix + Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
@@ -344,9 +368,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             ExpiresAt = now + lifetime,
         };
         await using var db = Open();
-        db.Tokens.Add(token);
-        await db.SaveChangesAsync(cancellationToken);
-        return (token, secret);
+        return await IssueAsync(db, token, () => db.Tokens.AnyAsync(t => t.Id == sessionId && t.SuperAdminId == superAdminId, cancellationToken), cancellationToken)
+            ? (token, secret) : null;
     }
 
     /// <summary>The unexpired session or token (a <paramref name="kind"/>) with this secret, with its super-admin.</summary>

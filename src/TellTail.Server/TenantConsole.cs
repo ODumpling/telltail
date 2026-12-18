@@ -138,10 +138,13 @@ internal static class TenantConsole
     {
         var name = request.UserName?.Trim() ?? "";
         var (result, admin) = await registry.CheckPasswordAsync(name, request.Password ?? "", cancellationToken);
+        var secret = result == SuperAdminSignIn.Succeeded ? await registry.CreateSessionAsync(admin!, cancellationToken) : null;
         var actor = admin is null ? new AuditActor(AuditActorType.Anonymous, null, name.Length == 0 ? null : name) : ActorOf(admin);
-        if (result != SuperAdminSignIn.Succeeded)
+        if (secret is null)
         {
-            var reason = admin is null ? "Unknown user name" : result == SuperAdminSignIn.LockedOut ? "Locked out after too many failed attempts" : "Wrong password";
+            var reason = admin is null ? "Unknown user name"
+                : result == SuperAdminSignIn.LockedOut ? "Locked out after too many failed attempts"
+                : result == SuperAdminSignIn.Succeeded ? "The password was changed meanwhile" : "Wrong password";
             await audit.RecordAsync(TenantAuditActions.SignIn, null, reason, AuditOutcome.Failure, actor, cancellationToken);
 
             // One answer for all of them: it doesn't tell who is a super-admin.
@@ -151,7 +154,6 @@ internal static class TenantConsole
                 detail: $"After {TenantRegistry.MaxFailedSignIns} failed attempts a super-admin is locked out for {TenantRegistry.LockoutTime.TotalMinutes:0} minutes.");
         }
 
-        var secret = await registry.CreateSessionAsync(admin!, cancellationToken);
         await audit.RecordAsync(TenantAuditActions.SignIn, actor: actor, cancellationToken: cancellationToken);
         http.Response.Cookies.Append(SuperAdminAuthentication.CookieName, secret, SessionCookie(http, auth.Value, TenantRegistry.SessionLifetime));
         return TypedResults.Ok(new SuperAdminName(admin!.UserName));
@@ -282,7 +284,13 @@ internal static class TenantConsole
             return Invalid("expiresInDays", $"Choose 1 to {SuperAdminToken.MaxLifetimeDays} days.");
         }
 
-        var (token, secret) = await registry.CreateTokenAsync(SuperAdminAuthentication.IdOf(http.User), name, TimeSpan.FromDays(days), cancellationToken);
+        // With a session, as a token was refused above.
+        if (await registry.CreateTokenAsync(
+            SuperAdminAuthentication.IdOf(http.User), SuperAdminAuthentication.SessionIdOf(http.User)!.Value, name, TimeSpan.FromDays(days), cancellationToken) is not var (token, secret))
+        {
+            return TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: "Your session has ended", detail: "Sign in again.");
+        }
+
         await audit.RecordAsync(
             TenantAuditActions.TokenCreate, TargetOf(token), string.Create(CultureInfo.InvariantCulture, $"Expires {token.ExpiresAt:yyyy-MM-dd}"),
             cancellationToken: cancellationToken);
@@ -420,7 +428,7 @@ internal static class TenantConsole
             return TypedResults.NotFound();
         }
 
-        var (refusal, invalid) = await supervisor.AddAdminAsync(slug, request.UserName, request.Password, audit.ActorInTenant(), cancellationToken);
+        var (refusal, invalid) = await supervisor.AddAdminAsync(tenant, request.UserName, request.Password, audit.ActorInTenant(), cancellationToken);
         if (invalid is not null)
         {
             return invalid;
