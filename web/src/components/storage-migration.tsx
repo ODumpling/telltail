@@ -58,7 +58,9 @@ function MigrationBody({ migration }: { migration: StorageMigration }) {
       <p className="text-sm text-muted-foreground">
         {migration.unavailable === 'scaled'
           ? 'Not available in scaled mode: every node already stores events in ClickHouse.'
-          : 'Events are already stored in ClickHouse, so there is nothing to migrate.'}
+          : migration.unavailable === 'tenant'
+            ? 'Not available here: whoever runs this server chooses where events are stored.'
+            : 'Events are already stored in ClickHouse, so there is nothing to migrate.'}
       </p>
     )
   }

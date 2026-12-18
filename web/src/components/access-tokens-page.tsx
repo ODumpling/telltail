@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react'
+import { useId, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Copy, Plus } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
@@ -10,9 +10,12 @@ import {
   accessTokenLifetimes,
   accessTokensQuery,
   authStateQuery,
+  consoleTokensQuery,
   createAccessToken,
+  createConsoleToken,
   errorsFrom,
   revokeAccessToken,
+  revokeConsoleToken,
   type AccessToken,
   type CreatedAccessToken,
 } from '@/lib/api'
@@ -22,7 +25,73 @@ import { useMounted } from '@/lib/use-mounted'
 export function AccessTokensPage() {
   const { data: auth } = useQuery(authStateQuery)
   const signInOff = auth?.enabled === false
-  const { data, isPending, isError } = useQuery({ ...accessTokensQuery, enabled: auth !== undefined && !signInOff })
+  return (
+    <AccessTokens
+      heading={
+        <h2 id="access-tokens-heading" className="text-lg font-semibold tracking-tight">
+          Access tokens
+        </h2>
+      }
+      description={
+        <>
+          A token signs scripts and the <code className="font-mono">telltail</code> command-line client in as you, with
+          your role: send it as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>. To send events,
+          use an API key instead.
+        </>
+      }
+      query={accessTokensQuery}
+      enabled={auth !== undefined && !signInOff}
+      signInOff={signInOff}
+      create={createAccessToken}
+      revoke={revokeAccessToken}
+    />
+  )
+}
+
+/** The super-admins' console › Access tokens: the signed-in super-admin's own. */
+export function ConsoleTokensPage() {
+  return (
+    <AccessTokens
+      heading={
+        <h1 id="access-tokens-heading" className="text-xl font-semibold tracking-tight">
+          Access tokens
+        </h1>
+      }
+      description={
+        <>
+          For scripts and <code className="font-mono">telltail tenants</code>: send one as{' '}
+          <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>. It creates, renames, disables, enables and
+          deletes tenants as you, but can’t add Admins to them, nor manage super-admins or tokens.
+        </>
+      }
+      query={consoleTokensQuery}
+      create={createConsoleToken}
+      revoke={revokeConsoleToken}
+    />
+  )
+}
+
+type CreateToken = (request: { name: string; expiresInDays: number }) => Promise<CreatedAccessToken>
+
+function AccessTokens({
+  heading,
+  description,
+  query,
+  enabled = true,
+  signInOff = false,
+  create,
+  revoke,
+}: {
+  /** Its id is `access-tokens-heading`. */
+  heading: ReactNode
+  description: ReactNode
+  query: typeof accessTokensQuery
+  enabled?: boolean
+  signInOff?: boolean
+  create: CreateToken
+  revoke: (id: number) => Promise<void>
+}) {
+  const { data, isPending, isError } = useQuery({ ...query, enabled })
   const [creating, setCreating] = useState(false)
   const [created, setCreated] = useState<CreatedAccessToken | null>(null)
   const queryClient = useQueryClient()
@@ -31,14 +100,8 @@ export function AccessTokensPage() {
     <section aria-labelledby="access-tokens-heading" className="flex flex-col gap-4">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 id="access-tokens-heading" className="text-lg font-semibold tracking-tight">
-            Access tokens
-          </h2>
-          <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-            A token signs scripts and the <code className="font-mono">telltail</code> command-line client in as you, with
-            your role: send it as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>. To send events,
-            use an API key instead.
-          </p>
+          {heading}
+          <p className="mt-1 max-w-prose text-sm text-muted-foreground">{description}</p>
         </div>
         {!creating && !signInOff && (
           <Button
@@ -58,8 +121,10 @@ export function AccessTokensPage() {
 
       {creating && (
         <CreateTokenForm
+          send={create}
           onCancel={() => setCreating(false)}
           onCreated={(result) => {
+            void queryClient.invalidateQueries({ queryKey: query.queryKey })
             setCreating(false)
             setCreated(result)
           }}
@@ -79,8 +144,8 @@ export function AccessTokensPage() {
       ) : (
         <AccessTokensTable
           tokens={data}
-          revoke={revokeAccessToken}
-          onRevoked={() => queryClient.invalidateQueries({ queryKey: accessTokensQuery.queryKey })}
+          revoke={revoke}
+          onRevoked={() => queryClient.invalidateQueries({ queryKey: query.queryKey })}
         />
       )}
     </section>
@@ -135,20 +200,24 @@ function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; o
   )
 }
 
-function CreateTokenForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: (created: CreatedAccessToken) => void }) {
+function CreateTokenForm({
+  send,
+  onCancel,
+  onCreated,
+}: {
+  send: CreateToken
+  onCancel: () => void
+  onCreated: (created: CreatedAccessToken) => void
+}) {
   const mounted = useMounted()
-  const queryClient = useQueryClient()
   const id = useId()
   const [name, setName] = useState('')
   const [days, setDays] = useState(String(accessTokenLifetimes.default))
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const create = useMutation({
-    mutationFn: createAccessToken,
-    onSuccess: (result) => {
-      void queryClient.invalidateQueries({ queryKey: accessTokensQuery.queryKey })
-      onCreated(result)
-    },
+    mutationFn: send,
+    onSuccess: onCreated,
     onError: (error) => {
       if (mounted()) setErrors(errorsFrom(error, 'Couldn’t create the token. Try again.'))
     },
@@ -242,6 +311,7 @@ export function AccessTokensTable({
 }) {
   // When the list was rendered: tokens past it show as expired.
   const [now] = useState(() => Date.now())
+  const lastUsed = tokens.some((token) => token.lastUsedAt !== undefined)
   return (
     <Table>
       <TableHeader>
@@ -250,7 +320,7 @@ export function AccessTokensTable({
           <TableHead>Token</TableHead>
           <TableHead>Created</TableHead>
           <TableHead>Expires</TableHead>
-          <TableHead>Last used</TableHead>
+          {lastUsed && <TableHead>Last used</TableHead>}
           <TableHead>
             <span className="sr-only">Actions</span>
           </TableHead>
@@ -293,9 +363,11 @@ function AccessTokenRow({
           <time dateTime={token.expiresAt}>{formatDate(token.expiresAt)}</time>
         )}
       </TableCell>
-      <TableCell className="text-xs tabular-nums">
-        {token.lastUsedAt ? <time dateTime={token.lastUsedAt}>{formatDate(token.lastUsedAt)}</time> : 'Never'}
-      </TableCell>
+      {token.lastUsedAt !== undefined && (
+        <TableCell className="text-xs tabular-nums">
+          {token.lastUsedAt ? <time dateTime={token.lastUsedAt}>{formatDate(token.lastUsedAt)}</time> : 'Never'}
+        </TableCell>
+      )}
       <TableCell className="text-right">
         <Button
           variant="outline"

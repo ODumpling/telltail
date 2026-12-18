@@ -10,7 +10,7 @@ import { useMounted } from '@/lib/use-mounted'
 import { useWorkspace } from '@/lib/workspaces'
 
 // `need`: shown only when the user's access policies allow what the page reads (`accessAllows`).
-type NavItem = { to: string; label: string; icon: LucideIcon; need?: AccessNeed }
+export type NavItem = { to: string; label: string; icon: LucideIcon; need?: AccessNeed }
 
 const navItems: NavItem[] = [
   { to: '/events', label: 'Events', icon: ScrollText },
@@ -31,20 +31,45 @@ const navItems: NavItem[] = [
 export function AppShell({ children }: { children: ReactNode }) {
   const { data: auth } = useQuery(authStateQuery)
   return (
+    <Shell
+      items={navItems.filter(({ need }) => !need || accessAllows(auth, need))}
+      header={<WorkspaceSwitcher />}
+      account={<SignedInUser />}
+    >
+      {children}
+    </Shell>
+  )
+}
+
+/** The sidebar (the product's name, `header`, navigation, who is signed in) beside the page. */
+export function Shell({
+  items,
+  exact = false,
+  header,
+  account,
+  children,
+}: {
+  items: NavItem[]
+  /** Only the page itself marks its link as current, not the pages below it. */
+  exact?: boolean
+  header?: ReactNode
+  account: ReactNode
+  children: ReactNode
+}) {
+  return (
     <div className="flex min-h-svh">
       <aside className="flex w-56 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground">
         <div className="flex h-14 items-center gap-2 px-4">
           <img src="/favicon.svg" alt="" className="size-6" />
           <span className="font-semibold tracking-tight">TellTail</span>
         </div>
-        <WorkspaceSwitcher />
+        {header}
         <nav aria-label="Main" className="flex flex-1 flex-col gap-0.5 px-2">
-          {navItems
-            .filter(({ need }) => !need || accessAllows(auth, need))
-            .map(({ to, label, icon: Icon }) => (
+          {items.map(({ to, label, icon: Icon }) => (
             <Link
               key={to}
               to={to}
+              activeOptions={exact ? { exact: true } : undefined}
               className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-2 focus-visible:outline-ring"
               activeProps={{ className: 'bg-sidebar-accent text-sidebar-accent-foreground', 'aria-current': 'page' }}
             >
@@ -54,7 +79,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           ))}
         </nav>
         <div className="flex flex-col gap-2 border-t px-4 py-3">
-          <SignedInUser />
+          {account}
           <ServerVersionBadge />
         </div>
       </aside>
@@ -114,17 +139,9 @@ function SignedInUser() {
   const { data } = useQuery(authStateQuery)
   const queryClient = useQueryClient()
   const navigate = useNavigate()
-  const [failed, setFailed] = useState(false)
-  const mounted = useMounted()
   if (!data?.user) return null
 
-  const signOut = async () => {
-    try {
-      await logout()
-    } catch {
-      if (mounted()) setFailed(true)
-      return
-    }
+  const signedOutHere = async () => {
     // Not signed straight back in by the login page's automatic Windows sign-in.
     signedOut.set(true)
     // Cached data is dropped at the next sign-in; clearing it now would make the page refetch (and 401) before it unmounts.
@@ -132,14 +149,41 @@ function SignedInUser() {
     await navigate({ to: '/login' })
   }
 
+  return <SignedInAs name={data.user.userName} role={data.user.role} signOut={logout} onSignedOut={signedOutHere} />
+}
+
+/** Who is signed in, with a button that ends the session (`signOut`) and goes on (`onSignedOut`). */
+export function SignedInAs({
+  name,
+  role,
+  signOut,
+  onSignedOut,
+}: {
+  name: string
+  role: string | null
+  signOut: () => Promise<void>
+  onSignedOut: () => Promise<void>
+}) {
+  const [failed, setFailed] = useState(false)
+  const mounted = useMounted()
+  const end = async () => {
+    try {
+      await signOut()
+    } catch {
+      if (mounted()) setFailed(true)
+      return
+    }
+    await onSignedOut()
+  }
+
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="flex min-w-0 flex-col" title={`Signed in as ${data.user.userName}`}>
-          <span className="truncate text-sm">{data.user.userName}</span>
-          {data.user.role && <span className="text-xs text-muted-foreground">{data.user.role}</span>}
+        <span className="flex min-w-0 flex-col" title={`Signed in as ${name}`}>
+          <span className="truncate text-sm">{name}</span>
+          {role && <span className="text-xs text-muted-foreground">{role}</span>}
         </span>
-        <Button variant="ghost" size="sm" onClick={() => void signOut()}>
+        <Button variant="ghost" size="sm" onClick={() => void end()}>
           <LogOut aria-hidden />
           Sign out
         </Button>

@@ -70,7 +70,7 @@ A tenant's name in the address is 1 to 32 of `a`–`z`, `0`–`9` and `-` (not f
 
 Super-admins are accounts of the console, not of any tenant. No Admin of a tenant, the default one included, can become one or add one. They are added in the console, by another super-admin, or by the command above. `tenants super-admin set-password <name>` gives one who is locked out a new password.
 
-**A super-admin can't read a tenant's events**, dashboards or users' names: the console shows status, number of users and events, storage size, ingest rate, the time of the newest event and how many requests failed, and no more. They can add an Admin to a tenant, though (for one whose Admins are all gone), and sign in as that. Doing so is recorded twice: in the console's audit log, and in the tenant's own, where its Admins see it as `super-admin <name>`.
+**A super-admin can't read a tenant's events**, dashboards or users' names: the console shows status, number of users and events, storage size, ingest rate, the time of the newest event and how many errors it logged, and no more. They can add an Admin to a tenant, though (for one whose Admins are all gone), and sign in as that. Doing so is recorded twice: in the console's audit log, and in the tenant's own, where its Admins see it as `super-admin <name>`.
 
 - Everything super-admins do (sign-ins, failed ones too) is in the console's **Audit log**. What they do to a tenant is also in that tenant's audit log, without the super-admin's IP address.
 - 5 wrong passwords in a row lock an account for 5 minutes. A session lasts 8 hours; a new password or the account's removal ends it, and its access tokens, at once.

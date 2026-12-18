@@ -7,15 +7,17 @@ import { Label } from '@/components/ui/label'
 import {
   AuthError,
   authStateQuery,
+  consoleLogin,
   login,
   oidcLoginHref,
   samlLoginHref,
   setup,
   windowsLoginHref,
   type AuthUser,
+  type ConsoleState,
   type Credentials,
 } from '@/lib/api'
-import { browser, signedOut } from '@/lib/auth'
+import { browser, consoleHome, isConsolePath, signedOut } from '@/lib/auth'
 import { useMounted } from '@/lib/use-mounted'
 
 const minPasswordLength = 12
@@ -42,6 +44,48 @@ const ssoErrors = {
 }
 
 export function LoginPage() {
+  const { data: auth } = useQuery(authStateQuery)
+  return auth?.console ? <ConsoleLogin console={auth.console} /> : <UserLogin />
+}
+
+/** Sign-in to the super-admins' console: accounts of its own, with a password only. */
+function ConsoleLogin({ console }: { console: ConsoleState }) {
+  const { redirect } = useSearch({ from: '/login' })
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const mutation = useMutation({
+    mutationFn: consoleLogin,
+    onSuccess: ({ userName }) => {
+      queryClient.clear()
+      queryClient.setQueryData(authStateQuery.queryKey, {
+        enabled: true,
+        setupRequired: false,
+        user: null,
+        console: { ...console, user: { userName }, noSuperAdmins: false },
+      })
+      void navigate({ href: redirect && isConsolePath(redirect) ? redirect : consoleHome, replace: true })
+    },
+  })
+  return (
+    <AuthCard title="Super-admin sign in" description={`Manage the tenants of ${console.baseDomain}.`}>
+      {console.noSuperAdmins && (
+        <p role="note" className="rounded-md border p-3 text-sm">
+          There is no super-admin yet. Add the first one on the server, with{' '}
+          <code className="font-mono">TellTail.Server tenants super-admin add &lt;name&gt;</code>.
+        </p>
+      )}
+      <CredentialsForm
+        label="Sign in"
+        submitLabel="Sign in"
+        pending={mutation.isPending}
+        error={mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null}
+        onSubmit={(credentials) => mutation.mutate(credentials)}
+      />
+    </AuthCard>
+  )
+}
+
+function UserLogin() {
   const { redirect, error: ssoError } = useSearch({ from: '/login' })
   const { data: auth } = useQuery(authStateQuery)
   const onSignedIn = useSignedIn(redirect)

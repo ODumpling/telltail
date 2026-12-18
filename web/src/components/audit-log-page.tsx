@@ -1,11 +1,11 @@
 import { useId, useState, type FormEvent } from 'react'
-import { useInfiniteQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, type InfiniteData, type UseInfiniteQueryResult } from '@tanstack/react-query'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { auditInfiniteQuery, type AuditEntry, type AuditFilter, type AuditOutcome } from '@/lib/api'
+import { auditInfiniteQuery, consoleAuditQuery, type AuditEntry, type AuditFilter, type AuditOutcome, type AuditPage } from '@/lib/api'
 
 const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
@@ -84,6 +84,24 @@ const actionLabels: Record<string, string> = {
   'query_history.clear': 'Query history cleared',
 }
 
+/** What super-admins do: in their console's log, and what they did to a tenant in that tenant's too. */
+const superAdminActionLabels: Record<string, string> = {
+  'super_admin.login': 'Sign-in',
+  'super_admin.logout': 'Sign-out',
+  'super_admin.create': 'Super-admin added',
+  'super_admin.delete': 'Super-admin removed',
+  'super_admin.password_reset': 'Super-admin password set',
+  'super_admin_token.create': 'Access token created',
+  'super_admin_token.revoke': 'Access token revoked',
+  'tenant.create': 'Tenant created',
+  'tenant.adopt': 'Install adopted as a tenant',
+  'tenant.rename': 'Tenant renamed',
+  'tenant.disable': 'Tenant disabled',
+  'tenant.enable': 'Tenant enabled',
+  'tenant.delete': 'Tenant deleted',
+  'tenant.admin_create': 'Admin added to a tenant',
+}
+
 const actorKinds: Record<AuditEntry['actor']['type'], string | null> = {
   user: null,
   apiKey: 'API key',
@@ -97,7 +115,6 @@ export function AuditLogPage() {
   const [actor, setActor] = useState('')
   const [target, setTarget] = useState('')
   const query = useInfiniteQuery(auditInfiniteQuery(filter))
-  const entries = query.data?.pages.flatMap((page) => page.entries) ?? []
   const filtered = Object.values(filter).some(Boolean)
 
   function submit(event: FormEvent) {
@@ -169,42 +186,67 @@ export function AuditLogPage() {
         </Button>
       </form>
 
-      {query.isPending ? (
-        <p className="text-sm text-muted-foreground">Loading the audit log…</p>
-      ) : query.isError ? (
-        <p role="alert" className="text-sm text-destructive">
-          Couldn’t load the audit log. Check that the server is running, then reload.
-        </p>
-      ) : entries.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{filtered ? 'No entries match these filters.' : 'Nothing recorded yet.'}</p>
-      ) : (
-        <>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Time</TableHead>
-                <TableHead>By</TableHead>
-                <TableHead>Action</TableHead>
-                <TableHead>Target</TableHead>
-                <TableHead>Result</TableHead>
-                <TableHead>Details</TableHead>
-                <TableHead>From</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {entries.map((entry) => (
-                <AuditRow key={entry.id} entry={entry} />
-              ))}
-            </TableBody>
-          </Table>
-          {query.hasNextPage && (
-            <Button variant="outline" className="self-start" onClick={() => void query.fetchNextPage()} disabled={query.isFetchingNextPage}>
-              {query.isFetchingNextPage ? 'Loading…' : 'Load older entries'}
-            </Button>
-          )}
-        </>
-      )}
+      <AuditEntries query={query} empty={filtered ? 'No entries match these filters.' : 'Nothing recorded yet.'} />
     </section>
+  )
+}
+
+/** The super-admins' console › Audit log: what super-admins did, and who tried to sign in as one. */
+export function ConsoleAuditPage() {
+  const query = useInfiniteQuery(consoleAuditQuery)
+  return (
+    <section aria-labelledby="audit-heading" className="flex flex-col gap-4">
+      <div>
+        <h1 id="audit-heading" className="text-xl font-semibold tracking-tight">
+          Audit log
+        </h1>
+        <p className="mt-1 max-w-prose text-sm text-muted-foreground">
+          What super-admins did here and on the server, and every try to sign in as one, for a year. What happens inside a
+          tenant is in its own audit log.
+        </p>
+      </div>
+      <AuditEntries query={query} empty="Nothing recorded yet." />
+    </section>
+  )
+}
+
+/** The entries read so far, with a button for older ones. */
+function AuditEntries({ query, empty }: { query: UseInfiniteQueryResult<InfiniteData<AuditPage>>; empty: string }) {
+  const entries = query.data?.pages.flatMap((page) => page.entries) ?? []
+  if (query.isPending) return <p className="text-sm text-muted-foreground">Loading the audit log…</p>
+  if (query.isError)
+    return (
+      <p role="alert" className="text-sm text-destructive">
+        Couldn’t load the audit log. Check that the server is running, then reload.
+      </p>
+    )
+  if (entries.length === 0) return <p className="text-sm text-muted-foreground">{empty}</p>
+  return (
+    <>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Time</TableHead>
+            <TableHead>By</TableHead>
+            <TableHead>Action</TableHead>
+            <TableHead>Target</TableHead>
+            <TableHead>Result</TableHead>
+            <TableHead>Details</TableHead>
+            <TableHead>From</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {entries.map((entry) => (
+            <AuditRow key={entry.id} entry={entry} />
+          ))}
+        </TableBody>
+      </Table>
+      {query.hasNextPage && (
+        <Button variant="outline" className="self-start" onClick={() => void query.fetchNextPage()} disabled={query.isFetchingNextPage}>
+          {query.isFetchingNextPage ? 'Loading…' : 'Load older entries'}
+        </Button>
+      )}
+    </>
   )
 }
 
@@ -219,7 +261,7 @@ function AuditRow({ entry }: { entry: AuditEntry }) {
         {entry.actor.name ?? '—'}
         {kind && <span className="ml-1 text-muted-foreground">({kind})</span>}
       </TableCell>
-      <TableCell title={entry.action}>{actionLabels[entry.action] ?? entry.action}</TableCell>
+      <TableCell title={entry.action}>{actionLabels[entry.action] ?? superAdminActionLabels[entry.action] ?? entry.action}</TableCell>
       <TableCell>{entry.target?.name ?? entry.target?.id ?? '—'}</TableCell>
       <TableCell>{entry.outcome === 'failure' ? <Badge variant="destructive">Failed</Badge> : 'OK'}</TableCell>
       <TableCell className="max-w-sm whitespace-normal">{entry.details ?? ''}</TableCell>
