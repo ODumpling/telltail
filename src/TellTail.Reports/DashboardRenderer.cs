@@ -893,15 +893,23 @@ public static class DashboardRenderer
 
             var share = item.Value > 0 && total > 0 ? " · " + (item.Value / total).ToString("0.#%", CultureInfo.InvariantCulture) : "";
             var value = PanelData.FormatNumber(item.Value) + share;
-            var valueWidth = MeasureText(value, 11);
-            Text(canvas, value, body.Right, y, 11, Muted, align: SKTextAlign.Right);
+
+            // With room for some of the label: without the share, then cut.
+            var room = body.Right - x - 14 - 8 - 20;
+            if (MeasureText(value, 11) > room)
+            {
+                value = PanelData.FormatNumber(item.Value);
+            }
+
+            var valueWidth = Text(canvas, value, body.Right, y, 11, Muted, align: SKTextAlign.Right, maxWidth: room);
             Text(canvas, item.Label, x + 14, y, 11, Foreground, maxWidth: body.Right - x - 14 - valueWidth - 8);
             y += rowHeight;
         }
 
         if (more is not null)
         {
-            Text(canvas, more, x + 14, y, 10, Muted);
+            var width = body.Right - x;
+            Text(canvas, MeasureText(more, 10) <= width ? more : NotShown(data, listed, brief: true)!, x, y, 10, Muted, maxWidth: width);
         }
     }
 
@@ -912,8 +920,8 @@ public static class DashboardRenderer
         return data.Items.Count + (data.Hidden > 0 ? 1 : 0) <= rows ? data.Items.Count : Math.Clamp(rows - 1, 1, data.Items.Count);
     }
 
-    /// <summary>What is missing when only the first <paramref name="listed"/> categories are drawn; null if nothing is.</summary>
-    internal static string? NotShown(CategoryData data, int listed)
+    /// <summary>What is missing when only the first <paramref name="listed"/> categories are drawn (<paramref name="brief"/>: for a narrow panel); null if nothing is.</summary>
+    internal static string? NotShown(CategoryData data, int listed, bool brief = false)
     {
         // "Other" stands for several groups, so it isn't counted as one.
         var other = data.Items.Skip(listed).Any(c => c.Other);
@@ -921,7 +929,8 @@ public static class DashboardRenderer
         return (count, other) switch
         {
             (0, false) => null,
-            (0, true) => "Other not shown",
+            (0, true) => brief ? "+Other" : "Other not shown",
+            _ when brief => string.Create(CultureInfo.InvariantCulture, $"+{count:N0}{(other ? ", Other" : " more")}"),
             _ => string.Create(CultureInfo.InvariantCulture, $"{count:N0} more{(other ? " and Other" : "")} not shown"),
         };
     }
@@ -1038,7 +1047,13 @@ public static class DashboardRenderer
             canvas.DrawRoundRect(SKRect.Create(x, y - 8, Ramp, 8), 2, 2, paint);
         }
 
-        Text(canvas, most, x + Ramp + 4, y, 10, Muted);
+        // Small enough to be whole.
+        x += Ramp + 4;
+        var size = Math.Min(10, 10 * (body.Right - x) / MeasureText(most, 10));
+        if (size >= 5)
+        {
+            Text(canvas, most, x, y, size, Muted);
+        }
     }
 
     private static string CellText(object? value, TimeZoneInfo zone) => value switch
@@ -1047,6 +1062,49 @@ public static class DashboardRenderer
         DateTimeOffset time => TimeZoneInfo.ConvertTime(time, zone).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
         _ => PanelData.FormatValue(value),
     };
+
+    /// <summary>
+    /// The widths of a table's columns, from what their content takes, adding up to at most <paramref name="available"/>:
+    /// numbers and times (<paramref name="whole"/>) keep theirs where they can, as a number cut short reads as another one,
+    /// and the widest of the others give way first. None gets under 40 units (unless it needs less): the last columns are
+    /// left out instead.
+    /// </summary>
+    internal static float[] ColumnWidths(IReadOnlyList<float> natural, IReadOnlyList<bool> whole, float available)
+    {
+        var least = Math.Min(40, available);
+        var count = natural.Count;
+        while (count > 1 && natural.Take(count).Sum(n => Math.Min(n, least)) > available)
+        {
+            count--;
+        }
+
+        var widths = natural.Take(count).ToArray();
+        var kept = Enumerable.Range(0, count).Where(i => whole[i]).ToList();
+        var others = Enumerable.Range(0, count).Where(i => !whole[i]).ToList();
+        var left = available - kept.Sum(i => widths[i]);
+        if (left >= others.Sum(i => Math.Min(widths[i], least)))
+        {
+            Share(others, left);
+        }
+        else
+        {
+            others.ForEach(i => widths[i] = Math.Min(widths[i], least));
+            Share(kept, available - others.Sum(i => widths[i]));
+        }
+
+        return widths;
+
+        // Each gets what it needs or an equal part of what the narrower ones leave.
+        void Share(List<int> group, float room)
+        {
+            var waiting = group.Count;
+            foreach (var i in group.OrderBy(i => widths[i]))
+            {
+                widths[i] = Math.Min(widths[i], room / waiting--);
+                room -= widths[i];
+            }
+        }
+    }
 
     private static void DrawTable(SKCanvas canvas, SKRect body, PanelResult panel, TimeZoneInfo zone, string note)
     {
@@ -1065,19 +1123,25 @@ public static class DashboardRenderer
         }
 
         const float RowHeight = 18;
-        var capacity = Math.Max(0, (int)((body.Bottom - top - RowHeight) / RowHeight));
         var rows = result.Rows.Count;
-        var shownRows = rows > capacity ? Math.Max(0, capacity - 1) : rows;
+        var shownRows = Shown();
         var texts = result.Rows.Take(shownRows).Select(r => r.Select(v => CellText(v, zone)).ToArray()).ToList();
 
-        // Column widths in proportion to their content (header and rows shown), each at least 40 units.
+        // As wide as their content (header and rows shown), or what there is room for.
         var natural = columns.Select((c, i) => Math.Max(MeasureText(c.Name, 11, bold: true), texts.Count == 0 ? 0 : texts.Max(t => MeasureText(t[i], 11))) + 16).ToArray();
-        var scale = Math.Min(1, body.Width / natural.Sum());
-        var widths = natural.Select(w => Math.Max(Math.Min(40, w), w * scale)).ToArray();
+        var widths = ColumnWidths(natural, [.. columns.Select(c => c.Type is ColumnType.Number or ColumnType.Time)], body.Width);
+        if (widths.Length < columns.Count)
+        {
+            var hidden = columns.Count - widths.Length;
+            Text(canvas, string.Create(CultureInfo.InvariantCulture, $"{hidden:N0} more column{(hidden == 1 ? "" : "s")} not shown"), body.Left, top + 10, 11, Muted, maxWidth: body.Width);
+            top += 18;
+            shownRows = Shown();
+            texts = [.. texts.Take(shownRows)];
+        }
 
         var x = body.Left;
         var y = top + 12;
-        for (var i = 0; i < columns.Count && x < body.Right; i++)
+        for (var i = 0; i < widths.Length; i++)
         {
             var numeric = columns[i].Type == ColumnType.Number;
             Text(canvas, columns[i].Name, numeric ? x + widths[i] - 8 : x, y, 11, Muted, bold: true, align: numeric ? SKTextAlign.Right : SKTextAlign.Left, maxWidth: widths[i] - 8);
@@ -1094,7 +1158,7 @@ public static class DashboardRenderer
             var row = texts[r];
             y += RowHeight;
             x = body.Left;
-            for (var i = 0; i < columns.Count && x < body.Right; i++)
+            for (var i = 0; i < widths.Length; i++)
             {
                 var numeric = columns[i].Type == ColumnType.Number;
                 Text(canvas, row[i], numeric ? x + widths[i] - 8 : x, y, 11, result.Rows[r][i] is null ? Muted : Foreground, align: numeric ? SKTextAlign.Right : SKTextAlign.Left, maxWidth: widths[i] - 8);
@@ -1114,6 +1178,13 @@ public static class DashboardRenderer
         else if (rows == 0)
         {
             Text(canvas, "No rows.", body.Left, y + RowHeight, 11, Muted);
+        }
+
+        // The rows there is room for, with a line for how many more there are.
+        int Shown()
+        {
+            var capacity = Math.Max(0, (int)((body.Bottom - top - RowHeight) / RowHeight));
+            return rows > capacity ? Math.Max(0, capacity - 1) : rows;
         }
     }
 }

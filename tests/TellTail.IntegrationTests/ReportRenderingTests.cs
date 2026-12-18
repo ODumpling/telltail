@@ -309,6 +309,8 @@ public sealed partial class ReportRenderingTests
     [InlineData("true", "true")]
     [InlineData("null", "(none)")]
     [InlineData("{\"a\":\"Z\\u00FCrich\"}", "{\"a\":\"Zürich\"}")]
+    [InlineData("{ \"\\uD83D\\uDE00\": [1.50, 12345678901234567890, \"a\\u00A0b\", null], \"b\": {} }", "{\"😀\":[1.5,12345678901234567890,\"a\u00A0b\",null],\"b\":{}}")]
+    [InlineData("[\"q\\\"\\\\\\n\\u0001\", true]", "[\"q\\\"\\\\\\n\\u0001\",true]")]
     public void An_attributes_value_is_labelled_as_in_the_web_app(string json, string expected)
     {
         Assert.Equal(expected, PanelData.FormatValue(Json(json)));
@@ -382,6 +384,29 @@ public sealed partial class ReportRenderingTests
         var data = new CategoryData(items, "count(*)", hidden);
         Assert.Equal(fitting, DashboardRenderer.Fitting(data, height, 10));
         Assert.Equal(more, DashboardRenderer.NotShown(data, fitting));
+    }
+
+    // A number cut short reads as another one: a long text gives way to it, and columns never go past the panel's edge.
+    [Theory]
+    [InlineData(new float[] { 100, 60 }, new[] { false, true }, 300, new float[] { 100, 60 })]
+    [InlineData(new float[] { 2400, 60 }, new[] { false, true }, 300, new float[] { 240, 60 })]
+    [InlineData(new float[] { 2400, 90, 60 }, new[] { false, false, true }, 300, new float[] { 150, 90, 60 })]
+    [InlineData(new float[] { 2400, 900, 60 }, new[] { false, false, true }, 300, new float[] { 120, 120, 60 })]
+    [InlineData(new float[] { 2400, 150, 150 }, new[] { false, true, true }, 300, new float[] { 40, 130, 130 })]
+    [InlineData(new float[] { 20, 200 }, new[] { false, true }, 100, new float[] { 20, 80 })]
+    [InlineData(new float[] { 2400, 2400, 60 }, new[] { false, false, true }, 90, new float[] { 45, 45 })]
+    [InlineData(new float[] { 2400 }, new[] { false }, 30, new float[] { 30 })]
+    public void A_tables_columns_fit_its_panel_with_numbers_whole(float[] natural, bool[] whole, float available, float[] expected) =>
+        Assert.Equal(expected, DashboardRenderer.ColumnWidths(natural, whole, available));
+
+    [Fact]
+    public void What_is_not_shown_is_said_briefly_in_a_narrow_panel()
+    {
+        CategoryData Data(bool other) => new([new Category("a", 1), new Category("b", 1), .. other ? [new Category("Other", 1, Other: true)] : Array.Empty<Category>()], "count(*)", 0);
+        Assert.Equal("+1 more", DashboardRenderer.NotShown(Data(false), 1, brief: true));
+        Assert.Equal("+1, Other", DashboardRenderer.NotShown(Data(true), 1, brief: true));
+        Assert.Equal("+Other", DashboardRenderer.NotShown(Data(true), 2, brief: true));
+        Assert.Null(DashboardRenderer.NotShown(Data(false), 2, brief: true));
     }
 
     // Expected: what String(value) gives in JavaScript.

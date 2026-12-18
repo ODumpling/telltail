@@ -1,6 +1,6 @@
 using System.Globalization;
 using System.Numerics;
-using System.Text.Encodings.Web;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TellTail.Core.Events;
@@ -52,8 +52,6 @@ public static partial class PanelData
 
     public const int DefaultBarLimit = 10;
 
-    private static readonly JsonSerializerOptions Readable = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-
     /// <summary>
     /// A value as text: null is "(none)", strings as they are (an attribute's too, which arrives as JSON), times as ISO
     /// instants, other values as JSON.
@@ -71,10 +69,66 @@ public static partial class PanelData
             JsonValueKind.Number => IsInteger(json) ? json.GetRawText() : Number(json.GetDouble()),
 
             // Written again: what is stored has its non-ASCII characters escaped.
-            _ => JsonSerializer.Serialize(json, Readable),
+            _ => WriteJson(new StringBuilder(), json).ToString(),
         },
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
     };
+
+    // JSON as JavaScript writes it (JSON.stringify): no spaces, only quotes, backslashes and control characters escaped (the
+    // built-in encoders also escape emoji and some spaces), numbers as shown elsewhere.
+    private static StringBuilder WriteJson(StringBuilder text, JsonElement json)
+    {
+        switch (json.ValueKind)
+        {
+            case JsonValueKind.Object:
+                text.Append('{');
+                var first = true;
+                foreach (var property in json.EnumerateObject())
+                {
+                    WriteString(first ? text : text.Append(','), property.Name).Append(':');
+                    WriteJson(text, property.Value);
+                    first = false;
+                }
+
+                return text.Append('}');
+            case JsonValueKind.Array:
+                text.Append('[');
+                for (var i = 0; i < json.GetArrayLength(); i++)
+                {
+                    WriteJson(i == 0 ? text : text.Append(','), json[i]);
+                }
+
+                return text.Append(']');
+            case JsonValueKind.String:
+                return WriteString(text, json.GetString() ?? "");
+            case JsonValueKind.Number when !IsInteger(json):
+                return double.IsFinite(json.GetDouble()) ? text.Append(Number(json.GetDouble())) : text.Append("null");
+            default:
+                return text.Append(json.GetRawText());
+        }
+
+        static StringBuilder WriteString(StringBuilder text, string value)
+        {
+            text.Append('"');
+            foreach (var c in value)
+            {
+                _ = c switch
+                {
+                    '"' => text.Append("\\\""),
+                    '\\' => text.Append("\\\\"),
+                    '\b' => text.Append("\\b"),
+                    '\f' => text.Append("\\f"),
+                    '\n' => text.Append("\\n"),
+                    '\r' => text.Append("\\r"),
+                    '\t' => text.Append("\\t"),
+                    < ' ' => text.Append(CultureInfo.InvariantCulture, $"\\u{(int)c:x4}"),
+                    _ => text.Append(c),
+                };
+            }
+
+            return text.Append('"');
+        }
+    }
 
     private static bool IsInteger(JsonElement number) => !number.GetRawText().AsSpan().ContainsAny('.', 'e', 'E');
 
