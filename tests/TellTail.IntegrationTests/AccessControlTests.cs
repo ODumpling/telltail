@@ -89,6 +89,11 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         await AssertInvalidAsync(new { name = "x", filter = "$kb > 1" }, "filter");
         // Spans have no message template: a filter must suit both.
         await AssertInvalidAsync(new { name = "x", filter = "@MessageTemplate = 'x'" }, "filter");
+        // What a policy lets through doesn't change with time, nor with the engine that reads it.
+        await AssertInvalidAsync(new { name = "x", filter = "@Timestamp >= now() - 1h" }, "filter", "now()");
+        await AssertInvalidAsync(new { name = "x", filter = "Tenant = 'a' or not (@Timestamp < now())" }, "filter", "now()");
+        await AssertInvalidAsync(new { name = "x", filter = @"Tenant matches '^\p{L}+$'" }, "filter", "(?i)");
+        await AssertInvalidAsync(new { name = "x", filter = "extract(Tenant, '(?i)(é)') = 'é'" }, "filter", "(?i)");
         await AssertInvalidAsync(new { name = "x", hiddenAttributes = new[] { "user.email" } }, "hiddenAttributes", "`user.email`");
         await AssertInvalidAsync(new { name = "x", hiddenAttributes = new[] { "@Service" } }, "hiddenAttributes");
         await AssertInvalidAsync(new { name = "x", hiddenAttributes = new[] { "Email = 'x'" } }, "hiddenAttributes");
@@ -649,19 +654,52 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         await AssertInvalidAsync(new { name = "No environments", hiddenAttributes = new[] { "@Resource.deployment.environment.name" }, roles = new[] { Role.Viewer } }, "hiddenAttributes", "@Environment");
     }
 
-    [Fact]
-    public async Task Autocomplete_under_a_filter_on_time_is_read_afresh()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_request_with_a_sign_in_and_an_api_key_reads_as_the_user(bool accessToken)
     {
         await SeedAsync();
-        await PolicyAsync(new { name = "Until now", filter = "@Timestamp <= now()", roles = new[] { Role.Viewer } });
+        var vic = await CreateUserAsync("vic", Role.Viewer);
+        await PolicyAsync(TenantA(users: [vic], roles: []));
+        var key = await CreateKeyAsync(["ingest"]);
+        var client = await SignInAsync("vic");
+        if (accessToken)
+        {
+            var token = (await (await client.PostAsJsonAsync("/api/auth/tokens", new { name = "cli", expiresInDays = 1 }, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("token").GetString()!;
+            client = Bearer(token);
+        }
+
+        Assert.Equal(2, (await EventsAsync(client)).Count);
+
+        client.DefaultRequestHeaders.Add(ApiKeyAuthentication.CompatHeader, key.Token);
+
+        Assert.Equal(["page viewed", "order placed"], Messages(await EventsAsync(client)));
+        Assert.Equal("2", await QueryAsync(client, "select count(*)"));
+    }
+
+    [Fact]
+    public async Task The_error_group_is_hidden_with_an_attribute_it_is_made_from()
+    {
+        const string Failed = """[{ "timestamp": "2026-12-03T10:00:05Z", "message": "failed", "exception": "boom", "exception.type": "Timeout", "Tenant": "a" }]""";
+        (await _admin.PostAsync("/api/ingest/json", new StringContent(Failed, Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
+        var group = Assert.Single(await EventsAsync(_admin)).GetProperty("errorGroup").GetString();
+        Assert.NotNull(group);
+        var policy = await PolicyAsync(new { name = "No types", hiddenAttributes = new[] { "`exception.type`" }, roles = new[] { Role.Viewer } });
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
-        Assert.DoesNotContain("Fresh", await viewer.GetStringAsync("/api/properties", Ct), StringComparison.Ordinal);
 
-        const string Later = """[{ "timestamp": "2026-12-03T10:00:05Z", "message": "later", "Tenant": "a", "Fresh": "yes" }]""";
-        (await _admin.PostAsync("/api/ingest/json", new StringContent(Later, Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
+        // The same value gives the same fingerprint, so it would tell which errors are alike, or whether a guess is right.
+        Assert.DoesNotContain(group, Assert.Single(await EventsAsync(viewer)).GetRawText(), StringComparison.Ordinal);
+        foreach (var query in new[] { "select count(*) group by @ErrorGroup", $"select count(*) where @ErrorGroup = '{group}'", "| eval g = @ErrorGroup | stats count(*) by g" })
+        {
+            var refused = await viewer.PostAsJsonAsync("/api/query", new { query, from = T0.AddHours(-1), to = T0.AddHours(1) }, Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            Assert.Contains("@ErrorGroup is hidden from you", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        }
 
-        // What the filter reads changes with time, so its catalog isn't reused (another scope's is, for a minute).
-        Assert.Contains("Fresh", await viewer.GetStringAsync("/api/properties", Ct), StringComparison.Ordinal);
+        // Hiding another attribute leaves it.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "No emails", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(group, Assert.Single(await EventsAsync(viewer)).GetProperty("errorGroup").GetString());
     }
 
     [Fact]
@@ -694,6 +732,9 @@ public sealed partial class AccessControlTests : IAsyncDisposable
 
         Assert.False(scope.Allows(undecided));
         Assert.True(scope.Allows(Event("fine", "api")));
+        // Word boundaries are ASCII, as the stores read them: é ends the word.
+        var word = AccessScope.Of([new AccessRule(1, "No a", @"not (Code matches '\ba\b')", [])]);
+        Assert.False(word.Allows(undecided with { Attributes = new Dictionary<string, JsonElement> { ["Code"] = JsonSerializer.SerializeToElement("aé") } }));
         // The caller's own filter: undecided is no match, as in live tail before.
         Assert.True(EventPredicate.Compile(scope.EventFilter!)(undecided));
     }
@@ -990,7 +1031,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
     [Fact]
     public void Hidden_attributes_of_span_events_and_links_are_removed_too()
     {
-        var scope = AccessScope.Of([new AccessRule(1, "No secrets", null, ["Secret"])]);
+        var scope = AccessScope.Of([new AccessRule(1, "No secrets", null, ["Secret", "`exception.message`"])]);
         var secret = new Dictionary<string, JsonElement> { ["Secret"] = JsonSerializer.SerializeToElement("x"), ["Kept"] = JsonSerializer.SerializeToElement(1) };
         var span = new Span
         {
@@ -1006,6 +1047,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
             Attributes = secret,
             Events = [new SpanEvent("retry", T0, secret)],
             Links = [new SpanLink(new string('c', 32), new string('d', 16), secret)],
+            ErrorGroup = "0123456789abcdef",
         };
 
         var stripped = scope.Strip(span);
@@ -1013,6 +1055,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(["Kept"], stripped.Attributes.Keys);
         Assert.Equal(["Kept"], Assert.Single(stripped.Events).Attributes.Keys);
         Assert.Equal(["Kept"], Assert.Single(stripped.Links).Attributes.Keys);
+        Assert.Null(stripped.ErrorGroup);
     }
 
     private static LogEvent Event(string message, string service) => new()

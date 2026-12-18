@@ -172,7 +172,10 @@ public sealed class AccessScope
 
     /// <summary>
     /// A policy filter as TQL, for <paramref name="target"/>: a plain filter, without computed fields (their definitions
-    /// can change without the policy changing) or dashboard variables.
+    /// can change without the policy changing) or dashboard variables; without <c>now()</c> (what was read through the
+    /// policy and kept, such as an alert rule's groups and history, is told by what the policy says: it must stay readable
+    /// as time passes); and without regular expressions the stores and live tail may decide differently
+    /// (<see cref="TqlRegex.Matcher.DependsOnUnicodeTables"/>).
     /// </summary>
     /// <exception cref="TqlException">It doesn't parse.</exception>
     public static Predicate ParseFilter(string text, TqlTarget target)
@@ -183,8 +186,42 @@ public sealed class AccessScope
             throw new TqlException("An access policy's filter is a condition, not a select, piped or metric query.", new TextSpan(0, text.Length));
         }
 
-        return TqlParser.Parse(text, target);
+        var filter = TqlParser.Parse(text, target);
+        foreach (var node in filter.Nodes())
+        {
+            if (node is NowLiteral)
+            {
+                throw new TqlException("An access policy's filter can't use now(): what it lets through would change with time.", node.Span);
+            }
+
+            var pattern = node switch
+            {
+                TextMatch { Operator: TextMatchOperator.Matches } match => match.Pattern,
+                FunctionCall { Function: TqlFunction.Extract, Arguments: [_, StringLiteral extracted, ..] } => extracted,
+                _ => null,
+            };
+            if (pattern is not null && TqlRegex.Compile(pattern.Value).DependsOnUnicodeTables)
+            {
+                throw new TqlException(
+                    "An access policy's regular expression can't use \\p{...}, or (?i) with characters other than ASCII: the stores and live tail can read them differently.",
+                    pattern.Span);
+            }
+        }
+
+        return filter;
     }
+
+    /// <summary>
+    /// The attributes (of events, and of spans' exception events) an error's fingerprint (<c>@ErrorGroup</c>) is made from,
+    /// and its group's title, type and culprit.
+    /// </summary>
+    public static readonly IReadOnlyList<string> ErrorGroupSources = ["exception.type", "exception.message", "exception.stacktrace"];
+
+    /// <summary>
+    /// Whether <c>@ErrorGroup</c> is hidden too: an attribute it is made from is, and equal fingerprints would tell equal
+    /// values (or a guessed one).
+    /// </summary>
+    public bool HidesErrorGroup => HiddenAttributes.Count > 0 && ErrorGroupSources.Any(HiddenAttributes.Contains);
 
     private const string BuiltInsCantBeHidden = "Built-in properties can't be hidden; hide attributes or resource attributes.";
 
@@ -262,6 +299,7 @@ public sealed class AccessScope
             {
                 AttributeProperty { Path: [var key, ..] } when HiddenAttributes.Contains(key) => TqlNames.Name(key),
                 ResourceProperty r when HiddenResources.Contains(r.Key) => r.ToString(),
+                BuiltInProperty { Field: BuiltIn.ErrorGroup } b when HidesErrorGroup => b.ToString(),
                 _ => null,
             };
             if (hidden is not null)
@@ -332,13 +370,19 @@ public sealed class AccessScope
         return matcher(e);
     }
 
-    /// <summary>The event without its hidden attributes and resource attributes (the same instance when it has none).</summary>
+    /// <summary>
+    /// The event without its hidden attributes and resource attributes, nor its error group when that is hidden
+    /// (<see cref="HidesErrorGroup"/>); the same instance when it has none.
+    /// </summary>
     public LogEvent Strip(LogEvent e)
     {
         ArgumentNullException.ThrowIfNull(e);
         var attributes = Without(e.Attributes, HiddenAttributes);
         var resource = Without(e.Resource, HiddenResources);
-        return attributes is null && resource is null ? e : e with { Attributes = attributes ?? e.Attributes, Resource = resource ?? e.Resource };
+        var group = HidesErrorGroup ? null : e.ErrorGroup;
+        return attributes is null && resource is null && group == e.ErrorGroup
+            ? e
+            : e with { Attributes = attributes ?? e.Attributes, Resource = resource ?? e.Resource, ErrorGroup = group };
     }
 
     /// <summary>The events without their hidden attributes (the same list when nothing is hidden).</summary>
@@ -350,7 +394,7 @@ public sealed class AccessScope
 
     /// <summary>
     /// The span without its hidden attributes (also those of its events and links, which share the attribute namespace)
-    /// and resource attributes.
+    /// and resource attributes, nor its error group when that is hidden.
     /// </summary>
     public Span Strip(Span span)
     {
@@ -365,6 +409,7 @@ public sealed class AccessScope
             Attributes = Without(span.Attributes, HiddenAttributes) ?? span.Attributes,
             Resource = Without(span.Resource, HiddenResources) ?? span.Resource,
             Events = [.. span.Events.Select(e => Without(e.Attributes, HiddenAttributes) is { } a ? e with { Attributes = a } : e)],
+            ErrorGroup = HidesErrorGroup ? null : span.ErrorGroup,
             Links = [.. span.Links.Select(l => Without(l.Attributes, HiddenAttributes) is { } a ? l with { Attributes = a } : l)],
         };
     }

@@ -383,7 +383,7 @@ public sealed class AlertRuleService(
 
         if (errorGroupRule)
         {
-            if (scope.FiltersRows || ScopedErrorGroupQuery.SourceAttributes.Any(scope.HidesAttribute))
+            if (scope.FiltersRows || AccessScope.ErrorGroupSources.Any(scope.HidesAttribute))
             {
                 errors["kind"] = [ErrorGroupsDenied];
             }

@@ -1187,17 +1187,24 @@ public sealed partial class AlertEvaluator(
         var once = resolve ? ids.Where(evaluation.Failed.Contains).ToHashSet() : [];
         var group = series.Group is { } g ? AlertGroupKey.Of(g) : null;
         shown = shown?.ToDictionary(s => s.Key, s => AlertScopes.Since(rule.RunScopeSince, s.Value)!.Value);
+        var reason = !resolve ? null
+            : evaluation.Reasons.GetValueOrDefault(series.Group?.Id ?? "") ?? (resent ? deliveries.OfType<AlertGroupChannel>().Select(c => c.ResolveReason).FirstOrDefault(r => r is not null) : null);
+
+        // A resolve a scope change made has no value or range, also when it is sent again.
+        var unscoped = resolve && (series.FiredScopeKey != rule.RunScopeKey || reason == AlertScopes.ScopeChangedReason);
+        value = unscoped ? null : value;
+        var stored = series.Group is not { } created || !evaluation.Created.Contains(created.Id);
         var notification = new AlertNotification(
             kind, rule, value, now, AlertScopes.Since(rule.RunScopeSince, firingSince ?? series.State.FiringSince), reminder, group)
         {
-            Gate = gate.For(rule, series.Group?.Id, stored: series.Group is not { } created || !evaluation.Created.Contains(created.Id), resolve),
+            Gate = gate.For(rule, series.Group?.Id, stored),
+            BareGate = resolve ? gate.For(rule, series.Group?.Id, stored, bare: true) : null,
             Withheld = evaluation.Withheld,
             SingleAttempt = once.Count > 0 ? once : null,
             ChannelFiringSince = shown,
             Computed = evaluation.Computed,
-            Band = resolve && series.FiredScopeKey != rule.RunScopeKey ? null : evaluation.Anomaly?.Band(series.Group?.Id ?? ""),
-            Reason = !resolve ? null
-                : evaluation.Reasons.GetValueOrDefault(series.Group?.Id ?? "") ?? (resent ? deliveries.OfType<AlertGroupChannel>().Select(c => c.ResolveReason).FirstOrDefault(r => r is not null) : null),
+            Band = unscoped ? null : evaluation.Anomaly?.Band(series.Group?.Id ?? ""),
+            Reason = reason,
         };
 
         // A group's resolve stays due on a channel that failed (or was skipped): see Unresolved.

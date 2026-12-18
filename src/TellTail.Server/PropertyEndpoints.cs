@@ -48,12 +48,6 @@ public sealed class PropertyCatalogCache(StoreReads reads, TimeProvider time, IC
         ArgumentNullException.ThrowIfNull(scope);
         scope.Demand(AccessNeed.Scoped);
         var events = reads.EventsFor(scope);
-        if (scope.EventFilter?.UsesNow() == true)
-        {
-            // A filter on time (@Timestamp >= now() - 1h) reads other events as time passes: never reused.
-            return QueryTimeout.RunAsync(limits.Value.Timeout, ct => events.ListPropertiesAsync(_sampleSize, ct), cancellationToken);
-        }
-
         Task<PropertyCatalog> catalog;
         lock (_lock)
         {

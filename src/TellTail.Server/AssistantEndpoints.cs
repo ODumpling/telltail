@@ -623,7 +623,7 @@ public sealed class AssistantRateLimit : IDisposable
             return null;
         }
 
-        using var lease = _limiter.AttemptAcquire(user.FindFirstValue(ClaimTypes.NameIdentifier) ?? user.Identity?.Name ?? "");
+        using var lease = _limiter.AttemptAcquire(user.GetUserId() ?? user.Identity?.Name ?? "");
         if (lease.IsAcquired)
         {
             return null;

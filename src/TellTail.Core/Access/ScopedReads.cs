@@ -236,19 +236,16 @@ public sealed class ScopedServicePerformanceQuery(IServicePerformanceQuery inner
 
 /// <summary>
 /// Error groups through a caller's <see cref="AccessScope"/>: refused to a scope that filters rows (their counts and
-/// services span every event and span) or hides an attribute they are made from (<see cref="SourceAttributes"/>: their
+/// services span every event and span) or hides an attribute they are made from (<see cref="AccessScope.ErrorGroupSources"/>: their
 /// titles, types and culprits show them).
 /// </summary>
 public sealed class ScopedErrorGroupQuery(IErrorGroupQuery inner, IAccessScopeSource source) : IErrorGroupQuery
 {
-    /// <summary>The attributes (of events, and of spans' exception events) an error group's title, type and culprit come from.</summary>
-    public static readonly IReadOnlyList<string> SourceAttributes = ["exception.type", "exception.message", "exception.stacktrace"];
-
-    /// <summary>Refuses error groups to <paramref name="scope"/> when it filters rows or hides a <see cref="SourceAttributes"/> one.</summary>
+    /// <summary>Refuses error groups to <paramref name="scope"/> when it filters rows or hides an attribute they are made from.</summary>
     public static void Demand(AccessScope scope)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        scope.Demand(AccessNeed.Unfiltered, SourceAttributes);
+        scope.Demand(AccessNeed.Unfiltered, AccessScope.ErrorGroupSources);
     }
 
     public async Task<ErrorGroupList> ListErrorGroupsAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default)

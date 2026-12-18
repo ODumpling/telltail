@@ -129,7 +129,7 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
     public async Task<AlertRunAs?> RunAsAsync(CancellationToken cancellationToken)
     {
         var caller = await CallerAsync(cancellationToken);
-        if (http.HttpContext?.User is not { } user || user.GetRole() is null || user.FindFirstValue(ClaimTypes.NameIdentifier) is not { } id)
+        if (http.HttpContext?.User is not { } user || user.GetRole() is null || user.GetUserId() is not { } id)
         {
             return caller.IsRestricted ? throw new AccessDeniedException("Sign in again: your session doesn't say who you are.") : null;
         }

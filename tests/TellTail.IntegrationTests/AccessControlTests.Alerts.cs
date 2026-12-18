@@ -255,6 +255,72 @@ public sealed partial class AccessControlTests
     }
 
     [Theory]
+    [InlineData("select count(*)")]
+    [InlineData("select count(*) group by @Service")]
+    public async Task A_resolve_retried_after_the_rules_access_changed_tells_nothing_it_read(string query)
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var rule = new Rule("Api", query, hook) { Threshold = 1 };
+        var id = await CreateAlertAsync(await SignInAsync("ed"), rule);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+        var fired = receiver.Deliveries.Count;
+        receiver.OnDelivery = async _ =>
+        {
+            if (receiver.Deliveries.Count > fired + 1)
+            {
+                return null;
+            }
+
+            await PolicyAsync(TenantA(users: [edId], roles: []));
+            return HttpStatusCode.ServiceUnavailable;
+        };
+
+        // Out of the window: recovered, at a value ed read before the policy.
+        await Runner.EvaluateAsync(id, T0.AddHours(5), Ct);
+
+        // The attempt before the policy was with what they read; the one after it only closes the incident.
+        var last = receiver.Deliveries.Last().Json;
+        Assert.True(receiver.Deliveries.Count > fired + 1);
+        Assert.Equal(("resolved", JsonValueKind.Null), (last.GetProperty("status").GetString(), last.GetProperty("value").ValueKind));
+        Assert.All(receiver.Deliveries.Skip(fired + 2), d => Assert.Equal(JsonValueKind.Null, d.Json.GetProperty("value").ValueKind));
+    }
+
+    [Fact]
+    public async Task A_retry_stops_once_who_moved_the_channel_may_no_longer_read_what_it_tells()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var evaId = await CreateUserAsync("eva", Role.Editor);
+        var policy = await PolicyAsync(TenantA(users: [edId, evaId], roles: []));
+        var eva = await SignInAsync("eva");
+        var hook = await AlertTests.CreateChannel(eva, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateAlertAsync(eva, new Rule("Eva's", "@Service = 'api'", hook));
+        (await (await SignInAsync("ed")).PutAsJsonAsync($"/api/alerts/channels/{hook}", new { name = "Hook", kind = "webhook", url = receiver.Url + "/eds" }, Ct)).EnsureSuccessStatusCode();
+
+        // What ed could read when they moved it, the rule doesn't read through any more; but ed may read it all now.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = "Service api", filter = "@Service = 'api'", userIds = new[] { edId, evaId } }, Ct)).EnsureSuccessStatusCode();
+        receiver.OnDelivery = async _ =>
+        {
+            if (receiver.Deliveries.Count > 1)
+            {
+                return null;
+            }
+
+            // Ed alone comes under another policy: the rule reads as before.
+            await PolicyAsync(new { name = "Tenant b", filter = "Tenant = 'b'", userIds = new[] { edId } });
+            return HttpStatusCode.ServiceUnavailable;
+        };
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+
+        Assert.Single(receiver.Deliveries);
+        Assert.Contains("(not retried: the channel was last pointed somewhere else", (await HistoryAsync(_admin, id))[0].Detail, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_delivery_error_of_what_was_read_more_widely_stays_with_those_who_read_it(bool delivered)
@@ -345,6 +411,9 @@ public sealed partial class AccessControlTests
         Assert.All(Statuses(receiver), s => Assert.Equal("resolved", s));
         Assert.Equal(["@Service = api", "@Service = web", "Tenant = b"], receiver.Deliveries.Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Distinct().Order(StringComparer.Ordinal));
         Assert.All(receiver.Deliveries, d => Assert.Equal((T0.AddSeconds(40), AlertScopes.ScopeChangedReason), (Since(d), d.Json.GetProperty("reason").GetString())));
+
+        // Nor the value read now, at first or when sent again.
+        Assert.All(receiver.Deliveries, d => Assert.Equal(JsonValueKind.Null, d.Json.GetProperty("value").ValueKind));
 
         static DateTimeOffset Since(WebhookReceiver.Delivery delivery) => delivery.Json.GetProperty("firingSince").GetDateTimeOffset();
     }

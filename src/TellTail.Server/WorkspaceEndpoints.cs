@@ -223,7 +223,7 @@ public static class WorkspaceEndpoints
 
         await audit.RecordAsync(
             AuditActions.WorkspaceSetDefault,
-            workspace is null ? new AuditTarget(AuditTargets.User, userId, user.Identity?.Name) : Target(workspace.Workspace),
+            workspace is null ? new AuditTarget(AuditTargets.User, userId, user.GetUserName()) : Target(workspace.Workspace),
             workspace is null ? "Cleared" : null,
             cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);

@@ -73,9 +73,9 @@ internal sealed class AuditLog(AuditLogStore store, IHttpContextAccessor http, T
 
     private static AuditActor ActorOf(HttpContext context)
     {
-        if (context.User.GetRole() is not null && context.User.FindFirstValue(ClaimTypes.NameIdentifier) is { } id)
+        if (context.User.GetRole() is not null && context.User.GetUserId() is { } id)
         {
-            return new AuditActor(AuditActorType.User, id, context.User.Identity?.Name);
+            return new AuditActor(AuditActorType.User, id, context.User.GetUserName());
         }
 
         return context.GetApiKey() is { } key

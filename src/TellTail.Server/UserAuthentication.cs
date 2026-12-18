@@ -199,10 +199,20 @@ public static class UserAuthentication
 
     /// <summary>The signed-in user's role (from the cookie or access token identity), or null.</summary>
     public static string? GetRole(this ClaimsPrincipal user) =>
+        UserIdentity(user) is { } identity ? Role.All.FirstOrDefault(role => identity.HasClaim(identity.RoleClaimType, role)) : null;
+
+    /// <summary>
+    /// The signed-in user's id, from the identity <see cref="GetRole"/> reads, or null. Never the principal's first
+    /// <see cref="ClaimTypes.NameIdentifier"/>: a request that also carries an API key has the key's id as one too.
+    /// </summary>
+    public static string? GetUserId(this ClaimsPrincipal user) => UserIdentity(user)?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+    /// <summary>The signed-in user's name, from the identity <see cref="GetRole"/> reads, or null (an API key's title is never one).</summary>
+    public static string? GetUserName(this ClaimsPrincipal user) => UserIdentity(user)?.Name;
+
+    private static ClaimsIdentity? UserIdentity(ClaimsPrincipal user) =>
         user.Identities.FirstOrDefault(i => i.IsAuthenticated
-            && (i.AuthenticationType == IdentityConstants.ApplicationScheme || i.AuthenticationType == AccessTokenAuthentication.Scheme)) is { } identity
-            ? Role.All.FirstOrDefault(role => identity.HasClaim(identity.RoleClaimType, role))
-            : null;
+            && (i.AuthenticationType == IdentityConstants.ApplicationScheme || i.AuthenticationType == AccessTokenAuthentication.Scheme));
 
     private static bool HasRole(ClaimsPrincipal user, string minimum) => user.GetRole() is { } role && Role.AtLeast(minimum).Contains(role);
 

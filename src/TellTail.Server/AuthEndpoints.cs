@@ -220,7 +220,7 @@ public static class AuthEndpoints
 
     // What access policies keep from the signed-in user; null when none applies (Admins, sign-in off).
     private static async Task<UserAccessDto?> AccessOfAsync(ClaimsPrincipal user, AccessPolicyService policies, CancellationToken cancellationToken) =>
-        user.GetRole() is { } role && user.FindFirstValue(ClaimTypes.NameIdentifier) is { } id
+        user.GetRole() is { } role && user.GetUserId() is { } id
             ? await AccessOfAsync(id, role, policies, cancellationToken)
             : null;
 

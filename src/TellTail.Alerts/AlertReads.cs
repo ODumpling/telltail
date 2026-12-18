@@ -49,9 +49,21 @@ public sealed class AlertReads(StoreReads store, AccessPolicyService policies, I
     /// moved it, whatever became of them or the policies), or through every one they are under now. Saving the rule accepts
     /// its channels as they are.
     /// </summary>
-    public async Task<IReadOnlySet<int>> WithheldAsync(AlertRule rule, AccessScope scope, CancellationToken cancellationToken)
+    public Task<IReadOnlySet<int>> WithheldAsync(AlertRule rule, AccessScope scope, CancellationToken cancellationToken)
     {
-        var changed = rule.ChannelStates.Where(l => l.ChangedByUserId is not null && l.ChangedByUserId != rule.RunAsUserId).ToList();
+        ArgumentNullException.ThrowIfNull(rule);
+        return WithheldAsync(rule.RunAsUserId, rule.ChannelStates, scope, cancellationToken);
+    }
+
+    /// <summary>
+    /// <see cref="WithheldAsync(AlertRule, AccessScope, CancellationToken)"/> of <paramref name="links"/>, a rule's that
+    /// runs as <paramref name="runAsUserId"/>.
+    /// </summary>
+    public async Task<IReadOnlySet<int>> WithheldAsync(
+        string? runAsUserId, IEnumerable<AlertRuleChannel> links, AccessScope scope, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        var changed = links.Where(l => l.ChangedByUserId is not null && l.ChangedByUserId != runAsUserId).ToList();
         if (changed.Count == 0 || !options.Value.Enforced)
         {
             return new HashSet<int>();

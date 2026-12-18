@@ -40,6 +40,15 @@ public sealed class TqlRegexTests
     [InlineData(@"^[[:^digit:]x]+$", "ab", true)]
     [InlineData(@"\bfoo\b", "a foo.", true)]
     [InlineData(@"\bfoo\b", "afoo", false)]
+    // ASCII \b and \B: é, a combining mark and an Arabic digit aren't word characters.
+    [InlineData(@"\bfoo\b", "éfooé", true)]
+    [InlineData(@"\bfoo\b", "foo\u0301", true)]
+    [InlineData(@"foo\B", "foo٣", false)]
+    [InlineData(@"\bé", "é", false)]
+    [InlineData(@"\bé", "aé", true)]
+    [InlineData(@"^\Bé\B$", "é", true)]
+    [InlineData(@"^\b$", "", false)]
+    [InlineData(@"^\B$", "", true)]
     // Unicode general categories.
     [InlineData(@"^\p{L}+$", "Straße", true)]
     [InlineData(@"^\pL$", "𐐀", true)]
@@ -170,7 +179,7 @@ public sealed class TqlRegexTests
         string[] patterns =
         [
             @"\p{L}", @"\PL", @"[^\p{L}]", @"\p{Lo}", @"\p{L}+\n", @"\n", ".", "(?s).", @"\p{L}$", @"\n$", @"(?m)\p{L}$", @"\p{L}\z",
-            @"\p{L}\n\z", @"[\p{L}\n]+$", @"(?i)\p{Lu}\n", @"\b\p{L}", @"\p{L}\b", @"\B$", @"\p{N}|\n", "^$", "(?m)^$", @"(?s)\p{L}.$",
+            @"\p{L}\n\z", @"[\p{L}\n]+$", @"(?i)\p{Lu}\n", @"\ba", @"a\b", @"\p{N}|\n", "^$", "(?m)^$", @"(?s)\p{L}.$",
             "(?m)$^", @"\za", "a^", "(?:)a",
         ];
         string[] values = ["", "\n", "a", "a\n", "done\n", "a\nb", "1\n", "😀\n", "\n\n", "é\n", "ab\n\n", " \n", "\U000103FFa"];
@@ -242,6 +251,29 @@ public sealed class TqlRegexTests
         Assert.True(matcher.TryExtract("abc", 1, out var none));
         Assert.Null(none);
     }
+
+    [Fact]
+    public void A_word_boundary_the_linear_engine_may_misread_is_undecided_after_a_timeout()
+    {
+        var matcher = TqlRegex.Compile(@"^(a|aa)+\b$");
+        Assert.True(matcher.Decide("aa"));
+        Assert.False(matcher.Decide("é"));
+        Assert.False(matcher.Decide(new string('a', 60) + "!"));
+
+        Assert.Null(matcher.Decide("é"));
+        Assert.False(matcher.IsMatch("é"));
+        Assert.True(matcher.Decide("aa"));
+    }
+
+    [Theory]
+    [InlineData(@"\p{L}", true)]
+    [InlineData(@"[^\PN]", true)]
+    [InlineData("(?i)é", true)]
+    [InlineData("(?i:[a-é])", true)]
+    [InlineData("é", false)]
+    [InlineData(@"(?i)^[^a-z\W]+\b[[:alpha:]]k$", false)]
+    public void Says_when_a_pattern_follows_an_engines_unicode_tables(string pattern, bool expected) =>
+        Assert.Equal(expected, TqlRegex.Compile(pattern).DependsOnUnicodeTables);
 
     [Fact]
     public void After_a_timeout_later_values_skip_the_backtracking_engine()

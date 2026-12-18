@@ -26,6 +26,16 @@ public sealed record AlertNotification(
     public Func<NotificationChannel, DeliveryGate>? Gate { get; init; }
 
     /// <summary>
+    /// A resolve's check once <see cref="Gate"/> stopped it because the rule reads through another scope now
+    /// (<see cref="AlertDeliveryGate.ScopeChanged"/>): it is then sent as <see cref="Bare"/>, so the receiver can still
+    /// close what it was told. Null: not sent.
+    /// </summary>
+    public Func<NotificationChannel, DeliveryGate>? BareGate { get; init; }
+
+    /// <summary>This notification without anything the rule read: the rule, the group and since when it fired, as told before.</summary>
+    public AlertNotification Bare => this with { Value = null, Band = null, Reason = null, Gate = BareGate, BareGate = null };
+
+    /// <summary>
     /// Channels (by id) this notification is tried once for, without retries: ones that already failed for another group
     /// in the same evaluation, so a resolve to them costs at most one attempt.
     /// </summary>
@@ -132,10 +142,34 @@ public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IO
             .ToDictionary(s => s, s => AlertMessage.From(notification with { FiringSince = s }, url));
         return await Task.WhenAll(ordered.Select(async c => (c, notification.Withheld?.Contains(c.Id) == true
             ? new DeliveryResult(0, AlertReads.ChannelWithheld)
-            : await SendAsync(MessageFor(c), c, notification.Gate?.Invoke(c), cancellationToken))));
+            : await SendToAsync(c))));
 
-        AlertMessage MessageFor(NotificationChannel channel) =>
-            shown is not null && notification.ChannelFiringSince!.TryGetValue(channel.Id, out var since) ? shown[since] : message;
+        async Task<DeliveryResult> SendToAsync(NotificationChannel channel)
+        {
+            var rescoped = false;
+            var gate = notification.Gate?.Invoke(channel);
+            var result = await SendAsync(MessageFor(channel), channel, gate is null ? null : CheckAsync, cancellationToken);
+            if (!rescoped || notification.BareGate is null || cancellationToken.IsCancellationRequested)
+            {
+                return result;
+            }
+
+            var bare = notification.Bare;
+            return await SendAsync(
+                AlertMessage.From(bare with { FiringSince = ShownSince(channel) ?? bare.FiringSince }, url), channel, bare.Gate?.Invoke(channel), cancellationToken);
+
+            async Task<string?> CheckAsync(CancellationToken ct)
+            {
+                var stop = await gate(ct);
+                rescoped = stop == AlertDeliveryGate.ScopeChanged;
+                return stop;
+            }
+        }
+
+        AlertMessage MessageFor(NotificationChannel channel) => ShownSince(channel) is { } since ? shown![since] : message;
+
+        DateTimeOffset? ShownSince(NotificationChannel channel) =>
+            notification.ChannelFiringSince is { } starts && starts.TryGetValue(channel.Id, out var since) ? since : null;
     }
 
     /// <summary>

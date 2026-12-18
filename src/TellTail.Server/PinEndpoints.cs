@@ -111,8 +111,8 @@ public static class PinEndpoints
 
     /// <summary>The signed-in user (as the audit log names them); nobody when sign-in is off.</summary>
     private static PinAuthor Author(ClaimsPrincipal user) =>
-        user.GetRole() is not null && user.FindFirstValue(ClaimTypes.NameIdentifier) is { } id
-            ? new PinAuthor(id, user.Identity?.Name)
+        user.GetRole() is not null && user.GetUserId() is { } id
+            ? new PinAuthor(id, user.GetUserName())
             : new PinAuthor(null, null);
 
     /// <summary>Named by level and time, not message: the audit log outlives the pin and retention, the message mustn't.</summary>

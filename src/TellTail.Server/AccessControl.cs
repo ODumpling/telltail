@@ -53,7 +53,7 @@ public static class AccessControl
     /// </summary>
     public static readonly IReadOnlyList<(string Name, IReadOnlyList<string> Sources)> SourcedReads =
     [
-        ("errors", ScopedErrorGroupQuery.SourceAttributes),
+        ("errors", AccessScope.ErrorGroupSources),
         ("serviceMap", ScopedTraceQuery.ServiceMapAttributes),
         ("httpChecks", HttpCheckRunner.EventAttributes),
     ];
@@ -151,7 +151,7 @@ public static class AccessControl
 
         if (user.GetRole() is { } role)
         {
-            var id = user.FindFirstValue(ClaimTypes.NameIdentifier)
+            var id = user.GetUserId()
                 ?? throw new AccessDeniedException("Sign in again: your session doesn't say who you are.");
             return storedRole
                 ? await policies.ScopeForStoredUserAsync(id, cancellationToken: cancellationToken)

@@ -466,7 +466,7 @@ public sealed class TailHub(
     // Who a subscription counts against for MaxSubscriptionsPerClient: the user (cookie or token) or the API key; none with sign-in off.
     private static string? ClientOf(ClaimsPrincipal? user) =>
         user is null ? null
-        : user.GetRole() is not null && user.FindFirstValue(ClaimTypes.NameIdentifier) is { } id ? $"user:{id}"
+        : user.GetRole() is not null && user.GetUserId() is { } id ? $"user:{id}"
         : ApiKeyAuthentication.GetApiKeyId(user) is { } key ? $"key:{key.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
         : null;
 
