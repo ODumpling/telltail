@@ -228,6 +228,8 @@ public sealed class ClickHouseSpillSettingsTests
         // passed).
         (store.QueryMemoryLimit, store.ServerMemoryLimit) = (0, 966_367_641L);
         Assert.Empty(store.SpillLimitsPastCap);
+        // The startup log says how far the key batches go, and that a limit past that gets none (council r4).
+        Assert.Contains("aggregations spill in key batches until the query has grown to twice its limit or 241591910 bytes, if less (none at a limit of that or more); ", store.ServerSpilling, StringComparison.Ordinal);
         (store.QueryMemoryLimit, store.ServerMemoryLimit) = (1L << 30, 400_000_000L);
         Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsPastCap);
     }

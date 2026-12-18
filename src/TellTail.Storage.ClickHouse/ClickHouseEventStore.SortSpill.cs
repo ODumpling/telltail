@@ -308,11 +308,13 @@ public sealed partial class ClickHouseEventStore
 
     /// <summary>
     /// How the store's heavy queries spill on its server, as found when it opened: how trace search keeps first copies,
-    /// whether aggregations spill in key batches, and the memory caps known. For the server's startup log.
+    /// whether aggregations spill in key batches (and until when: <see cref="BatchRoom"/>), and the memory caps known. For
+    /// the server's startup log.
     /// </summary>
     public string ServerSpilling => string.Create(CultureInfo.InvariantCulture,
         $"trace search keeps first copies with {(LimitByInOrder ? "LIMIT 1 BY" : "a window")}; aggregations spill " +
-        $"{(SpillAggregationsByKeys ? "in key batches" : "by the server's settings")}; query memory cap " +
+        $"{(!SpillAggregationsByKeys ? "by the server's settings" : "in key batches until the query has grown to twice its limit")}" +
+        $"{(SpillAggregationsByKeys && BatchRoom > 0 ? " or " + BatchRoom.ToString(CultureInfo.InvariantCulture) + " bytes, if less (none at a limit of that or more)" : "")}; query memory cap " +
         $"{(QueryMemoryLimit > 0 ? QueryMemoryLimit.ToString(CultureInfo.InvariantCulture) : "none")}; server memory " +
         $"limit {(ServerMemoryLimit > 0 ? ServerMemoryLimit.ToString(CultureInfo.InvariantCulture) : "unknown")}");
 

@@ -191,7 +191,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
             // aggregation files against 61 and peaked at 402 MiB against 304, in 2.9 s against 1.5 (4 cores; 348 files
             // against 81, at about the same peak and time, on 16); at twice the limit, 311 files and 404 MiB in 2.3 s. So
             // the files are asserted, the peak and time reported.
-            store.AggregationSpillGrowth = 64;
+            (store.AggregationSpillGrowth, store.QueryMemoryLimit, store.ServerMemoryLimit) = (64, 0, 0);
             var batches = await RunAsync(connectionString, SpillBytes, () => store.GetOperationsAsync(query, Ct));
             AssertSpilled("service operations, key batches throughout", free, batches);
             Assert.True(batches.Spill.AggregationParts < otherAggregations.Spill.AggregationParts / 2, $"before #321: {otherAggregations.Spill}; key batches: {batches.Spill}");
@@ -240,7 +240,7 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         if (ServerSpilling.SpillAggregationsByKeys)
         {
             // Where the store sends key batches: throughout, with a limit 64 times this one.
-            store.AggregationSpillGrowth = 64;
+            (store.AggregationSpillGrowth, store.QueryMemoryLimit, store.ServerMemoryLimit) = (64, 0, 0);
             var batches = await RunAsync(connectionString, SpillBytes, Map);
             AssertSpilled("service map, key batches throughout", free, batches);
             Assert.True(batches.Spill.AggregationParts < otherAggregations.Spill.AggregationParts / 2, $"before #321: {otherAggregations.Spill}; key batches: {batches.Spill}");
@@ -255,7 +255,10 @@ public abstract class ClickHouseSpillMemoryTests<TBackend>(TBackend fixture) : I
         // threshold alone, at twice the limit of the query's growth. Council r1 (#321) found the batches as first written,
         // with that threshold at 0, never let such an aggregation become two-level, so it never spilled and held every root
         // name; so would a few operations' quantile states over millions of requests. At 32 MiB on 25.8 (4 cores): 232 MiB
-        // in 44 aggregation files, against 500 MiB in none at 0, and 200 MiB before #321 (723 MiB without spilling).
+        // in 44 aggregation files, against 500 MiB in none at 0, and 200 MiB before #321 (723 MiB without spilling). On 16
+        // cores the spilled aggregation feeds the final sort on 16 threads, whose 2 MiB shares write about 130 sort files,
+        // and the search peaked at 520 to 531 MiB, above 0's 495 to 500 (council r4): as for the operations ranking, the
+        // peak grows with cores (#350), so this is a 4-core test, as CI runs it.
         var name = new string('n', 32 * 1024);
         var (store, connectionString) = await OpenAsync();
         using var _ = store;
