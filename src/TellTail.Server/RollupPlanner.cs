@@ -284,19 +284,23 @@ public sealed partial class RollupPlanner(
 
                 // As many were counted for the best already, over it all or a part of that it would count the same in it: no
                 // need to count again (which might fail now, or take the time left).
-                if (known.TryGetValue(best, out var counted) && Holds(best, counted.End, end) && all <= counted.Count)
+                var has = known.TryGetValue(best, out var counted);
+                if (has && all <= counted.Count && Holds(best, counted.End, end))
                 {
                     continue;
                 }
 
-                // The best so far can't be counted over it all (a failed read over part of it isn't enough), or not in the
-                // time left: this one answers.
+                // Until the best so far is counted over it all too, or if the time runs out first: the one that has counted
+                // more, though the best's count may end earlier. One never counted from the start has none to set against it.
                 var before = best;
-                (best, byCount) = (candidate, true);
-                if (await CountAsync(before, from, end) is { } most && all <= most)
+                (best, byCount) = (has && all <= counted.Count ? before : candidate, true);
+                if (has && counted.End == end)
                 {
-                    best = before;
+                    continue;
                 }
+
+                // One whose read fails here isn't kept for what it counted of a part.
+                best = await CountAsync(before, from, end) is { } most && all <= most ? before : candidate;
             }
         }
 

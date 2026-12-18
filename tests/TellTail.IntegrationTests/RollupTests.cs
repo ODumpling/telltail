@@ -1217,11 +1217,15 @@ public sealed class RollupTests : IAsyncDisposable
     }
 
     // What a rollup counted up to the middle of one of its buckets isn't in what it counts further on: it read that bucket's
-    // events then, and reads the bucket now, which may have missed late ones.
-    [Fact]
-    public async Task A_count_that_ends_inside_a_bucket_is_made_again_over_a_longer_range()
+    // events then, and reads the bucket now, which may have missed late ones. If there is no time to count it again, the
+    // larger count stands; if that read fails, the one read over it all answers.
+    [Theory]
+    [InlineData("fewer", "less")]
+    [InlineData("stalls", "widest")]
+    [InlineData("fails", "less")]
+    public async Task A_count_that_ends_inside_a_bucket_is_made_again_over_a_longer_range(string again, string answers)
     {
-        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var server = Server(new() { ["Query:Timeout"] = again == "stalls" ? "00:00:12" : "00:01:00" }, s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
         var client = server.CreateAuthenticatedClient();
         var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
         const string Query = "select count(*) group by @Service";
@@ -1238,18 +1242,60 @@ public sealed class RollupTests : IAsyncDisposable
         var (middle, built) = (now.AddHours(-21), now.AddHours(-2));
         store.Watermarks = key => keys[key] == "behind" ? middle : built;
         server.Services.GetRequiredService<RollupCatalog>().Invalidate();
-        store.Counting = (read, _) => Task.FromResult<long?>((keys[read.Key], read.Events.To == middle) switch
+        store.Counting = async (read, ct) =>
         {
-            ("widest", true) => 200,
-            ("widest", false) => 100,
-            ("behind", _) => 50,
-            _ => 105,
-        });
+            switch (keys[read.Key], read.Events.To == middle)
+            {
+                case ("widest", true):
+                    return 200;
+                case ("widest", false) when read.Events.From < now.AddDays(-20) && again != "fewer":
+                    if (again == "stalls")
+                    {
+                        await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                    }
+
+                    throw new IOException("Disk on fire.");
+                case ("widest", false):
+                    return 100;
+                case ("behind", _):
+                    return 50;
+                default:
+                    return 105;
+            }
+        };
         await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(
             new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = now.AddDays(-30), To = now, Now = now }, Ct);
 
         Assert.Contains(store.Read, r => keys[r.Key] == "widest" && r.Events.To == middle);
-        Assert.Equal("less", keys[Assert.Single(store.Read, r => r.Events.Query.GroupBy.Count > 0).Key]);
+        Assert.Contains(store.Read, r => keys[r.Key] == "widest" && r.Events.To != middle && r.Events.From < now.AddDays(-20));
+        Assert.Equal(answers, keys[Assert.Single(store.Read, r => r.Events.Query.GroupBy.Count > 0).Key]);
+    }
+
+    // One that counted more than the best over the same range has won: counting the best over it again would only take the
+    // time of the next.
+    [Fact]
+    public async Task No_rollup_is_counted_twice_over_the_same_range()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        const string Query = "select count(*) group by @Service";
+        var now = DateTimeOffset.UtcNow;
+        await CreateAsync(client, new { name = "widest", query = Query, interval = "1h" });
+        await CreateAsync(client, new { name = "second", query = Query, interval = "5m" });
+        await CreateAsync(client, new { name = "more", query = Query, interval = "1h", retainDays = 15 });
+        await CreateAsync(client, new { name = "most", query = Query, interval = "1h", retainDays = 10 });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
+        using var scope = server.Services.CreateScope();
+        var keys = await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.ToDictionaryAsync(r => r.DataKey, r => r.Name, Ct);
+        store.Counting = (read, _) => Task.FromResult<long?>(keys[read.Key] switch { "widest" => 1_000, "second" => 900, "more" => 2_000, _ => 3_000 });
+
+        await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(
+            new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = now.AddDays(-30), To = now, Now = now }, Ct);
+        Assert.Equal("most", keys[Assert.Single(store.Read, r => r.Events.Query.GroupBy.Count > 0).Key]);
+        Assert.All(
+            store.Read.Where(r => r.Events.Query.GroupBy.Count == 0).GroupBy(r => (keys[r.Key], r.Events.From, r.Events.To)),
+            reads => Assert.True(reads.Count() == 1, $"{reads.Key} was counted {reads.Count()} times"));
     }
 
     // Reading which rollups there are counts as choosing one.
