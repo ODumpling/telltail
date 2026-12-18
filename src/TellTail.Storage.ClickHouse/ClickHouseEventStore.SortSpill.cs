@@ -220,7 +220,8 @@ public sealed partial class ClickHouseEventStore
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
     /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), and the most memory a query
     /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them), and the server's
-    /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it). A server that won't show
+    /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it, or if it fails or doesn't
+    /// come within the deadline, the user's settings standing). A server that won't show
     /// its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the
     /// shapes that give the same results everywhere, with no cap known; a cancelled open is cancelled. Called when the
     /// store opens; internal for tests.
@@ -269,10 +270,11 @@ public sealed partial class ClickHouseEventStore
                     serverMemory = Bytes(serverReader.GetString(1));
                 }
             }
-            catch (Exception) when (!deadline.IsCancellationRequested)
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
             {
-                // A user that may not read the server's own settings (select_from_system_db_requires_grant): the caps
-                // its profile has.
+                // A user that may not read the server's own settings (select_from_system_db_requires_grant), or an answer
+                // that stalls past what is left of the deadline (behind a load balancer, another server): what the user's
+                // settings said stands, with the server's limit unknown.
             }
         }
         catch (Exception e)

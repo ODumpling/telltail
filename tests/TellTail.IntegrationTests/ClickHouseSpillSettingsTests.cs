@@ -362,6 +362,25 @@ public sealed class ClickHouseSpillSettingsTests
     }
 
     [Fact]
+    public async Task A_server_s_memory_limit_that_stalls_past_the_deadline_is_unknown_and_the_rest_is_read()
+    {
+        // Behind a load balancer the second read may reach another server (council r4): the user's settings stand.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (ClickHouseEventStore.AggregationMemoryTrackerSetting, "1"), (Memory, "188743680")), null)
+            : null;
+        server.Stall = sql => sql.Contains("system.server_settings", StringComparison.Ordinal);
+        using var store = server.Connect(new ManualTime());
+        store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
+        store.ServerMemoryLimit = 1;
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((true, false, 188_743_680L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.Null(store.ServerSpillingUnread);
+    }
+
+    [Fact]
     public async Task A_server_that_wont_show_its_settings_gets_the_shapes_that_run_everywhere()
     {
         await using var server = await FakeClickHouse.StartAsync(_ => null);
@@ -369,11 +388,11 @@ public sealed class ClickHouseSpillSettingsTests
             ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(name, value) ON system.settings. (ACCESS_DENIED)"))
             : null;
         using var store = server.Connect(new ManualTime());
-        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit) = (true, false, 1);
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit) = (true, false, 1, 1);
 
         await store.ReadServerSpillingAsync(Ct);
 
-        Assert.Equal((false, true, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit));
+        Assert.Equal((false, true, 0L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
         Assert.Contains("ACCESS_DENIED", store.ServerSpillingUnread, StringComparison.Ordinal);
     }
 
@@ -388,11 +407,11 @@ public sealed class ClickHouseSpillSettingsTests
             : null;
         server.Gzip = sql => sql.Contains("system.settings", StringComparison.Ordinal);
         using var store = server.Connect(new ManualTime());
-        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit) = (true, false, 1);
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit) = (true, false, 1, 1);
 
         await store.ReadServerSpillingAsync(Ct);
 
-        Assert.Equal((false, true, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit));
+        Assert.Equal((false, true, 0L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
         Assert.StartsWith(nameof(InvalidDataException), store.ServerSpillingUnread, StringComparison.Ordinal);
     }
 
@@ -403,14 +422,14 @@ public sealed class ClickHouseSpillSettingsTests
         server.Stall = sql => sql.Contains("system.settings", StringComparison.Ordinal);
         using var store = server.Connect(new ManualTime());
         store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
-        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit) = (true, false, 1);
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit) = (true, false, 1, 1);
 
         // A store opening during ingest (the dual writes of a migration) doesn't wait on the connection for it.
         var timer = System.Diagnostics.Stopwatch.StartNew();
         await store.ReadServerSpillingAsync(Ct);
 
         Assert.InRange(timer.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(30));
-        Assert.Equal((false, true, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit));
+        Assert.Equal((false, true, 0L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
         Assert.Equal("no answer within 1 s", store.ServerSpillingUnread);
     }
 
