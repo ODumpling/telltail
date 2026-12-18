@@ -22,7 +22,7 @@ public sealed partial class AccessControlTests
 
     private sealed record Rule(string Title, string Query, params int[] ChannelIds)
     {
-        public string Operator => ">";
+        public string Operator { get; init; } = ">";
 
         public double Threshold { get; init; }
 
@@ -299,10 +299,14 @@ public sealed partial class AccessControlTests
         var id = await CreateAlertAsync(ed, both);
         // Of each service, one event is tenant a's and one b's: not met any more once ed reads a's only.
         var grouped = await CreateAlertAsync(ed, new Rule("Grouped", "select count(*) group by @Service", hook) { Threshold = 1 });
-        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
-        await Runner.EvaluateAsync(grouped, T0.AddSeconds(30), Ct);
+        var byTenant = await CreateAlertAsync(ed, new Rule("By tenant", "select count(*) group by Tenant", hook) { Threshold = 1 });
+        foreach (var rule in new[] { id, grouped, byTenant })
+        {
+            await Runner.EvaluateAsync(rule, T0.AddSeconds(30), Ct);
+        }
+
         Assert.All(receiver.Deliveries, d => Assert.Equal(T0.AddSeconds(30), Since(d)));
-        Assert.Equal(3, receiver.Deliveries.Count);
+        Assert.Equal(5, receiver.Deliveries.Count);
         receiver.Deliveries.Clear();
 
         // The firing goes on in what ed reads, and a channel added then is told it as ed sees it.
@@ -317,26 +321,63 @@ public sealed partial class AccessControlTests
         receiver.Deliveries.Clear();
 
         // So are the resolves of the groups, when they fail and are sent again too: the receiver's answer may repeat it.
-        // One of them was due already, for a reason learned from all ed read before.
+        // Two of them were due already, for a reason learned from all ed read before: one of a group ed still reads
+        // something of, and one of a group they read nothing of.
         using (var scope = _server.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-            var group = (await db.AlertGroups.Where(g => g.RuleId == grouped).ToListAsync(Ct)).Single(g => g.Name.Contains("web", StringComparison.Ordinal));
-            (group.Status, group.FiringSince, group.FiringNotified) = (AlertStatus.Ok, null, false);
-            group.Channels = [Assert.Single(group.Channels) with { FiringSince = T0.AddSeconds(30), ResolveDueSince = T0.AddSeconds(35), ResolveReason = "Learned before" }];
+            foreach (var group in await db.AlertGroups.Where(g => g.Name == "@Service = web" || g.Name == "Tenant = b").ToListAsync(Ct))
+            {
+                (group.Status, group.FiringSince, group.FiringNotified) = (AlertStatus.Ok, null, false);
+                group.Channels = [Assert.Single(group.Channels) with { FiringSince = T0.AddSeconds(30), ResolveDueSince = T0.AddSeconds(35), ResolveReason = "Learned before" }];
+            }
+
             await db.SaveChangesAsync(Ct);
         }
 
         receiver.OnDelivery = _ => Task.FromResult<HttpStatusCode?>(HttpStatusCode.ServiceUnavailable);
         await Runner.EvaluateAsync(grouped, T0.AddSeconds(40), Ct);
+        await Runner.EvaluateAsync(byTenant, T0.AddSeconds(40), Ct);
         receiver.OnDelivery = null;
         await Runner.EvaluateAsync(grouped, T0.AddSeconds(50), Ct);
-        Assert.Contains(receiver.Deliveries, d => d.Json.GetProperty("at").GetDateTimeOffset() == T0.AddSeconds(50));
+        await Runner.EvaluateAsync(byTenant, T0.AddSeconds(50), Ct);
+        Assert.Equal(3, receiver.Deliveries.Count(d => d.Json.GetProperty("at").GetDateTimeOffset() == T0.AddSeconds(50)));
         Assert.All(Statuses(receiver), s => Assert.Equal("resolved", s));
-        Assert.Equal(["@Service = api", "@Service = web"], receiver.Deliveries.Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Distinct().Order(StringComparer.Ordinal));
+        Assert.Equal(["@Service = api", "@Service = web", "Tenant = b"], receiver.Deliveries.Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Distinct().Order(StringComparer.Ordinal));
         Assert.All(receiver.Deliveries, d => Assert.Equal((T0.AddSeconds(40), AlertScopes.ScopeChangedReason), (Since(d), d.Json.GetProperty("reason").GetString())));
 
         static DateTimeOffset Since(WebhookReceiver.Delivery delivery) => delivery.Json.GetProperty("firingSince").GetDateTimeOffset();
+    }
+
+    [Theory]
+    [InlineData("select count(*)", 3)]
+    [InlineData("select count(*) group by @Service", 2)]
+    public async Task A_resolve_of_a_scope_change_tells_nothing_of_what_the_new_scope_reads(string query, int threshold)
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var otherId = await CreateUserAsync("other", Role.Viewer);
+        var policy = await PolicyAsync(TenantA(users: [edId], roles: []));
+        var ed = await SignInAsync("ed");
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+
+        // Fires on tenant a's events being few; not met with everyone's, once ed reads them for a while.
+        var id = await CreateAlertAsync(ed, new Rule("Few", query, hook) { Operator = "<", Threshold = threshold });
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+        Assert.All(Statuses(receiver), s => Assert.Equal("firing", s));
+        receiver.Deliveries.Clear();
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", TenantA(users: [otherId], roles: []), Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, T0.AddSeconds(40), Ct);
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{policy}", TenantA(users: [edId], roles: []), Ct)).EnsureSuccessStatusCode();
+
+        // What resolved was fired through their policy, so it is theirs to see: that it resolved, not at what value.
+        Assert.NotEmpty(receiver.Deliveries);
+        Assert.All(receiver.Deliveries, d => Assert.Equal(("resolved", JsonValueKind.Null), (d.Json.GetProperty("status").GetString(), d.Json.GetProperty("value").ValueKind)));
+        var history = await HistoryAsync(ed, id);
+        Assert.Contains(history, e => e.Kind == "fired" && e.Value < threshold);
+        Assert.Contains(history, e => e.Kind == "resolved");
+        Assert.All(history.Where(e => e.Kind == "resolved"), e => Assert.Null(e.Value));
     }
 
     [Fact]
