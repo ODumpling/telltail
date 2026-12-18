@@ -7,8 +7,10 @@ using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Rollups;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
+using TellTail.Query.Rollups;
 using TellTail.Storage.ClickHouse;
 using static TellTail.Server.StorageAdminEndpoints;
 
@@ -388,6 +390,48 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         await store.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
         await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
         Assert.Empty(await store.SearchAsync(new EventSearch(), Ct));
+    }
+
+    // A range written again holds the groups its events have now, not ones since gone, and its rows and state replace
+    // those a node whose clock ran ahead wrote (versions far past this clock).
+    [Fact]
+    public async Task A_rollup_range_written_again_holds_only_its_events_whatever_the_clock()
+    {
+        var server = fixture.Server(out var database);
+        await PostAsync(
+            server.CreateAuthenticatedClient(),
+            """
+            [
+              { "timestamp": "2026-11-02T00:05:00Z", "service": "api", "message": "a" },
+              { "timestamp": "2026-11-02T00:10:00Z", "service": "gone", "message": "b" },
+              { "timestamp": "2026-11-02T00:15:00Z", "service": "api", "message": "c" }
+            ]
+            """);
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
+        var key = Guid.NewGuid();
+        var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
+        await store.StartRollupAsync(key, shape.Signature, from, Ct);
+        await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct);
+
+        using var ch = fixture.Client(database);
+        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_rows SELECT key, bucket, texts, numbers, vals, 9000000000000000000 FROM rollup_rows FINAL", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, signature, watermark, since, floor, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("DELETE FROM events WHERE service = 'gone'", null, null, Ct);
+
+        await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: false), Ct);
+        await store.AdvanceRollupAsync(key, from.AddHours(1), from.AddHours(2), Ct);
+
+        Assert.Equal(from.AddHours(2), (await store.ListRollupsAsync(Ct))[key].Watermark);
+        var rows = await Row(ch, $"SELECT groupArray(assumeNotNull(texts[1])), groupArray(assumeNotNull(vals[1])) FROM rollup_rows FINAL WHERE key = '{key}'");
+        Assert.Equal(["api"], (string[])rows[0]!);
+        Assert.Equal([2.0], (double[])rows[1]!);
+
+        // Expired buckets: the floor moves first, and stays (a later, older expiry never moves it back).
+        await store.ExpireRollupAsync(key, from.AddHours(1), Ct);
+        await store.ExpireRollupAsync(key, from, Ct);
+        Assert.Equal(from.AddHours(1), (await store.ListRollupsAsync(Ct))[key].Floor);
+        Assert.Equal(0UL, Convert.ToUInt64((await Row(ch, $"SELECT count() FROM rollup_rows FINAL WHERE key = '{key}'"))[0], CultureInfo.InvariantCulture));
     }
 
     private async Task AssertStoppedAsync(string queryId)

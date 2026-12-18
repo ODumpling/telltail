@@ -185,4 +185,26 @@ public sealed class RollupTests
         Assert.Contains("GROUP BY bucket, t0, t1", states, StringComparison.Ordinal);
         Assert.Contains("WHERE timestamp >= $f", states, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData("@Service = 'debug'", "@Service = 'payments'", true)]
+    [InlineData("@Service = 'debug'", "@Service in ['api', 'web'] and @Level = 'Error'", true)]
+    [InlineData("@Level in ['Debug', 'Verbose']", "@Level = 'Error' and Status = 500", true)]
+    [InlineData("Status = 500", "Status = '500'", true)]
+    [InlineData("Status = 0", "Status = -0", false)]
+    [InlineData("@Service = 'debug'", "@Service = 'Debug'", true)]
+    [InlineData("@Service = 'debug'", "@Service = 'debug' and @Level = 'Error'", false)]
+    [InlineData("@Service = 'debug'", "@Service in ['debug', 'web']", false)]
+    [InlineData("@Service = 'debug'", "@Level = 'Error'", false)]
+    [InlineData("@Service = 'debug' or @Service = 'x'", "@Service = 'payments'", false)]
+    [InlineData("not (@Service = 'debug')", "@Service = 'debug'", false)]
+    [InlineData("@Service != 'debug'", "@Service = 'debug'", false)]
+    [InlineData("@Service = 'debug'", null, false)]
+    public void Two_filters_are_disjoint_only_when_their_equalities_show_it(string a, string? b, bool disjoint)
+    {
+        var left = TqlParser.Parse(a);
+        var right = b is null ? null : TqlParser.Parse(b);
+        Assert.Equal(disjoint, PredicateOverlap.Disjoint(left, right));
+        Assert.Equal(disjoint, PredicateOverlap.Disjoint(right, left));
+    }
 }

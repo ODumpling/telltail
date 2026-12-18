@@ -10,9 +10,10 @@ namespace TellTail.Core.Rollups;
 /// whenever what it stores does (its query or interval), so rows are never read under another definition.
 /// </summary>
 /// <remarks>
-/// A rollup covers every bucket before its watermark: rows are written a bucket range at a time, for every event the store
-/// holds there, and the watermark only moves forward past ranges written (or holding no events). Writing a range again
-/// replaces its rows, so a range written twice (a leader that failed over part-way) holds it once.
+/// A rollup covers every bucket before its watermark and not before its floor (where its expired buckets end): rows are
+/// written a bucket range at a time, for every event the store holds there, and the watermark only moves forward past
+/// ranges written (or holding no events). Writing a range again replaces all its rows (groups the events no longer have
+/// included), so a range written twice (a leader that failed over part-way) holds it once.
 /// </remarks>
 public interface IRollupStore
 {
@@ -23,8 +24,8 @@ public interface IRollupStore
     Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Starts a rollup: no rows, covered up to <paramref name="watermark"/> (where it starts reading events), rows in
-    /// <paramref name="signature"/>'s layout. Replaces whatever the key held.
+    /// Starts a rollup: no rows, covered up to <paramref name="watermark"/> (where it starts reading events, its
+    /// <see cref="RollupProgress.Since"/>), rows in <paramref name="signature"/>'s layout. Replaces whatever the key held.
     /// </summary>
     Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken = default);
 
@@ -41,7 +42,10 @@ public interface IRollupStore
     /// <summary>Deletes a rollup's rows and watermark.</summary>
     Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default);
 
-    /// <summary>Deletes a rollup's rows of buckets before <paramref name="before"/> (its retention).</summary>
+    /// <summary>
+    /// Deletes a rollup's rows of buckets before <paramref name="before"/> (its retention), its floor moving there first
+    /// (never back), so no read takes the deleted buckets as covered.
+    /// </summary>
     Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -53,8 +57,21 @@ public interface IRollupStore
     Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default);
 }
 
-/// <summary>How far a rollup's rows reach (every bucket before <paramref name="Watermark"/>), in <paramref name="Signature"/>'s layout (<see cref="RollupShape.Signature"/>).</summary>
-public sealed record RollupProgress(DateTimeOffset Watermark, string Signature);
+/// <summary>
+/// How far a rollup's rows reach: every bucket before <paramref name="Watermark"/> and not before <paramref name="Floor"/>
+/// (null: from the start; buckets before it expired), in <paramref name="Signature"/>'s layout
+/// (<see cref="RollupShape.Signature"/>).
+/// </summary>
+/// <param name="Since">
+/// Where it started reading events (the oldest stored then): before it, its buckets are empty, as the events were then,
+/// where an older rollup may still count events since deleted.
+/// </param>
+public sealed record RollupProgress(DateTimeOffset Watermark, string Signature, DateTimeOffset Since, DateTimeOffset? Floor = null)
+{
+    /// <summary>Whether its rows hold every bucket from <paramref name="from"/> (null: the start) to <paramref name="to"/>.</summary>
+    public bool Covers(DateTimeOffset? from, DateTimeOffset to) =>
+        to <= Watermark && (Floor is not { } floor || from is { } start && start >= floor);
+}
 
 /// <summary>Rows to write: <paramref name="Shape"/>'s partial aggregates of the events from <paramref name="From"/> to <paramref name="To"/>.</summary>
 /// <param name="Advance">Also move the watermark from <paramref name="From"/> to <paramref name="To"/> (it must be at <paramref name="From"/>).</param>

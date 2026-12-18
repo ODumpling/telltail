@@ -79,14 +79,18 @@ next one that writes the same range again leave it right.
 **Late events.** An event that arrives after its bucket was built (an agent catching up, a backfill, a clock behind)
 would be missing from the rollup. Every node notes the hours of events committed more than half of `Rollups:Lag`
 after their timestamp, and saves them every 2 seconds; the leader then builds those hours again in each rollup that has
-passed them. Limits: a node that stops within those 2 seconds loses its notes; events imported with the `migrate
-events` command bypass ingest and aren't noted; and hours older than the shortest event retention (less an hour) aren't
-built again, since retention may have deleted some of their events. **Rebuild** a rollup (its menu, or
-`POST /api/rollups/{id}/rebuild`) to build it again from the events stored now.
+passed them, the first 48 hours noted each pass (a day of buckets per write). Limits: a node that stops within those 2
+seconds loses its notes; events imported with the `migrate events` command bypass ingest and aren't noted; and a
+rollup doesn't build again hours older than the event retention that may apply to its events (less an hour), since
+retention may have deleted some of them: the **Events** setting, and each [retention rule](/operations/retention#rules-by-level-or-filter)
+unless its filter and the rollup's can't match the same event (both compare the same property with `=` or `in` and
+share no value, such as a rule for `@Service = 'debug'` and a rollup of `@Service = 'payments'`). **Rebuild** a
+rollup (its menu, or `POST /api/rollups/{id}/rebuild`) to build it again from the events stored now.
 
 **Changing a rollup.** A new query (other than how it is written) or interval builds its buckets again from the
 events, and queries read the events until they are; renaming it, or changing its description or retention, keeps them.
-The old buckets, and those of a deleted rollup, are deleted a few minutes later, once no node still reads them.
+The old buckets, and those of a deleted rollup, are deleted a few minutes later (2 minutes, or longer than a query may
+run: `Query:Timeout`), once no node still reads them.
 
 ## Retention
 
@@ -97,7 +101,10 @@ last year counts the events of the whole year, while the same query with `rollup
 counts only the events still stored. Per-filter retention rules make the difference finer: a bucket counts the events
 it had when it was built.
 
-A query over a range older than a rollup's retention reads the events there (if any are left).
+A query over a range older than a rollup's retention reads the events there (if any are left), and so does one over
+buckets that expired: keeping a rollup longer later doesn't bring them back. With several matching rollups, a query
+whose range starts before one of them started reads the one started first, which may still count events retention has
+deleted since.
 
 ## Storage
 

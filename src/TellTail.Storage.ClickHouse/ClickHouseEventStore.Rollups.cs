@@ -12,23 +12,16 @@ namespace TellTail.Storage.ClickHouse;
 
 /// <summary>
 /// Rollups (<see cref="IRollupStore"/>) in <c>rollup_rows</c> and <c>rollup_state</c> (<see cref="ClickHouseSchema"/>,
-/// steps 9 and 10). Both are ReplacingMergeTree tables read with <c>FINAL</c>: a range written again replaces its rows
-/// (by the group's keys, the latest write winning), and a rollup's watermark is its latest one. A range is written before
-/// the watermark moves past it, so a read never takes a range the watermark covers that isn't there.
+/// steps 9 and 10). Both are ReplacingMergeTree tables read with <c>FINAL</c>, each write with a version above every
+/// earlier one of its rows (so a leader whose clock is behind still replaces them): a range written again replaces its
+/// rows (by the group's keys) and then deletes the older ones left, and a rollup's state is its latest row. A range is
+/// written before the watermark moves past it, and the floor moves before buckets expire, so a read never takes a range
+/// as covered that isn't there.
 /// </summary>
 public sealed partial class ClickHouseEventStore : IRollupStore
 {
     public async Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default) =>
-        await ReadAsync("SELECT key, watermark, signature FROM rollup_state FINAL", null, async reader =>
-        {
-            var rollups = new Dictionary<Guid, RollupProgress>();
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                rollups[reader.GetGuid(0)] = new RollupProgress(Utc(reader.GetValue(1)), reader.GetString(2));
-            }
-
-            return (IReadOnlyDictionary<Guid, RollupProgress>)rollups;
-        }, cancellationToken);
+        (await RollupStatesAsync(null, cancellationToken)).ToDictionary(s => s.Key, s => s.Value.Progress);
 
     public async Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default)
     {
@@ -41,14 +34,16 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
     public async Task StartRollupAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken = default)
     {
-        // Whatever the key held goes first: the new watermark may be earlier than the old, which would win by version.
+        // Whatever the key held goes first.
+        var previous = await RollupStateAsync(key, cancellationToken);
         await DeleteRollupAsync(key, cancellationToken);
-        await SetWatermarkAsync(key, signature, watermark, cancellationToken);
+        await SetStateAsync(key, new RollupProgress(watermark, signature, watermark), previous?.Version, cancellationToken);
     }
 
     /// <inheritdoc />
     /// <remarks>
-    /// One <c>INSERT ... SELECT</c> from the events; the rows replace the range's earlier ones by version. With
+    /// One <c>INSERT ... SELECT</c> from the events, at a version above the range's earlier rows: they replace those of
+    /// the same groups at once (FINAL), and the earlier rows left (groups the range no longer has) are deleted next. With
     /// <see cref="RollupWrite.Advance"/>, the watermark moves once they are in. Refused when the rollup isn't there, when
     /// <c>Advance</c> finds its watermark elsewhere than <see cref="RollupWrite.From"/>, or when a range written again
     /// reaches past it.
@@ -56,7 +51,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     public async Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(write);
-        var progress = (await ListRollupsAsync(cancellationToken)).GetValueOrDefault(write.Key)
+        var (progress, stateVersion) = await RollupStateAsync(write.Key, cancellationToken)
             ?? throw new InvalidOperationException($"Rollup {write.Key} isn't in the store (deleted meanwhile).");
         if (write.Advance ? progress.Watermark != write.From : write.To > progress.Watermark)
         {
@@ -69,29 +64,41 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         var states = SqlTranslator.TranslateRollupStates(write.Shape, ClickHouseDialect.Instance, new RollupEvents("events", conditions));
         AddParameters(parameters, states.Parameters);
         parameters.AddParameter("r_key", write.Key);
-        parameters.AddParameter("r_version", (ulong)DateTimeOffset.UtcNow.UtcTicks);
+        var range = new ClickHouseParameterCollection();
+        range.AddParameter("r_key", write.Key);
+        range.AddParameter("r_from", Microseconds(write.From));
+        range.AddParameter("r_to", Microseconds(write.To));
+        const string InRange = "key = {r_key:UUID} AND bucket >= {r_from:DateTime64(9, 'UTC')} AND bucket < {r_to:DateTime64(9, 'UTC')}";
+        var earlier = await ReadAsync($"SELECT max(version) FROM rollup_rows WHERE {InRange}", range, async reader =>
+            await reader.ReadAsync(cancellationToken) && !reader.IsDBNull(0) ? Convert.ToUInt64(reader.GetValue(0), CultureInfo.InvariantCulture) : 0UL, cancellationToken);
+        var version = NextVersion(earlier);
+        parameters.AddParameter("r_version", version);
         var sql =
             "INSERT INTO rollup_rows (key, bucket, texts, numbers, vals, version) "
             + $"SELECT {{r_key:UUID}}, bucket, CAST({write.Shape.TextList} AS Array(Nullable(String))), "
             + $"CAST({write.Shape.NumberList} AS Array(Nullable(Float64))), CAST({write.Shape.StateList} AS Array(Nullable(Float64))), {{r_version:UInt64}} "
             + $"FROM ({states.Sql})";
         await WriteAsync(sql, parameters, cancellationToken);
+        if (earlier > 0)
+        {
+            range.AddParameter("r_version", version);
+            await WriteAsync($"DELETE FROM rollup_rows WHERE {InRange} AND version < {{r_version:UInt64}}", range, cancellationToken);
+        }
 
         if (write.Advance)
         {
-            await SetWatermarkAsync(write.Key, progress.Signature, write.To, cancellationToken);
+            await SetStateAsync(write.Key, progress with { Watermark = write.To }, stateVersion, cancellationToken);
         }
     }
 
     public async Task AdvanceRollupAsync(Guid key, DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken = default)
     {
-        var progress = (await ListRollupsAsync(cancellationToken)).GetValueOrDefault(key);
-        if (progress?.Watermark != from)
+        if (await RollupStateAsync(key, cancellationToken) is not ({ } progress, var version) || progress.Watermark != from)
         {
             throw new InvalidOperationException($"Rollup {key} doesn't reach {from:O} (deleted or moved meanwhile).");
         }
 
-        await SetWatermarkAsync(key, progress.Signature, to, cancellationToken);
+        await SetStateAsync(key, progress with { Watermark = to }, version, cancellationToken);
     }
 
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
@@ -106,6 +113,17 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
     public async Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default)
     {
+        // The floor first: a read never takes the buckets being deleted as covered.
+        if (await RollupStateAsync(key, cancellationToken) is not ({ } progress, var version))
+        {
+            return;
+        }
+
+        if (progress.Floor is not { } floor || floor < before)
+        {
+            await SetStateAsync(key, progress with { Floor = before }, version, cancellationToken);
+        }
+
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("r_key", key);
         parameters.AddParameter("r_before", Microseconds(before));
@@ -117,6 +135,13 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         ArgumentNullException.ThrowIfNull(aggregation);
         var query = aggregation.Events.Query;
         var shape = aggregation.Match.Shape;
+
+        // As the caller saw it a moment ago (rows aren't deleted until well after it moves: RollupRunner.OrphanGrace).
+        if (await RollupStateAsync(aggregation.Key, cancellationToken) is not ({ } state, _) || !state.Covers(aggregation.RowsFrom, aggregation.RowsTo))
+        {
+            throw new InvalidOperationException($"Rollup {aggregation.Key} no longer covers {aggregation.RowsFrom:O} to {aggregation.RowsTo:O}.");
+        }
+
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("r_key", aggregation.Key);
         parameters.AddParameter("r_to", Microseconds(aggregation.RowsTo));
@@ -190,19 +215,55 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         }, cancellationToken);
     }
 
-    // A watermark row; the latest watermark wins (its version is its time).
-    private async Task SetWatermarkAsync(Guid key, string signature, DateTimeOffset watermark, CancellationToken cancellationToken)
+    // Each rollup's latest state (one's, or every one's), with its version.
+    private async Task<Dictionary<Guid, (RollupProgress Progress, ulong Version)>> RollupStatesAsync(Guid? key, CancellationToken cancellationToken)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        if (key is { } k)
+        {
+            parameters.AddParameter("r_key", k);
+        }
+
+        return await ReadAsync(
+            "SELECT key, watermark, signature, since, floor, version FROM rollup_state FINAL" + (key is null ? "" : " WHERE key = {r_key:UUID}"),
+            parameters,
+            async reader =>
+            {
+                var states = new Dictionary<Guid, (RollupProgress, ulong)>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var progress = new RollupProgress(
+                        Utc(reader.GetValue(1)), reader.GetString(2), Utc(reader.GetValue(3)), reader.IsDBNull(4) ? null : Utc(reader.GetValue(4)));
+                    states[reader.GetGuid(0)] = (progress, Convert.ToUInt64(reader.GetValue(5), CultureInfo.InvariantCulture));
+                }
+
+                return states;
+            },
+            cancellationToken);
+    }
+
+    private async Task<(RollupProgress Progress, ulong Version)?> RollupStateAsync(Guid key, CancellationToken cancellationToken) =>
+        (await RollupStatesAsync(key, cancellationToken)).TryGetValue(key, out var state) ? state : null;
+
+    // A state row, at a version above the one it follows (the latest wins).
+    private async Task SetStateAsync(Guid key, RollupProgress progress, ulong? after, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("r_key", key);
-        parameters.AddParameter("r_signature", signature);
-        parameters.AddParameter("r_watermark", Microseconds(watermark));
-        parameters.AddParameter("r_version", (ulong)watermark.UtcTicks);
+        parameters.AddParameter("r_signature", progress.Signature);
+        parameters.AddParameter("r_watermark", Microseconds(progress.Watermark));
+        parameters.AddParameter("r_since", Microseconds(progress.Since));
+        parameters.AddParameter("r_floor", progress.Floor is { } floor ? Microseconds(floor) : null);
+        parameters.AddParameter("r_version", NextVersion(after ?? 0));
         await WriteAsync(
-            "INSERT INTO rollup_state (key, signature, watermark, version) "
-            + "VALUES ({r_key:UUID}, {r_signature:String}, {r_watermark:DateTime64(9, 'UTC')}, {r_version:UInt64})",
+            "INSERT INTO rollup_state (key, signature, watermark, since, floor, version) "
+            + "VALUES ({r_key:UUID}, {r_signature:String}, {r_watermark:DateTime64(9, 'UTC')}, {r_since:DateTime64(9, 'UTC')}, "
+            + "{r_floor:Nullable(DateTime64(9, 'UTC'))}, {r_version:UInt64})",
             parameters, cancellationToken);
     }
+
+    // Above the version given, and the clock's (so rows written later by any node win, whatever its clock says).
+    private static ulong NextVersion(ulong after) => Math.Max(after + 1, (ulong)DateTimeOffset.UtcNow.UtcTicks);
 
     // A statement that writes, under a query id of its own: killed on the server when cancelled (or failing on the
     // client), as reads are (ReadAsync), with the read settings (an INSERT ... SELECT reads a query's worth of SQL).

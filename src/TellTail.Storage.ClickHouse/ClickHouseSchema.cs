@@ -210,8 +210,9 @@ public static class ClickHouseSchema
             """);
 
         // Rollups (ClickHouseEventStore.Rollups.cs): each rollup's partial aggregates per bucket and group, keyed by the
-        // rollup's data key. A range written again (a leader failing over part-way) replaces its rows by version on
-        // merges and in reads (FINAL), so it is never counted twice.
+        // rollup's data key. A range written again (a leader failing over part-way, late events) gets a higher version:
+        // its rows replace the earlier ones on merges and in reads (FINAL), and the earlier ones left (groups the range
+        // no longer has) are deleted, so nothing is counted twice or kept from before.
         yield return (9,
             """
             CREATE TABLE IF NOT EXISTS rollup_rows (
@@ -227,13 +228,16 @@ public static class ClickHouseSchema
             SETTINGS allow_nullable_key = 1
             """);
 
-        // Each rollup's watermark (every bucket before it is in rollup_rows) and row layout; the latest watermark wins.
+        // Each rollup's watermark (every bucket before it is in rollup_rows), floor (buckets before it expired), where it
+        // started and row layout; the latest version wins (each change a higher one than the last, whatever the clock).
         yield return (10,
             """
             CREATE TABLE IF NOT EXISTS rollup_state (
                 key       UUID,
                 signature String,
                 watermark DateTime64(9, 'UTC'),
+                since     DateTime64(9, 'UTC'),
+                floor     Nullable(DateTime64(9, 'UTC')),
                 version   UInt64
             ) ENGINE = ReplacingMergeTree(version)
             ORDER BY key

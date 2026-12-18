@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
@@ -244,21 +245,21 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal((1, 0), (changed.Started, changed.Deleted));
         Assert.Equal(2, (await store.ListRollupsAsync(Ct)).Count);
         await AssertFromRollupAsync(client, "select count(*) group by time(1h)", now.AddHours(-7));
-        Assert.Equal(0, (await runner.RunAsync(now + RollupRunner.OrphanGrace / 2, Ct)).Deleted);
-        Assert.Equal(1, (await runner.RunAsync(now + RollupRunner.OrphanGrace, Ct)).Deleted);
+        Assert.Equal(0, (await runner.RunAsync(now + runner.OrphanGrace / 2, Ct)).Deleted);
+        Assert.Equal(1, (await runner.RunAsync(now + runner.OrphanGrace, Ct)).Deleted);
         var current = Assert.Single(await store.ListRollupsAsync(Ct)).Key;
         Assert.DoesNotContain(current, keys);
 
         // Rebuilt: a new key again.
         (await client.PostAsync($"/api/rollups/{rollup.Id}/rebuild", null, Ct)).EnsureSuccessStatusCode();
-        Assert.Equal(1, (await runner.RunAsync(now + RollupRunner.OrphanGrace, Ct)).Started);
+        Assert.Equal(1, (await runner.RunAsync(now + runner.OrphanGrace, Ct)).Started);
         Assert.Equal(2, (await store.ListRollupsAsync(Ct)).Count);
 
         // Deleted: queries read the events at once; its buckets go after the grace.
         Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync($"/api/rollups/{rollup.Id}", Ct)).StatusCode);
         Assert.False((await QueryAsync(client, new { query = "select count(*)", from = now.AddHours(-7) })).TryGetProperty("rollup", out _));
-        await runner.RunAsync(now + RollupRunner.OrphanGrace * 2, Ct);
-        await runner.RunAsync(now + RollupRunner.OrphanGrace * 4, Ct);
+        await runner.RunAsync(now + runner.OrphanGrace * 2, Ct);
+        await runner.RunAsync(now + runner.OrphanGrace * 4, Ct);
         Assert.Empty(await store.ListRollupsAsync(Ct));
     }
 
@@ -298,23 +299,145 @@ public sealed class RollupTests : IAsyncDisposable
         var raw = await QueryAsync(client, new { query = "select count(*), sum(Bytes)", from = now.AddDays(-7), rollups = false });
         Assert.Equal(raw.GetProperty("rows").GetRawText(), recent.GetProperty("rows").GetRawText());
 
-        // Its older buckets are gone from the store.
+        // Its older buckets are gone from the store, which reads no range before them as covered.
         var store = server.Services.GetRequiredService<IRollupStore>();
         var shape = RollupShape.Parse("select count(*), sum(Bytes)", TimeSpan.FromHours(1));
         var definitions = await server.Services.GetRequiredService<RollupCatalog>().DefinitionsAsync(Ct);
         var key = definitions.Single(d => d.Definition.Name == "short").Definition.DataKey;
+        var floor = RollupPlanner.AlignDown(now.AddDays(-2).AddHours(-1), TimeSpan.FromHours(1));
+        Assert.Equal(floor, (await store.ListRollupsAsync(Ct))[key].Floor);
         var query = TqlParser.ParseAggregate("select count(*)");
-        var old = await store.AggregateRollupAsync(
-            new RollupAggregation
+        var old = new RollupAggregation
+        {
+            Key = key,
+            Match = RollupMatcher.Match(query, shape)!,
+            Events = new EventAggregation { Query = query, From = now.AddDays(-7), To = now.AddDays(-7) },
+            RowsFrom = null,
+            RowsTo = floor,
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(old, Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(old with { RowsFrom = floor - TimeSpan.FromHours(1) }, Ct));
+        await store.AggregateRollupAsync(old with { RowsFrom = floor }, Ct);
+    }
+
+    // A late event's hour noted while a save of that hour runs (after its rebuild read the events) is saved again.
+    [Fact]
+    public async Task An_hour_noted_during_a_save_is_saved_again()
+    {
+        RollupLateEvents? late = null;
+        var during = DateTimeOffset.UtcNow.AddHours(-3);
+        var interceptor = new SaveHook(() => late!.OnCommitted([Event(during.AddMinutes(1))]));
+        var server = Server(services: services => services.ConfigureDbContext<TellTail.Data.SqliteMetadataDbContext>(o => o.AddInterceptors(interceptor)));
+
+        // On its own (the server's doesn't run: rollups are off in tests), so nothing else saves meanwhile.
+        late = new RollupLateEvents(
+            server.Services.GetRequiredService<IServiceScopeFactory>(), Microsoft.Extensions.Options.Options.Create(new RollupOptions()), TimeProvider.System,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<RollupLateEvents>.Instance);
+        using var scope = server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+
+        late.OnCommitted([Event(during)]);
+        interceptor.Armed = true;
+        await late.FlushAsync(Ct);
+        interceptor.Armed = false;
+        Assert.Equal(1, await db.RollupLateHours.CountAsync(Ct));
+        await late.FlushAsync(Ct);
+        Assert.Equal(2, await db.RollupLateHours.CountAsync(Ct));
+    }
+
+    // Late hours: each rollup's within the retention that may hold its events (a rule whose filter can't match them
+    // doesn't count), the first noted taken a pass at a time, all of them dropped when nothing is built.
+    [Fact]
+    public async Task Late_hours_are_built_within_retention_that_may_hold_the_events_a_bounded_number_a_pass()
+    {
+        var now = DateTimeOffset.Parse("2026-11-10T00:00:00Z", CultureInfo.InvariantCulture);
+        var retention = new TellTail.Data.Retention.RetentionSettings
+        {
+            EventsDays = 30,
+            EventRules = [new("@Service = 'debug'", 1), new("@Level in ['Debug', 'Verbose']", 3), new("not a filter (", 20)],
+        };
+        var debugOnly = new TellTail.Data.Retention.RetentionSettings { EventsDays = 30, EventRules = [new("@Service = 'debug'", 1)] };
+        Assert.Equal(now - TimeSpan.FromDays(20) + TimeSpan.FromHours(1), RollupRunner.Horizon(retention, TqlParser.Parse("@Service = 'payments' and @Level = 'Error'"), now));
+        Assert.Equal(now - TimeSpan.FromDays(1) + TimeSpan.FromHours(1), RollupRunner.Horizon(retention, TqlParser.Parse("@Service = 'debug'"), now));
+        Assert.Equal(now - TimeSpan.FromDays(1) + TimeSpan.FromHours(1), RollupRunner.Horizon(retention, null, now));
+        Assert.Equal(now - TimeSpan.FromDays(30) + TimeSpan.FromHours(1), RollupRunner.Horizon(debugOnly, TqlParser.Parse("@Service in ['a', 'b']"), now));
+
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        using var scope = server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+        var first = (long)(DateTimeOffset.UtcNow.AddDays(-5) - DateTimeOffset.UnixEpoch).TotalHours;
+        async Task NoteAsync(int hours)
+        {
+            for (var i = 0; i < hours; i++)
             {
-                Key = key,
-                Match = RollupMatcher.Match(query, shape)!,
-                Events = new EventAggregation { Query = query, From = now.AddDays(-7), To = now.AddDays(-7) },
-                RowsFrom = null,
-                RowsTo = RollupPlanner.AlignDown(now.AddDays(-2).AddHours(-1), TimeSpan.FromHours(1)),
-            },
-            Ct);
-        Assert.Equal("[[0]]", JsonSerializer.Serialize(old.Rows));
+                db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = first + i });
+                db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = first + i });
+            }
+
+            await db.SaveChangesAsync(Ct);
+        }
+
+        await NoteAsync(100);
+        Assert.Equal(0, (await runner.RunAsync(cancellationToken: Ct)).LateHours);
+        Assert.Equal(0, await db.RollupLateHours.CountAsync(Ct));
+
+        await IngestAsync(client, DateTimeOffset.UtcNow.AddDays(-6), DateTimeOffset.UtcNow.AddDays(-1));
+        await CreateAsync(client, new { name = "hours", query = "select count(*)", interval = "1h" });
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        await NoteAsync(100);
+        var pass = await runner.RunAsync(cancellationToken: Ct);
+        Assert.Equal((RollupRunner.MaxLateHoursPerPass, (string?)null), (pass.LateHours, pass.Error));
+        Assert.Equal((100 - RollupRunner.MaxLateHoursPerPass) * 2, await db.RollupLateHours.CountAsync(Ct));
+        Assert.Equal(first + RollupRunner.MaxLateHoursPerPass, await db.RollupLateHours.MinAsync(h => h.Hour, Ct));
+    }
+
+    // A query no bucket boundary fits before (year 1) reads the events; orphaned buckets outlast a long query timeout.
+    [Fact]
+    public async Task Queries_the_rollups_cant_plan_read_the_events()
+    {
+        var server = Server(new Dictionary<string, string> { ["Query:Timeout"] = "00:10:00" });
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddHours(-3), now.AddMinutes(-10));
+        await CreateAsync(client, new { name = "sevens", query = "select count(*)", interval = "7m" });
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        await AssertFromRollupAsync(client, "select count(*)", now.AddHours(-4));
+
+        var all = await QueryAsync(client, new { query = "select count(*)", from = "0001-01-01T00:00:00Z" });
+        Assert.False(all.TryGetProperty("rollup", out _));
+        Assert.Equal(TimeSpan.FromMinutes(10) + RollupCatalog.DefinitionsMaxAge + RollupCatalog.ProgressMaxAge + TimeSpan.FromSeconds(30), runner.OrphanGrace);
+    }
+
+    private static LogEvent Event(DateTimeOffset timestamp) => new()
+    {
+        Id = Guid.CreateVersion7(timestamp),
+        Timestamp = timestamp,
+        IngestedAt = timestamp,
+        Level = "Information",
+        MessageTemplate = "m",
+        Message = "m",
+        TemplateHash = 1,
+    };
+
+    /// <summary>Runs an action while a save is under way (once armed).</summary>
+    private sealed class SaveHook(Action during) : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        public bool Armed { get; set; }
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData, Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Armed)
+            {
+                during();
+            }
+
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
     }
 
     [Theory]
@@ -334,6 +457,8 @@ public sealed class RollupTests : IAsyncDisposable
     [InlineData("2026-11-02T00:10:00Z", "2026-11-02T00:50:00Z", "2026-11-03T00:00:00Z", null, "none", null)]
     [InlineData("2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z", "2026-11-03T00:00:00Z", "2026-11-01T00:00:00Z", "none", null)]
     [InlineData("2026-11-03T00:00:00Z", null, "2026-11-03T00:00:00Z", null, "none", null)]
+    // No bucket boundary before year 1's first hours.
+    [InlineData("0001-01-01T00:00:00Z", null, "2026-11-03T00:00:00Z", null, "none", null)]
     public void A_query_reads_whole_buckets_before_the_watermark_and_after_the_cutoff(
         string? from, string? to, string watermark, string? cutoff, string? rowsFrom, string? rowsTo)
     {

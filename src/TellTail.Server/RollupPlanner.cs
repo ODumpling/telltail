@@ -78,8 +78,9 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// Answers a <c>select</c> query from a rollup when one matches it (<see cref="RollupMatcher"/>) and has built some of
 /// its range: the buckets the rollup has (whole buckets inside the range, before its watermark, not expired), plus the
 /// events in the rest of the range, aggregated the same way, so the result is the one the events give (sums and averages
-/// up to floating-point rounding). Of several that match, the one covering the most of the range, then with the longest
-/// interval, then the oldest.
+/// up to floating-point rounding). Of several that match: where the range starts before one of them started, the one
+/// started first (it may hold events since deleted); then the one covering the most of the range; then the longest
+/// interval; then the oldest. Buckets before a rollup's floor (expired) are never read.
 /// </summary>
 /// <remarks>
 /// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) asks, and only for a query with a range
@@ -98,6 +99,21 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
             return null;
         }
 
+        string? name = null;
+        try
+        {
+            return await AggregateAsync(aggregation, n => name = n, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+        {
+            // Read the events instead: a rollup only ever saves time.
+            LogFailed(ex, name ?? "(choosing one)");
+            return null;
+        }
+    }
+
+    private async Task<AggregateResult?> AggregateAsync(EventAggregation aggregation, Action<string> choosing, CancellationToken cancellationToken)
+    {
         var definitions = await catalog.DefinitionsAsync(cancellationToken);
         if (definitions.Count == 0)
         {
@@ -106,20 +122,20 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
 
         var progress = await catalog.ProgressAsync(cancellationToken);
         var now = aggregation.Now ?? time.GetUtcNow();
-        (RollupEntry Entry, RollupMatch Match, DateTimeOffset? From, DateTimeOffset To)? best = null;
+        (RollupEntry Entry, RollupMatch Match, DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since)? best = null;
         foreach (var entry in definitions)
         {
             if (entry.Shape is not { } shape
                 || !progress.TryGetValue(entry.Definition.DataKey, out var built) || built.Signature != shape.Signature
                 || RollupMatcher.Match(aggregation.Query, shape) is not { } match
-                || Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Cutoff(entry.Definition, now)) is not { } covered)
+                || Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Later(Cutoff(entry.Definition, now), built.Floor)) is not { } covered)
             {
                 continue;
             }
 
-            if (best is not { } b || Better(covered, shape.Interval, (b.From, b.To), b.Match.Shape.Interval))
+            if (best is not { } b || Better(aggregation.From, (covered.From, covered.To, built.Since), shape.Interval, (b.From, b.To, b.Since), b.Match.Shape.Interval))
             {
-                best = (entry, match, covered.From, covered.To);
+                best = (entry, match, covered.From, covered.To, built.Since);
             }
         }
 
@@ -128,26 +144,18 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
             return null;
         }
 
-        try
-        {
-            var result = await store.AggregateRollupAsync(
-                new RollupAggregation
-                {
-                    Key = chosen.Entry.Definition.DataKey,
-                    Match = chosen.Match,
-                    Events = aggregation,
-                    RowsFrom = chosen.From,
-                    RowsTo = chosen.To,
-                },
-                cancellationToken);
-            return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.From, chosen.To) };
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
-        {
-            // Read the events instead: a rollup only ever saves time.
-            LogFailed(ex, chosen.Entry.Definition.Name);
-            return null;
-        }
+        choosing(chosen.Entry.Definition.Name);
+        var result = await store.AggregateRollupAsync(
+            new RollupAggregation
+            {
+                Key = chosen.Entry.Definition.DataKey,
+                Match = chosen.Match,
+                Events = aggregation,
+                RowsFrom = chosen.From,
+                RowsTo = chosen.To,
+            },
+            cancellationToken);
+        return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.From, chosen.To) };
     }
 
     /// <summary>
@@ -162,6 +170,12 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         DateTimeOffset? rowsFrom = null;
         if (from is { } f)
         {
+            if (f.UtcTicks < 2 * interval.Ticks)
+            {
+                // No bucket boundary before it (year 1): the events answer.
+                return null;
+            }
+
             rowsFrom = AlignUp(f, interval);
             if (cutoff is { } c && c > rowsFrom)
             {
@@ -176,6 +190,8 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         var rowsTo = to is { } t && AlignDown(t, interval) < watermark ? AlignDown(t, interval) : watermark;
         return rowsFrom is { } start && start >= rowsTo ? null : (rowsFrom, rowsTo);
     }
+
+    private static DateTimeOffset? Later(DateTimeOffset? a, DateTimeOffset? b) => a is null ? b : b is null ? a : a > b ? a : b;
 
     /// <summary>The first bucket a rollup still keeps as of <paramref name="now"/> (null: all of them).</summary>
     public static DateTimeOffset? Cutoff(RollupDefinition rollup, DateTimeOffset now) =>
@@ -195,9 +211,19 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         return down == time ? down : down + interval;
     }
 
-    // Covering more of the range wins (from the start beats any start), then the longer interval (fewer rows).
-    private static bool Better((DateTimeOffset? From, DateTimeOffset To) a, TimeSpan aInterval, (DateTimeOffset? From, DateTimeOffset To) b, TimeSpan bInterval)
+    // Where the range starts before one started (Since, more than a bucket apart: not just aligned differently), the one
+    // started earlier (holding events since deleted, where the other holds what the events still do) wins; then covering
+    // more of the range (from the start beats any start); then the longer interval (fewer rows).
+    private static bool Better(
+        DateTimeOffset? start, (DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) a, TimeSpan aInterval,
+        (DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) b, TimeSpan bInterval)
     {
+        var bucket = aInterval > bInterval ? aInterval : bInterval;
+        if ((a.Since - b.Since).Duration() > bucket && (start is null || start < (a.Since > b.Since ? a.Since : b.Since)))
+        {
+            return a.Since < b.Since;
+        }
+
         if ((a.From is null) != (b.From is null))
         {
             return a.From is null;

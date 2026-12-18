@@ -3,6 +3,10 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
+using TellTail.Core.Rollups;
+using TellTail.Query;
+using TellTail.Query.Rollups;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -150,6 +154,48 @@ public abstract partial class StorageConformanceTests<TBackend>
         await late.FlushAsync(Ct);
         await runner.RunAsync(RollupsBuiltAt.AddMinutes(3), Ct);
         await AssertRollupResultAsync(data, Query, null, null, fromRollup: true);
+    }
+
+    // Buckets a rollup's retention deleted are never read as covered, even once it keeps them longer again: the events
+    // answer there. A read of a range the rollup no longer covers (expired, or deleted since it was chosen) is refused.
+    [Fact]
+    public async Task Expired_buckets_are_read_from_the_events()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, RollupData);
+        var created = await data.Client.PostAsJsonAsync("/api/rollups", new { name = "expiring", query = "select count(*), sum(Bytes) group by @Service", interval = "10m", retainDays = 1 }, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var runner = data.Server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(RollupsBuiltAt, Ct)).Error);
+
+        // A day and 4 hours on (and the hour's margin): the buckets before 03:00 expire.
+        Assert.Null((await runner.RunAsync(RollupsBuiltAt.AddHours(4), Ct)).Error);
+        var store = data.Server.Services.GetRequiredService<IRollupStore>();
+        var (key, progress) = Assert.Single(await store.ListRollupsAsync(Ct));
+        Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), progress.Floor);
+
+        // Kept for years now (the same buckets): those before 03:00 come from the events.
+        (await data.Client.PutAsJsonAsync($"/api/rollups/{id}", new { name = "expiring", query = "select count(*), sum(Bytes) group by @Service", interval = "10m", retainDays = 3650 }, Ct)).EnsureSuccessStatusCode();
+        const string Query = "select count(*), sum(Bytes) group by @Service";
+        var fast = await AssertRollupResultAsync(data, Query, "2026-11-02T00:00:00Z", "2026-11-02T06:00:00Z", fromRollup: true);
+        Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), fast.GetProperty("rollup").GetProperty("from").GetDateTimeOffset());
+        await AssertRollupResultAsync(data, Query, null, null, fromRollup: false);
+
+        var shape = RollupShape.Parse(Query, TimeSpan.FromMinutes(10));
+        var match = RollupMatcher.Match(TqlParser.ParseAggregate(Query), shape)!;
+        var aggregation = new RollupAggregation
+        {
+            Key = key,
+            Match = match,
+            Events = new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture) },
+            RowsFrom = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture),
+            RowsTo = DateTimeOffset.Parse("2026-11-02T06:00:00Z", CultureInfo.InvariantCulture),
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation, Ct));
+        await store.AggregateRollupAsync(aggregation with { RowsFrom = progress.Floor }, Ct);
+        await store.DeleteRollupAsync(key, Ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation with { RowsFrom = progress.Floor }, Ct));
     }
 
     // The data set with every definition built a day after its events.

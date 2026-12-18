@@ -8,8 +8,9 @@ namespace TellTail.Storage.Embedded;
 
 /// <summary>
 /// Rollups (<see cref="IRollupStore"/>) in the store's database, beside the hot tables: <c>rollup_state</c> (each
-/// rollup's watermark and layout) and <c>rollup_rows</c> (its partial aggregates per bucket and group). A range is
-/// written, and the watermark moved past it, in one transaction, so a rollup's rows and watermark always agree.
+/// rollup's watermark, floor and layout) and <c>rollup_rows</c> (its partial aggregates per bucket and group). A range
+/// is written, and the watermark moved past it, in one transaction, as buckets expire with the floor moving past them,
+/// so a rollup's rows and coverage always agree.
 /// </summary>
 public sealed partial class DuckDbEventStore : IRollupStore
 {
@@ -18,7 +19,9 @@ public sealed partial class DuckDbEventStore : IRollupStore
         CREATE TABLE IF NOT EXISTS rollup_state (
             key       UUID NOT NULL,
             signature VARCHAR NOT NULL,
-            watermark TIMESTAMPTZ NOT NULL
+            watermark TIMESTAMPTZ NOT NULL,
+            since     TIMESTAMPTZ NOT NULL,
+            floor     TIMESTAMPTZ
         );
         CREATE TABLE IF NOT EXISTS rollup_rows (
             key     UUID NOT NULL,
@@ -33,12 +36,14 @@ public sealed partial class DuckDbEventStore : IRollupStore
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT key, watermark, signature FROM rollup_state";
+        command.CommandText = "SELECT key, watermark, signature, since, floor FROM rollup_state";
         var rollups = new Dictionary<Guid, RollupProgress>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            rollups[reader.GetGuid(0)] = new RollupProgress(reader.GetFieldValue<DateTimeOffset>(1), reader.GetString(2));
+            rollups[reader.GetGuid(0)] = new RollupProgress(
+                reader.GetFieldValue<DateTimeOffset>(1), reader.GetString(2), reader.GetFieldValue<DateTimeOffset>(3),
+                reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4));
         }
 
         return rollups;
@@ -74,7 +79,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
         await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key", cancellationToken, ("key", key));
         await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
         await RollupCommandAsync(
-            connection, "INSERT INTO rollup_state (key, signature, watermark) VALUES ($key, $signature, $watermark)", cancellationToken,
+            connection, "INSERT INTO rollup_state (key, signature, watermark, since) VALUES ($key, $signature, $watermark, $watermark)", cancellationToken,
             ("key", key), ("signature", signature), ("watermark", watermark));
         await transaction.CommitAsync(cancellationToken);
     }
@@ -173,13 +178,19 @@ public sealed partial class DuckDbEventStore : IRollupStore
     public async Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await RollupCommandAsync(
+            connection, "UPDATE rollup_state SET floor = greatest(coalesce(floor, $before), $before) WHERE key = $key", cancellationToken,
+            ("key", key), ("before", before));
         await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key AND bucket < $before", cancellationToken, ("key", key), ("before", before));
+        await transaction.CommitAsync(cancellationToken);
     }
 
     /// <inheritdoc />
     /// <remarks>
     /// The rows, the hot table and the segments the events' ranges overlap are read in one snapshot, as
-    /// <see cref="AggregateAsync"/> reads them.
+    /// <see cref="AggregateAsync"/> reads them, after checking in it that the rollup still covers the rows read (not
+    /// deleted, expired or rebuilt since the caller looked): refused (<see cref="InvalidOperationException"/>) if not.
     /// </remarks>
     public async Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
     {
@@ -190,6 +201,11 @@ public sealed partial class DuckDbEventStore : IRollupStore
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (await RollupStateAsync(connection, aggregation.Key, cancellationToken) is not { } state || !state.Covers(aggregation.RowsFrom, aggregation.RowsTo))
+        {
+            throw new InvalidOperationException($"Rollup {aggregation.Key} no longer covers {aggregation.RowsFrom:O} to {aggregation.RowsTo:O}.");
+        }
+
         await using var command = connection.CreateCommand();
 
         var stored = $"SELECT {shape.StoredColumns("bucket", "texts", "numbers", "vals")} FROM rollup_rows WHERE key = $r_key"
@@ -257,13 +273,20 @@ public sealed partial class DuckDbEventStore : IRollupStore
         return await ReadAggregateAsync(command, query.Columns, aggregation.Events.Limit, cancellationToken);
     }
 
-    private static async Task<DateTimeOffset?> RollupWatermarkAsync(DuckDBConnection connection, Guid key, CancellationToken cancellationToken)
+    private static async Task<DateTimeOffset?> RollupWatermarkAsync(DuckDBConnection connection, Guid key, CancellationToken cancellationToken) =>
+        (await RollupStateAsync(connection, key, cancellationToken))?.Watermark;
+
+    private static async Task<RollupProgress?> RollupStateAsync(DuckDBConnection connection, Guid key, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT watermark FROM rollup_state WHERE key = $key";
+        command.CommandText = "SELECT watermark, signature, since, floor FROM rollup_state WHERE key = $key";
         command.Parameters.Add(new DuckDBParameter("key", key));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? reader.GetFieldValue<DateTimeOffset>(0) : null;
+        return await reader.ReadAsync(cancellationToken)
+            ? new RollupProgress(
+                reader.GetFieldValue<DateTimeOffset>(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2),
+                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3))
+            : null;
     }
 
     private static async Task RollupCommandAsync(
