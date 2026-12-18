@@ -443,6 +443,14 @@ public sealed class RollupTests : IAsyncDisposable
             [new(null, now - TimeSpan.FromDays(5)), new("@Level = 'Debug'", now - TimeSpan.FromDays(3)), new("@Service = 'debug'", now - TimeSpan.FromDays(1))],
             replaced.OrderBy(b => b.Filter, StringComparer.Ordinal));
 
+        // Past the most kept, the oldest filters' boundaries are folded into the one for every event.
+        var many = TellTail.Data.Retention.RetentionSettings.Merge(
+            Enumerable.Range(0, 60).Select(i => new TellTail.Data.Retention.RetentionBoundary($"Shard = {i}", now - TimeSpan.FromDays(100 - i)))
+                .Append(new(null, now - TimeSpan.FromDays(200))));
+        Assert.Equal(TellTail.Data.Retention.RetentionSettings.MaxDeletedBefore, many.Count);
+        Assert.Equal(now - TimeSpan.FromDays(100 - 10), Assert.Single(many, b => b.Filter is null).Before);
+        Assert.Equal(Enumerable.Range(11, 49).Select(i => $"Shard = {i}").Order(StringComparer.Ordinal), many.Where(b => b.Filter is not null).Select(b => b.Filter!).Order(StringComparer.Ordinal));
+
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var runner = server.Services.GetRequiredService<RollupRunner>();
@@ -658,6 +666,40 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal((now.AddDays(-1), (DateTimeOffset?)expiry), (hourly.Watermark, hourly.Floor));
     }
 
+    // Retention shortened (and run) while a pass builds late events again: the writes after it go only as far back as the
+    // shorter one may have left events, not as far as the retention read when the pass started.
+    [Fact]
+    public async Task Late_events_are_built_again_within_retention_as_of_each_write()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var now = DateTimeOffset.UtcNow;
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30 }, Ct)).EnsureSuccessStatusCode();
+        await IngestAsync(client, now.AddDays(-6), now.AddDays(-4));
+        await CreateAsync(client, new { name = "first", query = "select count(*)", interval = "1h" });
+        await CreateAsync(client, new { name = "second", query = "select count(*) group by @Service", interval = "1h" });
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        using var scope = server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+        var first = (await db.Rollups.SingleAsync(r => r.Name == "first", Ct)).DataKey;
+
+        // An hour five days back noted; as the first rollup's write of it starts, retention becomes three days.
+        db.RollupLateHours.Add(new TellTail.Data.Rollups.RollupLateHour { Hour = RollupLateEvents.HourOf(now.AddDays(-5)) });
+        await db.SaveChangesAsync(Ct);
+        store.BeforeWrite = async write =>
+        {
+            if (!write.Advance && write.Key == first)
+            {
+                (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 3 }, Ct)).EnsureSuccessStatusCode();
+            }
+        };
+        var pass = await runner.RunAsync(now, Ct);
+        Assert.Equal((1, 1, (string?)null), (pass.LateHours, pass.Written, pass.Error));
+        Assert.Equal([first], store.Written.Where(w => !w.Advance).Select(w => w.Key));
+    }
+
     // An event's hour, from its ticks: one tick before an hour ends is in that hour (as hours of a double, it would be the next).
     [Theory]
     [InlineData("2026-11-02T20:59:59.9999999Z", "2026-11-02T20:00:00Z")]
@@ -757,6 +799,8 @@ public sealed class RollupTests : IAsyncDisposable
     {
         public Func<RollupWrite, bool>? Failing { get; set; }
 
+        public Func<RollupWrite, Task>? BeforeWrite { get; set; }
+
         public System.Collections.Concurrent.ConcurrentQueue<RollupWrite> Written { get; } = [];
 
         public Exception? ReadsThrow { get; set; }
@@ -773,6 +817,11 @@ public sealed class RollupTests : IAsyncDisposable
             if (Failing?.Invoke(write) == true)
             {
                 throw new IOException("Disk on fire.");
+            }
+
+            if (BeforeWrite is { } before)
+            {
+                await before(write);
             }
 
             await inner.WriteRollupAsync(write, cancellationToken);

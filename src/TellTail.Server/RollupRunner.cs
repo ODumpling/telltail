@@ -116,13 +116,14 @@ public sealed partial class RollupRunner(
 
     private async Task<RollupPass> PassAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
+        // The pass's time, moved on as it runs (a pass catching up can take a while).
+        var passStart = time.GetTimestamp();
+        DateTimeOffset Clock() => now + time.GetElapsedTime(passStart);
         List<RollupEntry> definitions;
-        RetentionSettings retention;
         using (var scope = scopes.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             definitions = [.. (await db.Rollups.AsNoTracking().ToListAsync(cancellationToken)).OrderBy(r => r.Id).Select(RollupCatalog.Entry)];
-            retention = await scope.ServiceProvider.GetRequiredService<RetentionSettingsService>().GetAsync(cancellationToken);
         }
 
         var progress = await store.ListRollupsAsync(cancellationToken);
@@ -157,7 +158,7 @@ public sealed partial class RollupRunner(
         {
             // As built now (a write that failed part-way still moved the watermark past what it wrote).
             progress = await store.ListRollupsAsync(cancellationToken);
-            late = await RebuildLateAsync(definitions, progress, retention, now, failures, cancellationToken);
+            late = await RebuildLateAsync(definitions, progress, Clock, failures, cancellationToken);
             written += late.Written;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -285,15 +286,32 @@ public sealed partial class RollupRunner(
         definition.RetainDays is { } days ? RollupPlanner.AlignDown(now - TimeSpan.FromDays(days) - RetentionMargin, shape.Interval) : null;
 
     // Builds again, in each rollup that has built past them, the first hours late events were noted in (within the raw
-    // retention that may have applied to its events, now or before: Horizon), then deletes the notes of those hours taken.
+    // retention that may have applied to its events, now or before: Horizon, as of each write), then deletes the notes of
+    // those hours taken.
     // A note with a data key is for that rollup alone: one whose writes fail gets its hours from the range that failed
     // noted again so (behind the hours noted since), tried again next pass, so no other rollup's hours wait on it.
     private async Task<(int Written, int Hours)> RebuildLateAsync(
-        List<RollupEntry> definitions, IReadOnlyDictionary<Guid, RollupProgress> progress, RetentionSettings retention, DateTimeOffset now,
+        List<RollupEntry> definitions, IReadOnlyDictionary<Guid, RollupProgress> progress, Func<DateTimeOffset> clock,
         Dictionary<Guid, string> failures, CancellationToken cancellationToken)
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var settings = scope.ServiceProvider.GetRequiredService<RetentionSettingsService>();
+        (RetentionSettings Settings, RetentionFilters Filters)? parsed = null;
+
+        // Read again before each write: a policy shortened (and run) since the pass started, or since the last write, may
+        // have deleted events the write would otherwise drop from buckets that count them.
+        async Task<DateTimeOffset?> HorizonAsync(Predicate? where, DateTimeOffset? floor)
+        {
+            var retention = await settings.GetAsync(cancellationToken);
+            if (parsed is not { } p || !p.Settings.EventRules.SequenceEqual(retention.EventRules) || !p.Settings.DeletedBefore.SequenceEqual(retention.DeletedBefore))
+            {
+                parsed = (retention, RuleFilters(retention));
+            }
+
+            return Later(Horizon(retention, parsed.Value.Filters, where, clock()), floor);
+        }
+
         var built = definitions
             .Where(e => e.Shape is { } shape && progress.TryGetValue(e.Definition.DataKey, out var p) && p.Signature == shape.Signature)
             .ToList();
@@ -313,7 +331,6 @@ public sealed partial class RollupRunner(
         }
 
         var notes = await db.RollupLateHours.Where(h => hours.Contains(h.Hour)).Select(h => new { h.Id, h.Hour, h.DataKey, h.FromTicks }).ToListAsync(cancellationToken);
-        var filters = RuleFilters(retention);
         var written = 0;
         var again = new List<RollupLateHour>();
         foreach (var entry in built)
@@ -321,24 +338,18 @@ public sealed partial class RollupRunner(
             var key = entry.Definition.DataKey;
             var shape = entry.Shape!;
             var (watermark, floor) = (progress[key].Watermark, progress[key].Floor);
-            var horizon = Later(Horizon(retention, filters, shape.Where, now), floor);
             // Each hour from its earliest late event (of the notes for every rollup or for this one).
             var own = notes.Where(n => n.DataKey is null || n.DataKey == key).GroupBy(n => n.Hour)
                 .Select(g => (Hour: g.Key, FromTicks: g.Min(n => n.FromTicks))).OrderBy(h => h.Hour).ToList();
 
             // Each hour as whole buckets, from its earliest late event's, below the watermark (an event at or past it
-            // isn't late for this rollup) and within the horizon, joined where they meet.
+            // isn't late for this rollup), joined where they meet.
             var ranges = new List<(DateTimeOffset From, DateTimeOffset To)>();
             foreach (var (hour, fromTicks) in own)
             {
                 var hourStart = RollupLateEvents.HourStart(hour);
                 var from = RollupPlanner.AlignDown(hourStart + TimeSpan.FromTicks(Math.Clamp(fromTicks, 0, TimeSpan.TicksPerHour - 1)), shape.Interval);
                 var to = RollupPlanner.AlignUp(hourStart + TimeSpan.FromHours(1), shape.Interval);
-                if (horizon is { } h && from < h)
-                {
-                    from = RollupPlanner.AlignUp(h, shape.Interval);
-                }
-
                 to = to < watermark ? to : watermark;
                 if (from >= to)
                 {
@@ -362,12 +373,23 @@ public sealed partial class RollupRunner(
             {
                 foreach (var (from, to) in ranges)
                 {
-                    for (var at = from; at < to; at += chunk)
+                    for (var at = from; at < to;)
                     {
+                        // Only buckets from the horizon on (whole ones).
+                        if (await HorizonAsync(shape.Where, floor) is { } horizon && at < RollupPlanner.AlignUp(horizon, shape.Interval))
+                        {
+                            at = RollupPlanner.AlignUp(horizon, shape.Interval);
+                            if (at >= to)
+                            {
+                                break;
+                            }
+                        }
+
                         writing = at;
                         var until = to - at > chunk ? at + chunk : to;
                         await store.WriteRollupAsync(new RollupWrite(key, shape, at, until, Advance: false), cancellationToken);
                         written++;
+                        at = until;
                     }
                 }
             }

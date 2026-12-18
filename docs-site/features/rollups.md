@@ -58,7 +58,8 @@ the buckets' range), and **from rollup _name_** under the chart. Set `rollups: f
 events alone (to compare).
 
 Everything else reads the events: piped and metric queries, the event list, alert rules (they look at recent minutes,
-where a rollup saves nothing), and a query over all time (no `from`) when the rollup has expired buckets. A drilldown
+where a rollup saves nothing), and a query over all time (no `from`) unless a rollup keeps its buckets for good (no
+**Keep for**). A drilldown
 from a row opens the events, which may hold fewer than the row counted if retention has deleted some (see below).
 
 ## How rollups are built
@@ -104,7 +105,9 @@ the **Events** setting and each [retention rule](/operations/retention#rules-by-
 the rollup's can't match the same event (both compare the same property with `=` or `in` and share no value, such as
 a rule for `@Service = 'debug'` and a rollup of `@Service = 'payments'`). Retention made longer still counts as the
 shorter one from when it was saved (the server keeps, for the event setting and each rule's filter, the latest time
-before which it may have deleted events), so a late event in an hour the shorter one emptied isn't built in either.
+before which it may have deleted events, and a metadata restore keeps it), so a late event in an hour the shorter one
+emptied isn't built in either. Retention is read again before each write, so a policy shortened while a pass runs
+applies to its next write.
 **Rebuild** a rollup (its menu, or `POST /api/rollups/{id}/rebuild`) to build it again from the events stored now.
 
 **Changing a rollup.** A new query (other than how it is written) or interval builds its buckets again from the

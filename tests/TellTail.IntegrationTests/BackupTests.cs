@@ -121,6 +121,30 @@ public sealed class BackupTests : IDisposable
         Assert.True((await dashboard.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32() > sample.DashboardId);
     }
 
+    // How far retention may have deleted events is about the events stored here, not the backup's: a restore keeps it, with
+    // what the retention it replaces may have deleted, so rollups never build late events in again before it.
+    [Fact]
+    public async Task A_restore_keeps_how_far_retention_may_have_deleted_events()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var archive = await CreateAsync(admin);
+        (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 7 }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 7, eventRules = new[] { new { filter = "@Level = 'Debug'", days = 1 } } }, Ct)).EnsureSuccessStatusCode();
+        var before = DateTimeOffset.UtcNow;
+
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
+
+        var after = DateTimeOffset.UtcNow;
+        using var scope = server.Services.CreateScope();
+        var retention = await scope.ServiceProvider.GetRequiredService<TellTail.Data.Retention.RetentionSettingsService>().GetAsync(Ct);
+        Assert.Empty(retention.EventRules);
+        var events = Assert.Single(retention.DeletedBefore, b => b.Filter is null);
+        Assert.InRange(events.Before, before.AddDays(-7).AddMinutes(-1), after.AddDays(-7));
+        var debug = Assert.Single(retention.DeletedBefore, b => b.Filter == "@Level = 'Debug'");
+        Assert.InRange(debug.Before, before.AddDays(-1), after.AddDays(-1));
+    }
+
     // Preflights answer from cached origins: a restore drops them on this node, so a public key it removes stops at once.
     [Fact]
     public async Task A_restore_drops_the_cached_preflight_origins()
@@ -834,8 +858,9 @@ public sealed class BackupTests : IDisposable
     }
 
     /// <summary>
-    /// Every table a backup holds (not the audit log, which each request adds to, the sign-in keys, the used SAML messages or
-    /// the object storage inputs' progress) as sorted JSON rows.
+    /// Every table a backup holds (not the audit log, which each request adds to, the sign-in keys, the used SAML messages,
+    /// the object storage inputs' progress or the late events' hours) as sorted JSON rows; the retention settings without
+    /// how far retention may have deleted events (about the server's own events: a restore keeps it, adding the backup's).
     /// </summary>
     internal static async Task<Dictionary<string, List<string>>> DumpAsync(TellTailFactory server)
     {
@@ -847,6 +872,12 @@ public sealed class BackupTests : IDisposable
         dump.Remove("S3Inputs");
         dump.Remove("S3InputObjects");
         dump.Remove("RollupLateHours");
+        dump["RetentionSettings"] = [.. dump["RetentionSettings"].Select(row =>
+        {
+            var settings = JsonNode.Parse(row)!.AsObject();
+            settings.Remove(nameof(TellTail.Data.Retention.RetentionSettings.DeletedBefore));
+            return settings.ToJsonString();
+        })];
         return dump;
     }
 

@@ -18,6 +18,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Inputs;
+using TellTail.Data.Retention;
 using TellTail.Data.Rollups;
 using TellTail.Data.Users;
 
@@ -513,6 +514,9 @@ public static class MetadataBackup
         }
 
         var before = db.Database.IsNpgsql() ? await SequencesAsync(db, types, cancellationToken) : [];
+
+        // How far retention may have deleted this store's events (the backup's limits replace these, as a save does).
+        var retention = await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken);
         foreach (var type in types.Reverse())
         {
             var delete = $"DELETE FROM {Table(type)}";
@@ -536,6 +540,15 @@ public static class MetadataBackup
         {
             db.ChangeTracker.Clear();
             throw new BackupException(BackupError.Invalid, $"The backup's rows don't fit this server's metadata store: {(ex.InnerException ?? ex).Message}", ex);
+        }
+
+        if (retention is not null)
+        {
+            // Kept, with the backup's: they are about the events stored here, which the restore doesn't touch, so rollups
+            // never build late events again before them (RetentionSettings.DeletedBefore).
+            var restored = await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+            var kept = RetentionSettings.Merge(RetentionSettings.DeletedBeforeAfter(retention, DateTimeOffset.UtcNow).Concat(restored?.DeletedBefore ?? []));
+            await db.RetentionSettings.ExecuteUpdateAsync(set => set.SetProperty(r => r.DeletedBefore, kept), cancellationToken);
         }
 
         if (db.Database.IsNpgsql())

@@ -64,6 +64,11 @@ namespace TellTail.Data.Migrations.Postgres
                 value: "[]");
 
             migrationBuilder.CreateIndex(
+                name: "IX_RollupLateHours_Hour",
+                table: "RollupLateHours",
+                column: "Hour");
+
+            migrationBuilder.CreateIndex(
                 name: "IX_Rollups_NormalizedName",
                 table: "Rollups",
                 column: "NormalizedName",

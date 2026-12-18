@@ -1524,6 +1524,8 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.HasKey("Id");
 
+                    b.HasIndex("Hour");
+
                     b.ToTable("RollupLateHours", (string)null);
                 });
 

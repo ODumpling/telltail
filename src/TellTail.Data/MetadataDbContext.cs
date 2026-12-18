@@ -346,7 +346,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         rollup.Property(r => r.Query).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
         rollup.Property(r => r.BuildError).HasMaxLength(RollupDefinition.MaxBuildErrorLength);
 
-        modelBuilder.Entity<RollupLateHour>().ToTable("RollupLateHours");
+        // Every save and every leader pass looks notes up by hour.
+        modelBuilder.Entity<RollupLateHour>().ToTable("RollupLateHours").HasIndex(h => h.Hour);
 
         var pin = modelBuilder.Entity<PinnedEvent>();
         pin.HasKey(p => p.EventId);

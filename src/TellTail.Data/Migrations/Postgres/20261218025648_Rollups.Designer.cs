@@ -12,7 +12,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Postgres
 {
     [DbContext(typeof(PostgresMetadataDbContext))]
-    [Migration("20261218023132_Rollups")]
+    [Migration("20261218025648_Rollups")]
     partial class Rollups
     {
         /// <inheritdoc />
@@ -1526,6 +1526,8 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasColumnType("bigint");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("Hour");
 
                     b.ToTable("RollupLateHours", (string)null);
                 });

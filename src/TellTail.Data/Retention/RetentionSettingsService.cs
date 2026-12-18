@@ -9,34 +9,30 @@ public sealed class RetentionSettingsService(MetadataDbContext db)
         await db.RetentionSettings.AsNoTracking().SingleAsync(cancellationToken);
 
     /// <summary>
-    /// Replaces every limit (and the event rules, unless <paramref name="eventRules"/> is <c>null</c>) in one statement,
-    /// so concurrent saves can't mix their values. With <paramref name="replaced"/> (the settings read before, as of
-    /// <paramref name="now"/>), how far they may have deleted events is kept (<see cref="RetentionSettings.DeletedBefore"/>).
+    /// Replaces every limit (and the event rules, unless <paramref name="eventRules"/> is <c>null</c>) in one transaction,
+    /// under a lock (Postgres; SQLite writes one at a time), so concurrent saves apply one after the other, each keeping
+    /// how far the settings it replaces may have deleted events as of <paramref name="now"/>
+    /// (<see cref="RetentionSettings.DeletedBefore"/>).
     /// </summary>
-    public async Task<RetentionSettings> SaveAsync(
-        int? eventsDays, int? spansDays, int? metricsDays, int? auditDays, IReadOnlyList<EventRetentionRule>? eventRules = null,
-        int? profilesDays = null, CancellationToken cancellationToken = default, RetentionSettings? replaced = null, DateTimeOffset? now = null)
+    /// <returns>The settings replaced, and those saved.</returns>
+    public async Task<(RetentionSettings Replaced, RetentionSettings Saved)> SaveAsync(
+        int? eventsDays, int? spansDays, int? metricsDays, int? auditDays, IReadOnlyList<EventRetentionRule>? eventRules, int? profilesDays,
+        DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        if (replaced is not null)
-        {
-            // First: the new limits never apply before what the old ones may have deleted is kept.
-            var deletedBefore = RetentionSettings.DeletedBeforeAfter(replaced, now ?? DateTimeOffset.UtcNow);
-            await db.RetentionSettings.ExecuteUpdateAsync(set => set.SetProperty(r => r.DeletedBefore, deletedBefore), cancellationToken);
-        }
-
-        if (eventRules is null)
-        {
-            await db.RetentionSettings.ExecuteUpdateAsync(
-                set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.MetricsDays, metricsDays).SetProperty(r => r.ProfilesDays, profilesDays).SetProperty(r => r.AuditDays, auditDays),
-                cancellationToken);
-            return await GetAsync(cancellationToken);
-        }
-
-        List<EventRetentionRule> rules = [.. eventRules];
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await db.Database.WaitForTransactionLockAsync(RetentionSettings.SaveLockKey, cancellationToken);
+        var replaced = await GetAsync(cancellationToken);
+        List<EventRetentionRule> rules = eventRules is null ? replaced.EventRules : [.. eventRules];
+        var deletedBefore = RetentionSettings.DeletedBeforeAfter(replaced, now);
         await db.RetentionSettings.ExecuteUpdateAsync(
             set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.MetricsDays, metricsDays).SetProperty(r => r.ProfilesDays, profilesDays).SetProperty(r => r.AuditDays, auditDays)
-                .SetProperty(r => r.EventRules, rules),
+                .SetProperty(r => r.EventRules, rules).SetProperty(r => r.DeletedBefore, deletedBefore),
             cancellationToken);
-        return new RetentionSettings { EventsDays = eventsDays, SpansDays = spansDays, MetricsDays = metricsDays, ProfilesDays = profilesDays, AuditDays = auditDays, EventRules = rules };
+        await transaction.CommitAsync(cancellationToken);
+        return (replaced, new RetentionSettings
+        {
+            EventsDays = eventsDays, SpansDays = spansDays, MetricsDays = metricsDays, ProfilesDays = profilesDays, AuditDays = auditDays, EventRules = rules,
+            DeletedBefore = deletedBefore,
+        });
     }
 }

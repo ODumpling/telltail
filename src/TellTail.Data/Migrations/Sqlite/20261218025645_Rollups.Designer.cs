@@ -11,7 +11,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261218023128_Rollups")]
+    [Migration("20261218025645_Rollups")]
     partial class Rollups
     {
         /// <inheritdoc />
@@ -1487,6 +1487,8 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasColumnType("INTEGER");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("Hour");
 
                     b.ToTable("RollupLateHours", (string)null);
                 });
