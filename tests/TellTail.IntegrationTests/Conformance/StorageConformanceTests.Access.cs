@@ -3,6 +3,7 @@ using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Traces;
 using TellTail.Query;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -143,9 +144,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [Fact]
     public async Task Scoped_trace_reads_see_only_allowed_spans_without_hidden_attributes()
     {
-        var data = await Backend.DatasetAsync("access-traces",
-            new[] { Span(TraceA, "0000000000000001", T0, 400, service: "api"), Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, service: "db") },
-            new[] { Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 100, parent: "0000000000000001", name: "SELECT orders", service: "db", status: SpanStatuses.Error) });
+        var data = await AccessTracesAsync();
         var scope = AccessScope.Of([new AccessRule(1, "API only", "@Service = 'api'", ["`http.route`", "@Resource.host"])]);
         var traces = new ScopedTraceQuery(data.Traces, new FixedAccessScope(scope));
 
@@ -165,6 +164,55 @@ public abstract partial class StorageConformanceTests<TBackend>
         await Assert.ThrowsAsync<TqlException>(() => traces.ListTracesAsync(new TraceSearch { Filter = TqlParser.Parse("`http.route` = '/orders'", TqlTarget.Spans) }, Ct));
         await Assert.ThrowsAsync<AccessDeniedException>(() => traces.GetServiceMapAsync(new ServiceMapQuery { From = T0.AddDays(-1), To = T0.AddDays(1) }, Ct));
     }
+
+    /// <summary>
+    /// The store keeps a span's first copy in one of two ways, and writes a heavy filter (a scope's too) once: summaries
+    /// count only the scope's spans whichever it is.
+    /// </summary>
+    [Fact]
+    public async Task Scoped_trace_summaries_count_only_allowed_spans_however_the_store_finds_them()
+    {
+        var data = await AccessTracesAsync();
+        const string Api = "@Service = 'api'";
+        var heavy = Api + " or (z=y";
+        while (!IsHeavyTraceFilter(heavy + ")"))
+        {
+            heavy += " or z=y";
+        }
+
+        // The embedded store has one way, and runs a heavy filter as any other (slowly).
+        var store = data.Traces as ClickHouseEventStore;
+        var own = store?.LimitByInOrder ?? false;
+        try
+        {
+            foreach (var limitBy in store is null ? [own] : new[] { true, false })
+            {
+                store?.LimitByInOrder = limitBy;
+                foreach (var filter in store is null ? [Api] : new[] { Api, heavy + ")" })
+                {
+                    var traces = new ScopedTraceQuery(data.Traces, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "API only", filter, [])])));
+                    foreach (var search in new[] { null, "@Status != 'Error'" })
+                    {
+                        var listed = await traces.ListTracesAsync(
+                            new TraceSearch { Limit = 10, Filter = search is null ? null : TqlParser.Parse(search, TqlTarget.Spans) }, Ct);
+                        var summary = Assert.Single(listed);
+                        Assert.Equal((TraceA, 1, 0, "api"), (summary.TraceId, summary.SpanCount, summary.ErrorCount, summary.RootService));
+                    }
+
+                    Assert.Empty(await traces.ListTracesAsync(new TraceSearch { Limit = 10, Filter = TqlParser.Parse("@Service = 'db'", TqlTarget.Spans) }, Ct));
+                }
+            }
+        }
+        finally
+        {
+            store?.LimitByInOrder = own;
+        }
+    }
+
+    // A trace with an api span over a db span (an error), and one of a db span alone.
+    private Task<Dataset> AccessTracesAsync() => Backend.DatasetAsync("access-traces",
+        new[] { Span(TraceA, "0000000000000001", T0, 400, service: "api"), Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, service: "db") },
+        new[] { Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 100, parent: "0000000000000001", name: "SELECT orders", service: "db", status: SpanStatuses.Error) });
 
     private static LogEvent AccessEvent(int n, string service, string message, string attributes, string host)
     {

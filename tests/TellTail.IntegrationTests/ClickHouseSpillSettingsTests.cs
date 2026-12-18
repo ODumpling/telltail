@@ -16,9 +16,10 @@ namespace TellTail.IntegrationTests;
 /// <summary>
 /// The sort settings of the queries whose sorts spill at their limit: <see cref="ClickHouseEventStore.SortRatioSetting"/>
 /// in the service map (#296), the trace search and waterfall, and the services list and operations (#317), and
-/// <see cref="ClickHouseEventStore.SortBlockSetting"/> in all but the map; on a server that rejects either: an older one,
-/// or one whose settings profile forbids it; and <see cref="ClickHouseEventStore.SharedSnapshotSetting"/> in the flame
-/// graph (#320). A local listener stands in for ClickHouse.
+/// <see cref="ClickHouseEventStore.SortBlockSetting"/> in all of them (the map from #321); on a server that rejects either:
+/// an older one, or one whose settings profile forbids it; <see cref="ClickHouseEventStore.SharedSnapshotSetting"/> in the
+/// flame graph (#320); and the limits and first-copy and aggregation settings that the options and the server's own
+/// settings choose (#321). A local listener stands in for ClickHouse.
 /// </summary>
 public sealed class ClickHouseSpillSettingsTests
 {
@@ -56,8 +57,393 @@ public sealed class ClickHouseSpillSettingsTests
         }
 
         Assert.Equal(Enumerable.Repeat<string?>("0", Reads.Count), server.Queries);
-        // The small blocks in all but the service map.
-        Assert.Equal([null, SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks], server.Blocks);
+        // The small blocks in every one, the service map too (#321).
+        Assert.Equal(Enumerable.Repeat<string?>(SmallBlocks, Reads.Count), server.Blocks);
+    }
+
+    private const string SortLimit = "max_bytes_before_external_sort";
+
+    private const string GroupByLimit = "max_bytes_before_external_group_by";
+
+    // The value of a setting in each query the server got (null without it).
+    private static string?[] Sent(FakeClickHouse server, string name, int skip = 0) =>
+        [.. server.Settings.Skip(skip).Select(settings => settings.GetValueOrDefault(name))];
+
+    [Fact]
+    public async Task Each_heavy_read_sends_its_options_limits_and_none_at_0()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        (store.ServiceMapSpillBytes, store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.SpilledSortBlockBytes) =
+            (11L << 20, 22L << 20, 33L << 20, 128L << 10);
+
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // The service map, trace search, trace (which aggregates nothing), services and operations; the aggregations
+        // spilling by their keys until the query has grown to twice its limit (a server whose aggregations don't measure
+        // their own size, as the store assumes until it opens).
+        Assert.Equal(["11534336", "23068672", "23068672", "34603008", "34603008"], Sent(server, SortLimit));
+        Assert.Equal(["11534336", "23068672", null, "34603008", "34603008"], Sent(server, GroupByLimit));
+        Assert.Equal(["23068672", "46137344", null, "69206016", "69206016"], Sent(server, ClickHouseEventStore.AggregationBytesSetting));
+        Assert.Equal(Enumerable.Repeat<string?>("0", Reads.Count), server.Queries);
+        Assert.Equal(Enumerable.Repeat<string?>("131072", Reads.Count), server.Blocks);
+
+        // At 0, no limit of TellTail's, so none of the ratio that makes a sort spill at it, nor key batches: the server's
+        // settings decide. The small blocks still help a sort that spills by the server's.
+        (store.ServiceMapSpillBytes, store.TraceSpillBytes, store.ServicePerformanceSpillBytes) = (0, 0, 0);
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        Assert.All([.. Sent(server, SortLimit, Reads.Count), .. Sent(server, GroupByLimit, Reads.Count)], Assert.Null);
+        Assert.All(
+            [.. Sent(server, ClickHouseEventStore.AggregationKeysSetting, Reads.Count), .. Sent(server, ClickHouseEventStore.AggregationBytesSetting, Reads.Count)],
+            Assert.Null);
+        Assert.Equal(Enumerable.Repeat<string?>(null, Reads.Count), server.Queries.Skip(Reads.Count));
+        Assert.Equal(Enumerable.Repeat<string?>("131072", Reads.Count), server.Blocks.Skip(Reads.Count));
+
+        // And no block size at 0: the server's (16 MiB by default).
+        store.SpilledSortBlockBytes = 0;
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        Assert.Equal(Enumerable.Repeat<string?>(null, Reads.Count), server.Blocks.Skip(2 * Reads.Count));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Trace_search_takes_first_copies_from_a_window_on_one_stream_unless_the_server_s_limit_by_streams(bool limitByInOrder)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.LimitByInOrder = limitByInOrder;
+
+        await Reads["trace search"](store);
+        await Reads["trace"](store);
+
+        // LIMIT 1 BY holds a key per span until the query ends where it doesn't stream over sorted input (before 26.8):
+        // there, trace search keeps the first copy of each span as the one whose previous row in the sort is another
+        // span's (#321). The waterfall keeps LIMIT 1 BY, over one trace's spans.
+        var (search, trace) = (server.Sql[0], server.Sql[1]);
+        Assert.Equal(limitByInOrder, search.Contains("LIMIT 1 BY", StringComparison.Ordinal));
+        Assert.Equal(!limitByInOrder, search.Contains("lagInFrame", StringComparison.Ordinal));
+        Assert.Contains("LIMIT 1 BY span_id", trace, StringComparison.Ordinal);
+        Assert.DoesNotContain("lagInFrame", trace, StringComparison.Ordinal);
+        Assert.Equal([limitByInOrder ? null : "0", null], Sent(server, "query_plan_enable_multithreading_after_window_functions"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Aggregations_spill_by_their_keys_on_a_server_whose_aggregations_dont_measure_their_own_size(bool byKeys)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        store.SpillAggregationsByKeys = byKeys;
+
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // A service's series and latency histogram aggregate a few steps or buckets, which never reach the keys.
+        await store.GetRequestSeriesAsync(Performance, TimeSpan.FromMinutes(1), Ct);
+        await store.GetLatencyHistogramAsync(Performance, Ct);
+
+        // The service map, trace search, trace (which aggregates nothing), services and operations, then the series and
+        // histogram. The byte threshold is twice the limit (512 MiB), not 0: an aggregation of fewer, wider keys (a few
+        // operations' quantile states over millions of requests) must still spill once the query has grown that far.
+        string?[] keys = byKeys ? ["10000", "10000", null, "10000", "10000", null, null] : [null, null, null, null, null, null, null];
+        string?[] bytes = byKeys ? [OneGiB, OneGiB, null, OneGiB, OneGiB, null, null] : [null, null, null, null, null, null, null];
+        Assert.Equal(keys, Sent(server, "group_by_two_level_threshold"));
+        Assert.Equal(bytes, Sent(server, "group_by_two_level_threshold_bytes"));
+    }
+
+    [Theory]
+    // At a 96 MiB limit. No cap known: twice the limit.
+    [InlineData(0L, 0L, "201326592")]
+    // Half the user's cap (max_memory_usage or max_memory_usage_for_user) where that is less: an aggregation's memory
+    // grows in steps of up to as much again as it holds.
+    [InlineData(300L << 20, 0L, "157286400")]
+    [InlineData(10_000_000_000L, 0L, "201326592")]
+    // A quarter of the server's limit, shared with every other query (on a server with 1 GiB, batches until half its
+    // limit failed 1 run of 2, until a quarter passed 3 of 3; council r3).
+    [InlineData(0L, 600L << 20, "157286400")]
+    [InlineData(10_000_000_000L, 600L << 20, "157286400")]
+    [InlineData(300L << 20, 1L << 30, "157286400")]
+    [InlineData(0L, 32_000_000_000L, "201326592")]
+    // No room above the limit: no batches, the server's defaults as before #321. At twice the limit, 7,000 keys of 32 KiB
+    // on ClickHouse 25.8 never spilled and failed at a 180 MiB cap where the defaults spilled and peaked at 157 MiB
+    // (council r2); so did 512 MiB under a 300 MB cap, and 128 MiB under 256 MiB once a hash table doubled (council r3).
+    [InlineData(180L << 20, 0L, null)]
+    [InlineData(192L << 20, 0L, null)]
+    [InlineData(64L << 20, 0L, null)]
+    // A server whose limit is no more than four times the query's (on a server with 1 GiB, a 966 MB limit, 4,500 keys of
+    // 128 KiB at 512 MiB passed with the defaults and failed with batches until twice the limit).
+    [InlineData(0L, 384L << 20, null)]
+    [InlineData(10_000_000_000L, 300_000_000L, null)]
+    public async Task Key_batches_end_at_half_a_query_s_memory_cap_or_a_quarter_of_the_server_s_and_none_without_room(long cap, long server, string? bytes)
+    {
+        await using var fake = await FakeClickHouse.StartAsync(_ => null);
+        using var store = fake.Connect(new ManualTime());
+        (store.ServiceMapSpillBytes, store.TraceSpillBytes, store.ServicePerformanceSpillBytes) = (96L << 20, 96L << 20, 96L << 20);
+        (store.QueryMemoryLimit, store.ServerMemoryLimit) = (cap, server);
+
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        // The service map, trace search, trace (which aggregates nothing), services and operations.
+        var keys = bytes is null ? null : "10000";
+        Assert.Equal([keys, keys, null, keys, keys], Sent(fake, Keys));
+        Assert.Equal([bytes, bytes, null, bytes, bytes], Sent(fake, KeyBytes));
+    }
+
+    [Fact]
+    public async Task The_spill_limits_at_or_above_the_query_memory_cap_or_the_server_s_limit_are_named_for_the_startup_log()
+    {
+        // Such a limit's queries reach the cap before they spill (council r3): the server warns at startup.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        using var store = server.Connect(new ManualTime());
+        (store.TraceSpillBytes, store.ServicePerformanceSpillBytes, store.ServiceMapSpillBytes) = (512L << 20, 256L << 20, 0);
+
+        Assert.Empty(store.SpillLimitsPastCap);
+        store.QueryMemoryLimit = 1L << 30;
+        Assert.Empty(store.SpillLimitsPastCap);
+        store.QueryMemoryLimit = 512L << 20;
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsPastCap);
+        // 0 sends no limit: the server's settings decide.
+        store.QueryMemoryLimit = 128L << 20;
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes), nameof(ClickHouseOptions.ServicePerformanceSpillBytes)], store.SpillLimitsPastCap);
+
+        // The server's limit, whole (its quarter only ends key batches; on a server with 1 GiB, 512 MiB with the defaults
+        // passed).
+        (store.QueryMemoryLimit, store.ServerMemoryLimit) = (0, 966_367_641L);
+        Assert.Empty(store.SpillLimitsPastCap);
+        (store.QueryMemoryLimit, store.ServerMemoryLimit) = (1L << 30, 400_000_000L);
+        Assert.Equal([nameof(ClickHouseOptions.TraceSpillBytes)], store.SpillLimitsPastCap);
+    }
+
+    private const string OneGiB = "1073741824";
+
+    private const string Keys = ClickHouseEventStore.AggregationKeysSetting;
+
+    private const string KeyBytes = ClickHouseEventStore.AggregationBytesSetting;
+
+    private const string AfterWindow = ClickHouseEventStore.AfterWindowThreadsSetting;
+
+    // A settings profile's constraint on a setting (min, max, const or a disallowed value).
+    private static (byte[]?, (int, string)?)? Forbids(string name, IReadOnlyDictionary<string, string> settings) =>
+        settings.ContainsKey(name) ? (null, (452, $"Setting {name} should not be changed. (SETTING_CONSTRAINT_VIOLATION)")) : null;
+
+    [Theory]
+    [InlineData(Keys)]
+    [InlineData(KeyBytes)]
+    public async Task A_server_that_rejects_either_batch_setting_gets_the_query_again_without_both_until_the_retry_time(string rejected)
+    {
+        var accepts = false;
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (_, settings) => accepts ? null : Forbids(rejected, settings);
+        var time = new ManualTime();
+        using var store = server.Connect(time);
+
+        // The service map is rejected and runs again without both (the key count alone leaves the bytes at 50 MB, which
+        // the query's growth passes, and the bytes alone leave the key count at 100,000); the reads after it leave both out
+        // until the retry time. Trace search still runs what follows its window on one stream.
+        foreach (var read in Reads.Values)
+        {
+            await read(store);
+        }
+
+        string?[] none = [null, null, null, null, null];
+        Assert.Equal(["10000", .. none], Sent(server, Keys));
+        Assert.Equal([OneGiB, .. none], Sent(server, KeyBytes));
+        Assert.Equal([null, null, "0", null, null, null], Sent(server, AfterWindow));
+
+        // Then one query sends them again (an upgrade, or a changed profile, may take them by now), and once the server
+        // takes them, every one does.
+        accepts = true;
+        time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
+        await Reads["services"](store);
+        await Reads["operations"](store);
+        Assert.Equal(["10000", "10000"], Sent(server, Keys, skip: 6));
+        Assert.Equal([OneGiB, OneGiB], Sent(server, KeyBytes, skip: 6));
+    }
+
+    [Fact]
+    public async Task A_server_that_rejects_one_stream_after_a_window_gets_the_trace_search_again_without_it_and_keeps_the_batches()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (_, settings) => Forbids(AfterWindow, settings);
+        using var store = server.Connect(new ManualTime());
+
+        await Reads["trace search"](store);
+        await Reads["trace search"](store);
+
+        // The same results; the aggregation after the window on several threads.
+        Assert.Equal(["0", null, null], Sent(server, AfterWindow));
+        Assert.Equal(["10000", "10000", "10000"], Sent(server, Keys));
+        Assert.Equal([OneGiB, OneGiB, OneGiB], Sent(server, KeyBytes));
+    }
+
+    // RowBinaryWithNamesAndTypes: two String columns, `name` and `value`, with these rows (each part shorter than 128 bytes).
+    private static byte[] SettingRows(params (string Name, string Value)[] rows) =>
+        [2, 4, .. "name"u8, 5, .. "value"u8, 6, .. "String"u8, 6, .. "String"u8,
+            .. rows.SelectMany(row => (string[])[row.Name, row.Value]).SelectMany(s => (byte[])[(byte)Encoding.UTF8.GetByteCount(s), .. Encoding.UTF8.GetBytes(s)])];
+
+    private const string Memory = ClickHouseEventStore.QueryMemorySetting;
+
+    [Theory]
+    [InlineData("0", "0", "0", "0", false, true, 0L)]
+    [InlineData("1", "0", "0", "0", true, true, 0L)]
+    [InlineData("0", "1", "10000000000", "0", false, false, 10_000_000_000L)]
+    [InlineData("true", "true", "188743680", "0", true, false, 188_743_680L)]
+    // The user's cap, shared by its queries (council r3), or the lower of the two set.
+    [InlineData("0", "0", "0", "188743680", false, true, 188_743_680L)]
+    [InlineData("0", "0", "10000000000", "188743680", false, true, 188_743_680L)]
+    [InlineData("0", "0", "188743680", "10000000000", false, true, 188_743_680L)]
+    // More than a long holds, or not a number of bytes: as good as no cap.
+    [InlineData("1", "0", "18446744073709551615", "0", true, true, 0L)]
+    [InlineData("1", "0", "10 GiB", "x", true, true, 0L)]
+    public async Task The_store_reads_how_its_queries_spill_from_the_server_s_settings(
+        string limitBy, string tracker, string memory, string userMemory, bool limitByInOrder, bool byKeys, long cap)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, limitBy), (ClickHouseEventStore.AggregationMemoryTrackerSetting, tracker), (Memory, memory), (ClickHouseEventStore.UserMemorySetting, userMemory)), null)
+            : sql.Contains("system.server_settings", StringComparison.Ordinal)
+                ? (SettingRows((ClickHouseEventStore.ServerMemorySetting, "966367641")), null)
+                : null;
+        using var store = server.Connect(new ManualTime());
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit) = (!limitByInOrder, !byKeys, 1, 1);
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((limitByInOrder, byKeys, cap, 966_367_641L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.Null(store.ServerSpillingUnread);
+        Assert.EndsWith($"query memory cap {(cap > 0 ? cap.ToString(System.Globalization.CultureInfo.InvariantCulture) : "none")}; server memory limit 966367641", store.ServerSpilling, StringComparison.Ordinal);
+        Assert.Equal(2, server.Sql.Count);
+        Assert.Contains("FROM system.settings", server.Sql[0], StringComparison.Ordinal);
+        Assert.Contains("FROM system.server_settings", server.Sql[1], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    // A user that may not read the server's settings (select_from_system_db_requires_grant), a server that doesn't show
+    // them, or a limit of 0 (none): the server's limit is unknown, the rest as read.
+    [InlineData(true, "966367641")]
+    [InlineData(false, "0")]
+    [InlineData(false, "x")]
+    public async Task A_server_s_memory_limit_it_wont_show_is_unknown_and_the_rest_is_read(bool denied, string limit)
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (Memory, "188743680")), null)
+            : sql.Contains("system.server_settings", StringComparison.Ordinal)
+                ? denied
+                    ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(name, value) ON system.server_settings. (ACCESS_DENIED)"))
+                    : (SettingRows((ClickHouseEventStore.ServerMemorySetting, limit)), null)
+                : null;
+        using var store = server.Connect(new ManualTime());
+        store.ServerMemoryLimit = 1;
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((true, 188_743_680L, 0L), (store.LimitByInOrder, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.Null(store.ServerSpillingUnread);
+        Assert.EndsWith("server memory limit unknown", store.ServerSpilling, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_server_s_memory_limit_that_stalls_past_the_deadline_is_unknown_and_the_rest_is_read()
+    {
+        // Behind a load balancer the second read may reach another server (council r4): the user's settings stand.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (ClickHouseEventStore.AggregationMemoryTrackerSetting, "1"), (Memory, "188743680")), null)
+            : null;
+        server.Stall = sql => sql.Contains("system.server_settings", StringComparison.Ordinal);
+        using var store = server.Connect(new ManualTime());
+        store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
+        store.ServerMemoryLimit = 1;
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((true, false, 188_743_680L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.Null(store.ServerSpillingUnread);
+    }
+
+    [Fact]
+    public async Task A_server_that_wont_show_its_settings_gets_the_shapes_that_run_everywhere()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (null, (497, "user: Not enough privileges. To execute this query, it's necessary to have the grant SELECT(name, value) ON system.settings. (ACCESS_DENIED)"))
+            : null;
+        using var store = server.Connect(new ManualTime());
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit) = (true, false, 1, 1);
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((false, true, 0L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.Contains("ACCESS_DENIED", store.ServerSpillingUnread, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_server_whose_settings_cant_be_decoded_gets_the_shapes_that_run_everywhere()
+    {
+        // A proxy that marks a plain body gzip (council r2): the driver's decompression fails, which is no reason not to
+        // open.
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Answer = (sql, _) => sql.Contains("system.settings", StringComparison.Ordinal)
+            ? (SettingRows((ClickHouseEventStore.LimitByInOrderSetting, "1"), (Memory, "188743680")), null)
+            : null;
+        server.Gzip = sql => sql.Contains("system.settings", StringComparison.Ordinal);
+        using var store = server.Connect(new ManualTime());
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit) = (true, false, 1, 1);
+
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.Equal((false, true, 0L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.StartsWith(nameof(InvalidDataException), store.ServerSpillingUnread, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_server_whose_settings_stall_after_their_headers_gets_the_shapes_that_run_everywhere_by_the_timeout()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Stall = sql => sql.Contains("system.settings", StringComparison.Ordinal);
+        using var store = server.Connect(new ManualTime());
+        store.ServerSpillingTimeout = TimeSpan.FromSeconds(1);
+        (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit) = (true, false, 1, 1);
+
+        // A store opening during ingest (the dual writes of a migration) doesn't wait on the connection for it.
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        await store.ReadServerSpillingAsync(Ct);
+
+        Assert.InRange(timer.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(30));
+        Assert.Equal((false, true, 0L, 0L), (store.LimitByInOrder, store.SpillAggregationsByKeys, store.QueryMemoryLimit, store.ServerMemoryLimit));
+        Assert.Equal("no answer within 1 s", store.ServerSpillingUnread);
+    }
+
+    [Fact]
+    public async Task An_open_cancelled_while_the_server_s_settings_stall_is_cancelled()
+    {
+        await using var server = await FakeClickHouse.StartAsync(_ => null);
+        server.Stall = sql => sql.Contains("system.settings", StringComparison.Ordinal);
+        using var store = server.Connect(new ManualTime());
+        store.ServerSpillingTimeout = TimeSpan.FromMinutes(10);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        cancel.CancelAfter(TimeSpan.FromMilliseconds(500));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.ReadServerSpillingAsync(cancel.Token));
     }
 
     private static readonly ProfileFilter Flames = new() { Type = "cpu", Unit = "nanoseconds", From = Query.From, To = Query.To };
@@ -215,13 +601,13 @@ public sealed class ClickHouseSpillSettingsTests
         await store.ListTracesAsync(new TraceSearch(), Ct);
         await store.GetServiceMapAsync(Query, Ct);
         Assert.Equal(["0", null, null, null], server.Queries);
-        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, null], server.Blocks);
+        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks], server.Blocks);
 
         // After the retry time, the probe tries the ratio alone again.
         time.Advance(ClickHouseEventStore.SpillSettingsRetryAfter);
         await store.ListTracesAsync(new TraceSearch(), Ct);
         Assert.Equal(["0", null, null, null, "0", null], server.Queries);
-        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, null, SmallBlocks, SmallBlocks], server.Blocks);
+        Assert.Equal([SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks, SmallBlocks], server.Blocks);
     }
 
     [Fact]
@@ -591,6 +977,7 @@ public sealed class ClickHouseSpillSettingsTests
         private readonly List<string?> _snapshots = [];
         private readonly List<string> _sql = [];
         private readonly List<string?> _groupByLimits = [];
+        private readonly List<IReadOnlyDictionary<string, string>> _settings = [];
 
         private FakeClickHouse(WebApplication app) => _app = app;
 
@@ -656,6 +1043,18 @@ public sealed class ClickHouseSpillSettingsTests
             }
         }
 
+        /// <summary>For each query but kills, every setting in it (each URL parameter but the query and parameters' own).</summary>
+        public IReadOnlyList<IReadOnlyDictionary<string, string>> Settings
+        {
+            get
+            {
+                lock (_queries)
+                {
+                    return [.. _settings];
+                }
+            }
+        }
+
         /// <summary>For each query but kills, its SQL.</summary>
         public IReadOnlyList<string> Sql
         {
@@ -670,6 +1069,18 @@ public sealed class ClickHouseSpillSettingsTests
 
         /// <summary>Answers a query with an error, given the shared snapshot setting in it, before <c>reject</c> is asked.</summary>
         public Func<string?, (int Code, string Message)?>? RejectSnapshot { get; set; }
+
+        /// <summary>
+        /// Answers a query, given its SQL and settings, with these rows (RowBinaryWithNamesAndTypes) or this error, before the others are
+        /// asked; null leaves it to them.
+        /// </summary>
+        public Func<string, IReadOnlyDictionary<string, string>, (byte[]? Rows, (int Code, string Message)? Error)?>? Answer { get; set; }
+
+        /// <summary>Whether to stall the answer to a query, given its SQL, after its headers and a byte of its body.</summary>
+        public Func<string, bool>? Stall { get; set; }
+
+        /// <summary>Whether to mark the answer to a query, given its SQL, gzip-encoded, though it isn't.</summary>
+        public Func<string, bool>? Gzip { get; set; }
 
         public static Task<FakeClickHouse> StartAsync(Func<string?, (int Code, string Message)?> reject, Func<string?, Task>? hold = null) =>
             StartAsync((sortRatio, _, _) => reject(sortRatio), hold);
@@ -700,6 +1111,8 @@ public sealed class ClickHouseSpillSettingsTests
                 var sortRatio = Setting(ClickHouseEventStore.SortRatioSetting);
                 var analyzer = Setting(ClickHouseEventStore.OldAnalyzerSetting);
                 var snapshot = Setting(ClickHouseEventStore.SharedSnapshotSetting);
+                var settings = context.Request.Query.Where(p => p.Key is not ("query" or "database" or "default_format") && !p.Key.StartsWith("param_", StringComparison.Ordinal))
+                    .ToDictionary(p => p.Key, p => p.Value.ToString());
                 lock (server._queries)
                 {
                     server._queries.Add(sortRatio);
@@ -708,6 +1121,7 @@ public sealed class ClickHouseSpillSettingsTests
                     server._snapshots.Add(snapshot);
                     server._sql.Add(sql);
                     server._groupByLimits.Add(Setting("max_bytes_before_external_group_by"));
+                    server._settings.Add(settings);
                 }
 
                 if (hold is not null)
@@ -715,7 +1129,25 @@ public sealed class ClickHouseSpillSettingsTests
                     await hold(sortRatio);
                 }
 
-                if ((server.RejectSnapshot?.Invoke(snapshot) ?? reject(sortRatio, blocks, analyzer)) is { } error)
+                if (server.Stall?.Invoke(sql) == true)
+                {
+                    // The headers and a byte of the body, then nothing until the client gives up.
+                    context.Response.ContentType = "application/octet-stream";
+                    await context.Response.Body.WriteAsync(NoRows.AsMemory(0, 1), context.RequestAborted);
+                    await context.Response.Body.FlushAsync(context.RequestAborted);
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, context.RequestAborted);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+
+                    return;
+                }
+
+                var answer = server.Answer?.Invoke(sql, settings);
+                if ((answer is { } given ? given.Error : server.RejectSnapshot?.Invoke(snapshot) ?? reject(sortRatio, blocks, analyzer)) is { } error)
                 {
                     // UNKNOWN_SETTING is a 404; the others here are 500s.
                     context.Response.StatusCode = error.Code == 115 ? StatusCodes.Status404NotFound : StatusCodes.Status500InternalServerError;
@@ -726,7 +1158,12 @@ public sealed class ClickHouseSpillSettingsTests
                 }
 
                 context.Response.ContentType = "application/octet-stream";
-                await context.Response.Body.WriteAsync(NoRows, context.RequestAborted);
+                if (server.Gzip?.Invoke(sql) == true)
+                {
+                    context.Response.Headers.ContentEncoding = "gzip";
+                }
+
+                await context.Response.Body.WriteAsync(answer?.Rows ?? NoRows, context.RequestAborted);
             });
             await app.StartAsync(Ct);
             return server;
