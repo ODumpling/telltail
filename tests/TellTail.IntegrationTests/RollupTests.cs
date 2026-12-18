@@ -122,6 +122,55 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal("""[["a",5],["b",5]]""", small.GetProperty("rows").GetRawText());
     }
 
+    // A scheduled report's now() is the time it was due. Made late, it reads no bucket that expired since, as it may be
+    // deleted under the query; made on time (a little after), it reads every one kept when it was due.
+    [Fact]
+    public async Task A_query_as_of_an_earlier_time_reads_the_buckets_a_rollup_kept_then_and_still_does()
+    {
+        var server = Server();
+        var admin = server.CreateAuthenticatedClient();
+        var hour = TimeSpan.FromHours(1);
+        var now = DateTimeOffset.UtcNow;
+        var due = RollupPlanner.AlignDown(now, hour);
+        var late = due.AddHours(-11);
+        await IngestAsync(admin, now.AddDays(-8), now.AddHours(-12));
+        await CreateAsync(admin, new { name = "week", query = "select count(*)", interval = "1h", retainDays = 7 });
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+
+        // The events, over each range, are all there still: both give the same.
+        async Task<DateTimeOffset?> ReadFromAsync(DateTimeOffset at)
+        {
+            var aggregation = new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), From = at.AddDays(-7), To = at, Now = at };
+            var result = await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(aggregation, AccessScope.Unrestricted, Ct);
+            var events = await server.Services.GetRequiredService<StoreReads>().Events.AggregateAsync(aggregation, Ct);
+            Assert.Equal(JsonSerializer.Serialize(events.Rows), JsonSerializer.Serialize(result!.Rows));
+            return result.Rollup!.From;
+        }
+
+        Assert.Null((await runner.RunAsync(late, Ct)).Error);
+        var first = await ReadFromAsync(late);
+        Assert.True(first >= RollupPlanner.AlignDown(now.AddDays(-7).AddMinutes(-30), hour), $"{first}");
+
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        Assert.Equal(due.AddDays(-7), await ReadFromAsync(due));
+    }
+
+    [Theory]
+    [InlineData("1h", "2026-12-14T00:00Z", "2026-12-14T00:00Z", "2026-12-07T00:00Z")]
+    [InlineData("1h", "2026-12-14T00:00Z", "2026-12-14T00:00:15Z", "2026-12-07T00:00Z")]
+    [InlineData("1h", "2026-12-14T00:00Z", "2026-12-14T01:29Z", "2026-12-07T00:00Z")]
+    [InlineData("1h", "2026-12-14T00:00Z", "2026-12-14T01:30Z", "2026-12-07T01:00Z")]
+    [InlineData("1h", "2026-12-14T00:00Z", "2026-12-14T11:00Z", "2026-12-07T10:00Z")]
+    [InlineData("1d", "2026-12-14T00:00Z", "2026-12-14T11:30Z", "2026-12-07T00:00Z")]
+    [InlineData("1h", "2026-12-14T00:10Z", "2026-12-14T00:10Z", "2026-12-07T01:00Z")]
+    [InlineData("1h", "2026-12-14T06:00Z", "2026-12-14T00:00Z", "2026-12-07T06:00Z")]
+    public void The_first_bucket_read_is_kept_as_of_the_query_and_not_about_to_be_deleted(string interval, string now, string clock, string first)
+    {
+        static DateTimeOffset At(string text) => DateTimeOffset.Parse(text, CultureInfo.InvariantCulture);
+        var rollup = new TellTail.Data.Rollups.RollupDefinition { Name = "r", NormalizedName = "R", Query = "select count(*)", Interval = interval == "1d" ? TimeSpan.FromDays(1) : TimeSpan.FromHours(1), RetainDays = 7 };
+        Assert.Equal(At(first), RollupPlanner.Cutoff(rollup, At(now), At(clock)));
+    }
+
     [Fact]
     public async Task Editors_create_list_update_rebuild_and_delete_rollups_that_viewers_read()
     {

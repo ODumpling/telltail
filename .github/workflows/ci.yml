@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [clickhouse, clickhouse-current, migrated, migrated-current, embedded-a, embedded-b, browser, other]
+        shard: [clickhouse, clickhouse-current, migrated, migrated-current, embedded-a, embedded-b, browser, features, other]
     env:
       # clickhouse, clickhouse-current (the conformance suite on a current ClickHouse release, and on 26.9, which refuses the old
       # analyzer: #210, #327; and the spill memory tests on the current release, #320), migrated and migrated-current (the
@@ -60,6 +60,7 @@ jobs:
       # containers. Each conformance class runs its tests one after another (one xUnit collection), so the six embedded ones
       # are split over two shards to keep the longest chain short.
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
+      # features: the next slowest classes, about half of the rest by time, so "other" stays well within the job's timeout.
       TEST_SHARDS: |
         clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClusterTenantIsolationTests TenantClusterTests ClickHouseSpillMemoryTests AccessControlClickHouseTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
@@ -68,6 +69,7 @@ jobs:
         embedded-a: EmbeddedConformanceTests BloomEmbeddedConformanceTests ArchivedEmbeddedConformanceTests
         embedded-b: SealedEmbeddedConformanceTests ShreddedEmbeddedConformanceTests CompactedEmbeddedConformanceTests
         browser: BrowserIngestTests MinioSnapshotTests
+        features: AccessControlTests AlertGroupTests AnomalyAlertTests BackupTests DashboardVariableTests HttpCheckTests PluginTests ReportTests RoleTests RollupTests S3InputTests SamlTests TemplateTests UnknownPathTests WebhookGuardTests WindowsSignInTests
     steps:
       - uses: actions/checkout@v7
 
