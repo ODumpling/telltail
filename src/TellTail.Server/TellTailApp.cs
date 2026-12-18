@@ -1,4 +1,6 @@
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using TellTail.Alerts;
+using TellTail.Core;
 
 namespace TellTail.Server;
 
@@ -25,6 +27,7 @@ public static class TellTailApp
         builder.AddLiveTail();
         builder.AddMetadataStorage();
         builder.Services.AddAlerts();
+        builder.Services.TryAddSingleton<FailureText>();
         builder.AddHttpChecks();
         builder.AddReports();
         builder.AddRollups();

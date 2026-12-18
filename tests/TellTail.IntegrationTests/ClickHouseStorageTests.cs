@@ -7,6 +7,7 @@ using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using TellTail.Core;
 using TellTail.Core.Events;
 using TellTail.Core.Rollups;
 using TellTail.Core.Storage;
@@ -734,7 +735,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
                 throw new IOException("The spans table is unreachable.");
             }
         });
-        var run = await new RetentionRunner(store, server.Services.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System, NullLogger<RetentionRunner>.Instance)
+        var run = await new RetentionRunner(store, server.Services.GetRequiredService<IServiceScopeFactory>(), new FailureText(), TimeProvider.System, NullLogger<RetentionRunner>.Instance)
             .RunAsync(Ct);
 
         Assert.True(failed);

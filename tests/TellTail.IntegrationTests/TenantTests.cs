@@ -1,12 +1,17 @@
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
+using TellTail.Core.Events;
 using TellTail.Data.Tenants;
 using TellTail.Server;
 
@@ -395,6 +400,56 @@ public sealed class TenantTests : IDisposable
     }
 
     [Fact]
+    public async Task While_the_server_starts_and_stops_its_tenants_are_unavailable_not_unknown()
+    {
+        await using (var server = Server())
+        {
+            await server.CreateTenantAsync(await server.SuperAdminAsync(), "acme");
+        }
+
+        await using (var server = Server())
+        {
+            // An agent takes 404 for a wrong address, and drops what it was sending.
+            var first = await Status(server, "acme");
+            Assert.True(first is HttpStatusCode.ServiceUnavailable or HttpStatusCode.OK, $"The first answer: {first}");
+            Assert.Equal(HttpStatusCode.NotFound, await Status(server, "nobody"));
+            await Running(server, "acme");
+            await server.Services.GetRequiredService<TenantSupervisor>().StopAsync(Ct);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, await Status(server, "acme"));
+        }
+    }
+
+    [Fact]
+    public async Task A_tenant_that_keeps_stopping_is_started_ever_later_until_it_has_run_for_a_while()
+    {
+        var clock = new MovableClock();
+        var settings = Tenancy.Settings();
+        await using var server = TellTailFactory.With(settings, services => services.AddSingleton<TimeProvider>(clock));
+        var root = await server.SuperAdminAsync();
+        await server.CreateTenantAsync(root, "acme");
+        Assert.Equal(5, await StopAsync());
+        Assert.Equal(10, await StopAsync());
+        Assert.Equal(20, await StopAsync());
+
+        // Long enough to call it well again.
+        clock.Advance(TenantSupervisor.LastRetry);
+        Assert.Equal(5, await StopAsync());
+
+        // Seconds until it is tried again.
+        async Task<double> StopAsync()
+        {
+            server.TenantServices("acme").GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            var tenant = default(JsonElement);
+            await Tenancy.EventuallyAsync(
+                async () => (tenant = await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString() == "failed", "acme to fail");
+            var wait = tenant.GetProperty("nextAttemptAt").GetDateTimeOffset() - clock.GetUtcNow();
+            clock.Advance(wait);
+            await Running(server, "acme");
+            return Math.Round(wait.TotalSeconds / 5) * 5;
+        }
+    }
+
+    [Fact]
     public async Task A_tenant_that_stops_by_itself_is_started_again_and_the_rest_goes_on()
     {
         await using var server = Server();
@@ -413,15 +468,34 @@ public sealed class TenantTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, await Status(acme, "/api/users"));
     }
 
-    [Fact]
-    public async Task A_creation_cut_off_by_a_crash_can_only_be_deleted()
+    [Theory]
+    [InlineData("nothing")]
+    [InlineData("an empty folder")]
+    [InlineData("half a marker")]
+    [InlineData("a marker being written")]
+    [InlineData("a marked folder")]
+    public async Task A_creation_cut_off_by_a_crash_can_only_be_deleted(string left)
     {
         await using var server = Server();
         var root = await server.SuperAdminAsync();
         var registry = server.Services.GetRequiredService<TenantRegistry>();
         var tenant = (await registry.AddAsync("acme", "Acme", Ct))!;
         var storage = server.Services.GetRequiredService<TenantStorage>();
-        await storage.CreateAsync(storage.Of(tenant), Ct);
+        var folder = storage.Of(tenant).DataPath;
+        switch (left)
+        {
+            case "an empty folder":
+                Directory.CreateDirectory(folder);
+                break;
+            case "half a marker" or "a marker being written":
+                Directory.CreateDirectory(folder);
+                await File.WriteAllTextAsync(Path.Combine(folder, left == "half a marker" ? "tenant.json" : "tenant.json.tmp"), "", Ct);
+                break;
+            case "a marked folder":
+                await storage.CreateAsync(storage.Of(tenant), Ct);
+                break;
+        }
+
         await server.Services.GetRequiredService<TenantSupervisor>().ReconcileAsync(Ct);
 
         Assert.Equal(HttpStatusCode.NotFound, await Status(server, "acme"));
@@ -431,6 +505,127 @@ public sealed class TenantTests : IDisposable
         Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
         Assert.Empty(TenantFolders());
         await server.CreateTenantAsync(root, "acme");
+    }
+
+    [Fact]
+    public async Task Data_that_isnt_marked_as_the_tenants_is_left_for_the_operator_to_remove()
+    {
+        await using var server = Server();
+        var root = await server.SuperAdminAsync();
+        await server.CreateTenantAsync(root, "acme");
+        (await root.PostAsync("/api/tenants/acme/disable", null, Ct)).EnsureSuccessStatusCode();
+        var folder = Path.Combine(_data, TenantStorage.FolderName, Assert.Single(TenantFolders()));
+        File.Delete(Path.Combine(folder, TenantStorage.OwnerFileName));
+
+        var refused = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, refused.StatusCode);
+        Assert.Contains("remove it yourself, then delete the tenant again", (await refused.JsonAsync()).GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(folder, "telltail.db")));
+
+        Directory.Delete(folder, recursive: true);
+        Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Two_creations_at_once_dont_go_past_the_limit()
+    {
+        await using var server = Server(("Tenants:MaxTenants", "1"));
+        var root = await server.SuperAdminAsync();
+        var answers = await Task.WhenAll(new[] { "acme", "globex", "initech" }.Select(slug => root.PostAsJsonAsync("/api/tenants", Tenancy.NewTenant(slug), Ct)));
+        Assert.Single(answers, a => a.StatusCode == HttpStatusCode.Created);
+        Assert.Equal(2, answers.Count(a => a.StatusCode == HttpStatusCode.Conflict));
+        Assert.Single(TenantFolders());
+    }
+
+    [Fact]
+    public async Task Tenants_in_sqlite_arent_lost_sight_of_when_the_server_moves_to_postgres()
+    {
+        await using (var server = Server())
+        {
+            await server.CreateTenantAsync(await server.SuperAdminAsync(), "acme");
+        }
+
+        // Nothing answers at that address: it isn't asked before this is settled.
+        var settings = Tenancy.Settings(
+            ("Storage:DataPath", _data), ("Metadata:Provider", "Postgres"), ("Metadata:ConnectionString", "Host=127.0.0.1;Port=1;Database=telltail;Username=x;Password=x;Timeout=2"));
+        var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(settings!).Build(), _data);
+        var registry = new TenantRegistry(storage, TimeProvider.System);
+        var refused = await Assert.ThrowsAsync<TenantStorageException>(() => registry.InitializeAsync(Ct));
+        Assert.Contains("There is 1 tenant with metadata in SQLite", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("set Metadata:Provider back to Sqlite", refused.Message, StringComparison.Ordinal);
+
+        // Told to go on without them, it does.
+        SqliteConnection.ClearAllPools();
+        var file = Path.Combine(_data, TenantStorage.FolderName, "registry.db");
+        File.Move(file, file + ".old");
+        Assert.IsNotType<TenantStorageException>(await Record.ExceptionAsync(() => registry.InitializeAsync(Ct)));
+    }
+
+    [Fact]
+    public async Task Errors_on_the_server_dont_tell_a_tenants_admins_where_it_keeps_things()
+    {
+        // A file where the folders should go.
+        var elsewhere = Directory.CreateTempSubdirectory("telltail-blocked-").FullName;
+        var blocked = Path.Combine(elsewhere, "file");
+        await File.WriteAllTextAsync(blocked, "", Ct);
+        var settings = new[] { "Backup:Enabled=true", $"Backup:Directory={blocked}", "Backup:Passphrase=a passphrase that is long", $"Snapshots:Destination={blocked}" }
+            .Select(s => s.Split('=', 2)).ToList();
+        await using var server = Server([.. settings.SelectMany(s => new[] { (s[0], s[1]), ($"Tenants:Defaults:{s[0]}", s[1]) })]);
+        var acme = await server.CreateTenantAsync(await server.SuperAdminAsync(), "acme");
+        foreach (var (admin, services, shown) in new[] { (server.CreateAuthenticatedClient(), server.Services, true), (acme, server.TenantServices("acme"), false) })
+        {
+            Assert.False((await services.GetRequiredService<MetadataBackups>().RunScheduledAsync(Ct)).Succeeded);
+            Assert.False((await services.GetRequiredService<EventSnapshotService>().RunScheduledAsync(Ct)).Succeeded);
+            foreach (var path in new[] { "/api/admin/backup", "/api/admin/snapshots", "/api/audit?action=backup.create" })
+            {
+                var answer = await admin.GetStringAsync(path, Ct);
+                Assert.True(answer.Contains("telltail-blocked-", StringComparison.Ordinal) == shown, $"{path}: {answer}");
+                Assert.True(answer.Contains(TenantFailureText.Unexplained, StringComparison.Ordinal) != shown, $"{path}: {answer}");
+            }
+        }
+
+        // What was written for users still is.
+        Assert.Equal("Too much.", new TenantFailureText().Of(new QueryTooLargeException("Too much.")));
+        Directory.Delete(elsewhere, recursive: true);
+    }
+
+    [Fact]
+    public async Task Every_tenants_metrics_are_exported()
+    {
+        // More than the exporter takes unless told otherwise (1,000 streams).
+        var exporter = new Exported();
+        using var reader = new BaseExportingMetricReader(exporter);
+        await using var server = TellTailFactory.WithDataPath(
+            _data, Tenancy.Settings(), services: services => services.ConfigureOpenTelemetryMeterProvider(metrics => metrics.AddReader(reader)));
+        await server.ConsoleAsync();
+        var factories = Enumerable.Range(0, 30).Select(i => new TenantMeterFactory($"t{i}")).ToList();
+        foreach (var factory in factories)
+        {
+            var meter = factory.Create(new MeterOptions(IngestMetrics.MeterName));
+            for (var i = 0; i < 100; i++)
+            {
+                meter.CreateCounter<long>($"test.{i}").Add(1);
+            }
+        }
+
+        Assert.True(reader.Collect());
+        Assert.Equal(3000, exporter.Names.Count(n => n.StartsWith("test.", StringComparison.Ordinal)));
+        factories.ForEach(f => f.Dispose());
+    }
+
+    private sealed class Exported : BaseExporter<Metric>
+    {
+        public List<string> Names { get; } = [];
+
+        public override ExportResult Export(in Batch<Metric> batch)
+        {
+            foreach (var metric in batch)
+            {
+                Names.Add(metric.Name);
+            }
+
+            return ExportResult.Success;
+        }
     }
 
     [Fact]

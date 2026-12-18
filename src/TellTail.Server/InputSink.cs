@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Core.Events;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Users;
@@ -37,6 +38,7 @@ public sealed class InputSink(
     IngestRedaction redaction,
     IServiceScopeFactory scopes,
     IOptions<IngestOptions> ingestOptions,
+    FailureText failures,
     TimeProvider time) : IInputSink
 {
     public static readonly TimeSpan KeyRefreshInterval = IngestFilters.RefreshInterval;
@@ -77,7 +79,16 @@ public sealed class InputSink(
                 var result = queue.TryEnqueue(part, out var committed);
                 if (result == EnqueueResult.Accepted)
                 {
-                    await committed.WaitAsync(cancellationToken);
+                    try
+                    {
+                        await committed.WaitAsync(cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException && failures.Of(ex) is var text && text != ex.Message)
+                    {
+                        // The input's status shows what this says.
+                        throw new InvalidOperationException(text, ex);
+                    }
+
                     break;
                 }
 

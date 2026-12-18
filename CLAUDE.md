@@ -65,7 +65,7 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 
 - `Tenants:Enabled` runs each tenant as a whole TellTail of its own (`TenantApp`, a nested `WebApplication`) behind `TenantFront`, which picks it by host name. So isolation is the container's: no tenant id in queries, stores or jobs, and nothing static or process-wide that holds a tenant's data.
 - A new setting goes in `TenantConfiguration.Copied` (a tenant takes the server's) or `Withheld` (the operator's accounts, destinations, inputs, network reach); `TenantConfigurationTests` fails for one in neither. A new GET endpoint goes in `TenantIsolationFixture.Reads`.
-- What must differ in a tenant asks `builder.Tenant()`, or injects `[FromServices] TenantContext?` (null outside one). Endpoints never show a tenant where the server keeps things (`TenantContainer.Shown`).
+- What must differ in a tenant asks `builder.Tenant()`, or injects `[FromServices] TenantContext?` (null outside one). Endpoints never show a tenant where the server keeps things (`TenantContainer.Shown`), and a caught exception's message that users get to see (a status, an error, an audit entry) goes through `FailureText.Of`.
 - Work on a tenant's container from outside it goes through `TenantApp.RunAsync`.
 
 ## Tests

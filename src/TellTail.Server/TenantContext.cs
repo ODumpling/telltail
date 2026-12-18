@@ -3,7 +3,11 @@ using System.Diagnostics.Metrics;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using TellTail.Core;
+using TellTail.Core.Access;
+using TellTail.Core.Events;
 using TellTail.Data.Tenants;
+using TellTail.Query;
 
 namespace TellTail.Server;
 
@@ -70,9 +74,19 @@ internal static class TenantContainer
     {
         builder.Properties[typeof(TenantContext)] = tenant;
         builder.Services.AddSingleton(tenant);
+        builder.Services.AddSingleton<FailureText, TenantFailureText>();
         builder.Services.Replace(ServiceDescriptor.Singleton<ILoggerFactory>(new TenantLoggerFactory(tenant.Process.Loggers, tenant.Slug, tenant.Errors)));
         builder.Services.Replace(ServiceDescriptor.Singleton<IMeterFactory>(_ => new TenantMeterFactory(tenant.Slug)));
     }
+}
+
+/// <summary>In a tenant, whose Admins may not be the operator's: only messages written for users, not those of stores and files.</summary>
+internal sealed class TenantFailureText : FailureText
+{
+    public const string Unexplained = "It failed on the server, whose log says why.";
+
+    public override string Of(Exception exception) =>
+        exception is TqlException or QueryTimeoutException or QueryTooLargeException or AccessDeniedException ? exception.Message : Unexplained;
 }
 
 /// <summary>

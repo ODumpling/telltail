@@ -9,6 +9,7 @@ using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Data;
@@ -48,6 +49,7 @@ internal sealed partial class S3Inputs(
     ILeaderElection leadership,
     IngestMetrics metrics,
     InputStatuses statuses,
+    FailureText failures,
     TimeProvider time,
     ILoggerFactory loggers) : BackgroundService
 {
@@ -57,7 +59,7 @@ internal sealed partial class S3Inputs(
     private async Task RunTermAsync(CancellationToken cancellationToken)
     {
         var readers = options.Value.Buckets.Select(o => new S3BucketReader(
-            o, stores, sink, scopes, metrics.S3, statuses.Get("s3", o.Name!), time, loggers.CreateLogger<S3BucketReader>())).ToList();
+            o, stores, sink, scopes, metrics.S3, statuses.Get("s3", o.Name!), failures, time, loggers.CreateLogger<S3BucketReader>())).ToList();
         try
         {
             await Task.WhenAll(readers.Select(r => Task.Run(() => r.RunAsync(cancellationToken), CancellationToken.None)));
@@ -175,6 +177,7 @@ internal sealed partial class S3BucketReader(
     IServiceScopeFactory scopes,
     S3InputMetrics metrics,
     InputStatus status,
+    FailureText failures,
     TimeProvider time,
     ILogger<S3BucketReader> logger)
 {
@@ -252,7 +255,7 @@ internal sealed partial class S3BucketReader(
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
-                    status.Failed(time.GetUtcNow(), ex.Message);
+                    status.Failed(time.GetUtcNow(), ex is S3PollException ? ex.Message : failures.Of(ex));
                     LogPollFailed(ex, _name, options.PollInterval);
                     _state = null;
                 }
@@ -706,7 +709,7 @@ internal sealed partial class S3BucketReader(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new S3PollException($"Saving the progress of {item.Key} failed: {ex.Message}", ex);
+            throw new S3PollException($"Saving the progress of {item.Key} failed: {failures.Of(ex)}", ex);
         }
     }
 

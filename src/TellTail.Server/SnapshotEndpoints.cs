@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Data.Audit;
 using TellTail.Storage.Embedded;
 
@@ -23,7 +24,7 @@ public static class SnapshotEndpoints
     }
 
     private static async Task<IResult> GetStatus(
-        IServiceProvider services, IOptions<SnapshotOptions> options, [FromServices] TenantContext? tenant, CancellationToken cancellationToken)
+        IServiceProvider services, IOptions<SnapshotOptions> options, FailureText failures, [FromServices] TenantContext? tenant, CancellationToken cancellationToken)
     {
         var settings = options.Value;
         var schedule = new ScheduleDto(
@@ -52,7 +53,7 @@ public static class SnapshotEndpoints
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            error = ex.Message;
+            error = failures.Of(ex);
         }
 
         return TypedResults.Ok(new SnapshotStatusDto(

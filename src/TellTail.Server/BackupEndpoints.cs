@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Core;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Migration;
@@ -26,7 +27,7 @@ public static partial class BackupEndpoints
         return api;
     }
 
-    private static IResult GetStatus(MetadataBackups backups, IOptions<BackupOptions> options, [FromServices] TenantContext? tenant)
+    private static IResult GetStatus(MetadataBackups backups, IOptions<BackupOptions> options, FailureText failures, [FromServices] TenantContext? tenant)
     {
         var settings = options.Value;
         IReadOnlyList<BackupFile> files;
@@ -38,7 +39,7 @@ public static partial class BackupEndpoints
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             files = [];
-            filesError = ex.Message;
+            filesError = failures.Of(ex);
         }
 
         return TypedResults.Ok(new BackupStatusDto(

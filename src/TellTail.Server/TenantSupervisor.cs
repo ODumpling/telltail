@@ -38,7 +38,7 @@ internal sealed record TenantRefusal(int StatusCode, string Title, string? Detai
 /// Runs the tenants: keeps a <see cref="TenantApp"/> going for each active one in the registry, and carries out what
 /// super-admins change. Every node reads the registry every <see cref="TenantOptions.RefreshInterval"/>, so a change made on
 /// one reaches the others. A tenant that fails to start, or stops by itself, is tried again (after 5 seconds, then twice
-/// as long each time up to 5 minutes) and holds nothing else up.
+/// as long each time up to 5 minutes, until it has run for that long) and holds nothing else up.
 /// </summary>
 internal sealed partial class TenantSupervisor(
     TenantOptions options,
@@ -95,6 +95,17 @@ internal sealed partial class TenantSupervisor(
         }
 
         return (true, _cluster && time.GetElapsedTime(Interlocked.Read(ref _readAt)) > StaleAfter ? null : slot.App);
+    }
+
+    /// <summary>
+    /// Learns which tenants there are before the server takes requests, so theirs are asked to come back (503) until they
+    /// run, as for any tenant that isn't running, and not told that there is no such tenant (404).
+    /// </summary>
+    public async Task LoadAsync(CancellationToken cancellationToken)
+    {
+        var tenants = await registry.ListAsync(cancellationToken);
+        Interlocked.Exchange(ref _readAt, time.GetTimestamp());
+        _routes = tenants.Where(t => t.State == TenantState.Active).ToDictionary(t => t.Slug, t => _slots.GetOrAdd(t.Id, _ => new Slot(t)), StringComparer.Ordinal);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -162,7 +173,8 @@ internal sealed partial class TenantSupervisor(
     {
         await base.StopAsync(cancellationToken);
         _stopped = true;
-        _routes = new Dictionary<string, Slot>(StringComparer.Ordinal);
+
+        // Their routes stay: until the process is gone they answer 503.
         await Task.WhenAll(_slots.Values.Select(slot =>
         {
             slot.Wanted = false;
@@ -259,7 +271,6 @@ internal sealed partial class TenantSupervisor(
             try
             {
                 await StartAppAsync(slot, cancel.Token);
-                slot.Failures = 0;
                 slot.Error = null;
                 slot.NextAttemptAt = null;
                 LogStarted(slot.Tenant.Slug);
@@ -314,6 +325,7 @@ internal sealed partial class TenantSupervisor(
 
             slot.Overview = null;
             slot.Status = TenantStatus.Running;
+            slot.StartedAt = time.GetTimestamp();
             slot.App = app;
 
             // A job that fails stops its host, as it does the process; here that is one tenant, started again.
@@ -339,6 +351,12 @@ internal sealed partial class TenantSupervisor(
         {
             if (slot.App == app)
             {
+                // One that stops soon after every start waits ever longer, as one that can't start does.
+                if (time.GetElapsedTime(slot.StartedAt) >= LastRetry)
+                {
+                    slot.Failures = 0;
+                }
+
                 await StopAppAsync(slot, app, lifetime.ApplicationStopping);
                 Failed(slot, new InvalidOperationException("The tenant stopped by itself: one of its background jobs failed. The server's log says which."));
             }
@@ -411,14 +429,25 @@ internal sealed partial class TenantSupervisor(
     public async Task<(Tenant? Tenant, TenantRefusal? Refusal, IResult? Invalid)> CreateAsync(
         string slug, string name, string? userName, string? password, AuditActor actor, CancellationToken cancellationToken)
     {
-        if (Limit is { } limit && (await registry.ListAsync(cancellationToken)).Count >= limit)
+        Tenant? tenant;
+        await _deciding.WaitAsync(cancellationToken);
+        try
         {
-            return (null, new(StatusCodes.Status409Conflict, $"There can be at most {limit} tenants", options.MaxTenants is null
-                ? "That many fit in this machine's memory (Tenants:MemoryBytes each, beside the default tenant); set Tenants:MaxTenants to allow more."
-                : "Set Tenants:MaxTenants to allow more."), null);
+            if (Limit is { } limit && (await registry.ListAsync(cancellationToken)).Count >= limit)
+            {
+                return (null, new(StatusCodes.Status409Conflict, $"There can be at most {limit} tenants", options.MaxTenants is null
+                    ? "That many fit in this machine's memory (Tenants:MemoryBytes each, beside the default tenant); set Tenants:MaxTenants to allow more."
+                    : "Set Tenants:MaxTenants to allow more."), null);
+            }
+
+            tenant = await registry.AddAsync(slug, name, cancellationToken);
+        }
+        finally
+        {
+            _deciding.Release();
         }
 
-        if (await registry.AddAsync(slug, name, cancellationToken) is not { } tenant)
+        if (tenant is null)
         {
             return (null, new(StatusCodes.Status409Conflict, $"There is a tenant {slug} already"), null);
         }
@@ -469,17 +498,17 @@ internal sealed partial class TenantSupervisor(
         await _deciding.WaitAsync(cancellationToken);
         try
         {
-            var slug = slot.Tenant.Slug;
-            if (!await registry.SetStateAsync(slot.Tenant.Id, [from], TenantState.Active, cancellationToken))
+            if (await registry.SetStateAsync(slot.Tenant.Id, [from], TenantState.Active, cancellationToken) is not { } active)
             {
                 return from == TenantState.Provisioning ? throw new InvalidOperationException("The tenant was deleted while it was being created.") : false;
             }
 
-            slot.Tenant = await registry.FindAsync(slug, cancellationToken) ?? slot.Tenant;
+            // Nothing that may fail from here on: it is active, and others may know already.
+            slot.Tenant = active;
             slot.Wanted = true;
             slot.Creating = false;
-            _slots[slot.Tenant.Id] = slot;
-            _routes = new Dictionary<string, Slot>(_routes, StringComparer.Ordinal) { [slug] = slot };
+            _slots[active.Id] = slot;
+            _routes = new Dictionary<string, Slot>(_routes, StringComparer.Ordinal) { [active.Slug] = slot };
             return true;
         }
         finally
@@ -568,7 +597,7 @@ internal sealed partial class TenantSupervisor(
         await _deciding.WaitAsync(cancellationToken);
         try
         {
-            if (!await registry.SetStateAsync(tenant.Id, [TenantState.Active], TenantState.Disabled, cancellationToken))
+            if (await registry.SetStateAsync(tenant.Id, [TenantState.Active], TenantState.Disabled, cancellationToken) is null)
             {
                 return new(StatusCodes.Status409Conflict, $"The tenant {tenant.Slug} isn't active");
             }
@@ -634,8 +663,8 @@ internal sealed partial class TenantSupervisor(
         await _deciding.WaitAsync(cancellationToken);
         try
         {
-            if (!await registry.SetStateAsync(
-                tenant.Id, [TenantState.Disabled, TenantState.Provisioning, TenantState.Deleting], TenantState.Deleting, cancellationToken))
+            if (await registry.SetStateAsync(
+                tenant.Id, [TenantState.Disabled, TenantState.Provisioning, TenantState.Deleting], TenantState.Deleting, cancellationToken) is null)
             {
                 return new(StatusCodes.Status409Conflict, $"Disable the tenant {tenant.Slug} first", "Only a disabled tenant can be deleted.");
             }
@@ -798,7 +827,11 @@ internal sealed partial class TenantSupervisor(
 
         public DateTimeOffset? NextAttemptAt { get; set; }
 
+        /// <summary>Failed starts and unasked stops since it last ran for <see cref="LastRetry"/>.</summary>
         public int Failures { get; set; }
+
+        /// <summary>When it last started (<see cref="TimeProvider.GetTimestamp"/>).</summary>
+        public long StartedAt { get; set; }
 
         public TenantErrors? Errors { get; set; }
     }

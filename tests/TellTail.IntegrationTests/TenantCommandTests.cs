@@ -118,6 +118,48 @@ public sealed class TenantCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task An_adoption_that_fails_at_the_end_puts_everything_back()
+    {
+        string cookie;
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            _ = install.CreateAuthenticatedClient(); // adds the Admin
+            cookie = await install.CookieAsync("localhost");
+        }
+
+        // The first run makes the registry; then its entries can't be changed, which is the last thing an adoption does.
+        Assert.Equal(1, (await Run(null, "tenants", "adopt", "acme", "--data", Path.Combine(_root, "nowhere"))).ExitCode);
+        await RegistryAsync("CREATE TRIGGER refuse BEFORE UPDATE ON Tenants BEGIN SELECT RAISE(ABORT, 'on purpose'); END");
+        var (failed, why) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(failed == 1 && why.Contains("on purpose", StringComparison.Ordinal) && !why.Contains("by hand", StringComparison.Ordinal), why);
+        Assert.Empty(Directory.GetDirectories(Path.Combine(Data, "tenants")));
+
+        // Its users are still signed in: its cookie keys were kept.
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            var client = install.At("localhost", cookies: false);
+            client.DefaultRequestHeaders.Add("Cookie", cookie);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/users", Ct)).StatusCode);
+        }
+
+        await RegistryAsync("DROP TRIGGER refuse");
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(exitCode == 0, output);
+        Assert.Empty(Directory.GetDirectories(Assert.Single(Directory.GetDirectories(Path.Combine(Data, "tenants"))), "keys*"));
+
+        async Task RegistryAsync(string sql)
+        {
+            await using var registry = new SqliteConnection($"Data Source={Path.Combine(Data, "tenants", "registry.db")};Pooling=False");
+            await registry.OpenAsync(Ct);
+            await using var command = registry.CreateCommand();
+#pragma warning disable CA2100 // the test's own text
+            command.CommandText = sql;
+#pragma warning restore CA2100
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+    }
+
+    [Fact]
     public async Task What_cant_be_adopted_is_left_as_it_is()
     {
         await using (var install = TellTailFactory.WithDataPath(Other))

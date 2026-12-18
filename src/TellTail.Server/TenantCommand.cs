@@ -20,6 +20,9 @@ public static class TenantCommand
 {
     public const string PasswordVariable = "TELLTAIL_PASSWORD";
 
+    // Its cookie keys meanwhile, until nothing can be undone any more.
+    private const string OldKeysSuffix = ".before-adoption";
+
     public const string Usage =
         $"""
         Usage: TellTail.Server tenants super-admin add <name> [--password-file <file>]
@@ -183,15 +186,21 @@ public static class TenantCommand
 
             TenantStorage.WriteOwner(stores);
 
-            // Sign-ins to it as an install of its own end here. Nothing else is encrypted with them.
-            if (Directory.Exists(Path.Combine(stores.DataPath, "keys")))
+            // Sign-ins to it as an install of its own end here (nothing else is encrypted with its keys), unless all is undone.
+            var keys = Path.Combine(stores.DataPath, "keys");
+            if (Directory.Exists(keys))
             {
-                Directory.Delete(Path.Combine(stores.DataPath, "keys"), recursive: true);
+                Directory.Move(keys, keys + OldKeysSuffix);
+                undo.Push(($"the folder {keys} (is {keys + OldKeysSuffix})", () =>
+                {
+                    Directory.Move(keys + OldKeysSuffix, keys);
+                    return Task.CompletedTask;
+                }));
             }
 
             await storage.CheckAsync(stores, CancellationToken.None);
             await AuditAsync(registry, TenantAuditActions.TenantAdopt, TenantConsole.TargetOf(tenant), Sources(command, folder), CancellationToken.None);
-            if (!await registry.SetStateAsync(tenant.Id, [TenantState.Provisioning], TenantState.Active, CancellationToken.None))
+            if (await registry.SetStateAsync(tenant.Id, [TenantState.Provisioning], TenantState.Active, CancellationToken.None) is null)
             {
                 throw new TenantStorageException("The tenant was deleted meanwhile.");
             }
@@ -214,6 +223,18 @@ public static class TenantCommand
             // Whatever happened to its stores: an entry left behind could be deleted, and they with it.
             await registry.RemoveAsync(tenant.Id, CancellationToken.None);
             return false;
+        }
+
+        if (Path.Combine(stores.DataPath, "keys" + OldKeysSuffix) is var old && Directory.Exists(old))
+        {
+            try
+            {
+                Directory.Delete(old, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                await output.WriteLineAsync($"Its old cookie keys, which nothing reads any more, couldn't be removed: delete {old}. {e.Message}");
+            }
         }
 
         await output.WriteLineAsync(

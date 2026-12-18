@@ -53,13 +53,35 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         : new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(storage.Root));
 
     /// <summary>Creates the registry if needed and applies pending migrations; nodes starting together take turns.</summary>
+    /// <exception cref="TenantStorageException">There are tenants in the SQLite registry, and the server now uses Postgres.</exception>
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(storage.Root);
+        if (storage.Postgres is not null && await LeftBehindAsync(cancellationToken) is > 0 and var left)
+        {
+            // Its own registry, in Postgres, would be empty: every tenant and super-admin gone, with nothing to say why.
+            throw new TenantStorageException(
+                $"There {(left == 1 ? "is 1 tenant" : $"are {left} tenants")} with metadata in SQLite ({Path.Combine(storage.Root, SqliteTenantRegistryDbContext.FileName)}), "
+                + "and Metadata:Provider is now Postgres. Moving tenants between them isn't supported: set Metadata:Provider back to Sqlite, or, "
+                + "to go on without these tenants, move that file away.");
+        }
+
         await using var db = Open();
         await using var turn = storage.Postgres is { } postgres ? await TakeTurnAsync(db, postgres, cancellationToken) : null;
         await db.Database.MigrateAsync(cancellationToken);
         _ = Task.Run(() => StandIn.Value, CancellationToken.None);
+    }
+
+    /// <summary>How many tenants the SQLite registry has, if there is one.</summary>
+    private async Task<int> LeftBehindAsync(CancellationToken cancellationToken)
+    {
+        if (!File.Exists(Path.Combine(storage.Root, SqliteTenantRegistryDbContext.FileName)))
+        {
+            return 0;
+        }
+
+        await using var db = new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(storage.Root));
+        return await db.Database.GetAppliedMigrationsAsync(cancellationToken) is var applied && applied.Any() ? await db.Tenants.CountAsync(cancellationToken) : 0;
     }
 
     private static async Task<NpgsqlConnection> TakeTurnAsync(TenantRegistryDbContext db, string postgres, CancellationToken cancellationToken)
@@ -133,13 +155,26 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         }
     }
 
-    /// <summary>Moves the tenant from one of the states <paramref name="from"/> to <paramref name="to"/>; false when it isn't in one (any more).</summary>
-    public async Task<bool> SetStateAsync(Guid id, TenantState[] from, TenantState to, CancellationToken cancellationToken)
+    /// <summary>
+    /// Moves the tenant from one of the states <paramref name="from"/> to <paramref name="to"/>, and returns it as it is then;
+    /// null when it isn't in one (any more).
+    /// </summary>
+    public async Task<Tenant?> SetStateAsync(Guid id, TenantState[] from, TenantState to, CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
         await using var db = Open();
-        return await db.Tenants.Where(t => t.Id == id && from.Contains(t.State))
-            .ExecuteUpdateAsync(s => s.SetProperty(t => t.State, to).SetProperty(t => t.StateChangedAt, now), cancellationToken) == 1;
+        var tenants = db.Tenants.Where(t => t.Id == id && from.Contains(t.State));
+
+        // Read first: once the state has changed, nothing is left that can fail.
+        if (await tenants.AsNoTracking().SingleOrDefaultAsync(cancellationToken) is not { } tenant
+            || await tenants.ExecuteUpdateAsync(s => s.SetProperty(t => t.State, to).SetProperty(t => t.StateChangedAt, now), cancellationToken) != 1)
+        {
+            return null;
+        }
+
+        tenant.State = to;
+        tenant.StateChangedAt = now;
+        return tenant;
     }
 
     public async Task<bool> RenameAsync(Guid id, string name, CancellationToken cancellationToken)

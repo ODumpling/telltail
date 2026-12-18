@@ -11,6 +11,20 @@ using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
 
+/// <summary>The system clock, moved on by <see cref="Advance"/>, elapsed time too; timers run in real time.</summary>
+internal sealed class MovableClock : TimeProvider
+{
+    private long _offset;
+
+    public void Advance(TimeSpan by) => Interlocked.Add(ref _offset, by.Ticks);
+
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+    public override long GetTimestamp() => System.GetElapsedTime(0).Ticks + Interlocked.Read(ref _offset);
+
+    public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + TimeSpan.FromTicks(Interlocked.Read(ref _offset));
+}
+
 /// <summary>A server with tenants on (<c>Tenants:Enabled</c>) at names under <see cref="Domain"/>, and clients of its hosts.</summary>
 internal static class Tenancy
 {

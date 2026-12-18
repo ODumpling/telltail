@@ -8,7 +8,7 @@ One TellTail can host several **tenants**: isolated teams or customers, each wit
 | `acme.logs.example.com` | The tenant `acme` |
 | `admin.logs.example.com` | The **console**, where super-admins create, rename, disable and delete tenants |
 
-To its users a tenant is a TellTail of its own: they sign in at its address, and its Admins manage its users, keys and settings. Nothing in it shows that there are others, or where the server keeps its files.
+To its users a tenant is a TellTail of its own: they sign in at its address, and its Admins manage its users, keys and settings. Nothing in it shows that there are others, or where the server keeps its files: an error inside the server (a backup that can't be written, say) is shown there without its details, which are in the server's log.
 
 ## How tenants are kept apart
 
@@ -23,7 +23,7 @@ Each tenant runs as a whole TellTail inside the server process, with its own sto
 
 - **Only the host name picks the tenant**: no header, path or API key does. An API key, access token or cookie of one tenant is refused by every other.
 - A host name that is neither a tenant's, the console's nor the default tenant's gets an empty `404`, the same for a name that never was a tenant as for one that is disabled.
-- A tenant that can't start (its database is gone, its settings are wrong) answers `503` and is tried again after 5 seconds, then ever longer, up to 5 minutes. The others go on.
+- A tenant that isn't up (the server is starting; its database is gone; its settings are wrong) answers `503`, which agents take as "try again". One that fails is started again after 5 seconds, then ever longer, up to 5 minutes. The others go on.
 - API keys are always required in a tenant, also with `Ingest:RequireApiKey=false`.
 
 What tenants share is the machine: CPU, disk, network and the process itself. One that ingests or queries heavily can slow the others down. `Query:*` limits, `Storage:MaxBytes` and the memory limits [below](#limits) hold it in bounds; customers that must not feel each other at all need servers of their own.
@@ -52,7 +52,7 @@ What tenants share is the machine: CPU, disk, network and the process itself. On
 
 4. Sign in at `https://admin.logs.example.com` and create a tenant: its name in the address, a display name, and the user name and password of its first Admin.
 
-The server may run while the command does. A tenant takes requests as soon as it is created: there is no restart.
+The server may run while the command does. A tenant takes requests as soon as it is created: there is no restart. Other nodes of a cluster answer `404` for it until they next read the list of tenants, within `Tenants:RefreshInterval` (5 seconds).
 
 **Existing installs** need nothing else. What is there becomes the default tenant, in place: no data moves, its address, users, keys and settings stay, and turning tenants off again leaves it as it was. If users or agents reach the server by a name other than the base domain, list it in `Tenants:DefaultHosts`: with tenants on, unknown names are answered with `404`. `localhost` and IP addresses always reach the default tenant.
 
@@ -80,7 +80,7 @@ Super-admins are accounts of the console, not of any tenant. No Admin of a tenan
 
 **Disabling** stops a tenant: its address answers `404`, agents' data is refused, its alerts and reports don't run. Its data stays, and enabling it brings everything back. Other nodes follow within `Tenants:RefreshInterval` (5 seconds); one that can't reach PostgreSQL stops serving tenants after a minute.
 
-**Deleting** removes a disabled tenant with all its data: folder, databases, users, keys. There is no undo, so it asks for the tenant's name. In scaled mode it is refused for a minute after the disable, while nodes may still be stopping it. What a tenant keeps elsewhere isn't removed: [backups](/operations/backup), [snapshots](/operations/snapshots) and segments in [object storage](/operations/tiered-storage).
+**Deleting** removes a disabled tenant with all its data: folder, databases, users, keys. There is no undo, so it asks for the tenant's name. A removal that fails or is cut off is finished by deleting the tenant again. A folder or database that holds data but has lost its mark (`tenant.json`, the PostgreSQL database's comment, the ClickHouse table `telltail_tenant`) is never removed: check that it is the tenant's, remove it yourself, then delete the tenant. In scaled mode it is refused for a minute after the disable, while nodes may still be stopping it. What a tenant keeps elsewhere isn't removed: [backups](/operations/backup), [snapshots](/operations/snapshots) and segments in [object storage](/operations/tiered-storage).
 
 ## Settings
 
@@ -134,7 +134,10 @@ An idle tenant costs roughly the memory of its caches and connections, not its l
 
 Works as with one tenant: see [Scaling](/operations/scaling). The PostgreSQL user needs the `CREATEDB` right, and the ClickHouse one may create and drop databases. Which node leads is settled for each tenant, so the jobs of many tenants spread over the nodes. The registry of tenants and super-admins is a schema, `telltail_tenants`, in the default tenant's PostgreSQL database.
 
-A tenant stays where it was created: after a change of `Storage:Provider` or `Metadata:Provider` it doesn't start, and says so in the console. Change the setting back, or delete it.
+A tenant stays where it was created:
+
+- After a change of `Storage:Provider` it doesn't start, and says so in the console. Change the setting back, or delete it.
+- The registry is kept where metadata is, so after a change of `Metadata:Provider` the server has another one. From SQLite to PostgreSQL, it refuses to start while the old one, `<data>/tenants/registry.db`, lists tenants: change the setting back, or move that file away to go on without them. From PostgreSQL to SQLite it can't tell: the tenants and super-admins are gone from the console until you change it back. Their data stays.
 
 ## Backups
 
@@ -157,10 +160,10 @@ TellTail.Server tenants adopt acme --metadata-database acme_meta --events-databa
 - Both must keep their data the same way: an embedded install can't become a tenant on ClickHouse in one step. [Migrate](/operations/migration) it first.
 - Its users sign in again, at the new address, and its agents send there, with the keys they have.
 - Its settings (single sign-on, email, inputs, plugins) were its server's: set them again under `Tenants:Settings:<tenant>`.
-- Refused, with nothing changed: an install that is running, is being migrated, has segments in object storage or tenants of its own, or a name that is taken.
+- Refused, with its data left as it is (though its event store is opened to check it, which brings one written by an older version up to this one's format): an install that is running, is being migrated, has segments in object storage or tenants of its own, or a name that is taken.
 
 ## Monitoring
 
 - `/health/live` and `/health/ready` on the base domain (or an IP address) are the server's. A tenant that is down doesn't turn them unhealthy; watch the console, or `GET /api/tenants`.
 - A tenant's lines in the server's log start with `[<tenant>]`, and structured logs have it as `telltail.tenant`.
-- Metrics and traces of a tenant's requests and jobs are the process's, tagged `telltail.tenant`.
+- Metrics and traces of a tenant's requests and jobs are the process's, tagged `telltail.tenant`. A tenant has about 70 metrics, each a series or more of its own: mind what your metrics backend charges for.

@@ -65,6 +65,7 @@ public sealed partial class MetadataBackups(
     UserAuthentication.UserGate gate,
     MetadataRestoreGate restores,
     IHostEnvironment environment,
+    FailureText failures,
     TimeProvider time,
     ILogger<MetadataBackups> logger)
 {
@@ -247,11 +248,11 @@ public sealed partial class MetadataBackups(
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                run = new BackupRun(started, false, null, 0, ex.Message);
+                run = new BackupRun(started, false, null, 0, failures.Of(ex));
                 LogFailed(ex);
                 try
                 {
-                    await AuditAsync(AuditOutcome.Failure, $"Scheduled: {ex.Message}", cancellationToken);
+                    await AuditAsync(AuditOutcome.Failure, $"Scheduled: {run.Error}", cancellationToken);
                 }
                 catch (Exception auditError) when (!cancellationToken.IsCancellationRequested)
                 {

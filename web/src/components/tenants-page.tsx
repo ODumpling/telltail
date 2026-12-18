@@ -96,6 +96,12 @@ export function TenantsPage() {
       {panel?.kind === 'admin' && <AddAdminForm key={panel.tenant.slug} tenant={panel.tenant} {...form} />}
       {panel?.kind === 'delete' && <DeleteForm key={panel.tenant.slug} tenant={panel.tenant} {...form} />}
 
+      {isError && data && (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t refresh the list: it may be out of date. Check that the server is running.
+        </p>
+      )}
+
       {isPending ? (
         <p className="text-sm text-muted-foreground">Loading tenants…</p>
       ) : isError && !data ? (

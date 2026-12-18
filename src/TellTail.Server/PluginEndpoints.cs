@@ -44,7 +44,9 @@ public static class PluginEndpoints
             supervisor.Enabled,
             tenant.Shown(catalog.Root),
             [.. scan.Plugins.OrderBy(p => p.Manifest.Name, StringComparer.OrdinalIgnoreCase).Select(p => ToDto(p.Manifest, Path.GetFileName(p.Folder)))],
-            [.. scan.Errors.Select(e => new PluginErrorDto(e.Folder, e.Error))]));
+            [.. scan.Errors.Select(e => tenant is null
+                ? new PluginErrorDto(e.Folder, e.Error)
+                : new PluginErrorDto(Path.GetFileName(e.Folder), e.Error.Replace(catalog.Root, "plugins", StringComparison.Ordinal)))]));
     }
 
     private static async Task<IResult> ListNotifiers(MetadataDbContext db, PluginCatalog catalog, CancellationToken cancellationToken)

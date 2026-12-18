@@ -323,6 +323,23 @@ describe('Super-admins’ console: tenants', () => {
     expect(await screen.findByText(/This server takes at most 1 tenant/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Add tenant' })).toBeDisabled()
   })
+
+  it('says when the list it still shows couldn’t be refreshed', async () => {
+    let up = true
+    stubConsole({ 'GET /api/tenants': () => (up ? list(tenant()) : new Response(null, { status: 503 })) })
+    const { queryClient } = renderApp('/tenants')
+    await rowOf('Acme')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    up = false
+    await queryClient.invalidateQueries({ queryKey: ['tenants'] })
+    expect(await screen.findByRole('alert')).toHaveTextContent('it may be out of date')
+    expect(await rowOf('Acme')).toBeInTheDocument()
+
+    up = true
+    await queryClient.invalidateQueries({ queryKey: ['tenants'] })
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+  })
 })
 
 describe('Super-admins’ console: super-admins, tokens, audit log', () => {

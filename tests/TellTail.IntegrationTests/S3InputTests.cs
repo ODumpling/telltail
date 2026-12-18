@@ -13,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using DotNet.Testcontainers.Containers;
+using TellTail.Core;
 using TellTail.Core.Cluster;
 using TellTail.Data;
 using TellTail.Data.Inputs;
@@ -368,7 +369,7 @@ public sealed class S3InputTests : IAsyncDisposable
         var options = new S3BucketOptions { Name = "archive", Bucket = "logs", Prefix = "app/", StartFrom = S3StartFrom.Beginning };
         S3BucketReader Reader(IInputSink sink) => new(
             options, _bucket, sink, server.Services.GetRequiredService<IServiceScopeFactory>(), server.Services.GetRequiredService<IngestMetrics>().S3,
-            new InputStatus("s3", "archive"), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<S3BucketReader>.Instance);
+            new InputStatus("s3", "archive"), new FailureText(), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<S3BucketReader>.Instance);
 
         // The old leader is slow storing its first batch; its term ends meanwhile.
         var slow = new RecordingSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
@@ -701,7 +702,7 @@ public sealed class S3InputTests : IAsyncDisposable
     /// <summary>A reader of <paramref name="options"/> driven by the test, on a server with no input configured.</summary>
     private S3BucketReader Reader(TellTailFactory server, S3BucketOptions options, IInputSink sink, InputStatus? status = null) => new(
         options, _bucket, sink, server.Services.GetRequiredService<IServiceScopeFactory>(), server.Services.GetRequiredService<IngestMetrics>().S3,
-        status ?? new InputStatus("s3", options.Name!), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<S3BucketReader>.Instance);
+        status ?? new InputStatus("s3", options.Name!), new FailureText(), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<S3BucketReader>.Instance);
 
     /// <summary>Saves the input of <see cref="ReaderOptions"/> with <paramref name="key"/> part-way read at its current ETag.</summary>
     private async Task SeedAsync(TellTailFactory server, string key, long lines, long offset)

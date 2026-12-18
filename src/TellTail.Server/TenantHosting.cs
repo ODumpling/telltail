@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Options;
+using OpenTelemetry.Metrics;
 using TellTail.Core.Storage;
 using TellTail.Data.Tenants;
 
@@ -22,6 +23,13 @@ namespace TellTail.Server;
 /// </remarks>
 public static class TenantHosting
 {
+    /// <summary>
+    /// Metric streams the process exports at most. A tenant has some 70 instruments, and the exporter never uses the place
+    /// of one again: every start of a tenant takes new ones. Its default, 1,000, would do for 15 tenants, and the process
+    /// and tenants started later would have no metrics. This is enough for over 10,000 starts and takes 16 MB.
+    /// </summary>
+    private const int MaxMetricStreams = 1_000_000;
+
     /// <summary>Registers tenants when they are on; after the rest of the server, whose jobs then stop after theirs.</summary>
     /// <exception cref="InvalidOperationException">The settings can't be used: the server doesn't start.</exception>
     public static WebApplicationBuilder AddTenants(this WebApplicationBuilder builder)
@@ -44,18 +52,20 @@ public static class TenantHosting
         builder.Services.AddSingleton<TenantSupervisor>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<TenantSupervisor>());
         builder.Services.AddSingleton<IStartupFilter, TenantFront>();
+        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.SetMaxMetricStreams(MaxMetricStreams));
 
         // DuckDB takes 80% of the machine's memory for one store unless told otherwise: the default tenant's leaves room.
         builder.Services.PostConfigure<StorageOptions>(storage => storage.MemoryBytes ??= TenantOptions.DefaultTenantMemory(TenantOptions.MachineBytes));
         return builder;
     }
 
-    /// <summary>Brings the registry up to date, when tenants are on.</summary>
+    /// <summary>Brings the registry up to date and reads it, when tenants are on; before the server takes requests.</summary>
     public static async Task InitializeTenantsAsync(this WebApplication app)
     {
         if (app.Services.GetService<TenantRegistry>() is { } registry)
         {
             await registry.InitializeAsync(app.Lifetime.ApplicationStopping);
+            await app.Services.GetRequiredService<TenantSupervisor>().LoadAsync(app.Lifetime.ApplicationStopping);
         }
     }
 }

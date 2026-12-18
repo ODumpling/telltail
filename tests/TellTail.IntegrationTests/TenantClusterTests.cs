@@ -1,6 +1,9 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using ClickHouse.Driver;
+using ClickHouse.Driver.Utility;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using TellTail.Data.Tenants;
@@ -33,7 +36,7 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
     public async Task What_is_done_to_a_tenant_on_one_node_reaches_the_others()
     {
         var settings = Settings();
-        var clock = new Clock();
+        var clock = new MovableClock();
         await using var a = Node(settings, clock);
         await using var b = Node(settings);
         var root = await a.SuperAdminAsync();
@@ -106,7 +109,7 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
     public async Task A_node_that_cant_read_the_registry_stops_serving_tenants_until_it_can()
     {
         var settings = Settings();
-        var clock = new Clock();
+        var clock = new MovableClock();
         await using var node = Node(settings, clock);
         await node.CreateTenantAsync(await node.SuperAdminAsync(), "acme");
         await Served(node, "acme", HttpStatusCode.OK);
@@ -122,6 +125,54 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
 
         await ExecuteAsync(settings, $"ALTER SCHEMA elsewhere RENAME TO {PostgresTenantRegistryDbContext.Schema}");
         await Served(node, "acme", HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task Databases_without_their_mark_are_removed_only_when_empty()
+    {
+        var settings = Settings();
+        await using var server = Node(settings);
+        await server.ConsoleAsync();
+        var storage = server.Services.GetRequiredService<TenantStorage>();
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        using var clickHouse = new ClickHouseClient(settings["Storage:ClickHouse:ConnectionString"]);
+
+        // Cut off between making each and marking it: nothing in them, or not all of the mark.
+        foreach (var slug in new[] { "bare", "half" })
+        {
+            var tenant = (await registry.AddAsync(slug, slug, Ct))!;
+            await ExecuteAsync(settings, $"CREATE DATABASE {tenant.DatabaseName}");
+            await clickHouse.ExecuteNonQueryAsync($"CREATE DATABASE {tenant.DatabaseName}", cancellationToken: Ct);
+            if (slug == "half")
+            {
+                await clickHouse.ExecuteNonQueryAsync($"CREATE TABLE {tenant.DatabaseName}.{TenantStorage.OwnerTable} (id String) ENGINE = MergeTree ORDER BY id", cancellationToken: Ct);
+            }
+
+            await storage.DropAsync(storage.Of(tenant), Ct);
+            Assert.Equal((0, 0), await Databases(tenant));
+        }
+
+        // Something in one of them: whose, nobody can tell.
+        var other = (await registry.AddAsync("other", "other", Ct))!;
+        await ExecuteAsync(settings, $"CREATE DATABASE {other.DatabaseName}");
+        await clickHouse.ExecuteNonQueryAsync($"CREATE DATABASE {other.DatabaseName}", cancellationToken: Ct);
+        await clickHouse.ExecuteNonQueryAsync($"CREATE TABLE {other.DatabaseName}.events (id String) ENGINE = MergeTree ORDER BY id", cancellationToken: Ct);
+        Assert.Contains("ClickHouse database", await Refused(other), StringComparison.Ordinal);
+        await clickHouse.ExecuteNonQueryAsync($"DROP TABLE {other.DatabaseName}.events SYNC", cancellationToken: Ct);
+        await ExecuteAsync(settings, "CREATE TABLE users (id int)", other.DatabaseName);
+        Assert.Contains("Postgres database", await Refused(other), StringComparison.Ordinal);
+        Assert.Equal((0, 1), await Databases(other));
+
+        async Task<string> Refused(Tenant tenant)
+        {
+            var refused = await Assert.ThrowsAsync<TenantStorageException>(() => storage.DropAsync(storage.Of(tenant), Ct));
+            Assert.Contains("isn't marked as this tenant's", refused.Message, StringComparison.Ordinal);
+            return refused.Message;
+        }
+
+        async Task<(long ClickHouse, long Postgres)> Databases(Tenant tenant) => (
+            Convert.ToInt64(await clickHouse.ExecuteScalarAsync($"SELECT count() FROM system.databases WHERE name = '{tenant.DatabaseName}'", cancellationToken: Ct), CultureInfo.InvariantCulture),
+            await DatabasesAsync(settings, tenant.DatabaseName));
     }
 
     [Fact]
@@ -212,25 +263,13 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         return (long)(await command.ExecuteScalarAsync(Ct))!;
     }
 
-    private static async Task ExecuteAsync(Dictionary<string, string> settings, string sql)
+    private static async Task ExecuteAsync(Dictionary<string, string> settings, string sql, string? database = null)
     {
-        await using var connection = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+        var target = new NpgsqlConnectionStringBuilder(settings["Metadata:ConnectionString"]) { Pooling = false };
+        target.Database = database ?? target.Database;
+        await using var connection = new NpgsqlConnection(target.ConnectionString);
         await connection.OpenAsync(Ct);
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync(Ct);
-    }
-
-    /// <summary>The system clock, moved on by <see cref="Advance"/>, elapsed time too; timers run in real time.</summary>
-    private sealed class Clock : TimeProvider
-    {
-        private long _offset;
-
-        public void Advance(TimeSpan by) => Interlocked.Add(ref _offset, by.Ticks);
-
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public override long GetTimestamp() => System.GetElapsedTime(0).Ticks + Interlocked.Read(ref _offset);
-
-        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + TimeSpan.FromTicks(Interlocked.Read(ref _offset));
     }
 }

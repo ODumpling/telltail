@@ -163,6 +163,7 @@ public sealed partial class EventSnapshotService(
     SnapshotBucketClient buckets,
     IServiceScopeFactory scopes,
     IHostApplicationLifetime lifetime,
+    FailureText failures,
     TimeProvider time,
     ILogger<EventSnapshotService> logger) : IAsyncDisposable
 {
@@ -384,7 +385,7 @@ public sealed partial class EventSnapshotService(
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                warning = $"Retention failed: {ex.Message}";
+                warning = $"Retention failed: {failures.Of(ex)}";
                 LogPruneFailed(ex);
             }
 
@@ -411,7 +412,7 @@ public sealed partial class EventSnapshotService(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            run = new SnapshotRun(started, false, scheduled, id, 0, 0, 0, 0, ex.Message);
+            run = new SnapshotRun(started, false, scheduled, id, 0, 0, 0, 0, failures.Of(ex));
             LogFailed(ex, id, Location!);
             try
             {
