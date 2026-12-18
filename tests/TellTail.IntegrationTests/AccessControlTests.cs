@@ -1029,8 +1029,8 @@ public sealed partial class AccessControlTests : IAsyncDisposable
 
     /// <summary>
     /// Like <see cref="AuditTests"/> for audit entries: every endpoint a non-Admin can call says how it reads stored
-    /// telemetry (<see cref="DataAccess"/>), and one that takes a read service, or a service of ours that takes one, isn't
-    /// declared as reading none.
+    /// telemetry (<see cref="DataAccess"/>), and one that takes a read service, or a service of ours that takes one (by its
+    /// registered implementation for an interface), isn't declared as reading none.
     /// </summary>
     [Fact]
     public void Every_endpoint_a_non_admin_can_call_declares_how_it_reads_telemetry()
@@ -1041,6 +1041,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
             .Select(Name).Distinct().Order(StringComparer.Ordinal).ToList();
         Assert.Empty(undeclared);
 
+        using var services = _server.Services.CreateScope();
         // The read services, and what reads around a scope (allowed only where named).
         Type[] scopedReads = [typeof(IEventQuery), typeof(ITraceQuery), typeof(IMetricQuery), typeof(IProfileQuery), typeof(IServicePerformanceQuery), typeof(IErrorGroupQuery)];
         Type[] unscopedReads = [typeof(StoreReads), typeof(DuckDbEventStore), typeof(TellTail.Storage.ClickHouse.ClickHouseEventStore), typeof(IEventStore)];
@@ -1053,10 +1054,22 @@ public sealed partial class AccessControlTests : IAsyncDisposable
             .Select(Name).Distinct().Order(StringComparer.Ordinal).ToList();
         Assert.Empty(misdeclared);
 
-        bool Reads(Type type, HashSet<Type> seen) =>
-            scopedReads.Contains(type) || unscopedReads.Contains(type)
-            || (type.Assembly.GetName().Name!.StartsWith("TellTail.", StringComparison.Ordinal) && seen.Add(type)
-                && type.GetConstructors().Any(c => c.GetParameters().Any(p => Reads(p.ParameterType, seen))));
+        bool Reads(Type type, HashSet<Type> seen)
+        {
+            if (scopedReads.Contains(type) || unscopedReads.Contains(type))
+            {
+                return true;
+            }
+
+            if (!type.Assembly.GetName().Name!.StartsWith("TellTail.", StringComparison.Ordinal) || !seen.Add(type))
+            {
+                return false;
+            }
+
+            return type.IsInterface
+                ? services.ServiceProvider.GetServices(type).Any(s => Reads(s!.GetType(), seen))
+                : type.GetConstructors().Any(c => c.GetParameters().Any(p => Reads(p.ParameterType, seen)));
+        }
 
         static bool NonAdminCanCall(RouteEndpoint e)
         {

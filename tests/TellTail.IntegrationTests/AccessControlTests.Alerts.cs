@@ -1,10 +1,13 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts;
 using TellTail.Alerts.Anomaly;
+using TellTail.Data;
+using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 using TellTail.Server;
@@ -21,7 +24,7 @@ public sealed partial class AccessControlTests
     {
         public string Operator => ">";
 
-        public double Threshold => 0;
+        public double Threshold { get; init; }
 
         public string Window => "1m";
 
@@ -281,6 +284,59 @@ public sealed partial class AccessControlTests
         (await ed.PutAsJsonAsync($"/api/alerts/{id}", new Rule("Only a", "Tenant = 'a'", hook), Ct)).EnsureSuccessStatusCode();
         await Runner.EvaluateAsync(id, T0.AddSeconds(50), Ct);
         Assert.Equal("Hook: HTTP 400: nope 400", (await AlertStateAsync(ed, id)).GetProperty("notificationError").GetString());
+    }
+
+    [Fact]
+    public async Task Notifications_tell_no_firing_start_from_before_the_rule_read_what_it_reads_now()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var ed = await SignInAsync("ed");
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var late = await AlertTests.CreateChannel(_admin, "Late", "webhook", receiver.Url + "/late");
+        var both = new Rule("Both", "Tenant = 'a' or Tenant = 'b'", hook);
+        var id = await CreateAlertAsync(ed, both);
+        // Of each service, one event is tenant a's and one b's: not met any more once ed reads a's only.
+        var grouped = await CreateAlertAsync(ed, new Rule("Grouped", "select count(*) group by @Service", hook) { Threshold = 1 });
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+        await Runner.EvaluateAsync(grouped, T0.AddSeconds(30), Ct);
+        Assert.All(receiver.Deliveries, d => Assert.Equal(T0.AddSeconds(30), Since(d)));
+        Assert.Equal(3, receiver.Deliveries.Count);
+        receiver.Deliveries.Clear();
+
+        // The firing goes on in what ed reads, and a channel added then is told it as ed sees it.
+        await PolicyAsync(TenantA(users: [edId], roles: []));
+        await Runner.EvaluateAsync(id, T0.AddSeconds(40), Ct);
+        Assert.Empty(receiver.Deliveries);
+        (await ed.PutAsJsonAsync($"/api/alerts/{id}", both with { ChannelIds = [hook, late] }, Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, T0.AddSeconds(50), Ct);
+        Assert.Equal((T0.AddSeconds(40), "firing"), (Since(Assert.Single(receiver.Deliveries)), Statuses(receiver)[0]));
+        Assert.Equal(T0.AddSeconds(40), (await AlertStateAsync(ed, id)).GetProperty("firingSince").GetDateTimeOffset());
+        Assert.Equal(T0.AddSeconds(30), (await AlertStateAsync(_admin, id)).GetProperty("firingSince").GetDateTimeOffset());
+        receiver.Deliveries.Clear();
+
+        // So are the resolves of the groups, when they fail and are sent again too: the receiver's answer may repeat it.
+        // One of them was due already, for a reason learned from all ed read before.
+        using (var scope = _server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var group = (await db.AlertGroups.Where(g => g.RuleId == grouped).ToListAsync(Ct)).Single(g => g.Name.Contains("web", StringComparison.Ordinal));
+            (group.Status, group.FiringSince, group.FiringNotified) = (AlertStatus.Ok, null, false);
+            group.Channels = [Assert.Single(group.Channels) with { FiringSince = T0.AddSeconds(30), ResolveDueSince = T0.AddSeconds(35), ResolveReason = "Learned before" }];
+            await db.SaveChangesAsync(Ct);
+        }
+
+        receiver.OnDelivery = _ => Task.FromResult<HttpStatusCode?>(HttpStatusCode.ServiceUnavailable);
+        await Runner.EvaluateAsync(grouped, T0.AddSeconds(40), Ct);
+        receiver.OnDelivery = null;
+        await Runner.EvaluateAsync(grouped, T0.AddSeconds(50), Ct);
+        Assert.Contains(receiver.Deliveries, d => d.Json.GetProperty("at").GetDateTimeOffset() == T0.AddSeconds(50));
+        Assert.All(Statuses(receiver), s => Assert.Equal("resolved", s));
+        Assert.Equal(["@Service = api", "@Service = web"], receiver.Deliveries.Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Distinct().Order(StringComparer.Ordinal));
+        Assert.All(receiver.Deliveries, d => Assert.Equal((T0.AddSeconds(40), AlertScopes.ScopeChangedReason), (Since(d), d.Json.GetProperty("reason").GetString())));
+
+        static DateTimeOffset Since(WebhookReceiver.Delivery delivery) => delivery.Json.GetProperty("firingSince").GetDateTimeOffset();
     }
 
     [Fact]

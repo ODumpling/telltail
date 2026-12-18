@@ -731,6 +731,12 @@ public sealed partial class AlertEvaluator(
             if (newScope)
             {
                 met = MetThroughNewScope(evaluation, group, group.Id, met, ref reason);
+
+                // Nor does a resolve still due go on saying what was learned through the scope before.
+                foreach (var channel in group.Channels.Where(c => c.ResolveReason is not null))
+                {
+                    channel.ResolveReason = AlertScopes.ScopeChangedReason;
+                }
             }
 
             group.ScopeKey = rule.RunScopeKey;
@@ -1143,7 +1149,8 @@ public sealed partial class AlertEvaluator(
     /// (<see cref="DeliveryResult.Rejected"/>) isn't. A resolve sent again is recorded only when it was tried on at least
     /// one channel (the channels skipped listed as such), not if it was skipped for every one, so a channel that stays
     /// down doesn't add an entry per group and evaluation. <paramref name="shown"/>: the channels told another firing
-    /// start than the series' (<see cref="AlertNotification.ChannelFiringSince"/>).
+    /// start than the series' (<see cref="AlertNotification.ChannelFiringSince"/>). No start told is from before the rule
+    /// read what it reads now (<see cref="AlertScopes.Since"/>), as its channels may be ones of who sees only that.
     /// </summary>
     private async Task<bool> NotifyAsync(
         AlertRule rule,
@@ -1166,7 +1173,9 @@ public sealed partial class AlertEvaluator(
         var skipped = rule.Channels.Where(c => skip.Contains(c.Id) && deliveries.Any(l => l.ChannelId == c.Id)).ToList();
         var once = resolve ? ids.Where(evaluation.Failed.Contains).ToHashSet() : [];
         var group = series.Group is { } g ? AlertGroupKey.Of(g) : null;
-        var notification = new AlertNotification(kind, rule, value, now, firingSince ?? series.State.FiringSince, reminder, group)
+        shown = shown?.ToDictionary(s => s.Key, s => AlertScopes.Since(rule.RunScopeSince, s.Value)!.Value);
+        var notification = new AlertNotification(
+            kind, rule, value, now, AlertScopes.Since(rule.RunScopeSince, firingSince ?? series.State.FiringSince), reminder, group)
         {
             Gate = gate.For(rule, series.Group?.Id, stored: series.Group is not { } created || !evaluation.Created.Contains(created.Id), resolve),
             Withheld = evaluation.Withheld,

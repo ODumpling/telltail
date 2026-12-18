@@ -146,7 +146,7 @@ public sealed record AlertGroupChannel : IChannelDelivery
     /// <summary>
     /// While this channel still has its resolve due (<see cref="FiringNotified"/> on an OK group): why the group resolved,
     /// when the resolve said (an anomaly rule's series resolved without a baseline, or by its baseline learning a level
-    /// shift), so the resolve sent again says so too. Null otherwise.
+    /// shift, or what the rule reads changed), so the resolve sent again says so too. Null otherwise.
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ResolveReason { get; set; }

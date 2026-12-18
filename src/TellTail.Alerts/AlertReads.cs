@@ -131,7 +131,7 @@ public static class AlertScopes
 
         if (rule.RunScopeSince is { } since)
         {
-            (rule.FiringSince, rule.LastNotifiedAt) = Since(since, rule.FiringSince, rule.LastNotifiedAt);
+            (rule.FiringSince, rule.LastNotifiedAt) = (Since(since, rule.FiringSince), rule.LastNotifiedAt < since ? null : rule.LastNotifiedAt);
         }
     }
 
@@ -141,13 +141,16 @@ public static class AlertScopes
         ArgumentNullException.ThrowIfNull(group);
         if (since is { } at)
         {
-            (group.FiringSince, group.LastNotifiedAt) = Since(at, group.FiringSince, group.LastNotifiedAt);
+            (group.FiringSince, group.LastNotifiedAt) = (Since(at, group.FiringSince), group.LastNotifiedAt < at ? null : group.LastNotifiedAt);
         }
     }
 
     /// <summary>What a restricted user is told of an error from before the rule was read through the scope they see.</summary>
     public const string OtherScopeError = "Its last evaluation failed. An Admin sees why.";
 
-    private static (DateTimeOffset? FiringSince, DateTimeOffset? LastNotifiedAt) Since(DateTimeOffset since, DateTimeOffset? firing, DateTimeOffset? notified) =>
-        (firing < since ? since : firing, notified < since ? null : notified);
+    /// <summary>
+    /// The start a firing is shown and told with, read through one scope since <paramref name="since"/> (null: always):
+    /// not from before, which what that scope doesn't read may have set.
+    /// </summary>
+    public static DateTimeOffset? Since(DateTimeOffset? since, DateTimeOffset? firing) => firing < since ? since : firing;
 }
