@@ -29,7 +29,7 @@ public sealed record Category(string Label, double Value, bool Other = false);
 public sealed record CategoryData(IReadOnlyList<Category> Items, string Aggregate, int Hidden);
 
 /// <summary>Time × bucket values: <see cref="Cells"/>[bucket][time], null where no group matched.</summary>
-public sealed record HeatmapData(DateTimeOffset[] Times, IReadOnlyList<string> Buckets, double?[][] Cells, double Max, string Aggregate, string Bucket);
+public sealed record HeatmapData(DateTimeOffset[] Times, IReadOnlyList<string> Buckets, IReadOnlyList<bool> WholeBuckets, double?[][] Cells, double Max, string Aggregate, string Bucket);
 
 /// <summary>
 /// The shapes dashboard panels draw, worked out from an aggregate result exactly as the web app does
@@ -159,6 +159,9 @@ public static partial class PanelData
     /// </summary>
     public static double? ShownNumber(object? value) =>
         NumberOf(value) is { } number && !(value is JsonElement json && IsInteger(json) && Math.Abs(number) > 9007199254740991) ? number : null;
+
+    /// <summary>Whether a value is never shown cut short: a number or time, which then reads as another one.</summary>
+    public static bool IsWhole(object? value) => value is double or DateTimeOffset or JsonElement { ValueKind: JsonValueKind.Number };
 
     /// <summary>
     /// A number as JavaScript writes it, and so the web app: the shortest digits that read back as it, in full up to 21
@@ -429,14 +432,14 @@ public static partial class PanelData
         }
 
         var keyIndex = groups[0];
-        var buckets = new Dictionary<string, (string Label, double? Number)>();
+        var buckets = new Dictionary<string, (string Label, double? Number, bool Whole)>();
         var values = new Dictionary<string, Dictionary<long, double?>>();
         var dataTicks = new List<long>();
         foreach (var row in result.Rows)
         {
             var raw = row[keyIndex];
             var key = Key(raw);
-            buckets.TryAdd(key, (FormatValue(raw), NumberOf(raw)));
+            buckets.TryAdd(key, (FormatValue(raw), NumberOf(raw), IsWhole(raw)));
             if (AsTime(row[timeIndex]) is not { } time)
             {
                 return null;
@@ -469,7 +472,7 @@ public static partial class PanelData
         double? empty = !panel.Partial && ColumnText(result.Columns[aggregate]).StartsWith("count(", StringComparison.OrdinalIgnoreCase) ? 0 : null;
         var grid = sorted.Select(b => times.Select(t => values[b.Key].TryGetValue(t.UtcTicks, out var v) ? v : empty).ToArray()).ToArray();
         var max = Math.Max(0, grid.SelectMany(r => r).Max(v => v ?? 0));
-        return new HeatmapData(times, [.. sorted.Select(b => b.Value.Label)], grid, max, result.Columns[aggregate].Name, result.Columns[keyIndex].Name);
+        return new HeatmapData(times, [.. sorted.Select(b => b.Value.Label)], [.. sorted.Select(b => b.Value.Whole)], grid, max, result.Columns[aggregate].Name, result.Columns[keyIndex].Name);
     }
 
     /// <summary>The first number aggregate of the first row, with its column's name; null without a number aggregate.</summary>

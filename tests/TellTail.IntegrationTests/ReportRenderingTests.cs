@@ -472,6 +472,47 @@ public sealed partial class ReportRenderingTests
         Assert.Equal("4E+17", DashboardRenderer.Compact(4e17));
     }
 
+    private static byte[] DrawNarrow(PanelVisualization visualization, int width, object? value, object? group = null, PanelOptions? options = null)
+    {
+        var number = new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate);
+        var result = group is null
+            ? new AggregateResult([number], [[value]], false)
+            : visualization == PanelVisualization.Heatmap
+                ? new AggregateResult([new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group), new ResultColumn("Key", ColumnType.Json, ColumnKind.Group), number], [[From, group, value]], false)
+                : new AggregateResult([new ResultColumn("Key", ColumnType.String, ColumnKind.Group), number], [[group, value]], false);
+        var panel = new DashboardPanel { Title = "", Query = "", Visualization = visualization, Width = width, Height = 1, Options = options };
+        return DashboardRenderer.RenderPng(new ReportDocument("", [], "", TimeZoneInfo.Utc, [new(panel, new PanelResult(result, From, To, false, false), null)]));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void A_heatmaps_long_text_rows_are_labelled_cut_in_a_narrow_panel(int width)
+    {
+        const string Rest = "api/customers/{customerId}/orders/{orderId}/shipments/{shipmentId}/labels";
+        Assert.NotEqual(DrawNarrow(PanelVisualization.Heatmap, width, 5.0, "/" + Rest), DrawNarrow(PanelVisualization.Heatmap, width, 5.0, "-" + Rest));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void A_single_attributes_long_id_is_whole(int width) =>
+        Assert.NotEqual(
+            DrawNarrow(PanelVisualization.Value, width, Json("7342589123456789501")), DrawNarrow(PanelVisualization.Value, width, Json("7342589123456789502")));
+
+    [Fact]
+    public void Values_beside_horizontal_bars_are_whole_in_the_narrowest_panel() =>
+        Assert.NotEqual(DrawNarrow(PanelVisualization.Bar, 1, 1_234_567.0, "v"), DrawNarrow(PanelVisualization.Bar, 1, 1_234_567_000.0, "v"));
+
+    [Fact]
+    public void A_threshold_beside_a_value_is_whole()
+    {
+        byte[] Draw(double threshold) =>
+            DrawNarrow(PanelVisualization.Value, 3, 1_234_567.0, options: new PanelOptions { Thresholds = [new PanelThreshold { Value = threshold, Color = "#ff0000" }] });
+        Assert.NotEqual(Draw(1_000_000), Draw(1_000_001));
+    }
+
     // Rows apart only in their last digits: their labels tell them apart.
     [Fact]
     public void A_heatmaps_rows_are_labelled_whole_in_a_narrow_panel()

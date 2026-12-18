@@ -581,21 +581,33 @@ public static class DashboardRenderer
             left += 14;
         }
 
-        if (number is not null || value is DateTimeOffset)
+        if (PanelData.IsWhole(value) || number is not null)
         {
-            size = Math.Max(MinWholeSize, WholeSize(shown, size, body.Right - left, bold: true));
+            // Drawn small rather than not at all (an ID of 19 digits fits the narrowest panel at 4).
+            size = Math.Max(4, WholeSize(shown, size, body.Right - left, bold: true));
         }
 
         var width = Text(canvas, shown, left, middle, size, Foreground, bold: true, maxWidth: body.Right - left + 0.1f);
+        var label = name is not null && rows > 1 ? $"{name} (first of {rows.ToString("N0", CultureInfo.InvariantCulture)} rows)" : name;
+        var below = left;
         if (step is not null)
         {
-            Text(canvas, "≥ " + PanelData.FormatNumber(step.Value, options?.Unit), left + width + 8, middle, 11, Muted, maxWidth: Math.Max(0, body.Right - left - width - 8));
+            // The threshold reached, beside the value, or under it where it doesn't fit there whole.
+            var reached = "≥ " + PanelData.FormatNumber(step.Value, options?.Unit);
+            if (left + width + 8 + MeasureText(reached, 11) <= body.Right)
+            {
+                Text(canvas, reached, left + width + 8, middle, 11, Muted);
+            }
+            else
+            {
+                WholeText(canvas, reached, left, middle + 20, 11, Muted, body.Right - left);
+                below += MeasureText(reached, 11) + 8;
+            }
         }
 
-        if (name is not null)
+        if (label is not null && body.Right - below >= 20)
         {
-            var label = rows > 1 ? $"{name} (first of {rows.ToString("N0", CultureInfo.InvariantCulture)} rows)" : name;
-            Text(canvas, label, left, middle + 20, 11, Muted, maxWidth: body.Right - left);
+            Text(canvas, label, below, middle + 20, 11, Muted, maxWidth: body.Right - below);
         }
     }
 
@@ -671,12 +683,16 @@ public static class DashboardRenderer
         var half = radius + (track / 2);
         WholeText(canvas, PanelData.FormatNumber(min), center.X - half, labelY, 10, Muted, half - 3);
         WholeText(canvas, PanelData.FormatNumber(max), center.X + half, labelY, 10, Muted, half - 3, align: SKTextAlign.Right);
-        var caption = step is null ? name : $"{name} · ≥ {PanelData.FormatNumber(step.Value, options?.Unit)}";
+        var reached = step is null ? null : $"≥ {PanelData.FormatNumber(step.Value, options?.Unit)}";
         var ends = Math.Max(MeasureText(PanelData.FormatNumber(min), 10), MeasureText(PanelData.FormatNumber(max), 10)) + 8;
         var room = (2 * half) - (2 * ends);
-        if (room >= 20)
+        if (reached is not null && MeasureText($"{name} · {reached}", 10) > room)
         {
-            Text(canvas, caption, center.X, labelY, 10, Muted, align: SKTextAlign.Center, maxWidth: room);
+            WholeText(canvas, reached, center.X, labelY, 10, Muted, room, align: SKTextAlign.Center);
+        }
+        else if (room >= 20)
+        {
+            Text(canvas, reached is null ? name : $"{name} · {reached}", center.X, labelY, 10, Muted, align: SKTextAlign.Center, maxWidth: room);
         }
     }
 
@@ -1024,6 +1040,21 @@ public static class DashboardRenderer
         return (value / unit).ToString(Math.Abs(value) is >= 1e15 or (> 0 and < 0.01) ? "0.##E+0" : $"#,##0.##{suffix}", CultureInfo.InvariantCulture);
     }
 
+    // The bars' values, and the size (all alike) at which each is whole within width: in thousands, millions, … where that
+    // would be too small to read. Not to be drawn under MinWholeSize.
+    private static (IReadOnlyList<string> Texts, float Size) WholeValues(IReadOnlyList<Category> items, float size, float width)
+    {
+        var full = items.Select(c => PanelData.FormatNumber(c.Value)).ToList();
+        var fits = full.Min(v => WholeSize(v, size, width));
+        if (fits >= 6)
+        {
+            return (full, fits);
+        }
+
+        var compact = items.Select(c => Compact(c.Value)).ToList();
+        return (compact, Math.Max(0.1f, compact.Min(v => WholeSize(v, size, width))));
+    }
+
     private static void DrawBars(SKCanvas canvas, SKRect body, CategoryData data, PanelOptions? options)
     {
         if (data.Items.Count == 0)
@@ -1052,16 +1083,7 @@ public static class DashboardRenderer
             var bar = Math.Max(2, slot * 0.7f);
             var zero = plot.Bottom - (float)(-min / range * plot.Height);
 
-            // All of a size, so each is whole above its bar; in thousands, millions, … where that would be too small to read,
-            // and left out where that is too.
-            var values = items.Select(c => PanelData.FormatNumber(c.Value)).ToList();
-            float ValueSize() => values.Min(v => WholeSize(v, 10, slot - 2));
-            if (ValueSize() < 6)
-            {
-                values = [.. items.Select(c => Compact(c.Value))];
-            }
-
-            var valueSize = ValueSize();
+            var (values, valueSize) = WholeValues(items, 10, slot - 2);
             for (var i = 0; i < items.Count; i++)
             {
                 var item = items[i];
@@ -1081,9 +1103,11 @@ public static class DashboardRenderer
         {
             var rowHeight = Math.Min(24, (body.Height - footer) / items.Count);
             var labelWidth = Math.Min(body.Width * 0.3f, items.Max(c => MeasureText(c.Label, 11)) + 8);
-            var valueWidth = items.Max(c => MeasureText(PanelData.FormatNumber(c.Value), 11)) + 8;
+            const float MinPlot = 10;
+            var (values, valueSize) = WholeValues(items, 11, body.Width - labelWidth - MinPlot - 8);
+            var valueWidth = values.Max(v => MeasureText(v, valueSize)) + 8;
             var plotLeft = body.Left + labelWidth;
-            var plotWidth = Math.Max(10, body.Width - labelWidth - valueWidth);
+            var plotWidth = Math.Max(MinPlot, body.Width - labelWidth - valueWidth);
             var zero = plotLeft + (float)(-min / range * plotWidth);
             for (var i = 0; i < items.Count; i++)
             {
@@ -1094,7 +1118,10 @@ public static class DashboardRenderer
                 Text(canvas, item.Label, body.Left, middle + 4, 11, Foreground, maxWidth: labelWidth - 8);
                 using var paint = Fill(ColorOf(item));
                 canvas.DrawRoundRect(new SKRect(Math.Min(zero, end), y + (rowHeight * 0.18f), Math.Max(zero, end), y + (rowHeight * 0.82f)), 2, 2, paint);
-                Text(canvas, PanelData.FormatNumber(item.Value), Math.Max(zero, end) + 4, middle + 4, 11, Muted);
+                if (valueSize >= MinWholeSize)
+                {
+                    Text(canvas, values[i], Math.Max(zero, end) + 4, middle + 4, valueSize, Muted);
+                }
             }
         }
 
@@ -1107,8 +1134,10 @@ public static class DashboardRenderer
     private static void DrawHeatmap(SKCanvas canvas, SKRect body, HeatmapData data, PanelOptions? options, TimeZoneInfo zone)
     {
         var color = Color(options?.Colors.FirstOrDefault(), Palette[0]);
+        // Numbers get more room than texts, which are cut.
         var widest = data.Buckets.Max(b => MeasureText(b, 10)) + 6;
-        var labelWidth = Math.Min(widest, Math.Max(body.Width * 0.2f, Math.Min(body.Width * 0.45f, widest * 0.6f)));
+        var number = data.Buckets.Where((_, b) => data.WholeBuckets[b]).Select(b => MeasureText(b, 10) + 6).DefaultIfEmpty().Max();
+        var labelWidth = Math.Min(widest, Math.Max(body.Width * 0.2f, Math.Min(body.Width * 0.45f, number * 0.6f)));
         var plot = new SKRect(body.Left + labelWidth, body.Top, body.Right, body.Bottom - 32);
         var cellWidth = plot.Width / data.Times.Length;
         var cellHeight = plot.Height / data.Buckets.Count;
@@ -1134,7 +1163,14 @@ public static class DashboardRenderer
         for (var b = 0; b < data.Buckets.Count; b += every)
         {
             var middle = plot.Bottom - ((b + 0.5f) * cellHeight);
-            WholeText(canvas, data.Buckets[b], plot.Left - 6, middle + 3.5f, 10, Muted, labelWidth - 6, align: SKTextAlign.Right);
+            if (data.WholeBuckets[b])
+            {
+                WholeText(canvas, data.Buckets[b], plot.Left - 6, middle + 3.5f, 10, Muted, labelWidth - 6, align: SKTextAlign.Right);
+            }
+            else
+            {
+                Text(canvas, data.Buckets[b], plot.Left - 6, middle + 3.5f, 10, Muted, align: SKTextAlign.Right, maxWidth: labelWidth - 6);
+            }
         }
 
         DrawTimeLabels(canvas, data.Times, plot.Width, i => plot.Left + ((i + 0.5f) * cellWidth), plot.Bottom + 13, zone);
@@ -1245,7 +1281,7 @@ public static class DashboardRenderer
         var natural = columns.Select((c, i) => Math.Max(MeasureText(c.Name, 11, bold: true) + 16, cells.Select(r => r[i]).DefaultIfEmpty().Max())).ToArray();
         var least = columns.Select((_, i) => Math.Max(
             Math.Min(natural[i], 40),
-            cells.Where((_, r) => Whole(result.Rows[r][i])).Select(r => r[i] - 8).DefaultIfEmpty().Max())).ToArray();
+            cells.Where((_, r) => PanelData.IsWhole(result.Rows[r][i])).Select(r => r[i] - 8).DefaultIfEmpty().Max())).ToArray();
         var widths = ColumnWidths(natural, least, body.Width);
         if (widths.Length < columns.Count)
         {
@@ -1281,7 +1317,7 @@ public static class DashboardRenderer
             {
                 var numeric = columns[i].Type == ColumnType.Number;
                 var (at, align, room) = (numeric ? x + widths[i] - gap : x, numeric ? SKTextAlign.Right : SKTextAlign.Left, widths[i] - gap);
-                if (Whole(result.Rows[r][i]))
+                if (PanelData.IsWhole(result.Rows[r][i]))
                 {
                     // Smaller only where it is the only column and wider than the panel.
                     WholeText(canvas, row[i], at, y, 11, Foreground, room, align: align);
@@ -1308,9 +1344,6 @@ public static class DashboardRenderer
         {
             Text(canvas, "No rows.", body.Left, y + RowHeight, 11, Muted);
         }
-
-        // Numbers and times, which read as others when they are cut.
-        static bool Whole(object? value) => value is double or DateTimeOffset or JsonElement { ValueKind: JsonValueKind.Number };
 
         // The rows there is room for, with a line for how many more there are.
         int Shown()

@@ -53,7 +53,7 @@ Limitations:
 - Nothing is interactive: no tooltips, drilldowns or hidden series. A table, a pie's legend and horizontal bars show what fits the panel (nothing scrolls), then how many more there are. Where a table's columns don't all fit, long text and column names are cut with …, never numbers and times (they are drawn smaller where a panel is too narrow for them); the last columns are left out, with how many, if the panel is too narrow for that.
 - **Maps** are drawn as a table of their places.
 - A panel whose query fails shows why in its place, and one that can't be drawn (values too far apart for any scale, such as ±1.7e308) says so; the email and the report's latest run note it, and the rest of the report goes as usual.
-- A chart's axis writes values too long for it as `400B` (K, M, B and T are thousands, millions, billions and trillions) or `4E+17`, and so do vertical bars too narrow for theirs (bars narrower still go without).
+- A chart's axis writes values too long for it as `400B` (K, M, B and T are thousands, millions, billions and trillions) or `4E+17`, and so do bars without room for theirs (with still less, they go without).
 - The dashboard's signals and ad-hoc filters (chosen in the browser, not saved) aren't part of a report; its variables are.
 - Text uses the bundled Inter font (Latin, Greek and Cyrillic). Other scripts use a font the server's system has for them; a slim container image may have none, and shows boxes instead.
 - A PNG is drawn at twice the grid's size, or once when that would pass 40 million pixels; a dashboard too tall even then can only be sent as a PDF. A PDF or PNG larger than 10 MiB (`Reports:MaxAttachmentBytes`) isn't sent: the run fails.
