@@ -377,6 +377,15 @@ public sealed class TenantTests : IDisposable
             Assert.Equal(TimeSpan.FromSeconds(5), answer.Headers.RetryAfter!.Delta);
             Assert.False(Directory.Exists(folder));
 
+            // Disabled on another node, it is stopped here, not failed.
+            var registry = server.Services.GetRequiredService<TenantRegistry>();
+            var id = (await registry.FindAsync("acme", Ct))!.Id;
+            Assert.NotNull(await registry.SetStateAsync(id, [TenantState.Active], TenantState.Disabled, Ct));
+            await Tenancy.EventuallyAsync(
+                async () => (tenant = await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString() == "stopped", "acme to be stopped");
+            Assert.Equal(JsonValueKind.Null, tenant.GetProperty("error").ValueKind);
+            Assert.NotNull(await registry.SetStateAsync(id, [TenantState.Disabled], TenantState.Active, Ct));
+
             // Back: the next attempt finds it.
             Directory.Move(folder + ".away", folder);
             await Running(server, "acme");

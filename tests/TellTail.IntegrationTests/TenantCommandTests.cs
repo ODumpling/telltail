@@ -134,7 +134,7 @@ public sealed class TenantCommandTests : IDisposable
         Assert.Equal(1, (await Run(null, "tenants", "adopt", "acme", "--data", Path.Combine(_root, "nowhere"))).ExitCode);
         await RegistryAsync("CREATE TRIGGER refuse BEFORE UPDATE ON Tenants BEGIN SELECT RAISE(ABORT, 'on purpose'); END");
         var (failed, why) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
-        Assert.True(failed == 1 && why.Contains("on purpose", StringComparison.Ordinal) && !why.Contains("by hand", StringComparison.Ordinal), why);
+        Assert.True(failed == 1 && why.Contains("on purpose", StringComparison.Ordinal) && !why.Contains("Part of it", StringComparison.Ordinal), why);
         Assert.Empty(Directory.GetDirectories(Path.Combine(Data, "tenants")));
 
         // Its users are still signed in: its cookie keys were kept.
@@ -175,7 +175,8 @@ public sealed class TenantCommandTests : IDisposable
 
         await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
         var root = await server.SuperAdminAsync();
-        var tenant = (await server.Services.GetRequiredService<TenantRegistry>().AddAsync("acme", "Acme", Ct, TenantState.Adopting))!;
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var tenant = (await registry.AddAsync("acme", "Acme", Ct, TenantState.Adopting))!;
         var stores = server.Services.GetRequiredService<TenantStorage>().Of(tenant);
         if (when != "before anything was moved")
         {
@@ -200,14 +201,66 @@ public sealed class TenantCommandTests : IDisposable
             var refused = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
             Assert.Contains("run the same tenants adopt command again", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+            // Another install isn't what it goes on with.
+            Directory.CreateDirectory(Other);
+            await RefusedAsync($"there is a folder {Other} too");
+            Directory.Delete(Other);
+        }
+        else
+        {
+            await RefusedAsync("There is no folder", "--data", Other + "-typo");
         }
 
-        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        // Set up otherwise, the command would look for what was moved in the wrong place.
+        await RegistryAsync("UPDATE Tenants SET StorageProvider = 'ClickHouse'");
+        await RefusedAsync("begun with events in ClickHouse and metadata in Sqlite");
+        await RegistryAsync("UPDATE Tenants SET StorageProvider = 'Embedded'");
+
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other, "--name", "Acme Inc.");
         Assert.True(exitCode == 0, output);
         await Tenancy.EventuallyAsync(async () => (await server.Tenant("acme").GetAsync("/api/version", Ct)).IsSuccessStatusCode, "the adopted tenant");
         var kept = await server.TenantServices("acme").GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Limit = 10 }, Ct);
         Assert.Equal("kept", Assert.Single(kept).Message);
         Assert.False(Directory.Exists(Path.Combine(stores.DataPath, "keys.before-adoption")));
+        Assert.Equal((tenant.Id, "Acme Inc."), ((await registry.FindAsync("acme", Ct))!.Id, (await registry.FindAsync("acme", Ct))!.Name));
+        var details = Assert.Single(await registry.AuditAsync(null, 100, Ct), e => e.Action == "tenant.adopt").Details;
+        Assert.Equal(when == "before anything was moved" ? Other : "what an earlier run moved", details);
+
+        // It keeps its entry, without which nobody would find what was moved.
+        async Task RefusedAsync(string reason, params string[] args)
+        {
+            var (code, said) = await Run(null, ["tenants", "adopt", "acme", .. args is [] ? ["--data", Other] : args]);
+            Assert.True(code == 1 && said.Contains(reason, StringComparison.Ordinal), said);
+            Assert.Equal((tenant.Id, TenantState.Adopting), ((await registry.FindAsync("acme", Ct))!.Id, (await registry.FindAsync("acme", Ct))!.State));
+        }
+    }
+
+    [Fact]
+    public async Task Of_two_runs_that_finish_an_adoption_one_leaves_it_to_the_other()
+    {
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            await install.CreateClient().GetAsync("/api/version", Ct);
+        }
+
+        // Started at the same moment, only one gets it.
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        await server.ConsoleAsync();
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var begun = (await registry.AddAsync("acme", "Acme", Ct, TenantState.Adopting))!;
+        Assert.NotNull(await registry.SetStateAsync(begun.Id, [TenantState.Adopting], TenantState.Adopting, Ct, since: begun.StateChangedAt));
+        Assert.Null(await registry.SetStateAsync(begun.Id, [TenantState.Adopting], TenantState.Adopting, Ct, since: begun.StateChangedAt));
+        await registry.RemoveAsync(begun.Id, Ct);
+
+        // One that took so long that the other went on with it (here, just before its last step) undoes nothing under it.
+        await RegistryAsync("CREATE TRIGGER taken AFTER INSERT ON AuditEntries BEGIN UPDATE Tenants SET StateChangedAt = StateChangedAt + 1; END");
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(exitCode == 1 && output.Contains("Another run of this command", StringComparison.Ordinal), output);
+        var tenant = (await registry.FindAsync("acme", Ct))!;
+        Assert.Equal(TenantState.Adopting, tenant.State);
+        Assert.True(File.Exists(Path.Combine(server.Services.GetRequiredService<TenantStorage>().Of(tenant).DataPath, "telltail.db")));
+        Assert.False(Directory.Exists(Other));
     }
 
     [Fact]

@@ -157,13 +157,17 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
 
     /// <summary>
     /// Moves the tenant from one of the states <paramref name="from"/> to <paramref name="to"/>, and returns it as it is then;
-    /// null when it isn't in one (any more).
+    /// null when it isn't in one (any more), or not <paramref name="since"/> then.
     /// </summary>
-    public async Task<Tenant?> SetStateAsync(Guid id, TenantState[] from, TenantState to, CancellationToken cancellationToken)
+    public async Task<Tenant?> SetStateAsync(Guid id, TenantState[] from, TenantState to, CancellationToken cancellationToken, DateTimeOffset? since = null)
     {
         var now = time.GetUtcNow();
         await using var db = Open();
         var tenants = db.Tenants.Where(t => t.Id == id && from.Contains(t.State));
+        if (since is { } changedAt)
+        {
+            tenants = tenants.Where(t => t.StateChangedAt == changedAt);
+        }
 
         // Read first: once the state has changed, nothing is left that can fail.
         if (await tenants.AsNoTracking().SingleOrDefaultAsync(cancellationToken) is not { } tenant

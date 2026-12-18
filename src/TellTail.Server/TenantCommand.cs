@@ -136,22 +136,29 @@ public static class TenantCommand
             return false;
         }
 
-        // One that was cut off (a crash) is taken up where it stopped. Until then its entry can't be deleted.
+        // One that was cut off (a crash) is taken up where it stopped. Its entry stays until it is certain that nothing was moved:
+        // without it nobody would find the data.
         var tenant = await registry.FindAsync(command.Name, cancellationToken);
-        if (tenant?.State == TenantState.Adopting)
+        var moved = false;
+        var begun = false;
+        if (tenant is { State: TenantState.Adopting })
         {
-            if (tenant.StateChangedAt + TenantSupervisor.CreateTimeout is var until && until > TimeProvider.System.GetUtcNow())
+            if (Until(tenant) is var until && until > TimeProvider.System.GetUtcNow())
             {
                 await error.WriteLineAsync($"{tenant.Slug} is being adopted. If that was cut off, run this again after {until.ToLocalTime():t}.");
                 return false;
             }
 
-            if (!await storage.AnyExistsAsync(storage.Of(tenant), cancellationToken))
+            if ((tenant.StorageProvider, tenant.MetadataProvider) != (storage.StorageProvider, storage.MetadataProvider))
             {
-                // Nothing was moved yet.
-                await registry.RemoveAsync(tenant.Id, cancellationToken);
-                tenant = null;
+                await error.WriteLineAsync(
+                    $"The adoption of {tenant.Slug} was begun with events in {tenant.StorageProvider} and metadata in {tenant.MetadataProvider}. "
+                    + "Set Storage:Provider and Metadata:Provider (and their connection strings) as they were then, and run this again.");
+                return false;
             }
+
+            moved = Directory.Exists(storage.Of(tenant).DataPath);
+            begun = await storage.AnyExistsAsync(storage.Of(tenant), cancellationToken);
         }
         else if (tenant is not null)
         {
@@ -159,40 +166,50 @@ public static class TenantCommand
             return false;
         }
 
-        var resumed = tenant is not null;
         var folder = command.Data is null ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(command.Data));
-        var moved = resumed && Directory.Exists(storage.Of(tenant!).DataPath);
-        if (folder is not null && !moved && Refuse(folder, storage) is { } refused)
+        if (folder is not null && (moved ? RefuseAnother(folder) : Refuse(folder, storage)) is { } refused)
         {
             await error.WriteLineAsync(refused);
             return false;
         }
 
-        tenant ??= await registry.AddAsync(command.Name, command.DisplayName ?? command.Name, cancellationToken, TenantState.Adopting);
+        // From here on it is this run's, for as long as a run can take.
+        tenant = tenant is null
+            ? await registry.AddAsync(command.Name, command.DisplayName ?? command.Name, cancellationToken, TenantState.Adopting)
+            : await registry.SetStateAsync(tenant.Id, [TenantState.Adopting], TenantState.Adopting, cancellationToken, since: tenant.StateChangedAt);
         if (tenant is null)
         {
-            await error.WriteLineAsync($"There is a tenant {command.Name} already.");
+            await error.WriteLineAsync($"There is a tenant {command.Name} already, or it is being adopted.");
             return false;
+        }
+
+        if (command.DisplayName is { } name && name != tenant.Name)
+        {
+            await registry.RenameAsync(tenant.Id, name, CancellationToken.None);
         }
 
         // From here it isn't interrupted: the stores are moved and the tenant is there, or everything is as it was.
         var stores = storage.Of(tenant);
+        var sources = new List<string>();
         var undo = new Stack<(string What, Func<Task> Run)>();
         try
         {
-            if (command.MetadataDatabase is { } metadata)
+            if (command.MetadataDatabase is { } metadata && await storage.AdoptPostgresAsync(metadata, tenant, CancellationToken.None) is { } undoMetadata)
             {
-                undo.Push(($"the Postgres database {tenant.DatabaseName} (was {metadata})", await storage.AdoptPostgresAsync(metadata, tenant, CancellationToken.None)));
+                sources.Add($"Postgres database {metadata}");
+                undo.Push(($"the Postgres database {tenant.DatabaseName} (was {metadata})", undoMetadata));
             }
 
-            if (command.EventsDatabase is { } events)
+            if (command.EventsDatabase is { } events && await storage.AdoptClickHouseAsync(events, tenant, CancellationToken.None) is { } undoEvents)
             {
-                undo.Push(($"the ClickHouse database {tenant.DatabaseName} (was {events})", await storage.AdoptClickHouseAsync(events, tenant, CancellationToken.None)));
+                sources.Add($"ClickHouse database {events}");
+                undo.Push(($"the ClickHouse database {tenant.DatabaseName} (was {events})", undoEvents));
             }
 
             if (folder is not null && !moved)
             {
                 Directory.Move(folder, stores.DataPath);
+                sources.Insert(0, folder);
                 undo.Push(($"the folder {stores.DataPath} (was {folder})", () =>
                 {
                     File.Delete(Path.Combine(stores.DataPath, TenantStorage.OwnerFileName));
@@ -227,16 +244,29 @@ public static class TenantCommand
                 ));
             }
 
-            await storage.CheckAsync(stores, CancellationToken.None);
-            await AuditAsync(registry, TenantAuditActions.TenantAdopt, TenantConsole.TargetOf(tenant), Sources(command, folder), CancellationToken.None);
-            if (await registry.SetStateAsync(tenant.Id, [TenantState.Adopting], TenantState.Active, CancellationToken.None) is null)
+            if (begun)
             {
-                throw new TenantStorageException("The entry of the tenant was changed meanwhile.");
+                sources.Add("what an earlier run moved");
+            }
+
+            await storage.CheckAsync(stores, CancellationToken.None);
+            await AuditAsync(registry, TenantAuditActions.TenantAdopt, TenantConsole.TargetOf(tenant), string.Join(", ", sources), CancellationToken.None);
+            if (await registry.SetStateAsync(tenant.Id, [TenantState.Adopting], TenantState.Active, CancellationToken.None, since: tenant.StateChangedAt) is null)
+            {
+                if ((await registry.FindAsync(tenant.Slug, CancellationToken.None))?.Id == tenant.Id)
+                {
+                    // This one took so long that another run went on with it: what was moved is that one's now.
+                    await error.WriteLineAsync($"Another run of this command went on with the adoption of {tenant.Slug}. This one leaves everything to it.");
+                    return false;
+                }
+
+                throw new TenantStorageException("The entry of the tenant was removed meanwhile.");
             }
         }
         catch (Exception e)
         {
             await error.WriteLineAsync($"Not adopted: {e.GetBaseException().Message}");
+            var undone = true;
             while (undo.TryPop(out var step))
             {
                 try
@@ -245,18 +275,20 @@ public static class TenantCommand
                 }
                 catch (Exception failed)
                 {
-                    await error.WriteLineAsync($"Put back by hand: {step.What}. {failed.GetBaseException().Message}");
+                    undone = false;
+                    await error.WriteLineAsync($"Couldn't put back {step.What}. {failed.GetBaseException().Message}");
                 }
             }
 
-            if (resumed)
+            if (undone && await NothingLeftAsync(storage, stores))
             {
-                // What the run before moved is still there.
-                await error.WriteLineAsync("Solve that, then run the same command again to finish.");
+                await registry.RemoveAsync(tenant.Id, CancellationToken.None);
             }
             else
             {
-                await registry.RemoveAsync(tenant.Id, CancellationToken.None);
+                await error.WriteLineAsync(
+                    $"Part of it is moved, or may be: to the folder {stores.DataPath} or the database {tenant.DatabaseName}. "
+                    + $"Solve the problem, then run the same command again after {Until(tenant).ToLocalTime():t}: it goes on from there.");
             }
 
             return false;
@@ -275,7 +307,7 @@ public static class TenantCommand
         }
 
         await output.WriteLineAsync(
-            $"{Sources(command, folder)} is now the tenant {tenant.Slug}, with its users, keys, dashboards and alerts. A running server starts it within seconds.");
+            $"Now the tenant {tenant.Slug}, with its users, keys, dashboards and alerts: {string.Join(", ", sources)}. A running server starts it within seconds.");
         if (options.Limit(storage.Embedded) is { } limit && (await registry.ListAsync(CancellationToken.None)).Count is var count && count > limit)
         {
             await output.WriteLineAsync($"There are {count} tenants now, more than the {limit} this server allows (Tenants:MaxTenants, or what fits in its memory).");
@@ -284,13 +316,27 @@ public static class TenantCommand
         return true;
     }
 
-    private static string Sources(Command command, string? folder) =>
-        string.Join(", ", new[]
+    /// <summary>When an adoption that isn't finished counts as cut off.</summary>
+    private static DateTimeOffset Until(Tenant tenant) => tenant.StateChangedAt + TenantSupervisor.CreateTimeout;
+
+    /// <summary>Whether no store has the tenant's name; false when that can't be told (a rename whose answer was lost may have been done).</summary>
+    private static async Task<bool> NothingLeftAsync(TenantStorage storage, TenantStores stores)
+    {
+        try
         {
-            folder,
-            command.MetadataDatabase is { } metadata ? $"Postgres database {metadata}" : null,
-            command.EventsDatabase is { } events ? $"ClickHouse database {events}" : null,
-        }.OfType<string>());
+            return !await storage.AnyExistsAsync(stores, CancellationToken.None);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Why <paramref name="folder"/> can't be the one an earlier run moved, or null.</summary>
+    private static string? RefuseAnother(string folder) =>
+        Directory.Exists(folder)
+            ? $"An earlier run moved the data folder in already, and there is a folder {folder} too. Name the one that run was given; if it was made again since, move it away first."
+            : null;
 
     /// <summary>What has to be given depends on where this server keeps tenants' data: null when it is all there and nothing more is.</summary>
     private static string? Missing(Command command, TenantStorage storage)

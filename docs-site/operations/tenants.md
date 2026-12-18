@@ -160,7 +160,7 @@ TellTail.Server tenants adopt acme --metadata-database acme_meta --events-databa
 - Both must keep their data the same way: an embedded install can't become a tenant on ClickHouse in one step. [Migrate](/operations/migration) it first.
 - Its users sign in again, at the new address, and its agents send there, with the keys they have.
 - Its settings (single sign-on, email, inputs, plugins) were its server's: set them again under `Tenants:Settings:<tenant>`.
-- If it is cut off (a crash, a kill), run the same command again after 5 minutes: it goes on where it stopped. Until then the console says **Being adopted**, and the tenant can't be deleted.
+- If it is cut off (a crash, a kill), or fails and says that part of the data is moved, run the same command again after 5 minutes, with the same settings: it goes on where it stopped. Until then the console says **Being adopted**, and the tenant can't be deleted.
 - Refused, with its data left as it is (though its event store is opened to check it, which brings one written by an older version up to this one's format): an install that is running, is being migrated, has segments in object storage or tenants of its own, or a name that is taken.
 
 ## Monitoring

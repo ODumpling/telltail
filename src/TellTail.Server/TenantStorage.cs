@@ -273,15 +273,16 @@ internal sealed class TenantStorage
         }
     }
 
-    // Moving an existing install's stores in (TenantCommand): they are renamed, then marked. Each returns what undoes it. One
-    // renamed already, by an adoption that was cut off, is only marked, and stays.
+    // Moving an existing install's stores in (TenantCommand): they are renamed, then marked. Each returns what undoes it, or
+    // null for one renamed already, by a run that was cut off: that is only marked, and stays.
 
-    public async Task<Func<Task>> AdoptPostgresAsync(string database, Tenant tenant, CancellationToken cancellationToken)
+    public async Task<Func<Task>?> AdoptPostgresAsync(string database, Tenant tenant, CancellationToken cancellationToken)
     {
         if ((await OwnerOfPostgresAsync(tenant.DatabaseName, cancellationToken)).Exists)
         {
+            RequireGone((await OwnerOfPostgresAsync(database, cancellationToken)).Exists, $"Postgres database {database}", tenant);
             await MarkPostgresAsync(tenant, cancellationToken);
-            return () => Task.CompletedTask;
+            return null;
         }
 
         if (new NpgsqlConnectionStringBuilder(_postgres).Database == database)
@@ -336,17 +337,28 @@ internal sealed class TenantStorage
         return await any.ExecuteScalarAsync(cancellationToken) is true;
     }
 
-    public async Task<Func<Task>> AdoptClickHouseAsync(string database, Tenant tenant, CancellationToken cancellationToken)
+    /// <summary>Of a rename that was done before, only the new name is there. With both, another database was named than then.</summary>
+    private static void RequireGone(bool exists, string what, Tenant tenant)
+    {
+        if (exists)
+        {
+            throw new TenantStorageException(
+                $"An earlier run moved a database to {tenant.DatabaseName} already, and there is a {what} too. Name the one that run was given; if it was made again since, remove it first.");
+        }
+    }
+
+    public async Task<Func<Task>?> AdoptClickHouseAsync(string database, Tenant tenant, CancellationToken cancellationToken)
     {
         using var client = ClickHouseServer();
         if (await OwnerOfClickHouseAsync(tenant.DatabaseName, cancellationToken) is { Exists: true } moved)
         {
+            RequireGone((await OwnerOfClickHouseAsync(database, cancellationToken)).Exists, $"ClickHouse database {database}", tenant);
             if (moved.Owner is null)
             {
                 await MarkClickHouseAsync(client, tenant, cancellationToken);
             }
 
-            return () => Task.CompletedTask;
+            return null;
         }
 
         if (new ClickHouseClientSettings(_clickHouse!).Database == database)

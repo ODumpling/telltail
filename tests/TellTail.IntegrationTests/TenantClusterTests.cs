@@ -1,9 +1,13 @@
 using System.Globalization;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.Utility;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using TellTail.Data.Tenants;
@@ -239,26 +243,98 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         Assert.Contains("has tenants of its own", hasTenants, StringComparison.Ordinal);
         Assert.Equal("acme", Assert.Single((await root.GetFromJsonAsync<JsonElement>("/api/tenants", Ct)).GetProperty("tenants").EnumerateArray()).GetProperty("slug").GetString());
 
-        Task<(int ExitCode, string Output)> AdoptAsync(params string[] args) => Adopt("acme", args);
-
-        async Task<(int ExitCode, string Output)> Adopt(string slug, string[] args)
-        {
-            var folder = Directory.CreateTempSubdirectory("telltail-adopt-").FullName;
-            try
-            {
-                // Another machine's folder would do: nothing in it is needed.
-                return await TenantCommandTests.RunAsync(folder, new(settings), null, ["tenants", "adopt", slug, .. args]);
-            }
-            finally
-            {
-                Directory.Delete(folder, recursive: true);
-            }
-        }
+        Task<(int ExitCode, string Output)> AdoptAsync(params string[] args) => RunAdoptAsync(settings, "acme", args);
 
         async Task Refused(string why, params string[] args)
         {
-            var (code, said) = await Adopt("initech", args);
-            Assert.True(code == 1 && said.Contains(why, StringComparison.Ordinal) && !said.Contains("by hand", StringComparison.Ordinal), $"{why}: {code} {said}");
+            var (code, said) = await RunAdoptAsync(settings, "initech", args);
+            Assert.True(code == 1 && said.Contains(why, StringComparison.Ordinal) && !said.Contains("Part of it", StringComparison.Ordinal), $"{why}: {code} {said}");
+        }
+    }
+
+    [Fact]
+    public async Task An_adoption_whose_rename_was_done_but_never_answered_is_finished_by_running_it_again()
+    {
+        var (settings, source) = (Settings(), cluster.ClusterSettings());
+        source["Cluster:Enabled"] = "false";
+        var (metadata, events) = (new NpgsqlConnectionStringBuilder(source["Metadata:ConnectionString"]).Database!, ClickHouseDatabase(source));
+        await using (var install = TellTailFactory.With(source))
+        {
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(install.CreateClient(), await Tenancy.ApiKeyAsync(install.CreateAuthenticatedClient()), "kept"));
+        }
+
+        NpgsqlConnection.ClearAllPools();
+        string[] args = ["--metadata-database", metadata, "--events-database", events];
+        var direct = new ClickHouseClientSettings(settings["Storage:ClickHouse:ConnectionString"]);
+        await using (var lossy = await RenamesUnansweredAsync(direct))
+        {
+            var through = new Uri(lossy.Urls.Single());
+            var (failed, why) = await RunAdoptAsync(
+                new(settings) { ["Storage:ClickHouse:ConnectionString"] = $"Host={through.Host};Port={through.Port};Database={direct.Database};Username={direct.Username};Password={direct.Password}" }, "acme", args);
+            Assert.True(failed == 1 && why.Contains("Part of it is moved, or may be", StringComparison.Ordinal), why);
+        }
+
+        // What could be put back was. The entry says where the rest is.
+        Assert.Equal(1, await DatabasesAsync(settings, metadata));
+        await ExecuteAsync(settings, $"""UPDATE {PostgresTenantRegistryDbContext.Schema}."Tenants" SET "StateChangedAt" = "StateChangedAt" - interval '1 hour'""");
+        var (exitCode, output) = await RunAdoptAsync(settings, "acme", args);
+        Assert.True(exitCode == 0 && output.Contains($"Postgres database {metadata}, what an earlier run moved", StringComparison.Ordinal), output);
+        await using var server = Node(settings);
+        await Served(server, "acme", HttpStatusCode.OK);
+        Assert.Equal(["kept"], await Tenancy.MessagesAsync(await server.SignInAsync("acme")));
+    }
+
+    /// <summary>Passes everything on to ClickHouse, but closes the connection instead of answering a rename that was done.</summary>
+    private static async Task<WebApplication> RenamesUnansweredAsync(ClickHouseClientSettings server)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var proxy = builder.Build();
+        var client = new HttpClient { BaseAddress = new($"http://{server.Host}:{server.Port}") };
+        proxy.Lifetime.ApplicationStopped.Register(client.Dispose);
+        proxy.Run(async context =>
+        {
+            var body = new MemoryStream();
+            await context.Request.Body.CopyToAsync(body, context.RequestAborted);
+            using var request = new HttpRequestMessage(new(context.Request.Method), $"{context.Request.Path}{context.Request.QueryString}") { Content = new ByteArrayContent(body.ToArray()) };
+            foreach (var (name, value) in context.Request.Headers.Where(h => h.Key is not ("Host" or "Transfer-Encoding" or "Content-Length")))
+            {
+                _ = request.Headers.TryAddWithoutValidation(name, value.ToArray()) || request.Content.Headers.TryAddWithoutValidation(name, value.ToArray());
+            }
+
+            using var answer = await client.SendAsync(request, context.RequestAborted);
+            body.Position = 0;
+            using var sql = new StreamReader(context.Request.Headers.ContentEncoding == "gzip" ? new GZipStream(body, CompressionMode.Decompress) : body);
+            if ((await sql.ReadToEndAsync(context.RequestAborted)).Contains("RENAME DATABASE", StringComparison.Ordinal))
+            {
+                Assert.True(answer.IsSuccessStatusCode);
+                context.Abort();
+                return;
+            }
+
+            context.Response.StatusCode = (int)answer.StatusCode;
+            foreach (var (name, value) in answer.Headers.Concat(answer.Content.Headers).Where(h => h.Key is not ("Transfer-Encoding" or "Connection" or "Keep-Alive")))
+            {
+                context.Response.Headers[name] = value.ToArray();
+            }
+
+            await answer.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
+        });
+        await proxy.StartAsync(Ct);
+        return proxy;
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunAdoptAsync(Dictionary<string, string> settings, string slug, params string[] args)
+    {
+        var folder = Directory.CreateTempSubdirectory("telltail-adopt-").FullName;
+        try
+        {
+            // Another machine's folder would do: nothing in it is needed.
+            return await TenantCommandTests.RunAsync(folder, new(settings), null, ["tenants", "adopt", slug, .. args]);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
         }
     }
 

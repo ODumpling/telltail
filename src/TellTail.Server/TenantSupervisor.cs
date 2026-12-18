@@ -225,7 +225,7 @@ internal sealed partial class TenantSupervisor(
 
                 slot.Wanted = false;
                 var gone = !known.Contains(id);
-                if (slot.App is not null || slot.CancelStart is not null || gone)
+                if (slot.App is not null || slot.CancelStart is not null || slot.Status == TenantStatus.Failed || gone)
                 {
                     InBackground(() => StopLeftoverAsync(id, slot, gone));
                 }
@@ -684,9 +684,11 @@ internal sealed partial class TenantSupervisor(
         try
         {
             if (await registry.SetStateAsync(
-                tenant.Id, [TenantState.Disabled, TenantState.Provisioning, TenantState.Adopting, TenantState.Deleting], TenantState.Deleting, cancellationToken) is null)
+                tenant.Id, [TenantState.Disabled, TenantState.Provisioning, TenantState.Adopting, TenantState.Deleting], TenantState.Deleting, cancellationToken,
+                since: tenant.State == TenantState.Adopting ? tenant.StateChangedAt : null) is null)
             {
-                return new(StatusCodes.Status409Conflict, $"Disable the tenant {tenant.Slug} first", "Only a disabled tenant can be deleted.");
+                // An adoption that went on since it was looked at may be moving data in.
+                return tenant.State == TenantState.Adopting ? new(StatusCodes.Status409Conflict, $"The tenant {tenant.Slug} is being adopted") : new(StatusCodes.Status409Conflict, $"Disable the tenant {tenant.Slug} first", "Only a disabled tenant can be deleted.");
             }
 
             slot = Unroute(tenant);
