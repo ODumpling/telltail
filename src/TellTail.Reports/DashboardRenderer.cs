@@ -894,9 +894,9 @@ public static class DashboardRenderer
             var share = item.Value > 0 && total > 0 ? " · " + (item.Value / total).ToString("0.#%", CultureInfo.InvariantCulture) : "";
             var value = PanelData.FormatNumber(item.Value) + share;
 
-            // With room for some of the label: without the share, then cut.
+            // The label whole, without the share where that takes it; then some of the label, the value cut.
             var room = body.Right - x - 14 - 8 - 20;
-            if (MeasureText(value, 11) > room)
+            if (MeasureText(value, 11) > Math.Min(room, body.Right - x - 14 - 8 - MeasureText(item.Label, 11)))
             {
                 value = PanelData.FormatNumber(item.Value);
             }
@@ -1035,20 +1035,20 @@ public static class DashboardRenderer
         DrawTimeLabels(canvas, data.Times, plot.Width, i => plot.Left + ((i + 0.5f) * cellWidth), plot.Bottom + 13, zone);
 
         // The scale: what the shades stand for.
-        const float Ramp = 64;
+        var ramp = Math.Min(64, plot.Width / 3);
         var y = body.Bottom - 3;
         var most = PanelData.FormatNumber(data.Max);
-        var x = plot.Left + Text(canvas, data.Aggregate, plot.Left, y, 10, Muted, maxWidth: Math.Max(20, plot.Width - Ramp - MeasureText(most, 10) - 30)) + 8;
+        var x = plot.Left + Text(canvas, data.Aggregate, plot.Left, y, 10, Muted, maxWidth: Math.Max(20, plot.Width - ramp - MeasureText(most, 10) - 30)) + 8;
         x += Text(canvas, "0", x, y, 10, Muted) + 4;
-        using (var shader = SKShader.CreateLinearGradient(new SKPoint(x, 0), new SKPoint(x + Ramp, 0), [color.WithAlpha(0), color], SKShaderTileMode.Clamp))
+        using (var shader = SKShader.CreateLinearGradient(new SKPoint(x, 0), new SKPoint(x + ramp, 0), [color.WithAlpha(0), color], SKShaderTileMode.Clamp))
         using (var paint = Fill(color))
         {
             paint.Shader = shader;
-            canvas.DrawRoundRect(SKRect.Create(x, y - 8, Ramp, 8), 2, 2, paint);
+            canvas.DrawRoundRect(SKRect.Create(x, y - 8, ramp, 8), 2, 2, paint);
         }
 
         // Small enough to be whole.
-        x += Ramp + 4;
+        x += ramp + 4;
         var size = Math.Min(10, 10 * (body.Right - x) / MeasureText(most, 10));
         if (size >= 5)
         {
@@ -1064,46 +1064,49 @@ public static class DashboardRenderer
     };
 
     /// <summary>
-    /// The widths of a table's columns, from what their content takes, adding up to at most <paramref name="available"/>:
-    /// numbers and times (<paramref name="whole"/>) keep theirs where they can, as a number cut short reads as another one,
-    /// and the widest of the others give way first. None gets under 40 units (unless it needs less): the last columns are
-    /// left out instead.
+    /// The widths of a table's columns, adding up to at most <paramref name="available"/>: as wide as they would be
+    /// (<paramref name="natural"/>), or all the wider ones as wide as each other, but none under the width it needs
+    /// (<paramref name="least"/>: a number's or time's cells whole, as one cut short reads as another, and enough of a text
+    /// to tell it by). The last columns are left out where those don't fit.
     /// </summary>
-    internal static float[] ColumnWidths(IReadOnlyList<float> natural, IReadOnlyList<bool> whole, float available)
+    internal static float[] ColumnWidths(IReadOnlyList<float> natural, IReadOnlyList<float> least, float available)
     {
-        var least = Math.Min(40, available);
         var count = natural.Count;
-        while (count > 1 && natural.Take(count).Sum(n => Math.Min(n, least)) > available)
+        while (count > 1 && least.Take(count).Sum() > available)
         {
             count--;
         }
 
-        var widths = natural.Take(count).ToArray();
-        var kept = Enumerable.Range(0, count).Where(i => whole[i]).ToList();
-        var others = Enumerable.Range(0, count).Where(i => !whole[i]).ToList();
-        var left = available - kept.Sum(i => widths[i]);
-        if (left >= others.Sum(i => Math.Min(widths[i], least)))
+        if (count == 1)
         {
-            Share(others, left);
+            return [Math.Min(natural[0], available)];
         }
-        else
+
+        var widths = natural.Take(count).ToArray();
+        if (widths.Sum() <= available)
         {
-            others.ForEach(i => widths[i] = Math.Min(widths[i], least));
-            Share(kept, available - others.Sum(i => widths[i]));
+            return widths;
+        }
+
+        // An equal share for each, those it doesn't suit set aside (at what they need, or what they would be) until it
+        // suits the rest.
+        var sharing = Enumerable.Range(0, count).ToList();
+        while (sharing.Count > 0)
+        {
+            var share = (available - Enumerable.Range(0, count).Except(sharing).Sum(i => widths[i])) / sharing.Count;
+            foreach (var i in sharing)
+            {
+                widths[i] = Math.Clamp(share, least[i], natural[i]);
+            }
+
+            var over = sharing.Sum(i => widths[i] - share);
+            if (sharing.RemoveAll(i => over >= 0 ? widths[i] > share : widths[i] < share) == 0)
+            {
+                break;
+            }
         }
 
         return widths;
-
-        // Each gets what it needs or an equal part of what the narrower ones leave.
-        void Share(List<int> group, float room)
-        {
-            var waiting = group.Count;
-            foreach (var i in group.OrderBy(i => widths[i]))
-            {
-                widths[i] = Math.Min(widths[i], room / waiting--);
-                room -= widths[i];
-            }
-        }
     }
 
     private static void DrawTable(SKCanvas canvas, SKRect body, PanelResult panel, TimeZoneInfo zone, string note)
@@ -1128,8 +1131,10 @@ public static class DashboardRenderer
         var texts = result.Rows.Take(shownRows).Select(r => r.Select(v => CellText(v, zone)).ToArray()).ToList();
 
         // As wide as their content (header and rows shown), or what there is room for.
-        var natural = columns.Select((c, i) => Math.Max(MeasureText(c.Name, 11, bold: true), texts.Count == 0 ? 0 : texts.Max(t => MeasureText(t[i], 11))) + 16).ToArray();
-        var widths = ColumnWidths(natural, [.. columns.Select(c => c.Type is ColumnType.Number or ColumnType.Time)], body.Width);
+        var cells = columns.Select((_, i) => (texts.Count == 0 ? 0 : texts.Max(t => MeasureText(t[i], 11))) + 16).ToArray();
+        var natural = columns.Select((c, i) => Math.Max(MeasureText(c.Name, 11, bold: true) + 16, cells[i])).ToArray();
+        var least = columns.Select((c, i) => c.Type is ColumnType.Number or ColumnType.Time ? Math.Max(cells[i], Math.Min(natural[i], 40)) : Math.Min(natural[i], 40)).ToArray();
+        var widths = ColumnWidths(natural, least, body.Width);
         if (widths.Length < columns.Count)
         {
             var hidden = columns.Count - widths.Length;

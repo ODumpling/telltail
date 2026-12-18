@@ -656,6 +656,34 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Equal(due.AddMinutes(30), (await GetAsync(report.Id)).NextRunAt);
     }
 
+    // Both slots are in the past, the older of them later by its zone's clock.
+    [Theory]
+    [InlineData("Europe/Berlin", "UTC")]
+    [InlineData("America/New_York", "America/Chicago")]
+    [InlineData("Asia/Tokyo", "Europe/Berlin")]
+    [InlineData("America/Chicago", "America/New_York")]
+    public async Task A_report_moved_to_another_time_zone_starts_at_the_next_run(string before, string after)
+    {
+        object Report(string zone) => new
+        {
+            title = "Levels",
+            kind = "query",
+            query = "@Service = 'api'",
+            format = "csv",
+            timeZone = zone,
+            timeRange = "24h",
+            recipients = "ops@example.com",
+            cron = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"0 {TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow.AddMinutes(-61), TimeZoneInfo.FindSystemTimeZoneById(after)).Hour} * * *"),
+        };
+        var report = await CreateAsync(Report(before));
+        await UpdateAsync(report.Id, Report(after));
+
+        Assert.True((await GetAsync(report.Id)).NextRunAt > DateTimeOffset.UtcNow);
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(DateTimeOffset.UtcNow, Ct);
+        Assert.Empty(_mailer.Messages);
+        Assert.Null((await GetAsync(report.Id)).LastStatus);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

@@ -50,7 +50,7 @@ Dashboards are drawn on the server, without a browser, as they look in the light
 
 Limitations:
 
-- Nothing is interactive: no tooltips, drilldowns or hidden series. A table, a pie's legend and horizontal bars show what fits the panel (nothing scrolls), then how many more there are. Where a table's columns don't all fit, long text is cut with … before numbers and times are, and the last columns are left out, with how many, if the panel is too narrow for them.
+- Nothing is interactive: no tooltips, drilldowns or hidden series. A table, a pie's legend and horizontal bars show what fits the panel (nothing scrolls), then how many more there are. Where a table's columns don't all fit, long text and column names are cut with …, never numbers and times; the last columns are left out, with how many, if the panel is too narrow for that.
 - **Maps** are drawn as a table of their places.
 - A panel whose query fails shows why in its place, and one that can't be drawn (values too far apart for any scale, such as ±1.7e308) says so; the email and the report's latest run note it, and the rest of the report goes as usual.
 - A chart's axis writes values too long for it as `400B` (K, M, B and T are thousands, millions, billions and trillions) or `4E+17`.

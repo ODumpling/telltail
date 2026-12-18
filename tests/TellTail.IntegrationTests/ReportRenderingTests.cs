@@ -388,16 +388,20 @@ public sealed partial class ReportRenderingTests
 
     // A number cut short reads as another one: a long text gives way to it, and columns never go past the panel's edge.
     [Theory]
-    [InlineData(new float[] { 100, 60 }, new[] { false, true }, 300, new float[] { 100, 60 })]
-    [InlineData(new float[] { 2400, 60 }, new[] { false, true }, 300, new float[] { 240, 60 })]
-    [InlineData(new float[] { 2400, 90, 60 }, new[] { false, false, true }, 300, new float[] { 150, 90, 60 })]
-    [InlineData(new float[] { 2400, 900, 60 }, new[] { false, false, true }, 300, new float[] { 120, 120, 60 })]
-    [InlineData(new float[] { 2400, 150, 150 }, new[] { false, true, true }, 300, new float[] { 40, 130, 130 })]
-    [InlineData(new float[] { 20, 200 }, new[] { false, true }, 100, new float[] { 20, 80 })]
-    [InlineData(new float[] { 2400, 2400, 60 }, new[] { false, false, true }, 90, new float[] { 45, 45 })]
-    [InlineData(new float[] { 2400 }, new[] { false }, 30, new float[] { 30 })]
-    public void A_tables_columns_fit_its_panel_with_numbers_whole(float[] natural, bool[] whole, float available, float[] expected) =>
-        Assert.Equal(expected, DashboardRenderer.ColumnWidths(natural, whole, available));
+    [InlineData(new float[] { 100, 60 }, new float[] { 40, 60 }, 300, new float[] { 100, 60 })]
+    [InlineData(new float[] { 2400, 60 }, new float[] { 40, 60 }, 300, new float[] { 240, 60 })]
+    [InlineData(new float[] { 2400, 90, 60 }, new float[] { 40, 40, 60 }, 300, new float[] { 150, 90, 60 })]
+    [InlineData(new float[] { 2400, 900, 60 }, new float[] { 40, 40, 60 }, 300, new float[] { 120, 120, 60 })]
+    [InlineData(new float[] { 2400, 110, 110 }, new float[] { 40, 110, 110 }, 300, new float[] { 80, 110, 110 })]
+    // Times, and numbers under long names: the names give way.
+    [InlineData(new float[] { 120, 200, 200 }, new float[] { 120, 40, 40 }, 320, new float[] { 120, 100, 100 })]
+    [InlineData(new float[] { 120, 200, 60 }, new float[] { 120, 40, 40 }, 280, new float[] { 120, 100, 60 })]
+    // Too narrow for all.
+    [InlineData(new float[] { 120, 200, 200 }, new float[] { 120, 40, 40 }, 180, new float[] { 120, 60 })]
+    [InlineData(new float[] { 2400, 2400, 60 }, new float[] { 40, 40, 60 }, 90, new float[] { 45, 45 })]
+    [InlineData(new float[] { 2400 }, new float[] { 40 }, 30, new float[] { 30 })]
+    public void A_tables_columns_fit_its_panel_with_numbers_whole(float[] natural, float[] least, float available, float[] expected) =>
+        Assert.Equal(expected, DashboardRenderer.ColumnWidths(natural, least, available));
 
     [Fact]
     public void What_is_not_shown_is_said_briefly_in_a_narrow_panel()
