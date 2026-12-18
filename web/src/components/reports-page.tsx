@@ -89,7 +89,7 @@ function openLink(report: Report) {
 
 function sendMessage(result: ReportSendResult): { text: string; error: boolean } {
   if (result.status === 'sent') return { text: result.error ? `Sent. ${result.error}` : 'Sent.', error: false }
-  return { text: `${result.status === 'partial' ? 'Partly sent' : 'Not sent'}: ${result.error ?? ''}`, error: true }
+  return { text: `${statusText[result.status]}: ${result.error ?? ''}`, error: true }
 }
 
 /**

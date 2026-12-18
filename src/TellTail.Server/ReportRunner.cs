@@ -434,17 +434,27 @@ public sealed partial class ReportRunner(
         return outcome;
     }
 
-    /// <summary>Whether a report sent by hand at <paramref name="since"/> (<see cref="Report.SendingSince"/>) is still being sent at <paramref name="now"/>.</summary>
-    public bool IsSending(DateTimeOffset? since, DateTimeOffset now) => since is { } at && now - at <= options.Value.RunTimeout + ReportScheduler.InterruptedAfter;
+    /// <summary>
+    /// Whether a run that started at <paramref name="since"/> (<see cref="Report.RunningSince"/>,
+    /// <see cref="Report.SendingSince"/>) can still be going on at <paramref name="now"/>; one that can't was cut off, as
+    /// its node stopped.
+    /// </summary>
+    public bool IsGoing(DateTimeOffset? since, DateTimeOffset now) => since is { } at && now - at <= options.Value.RunTimeout + ReportScheduler.InterruptedAfter;
 
     /// <summary>
-    /// How the report's latest run ended; null before the first. One sent by hand whose node stopped mid-way never said:
-    /// its mark (<see cref="Report.SendingSince"/>) outlived it, so it failed, unless another run ended since.
+    /// How the report's latest run ended; null before the first. One whose node stopped mid-way never said: its mark
+    /// (<see cref="Report.RunningSince"/>, <see cref="Report.SendingSince"/>) outlived it, so it failed, unless another
+    /// run ended since. The scheduler records that for a scheduled one (<see cref="ReportScheduler"/>), but may be off.
     /// </summary>
-    public ReportOutcome? LatestRun(Report report, DateTimeOffset now) =>
-        report.SendingSince is { } since && !IsSending(since, now) && !(report.LastRunAt > since)
-            ? new ReportOutcome(ReportRunStatus.Failed, "The node sending it (Send now) stopped before it finished, so it may not have been sent.", since)
+    public ReportOutcome? LatestRun(Report report, DateTimeOffset now)
+    {
+        var sending = report.SendingSince is { } s && !IsGoing(s, now) ? s : (DateTimeOffset?)null;
+        var running = report.RunningSince is { } r && !IsGoing(r, now) ? r : (DateTimeOffset?)null;
+        var (cutOff, what) = running is null || sending > running ? (sending, "sending it (Send now)") : (running, "running it");
+        return cutOff is { } since && !(report.LastRunAt > since)
+            ? new ReportOutcome(ReportRunStatus.Failed, $"The node {what} stopped before it finished, so it may not have been sent.", since)
             : report is { LastStatus: { } status, LastRunAt: { } at } ? new ReportOutcome(status, report.LastError, at) : null;
+    }
 
     /// <summary>
     /// Marks the report as being sent by hand, in one conditional update; false if it already is. A report that is gone
@@ -467,7 +477,7 @@ public sealed partial class ReportRunner(
         }
 
         var last = read.SendingSince;
-        return !IsSending(last, at)
+        return !IsGoing(last, at)
             && await db.Reports.Where(r => r.Id == id && r.SendingSince == last).ExecuteUpdateAsync(u => u.SetProperty(r => r.SendingSince, at), CancellationToken.None) == 1;
     }
 

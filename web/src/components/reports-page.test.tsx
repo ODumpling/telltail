@@ -361,6 +361,17 @@ describe('Reports', () => {
     expect(sent(fetchMock, 'POST', '/api/reports/4/send')).toHaveLength(1)
   })
 
+  it('doesn’t say a report wasn’t sent when it may have arrived', async () => {
+    const user = userEvent.setup()
+    const error = 'Recipients: No response within 30s. It may have been sent in full by then, and arrived: it isn’t sent again.'
+    stub({ routes: { 'POST /api/reports/4/send': () => Response.json({ status: 'failed', error, at: '2026-12-18T08:00:00Z' }) } })
+
+    renderApp('/reports')
+    const row = (await screen.findByRole('cell', { name: /^Daily ops/ })).closest('tr')!
+    await user.click(within(row).getByRole('button', { name: 'Send Daily ops now' }))
+    expect((await within(row).findByRole('alert')).textContent).toBe(`Failed: ${error}`)
+  })
+
   it('edits a report, keeping its values and sending its version', async () => {
     const user = userEvent.setup()
     const fetchMock = stub({ routes: { 'PUT /api/reports/5': () => Response.json(errorsCsv) } })

@@ -79,7 +79,7 @@ public sealed record AlertNotification(
 /// resolve). Counts neither as sent nor as failed in the history.
 /// </param>
 /// <param name="Unanswered">
-/// Failed, but it may have arrived all the same: it had gone out in full when the answer failed to come
+/// Failed, but it may have arrived all the same: it had been written to the connection in full when the answer failed to come
 /// (<see cref="Email.EmailNotifier.SendMessageAsync"/> only, which then doesn't send it again).
 /// </param>
 public sealed record DeliveryResult(

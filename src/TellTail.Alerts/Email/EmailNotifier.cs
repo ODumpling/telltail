@@ -130,7 +130,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
                 var upload = new UploadProgress();
                 var (error, retry, answered) = await AttemptAsync(mime, timeout, upload, ct);
                 unanswered = error is not null && !answered && upload.Done;
-                return unanswered ? ($"{error} It had been sent in full by then, so it may have arrived: it isn't sent again.", false) : (error, retry);
+                return unanswered ? ($"{error} It may have been sent in full by then, and arrived: it isn't sent again.", false) : (error, retry);
             },
             (attempt, error) => LogMessageAttemptFailed(destination, attempt, error),
             gate: null,
@@ -138,7 +138,10 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
         return result with { Unanswered = unanswered };
     }
 
-    /// <summary>Whether a message's content was written in full (from then on the server may take it, answered or not).</summary>
+    /// <summary>
+    /// Whether a message's content was written in full, to the connection at least: from then on the server may take it,
+    /// answered or not. (A small one is written at once, whether or not the server ever reads it.)
+    /// </summary>
     private sealed class UploadProgress : ITransferProgress
     {
         public bool Done { get; private set; }

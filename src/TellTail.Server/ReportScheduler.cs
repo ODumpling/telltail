@@ -113,7 +113,7 @@ public sealed partial class ReportScheduler(
             await using var scope = scopes.CreateAsyncScope();
             reports = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.AsNoTracking()
                 .Where(r => r.Enabled || r.RunningSince != null)
-                .Select(r => new Due(r.Id, r.Title, r.Enabled, r.Version, r.Cron, r.IntervalMinutes, r.TimeZone, r.LastSlot, r.RunningSince))
+                .Select(r => new Due(r.Id, r.Title, r.Enabled, r.Version, r.Cron, r.IntervalMinutes, r.TimeZone, r.LastSlot, r.RunningSince, r.LastRunAt))
                 .ToListAsync(cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -133,7 +133,7 @@ public sealed partial class ReportScheduler(
                 if (report.RunningSince is { } since)
                 {
                     // Claimed by a run that isn't this node's: still going elsewhere, or its node stopped.
-                    if (now - since > o.RunTimeout + InterruptedAfter)
+                    if (!runner.IsGoing(since, now))
                     {
                         await InterruptedAsync(report, since, now, readIn, cancellationToken);
                     }
@@ -237,7 +237,10 @@ public sealed partial class ReportScheduler(
             .ExecuteUpdateAsync(u => more(u.SetProperty(r => r.LastSlot, slot).SetProperty(r => r.RunningSince, since)), cancellationToken) == 1;
     }
 
-    /// <summary>A run whose node stopped mid-way: recorded as failed (it may or may not have been sent).</summary>
+    /// <summary>
+    /// A run whose node stopped mid-way: recorded as failed (it may or may not have been sent), unless the report was sent
+    /// by hand since, which is then its latest run.
+    /// </summary>
     private async Task InterruptedAsync(Due report, DateTimeOffset since, DateTimeOffset now, long readIn, CancellationToken cancellationToken)
     {
         using var hold = await restores.TryEnterAsync(readIn, cancellationToken);
@@ -249,12 +252,16 @@ public sealed partial class ReportScheduler(
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         const string error = "The node running it stopped before it finished, so it may not have been sent. The next run goes as usual.";
-        if (await db.Reports.Where(r => r.Id == report.Id && r.RunningSince == since).ExecuteUpdateAsync(
-                u => u.SetProperty(r => r.RunningSince, (DateTimeOffset?)null)
-                    .SetProperty(r => r.LastRunAt, now)
-                    .SetProperty(r => r.LastStatus, ReportRunStatus.Failed)
-                    .SetProperty(r => r.LastError, error),
-                cancellationToken) == 1)
+        var lastRun = report.LastRunAt;
+        var cut = db.Reports.Where(r => r.Id == report.Id && r.RunningSince == since && r.LastRunAt == lastRun);
+        if (await (lastRun > since
+                ? cut.ExecuteUpdateAsync(u => u.SetProperty(r => r.RunningSince, (DateTimeOffset?)null), cancellationToken)
+                : cut.ExecuteUpdateAsync(
+                    u => u.SetProperty(r => r.RunningSince, (DateTimeOffset?)null)
+                        .SetProperty(r => r.LastRunAt, now)
+                        .SetProperty(r => r.LastStatus, ReportRunStatus.Failed)
+                        .SetProperty(r => r.LastError, error),
+                    cancellationToken)) == 1)
         {
             LogInterrupted(report.Title);
         }
@@ -323,7 +330,8 @@ public sealed partial class ReportScheduler(
 
     /// <summary>What a tick reads of a report.</summary>
     private sealed record Due(
-        int Id, string Title, bool Enabled, int Version, string? Cron, int? IntervalMinutes, string TimeZone, DateTimeOffset? LastSlot, DateTimeOffset? RunningSince);
+        int Id, string Title, bool Enabled, int Version, string? Cron, int? IntervalMinutes, string TimeZone, DateTimeOffset? LastSlot, DateTimeOffset? RunningSince,
+        DateTimeOffset? LastRunAt);
 
     /// <summary>What a node keeps from tick to tick while it leads.</summary>
     internal sealed class Term

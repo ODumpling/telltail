@@ -753,13 +753,44 @@ public sealed class ReportTests : IAsyncDisposable
             await db.Reports.Where(r => r.Id == report.Id).ExecuteUpdateAsync(u => u.SetProperty(r => r.RunningSince, since), Ct);
         }
 
-        Assert.True((await GetAsync(report.Id)).Running);
+        // It reads so before the scheduler records it, as that may be off.
+        var before = await GetAsync(report.Id);
+        Assert.Equal(("failed", false), (before.LastStatus, before.Running));
+        Assert.Contains("The node running it stopped before it finished", before.LastError, StringComparison.Ordinal);
+
         await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(DateTimeOffset.UtcNow, Ct);
         var after = await GetAsync(report.Id);
-        Assert.False(after.Running);
-        Assert.Equal("failed", after.LastStatus);
-        Assert.Contains("stopped before it finished", after.LastError, StringComparison.Ordinal);
+        Assert.Equal(("failed", false), (after.LastStatus, after.Running));
+        Assert.Contains("The next run goes as usual", after.LastError, StringComparison.Ordinal);
         Assert.Empty(_mailer.Messages);
+    }
+
+    [Fact]
+    public async Task A_run_whose_node_stopped_does_not_hide_a_send_since()
+    {
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        var since = DateTimeOffset.UtcNow.AddMinutes(-4);
+        async Task<DateTimeOffset?> MarkAsync(DateTimeOffset? at)
+        {
+            await using var scope = _server.Services.CreateAsyncScope();
+            var reports = scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports;
+            if (at is not null)
+            {
+                await reports.ExecuteUpdateAsync(u => u.SetProperty(r => r.RunningSince, at), Ct);
+            }
+
+            return await reports.Select(r => r.RunningSince).SingleAsync(Ct);
+        }
+
+        // Cut off, but not for long enough to know; sent by hand meanwhile.
+        await MarkAsync(since);
+        Assert.True((await GetAsync(report.Id)).Running);
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(since.AddMinutes(7), Ct);
+        Assert.Null(await MarkAsync(null));
+        var after = await GetAsync(report.Id);
+        Assert.Equal(("sent", false), (after.LastStatus, after.Running));
     }
 
     [Fact]
@@ -997,7 +1028,7 @@ public sealed class ReportTests : IAsyncDisposable
         var outcome = (await (await admin.PostAsync($"/api/reports/{report.Id}/send", null, Ct)).Content.ReadFromJsonAsync<ReportSendDto>(Ct))!;
 
         Assert.Equal("partial", outcome.Status);
-        Assert.Contains("Recipients: No response within 1s. It had been sent in full by then, so it may have arrived", outcome.Error, StringComparison.Ordinal);
+        Assert.Contains("Recipients: No response within 1s. It may have been sent in full by then, and arrived", outcome.Error, StringComparison.Ordinal);
         Assert.Equal(["ops@example.com", "team@example.com"], smtp.Messages.Select(m => Assert.Single(m.To)));
     }
 

@@ -268,7 +268,7 @@ public static class ReportEndpoints
         ReportService.StatusName(latest?.Status),
         editor ? latest?.Error : null,
         ReportService.NextRun(report, now),
-        report.RunningSince is not null || runner.IsSending(report.SendingSince, now));
+        runner.IsGoing(report.RunningSince, now) || runner.IsGoing(report.SendingSince, now));
 }
 
 /// <param name="Kind"><c>dashboard</c> or <c>query</c>.</param>
