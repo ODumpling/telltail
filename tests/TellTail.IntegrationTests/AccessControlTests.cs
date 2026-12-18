@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -11,6 +12,7 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Alerts.Anomaly;
@@ -41,10 +43,16 @@ public sealed partial class AccessControlTests : IAsyncDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private readonly TellTailFactory _server = TellTailFactory.With(AlertTests.Settings());
+    private readonly PolicyReads _policyReads = new();
+    private readonly TellTailFactory _server;
     private readonly HttpClient _admin;
 
-    public AccessControlTests() => _admin = _server.CreateAuthenticatedClient();
+    public AccessControlTests()
+    {
+        _server = TellTailFactory.With(
+            AlertTests.Settings(), services => services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(_policyReads)));
+        _admin = _server.CreateAuthenticatedClient();
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -814,7 +822,7 @@ public sealed partial class AccessControlTests : IAsyncDisposable
     [Fact]
     public async Task A_live_tail_stream_ends_once_the_scope_it_started_with_changes_whatever_else_runs()
     {
-        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["LiveTail:RecheckInterval"] = "00:00:00.300" });
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["LiveTail:RecheckInterval"] = "00:00:02" });
         var admin = server.CreateAuthenticatedClient();
         var created = await admin.PostAsJsonAsync("/api/access-policies", TenantA(), Ct);
         var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
@@ -1249,5 +1257,29 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         var client = _server.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return client;
+    }
+
+    /// <summary>Runs <see cref="BeforeNext"/> once, before the access policies are next read.</summary>
+    private sealed class PolicyReads : DbCommandInterceptor
+    {
+        private Func<Task>? _beforeNext;
+
+        public Func<Task>? BeforeNext
+        {
+            set => _beforeNext = value;
+        }
+
+        public bool Ran => _beforeNext is null;
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("\"AccessPolicies\"", StringComparison.Ordinal) && Interlocked.Exchange(ref _beforeNext, null) is { } run)
+            {
+                await run();
+            }
+
+            return result;
+        }
     }
 }

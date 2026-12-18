@@ -31,17 +31,19 @@ public sealed class AlertDeliveryGate(IServiceScopeFactory scopes)
         {
             using var scope = scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-            var (stop, runAs) = await CheckAsync(db, rule.Id, groupId, channel, revisions.GetValueOrDefault(channel.Id), stored, ct);
-            return stop ?? await CheckReadsAsync(db, scope.ServiceProvider.GetRequiredService<AlertReads>(), rule.Id, channel.Id, runAs, scopeKey, bare, ct);
+            var (stop, runAs, link) = await CheckAsync(db, rule.Id, groupId, channel, revisions.GetValueOrDefault(channel.Id), stored, ct);
+            return stop ?? await CheckReadsAsync(scope.ServiceProvider.GetRequiredService<AlertReads>(), link!, runAs, scopeKey, bare, ct);
         };
     }
 
     /// <summary>Why a delivery stops when the rule no longer reads through the scope its notification was read through.</summary>
     public const string ScopeChanged = "what the rule's user may read changed";
 
-    // Why what the rule (run as runAs now) read through the scope of key may not go to the channel now, or null.
+    // Why what the rule (run as runAs now) read through the scope of key may not go to the channel now, or null. link:
+    // the channel's, as read together with the receiver this delivery goes to: one read later could be of a channel moved
+    // meanwhile, and so let through what may not go to where it still points here.
     private static async Task<string?> CheckReadsAsync(
-        MetadataDbContext db, AlertReads reads, int ruleId, int channelId, string? runAs, string? key, bool bare, CancellationToken cancellationToken)
+        AlertReads reads, AlertRuleChannel link, string? runAs, string? key, bool bare, CancellationToken cancellationToken)
     {
         AccessScope scope;
         try
@@ -59,16 +61,15 @@ public sealed class AlertDeliveryGate(IServiceScopeFactory scopes)
         }
 
         // Who moved the channel may have come under other policies since the evaluation began.
-        var links = await db.AlertRules.AsNoTracking().Where(r => r.Id == ruleId)
-            .SelectMany(r => r.ChannelStates).Where(l => l.ChannelId == channelId).ToListAsync(cancellationToken);
-        return (await reads.WithheldAsync(runAs, links, scope, cancellationToken)).Count > 0
+        return (await reads.WithheldAsync(runAs, [link], scope, cancellationToken)).Count > 0
             ? "the channel was last pointed somewhere else by a user whose access policies don't let them see what this rule reads now"
             : null;
     }
 
     // Why a delivery for the rule (its group, if any) to the channel (as it started) should stop, or null to go ahead;
-    // and who the rule runs as now. stored: the group must still be stored.
-    private static async Task<(string? Stop, string? RunAs)> CheckAsync(
+    // who the rule runs as now and its link to the channel (there when it may go ahead). stored: the group must still be
+    // stored.
+    private static async Task<(string? Stop, string? RunAs, AlertRuleChannel? Link)> CheckAsync(
         MetadataDbContext db, int ruleId, string? groupId, NotificationChannel channel, int revision, bool stored, CancellationToken cancellationToken)
     {
         var channelId = channel.Id;
@@ -80,7 +81,7 @@ public sealed class AlertDeliveryGate(IServiceScopeFactory scopes)
                 r.RunAsUserId,
                 GroupMuted = groupId != null && r.Groups.Any(g => g.Id == groupId && g.Muted),
                 GroupGone = mustExist && !r.Groups.Any(g => g.Id == groupId),
-                Revision = r.ChannelStates.Where(l => l.ChannelId == channelId).Select(l => (int?)l.Revision).FirstOrDefault(),
+                Link = r.ChannelStates.FirstOrDefault(l => l.ChannelId == channelId),
                 Receiver = r.Channels.Where(c => c.Id == channelId).Select(c => new { c.Kind, c.Url, c.Recipients }).FirstOrDefault(),
             })
             .SingleOrDefaultAsync(cancellationToken);
@@ -90,11 +91,11 @@ public sealed class AlertDeliveryGate(IServiceScopeFactory scopes)
             { Muted: true } => "the rule was muted",
             { GroupMuted: true } => "the group was muted",
             { GroupGone: true } => "the group was removed",
-            { Revision: null } => "the channel was removed from the rule",
-            _ when state.Revision != revision || state.Receiver is not { } receiver
+            { Link: null } => "the channel was removed from the rule",
+            _ when state.Link.Revision != revision || state.Receiver is not { } receiver
                 || receiver.Kind != channel.Kind || receiver.Url != channel.Url || receiver.Recipients != channel.Recipients => "the channel was changed",
             _ => null,
         };
-        return (stop, state?.RunAsUserId);
+        return (stop, state?.RunAsUserId, state?.Link);
     }
 }

@@ -289,7 +289,36 @@ public sealed partial class AccessControlTests
     }
 
     [Fact]
-    public async Task A_retry_stops_once_who_moved_the_channel_may_no_longer_read_what_it_tells()
+    public async Task A_resolve_thats_retried_bare_gets_only_the_attempts_left()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateAlertAsync(await SignInAsync("ed"), new Rule("Api", "select count(*)", hook) { Threshold = 1 });
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+        var fired = receiver.Deliveries.Count;
+        receiver.OnDelivery = async _ =>
+        {
+            // The scope changes during the second of three attempts.
+            if (receiver.Deliveries.Count == fired + 2)
+            {
+                await PolicyAsync(TenantA(users: [edId], roles: []));
+            }
+
+            return HttpStatusCode.ServiceUnavailable;
+        };
+        await Runner.EvaluateAsync(id, T0.AddHours(5), Ct);
+
+        Assert.Equal(
+            [JsonValueKind.Number, JsonValueKind.Number, JsonValueKind.Null],
+            receiver.Deliveries.Skip(fired).Select(d => d.Json.GetProperty("value").ValueKind));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_retry_stops_once_who_moved_the_channel_may_no_longer_read_what_it_tells(bool movedAgain)
     {
         await using var receiver = await WebhookReceiver.StartAsync();
         await SeedAsync();
@@ -312,10 +341,18 @@ public sealed partial class AccessControlTests
 
             // Ed alone comes under another policy: the rule reads as before.
             await PolicyAsync(new { name = "Tenant b", filter = "Tenant = 'b'", userIds = new[] { edId } });
+            if (movedAgain)
+            {
+                // An Admin moves it while the retry is being checked: that says nothing for where ed pointed it.
+                _policyReads.BeforeNext = async () => (await _admin.PutAsJsonAsync(
+                    $"/api/alerts/channels/{hook}", new { name = "Hook", kind = "webhook", url = receiver.Url + "/admins" }, Ct)).EnsureSuccessStatusCode();
+            }
+
             return HttpStatusCode.ServiceUnavailable;
         };
         await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
 
+        Assert.True(_policyReads.Ran);
         Assert.Single(receiver.Deliveries);
         Assert.Contains("(not retried: the channel was last pointed somewhere else", (await HistoryAsync(_admin, id))[0].Detail, StringComparison.Ordinal);
     }

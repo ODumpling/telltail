@@ -25,7 +25,7 @@ public static class AccessTokenEndpoints
         return app;
     }
 
-    private static async Task<IResult> ListOwn(HttpContext http, UserManager<TellTailUser> users, UserAccessTokenService tokens, CancellationToken cancellationToken) =>
+    private static async Task<IResult> ListOwn(HttpContext http, UserAccessTokenService tokens, CancellationToken cancellationToken) =>
         http.User.GetUserId() is { } userId
             ? TypedResults.Ok((await tokens.ListAsync(userId, cancellationToken)).Select(ToDto))
             : SignInOff();
@@ -33,7 +33,6 @@ public static class AccessTokenEndpoints
     private static async Task<IResult> Create(
         CreateTokenRequest request,
         HttpContext http,
-        UserManager<TellTailUser> users,
         UserAccessTokenService tokens,
         IAuditLog audit,
         CancellationToken cancellationToken)
@@ -76,7 +75,7 @@ public static class AccessTokenEndpoints
     }
 
     private static async Task<IResult> RevokeOwn(
-        int id, HttpContext http, UserManager<TellTailUser> users, UserAccessTokenService tokens, IAuditLog audit, CancellationToken cancellationToken)
+        int id, HttpContext http, UserAccessTokenService tokens, IAuditLog audit, CancellationToken cancellationToken)
     {
         if (http.User.GetUserId() is not { } userId)
         {

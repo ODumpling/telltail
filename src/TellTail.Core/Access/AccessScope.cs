@@ -186,6 +186,7 @@ public sealed class AccessScope
             throw new TqlException("An access policy's filter is a condition, not a select, piped or metric query.", new TextSpan(0, text.Length));
         }
 
+        // lower(), upper() and ci comparisons are fine beyond ASCII too: live tail folds case as its store does (CaseMapping).
         var filter = TqlParser.Parse(text, target);
         foreach (var node in filter.Nodes())
         {

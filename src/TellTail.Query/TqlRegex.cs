@@ -45,7 +45,8 @@ namespace TellTail.Query;
 /// <para>
 /// Known differences: once a pattern has timed out, the linear-time engine's <c>\b</c>/<c>\B</c> also count non-ASCII
 /// letters and digits as word characters, and it can extract another iteration of a group inside a repeat
-/// (<see cref="Matcher.Decide"/> and <see cref="Matcher.TryExtract"/> say that can't be told instead); and case folding
+/// (<see cref="Matcher.Decide"/> and <see cref="Matcher.TryExtract"/> ask the backtracking engine there again, and say that
+/// can't be told when it times out on the value); and case folding
 /// and <c>\p{...}</c> follow each engine's Unicode tables (.NET's, and the RE2 builds of DuckDB and ClickHouse, differ in
 /// version), so newer or unusual characters can fold or classify differently
 /// (<see cref="Matcher.DependsOnUnicodeTables"/>).
@@ -192,7 +193,7 @@ public static class TqlRegex
         /// <summary>
         /// Whether the pattern matches somewhere in <paramref name="value"/>; null when that can't be told (the linear-time
         /// engine ran past <see cref="MatchTimeout"/>, the pattern is too large for it, or it would read a <c>\b</c> or
-        /// <c>\B</c> of it otherwise than the stores on this value), for a test that must not let through a value it
+        /// <c>\B</c> of it otherwise than the stores on this value; and the backtracking one ran out of time), for a test that must not let through a value it
         /// couldn't judge (an access policy's).
         /// </summary>
         public bool? Decide(string value) => Decide(value, strict: true);
@@ -200,7 +201,8 @@ public static class TqlRegex
         private bool? Decide(string value, bool strict)
         {
             ArgumentNullException.ThrowIfNull(value);
-            if (_linearFirst)
+            // What the linear-time engine may misread, the other still reads as the stores do, when it is done in time.
+            if (_linearFirst && !(strict && MisreadsBoundaries(value)))
             {
                 return LinearDecide(value, strict);
             }
@@ -265,9 +267,22 @@ public static class TqlRegex
             ArgumentNullException.ThrowIfNull(value);
             if (_linearFirstExtract)
             {
-                return LinearTryExtract(value, group, strict, out extracted);
+                // What the linear-time engine may read otherwise, the other still reads as the stores do, when it is done in time.
+                return LinearTryExtract(value, group, strict, out extracted) || (strict && BacktrackingTryExtract(value, group, out extracted));
             }
 
+            if (BacktrackingTryExtract(value, group, out extracted))
+            {
+                return true;
+            }
+
+            _linearFirstExtract = _capturing.Value.Linear.Value is not null;
+            return LinearTryExtract(value, group, strict, out extracted);
+        }
+
+        // The backtracking engine alone; false when it runs out of time.
+        private bool BacktrackingTryExtract(string value, int group, out string? extracted)
+        {
             try
             {
                 extracted = Extracted(_capturing.Value.Backtracking.Match(value), group);
@@ -275,8 +290,8 @@ public static class TqlRegex
             }
             catch (RegexMatchTimeoutException)
             {
-                _linearFirstExtract = _capturing.Value.Linear.Value is not null;
-                return LinearTryExtract(value, group, strict, out extracted);
+                extracted = null;
+                return false;
             }
         }
 

@@ -41,6 +41,9 @@ public sealed record AlertNotification(
     /// </summary>
     public IReadOnlySet<int>? SingleAttempt { get; init; }
 
+    /// <summary>Attempts already made to the channel it goes to, as a notification this one replaces (<see cref="Bare"/>): they count towards its own.</summary>
+    public int AttemptsMade { get; init; }
+
     /// <summary>Channels (by id) it isn't sent to: each fails with <see cref="AlertReads.ChannelWithheld"/> (<see cref="AlertReads.WithheldAsync"/>).</summary>
     public IReadOnlySet<int>? Withheld { get; init; }
 
@@ -72,8 +75,12 @@ public sealed record AlertNotification(
     /// </summary>
     public IReadOnlyList<AlertErrorGroup>? ErrorGroups { get; init; }
 
-    /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
-    public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;
+    /// <summary>
+    /// The attempts to make for <paramref name="channel"/>: what is left of <paramref name="configured"/>
+    /// (<see cref="AttemptsMade"/>), or 1 (<see cref="SingleAttempt"/>); at least 1.
+    /// </summary>
+    public int AttemptsFor(NotificationChannel channel, int configured) =>
+        SingleAttempt?.Contains(channel.Id) == true ? 1 : Math.Max(1, configured - AttemptsMade);
 }
 
 /// <summary>The outcome of one delivery.</summary>
@@ -154,9 +161,9 @@ public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IO
                 return result;
             }
 
-            var bare = notification.Bare;
-            return await SendAsync(
-                AlertMessage.From(bare with { FiringSince = ShownSince(channel) ?? bare.FiringSince }, url), channel, bare.Gate?.Invoke(channel), cancellationToken);
+            var bare = notification.Bare with { FiringSince = ShownSince(channel) ?? notification.FiringSince, AttemptsMade = result.Attempts };
+            var closed = await SendAsync(AlertMessage.From(bare, url), channel, bare.Gate?.Invoke(channel), cancellationToken);
+            return closed with { Attempts = result.Attempts + closed.Attempts };
 
             async Task<string?> CheckAsync(CancellationToken ct)
             {

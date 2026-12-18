@@ -253,16 +253,24 @@ public sealed class TqlRegexTests
     }
 
     [Fact]
-    public void A_word_boundary_the_linear_engine_may_misread_is_undecided_after_a_timeout()
+    public void What_the_linear_engine_may_misread_is_undecided_only_for_values_that_time_out()
     {
-        var matcher = TqlRegex.Compile(@"^(a|aa)+\b$");
-        Assert.True(matcher.Decide("aa"));
-        Assert.False(matcher.Decide("é"));
-        Assert.False(matcher.Decide(new string('a', 60) + "!"));
+        // Warmed up: the first match compiles the engine's code, which can take longer than a value may.
+        var boundary = TqlRegex.Compile(@"^(a|aa)+\b$");
+        boundary.Decide("aa");
+        Assert.False(boundary.Decide(new string('a', 60) + "!"));
+        Assert.Null(boundary.Decide(new string('a', 60) + "é!"));
+        Assert.False(boundary.Decide("é"));
+        Assert.True(boundary.Decide("aa"));
 
-        Assert.Null(matcher.Decide("é"));
-        Assert.False(matcher.IsMatch("é"));
-        Assert.True(matcher.Decide("aa"));
+        var group = TqlRegex.Compile("^(a|aa)+b?$");
+        group.TryExtract("a", 1, out _);
+        Assert.True(group.TryExtract(new string('a', 60) + "!", 1, out var extracted));
+        Assert.Null(extracted);
+        Assert.True(group.TryExtract("aab", 1, out extracted));
+        Assert.Equal("a", extracted);
+        Assert.True(group.TryExtract("c", 1, out extracted));
+        Assert.Null(extracted);
     }
 
     [Theory]
