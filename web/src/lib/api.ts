@@ -1485,6 +1485,8 @@ export type Report = {
   lastError: string | null
   nextRunAt: string | null
   running: boolean
+  /** Being sent by hand now (`running` says either way). */
+  sending: boolean
 }
 
 /** A report to save: exactly one of `cron` and `intervalMinutes`; `version` on update (409 if it was saved since). */

@@ -222,6 +222,12 @@ public sealed partial class ReportRunner(
 
                 if (current.Version == report.Version)
                 {
+                    // Again: making it takes a while, and its owner may have been disabled or demoted meanwhile.
+                    if (reader is not null && (await ReaderAsync(current, making.Token)).Error is { } error)
+                    {
+                        build = new ReportBuild(null, error, [], at, at, at);
+                    }
+
                     return await DeliverAsync(current, build, timeout.Token);
                 }
             }
@@ -384,7 +390,8 @@ public sealed partial class ReportRunner(
     /// <summary>
     /// Records how a run ended on the report: when it ran, its status and error, and that it no longer runs (for a
     /// scheduled run if <paramref name="claim"/>, for one sent by hand if <paramref name="sending"/>, is still the one it
-    /// has). Not saved if the metadata was restored since <paramref name="readIn"/>; failures are logged, not thrown.
+    /// has). An outcome saved after a later run's doesn't replace it. Not saved if the metadata was restored since
+    /// <paramref name="readIn"/>; failures are logged, not thrown.
     /// </summary>
     public async Task SaveAsync(int id, ReportOutcome outcome, long readIn, ReportClaim? claim, DateTimeOffset? sending = null)
     {
@@ -400,13 +407,25 @@ public sealed partial class ReportRunner(
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var error = outcome.Error is null ? null : Clip(outcome.Error);
             var since = claim?.Since;
-            await db.Reports.Where(r => r.Id == id).ExecuteUpdateAsync(
-                u => u.SetProperty(r => r.LastRunAt, outcome.At)
-                    .SetProperty(r => r.LastStatus, outcome.Status)
-                    .SetProperty(r => r.LastError, error)
-                    .SetProperty(r => r.RunningSince, r => r.RunningSince == since ? null : r.RunningSince)
-                    .SetProperty(r => r.SendingSince, r => r.SendingSince == sending ? null : r.SendingSince),
-                CancellationToken.None);
+            while (await db.Reports.Where(r => r.Id == id).Select(r => new { r.LastRunAt }).SingleOrDefaultAsync(CancellationToken.None) is { } read)
+            {
+                var last = read.LastRunAt;
+                var latest = !(last > outcome.At);
+                if (await db.Reports.Where(r => r.Id == id && r.LastRunAt == last).ExecuteUpdateAsync(
+                    u =>
+                    {
+                        u.SetProperty(r => r.RunningSince, r => r.RunningSince == since ? null : r.RunningSince)
+                            .SetProperty(r => r.SendingSince, r => r.SendingSince == sending ? null : r.SendingSince);
+                        if (latest)
+                        {
+                            u.SetProperty(r => r.LastRunAt, outcome.At).SetProperty(r => r.LastStatus, outcome.Status).SetProperty(r => r.LastError, error);
+                        }
+                    },
+                    CancellationToken.None) == 1)
+                {
+                    return;
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -518,7 +537,7 @@ public sealed partial class ReportRunner(
             var value = Resolve(variable, report.Variables, null, out var needsOptions);
             if (needsOptions)
             {
-                var (options, error) = await VariableOptionsAsync(variable, values, reader, from, to, cancellationToken);
+                var (options, error) = await VariableOptionsAsync(variable, values, reader, from, to, at, cancellationToken);
                 if (error is not null)
                 {
                     notes.Add($"The values of {Label(variable)} didn't load ({error}), so it is All.");
@@ -538,7 +557,7 @@ public sealed partial class ReportRunner(
             {
                 var panel = dashboard.Panels[i];
                 var (result, error) = await AggregateAsync(
-                    reader, new QueryEndpoints.QueryRequest(panel.Query, from, to, PanelRows, Variables: ValuesFor(panel.Query, values)), token);
+                    reader, new QueryEndpoints.QueryRequest(panel.Query, from, to, PanelRows, Variables: ValuesFor(panel.Query, values)), at, token);
                 panels[i] = result is null
                     ? new ReportPanel(panel, null, error)
                     : new ReportPanel(panel, new PanelResult(result, from, to, PanelData.HasOrderBy(panel.Query), PanelData.DropsGroups(panel.Query)), null);
@@ -688,7 +707,7 @@ public sealed partial class ReportRunner(
     /// </summary>
     private async Task<(IReadOnlyList<string> Options, string? Error)> VariableOptionsAsync(
         DashboardVariable variable, List<(DashboardVariable Variable, IReadOnlyList<string>? Value)> before, ReportReader reader,
-        DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken)
+        DateTimeOffset from, DateTimeOffset to, DateTimeOffset at, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(variable.Query))
         {
@@ -696,7 +715,7 @@ public sealed partial class ReportRunner(
         }
 
         var (result, error) = await AggregateAsync(
-            reader, new QueryEndpoints.QueryRequest(variable.Query, from, to, MaxVariableOptions, Variables: ValuesFor(variable.Query, before)), cancellationToken);
+            reader, new QueryEndpoints.QueryRequest(variable.Query, from, to, MaxVariableOptions, Variables: ValuesFor(variable.Query, before)), at, cancellationToken);
         if (result is null)
         {
             return ([], error);
@@ -731,10 +750,11 @@ public sealed partial class ReportRunner(
 
     /// <summary>
     /// Runs an aggregate or metric query as <c>POST /api/query</c> does, under <c>Query:Timeout</c>, reading as
-    /// <paramref name="reader"/> (see <see cref="ReportReader"/>): the result, or why it failed.
+    /// <paramref name="reader"/> (see <see cref="ReportReader"/>), its <c>now()</c> being <paramref name="at"/> (so a
+    /// late run counts what one on time would): the result, or why it failed.
     /// </summary>
     private async Task<(AggregateResult? Result, string? Error)> AggregateAsync(
-        ReportReader reader, QueryEndpoints.QueryRequest request, CancellationToken cancellationToken)
+        ReportReader reader, QueryEndpoints.QueryRequest request, DateTimeOffset at, CancellationToken cancellationToken)
     {
         _ = reader; // Row and field access control scopes the query here (see ReportReader).
         await using var scope = scopes.CreateAsyncScope();
@@ -743,7 +763,7 @@ public sealed partial class ReportRunner(
         {
             var result = await QueryTimeout.RunAsync(
                 limits.Value.Timeout,
-                token => QueryEndpoints.Run(
+                token => QueryEndpoints.RunAsync(
                     request,
                     services.GetRequiredService<IEventQuery>(),
                     services.GetRequiredService<IMetricQuery>(),
@@ -752,6 +772,7 @@ public sealed partial class ReportRunner(
                     time,
                     services.GetRequiredService<LookupTableService>(),
                     services.GetRequiredService<LookupTableCache>(),
+                    at,
                     token),
                 cancellationToken);
             return result switch
@@ -784,7 +805,7 @@ public sealed partial class ReportRunner(
         if (TqlParser.IsMetric(query) || TqlParser.IsAggregate(query))
         {
             var (result, error) = await AggregateAsync(
-                reader, new QueryEndpoints.QueryRequest(query, from, to, rows, Signals: [.. report.Signals.Select(s => s.Id)]), cancellationToken);
+                reader, new QueryEndpoints.QueryRequest(query, from, to, rows, Signals: [.. report.Signals.Select(s => s.Id)]), at, cancellationToken);
             if (result is null)
             {
                 throw new ReportFailedException(error ?? "The query failed.");
@@ -802,7 +823,7 @@ public sealed partial class ReportRunner(
         }
         else
         {
-            csv = await EventsCsvAsync(report, reader, query, from, to, rows, notes, cancellationToken);
+            csv = await EventsCsvAsync(report, reader, query, from, to, at, rows, notes, cancellationToken);
         }
 
         return new ReportAttachment(name, "text/csv; charset=utf-8", csv);
@@ -861,7 +882,8 @@ public sealed partial class ReportRunner(
 
     /// <summary>A search's events as CSV, newest first, as <c>GET /api/events/export</c> writes them: as many as fit.</summary>
     private async Task<byte[]> EventsCsvAsync(
-        Report report, ReportReader reader, string filter, DateTimeOffset from, DateTimeOffset to, int rows, List<string> notes, CancellationToken cancellationToken)
+        Report report, ReportReader reader, string filter, DateTimeOffset from, DateTimeOffset to, DateTimeOffset at, int rows, List<string> notes,
+        CancellationToken cancellationToken)
     {
         _ = reader; // Row and field access control scopes the search here (see ReportReader).
         await using var scope = scopes.CreateAsyncScope();
@@ -894,7 +916,7 @@ public sealed partial class ReportRunner(
                 var count = 0;
                 var remaining = rows;
                 var header = kept;
-                var search = new EventSearch { Limit = Math.Min(remaining, FirstEventsPage), From = from, To = to, Filter = combined, Now = time.GetUtcNow() };
+                var search = new EventSearch { Limit = Math.Min(remaining, FirstEventsPage), From = from, To = to, Filter = combined, Now = at };
                 var full = false;
                 var more = false;
                 while (true)

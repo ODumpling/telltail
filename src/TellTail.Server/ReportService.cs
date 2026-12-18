@@ -122,7 +122,8 @@ public sealed class ReportService(
 
     /// <summary>
     /// The report as read for this update (for the audit entry) and as saved, or the field errors; <c>Conflict</c> if it
-    /// was saved meanwhile; all null (and no conflict) if it doesn't exist.
+    /// was saved meanwhile; all null (and no conflict) if it doesn't exist. In the caller's transaction: a new schedule
+    /// takes two updates.
     /// </summary>
     public async Task<(Report? Before, Report? Report, Dictionary<string, string[]>? Errors, bool Conflict)> UpdateAsync(
         int id, ReportInput input, ReportOwner owner, CancellationToken cancellationToken = default)
@@ -149,9 +150,22 @@ public sealed class ReportService(
         (report.OwnerId, report.OwnerName) = (owner.Id, owner.Name);
         report.UpdatedAt = now;
         report.Version++;
+
+        // Where a new schedule starts, unless the scheduler has claimed a later slot since the report was read: moved back
+        // from that one, it would be sent again. Compared as it is written, once saving the rest has locked the row.
+        var (lastSlot, runningSince) = (db.Entry(report).Property(r => r.LastSlot), db.Entry(report).Property(r => r.RunningSince));
+        var start = lastSlot.IsModified ? report.LastSlot : (DateTimeOffset?)null;
+        lastSlot.IsModified = runningSince.IsModified = false;
         try
         {
             await db.SaveChangesAsync(cancellationToken);
+            if (start is { } from)
+            {
+                await db.Reports.Where(r => r.Id == id).ExecuteUpdateAsync(
+                    u => u.SetProperty(r => r.LastSlot, r => r.LastSlot > from ? r.LastSlot : from).SetProperty(r => r.RunningSince, (DateTimeOffset?)null),
+                    cancellationToken);
+                await db.Entry(report).ReloadAsync(cancellationToken);
+            }
         }
         catch (DbUpdateConcurrencyException)
         {

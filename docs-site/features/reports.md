@@ -23,7 +23,7 @@ Reports are sent by email through the server's [alert email settings](/reference
 
 A server has at most 200 reports (`Reports:MaxReports`). A dashboard, channel, signal or computed field a report uses can't be deleted until no report uses it.
 
-**Preview** (in the form) makes the report as it stands, over its range ending now, without saving or sending it. **Send now** makes and sends a saved report at once, over its range ending now; its schedule doesn't change. Once asked for it goes on even if you leave the page or the connection drops, and its outcome is the report's latest run. While a report is being sent this way it can't be sent this way again, on any node: if the answer never came, look at its latest run before trying again.
+**Preview** (in the form) makes the report as it stands, over its range ending now, without saving or sending it. **Send now** makes and sends a saved report at once, over its range ending now; its schedule doesn't change, and it can be used while a scheduled run goes on. Once asked for it goes on even if you leave the page or the connection drops, and its outcome is the report's latest run. While a report is being sent this way it can't be sent this way again, on any node: if the answer never came, look at its latest run before trying again.
 
 ## When reports run
 
@@ -34,11 +34,11 @@ The cluster's leader looks for reports that are due every 15 seconds (`Reports:T
 - **A new or changed schedule** (or a report enabled again) starts at the next run: runs before it was saved never go.
 - **Each run goes at most once**, across the cluster and across a change of leader: the leader marks the run as taken in the database before it starts. A run the leader loses leadership in before it starts sending is given back, and the next leader runs it; once sending, it finishes. Restoring a metadata backup also restores which runs went, so the latest one can go again if it went after the backup was made. If the node stops mid-run, the report's latest run reads *failed* (it may or may not have been sent) once it is 5 minutes and a minute old; so it does for one sent with **Send now**.
 - **A report edited while a run of it is being made** is made again and sent as edited; one disabled, deleted or given another schedule isn't sent. Once sending starts, an edit doesn't stop it.
-- **Missed runs.** When no node ran reports at a run's time (the server was down), only the latest missed run goes, late, and only if it is at most 12 hours late (`Reports:MissedRunWindow`; a run that waited for others to finish doesn't count as missed); otherwise it is recorded as *skipped*. Earlier missed runs never go: a stakeholder gets one report, not a backlog.
+- **Missed runs.** When no node ran reports at a run's time (the server was down), only the latest missed run goes, late, and only if it is at most 12 hours late (`Reports:MissedRunWindow`; a run that waited for others to finish doesn't count as missed); otherwise it is recorded as *skipped*. Earlier missed runs never go: a stakeholder gets one report, not a backlog. A late run covers what one on time would: its time range ends at, and `now()` in its queries is, the time it was due.
 
 ## Who a report reads as
 
-A report's queries read as its **owner**: the Editor or Admin who last saved it (the server itself while sign-in is off; once it is turned on, such a report fails until an Editor saves it). If the owner is deleted, disabled or no longer an Editor, the report fails (*It reads as …, who is disabled*) until an Editor saves it, which makes them its owner. A preview reads as whoever asks for it.
+A report's queries read as its **owner**: the Editor or Admin who last saved it (the server itself while sign-in is off; once it is turned on, such a report fails until an Editor saves it). If the owner is deleted, disabled or no longer an Editor (also while a run is being made), the report fails (*It reads as …, who is disabled*) until an Editor saves it, which makes them its owner. A preview reads as whoever asks for it.
 
 ## What is sent
 

@@ -268,7 +268,8 @@ public static class ReportEndpoints
         ReportService.StatusName(latest?.Status),
         editor ? latest?.Error : null,
         ReportService.NextRun(report, now),
-        runner.IsGoing(report.RunningSince, now) || runner.IsGoing(report.SendingSince, now));
+        runner.IsGoing(report.RunningSince, now) || runner.IsGoing(report.SendingSince, now),
+        runner.IsGoing(report.SendingSince, now));
 }
 
 /// <param name="Kind"><c>dashboard</c> or <c>query</c>.</param>
@@ -279,6 +280,7 @@ public static class ReportEndpoints
 /// <param name="LastError">Editors only: why the latest run failed, or what it left out.</param>
 /// <param name="NextRunAt">When it runs next (null when disabled); a slot already due runs at the next tick.</param>
 /// <param name="Running">It is being made or sent now, on its schedule or by hand.</param>
+/// <param name="Sending">It is being made or sent now by hand (Send now), so can't be again until that ends.</param>
 public sealed record ReportDto(
     int Id,
     string Title,
@@ -305,7 +307,8 @@ public sealed record ReportDto(
     string? LastStatus,
     string? LastError,
     DateTimeOffset? NextRunAt,
-    bool Running);
+    bool Running,
+    bool Sending);
 
 /// <param name="EmailConfigured">Whether <c>Alerts:Email:*</c> is set up (an enabled report can't be saved without it).</param>
 /// <param name="SchedulerEnabled"><c>Reports:Enabled</c>: whether reports run on their schedules.</param>

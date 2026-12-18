@@ -306,7 +306,7 @@ function ReportRow({ report, canEdit, editing, onEdit }: { report: Report; canEd
               <Button variant="outline" size="xs" disabled={busy || editing} aria-label={`Edit ${report.title}`} onClick={onEdit}>
                 Edit
               </Button>
-              <Button variant="outline" size="xs" disabled={busy || report.running} aria-label={`Send ${report.title} now`} onClick={() => send.mutate()}>
+              <Button variant="outline" size="xs" disabled={busy || report.sending} aria-label={`Send ${report.title} now`} onClick={() => send.mutate()}>
                 {send.isPending ? 'Sending…' : 'Send now'}
               </Button>
               <Button

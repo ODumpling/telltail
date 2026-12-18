@@ -630,6 +630,113 @@ public sealed class ReportTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_reschedule_saved_after_a_slot_was_sent_does_not_send_it_again()
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        var due = report.NextRunAt!.Value;
+        var scheduler = _server.Services.GetRequiredService<ReportScheduler>();
+
+        // The edit's new schedule starts at a slot before the one sent between its read of the report and its save. The
+        // service, as above.
+        _claims.NextSave = () => scheduler.RunDueAsync(due.AddSeconds(5), Ct);
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var (_, updated, _, _) = await scope.ServiceProvider.GetRequiredService<ReportService>().UpdateAsync(
+                report.Id,
+                new ReportInput("Levels", "query", Query: "@Service = 'api'", Format: "csv", IntervalMinutes: 30, TimeRange: "24h", Recipients: "ops@example.com"),
+                ReportOwner.Server,
+                Ct);
+            Assert.Equal(due, updated!.LastSlot);
+        }
+
+        Sent();
+        await scheduler.RunDueAsync(due.AddSeconds(20), Ct);
+        Assert.Empty(_mailer.Messages);
+        Assert.Equal(due.AddMinutes(30), (await GetAsync(report.Id)).NextRunAt);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_report_whose_owner_loses_access_while_it_is_made_is_not_sent(bool disabled)
+    {
+        await IngestAsync();
+        var editor = _server.CreateAuthenticatedClient(Role.Editor, "eddie");
+        var report = await CreateAsync(QueryReport("@Service = 'api'"), editor);
+        var eddie = (await _admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "eddie");
+        _searches.Next = async () =>
+            (await _admin.PatchAsJsonAsync($"/api/users/{eddie.Id}", disabled ? new { disabled = true } : (object)new { role = "Viewer" }, Ct)).EnsureSuccessStatusCode();
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(5), Ct);
+
+        Assert.Null(_searches.Next);
+        Assert.Empty(_mailer.Messages);
+        var after = await GetAsync(report.Id);
+        Assert.Equal("failed", after.LastStatus);
+        Assert.Contains(disabled ? "eddie, who is disabled" : "eddie, who is no longer an Editor", after.LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_outcome_saved_late_does_not_replace_a_later_runs()
+    {
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        var runner = _server.Services.GetRequiredService<ReportRunner>();
+        var readIn = _server.Services.GetRequiredService<MetadataRestoreGate>().Generation;
+        var now = DateTimeOffset.UtcNow;
+        var claim = new ReportClaim(now.AddMinutes(-1), now.AddSeconds(-30));
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.ExecuteUpdateAsync(
+                u => u.SetProperty(r => r.LastSlot, claim.Slot).SetProperty(r => r.RunningSince, claim.Since), Ct);
+        }
+
+        await runner.SaveAsync(report.Id, new ReportOutcome(ReportRunStatus.Failed, "No mail server.", now), readIn, claim: null);
+        Assert.True((await GetAsync(report.Id)).Running);
+        await runner.SaveAsync(report.Id, new ReportOutcome(ReportRunStatus.Sent, null, now.AddSeconds(-10)), readIn, claim);
+
+        var after = await GetAsync(report.Id);
+        Assert.Equal(("failed", "No mail server.", false), (after.LastStatus, after.LastError, after.Running));
+        await runner.SaveAsync(report.Id, new ReportOutcome(ReportRunStatus.Sent, null, now.AddSeconds(10)), readIn, claim: null);
+        Assert.Equal("sent", (await GetAsync(report.Id)).LastStatus);
+    }
+
+    // A run that isn't on time (here days ahead of the clock) counts what one on time would.
+    [Theory]
+    [InlineData("@Timestamp < now() - 1d", "ok")]
+    [InlineData("@Timestamp > now() - 1d", null)]
+    [InlineData("select count(*) where @Timestamp < now() - 1d", "3")]
+    [InlineData("select count(*) where @Timestamp > now() - 1d", "0")]
+    public async Task A_query_runs_as_of_the_slot(string query, string? holds)
+    {
+        await IngestAsync();
+        var slot = DateTimeOffset.UtcNow.AddDays(3);
+        var report = await CreateAsync(new
+        {
+            title = "Levels",
+            kind = "query",
+            query,
+            format = "csv",
+            cron = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"0 12 {slot.Day} {slot.Month} *"),
+            timeRange = "7d",
+            recipients = "ops@example.com",
+        });
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(5), Ct);
+
+        var attachment = Assert.IsAssignableFrom<MimeKit.MimePart>(Assert.Single(Sent().Attachments));
+        using var content = new MemoryStream();
+        attachment.Content!.DecodeTo(content, Ct);
+        var lines = System.Text.Encoding.UTF8.GetString(content.ToArray()).Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        if (holds is null)
+        {
+            Assert.Single(lines);
+        }
+        else
+        {
+            Assert.Contains(lines.Skip(1), l => l.Contains(holds, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
     public async Task A_report_waits_its_turn_behind_the_one_due_longest_and_is_not_skipped_for_waiting()
     {
         await using var server = Server(("Reports:MaxConcurrency", "1"), ("Reports:MissedRunWindow", "00:00:00"));

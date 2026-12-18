@@ -31,6 +31,7 @@ const daily: Report = {
   lastError: 'Couldn’t send to “On call”: connection refused.',
   nextRunAt: '2026-12-18T07:00:00Z',
   running: false,
+  sending: false,
 }
 
 const errorsCsv: Report = {
@@ -359,6 +360,15 @@ describe('Reports', () => {
 
     expect(await within(row).findByRole('alert')).toHaveTextContent('Partly sent: Couldn’t send to “On call”: mailbox full.')
     expect(sent(fetchMock, 'POST', '/api/reports/4/send')).toHaveLength(1)
+  })
+
+  it('offers to send a report while its schedule runs it, but not while it’s being sent by hand', async () => {
+    stub({ reports: [{ ...daily, running: true }, { ...errorsCsv, running: true, sending: true }] })
+
+    renderApp('/reports')
+
+    expect(await screen.findByRole('button', { name: 'Send Daily ops now' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Send Hourly errors now' })).toBeDisabled()
   })
 
   it('doesn’t say a report wasn’t sent when it may have arrived', async () => {
