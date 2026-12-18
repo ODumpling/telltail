@@ -119,11 +119,18 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         return await db.Tenants.AsNoTracking().SingleOrDefaultAsync(t => t.Slug == slug, cancellationToken);
     }
 
+    /// <summary>To the microsecond, as Postgres keeps it: a time read back is the one that was written.</summary>
+    private DateTimeOffset Now()
+    {
+        var now = time.GetUtcNow();
+        return now.AddTicks(-(now.Ticks % TimeSpan.TicksPerMicrosecond));
+    }
+
     /// <summary>A new entry, or null when the slug is taken (in any state).</summary>
     public async Task<Tenant?> AddAsync(string slug, string name, CancellationToken cancellationToken, TenantState state = TenantState.Provisioning)
     {
         var id = Guid.NewGuid();
-        var now = time.GetUtcNow();
+        var now = Now();
         var tenant = new Tenant
         {
             Id = id,
@@ -161,7 +168,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     /// </summary>
     public async Task<Tenant?> SetStateAsync(Guid id, TenantState[] from, TenantState to, CancellationToken cancellationToken, DateTimeOffset? since = null)
     {
-        var now = time.GetUtcNow();
+        var now = Now();
         await using var db = Open();
         var tenants = db.Tenants.Where(t => t.Id == id && from.Contains(t.State));
         if (since is { } changedAt)

@@ -89,6 +89,9 @@ internal sealed class TenantStorage
     /// <summary>The default tenant's Postgres database, which the registry is in too; null with SQLite.</summary>
     public string? Postgres => _postgres;
 
+    /// <summary>The default tenant's ClickHouse database; null with embedded storage.</summary>
+    public string? ClickHouse => _clickHouse;
+
     public TenantStores Of(Tenant tenant) => new(
         tenant,
         Path.Combine(Root, tenant.StorageName),

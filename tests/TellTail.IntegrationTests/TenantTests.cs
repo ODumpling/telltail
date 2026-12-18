@@ -412,6 +412,24 @@ public sealed class TenantTests : IDisposable
     }
 
     [Fact]
+    public async Task A_tenant_disabled_on_another_node_while_this_one_starts_is_stopped_not_starting()
+    {
+        // Read before the server listens, then disabled before it starts any tenant.
+        await using var server = Server(("Tenants:RefreshInterval", "00:00:30"));
+        var root = await server.SuperAdminAsync();
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var supervisor = server.Services.GetRequiredService<TenantSupervisor>();
+        var tenant = (await registry.AddAsync("acme", "Acme", Ct, TenantState.Active))!;
+        await supervisor.LoadAsync(Ct);
+        Assert.Equal("starting", await StatusAsync());
+        await registry.SetStateAsync(tenant.Id, [TenantState.Active], TenantState.Disabled, Ct);
+        await supervisor.ReconcileAsync(Ct);
+        await Tenancy.EventuallyAsync(async () => await StatusAsync() == "stopped", "acme to be stopped");
+
+        async Task<string?> StatusAsync() => (await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("status").GetString();
+    }
+
+    [Fact]
     public async Task While_the_server_starts_and_stops_its_tenants_are_unavailable_not_unknown()
     {
         await using (var server = Server())

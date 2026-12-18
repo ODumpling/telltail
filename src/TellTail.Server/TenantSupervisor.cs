@@ -225,7 +225,7 @@ internal sealed partial class TenantSupervisor(
 
                 slot.Wanted = false;
                 var gone = !known.Contains(id);
-                if (slot.App is not null || slot.CancelStart is not null || slot.Status == TenantStatus.Failed || gone)
+                if (slot.App is not null || slot.CancelStart is not null || gone || (slot.Status != TenantStatus.Stopped && !slot.Busy))
                 {
                     InBackground(() => StopLeftoverAsync(id, slot, gone));
                 }

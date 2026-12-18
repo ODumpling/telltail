@@ -215,6 +215,10 @@ public sealed class TenantCommandTests : IDisposable
         // Set up otherwise, the command would look for what was moved in the wrong place.
         await RegistryAsync("UPDATE Tenants SET StorageProvider = 'ClickHouse'");
         await RefusedAsync("begun with events in ClickHouse and metadata in Sqlite");
+        var (_, incomplete) = await RunAsync(
+            Data, new(Tenancy.Settings()) { ["Storage:Provider"] = "ClickHouse" }, null, "tenants", "adopt", "acme", "--data", Other, "--events-database", "acme_events");
+        Assert.Contains("Storage:ClickHouse:ConnectionString isn't set", incomplete, StringComparison.Ordinal);
+        Assert.Equal(tenant.Id, (await registry.FindAsync("acme", Ct))!.Id);
         await RegistryAsync("UPDATE Tenants SET StorageProvider = 'Embedded'");
 
         var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other, "--name", "Acme Inc.");
@@ -224,8 +228,8 @@ public sealed class TenantCommandTests : IDisposable
         Assert.Equal("kept", Assert.Single(kept).Message);
         Assert.False(Directory.Exists(Path.Combine(stores.DataPath, "keys.before-adoption")));
         Assert.Equal((tenant.Id, "Acme Inc."), ((await registry.FindAsync("acme", Ct))!.Id, (await registry.FindAsync("acme", Ct))!.Name));
-        var details = Assert.Single(await registry.AuditAsync(null, 100, Ct), e => e.Action == "tenant.adopt").Details;
-        Assert.Equal(when == "before anything was moved" ? Other : "what an earlier run moved", details);
+        var adopted = Assert.Single(await registry.AuditAsync(null, 100, Ct), e => e.Action == "tenant.adopt");
+        Assert.Equal((when == "before anything was moved" ? Other : "what an earlier run moved", "Acme Inc."), (adopted.Details, adopted.TargetName));
 
         // It keeps its entry, without which nobody would find what was moved.
         async Task RefusedAsync(string reason, params string[] args)
@@ -261,6 +265,46 @@ public sealed class TenantCommandTests : IDisposable
         Assert.Equal(TenantState.Adopting, tenant.State);
         Assert.True(File.Exists(Path.Combine(server.Services.GetRequiredService<TenantStorage>().Of(tenant).DataPath, "telltail.db")));
         Assert.False(Directory.Exists(Other));
+    }
+
+    [Fact]
+    public async Task An_adoption_whose_last_step_was_done_but_not_answered_isnt_undone()
+    {
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            await install.CreateClient().GetAsync("/api/version", Ct);
+        }
+
+        // To the command, its last step looks refused; the tenant is active.
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        await server.ConsoleAsync();
+        await RegistryAsync("CREATE TRIGGER done AFTER INSERT ON AuditEntries BEGIN UPDATE Tenants SET State = 'Active'; END");
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(exitCode == 0 && output.Contains("Now the tenant acme", StringComparison.Ordinal), output);
+        await Tenancy.EventuallyAsync(async () => (await server.Tenant("acme").GetAsync("/api/version", Ct)).IsSuccessStatusCode, "the adopted tenant");
+        Assert.False(Directory.Exists(Other));
+    }
+
+    [Fact]
+    public async Task A_later_run_that_fails_keeps_the_entry_of_the_one_before()
+    {
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            await install.CreateClient().GetAsync("/api/version", Ct);
+        }
+
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        await server.ConsoleAsync();
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+        var begun = (await registry.AddAsync("acme", "Acme", Ct, TenantState.Adopting))!;
+        await RegistryAsync($"UPDATE Tenants SET StateChangedAt = StateChangedAt - {TenantSupervisor.CreateTimeout.Ticks}");
+        await RegistryAsync("CREATE TRIGGER refuse BEFORE INSERT ON AuditEntries BEGIN SELECT RAISE(ABORT, 'on purpose'); END");
+
+        // It finds nothing that was moved, but that may be because it looks in the wrong place (another server's settings).
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(exitCode == 1 && output.Contains("on purpose", StringComparison.Ordinal) && output.Contains("run the same command again", StringComparison.Ordinal), output);
+        Assert.True(Directory.Exists(Other));
+        Assert.Equal(begun.Id, (await registry.FindAsync("acme", Ct))!.Id);
     }
 
     [Fact]
