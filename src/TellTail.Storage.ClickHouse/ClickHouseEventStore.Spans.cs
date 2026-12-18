@@ -232,7 +232,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
     {
         if (!LimitByInOrder)
         {
-            settings["query_plan_enable_multithreading_after_window_functions"] = 0;
+            settings[AfterWindowThreadsSetting] = 0;
         }
     }
 
@@ -350,7 +350,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         var settings = new Dictionary<string, object>();
         AddSpillLimits(settings, TraceSpillBytes);
         AddFirstCopySettings(settings);
-        AddAggregationSpill(settings);
+        AddAggregationSpill(settings, TraceSpillBytes);
         AddTwoLevelAggregation(settings);
         if (heavy)
         {

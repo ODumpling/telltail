@@ -195,8 +195,10 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
     // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause), and so
     // does a ranked read's sort. On a server whose aggregations don't measure their own size, the aggregation by name (or
     // step), fed by the merge of the deduplication's spilled files, spills by its keys rather than after each block it
-    // receives (SpillAggregationsByKeys): ranking 250,000 operations with 2 KiB names at a 32 MiB limit on 25.8 wrote 51
-    // files rather than 319, and peaked at 274 rather than 405 MiB, in half the time.
+    // receives, in a ranked read (SpillAggregationsByKeys): ranking 250,000 operations with 2 KiB names at a 32 MiB limit
+    // on 25.8 (4 cores) wrote 61 files rather than 322, and peaked at 304 rather than 402 to 412 MiB, in half the time.
+    // The series and the histogram aggregate a few steps or buckets, which never reach its keys. A ranked read goes
+    // through ReadSpillingSortAsync, which a server that rejects those settings gets again without them.
     private Dictionary<string, object> PerformanceSettings(bool ranked = false)
     {
         var settings = new Dictionary<string, object>();
@@ -212,9 +214,9 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
         if (ranked)
         {
             settings["force_grouping_standard_compatibility"] = 1;
+            AddAggregationSpill(settings, ServicePerformanceSpillBytes);
         }
 
-        AddAggregationSpill(settings);
         AddTwoLevelAggregation(settings);
         return settings;
     }

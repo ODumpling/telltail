@@ -51,7 +51,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
-    public void The_spill_options_reach_the_store_and_0_turns_a_limit_off()
+    public void The_spill_options_reach_the_store()
     {
         var store = fixture.Server(out _, new Dictionary<string, string>
         {

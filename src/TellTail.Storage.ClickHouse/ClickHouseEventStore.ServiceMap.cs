@@ -192,7 +192,7 @@ public sealed partial class ClickHouseEventStore
         // Its aggregations spill by their keys on a server whose aggregations don't measure their own size
         // (SpillAggregationsByKeys): on 25.8, the same map spilling by the query's memory wrote 1,028 files and peaked at
         // 663 MiB in 6.1 s, against 76 files, 353 MiB and 2.1 s.
-        AddAggregationSpill(settings);
+        AddAggregationSpill(settings, ServiceMapSpillBytes);
         AddTwoLevelAggregation(settings);
         return await ReadSpillingSortAsync(sql, parameters, Read, settings, smallSortBlocks: true, cancellationToken, sortByBytes: ServiceMapSpillBytes > 0);
 

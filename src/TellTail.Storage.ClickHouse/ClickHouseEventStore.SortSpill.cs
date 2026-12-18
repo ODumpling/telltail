@@ -84,13 +84,43 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// How many keys an aggregation holds before it spills them, once the query is over its limit, on a server whose
     /// aggregations don't measure their own size (<see cref="SpillAggregationsByKeys"/>): <c>group_by_two_level_threshold</c>
-    /// (100,000 by default), with <c>group_by_two_level_threshold_bytes</c> at 0. Its files then hold this many keys
-    /// each, rather than a block's. Measured on ClickHouse 25.8 at a 32 MiB limit: 2,000 keys wrote 53 files from a
-    /// trace search's 120,000 traces (162 MiB), 10,000 wrote 12 (132 MiB), 20,000 wrote 6 (136 MiB); with 2 KiB root
-    /// names, 254, 207 and 230 MiB. An aggregation reading the table spills after each block it reads either way
-    /// (a block holds more keys than this).
+    /// (100,000 by default). Its files then hold this many keys each, rather than a block's. Measured on ClickHouse 25.8
+    /// at a 32 MiB limit: 2,000 keys wrote 53 files from a trace search's 120,000 traces (162 MiB), 10,000 wrote 12
+    /// (132 MiB), 20,000 wrote 6 (136 MiB); with 2 KiB root names, 254, 207 and 230 MiB. An aggregation reading the table
+    /// spills after each block it reads either way (a block holds more keys than this).
     /// </summary>
     internal const int AggregationSpillKeys = 10_000;
+
+    /// <summary>
+    /// How far, as a multiple of its limit, a query whose aggregations spill by their keys may grow before they spill
+    /// anyway (<c>group_by_two_level_threshold_bytes</c>). Before 26.9 that threshold is compared with the query's growth
+    /// since the aggregation began, not the aggregation's own size: at its default (50 MB), once a query is over its
+    /// limit and its spilled sort's merge alone holds more, an aggregation spills after every block it receives. At 0,
+    /// the key count alone decided, and an aggregation of fewer, wider keys never became two-level, so never spilled: a
+    /// few operations' or calls' quantile states over millions of requests, or a few thousand traces with long root
+    /// names (council r1, #321). At twice the limit it spills by its keys until the query has grown to twice its limit,
+    /// then after each block, as before #321. Settable so tests compare.
+    /// </summary>
+    internal long AggregationSpillGrowth { get; set; } = 2;
+
+    /// <summary>
+    /// The settings that have an aggregation spill by its keys (<see cref="AggregationSpillKeys"/>): the key count, and
+    /// the byte threshold at <see cref="AggregationSpillGrowth"/> times the query's limit, so that the key count decides
+    /// until the query has grown that far. They go together: the key count alone leaves the byte threshold at 50 MB, which
+    /// the query's growth passes, and the byte threshold alone leaves the key count at 100,000. A server that rejects
+    /// either gets the query again without both (<see cref="ReadSpillingSortAsync"/>).
+    /// </summary>
+    internal const string AggregationKeysSetting = "group_by_two_level_threshold";
+
+    /// <inheritdoc cref="AggregationKeysSetting"/>
+    internal const string AggregationBytesSetting = "group_by_two_level_threshold_bytes";
+
+    /// <summary>
+    /// The setting that runs what follows a window on its one stream (0; see <see cref="FirstCopies"/>). A server that
+    /// rejects it gets the query again without it (<see cref="ReadSpillingSortAsync"/>): the same results, the aggregation
+    /// after the window on several threads.
+    /// </summary>
+    internal const string AfterWindowThreadsSetting = "query_plan_enable_multithreading_after_window_functions";
 
     /// <summary>
     /// Whether the server keeps a LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrderSetting"/>
@@ -101,53 +131,70 @@ public sealed partial class ClickHouseEventStore
     internal bool LimitByInOrder { get; set; }
 
     /// <summary>
-    /// Whether the aggregations of the queries that spill (trace search, service performance, the service map) hold
-    /// <see cref="AggregationSpillKeys"/> keys before they spill, on a server whose aggregations don't measure their own
-    /// size (<see cref="AggregationMemoryTrackerSetting"/> unknown or off; found when the store opens). Its trace search
-    /// also runs the aggregation after the window that keeps the first copies on one thread, so it holds that many keys
-    /// once, not once per thread. Settable so tests run both on any server.
+    /// Whether the aggregations of the queries that spill (trace search, the ranked service performance lists, the
+    /// service map) hold <see cref="AggregationSpillKeys"/> keys before they spill, on a server whose aggregations don't
+    /// measure their own size (<see cref="AggregationMemoryTrackerSetting"/> unknown or off; found when the store opens),
+    /// until the query has grown to <see cref="AggregationSpillGrowth"/> times its limit. Its trace search also runs the
+    /// aggregation after the window that keeps the first copies on one thread, so it holds that many keys once, not once
+    /// per thread. Settable so tests run both on any server.
     /// </summary>
     internal bool SpillAggregationsByKeys { get; set; } = true;
 
-    // On a server whose aggregations don't measure their own size, has them spill by their keys (SpillAggregationsByKeys).
-    private void AddAggregationSpill(Dictionary<string, object> settings)
+    // On a server whose aggregations don't measure their own size, has them spill by their keys (SpillAggregationsByKeys)
+    // until the query has grown to AggregationSpillGrowth times its limit; none without a limit (0: the server's settings
+    // decide).
+    private void AddAggregationSpill(Dictionary<string, object> settings, long limit)
     {
-        if (SpillAggregationsByKeys)
+        if (SpillAggregationsByKeys && limit > 0)
         {
-            settings["group_by_two_level_threshold"] = AggregationSpillKeys;
-            settings["group_by_two_level_threshold_bytes"] = 0;
+            settings[AggregationKeysSetting] = AggregationSpillKeys;
+            var growth = AggregationSpillGrowth;
+            settings[AggregationBytesSetting] = growth > 0 && limit > long.MaxValue / growth ? long.MaxValue : limit * growth;
         }
     }
 
     /// <summary>
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
     /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), from its settings (as
-    /// this user's profile has them). A server that won't show them gets the shapes that work everywhere.
+    /// this user's profile has them). A server that won't show them, or doesn't answer within
+    /// <see cref="ServerSpillingTimeout"/>, gets the shapes that give the same results everywhere; a cancelled open is
+    /// cancelled. Called when the store opens; internal for tests.
     /// </summary>
-    private async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
+    internal async Task ReadServerSpillingAsync(CancellationToken cancellationToken)
     {
         var on = new HashSet<string>(StringComparer.Ordinal);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(ServerSpillingTimeout);
         try
         {
+            // The driver reads the body with blocking reads, which only this reaches (ClickHouseHttp).
+            ClickHouseHttp.ReadBodiesWith(deadline.Token);
             var parameters = new ClickHouseParameterCollection();
             parameters.AddParameter("limit_by", LimitByInOrderSetting);
             parameters.AddParameter("tracker", AggregationMemoryTrackerSetting);
             using var reader = await _client.ExecuteReaderAsync(
                 "SELECT name FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}) AND value IN ('1', 'true')",
-                parameters, null, cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
+                parameters, null, deadline.Token);
+            while (await reader.ReadAsync(deadline.Token))
             {
                 on.Add(reader.GetString(0));
             }
         }
-        catch (ClickHouseServerException)
+        catch (Exception e) when (e is ClickHouseServerException or HttpRequestException or IOException or OperationCanceledException)
         {
-            // Such as a server that requires a grant to read system tables: the window and key batching run everywhere.
+            // Such as a server that requires a grant to read system tables, or a stalled answer (a store opening during
+            // ingest, for a migration's dual writes, mustn't wait on it): what runs everywhere. A body read the open's own
+            // cancellation cut short fails as I/O: it ends the open all the same.
+            cancellationToken.ThrowIfCancellationRequested();
+            on.Clear();
         }
 
         LimitByInOrder = on.Contains(LimitByInOrderSetting);
         SpillAggregationsByKeys = !on.Contains(AggregationMemoryTrackerSetting);
     }
+
+    /// <summary>How long <see cref="ReadServerSpillingAsync"/> waits for the server's settings. Settable for tests.</summary>
+    internal TimeSpan ServerSpillingTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     // The server errors that reject a query's setting, when they name it: UNKNOWN_SETTING (a server before 24.12 or 24.5),
     // SETTING_CONSTRAINT_VIOLATION (a profile's const or readonly, min, max or disallowed values) and READONLY (a readonly
@@ -166,6 +213,15 @@ public sealed partial class ClickHouseEventStore
     private readonly SpillSetting _oldAnalyzer = new(OldAnalyzerSetting, OldAnalyzerName());
     private readonly SpillSetting _sharedSnapshot = new(SharedSnapshotSetting, SharedSnapshotName());
 
+    // The settings of the shapes #321 picks for the server, which a query sets among its own (AddAggregationSpill,
+    // AddFirstCopySettings, and the tests' AddTwoLevelAggregation): ReadSpillingSortAsync sends each group with the same
+    // fallback.
+    private readonly SpillSetting[] _shapeSettings =
+    [
+        new(AggregationKeysSetting, AggregationBatchesName(), AggregationBytesSetting),
+        new(AfterWindowThreadsSetting, AfterWindowThreadsName()),
+    ];
+
     /// <summary>Tests: the clock (its monotonic timestamps) that times <see cref="SpillSettingsRetryAfter"/>.</summary>
     internal TimeProvider Time { get; set; } = TimeProvider.System;
 
@@ -181,8 +237,8 @@ public sealed partial class ClickHouseEventStore
     {
         if (ForceTwoLevelAggregation)
         {
-            settings["group_by_two_level_threshold"] = 1;
-            settings["group_by_two_level_threshold_bytes"] = 1;
+            settings[AggregationKeysSetting] = 1;
+            settings[AggregationBytesSetting] = 1;
         }
     }
 
@@ -199,8 +255,11 @@ public sealed partial class ClickHouseEventStore
     /// <paramref name="oldAnalyzer"/>, the query also asks for ClickHouse's old analyzer (<see cref="OldAnalyzerSetting"/>),
     /// with the same fallback, and with <paramref name="sharedSnapshot"/> for one snapshot of each table it reads
     /// (<see cref="SharedSnapshotSetting"/>). A query whose sorts aren't to spill by bytes (<paramref name="sortByBytes"/>
-    /// false: no limit of TellTail's, so the server's own settings decide) doesn't send the ratio. Each query sent is
-    /// announced to <paramref name="sending"/> (its id and settings) first.
+    /// false: no limit of TellTail's, so the server's own settings decide) doesn't send the ratio. The settings of the
+    /// shapes #321 picks for the server that <paramref name="settings"/> holds (<see cref="AggregationKeysSetting"/> with
+    /// <see cref="AggregationBytesSetting"/>, and <see cref="AfterWindowThreadsSetting"/>) are sent with the same fallback,
+    /// the first two as one: a settings profile may forbid changing them. Each query sent is announced to
+    /// <paramref name="sending"/> (its id and settings) first.
     /// </summary>
     private async Task<T> ReadSpillingSortAsync<T>(
         string sql, ClickHouseParameterCollection parameters, Func<DbDataReader, Task<T>> read,
@@ -208,34 +267,53 @@ public sealed partial class ClickHouseEventStore
         bool oldAnalyzer = false, Action<string, IReadOnlyDictionary<string, object>>? sending = null,
         bool sortByBytes = true, bool sharedSnapshot = false)
     {
-        // The settings this query sends, each with the state it saw (see SpillSetting.ToSend).
-        var optional = new List<(SpillSetting Setting, object Value, long Seen)>(4);
+        // The settings this query sends that a server may reject, each with its values and the state it saw (see
+        // SpillSetting.ToSend); the rest are always sent.
+        var optional = new List<(SpillSetting Setting, (string Name, object Value)[] Values, long Seen)>(6);
+        var always = new Dictionary<string, object>(settings);
         if (sortByBytes && _sortRatio.ToSend(Time) is { } ratio)
         {
-            optional.Add((_sortRatio, 0, ratio));
+            optional.Add((_sortRatio, [(SortRatioSetting, 0)], ratio));
         }
 
         if (sharedSnapshot && _sharedSnapshot.ToSend(Time) is { } snapshot)
         {
-            optional.Add((_sharedSnapshot, 1, snapshot));
+            optional.Add((_sharedSnapshot, [(SharedSnapshotSetting, 1)], snapshot));
         }
 
         if (smallSortBlocks && SpilledSortBlockBytes > 0 && _sortBlocks.ToSend(Time) is { } blocks)
         {
-            optional.Add((_sortBlocks, SpilledSortBlockBytes, blocks));
+            optional.Add((_sortBlocks, [(SortBlockSetting, SpilledSortBlockBytes)], blocks));
         }
 
         if (oldAnalyzer && _oldAnalyzer.ToSend(Time) is { } analyzer)
         {
-            optional.Add((_oldAnalyzer, 0, analyzer));
+            optional.Add((_oldAnalyzer, [(OldAnalyzerSetting, 0)], analyzer));
+        }
+
+        foreach (var shape in _shapeSettings)
+        {
+            (string Name, object Value)[] values = [.. shape.Names.Where(always.ContainsKey).Select(name => (name, always[name]))];
+            foreach (var (name, _) in values)
+            {
+                always.Remove(name);
+            }
+
+            if (values.Length > 0 && shape.ToSend(Time) is { } seen)
+            {
+                optional.Add((shape, values, seen));
+            }
         }
 
         while (true)
         {
-            var sent = new Dictionary<string, object>(settings);
-            foreach (var (setting, value, _) in optional)
+            var sent = new Dictionary<string, object>(always);
+            foreach (var (_, values, _) in optional)
             {
-                sent[setting.Name] = value;
+                foreach (var (name, value) in values)
+                {
+                    sent[name] = value;
+                }
             }
 
             var settled = false;
@@ -283,7 +361,7 @@ public sealed partial class ClickHouseEventStore
 
     // Which of the settings sent a rejection names (itself, not a setting whose name starts with it, before any hint), or
     // -1 for none.
-    private static int Rejected(ClickHouseServerException e, List<(SpillSetting Setting, object Value, long Seen)> sending) =>
+    private static int Rejected(ClickHouseServerException e, List<(SpillSetting Setting, (string Name, object Value)[] Values, long Seen)> sending) =>
         sending.FindIndex(s => Rejects(e, s.Setting.Pattern));
 
     /// <summary>
@@ -314,6 +392,13 @@ public sealed partial class ClickHouseEventStore
     [GeneratedRegex($"(?<![A-Za-z0-9_]){SharedSnapshotSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex SharedSnapshotName();
 
+    // Either of the settings that have an aggregation spill by its keys.
+    [GeneratedRegex($"(?<![A-Za-z0-9_]){AggregationKeysSetting}(?:_bytes)?(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex AggregationBatchesName();
+
+    [GeneratedRegex($"(?<![A-Za-z0-9_]){AfterWindowThreadsSetting}(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex AfterWindowThreadsName();
+
     // The old analyzer's setting under either of its names (enable_analyzer from ClickHouse 24.7).
     [GeneratedRegex($"(?<![A-Za-z0-9_])(?:{OldAnalyzerSetting}|enable_analyzer)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex OldAnalyzerName();
@@ -324,15 +409,16 @@ public sealed partial class ClickHouseEventStore
     /// again (the probe) claimed that: the others leave it out until the probe settles. A monotonic timestamp: a wall
     /// clock set back would leave the setting out for as much longer.
     /// </summary>
-    private sealed class SpillSetting(string name, Regex named)
+    private sealed class SpillSetting(string name, Regex named, params string[] with)
     {
         public const long NeverRejected = long.MinValue;
 
         private long _rejectedAt = NeverRejected;
 
-        public string Name => name;
+        // Its name, and those of the settings sent and left out with it.
+        public string[] Names { get; } = [name, .. with];
 
-        // Matches the setting's name in an error message.
+        // Matches its name (or one of them) in an error message.
         public Regex Pattern => named;
 
         // Whether a query sends it: null to leave it out, else the state it saw, NeverRejected or, for the one query that

@@ -823,7 +823,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         // sort's limit is divided across the query's streams (one per thread), so at 64 KiB each stream still has a limit
         // (1 byte would be 0, which is off), and every search's candidate spans (9,600 rows without a filter, 4,200 for the
         // failed traces and 3,200 in the range, of a dozen columns: some 300 KiB at least) pass it in every stream that
-        // has them.
+        // has them. The aggregation is made two-level from its first key (ForceTwoLevelAggregation), which overrides its
+        // key batches; the store's own aggregation settings run in the reruns without it below.
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             const long sortSpillBytes = 64 * 1024;
@@ -840,7 +841,7 @@ public abstract partial class StorageConformanceTests<TBackend>
                     {
                         Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
                     }
-                });
+                }, aggregations: false);
             }
             finally
             {
@@ -857,6 +858,39 @@ public abstract partial class StorageConformanceTests<TBackend>
             Assert.All(spills, spill => Assert.True(
                 spill.SortParts > 0 && spill.AggregationParts > 0 && spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString()));
             ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace search, sort spilling", string.Join("; ", spills));
+
+            // And with the store's own aggregation settings: key batches until the query has grown to twice its limit
+            // (128 KiB here, which these searches pass), then by the server's defaults. On a server whose aggregations
+            // don't measure their own size (before 26.9), the batches' byte threshold has the aggregation spill, few as
+            // its keys are: at 0 (council r1), it never became two-level below 10,000 keys, so never spilled.
+            var byKeys = clickHouse.SpillAggregationsByKeys;
+            clickHouse.TraceSpillBytes = sortSpillBytes;
+            try
+            {
+                foreach (var batches in (bool[])[true, false])
+                {
+                    clickHouse.SpillAggregationsByKeys = batches;
+                    var since = await ClickHouseQueryLog.NowAsync(data, Ct);
+                    for (var s = 0; s < searches.Length; s++)
+                    {
+                        Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
+                    }
+
+                    var run = await ClickHouseQueryLog.SpillsAsync(data, since, sortSpillBytes, expected: searches.Length, Ct);
+                    ClickHouseQueryLog.Note(
+                        $"{ClickHouseQueryLog.Backend(data)} trace search, sort spilling, aggregations {(batches ? "in key batches" : "by the server's defaults")}",
+                        string.Join("; ", run));
+                    if (batches && byKeys)
+                    {
+                        Assert.All(run, spill => Assert.True(spill.AggregationParts > 0, spill.ToString()));
+                    }
+                }
+            }
+            finally
+            {
+                clickHouse.TraceSpillBytes = spillBytes;
+                clickHouse.SpillAggregationsByKeys = byKeys;
+            }
         }
     }
 
@@ -915,15 +949,16 @@ public abstract partial class StorageConformanceTests<TBackend>
     /// <summary>
     /// Runs <paramref name="check"/>, then on ClickHouse again with the store's first copies taken the other way (#321):
     /// LIMIT 1 BY where the server's LIMIT BY doesn't stream over sorted input (before 26.8), or the window where it does,
-    /// and its aggregations spilling the other way. Both give the same on every release, whichever the server picks.
+    /// and with <paramref name="aggregations"/> its aggregations spilling the other way (key batches or not). Both give the
+    /// same on every release, whichever the server picks.
     /// </summary>
-    private static async Task InBothFirstCopyShapesAsync(Dataset data, Func<Task> check)
+    private static async Task InBothFirstCopyShapesAsync(Dataset data, Func<Task> check, bool aggregations = true)
     {
         await check();
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var (limitByInOrder, byKeys) = (clickHouse.LimitByInOrder, clickHouse.SpillAggregationsByKeys);
-            (clickHouse.LimitByInOrder, clickHouse.SpillAggregationsByKeys) = (!limitByInOrder, !byKeys);
+            (clickHouse.LimitByInOrder, clickHouse.SpillAggregationsByKeys) = (!limitByInOrder, aggregations ? !byKeys : byKeys);
             try
             {
                 await check();
