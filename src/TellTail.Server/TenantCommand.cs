@@ -185,7 +185,7 @@ public static class TenantCommand
         }
 
         var folder = command.Data is null ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(command.Data));
-        if (folder is not null && (moved ? RefuseAnother(folder) : Refuse(folder, storage)) is { } refused)
+        if (folder is not null && (moved ? RefuseAnother(folder) : await RefuseAsync(folder, storage, cancellationToken)) is { } refused)
         {
             await error.WriteLineAsync(refused);
             return false;
@@ -425,7 +425,7 @@ public static class TenantCommand
     }
 
     /// <summary>Why the folder can't be moved in, or null.</summary>
-    private static string? Refuse(string folder, TenantStorage storage)
+    private static async Task<string?> RefuseAsync(string folder, TenantStorage storage, CancellationToken cancellationToken)
     {
         var own = Path.TrimEndingDirectorySeparator(Path.GetFullPath(storage.DataPath));
         var incoming = Path.Combine(own, IncomingFolderName);
@@ -439,9 +439,16 @@ public static class TenantCommand
             return $"{folder} is this server's own data folder, or one around or in it. The install to adopt must be another one (put it in {incoming}, if you like).";
         }
 
-        if (TenantStorage.OwnerOfFolder(folder) is not null || Directory.Exists(Path.Combine(folder, TenantStorage.FolderName)))
+        if (TenantStorage.OwnerOfFolder(folder) is not null)
         {
-            return $"{folder} is a tenant's folder, or has tenants of its own.";
+            return $"{folder} is a tenant's folder.";
+        }
+
+        // Only a registry, with no tenant in it, is what is left of trying tenants out, or just of adding a super-admin.
+        var tenants = Path.Combine(folder, TenantStorage.FolderName);
+        if (Directory.Exists(tenants) && (Directory.EnumerateDirectories(tenants).Any() || await TenantRegistry.CountInAsync(tenants, cancellationToken) > 0))
+        {
+            return $"The install in {folder} has tenants of its own.";
         }
 
         if (storage.Postgres is null && !File.Exists(Path.Combine(folder, SqliteMetadataDbContext.FileName)))

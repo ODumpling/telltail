@@ -1,7 +1,7 @@
 using System.Buffers.Text;
-using System.Data.Common;
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -57,7 +57,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(storage.Root);
-        if (storage.Postgres is not null && await LeftBehindAsync(cancellationToken) is > 0 and var left)
+        if (storage.Postgres is not null && await CountInAsync(storage.Root, cancellationToken) is > 0 and var left)
         {
             // Its own registry, in Postgres, would be empty: every tenant and super-admin gone, with nothing to say why.
             throw new TenantStorageException(
@@ -72,16 +72,23 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         _ = Task.Run(() => StandIn.Value, CancellationToken.None);
     }
 
-    /// <summary>How many tenants the SQLite registry has, if there is one.</summary>
-    private async Task<int> LeftBehindAsync(CancellationToken cancellationToken)
+    /// <summary>How many tenants the SQLite registry in <paramref name="folder"/> has, if there is one. Leaves the file closed, so the folder can be moved.</summary>
+    internal static async Task<int> CountInAsync(string folder, CancellationToken cancellationToken)
     {
-        if (!File.Exists(Path.Combine(storage.Root, SqliteTenantRegistryDbContext.FileName)))
+        if (!File.Exists(Path.Combine(folder, SqliteTenantRegistryDbContext.FileName)))
         {
             return 0;
         }
 
-        await using var db = new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(storage.Root));
-        return await db.Database.GetAppliedMigrationsAsync(cancellationToken) is var applied && applied.Any() ? await db.Tenants.CountAsync(cancellationToken) : 0;
+        await using var db = new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(folder));
+        try
+        {
+            return (await db.Database.GetAppliedMigrationsAsync(cancellationToken)).Any() ? await db.Tenants.CountAsync(cancellationToken) : 0;
+        }
+        finally
+        {
+            SqliteConnection.ClearPool((SqliteConnection)db.Database.GetDbConnection());
+        }
     }
 
     private static async Task<NpgsqlConnection> TakeTurnAsync(TenantRegistryDbContext db, string postgres, CancellationToken cancellationToken)
@@ -237,18 +244,18 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     /// <summary>Sets a super-admin's password, ends their sessions and deletes their tokens, and lifts a lockout; null when there is none with this id.</summary>
     public async Task<SuperAdmin?> SetPasswordAsync(int id, string password, CancellationToken cancellationToken)
     {
+        var hash = Hasher.HashPassword(null!, password);
         await using var db = Open();
-        if (await db.SuperAdmins.SingleOrDefaultAsync(a => a.Id == id, cancellationToken) is not { } admin)
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await db.SuperAdmins.Where(a => a.Id == id).ExecuteUpdateAsync(
+            s => s.SetProperty(a => a.PasswordHash, hash).SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null),
+            cancellationToken) != 1)
         {
             return null;
         }
 
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        admin.PasswordHash = Hasher.HashPassword(admin, password);
-        admin.FailedSignIns = 0;
-        admin.LockedUntil = null;
-        await db.SaveChangesAsync(cancellationToken);
         await db.Tokens.Where(t => t.SuperAdminId == id).ExecuteDeleteAsync(cancellationToken);
+        var admin = await db.SuperAdmins.AsNoTracking().SingleAsync(a => a.Id == id, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return admin;
     }
@@ -257,25 +264,33 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     public async Task<(SuperAdmin? Removed, bool Last)> RemoveSuperAdminAsync(int id, CancellationToken cancellationToken)
     {
         await using var db = Open();
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+
+        // All their rows are held first, in one order, so two removals at once can't both find the other still there, and
+        // a session or token being made (IssueAsync) is waited for, not failed on. SQLite has one writer anyway.
+        foreach (var each in await db.SuperAdmins.Select(a => a.Id).OrderBy(a => a).ToListAsync(cancellationToken))
+        {
+            await HoldAsync(db, each, cancellationToken);
+        }
+
         if (await db.SuperAdmins.AsNoTracking().SingleOrDefaultAsync(a => a.Id == id, cancellationToken) is not { } admin)
         {
             return (null, false);
         }
 
-        // One statement, so two removals at once can't both find the other still there (Postgres: they lock each other's row
-        // and read again; SQLite has one writer).
-        await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
-        try
-        {
-            var removed = await db.SuperAdmins.Where(a => a.Id == id && db.SuperAdmins.Any(other => other.Id != id)).ExecuteDeleteAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            return removed == 1 ? (admin, false) : (null, true);
-        }
-        catch (DbException ex) when (ex.SqlState == PostgresErrorCodes.SerializationFailure)
+        if (!await db.SuperAdmins.AnyAsync(other => other.Id != id, cancellationToken))
         {
             return (null, true);
         }
+
+        await db.SuperAdmins.Where(a => a.Id == id).ExecuteDeleteAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return (admin, false);
     }
+
+    /// <summary>Locks a super-admin's row until the transaction ends (an update that changes nothing); false when there is none.</summary>
+    private static async Task<bool> HoldAsync(TenantRegistryDbContext db, int id, CancellationToken cancellationToken) =>
+        await db.SuperAdmins.Where(a => a.Id == id).ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns), cancellationToken) == 1;
 
     /// <summary>Checks a password; wrong ones in a row lock the account for a while. An unknown name takes as long to answer as a wrong password.</summary>
     public async Task<(SuperAdminSignIn Result, SuperAdmin? Admin)> CheckPasswordAsync(string name, string password, CancellationToken cancellationToken)
@@ -315,8 +330,7 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     private static async Task<bool> IssueAsync(TenantRegistryDbContext db, SuperAdminToken token, Func<Task<bool>> allowed, CancellationToken cancellationToken)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await db.SuperAdmins.Where(a => a.Id == token.SuperAdminId)
-            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns), cancellationToken) != 1 || !await allowed())
+        if (!await HoldAsync(db, token.SuperAdminId, cancellationToken) || !await allowed())
         {
             return false;
         }

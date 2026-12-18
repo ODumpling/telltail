@@ -258,8 +258,8 @@ telltail tenants delete acme                                     # disabled ones
 
 The first Admin's password comes from `--password-file` (`-` for standard input), else `TELLTAIL_ADMIN_PASSWORD`, else a
 prompt. `list` takes `--output json`, and `get <name>` prints one tenant. `enable` exits 1 when the tenant couldn't start.
-Adding super-admins and Admins to existing tenants takes a person in the console, or the server's own
-[command](/operations/tenants#turn-it-on).
+Adding a super-admin takes a person in the console, or the server's own [command](/operations/tenants#turn-it-on); adding
+an Admin to an existing tenant, a person in the console.
 
 In a tenant, everything else here works as on any server: sign in to its own address.
 

@@ -18,6 +18,8 @@ namespace TellTail.IntegrationTests;
 /// <summary>Tenants in scaled mode: two nodes on one Postgres, ClickHouse and Redis, and installs there that become tenants.</summary>
 public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<ClusterFixture>
 {
+    private const string Schema = PostgresTenantRegistryDbContext.Schema;
+
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -374,6 +376,66 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         finally
         {
             Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task What_a_super_admin_has_under_way_neither_outlives_their_password_nor_keeps_them_from_being_removed()
+    {
+        const string password = "a long pass phrase";
+        var settings = Settings();
+        await using var node = Node(settings);
+        await node.ConsoleAsync();
+        var registry = node.Services.GetRequiredService<TenantRegistry>();
+        var eve = (await registry.AddSuperAdminAsync("eve", password, Ct))!;
+        var signedIn = (await registry.CheckPasswordAsync("eve", password, Ct)).Admin!;
+        var session = (await registry.FindTokenAsync((await registry.CreateSessionAsync(signedIn, Ct))!, SuperAdminTokenKind.Session, Ct))!;
+
+        // Another node is in the middle of changing the password: a session and a token wait for that, and then aren't made.
+        var (made, token) = await DuringAsync(
+            $"""UPDATE {Schema}."SuperAdmins" SET "PasswordHash" = 'another'; DELETE FROM {Schema}."Tokens" """, 2,
+            () => Both(registry.CreateSessionAsync(signedIn, Ct), registry.CreateTokenAsync(eve.Id, session.Id, "late", TimeSpan.FromDays(1), Ct)));
+        Assert.Equal((null, null), (made, token));
+
+        // Another node is in the middle of making a token (or a session): a removal waits for it, and isn't refused.
+        var root = (await registry.AddSuperAdminAsync("root", password, Ct))!;
+        var (removed, last) = await DuringAsync(
+            $"""UPDATE {Schema}."SuperAdmins" SET "FailedSignIns" = "FailedSignIns" WHERE "Id" = {eve.Id}""", 1, () => registry.RemoveSuperAdminAsync(eve.Id, Ct));
+        Assert.Equal(("eve", false), (removed?.UserName, last));
+        Assert.Null(await registry.SetPasswordAsync(eve.Id, password, Ct));
+
+        // Of two who remove each other, one stays.
+        for (var i = 0; i < 10; i++)
+        {
+            var other = (await registry.AddSuperAdminAsync($"other {i}", password, Ct))!;
+            var (first, second) = await Both(registry.RemoveSuperAdminAsync(root.Id, Ct), registry.RemoveSuperAdminAsync(other.Id, Ct));
+            Assert.True(first.Last != second.Last, $"{first} {second}");
+            root = Assert.Single(await registry.ListSuperAdminsAsync(Ct));
+        }
+
+        static async Task<(T1, T2)> Both<T1, T2>(Task<T1> one, Task<T2> two) => (await one, await two);
+
+        // Does it while a transaction of someone else's has done the SQL, which it ends once that many statements wait for it.
+        async Task<T> DuringAsync<T>(string sql, int waiting, Func<Task<T>> action)
+        {
+            await using var connection = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+            await connection.OpenAsync(Ct);
+            await using var transaction = await connection.BeginTransactionAsync(Ct);
+            await using var command = new NpgsqlCommand(sql, connection, transaction);
+            await command.ExecuteNonQueryAsync(Ct);
+            var result = action();
+            await Tenancy.EventuallyAsync(async () => result.IsCompleted || await WaitingAsync() >= waiting, "the others to wait");
+            await transaction.CommitAsync(Ct);
+            return await result;
+        }
+
+        async Task<long> WaitingAsync()
+        {
+            await using var connection = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+            await connection.OpenAsync(Ct);
+            await using var command = new NpgsqlCommand(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE%SuperAdmins%'", connection);
+            return (long)(await command.ExecuteScalarAsync(Ct))!;
         }
     }
 

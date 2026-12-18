@@ -92,7 +92,9 @@ public sealed class TenantCommandTests : IDisposable
     [Fact]
     public async Task An_install_of_its_own_becomes_a_tenant_with_all_it_has()
     {
+        // Someone began to set up tenants there, and made none.
         string key;
+        Assert.Equal(0, (await RunAsync(Other, Tenancy.Settings(), "a long pass phrase", "tenants", "super-admin", "add", "ann")).ExitCode);
         await using (var install = TellTailFactory.WithDataPath(Other, requireApiKey: true))
         {
             var admin = install.CreateAuthenticatedClient();
@@ -412,9 +414,9 @@ public sealed class TenantCommandTests : IDisposable
         await Refused("moved to ClickHouse", "acme", "--data", Other);
         Directory.Delete(Path.Combine(Other, "migration"), recursive: true);
 
-        Directory.CreateDirectory(Path.Combine(Other, "tenants"));
+        Directory.CreateDirectory(Path.Combine(Other, "tenants", "initech-12345678"));
         await Refused("tenants of its own", "acme", "--data", Other);
-        Directory.Delete(Path.Combine(Other, "tenants"));
+        Directory.Delete(Path.Combine(Other, "tenants"), recursive: true);
 
         // Its metadata open in something else, though its event store isn't (a server with events in ClickHouse).
         await using (var metadata = new SqliteConnection($"Data Source={Path.Combine(Other, "telltail.db")};Pooling=False"))
