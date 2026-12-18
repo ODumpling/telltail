@@ -224,6 +224,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                 j.ToTable("AlertRuleChannels");
                 j.HasKey(x => new { x.ChannelId, x.RuleId });
                 j.Property(x => x.NotificationError).HasMaxLength(AlertRule.MaxErrorLength);
+                j.Property(x => x.NotificationErrorScopeKey).HasMaxLength(AccessScope.KeyLength);
                 j.Property(x => x.ChangedByUserId).HasMaxLength(450);
                 j.Property(x => x.ChangedUnderPolicies).HasConversion(
                     v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),

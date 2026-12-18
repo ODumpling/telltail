@@ -46,6 +46,13 @@ namespace TellTail.Data.Migrations.Postgres
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
+                name: "NotificationErrorScopeKey",
+                table: "AlertRuleChannels",
+                type: "character varying(32)",
+                maxLength: 32,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
                 name: "ScopeKey",
                 table: "AlertHistory",
                 type: "character varying(32)",
@@ -112,6 +119,10 @@ namespace TellTail.Data.Migrations.Postgres
 
             migrationBuilder.DropColumn(
                 name: "ChangedUnderPolicies",
+                table: "AlertRuleChannels");
+
+            migrationBuilder.DropColumn(
+                name: "NotificationErrorScopeKey",
                 table: "AlertRuleChannels");
 
             migrationBuilder.DropColumn(

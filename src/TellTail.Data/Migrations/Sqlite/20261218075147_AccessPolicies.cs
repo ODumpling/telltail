@@ -45,6 +45,13 @@ namespace TellTail.Data.Migrations.Sqlite
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
+                name: "NotificationErrorScopeKey",
+                table: "AlertRuleChannels",
+                type: "TEXT",
+                maxLength: 32,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
                 name: "ScopeKey",
                 table: "AlertHistory",
                 type: "TEXT",
@@ -111,6 +118,10 @@ namespace TellTail.Data.Migrations.Sqlite
 
             migrationBuilder.DropColumn(
                 name: "ChangedUnderPolicies",
+                table: "AlertRuleChannels");
+
+            migrationBuilder.DropColumn(
+                name: "NotificationErrorScopeKey",
                 table: "AlertRuleChannels");
 
             migrationBuilder.DropColumn(

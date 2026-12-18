@@ -1029,7 +1029,8 @@ public sealed partial class AccessControlTests : IAsyncDisposable
 
     /// <summary>
     /// Like <see cref="AuditTests"/> for audit entries: every endpoint a non-Admin can call says how it reads stored
-    /// telemetry (<see cref="DataAccess"/>), and one that takes a read service isn't declared as reading none.
+    /// telemetry (<see cref="DataAccess"/>), and one that takes a read service, or a service of ours that takes one, isn't
+    /// declared as reading none.
     /// </summary>
     [Fact]
     public void Every_endpoint_a_non_admin_can_call_declares_how_it_reads_telemetry()
@@ -1041,16 +1042,21 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Empty(undeclared);
 
         // The read services, and what reads around a scope (allowed only where named).
-        Type[] scopedReads = [typeof(IEventQuery), typeof(ITraceQuery), typeof(IMetricQuery), typeof(IProfileQuery), typeof(IServicePerformanceQuery), typeof(IErrorGroupQuery), typeof(PinService), typeof(PropertyCatalogCache), typeof(AlertReads), typeof(AnomalyBaselines), typeof(ErrorGroupAlerts)];
+        Type[] scopedReads = [typeof(IEventQuery), typeof(ITraceQuery), typeof(IMetricQuery), typeof(IProfileQuery), typeof(IServicePerformanceQuery), typeof(IErrorGroupQuery)];
         Type[] unscopedReads = [typeof(StoreReads), typeof(DuckDbEventStore), typeof(TellTail.Storage.ClickHouse.ClickHouseEventStore), typeof(IEventStore)];
         // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are filtered.
         string[] readsAroundScope = ["PinEvent", "GetStorage"];
         var misdeclared = endpoints
             .Where(e => NonAdminCanCall(e) && e.Metadata.GetMetadata<MethodInfo>() is { } handler && handler.GetParameters().Any(p =>
-                (scopedReads.Contains(p.ParameterType) && e.Metadata.GetMetadata<DataAccessMetadata>()?.Access == DataAccess.None)
+                (Reads(p.ParameterType, []) && e.Metadata.GetMetadata<DataAccessMetadata>()?.Access == DataAccess.None)
                 || (unscopedReads.Contains(p.ParameterType) && !readsAroundScope.Contains(Name(e)))))
             .Select(Name).Distinct().Order(StringComparer.Ordinal).ToList();
         Assert.Empty(misdeclared);
+
+        bool Reads(Type type, HashSet<Type> seen) =>
+            scopedReads.Contains(type) || unscopedReads.Contains(type)
+            || (type.Assembly.GetName().Name!.StartsWith("TellTail.", StringComparison.Ordinal) && seen.Add(type)
+                && type.GetConstructors().Any(c => c.GetParameters().Any(p => Reads(p.ParameterType, seen))));
 
         static bool NonAdminCanCall(RouteEndpoint e)
         {

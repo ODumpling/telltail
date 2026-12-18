@@ -26,6 +26,12 @@ public sealed class AlertRuleChannel : IChannelDelivery
     public string? NotificationError { get; set; }
 
     /// <summary>
+    /// The scope (<see cref="AlertRule.RunScopeKey"/>) that what the failed notification told was read through, as the
+    /// receiver's answer may repeat it: the error is shown only to who sees that scope's results. Null: everything.
+    /// </summary>
+    public string? NotificationErrorScopeKey { get; set; }
+
+    /// <summary>
     /// Bumped when the channel's receiver changes, and random for a new link (so a link removed and added back doesn't
     /// reuse it): a delivery that started before stops retrying, and its outcome is not saved over the change
     /// (concurrency token).

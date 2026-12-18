@@ -121,10 +121,12 @@ public static class AlertScopes
             (rule.LastEvaluatedAt, rule.LastValue, rule.LastExpected, rule.BandlessSince) = (null, null, null, null);
             rule.GroupsCapped = false;
             rule.LastError = rule.LastError is null ? null : OtherScopeError;
-            foreach (var link in rule.ChannelStates)
-            {
-                link.NotificationError = null;
-            }
+        }
+
+        // A delivery error stays until the channel's next notification, so it can outlast the scope of what was sent.
+        foreach (var link in rule.ChannelStates.Where(l => l.NotificationErrorScopeKey != key))
+        {
+            link.NotificationError = null;
         }
 
         if (rule.RunScopeSince is { } since)

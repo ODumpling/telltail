@@ -51,8 +51,12 @@ public sealed class AccessControlClickHouseTests(ClickHouseBackend fixture) : IC
         Assert.Equal("order placed", Assert.Single(seen).Message);
         Assert.False(seen[0].Attributes.ContainsKey("Email"));
 
-        // Search, exports, autocomplete, patterns and queries.
-        foreach (var read in new[] { $"/api/events?{Range}", $"/api/events/export?format=csv&{Range}", $"/api/events/export?format=json&{Range}", "/api/properties", $"/api/events/patterns?{Range}" })
+        // Search (by time and by relevance), exports, autocomplete, patterns, rate changes and queries.
+        var rateChange = await editor.GetFromJsonAsync<JsonElement>("/api/events/rate-change?from=2026-12-03T10:00:00Z&to=2026-12-03T10:00:30Z", Ct);
+        Assert.Equal((1, 0), (rateChange.GetProperty("events").GetInt64(), rateChange.GetProperty("baselineEvents").GetInt64()));
+        Assert.DoesNotContain("\"b\"", rateChange.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("Email", rateChange.GetRawText(), StringComparison.Ordinal);
+        foreach (var read in new[] { $"/api/events?{Range}", $"/api/events?{Range}&order=relevance&filter={Uri.EscapeDataString("'order'")}", $"/api/events/export?format=csv&{Range}", $"/api/events/export?format=json&{Range}", "/api/properties", $"/api/events/patterns?{Range}" })
         {
             var body = await editor.GetStringAsync(read, Ct);
             Assert.Contains(read == "/api/properties" ? "Tenant" : "order", body, StringComparison.Ordinal);

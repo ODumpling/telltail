@@ -251,6 +251,38 @@ public sealed partial class AccessControlTests
         Assert.Equal([2d, 1d], receiver.Deliveries.Select(d => d.Json.GetProperty("value").GetDouble()));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_delivery_error_of_what_was_read_more_widely_stays_with_those_who_read_it(bool delivered)
+    {
+        // Not delivered: the firing's own error. Delivered: the one of its resolve, sent as the rule's access changes.
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await SeedAsync();
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var ed = await SignInAsync("ed");
+        var hook = await AlertTests.CreateChannel(_admin, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateAlertAsync(ed, new Rule("Only b", "Tenant = 'b'", hook));
+        receiver.OnDelivery = _ => Task.FromResult<HttpStatusCode?>(delivered && receiver.Deliveries.Count == 1 ? HttpStatusCode.OK : HttpStatusCode.BadRequest);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(30), Ct);
+
+        await PolicyAsync(TenantA(users: [edId], roles: []));
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.Equal(JsonValueKind.Null, (await AlertStateAsync(ed, id)).GetProperty("notificationError").ValueKind);
+            await Runner.EvaluateAsync(id, T0.AddSeconds(40 + i), Ct);
+        }
+
+        Assert.Equal(JsonValueKind.Null, (await AlertStateAsync(ed, id)).GetProperty("notificationError").ValueKind);
+        Assert.Empty(await HistoryAsync(ed, id));
+        Assert.Equal("Hook: HTTP 400: nope 400", (await AlertStateAsync(_admin, id)).GetProperty("notificationError").GetString());
+
+        // One of what ed reads is theirs to see.
+        (await ed.PutAsJsonAsync($"/api/alerts/{id}", new Rule("Only a", "Tenant = 'a'", hook), Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, T0.AddSeconds(50), Ct);
+        Assert.Equal("Hook: HTTP 400: nope 400", (await AlertStateAsync(ed, id)).GetProperty("notificationError").GetString());
+    }
+
     [Fact]
     public async Task With_sign_in_turned_off_rules_read_everything_as_everyone_does()
     {

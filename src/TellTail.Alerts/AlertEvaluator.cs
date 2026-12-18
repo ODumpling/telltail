@@ -309,7 +309,7 @@ public sealed partial class AlertEvaluator(
             }
             else if (!result.Stopped)
             {
-                link.NotificationError = Truncate(result.Error);
+                (link.NotificationError, link.NotificationErrorScopeKey) = (Truncate(result.Error), rule.RunScopeKey);
             }
         }
 
@@ -527,7 +527,7 @@ public sealed partial class AlertEvaluator(
             // It was grouped: its groups resolve (they are no longer evaluated), and the rule's state starts afresh.
             foreach (var group in rule.Groups.OrderBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal).ToList())
             {
-                var (sent, cutShort) = await StepGroupAsync(rule, group, null, met: false, now, evaluation, entries, cancellationToken);
+                var (sent, cutShort) = await StepGroupAsync(rule, group, group.ScopeKey, null, met: false, now, evaluation, entries, cancellationToken);
                 delivered |= sent;
                 if (cutShort)
                 {
@@ -627,7 +627,7 @@ public sealed partial class AlertEvaluator(
                 }
 
                 var at = entries.Count;
-                var (sent, cutShort) = await StepGroupAsync(rule, group, sameKeys && sameScope ? missingValue : null, met, now, evaluation, entries, cancellationToken);
+                var (sent, cutShort) = await StepGroupAsync(rule, group, group.ScopeKey, sameKeys && sameScope ? missingValue : null, met, now, evaluation, entries, cancellationToken);
                 Explain(entries, at, group.Id, reason);
                 delivered |= sent;
                 if (cutShort)
@@ -735,7 +735,7 @@ public sealed partial class AlertEvaluator(
 
             group.ScopeKey = rule.RunScopeKey;
             var at = entries.Count;
-            var (sent, cutShort) = await StepGroupAsync(rule, group, value, met, now, evaluation, entries, cancellationToken);
+            var (sent, cutShort) = await StepGroupAsync(rule, group, newScope ? previous : rule.RunScopeKey, value, met, now, evaluation, entries, cancellationToken);
             Explain(entries, at, group.Id, reason);
             if (newScope)
             {
@@ -943,12 +943,13 @@ public sealed partial class AlertEvaluator(
     /// <summary>
     /// <see cref="StepAsync"/> for one group. A resolve cut short by a stop puts the group back as it was (so the next
     /// evaluation sends the resolve again) and says so, rather than dropping the other groups' deliveries.
+    /// <paramref name="firedScopeKey"/>: the scope the group's state was read through until now.
     /// </summary>
     private async Task<(bool Delivered, bool CutShort)> StepGroupAsync(
-        AlertRule rule, AlertGroupState group, double? value, bool met, DateTimeOffset now, Evaluation evaluation, List<AlertHistoryEntry> entries,
-        CancellationToken cancellationToken)
+        AlertRule rule, AlertGroupState group, string? firedScopeKey, double? value, bool met, DateTimeOffset now, Evaluation evaluation,
+        List<AlertHistoryEntry> entries, CancellationToken cancellationToken)
     {
-        var series = Series.Of(rule, group, evaluation);
+        var series = Series.Of(rule, group, firedScopeKey, evaluation);
         var (status, since, notified, notifiedAt) = (group.Status, group.FiringSince, group.FiringNotified, group.LastNotifiedAt);
         var channels = group.Channels.Select(c => c with { }).ToList();
         try
@@ -1223,7 +1224,11 @@ public sealed partial class AlertEvaluator(
                 // A stopped delivery says nothing about the channel: it keeps its state and is tried again later. One that
                 // failed isn't tried again for the rest of this evaluation (a resolve once more, then not either); one
                 // that rejected this notification (a 400, 413 or 422 for this group's payload) is.
-                link?.NotificationError = Truncate(result.Error);
+                if (link is not null)
+                {
+                    (link.NotificationError, link.NotificationErrorScopeKey) = (Truncate(result.Error), resolve ? series.FiredScopeKey : rule.RunScopeKey);
+                }
+
                 evaluation.Erred.Add(channel.Id);
                 if (!result.Rejected && !evaluation.Failed.Add(channel.Id))
                 {
@@ -1319,13 +1324,16 @@ public sealed partial class AlertEvaluator(
     /// <summary>
     /// What one series is: the rule itself (its links hold the per-channel delivery) or one of its groups (per-channel
     /// delivery kept with the group, matched to the rule's links by revision, so a channel added again or pointed
-    /// somewhere new starts afresh for every group).
+    /// somewhere new starts afresh for every group). <paramref name="FiredScopeKey"/>: the scope its state was read through
+    /// before this evaluation (<see cref="AlertScopes"/>), so what a resolve now tells of.
     /// </summary>
-    private sealed record Series(IAlertSeriesState State, IReadOnlyList<IChannelDelivery> Deliveries, AlertGroupState? Group, Evaluation Evaluation)
+    private sealed record Series(
+        IAlertSeriesState State, IReadOnlyList<IChannelDelivery> Deliveries, AlertGroupState? Group, Evaluation Evaluation, string? FiredScopeKey)
     {
-        public static Series Of(AlertRule rule, Evaluation evaluation) => new(rule, rule.ChannelStates, null, evaluation);
+        public static Series Of(AlertRule rule, Evaluation evaluation) =>
+            new(rule, rule.ChannelStates, null, evaluation, evaluation.ScopeChanged ? evaluation.PreviousScopeKey : rule.RunScopeKey);
 
-        public static Series Of(AlertRule rule, AlertGroupState group, Evaluation evaluation)
+        public static Series Of(AlertRule rule, AlertGroupState group, string? firedScopeKey, Evaluation evaluation)
         {
             group.Channels =
             [
@@ -1333,7 +1341,7 @@ public sealed partial class AlertEvaluator(
                     group.Channels.FirstOrDefault(c => c.ChannelId == l.ChannelId && c.Revision == l.Revision)
                     ?? new AlertGroupChannel { ChannelId = l.ChannelId, Revision = l.Revision }),
             ];
-            return new(group, group.Channels, group, evaluation);
+            return new(group, group.Channels, group, evaluation, firedScopeKey);
         }
     }
 
