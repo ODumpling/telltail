@@ -147,13 +147,28 @@ The registry (tenants, super-admins, the console's audit log) isn't in any of th
 
 ## Bring in a separate install
 
-The server's command `tenants adopt` (run as [above](#turn-it-on)) makes another TellTail install a tenant of this one, with its users, keys, dashboards, alerts and events. It **moves** the data, so take a copy first, and stop the other server.
+The server's command `tenants adopt` makes another TellTail install a tenant of this one, with its users, keys, dashboards, alerts and events. It **moves** the data, so take a copy first, and stop the other server.
+
+Both embedded: the server moves the other install's data folder, so it must be on the same disk (in a container, in the same volume), in a folder the server's user can write to, and belong to that user. `<data>/adopt/` is a good place to put it first:
 
 ```sh
-# Both embedded: its data folder is moved into this one's (same disk).
-TellTail.Server tenants adopt acme --data /var/lib/other-telltail --name "Acme Inc."
+# Linux service
+sudo install -d -o telltail -g telltail /var/lib/telltail/adopt
+sudo mv /var/lib/other-telltail /var/lib/telltail/adopt/acme
+sudo chown -R telltail:telltail /var/lib/telltail/adopt/acme
+sudo -u telltail env Storage__DataPath=/var/lib/telltail \
+  /opt/telltail/TellTail.Server tenants adopt acme --data /var/lib/telltail/adopt/acme --name "Acme Inc."
 
-# Both on the same ClickHouse and PostgreSQL: its databases are renamed.
+# Docker, with a copy of the other install's data folder
+docker exec <container> mkdir -p /data/adopt
+docker cp ./other-telltail <container>:/data/adopt/acme
+docker exec -u root <container> chown -R app:app /data/adopt/acme
+docker exec <container> dotnet TellTail.Server.dll tenants adopt acme --data /data/adopt/acme --name "Acme Inc."
+```
+
+Both on the same ClickHouse and PostgreSQL: its databases are renamed. Run it as [above](#turn-it-on), with the server's settings:
+
+```sh
 TellTail.Server tenants adopt acme --metadata-database acme_meta --events-database acme_events
 ```
 

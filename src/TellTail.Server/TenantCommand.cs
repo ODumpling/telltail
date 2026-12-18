@@ -20,6 +20,9 @@ public static class TenantCommand
 {
     public const string PasswordVariable = "TELLTAIL_PASSWORD";
 
+    /// <summary>Where in the data folder an install to adopt may be put: on the same disk, and writable for the server's user.</summary>
+    private const string IncomingFolderName = "adopt";
+
     // Its cookie keys meanwhile, until nothing can be undone any more.
     private const string OldKeysSuffix = ".before-adoption";
 
@@ -226,7 +229,7 @@ public static class TenantCommand
 
             if (folder is not null && !moved)
             {
-                Directory.Move(folder, stores.DataPath);
+                MoveIn(folder, stores.DataPath);
                 sources.Insert(0, folder);
                 OnFailure($"the folder {stores.DataPath} (was {folder})", () =>
                 {
@@ -340,7 +343,7 @@ public static class TenantCommand
         /// <summary>Another run went on with the adoption.</summary>
         ByAnother,
 
-        /// <summary>The tenant is active: the last step was done, and only its answer didn't get here.</summary>
+        /// <summary>The tenant is active, or was and is disabled by now: the last step was done, and only its answer didn't get here.</summary>
         Done,
 
         /// <summary>The registry can't be read, so any of these.</summary>
@@ -352,7 +355,7 @@ public static class TenantCommand
         try
         {
             return await registry.FindAsync(tenant.Slug, CancellationToken.None) is not { } entry || entry.Id != tenant.Id ? Held.ByThis
-                : entry.State == TenantState.Active ? Held.Done
+                : entry.State != TenantState.Adopting ? Held.Done
                 : entry.StateChangedAt == tenant.StateChangedAt ? Held.ByThis : Held.ByAnother;
         }
         catch (Exception)
@@ -374,6 +377,20 @@ public static class TenantCommand
         catch (Exception)
         {
             return false;
+        }
+    }
+
+    private static void MoveIn(string folder, string target)
+    {
+        try
+        {
+            Directory.Move(folder, target);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new TenantStorageException(
+                $"{folder} can't be moved to {target}: {e.Message.TrimEnd('.')}. Both must be on the same disk (in containers, the same mount), and this user must be able to write to the folder it is in. "
+                + $"{Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(target))!, IncomingFolderName)} is a good place for it.");
         }
     }
 
@@ -411,14 +428,15 @@ public static class TenantCommand
     private static string? Refuse(string folder, TenantStorage storage)
     {
         var own = Path.TrimEndingDirectorySeparator(Path.GetFullPath(storage.DataPath));
+        var incoming = Path.Combine(own, IncomingFolderName);
         if (!Directory.Exists(folder))
         {
             return $"There is no folder {folder}.";
         }
 
-        if (Within(folder, own) || Within(own, folder))
+        if (Within(own, folder) || (Within(folder, own) && !(Within(folder, incoming) && !Within(incoming, folder))))
         {
-            return $"{folder} is this server's own data folder, or one around or in it. The install to adopt must be another one.";
+            return $"{folder} is this server's own data folder, or one around or in it. The install to adopt must be another one (put it in {incoming}, if you like).";
         }
 
         if (TenantStorage.OwnerOfFolder(folder) is not null || Directory.Exists(Path.Combine(folder, TenantStorage.FolderName)))
@@ -572,16 +590,20 @@ public static class TenantCommand
         var arguments = rest.ToList();
         for (var i = 0; i < arguments.Count; i++)
         {
+            // --name value or --name=value.
+            var equals = arguments[i].IndexOf('=', StringComparison.Ordinal);
+            var option = equals < 0 ? arguments[i] : arguments[i][..equals];
+            var value = equals >= 0 ? arguments[i][(equals + 1)..] : i + 1 < arguments.Count ? arguments[i + 1] : null;
+            i += equals >= 0 ? 0 : 1;
+
             // Settings given on the command line (--Storage:DataPath=…) are read by the configuration.
-            if (arguments[i].StartsWith("--", StringComparison.Ordinal) && arguments[i].Contains(':', StringComparison.Ordinal))
+            if (option.StartsWith("--", StringComparison.Ordinal) && option.Contains(':', StringComparison.Ordinal))
             {
-                i += arguments[i].Contains('=', StringComparison.Ordinal) ? 0 : 1;
                 continue;
             }
 
-            var value = i + 1 < arguments.Count ? arguments[i + 1] : null;
             var adopt = command.What == What.Adopt;
-            var next = (arguments[i], adopt) switch
+            var next = (option, adopt) switch
             {
                 (_, _) when value is null => null,
                 ("--password-file", false) => command with { PasswordFile = value },
@@ -593,12 +615,11 @@ public static class TenantCommand
             };
             if (next is null)
             {
-                problem = string.Create(CultureInfo.InvariantCulture, $"Unknown argument, or one without its value: {arguments[i]}");
+                problem = string.Create(CultureInfo.InvariantCulture, $"Unknown argument, or one without its value: {option}");
                 return false;
             }
 
             command = next;
-            i++;
         }
 
         if (command.DisplayName is { } display && (string.IsNullOrWhiteSpace(display) || display.Trim().Length > Tenant.MaxNameLength))

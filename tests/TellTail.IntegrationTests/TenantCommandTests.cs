@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Runtime.Versioning;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
@@ -53,10 +54,10 @@ public sealed class TenantCommandTests : IDisposable
         await server.ConsoleAsync();
         Assert.Equal(HttpStatusCode.OK, await SignIn("the first password"));
 
-        // With the server running, from a file.
-        var file = Path.Combine(_root, "password");
+        // With the server running, from a file (whose path has a colon, like a setting's name, but after the =).
+        var file = Path.Combine(_root, OperatingSystem.IsWindows() ? "password" : "pass:word");
         await File.WriteAllTextAsync(file, "a second password\r\n", Ct);
-        var (exitCode, output) = await Run(null, "tenants", "super-admin", "set-password", "ann", "--password-file", file);
+        var (exitCode, output) = await Run(null, "tenants", "super-admin", "set-password", "ann", $"--password-file={file}");
         Assert.Equal((0, false), (exitCode, output.Contains("second", StringComparison.Ordinal)));
         Assert.Equal(HttpStatusCode.Unauthorized, await SignIn("the first password"));
         Assert.Equal(HttpStatusCode.OK, await SignIn("a second password"));
@@ -74,6 +75,7 @@ public sealed class TenantCommandTests : IDisposable
     [InlineData("tenants super-admin add")]
     [InlineData("tenants super-admin add --password-file x")]
     [InlineData("tenants super-admin add ann --password hunter2")]
+    [InlineData("tenants super-admin add ann --password=hunter2:")]
     [InlineData("tenants super-admin add ann --password-file")]
     [InlineData("tenants adopt")]
     [InlineData("tenants adopt acme --data")]
@@ -83,6 +85,7 @@ public sealed class TenantCommandTests : IDisposable
         var (exitCode, output) = await Run("hunter2", commandLine.Split(' '));
         Assert.Equal(2, exitCode);
         Assert.Contains("Usage: TellTail.Server tenants super-admin add", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", output, StringComparison.Ordinal);
         Assert.False(Directory.Exists(Data));
     }
 
@@ -276,7 +279,54 @@ public sealed class TenantCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task An_adoption_whose_last_step_was_done_but_not_answered_isnt_undone()
+    public async Task A_folder_that_cant_be_moved_stays_and_the_command_says_what_it_takes()
+    {
+        // In this server's own data folder, where its user can write.
+        var folder = Path.Combine(Data, "adopt", "other");
+        await using (var install = TellTailFactory.WithDataPath(folder))
+        {
+            await install.CreateClient().GetAsync("/api/version", Ct);
+        }
+
+        using (Unmovable(folder))
+        {
+            var (failed, why) = await Run(null, "tenants", "adopt", "acme", "--data", folder);
+            Assert.True(failed == 1 && why.Contains("must be on the same disk", StringComparison.Ordinal) && !why.Contains("Part of it", StringComparison.Ordinal), why);
+            Assert.True(File.Exists(Path.Combine(folder, "telltail.db")));
+        }
+
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", folder, "--name=Acme: EU");
+        Assert.True(exitCode == 0, output);
+        Assert.False(Directory.Exists(folder));
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        await server.ConsoleAsync();
+        Assert.Equal("Acme: EU", (await server.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!.Name);
+
+        // A file open in it on Windows; elsewhere, the folder it is in belongs to someone else.
+        static IDisposable Unmovable(string folder)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                return new FileStream(Path.Combine(folder, "open"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+            }
+
+            var parent = Path.GetDirectoryName(folder)!;
+            var mode = File.GetUnixFileMode(parent);
+            File.SetUnixFileMode(parent, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            return new Restored(parent, mode);
+        }
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private sealed class Restored(string folder, UnixFileMode mode) : IDisposable
+    {
+        public void Dispose() => File.SetUnixFileMode(folder, mode);
+    }
+
+    [Theory]
+    [InlineData("Active")]
+    [InlineData("Disabled")] // by a super-admin, right after
+    public async Task An_adoption_whose_last_step_was_done_but_not_answered_isnt_undone(string state)
     {
         await using (var install = TellTailFactory.WithDataPath(Other))
         {
@@ -286,10 +336,15 @@ public sealed class TenantCommandTests : IDisposable
         // To the command, its last step looks refused; the tenant is active.
         await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
         await server.ConsoleAsync();
-        await RegistryAsync("CREATE TRIGGER done AFTER INSERT ON AuditEntries BEGIN UPDATE Tenants SET State = 'Active'; END");
+        await RegistryAsync($"CREATE TRIGGER done AFTER INSERT ON AuditEntries BEGIN UPDATE Tenants SET State = '{state}', StateChangedAt = StateChangedAt + 1; END");
         var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
         Assert.True(exitCode == 0 && output.Contains("Now the tenant acme", StringComparison.Ordinal), output);
-        await Tenancy.EventuallyAsync(async () => (await server.Tenant("acme").GetAsync("/api/version", Ct)).IsSuccessStatusCode, "the adopted tenant");
+        if (state == "Active")
+        {
+            await Tenancy.EventuallyAsync(async () => (await server.Tenant("acme").GetAsync("/api/version", Ct)).IsSuccessStatusCode, "the adopted tenant");
+        }
+
+        Assert.Equal(state, (await server.Services.GetRequiredService<TenantRegistry>().FindAsync("acme", Ct))!.State.ToString());
         Assert.False(Directory.Exists(Other));
     }
 
