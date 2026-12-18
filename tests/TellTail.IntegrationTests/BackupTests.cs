@@ -39,11 +39,11 @@ public sealed class BackupTests : IDisposable
         "AspNetUserClaims", "AspNetUserLogins", "AspNetUserRoles", "AspNetUserTokens", "AspNetUsers", "ComputedFields", "Dashboards",
         "AssistantSettings", "ErrorGroups",
         "ForwardingOutputs", "HttpChecks", "IngestFilterSettings", "LookupTables", "NotificationChannels", "PinnedEvents", "PipelineSettings",
-        "PluginInstances", "QueryHistory", "RedactionSettings", "RetentionSettings", "Signals", "UserAccessTokens", "WorkspaceDashboards",
+        "PluginInstances", "QueryHistory", "RedactionSettings", "RetentionSettings", "Rollups", "Signals", "UserAccessTokens", "WorkspaceDashboards",
         "WorkspaceDefaults", "WorkspaceSignals", "Workspaces",
     ];
 
-    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "S3InputObjects", "S3Inputs", "UsedSamlMessages"];
+    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "RollupLateHours", "S3InputObjects", "S3Inputs", "UsedSamlMessages"];
 
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
 
@@ -671,8 +671,8 @@ public sealed class BackupTests : IDisposable
         var entries = (await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=backup", Ct)).GetProperty("entries").EnumerateArray().ToList();
         Assert.Equal([AuditActions.BackupRestore, AuditActions.BackupCreate], entries.Select(e => e.GetProperty("action").GetString()));
         Assert.All(entries, e => Assert.Equal("admin", e.GetProperty("actor").GetProperty("name").GetString()));
-        Assert.Matches(@"^\d+ rows in 35 tables; schema \w+$", entries[1].GetProperty("details").GetString());
-        Assert.Matches(@"^\d+ rows in 35 tables from a backup taken .+ \(schema \w+, Sqlite\)$", entries[0].GetProperty("details").GetString());
+        Assert.Matches(@"^\d+ rows in 36 tables; schema \w+$", entries[1].GetProperty("details").GetString());
+        Assert.Matches(@"^\d+ rows in 36 tables from a backup taken .+ \(schema \w+, Sqlite\)$", entries[0].GetProperty("details").GetString());
         Assert.DoesNotContain(Passphrase, string.Join("\n", entries.Select(e => e.GetRawText())), StringComparison.Ordinal);
     }
 
@@ -846,6 +846,7 @@ public sealed class BackupTests : IDisposable
         dump.Remove("UsedSamlMessages");
         dump.Remove("S3Inputs");
         dump.Remove("S3InputObjects");
+        dump.Remove("RollupLateHours");
         return dump;
     }
 

@@ -183,11 +183,6 @@ public sealed class RollupShape
                 throw new TqlException("Leave time() out: the rollup's interval is its time bucket, and queries group it by time() as they need.", key.Span);
             }
 
-            if (key is PropertyGroup { Property: BuiltInProperty { Field: BuiltIn.Timestamp or BuiltIn.Id } })
-            {
-                throw new TqlException($"A rollup can't group by {key}: each event has its own, so it would keep a row per event.", key.Span);
-            }
-
             if (keys.Count == MaxKeys)
             {
                 throw new TqlException($"A rollup has at most {MaxKeys} group keys, so that queries can add time().", key.Span);

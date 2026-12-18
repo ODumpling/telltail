@@ -71,6 +71,7 @@ public sealed class AuditTests : IAsyncDisposable
         var dashboardId = 0;
         var signalId = 0;
         var computedFieldId = 0;
+        var rollupId = 0;
         var workspaceId = 0;
         var channelId = 0;
         var outputId = 0;
@@ -231,6 +232,16 @@ public sealed class AuditTests : IAsyncDisposable
             ("UpdateComputedField", AuditActions.ComputedFieldUpdate, () => admin.PutAsJsonAsync(
                 $"/api/computed-fields/{computedFieldId}", new { name = "kib", kind = "expression", expression = "Bytes / 1000" }, Ct)),
             ("DeleteComputedField", AuditActions.ComputedFieldDelete, () => admin.DeleteAsync($"/api/computed-fields/{computedFieldId}", Ct)),
+            ("CreateRollup", AuditActions.RollupCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/rollups", new { name = "levels", query = "select count(*) group by @Level", interval = "1h" }, Ct);
+                rollupId = (await response.Content.ReadFromJsonAsync<RollupEndpoints.RollupDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateRollup", AuditActions.RollupUpdate, () => admin.PutAsJsonAsync(
+                $"/api/rollups/{rollupId}", new { name = "by level", query = "select count(*) group by @Level", interval = "5m", retainDays = 400 }, Ct)),
+            ("RebuildRollup", AuditActions.RollupRebuild, () => admin.PostAsync($"/api/rollups/{rollupId}/rebuild", null, Ct)),
+            ("DeleteRollup", AuditActions.RollupDelete, () => admin.DeleteAsync($"/api/rollups/{rollupId}", Ct)),
             ("PinEvent", AuditActions.EventPin, async () =>
             {
                 (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { message = "pin me" } }, Ct)).EnsureSuccessStatusCode();

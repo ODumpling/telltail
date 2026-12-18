@@ -19,6 +19,7 @@ import { drillFor, pickPoint, useOpenDrill, type Drill, type DrillLink } from '@
 import { FilterBar, VariableControls, VariablesEditor } from '@/components/dashboard-variables'
 import type { MapPlace } from '@/components/geo-map'
 import { ExportMenu } from '@/components/export-menu'
+import { RollupHint } from '@/components/rollup-hint'
 import { PanelOptionsEditor } from '@/components/panel-options-editor'
 import { BarChart, Gauge, HeatmapChart, PieChart, SingleValue, Summary } from '@/components/panel-visualizations'
 import { QueryEditor } from '@/components/query-editor'
@@ -378,16 +379,19 @@ function PanelView({
             </span>
           )}
         </h2>
-        {/* Only while the panel shows the result it would save (a failed refresh keeps the old data). */}
-        {data && !error && data.rows.length > 0 && (
-          <ExportMenu
-            compact
-            label={`Download ${panel.title}`}
-            options={aggregateExportOptions}
-            onExport={(format) => saveAggregate(data, format, panel.title)}
-            note="The panel’s result table, every row."
-          />
-        )}
+        <div className="flex shrink-0 items-center gap-1">
+          {data && !error && <RollupHint rollup={data.rollup} compact />}
+          {/* Only while the panel shows the result it would save (a failed refresh keeps the old data). */}
+          {data && !error && data.rows.length > 0 && (
+            <ExportMenu
+              compact
+              label={`Download ${panel.title}`}
+              options={aggregateExportOptions}
+              onExport={(format) => saveAggregate(data, format, panel.title)}
+              note="The panel’s result table, every row."
+            />
+          )}
+        </div>
       </div>
       {/* Focusable, so keyboard users reach each panel's result and hear its summary, and that Enter opens it. */}
       <div

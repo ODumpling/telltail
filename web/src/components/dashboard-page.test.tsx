@@ -142,6 +142,24 @@ describe('Dashboard', () => {
     expect(await within(panel).findByRole('alert')).toHaveTextContent('The query ran longer than 30 seconds and was stopped.')
   })
 
+  it('marks a panel whose result was read partly from a rollup', async () => {
+    const rollup = { id: 3, name: 'Requests', from: '2026-12-03T09:00:00Z', to: '2026-12-03T10:00:00Z' }
+    stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels: dashboard().panels.slice(1, 3) })),
+      'POST /api/query': (init) => ((JSON.parse(String(init?.body)) as QueryBody).query.includes('@Service') ? Response.json({ ...byService, rollup }) : Response.json(total)),
+    })
+
+    renderApp('/dashboards/7')
+
+    const byServicePanel = await screen.findByRole('region', { name: 'By service' })
+    const from = new Date(rollup.from).toLocaleString()
+    const to = new Date(rollup.to).toLocaleString()
+    expect(await within(byServicePanel).findByText(`Read from rollup Requests from ${from} to ${to}, and from the events for the rest of the range: the same result, faster.`)).toBeInTheDocument()
+    const latency = screen.getByRole('region', { name: 'Latency' })
+    expect(await within(latency).findByText('1,234.568')).toBeInTheDocument()
+    expect(within(latency).queryByText(/rollup/)).not.toBeInTheDocument()
+  })
+
   it('opens a panel’s query in Events with the dashboard’s time range', async () => {
     const actor = userEvent.setup()
     stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })

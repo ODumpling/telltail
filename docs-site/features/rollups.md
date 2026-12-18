@@ -1,0 +1,118 @@
+# Rollups
+
+A dashboard panel over the last 90 days reads every event of those 90 days on each refresh. A **rollup** keeps the
+answer's building blocks instead: for each time bucket (5 minutes, an hour, a day) and each group, the counts, sums,
+minimums and maximums of a `select` query. Queries over long ranges that the rollup can answer add those up rather than
+reading the events, and give the same rows.
+
+Rollups are under **Settings › Rollups** (Editors create and change them; everyone can see them), through the
+[API](/reference/api#rollups) and the [CLI](/guide/cli) (`telltail rollups`).
+
+## Defining a rollup
+
+A rollup is a name, a `select` query and an **interval**, the bucket width:
+
+```sql
+select count(*), avg(Elapsed), max(Elapsed) group by @Service, @Level
+```
+
+with an interval of `5m` keeps, for every 5 minutes and every service and level, the number of events, and the sum,
+count, minimum and maximum of `Elapsed`.
+
+- **Aggregates**: `count(*)`, `count(p)`, `sum`, `avg`, `min` and `max`, of a property or a number expression. These add
+  up exactly from bucket to bucket (an average is kept as a sum and a count). `count(distinct ...)`, `percentile()`,
+  `first()` and `last()` don't, so a rollup can't keep them, and queries using them read the events.
+- **`where`** (optional): only the events it selects are rolled up. It can't use `now()`.
+- **`group by`**: up to 7 keys (properties, resource attributes, expressions). Leave `time()` out: the interval is the
+  rollup's time bucket.
+- No `having`, `order by` or `limit`: those belong to the queries that read it. No computed fields or dashboard
+  variables either.
+- **Interval**: whole minutes, from `1m` to `1d`. Buckets start at the Unix epoch, as `time()` buckets do.
+- **Keep for** (optional): how many days of buckets are kept (1–3650). Empty keeps them for good.
+
+At most 50 rollups. Each costs a little work as events arrive and a little storage per bucket and group: a rollup
+grouped by a key with millions of values (a user id, a trace id) keeps a row for each, every bucket.
+
+## Which queries read a rollup
+
+A `select` query sent to `POST /api/query` (the Events chart, dashboard panels, `telltail query`) reads a rollup when
+every part of it is one the rollup has:
+
+- its **aggregates** (in `select`, `having` and `order by`) are ones the rollup keeps: `count(*)`, a `count(p)` it has,
+  or `sum`, `avg`, `min` or `max` of a value it has any of these of;
+- its **group keys** are the rollup's keys (or fewer of them), plus `time()` of a whole number of the rollup's interval
+  (`time(1h)` over a `5m` rollup, not `time(7m)`);
+- its **`where`** has every condition of the rollup's `where` (each `and`-ed condition, compared as written:
+  `@Level = 'Error'` doesn't match a rollup of `'Error' = @Level`), and any other condition reads only the rollup's
+  built-in and resource keys (`@Service = 'api'` over a rollup grouped by `@Service`), never an attribute, `@Message`
+  or the time. The query's [signals](/features/live-tail-signals), dashboard variables and ad-hoc filters are part of
+  its `where`.
+
+Over a range, the rollup answers for the whole buckets inside it that it has built and still keeps; the events answer
+for the rest (the partial buckets at either end, the buckets it hasn't built yet, and those past its retention), and
+both are added up into the query's rows. The rows are the ones the events give, up to floating-point rounding in sums
+and averages of fractional numbers. Of several rollups that match, the one covering the most of the range wins, then
+the one with the longer interval.
+
+A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries) (`{ id, name, from, to }`,
+the buckets' range), and **from rollup _name_** under the chart. Set `rollups: false` in the request to read the
+events alone (to compare).
+
+Everything else reads the events: piped and metric queries, the event list, alert rules (they look at recent minutes,
+where a rollup saves nothing), and a query over all time (no `from`) when the rollup has expired buckets. A drilldown
+from a row opens the events, which may hold fewer than the row counted if retention has deleted some (see below).
+
+## How rollups are built
+
+The cluster leader builds them, every `Rollups:Interval` (a minute):
+
+1. A new rollup (or one whose query or interval changed, or that was rebuilt) starts at the oldest stored event.
+2. Each pass, it builds the buckets that closed at least `Rollups:Lag` ago (5 minutes), a day of buckets per write,
+   skipping stretches without events. A rollup catching up with a long history builds a few weeks per pass, so a new
+   one over a year of events is ready within the hour; until then queries read its buckets as far as they go.
+3. Buckets past its retention are deleted, hourly.
+
+Writes are idempotent: each reads a range of events and replaces that range's buckets, and the rollup's progress
+(`builtTo`, its watermark) only moves past a range once it is written, so a leader that fails over part-way and the
+next one that writes the same range again leave it right.
+
+**Late events.** An event that arrives after its bucket was built (an agent catching up, a backfill, a clock behind)
+would be missing from the rollup. Every node notes the hours of events committed more than half of `Rollups:Lag`
+after their timestamp, and saves them every 2 seconds; the leader then builds those hours again in each rollup that has
+passed them. Limits: a node that stops within those 2 seconds loses its notes; events imported with the `migrate
+events` command bypass ingest and aren't noted; and hours older than the shortest event retention (less an hour) aren't
+built again, since retention may have deleted some of their events. **Rebuild** a rollup (its menu, or
+`POST /api/rollups/{id}/rebuild`) to build it again from the events stored now.
+
+**Changing a rollup.** A new query (other than how it is written) or interval builds its buckets again from the
+events, and queries read the events until they are; renaming it, or changing its description or retention, keeps them.
+The old buckets, and those of a deleted rollup, are deleted a few minutes later, once no node still reads them.
+
+## Retention
+
+A rollup's buckets are kept for its own **Keep for**, independently of [event retention](/operations/retention), and
+usually longer: a year of hourly counts is small next to a year of events. Over times whose events retention has
+deleted, the rollup still answers, with what was stored when it was built: a query that a rollup answers over the
+last year counts the events of the whole year, while the same query with `rollups: false` (or one no rollup matches)
+counts only the events still stored. Per-filter retention rules make the difference finer: a bucket counts the events
+it had when it was built.
+
+A query over a range older than a rollup's retention reads the events there (if any are left).
+
+## Storage
+
+The buckets are kept with the events, in the event store: in the embedded store's database (tables `rollup_rows` and
+`rollup_state`), or in ClickHouse (the same tables, `ReplacingMergeTree`). [Snapshots](/operations/snapshots) don't
+hold them, and an [event migration](/operations/migration) to ClickHouse doesn't copy them: after a restore or
+a cut-over, rollups are built again from the events (buckets of events retention had deleted are gone). The
+definitions are metadata, in [metadata backups](/operations/backup).
+
+## Settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Rollups:Enabled` | `true` | Build rollups and note late events. `false`: queries still read what was built |
+| `Rollups:Interval` | `00:01:00` | How often the leader builds |
+| `Rollups:Lag` | `00:05:00` | How long after a bucket ends it is built |
+
+See [Configuration](/reference/configuration#rollups).

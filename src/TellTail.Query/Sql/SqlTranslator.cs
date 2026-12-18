@@ -732,7 +732,7 @@ public static partial class SqlTranslator
             {
                 // Severity, not alphabetical. The parser only lets canonical names through; other stored levels have no rank (false).
                 var rank = BuiltInExtensions.Severity(((StringLiteral)c.Value).Value);
-                return $"coalesce({LevelRank()} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
+                return $"coalesce({LevelRank(Column(BuiltIn.Level).Column)} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
             }
 
             var (value, type) = c.Value is NowLiteral current ? (now + current.Offset, SqlType.Timestamp) : Value(c.Value);

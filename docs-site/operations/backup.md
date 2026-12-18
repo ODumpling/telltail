@@ -11,6 +11,7 @@ Every table of the metadata store, so a restored server is the one you backed up
 - API keys (hashes), with their applied properties, redaction rules, ingest filters and parsing pipelines
 - lookup tables (with their contents)
 - signals, dashboards, workspaces, saved queries and default workspaces, pinned events and query history
+- computed fields and [rollup](/features/rollups) definitions (their buckets are in event storage)
 - error groups (their titles and statuses; the occurrences are events and spans, in event storage)
 - alert rules with their state, groups and history, notification channels (with their secrets and tokens)
 - HTTP checks (with their headers and bodies), plugin instances (with their settings), forwarding outputs (with their API keys)
@@ -40,6 +41,9 @@ Not included:
   belong to the deployment, so sessions survive a restore when their user does (see below).
 - **The [object storage inputs'](/ingest/object-storage) progress** (which objects each has read). Restoring an older copy
   would read, and store again, every object finished since, so a restore leaves it as it is.
+- **[Rollup](/features/rollups) buckets**, which are in event storage, and the hours of late events the rollups are still
+  to build again (restoring older ones would forget those noted since). A restored rollup reads the buckets event storage
+  has for it, or builds them again from the events.
 - Configuration (`appsettings.json`, environment variables), installed [plugins](/features/plugins) and TLS certificates.
 
 ## Back up

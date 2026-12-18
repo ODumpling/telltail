@@ -13,6 +13,7 @@ using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Errors;
 using TellTail.Data.Inputs;
+using TellTail.Data.Rollups;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -111,6 +112,9 @@ internal static class MetadataSamples
         Assert.Equal(
             HttpStatusCode.Created,
             (await admin.PostAsJsonAsync("/api/computed-fields", new { name = "user", kind = "regex", source = "@Message", pattern = @"user=(\w+)", description = "Who" }, Ct)).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Created,
+            (await admin.PostAsJsonAsync("/api/rollups", new { name = "Levels", query = "select count(*), avg(Elapsed) group by @Level", interval = "5m", retainDays = 400, description = "By level" }, Ct)).StatusCode);
         var narrowed = await admin.PutAsJsonAsync(
             $"/api/alerts/{alertId}",
             new { channelIds = new[] { channelId }, signalIds = new[] { signalId }, title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m" },
@@ -195,6 +199,9 @@ internal static class MetadataSamples
             Samples = 672,
             Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2), new DateTimeOffset(2026, 11, 28, 6, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 11, 5, 18, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 11, 30, 9, 0, 0, TimeSpan.Zero)),
         });
+
+        // A late-event mark for the rollups' leader job (2026-12-01 12:00).
+        db.RollupLateHours.Add(new RollupLateHour { Hour = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds() / 3600 });
 
         // An error group (the sample ingests no exception), with every status column set.
         db.ErrorGroups.Add(new ErrorGroup

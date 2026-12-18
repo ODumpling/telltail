@@ -1,0 +1,364 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Cluster;
+using TellTail.Core.Events;
+using TellTail.Core.Rollups;
+using TellTail.Data.Audit;
+using TellTail.Data.Users;
+using TellTail.Query;
+using TellTail.Query.Rollups;
+using TellTail.Server;
+using TellTail.Storage.Embedded;
+using static TellTail.Server.RollupEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Rollups: Editors manage them, Viewers read them; the leader's job builds them (and only the leader's), a pass that
+/// stops part-way or runs twice leaves them right, a changed or rebuilt definition is built again and its old buckets
+/// deleted, and buckets past a rollup's retention are deleted while its newer ones keep answering after the events are
+/// gone. (Query results on each store: <c>StorageConformanceTests.Rollups</c>.)
+/// </summary>
+public sealed class RollupTests : IAsyncDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly List<TellTailFactory> _servers = [];
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var server in _servers)
+        {
+            await server.DisposeAsync();
+        }
+
+        SqliteConnection.ClearAllPools();
+    }
+
+    private TellTailFactory Server(Dictionary<string, string>? settings = null, Action<IServiceCollection>? services = null)
+    {
+        var server = TellTailFactory.With(settings ?? [], services);
+        _servers.Add(server);
+        return server;
+    }
+
+    private static async Task<RollupDto> CreateAsync(HttpClient client, object rollup)
+    {
+        var response = await client.PostAsJsonAsync("/api/rollups", rollup, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+        return (await response.Content.ReadFromJsonAsync<RollupDto>(Ct))!;
+    }
+
+    // Events every 5 minutes over the last hours (from now), services a and b.
+    private static async Task IngestAsync(HttpClient client, DateTimeOffset from, DateTimeOffset to)
+    {
+        var events = new List<object>();
+        var i = 0;
+        for (var t = from; t < to; t += TimeSpan.FromMinutes(5), i++)
+        {
+            events.Add(new { timestamp = t.ToString("O", CultureInfo.InvariantCulture), service = i % 2 == 0 ? "a" : "b", message = "m", Bytes = i });
+        }
+
+        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+    }
+
+    private static async Task<JsonElement> QueryAsync(HttpClient client, object body)
+    {
+        var response = await client.PostAsJsonAsync("/api/query", body, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
+        return await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+    }
+
+    // The query from the rollup gives the events' rows (and says so).
+    private static async Task AssertFromRollupAsync(HttpClient client, string query, DateTimeOffset from, DateTimeOffset? to = null)
+    {
+        var raw = await QueryAsync(client, new { query, from, to, rollups = false });
+        var fast = await QueryAsync(client, new { query, from, to });
+        Assert.True(fast.TryGetProperty("rollup", out _), "No rollup used.");
+        Assert.Equal(raw.GetProperty("rows").GetRawText(), fast.GetProperty("rows").GetRawText());
+    }
+
+    [Fact]
+    public async Task Editors_create_list_update_rebuild_and_delete_rollups_that_viewers_read()
+    {
+        var server = Server();
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var viewer = server.CreateAuthenticatedClient(Role.Viewer);
+
+        var created = await CreateAsync(editor, new { name = " Levels ", query = " select count(*) group by @Level ", interval = "60m", description = " By level " });
+        Assert.Equal(("Levels", "select count(*) group by @Level", "1h", (int?)null, "By level", "pending", (DateTimeOffset?)null), (created.Name, created.Query, created.Interval, created.RetainDays, created.Description, created.Status, created.BuiltTo));
+
+        var other = await CreateAsync(editor, new { name = "errors", query = "select count(*) where @Level = 'Error' group by @Service", interval = "5m", retainDays = 90 });
+        Assert.Equal(["errors", "Levels"], (await viewer.GetFromJsonAsync<List<RollupDto>>("/api/rollups", Ct))!.Select(r => r.Name));
+        Assert.Equal(90, (await viewer.GetFromJsonAsync<RollupDto>($"/api/rollups/{other.Id}", Ct))!.RetainDays);
+
+        var updated = await editor.PutAsJsonAsync($"/api/rollups/{created.Id}", new { name = "by level", query = "select count(*) group by @Level", interval = "1d", retainDays = 3650 }, Ct);
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        Assert.Equal(("by level", "1d", (int?)3650, (string?)null), ((await updated.Content.ReadFromJsonAsync<RollupDto>(Ct))!) is var u ? (u.Name, u.Interval, u.RetainDays, u.Description) : default);
+
+        Assert.Equal(HttpStatusCode.OK, (await editor.PostAsync($"/api/rollups/{created.Id}/rebuild", null, Ct)).StatusCode);
+
+        // Viewers read only; writes with the cookie need the CSRF header.
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/rollups", new { name = "x", query = "select count(*)", interval = "1h" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsync($"/api/rollups/{created.Id}/rebuild", null, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.DeleteAsync($"/api/rollups/{created.Id}", Ct)).StatusCode);
+        editor.DefaultRequestHeaders.Remove(UserAuthentication.CsrfHeader);
+        Assert.Equal(HttpStatusCode.BadRequest, (await editor.DeleteAsync($"/api/rollups/{created.Id}", Ct)).StatusCode);
+        editor.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+
+        Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/rollups/{created.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.DeleteAsync($"/api/rollups/{created.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/rollups/{created.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.PutAsJsonAsync($"/api/rollups/{created.Id}", new { name = "x", query = "select count(*)", interval = "1h" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.PostAsync($"/api/rollups/{created.Id}/rebuild", null, Ct)).StatusCode);
+
+        var audit = server.CreateAuthenticatedClient();
+        var entries = (await audit.GetFromJsonAsync<JsonElement>("/api/audit?limit=100", Ct)).GetProperty("entries").EnumerateArray()
+            .Select(e => e.GetProperty("action").GetString()).Where(a => a!.StartsWith("rollup.", StringComparison.Ordinal)).ToList();
+        Assert.Equal([AuditActions.RollupDelete, AuditActions.RollupRebuild, AuditActions.RollupUpdate, AuditActions.RollupCreate, AuditActions.RollupCreate], entries);
+    }
+
+    [Theory]
+    [InlineData("""{ "name": "", "query": "select count(*)", "interval": "1h" }""", "name", null)]
+    [InlineData("""{ "name": "x", "query": "", "interval": "1h" }""", "query", null)]
+    [InlineData("""{ "name": "x", "query": "select count(*)", "interval": "30s" }""", "interval", null)]
+    [InlineData("""{ "name": "x", "query": "select count(*)", "interval": "2d" }""", "interval", null)]
+    [InlineData("""{ "name": "x", "query": "select count(*)", "interval": "soon" }""", "interval", null)]
+    [InlineData("""{ "name": "x", "query": "select count(*)", "interval": "1h", "retainDays": 0 }""", "retainDays", null)]
+    [InlineData("""{ "name": "x", "query": "select count(*)", "interval": "1h", "retainDays": 3651 }""", "retainDays", null)]
+    [InlineData("""{ "name": "x", "query": "select count(*), percentile(Elapsed, 95)", "interval": "1h" }""", "query", 17)]
+    [InlineData("""{ "name": "x", "query": "select count(*) group by time(5m)", "interval": "1h" }""", "query", 25)]
+    [InlineData("""{ "name": "x", "query": "@Level = 'Error'", "interval": "1h" }""", "query", 0)]
+    [InlineData("""{ "name": "x", "query": "select count(*) where $user = 'a'", "interval": "1h" }""", "query", 22)]
+    [InlineData("""{ "name": "TAKEN", "query": "select count(*)", "interval": "1h" }""", "name", null)]
+    public async Task Invalid_rollups_are_refused_saying_where(string body, string field, int? position)
+    {
+        var client = Server().CreateAuthenticatedClient();
+        await CreateAsync(client, new { name = "taken", query = "select count(*)", interval = "1h" });
+
+        using var content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/rollups", content, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.True(problem.GetProperty("errors").TryGetProperty(field, out _), problem.GetRawText());
+        if (position is { } p)
+        {
+            Assert.Equal(p, problem.GetProperty("position").GetInt32());
+        }
+    }
+
+    [Fact]
+    public async Task The_job_builds_rollups_only_on_the_leader()
+    {
+        var election = new GatedLeaderElection();
+        var server = Server(
+            new() { ["Rollups:Enabled"] = "true", ["Rollups:Interval"] = "00:00:01", ["Rollups:Lag"] = "00:01:00" },
+            s => s.AddSingleton<ILeaderElection>(election));
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddHours(-3), now.AddMinutes(-2));
+        await CreateAsync(client, new { name = "services", query = "select count(*), sum(Bytes) group by @Service", interval = "5m" });
+        var store = server.Services.GetRequiredService<IRollupStore>();
+
+        await Task.Delay(TimeSpan.FromSeconds(3), Ct);
+        Assert.Empty(await store.ListRollupsAsync(Ct));
+
+        election.Lead();
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while ((await client.GetFromJsonAsync<List<RollupDto>>("/api/rollups", Ct))![0].Status != "ready")
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The leader didn't build the rollup.");
+            await Task.Delay(200, Ct);
+        }
+
+        await AssertFromRollupAsync(client, "select count(*), sum(Bytes) group by @Service", now.AddHours(-4));
+    }
+
+    // Two leaders at once (one that lost the lock still finishing its pass), and a pass stopped part-way: whatever
+    // order their writes land in, each range is held once.
+    [Fact]
+    public async Task Passes_that_overlap_or_stop_part_way_leave_each_bucket_once()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-3), now.AddMinutes(-10));
+        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        await IngestAsync(client, now.AddHours(-5).AddSeconds(30), now.AddMinutes(-10));
+        var rollup = await CreateAsync(client, new { name = "services", query = "select count(*), sum(Bytes) group by @Service", interval = "10m" });
+
+        // A pass stopped part-way: started, and its first day written.
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        var shape = RollupShape.Parse(rollup.Query, TimeSpan.FromMinutes(10));
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var other = ActivatorUtilities.CreateInstance<RollupRunner>(server.Services);
+
+        // The other leader's pass and this one's at once, then this one's again.
+        var passes = await Task.WhenAll(runner.RunAsync(now, Ct), other.RunAsync(now, Ct));
+        Assert.All(passes, p => Assert.True(p.Error is null || p.Error.Contains("services", StringComparison.Ordinal), p.Error));
+        await runner.RunAsync(now, Ct);
+        await AssertFromRollupAsync(client, "select count(*), sum(Bytes) group by @Service, time(1h)", now.AddDays(-4));
+
+        // A range written again (as the next leader does after one that wrote it but stopped before moving on).
+        var key = (await store.ListRollupsAsync(Ct)).Keys.Single();
+        var watermark = (await store.ListRollupsAsync(Ct))[key].Watermark;
+        await store.WriteRollupAsync(new RollupWrite(key, shape, watermark - TimeSpan.FromDays(1), watermark, Advance: false), Ct);
+        await store.WriteRollupAsync(new RollupWrite(key, shape, watermark - TimeSpan.FromHours(2), watermark, Advance: false), Ct);
+        await AssertFromRollupAsync(client, "select count(*), sum(Bytes) group by @Service", now.AddDays(-4));
+
+        // A write that would move a watermark it doesn't start at, or rewrite past it, is refused.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.WriteRollupAsync(new RollupWrite(key, shape, watermark - TimeSpan.FromHours(1), watermark + TimeSpan.FromHours(1), Advance: true), Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.WriteRollupAsync(new RollupWrite(key, shape, watermark, watermark + TimeSpan.FromHours(1), Advance: false), Ct));
+        await AssertFromRollupAsync(client, "select count(*), sum(Bytes) group by @Service", now.AddDays(-4));
+    }
+
+    // A changed query or interval, or a rebuild, builds the rollup again under a new key; renaming or a new retention
+    // keeps what was built. Old keys' buckets go once every node has stopped reading them.
+    [Fact]
+    public async Task Changing_what_a_rollup_keeps_builds_it_again()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddHours(-6), now.AddMinutes(-10));
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var rollup = await CreateAsync(client, new { name = "services", query = "select count(*) group by @Service", interval = "5m" });
+        var first = await runner.RunAsync(now, Ct);
+        Assert.Equal((1, (string?)null), (first.Started, first.Error));
+        var keys = (await store.ListRollupsAsync(Ct)).Keys.ToList();
+        Assert.Equal("ready", (await client.GetFromJsonAsync<RollupDto>($"/api/rollups/{rollup.Id}", Ct))!.Status);
+
+        // Renamed, written differently, kept 30 days: the same buckets.
+        (await client.PutAsJsonAsync($"/api/rollups/{rollup.Id}", new { name = "by service", query = "SELECT COUNT(*) GROUP BY @Service", interval = "5m", retainDays = 30 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(0, (await runner.RunAsync(now, Ct)).Started);
+        Assert.Equal(keys, (await store.ListRollupsAsync(Ct)).Keys);
+
+        // A new interval: built again; the old buckets kept for a grace, then deleted.
+        (await client.PutAsJsonAsync($"/api/rollups/{rollup.Id}", new { name = "by service", query = "select count(*) group by @Service", interval = "10m" }, Ct)).EnsureSuccessStatusCode();
+        var changed = await runner.RunAsync(now, Ct);
+        Assert.Equal((1, 0), (changed.Started, changed.Deleted));
+        Assert.Equal(2, (await store.ListRollupsAsync(Ct)).Count);
+        await AssertFromRollupAsync(client, "select count(*) group by time(1h)", now.AddHours(-7));
+        Assert.Equal(0, (await runner.RunAsync(now + RollupRunner.OrphanGrace / 2, Ct)).Deleted);
+        Assert.Equal(1, (await runner.RunAsync(now + RollupRunner.OrphanGrace, Ct)).Deleted);
+        var current = Assert.Single(await store.ListRollupsAsync(Ct)).Key;
+        Assert.DoesNotContain(current, keys);
+
+        // Rebuilt: a new key again.
+        (await client.PostAsync($"/api/rollups/{rollup.Id}/rebuild", null, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(1, (await runner.RunAsync(now + RollupRunner.OrphanGrace, Ct)).Started);
+        Assert.Equal(2, (await store.ListRollupsAsync(Ct)).Count);
+
+        // Deleted: queries read the events at once; its buckets go after the grace.
+        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync($"/api/rollups/{rollup.Id}", Ct)).StatusCode);
+        Assert.False((await QueryAsync(client, new { query = "select count(*)", from = now.AddHours(-7) })).TryGetProperty("rollup", out _));
+        await runner.RunAsync(now + RollupRunner.OrphanGrace * 2, Ct);
+        await runner.RunAsync(now + RollupRunner.OrphanGrace * 4, Ct);
+        Assert.Empty(await store.ListRollupsAsync(Ct));
+    }
+
+    // A rollup keeps its buckets after retention deletes the events (results over that time are what was stored); its
+    // own retention deletes buckets, and queries read the events before its cutoff.
+    [Fact]
+    public async Task Rollups_outlive_the_events_and_keep_their_own_retention()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        var duck = server.Services.GetRequiredService<DuckDbEventStore>();
+        await IngestAsync(client, now.AddDays(-6), now.AddDays(-4));
+        await duck.SealAsync(Ct);
+        await IngestAsync(client, now.AddDays(-1), now.AddMinutes(-10));
+        await duck.SealAsync(Ct);
+        await CreateAsync(client, new { name = "kept", query = "select count(*) group by @Service", interval = "1h" });
+        await CreateAsync(client, new { name = "short", query = "select count(*), sum(Bytes)", interval = "1h", retainDays = 2 });
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+
+        var before = await QueryAsync(client, new { query = "select count(*) group by @Service", from = now.AddDays(-7), rollups = false });
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 3 }, Ct)).EnsureSuccessStatusCode();
+        await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct);
+        var events = await QueryAsync(client, new { query = "select count(*) group by @Service", from = now.AddDays(-7), rollups = false });
+        Assert.NotEqual(before.GetProperty("rows").GetRawText(), events.GetProperty("rows").GetRawText());
+
+        // The buckets before the events' retention still answer, as they were.
+        var kept = await QueryAsync(client, new { query = "select count(*) group by @Service", from = now.AddDays(-7) });
+        Assert.Equal("kept", kept.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal(before.GetProperty("rows").GetRawText(), kept.GetProperty("rows").GetRawText());
+
+        // Two days kept: from then on the buckets, before then the events (here, none any more).
+        var recent = await QueryAsync(client, new { query = "select count(*), sum(Bytes)", from = now.AddDays(-7) });
+        Assert.Equal("short", recent.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal(RollupPlanner.AlignUp(now.AddDays(-2), TimeSpan.FromHours(1)), recent.GetProperty("rollup").GetProperty("from").GetDateTimeOffset());
+        var raw = await QueryAsync(client, new { query = "select count(*), sum(Bytes)", from = now.AddDays(-7), rollups = false });
+        Assert.Equal(raw.GetProperty("rows").GetRawText(), recent.GetProperty("rows").GetRawText());
+
+        // Its older buckets are gone from the store.
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        var shape = RollupShape.Parse("select count(*), sum(Bytes)", TimeSpan.FromHours(1));
+        var definitions = await server.Services.GetRequiredService<RollupCatalog>().DefinitionsAsync(Ct);
+        var key = definitions.Single(d => d.Definition.Name == "short").Definition.DataKey;
+        var query = TqlParser.ParseAggregate("select count(*)");
+        var old = await store.AggregateRollupAsync(
+            new RollupAggregation
+            {
+                Key = key,
+                Match = RollupMatcher.Match(query, shape)!,
+                Events = new EventAggregation { Query = query, From = now.AddDays(-7), To = now.AddDays(-7) },
+                RowsFrom = null,
+                RowsTo = RollupPlanner.AlignDown(now.AddDays(-2).AddHours(-1), TimeSpan.FromHours(1)),
+            },
+            Ct);
+        Assert.Equal("[[0]]", JsonSerializer.Serialize(old.Rows));
+    }
+
+    [Theory]
+    // Aligned inside: all of it.
+    [InlineData("2026-11-02T00:00:00Z", "2026-11-02T06:00:00Z", "2026-11-03T00:00:00Z", null, "2026-11-02T00:00:00Z", "2026-11-02T06:00:00Z")]
+    // Unaligned: the whole buckets inside.
+    [InlineData("2026-11-02T00:07:00Z", "2026-11-02T05:52:00Z", "2026-11-03T00:00:00Z", null, "2026-11-02T01:00:00Z", "2026-11-02T05:00:00Z")]
+    // Past the watermark, or open: up to it.
+    [InlineData("2026-11-02T00:00:00Z", "2026-11-04T00:00:00Z", "2026-11-03T00:00:00Z", null, "2026-11-02T00:00:00Z", "2026-11-03T00:00:00Z")]
+    [InlineData("2026-11-02T00:00:00Z", null, "2026-11-03T00:00:00Z", null, "2026-11-02T00:00:00Z", "2026-11-03T00:00:00Z")]
+    // All time: from the start, unless buckets expired.
+    [InlineData(null, null, "2026-11-03T00:00:00Z", null, null, "2026-11-03T00:00:00Z")]
+    [InlineData(null, null, "2026-11-03T00:00:00Z", "2026-11-01T00:00:00Z", "none", null)]
+    // Retention: from its cutoff.
+    [InlineData("2026-10-01T00:00:00Z", null, "2026-11-03T00:00:00Z", "2026-11-01T00:00:00Z", "2026-11-01T00:00:00Z", "2026-11-03T00:00:00Z")]
+    // Nothing whole inside, or all before the cutoff or after the watermark.
+    [InlineData("2026-11-02T00:10:00Z", "2026-11-02T00:50:00Z", "2026-11-03T00:00:00Z", null, "none", null)]
+    [InlineData("2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z", "2026-11-03T00:00:00Z", "2026-11-01T00:00:00Z", "none", null)]
+    [InlineData("2026-11-03T00:00:00Z", null, "2026-11-03T00:00:00Z", null, "none", null)]
+    public void A_query_reads_whole_buckets_before_the_watermark_and_after_the_cutoff(
+        string? from, string? to, string watermark, string? cutoff, string? rowsFrom, string? rowsTo)
+    {
+        static DateTimeOffset? Time(string? text) => text is null ? null : DateTimeOffset.Parse(text, CultureInfo.InvariantCulture);
+        var covered = RollupPlanner.Coverage(Time(from), Time(to), Time(watermark)!.Value, TimeSpan.FromHours(1), Time(cutoff));
+        if (rowsFrom == "none")
+        {
+            Assert.Null(covered);
+            return;
+        }
+
+        Assert.Equal((Time(rowsFrom), Time(rowsTo)!.Value), covered);
+    }
+
+    /// <summary>Leads only once <see cref="Lead"/> is called.</summary>
+    private sealed class GatedLeaderElection : ILeaderElection
+    {
+        private readonly TaskCompletionSource _leading = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Lead() => _leading.TrySetResult();
+
+        public async ValueTask<CancellationToken> WaitForLeadershipAsync(CancellationToken cancellationToken)
+        {
+            await _leading.Task.WaitAsync(cancellationToken);
+            return CancellationToken.None;
+        }
+    }
+}
