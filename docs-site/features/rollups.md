@@ -3,7 +3,7 @@
 A dashboard panel over the last 90 days reads every event of those 90 days on each refresh. A **rollup** keeps the
 answer's building blocks instead: for each time bucket (5 minutes, an hour, a day) and each group, the counts, sums,
 minimums and maximums of a `select` query. Queries over long ranges that the rollup can answer add those up rather than
-reading the events, and give the same rows.
+reading the events.
 
 Rollups are under **Settings › Rollups** (Editors create and change them; everyone can see them), through the
 [API](/reference/api#rollups) and the [CLI](/guide/cli) (`telltail rollups`).
@@ -49,7 +49,8 @@ every part of it is one the rollup has:
 
 Over a range, the rollup answers for the whole buckets inside it that it has built and still keeps; the events answer
 for the rest (the partial buckets at either end, the buckets it hasn't built yet, and those past its retention), and
-both are added up into the query's rows. The rows are the ones the events give, up to floating-point rounding in sums
+both are added up into the query's rows. While retention has deleted none of the events, the rows are the ones the events
+give (but for late events it hasn't built in yet; see [Retention](#retention) for the rest), up to floating-point rounding in sums
 and averages of fractional numbers (which may also decide a `having` or an `order by` with `limit` comparing such a
 sum within that rounding, as reading the events in another order may).
 
@@ -57,10 +58,13 @@ Of several rollups that match, in this order:
 
 1. When the range starts before one of them was started (made, rebuilt or changed), the one started first: it counted
    every event the other did, and may count some deleted before the other was started. Not when the other's buckets in
-   the range go back further than the first it reads, or reach more than a day further on.
+   the range go back further than the first it reads, or go on past its last over times more than a day ago (an hourly
+   rollup, say, over a past range that ends mid-day, where a daily one stops at midnight), or when late events were left
+   out of its buckets there (retention may have deleted others; see [Late events](#how-rollups-are-built)).
 2. When the range starts before the first bucket one of them keeps, the one whose buckets the range reads go back
    furthest (see [Retention](#retention)).
-3. The one covering the most of the range, then the one with the longer interval.
+3. One that no late events were left out of there, unless the other's buckets go on past its last as in 1.
+4. The one covering the most of the range, then the one with the longer interval.
 
 A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries)
 (`{ id, name, from, to }`, the buckets' range), and **From rollup _name_** above the results (on a dashboard panel, an

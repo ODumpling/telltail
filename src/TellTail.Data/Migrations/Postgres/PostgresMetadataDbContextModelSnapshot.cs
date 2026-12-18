@@ -1479,6 +1479,9 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<TimeSpan>("Interval")
                         .HasColumnType("interval");
 
+                    b.Property<DateTimeOffset?>("LateSkippedTo")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(100)

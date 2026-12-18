@@ -62,6 +62,13 @@ public sealed class RollupDefinition
     /// </summary>
     public string? BuildError { get; set; }
 
+    /// <summary>
+    /// The end of the last bucket of <see cref="DataKey"/> a late event was left out of (retention may have deleted events
+    /// there, which building it again would drop from it); null when none was, and when <see cref="DataKey"/> changes.
+    /// Before it, a rollup started later may count events this one doesn't.
+    /// </summary>
+    public DateTimeOffset? LateSkippedTo { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }

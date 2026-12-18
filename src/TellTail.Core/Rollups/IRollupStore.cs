@@ -69,8 +69,9 @@ public interface IRollupStore
 /// where an older rollup may still count events since deleted (late ones built in later aside).
 /// </param>
 /// <param name="Started">
-/// When it was started: it has counted every event stored then or since (from its floor on), so one started later holds
-/// nothing it doesn't, and may lack events deleted in between.
+/// When it was started: it has counted every event stored then or since (from its floor on), but for late ones left out
+/// because retention may have deleted others there; so one started later holds nothing else it doesn't, and may lack
+/// events deleted in between.
 /// </param>
 public sealed record RollupProgress(
     DateTimeOffset Watermark, string Signature, DateTimeOffset Since, DateTimeOffset Started, DateTimeOffset? Floor = null)

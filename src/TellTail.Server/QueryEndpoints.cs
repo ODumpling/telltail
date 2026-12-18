@@ -140,7 +140,8 @@ public static class QueryEndpoints
             Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
         };
 
-        // From a rollup that matches, where one has built part of the range (the same result, read faster); else the events.
+        // From a rollup that matches, where one has built part of the range (faster; its buckets outlive the events they
+        // count); else the events.
         var result = (request.Rollups == false ? null : await rollups.TryAggregateAsync(aggregation, cancellationToken))
             ?? await events.AggregateAsync(aggregation, cancellationToken);
         var drilldown = Drilldown.Of(query, computed, now, signalFilter);

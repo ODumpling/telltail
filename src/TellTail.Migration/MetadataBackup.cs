@@ -521,8 +521,8 @@ public static class MetadataBackup
 
         // How far retention may have deleted this store's events (the backup's limits replace these, as a save does).
         var retention = await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken);
-        // The rollups built here, by data key: their buckets are up to date.
-        var built = await db.Rollups.AsNoTracking().Select(r => r.DataKey).ToListAsync(cancellationToken);
+        // The rollups built here, by data key: their buckets are up to date, but for the late events left out of them.
+        var built = await db.Rollups.AsNoTracking().ToDictionaryAsync(r => r.DataKey, r => r.LateSkippedTo, cancellationToken);
         foreach (var type in types.Reverse())
         {
             var delete = $"DELETE FROM {Table(type)}";
@@ -560,12 +560,20 @@ public static class MetadataBackup
         // A restored rollup nothing here builds any more (deleted, or changed, since the backup) may have missed late events
         // meanwhile (noted only for rollups there are): built again from the events, under a new data key. Whatever the
         // event store holds of it: buckets it lists none of now may still have been written since.
-        var stale = await db.Rollups.AsNoTracking().Where(r => !built.Contains(r.DataKey)).Select(r => new { r.Id }).ToListAsync(cancellationToken);
-        foreach (var rollup in stale)
+        foreach (var rollup in await db.Rollups.AsNoTracking().Select(r => new { r.Id, r.DataKey }).ToListAsync(cancellationToken))
         {
+            if (built.TryGetValue(rollup.DataKey, out var skipped))
+            {
+                // Its buckets are the ones here, so what was left out of them is as here too, not as of the backup.
+                await db.Rollups.Where(r => r.Id == rollup.Id).ExecuteUpdateAsync(set => set.SetProperty(r => r.LateSkippedTo, skipped), cancellationToken);
+                continue;
+            }
+
             var (key, at) = (Guid.NewGuid(), now);
             await db.Rollups.Where(r => r.Id == rollup.Id).ExecuteUpdateAsync(
-                set => set.SetProperty(r => r.DataKey, key).SetProperty(r => r.DataKeyAt, at).SetProperty(r => r.BuildError, (string?)null), cancellationToken);
+                set => set.SetProperty(r => r.DataKey, key).SetProperty(r => r.DataKeyAt, at).SetProperty(r => r.BuildError, (string?)null)
+                    .SetProperty(r => r.LateSkippedTo, (DateTimeOffset?)null),
+                cancellationToken);
         }
 
         if (db.Database.IsNpgsql())

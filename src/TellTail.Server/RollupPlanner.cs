@@ -78,10 +78,11 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// Answers a <c>select</c> query from a rollup when one matches it (<see cref="RollupMatcher"/>) and has built some of
 /// its range: the buckets the rollup has (whole buckets inside the range, before its watermark, not expired), plus the
 /// events in the rest of the range, aggregated the same way, so the result is the one the events give (sums and averages
-/// up to floating-point rounding). Of several that match: where the range starts before one of them was started, the one
+/// up to floating-point rounding; with events deleted since counted too, and late ones left out where they may have been). Of several that match: where the range starts before one of them was started, the one
 /// started first (it counted every event the other did, and may hold some deleted before the other was started), unless
-/// the other's buckets go back further; then the one whose buckets go back furthest; then the one covering the most of
-/// the range; then the longest interval; then the oldest. Buckets before a rollup's floor (expired) are never read.
+/// late events were left out of its buckets there, or the other's buckets go back further, or on over times more than a
+/// day ago; then the one whose buckets go back furthest; then one no late events were left out of; then the one covering
+/// the most of the range; then the longest interval; then the oldest. Buckets before a rollup's floor (expired) are never read.
 /// </summary>
 /// <remarks>
 /// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) asks, and only for a query with a range
@@ -137,8 +138,9 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
 
             // The first bucket it still has: where it started, unless it has expired buckets since.
             var since = Later(built.Since, Later(Cutoff(entry.Definition, now), built.Floor))!.Value;
-            var reach = new Reach(covered.From, covered.To, since, built.Started, shape.Interval);
-            if (best is not { } b || Better(aggregation.From, reach, b.Reach))
+            var lacking = entry.Definition.LateSkippedTo is { } skipped && (covered.From is not { } first || first < skipped);
+            var reach = new Reach(covered.From, covered.To, since, built.Started, shape.Interval, lacking);
+            if (best is not { } b || Better(aggregation.From, now, reach, b.Reach))
             {
                 best = (entry, match, reach);
             }
@@ -225,9 +227,12 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
 
     /// <summary>
     /// What a rollup would answer of a query's range: its buckets from <paramref name="From"/> (null: the start) to
-    /// <paramref name="To"/>; its first bucket is <paramref name="Since"/> (where it started, or its first not expired).
+    /// <paramref name="To"/>; its first bucket is <paramref name="Since"/> (where it started, or its first not expired);
+    /// <paramref name="Lacking"/> when late events were left out of buckets it would read
+    /// (<see cref="RollupDefinition.LateSkippedTo"/>).
     /// </summary>
-    private readonly record struct Reach(DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since, DateTimeOffset Started, TimeSpan Interval)
+    private readonly record struct Reach(
+        DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since, DateTimeOffset Started, TimeSpan Interval, bool Lacking)
     {
         // The first bucket the query reads that it counted events for when it was started.
         public DateTimeOffset First => From is { } from && from > Since ? from : Since;
@@ -235,16 +240,18 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
 
     // Where the range starts before one was started, events may have been deleted before it was, which the one started
     // first holds, as it does all the other counted (whatever the other's first bucket: late events are built in before
-    // it too), so it wins when it's read from no later than the other's first bucket. Not when it is built more than a
-    // day less far: only the last day's events are sure to be there still (retention is in whole days).
-    // Then, where the range starts before one's first bucket, the one whose first bucket read is earlier wins; then the
-    // one covering more of the range (from the start beats any start); then the longer interval (fewer rows).
-    private static bool Better(DateTimeOffset? start, Reach a, Reach b)
+    // it too), so it wins when it's read from no later than the other's first bucket. Not when late events were left out
+    // of it there, which the other may count; nor when the other is read further, unless only over the last day, whose
+    // events are sure to be there still (retention is in whole days).
+    // Then, where the range starts before one's first bucket, the one whose first bucket read is earlier wins; then one
+    // that lacks no late events (read as far, but for the last day); then the one covering more of the range (from the start beats any start); then the
+    // longer interval (fewer rows).
+    private static bool Better(DateTimeOffset? start, DateTimeOffset now, Reach a, Reach b)
     {
         if (a.Started != b.Started && (start is null || start < (a.Started > b.Started ? a.Started : b.Started)))
         {
             var (first, later) = a.Started < b.Started ? (a, b) : (b, a);
-            if ((first.From is not { } from || from <= later.First) && later.To - first.To <= TimeSpan.FromDays(1))
+            if (!first.Lacking && (first.From is not { } from || from <= later.First) && Reaches(first, later))
             {
                 return a.Started < b.Started;
             }
@@ -253,6 +260,11 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         if ((start is null || start < (a.Since > b.Since ? a.Since : b.Since)) && a.First != b.First)
         {
             return a.First < b.First;
+        }
+
+        if (a.Lacking != b.Lacking && (a.Lacking ? Reaches(b, a) : Reaches(a, b)))
+        {
+            return b.Lacking;
         }
 
         if ((a.From is null) != (b.From is null))
@@ -268,6 +280,9 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         }
 
         return aSpan != bSpan ? aSpan > bSpan : a.Interval > b.Interval;
+
+        // Whether nothing is lost past where one's buckets end by reading it rather than the other.
+        bool Reaches(Reach one, Reach other) => other.To <= one.To || one.To >= now - TimeSpan.FromDays(1);
     }
 
     [LoggerMessage(LogLevel.Warning, "Reading rollup {Rollup} failed; the query reads the events instead")]
