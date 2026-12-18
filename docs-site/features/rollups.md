@@ -70,32 +70,36 @@ The cluster leader builds them, every `Rollups:Interval` (a minute):
    longer).
 2. Each pass, it builds the buckets that closed at least `Rollups:Lag` ago (5 minutes), a day of buckets per write,
    skipping stretches without events. A rollup catching up with a long history builds a few weeks per pass, so a new
-   one over a year of events is ready within the hour; until then queries read its buckets as far as they go.
+   one over a year of events is ready within the hour; until then queries read its buckets as far as they go. One
+   that fell behind its own retention (the leader was away) skips the buckets that expired meanwhile.
 3. Buckets past its retention are deleted, hourly.
 
 Writes are idempotent: each reads a range of events and replaces that range's buckets, and the rollup's progress
 (`builtTo`, its watermark) only moves past a range once it is written, so a leader that fails over part-way and the
 next one that writes the same range again leave it right. In the embedded store, a range whose
-[archived](/operations/tiered-storage) segments are more than the archive cache holds is written in parts, so a build
-downloads a cacheful at a time and isn't held to `Storage:Archive:MaxQueryBytes`; a single bucket bigger than that
-(a day's bucket of a busy day) is summed from the parts.
+[archived](/operations/tiered-storage) segments are more than the archive cache holds reads them a cacheful at a time
+(each downloaded once) and adds up their partial aggregates, so a build isn't held to
+`Storage:Archive:MaxQueryBytes`.
 
 **Failures.** A rollup that can't be built (its writes fail) is shown as **Failing** (`status: failing`, with `error`
 saying why) until a pass builds it again; each pass tries, and the other rollups build meanwhile. Queries read its
 buckets as far as they're built, and the events for the rest.
 
 **Clocks.** The leader builds the buckets that closed `Rollups:Lag` ago by its own clock, and each node notes late
-events by its own: keep the nodes' clocks well within half of `Rollups:Lag` of each other (NTP does), or a node whose
-clock is behind the leader's may not note an event the leader has already built past.
+events by its own clock and its own `Rollups:Lag`: set the same `Rollups:Lag` on every node, and keep their clocks
+well within half of it of each other (NTP does), or a node may not note an event the leader has already built past.
 
 **Late events.** An event that arrives after its bucket was built (an agent catching up, a backfill, a clock behind)
-would be missing from the rollup. Every node notes the hours of events committed more than half of `Rollups:Lag`
-after their timestamp, and saves them every 2 seconds; the leader then builds those hours again in each rollup that has
-passed them, the first 48 hours noted each pass (a day of buckets per write). The hours a rollup fails to build are
-noted again for it alone, and tried each pass until it builds them, while the others move on. Limits: a node that
-stops within those 2 seconds loses its notes; events imported with the `migrate events` command bypass ingest and
-aren't noted; and a rollup doesn't build again hours older than the event retention that may apply to its events (less
-an hour), since retention may have deleted some of them, which a rewrite would drop from buckets that still count them:
+would be missing from the rollup. Every node (with rollups on or off) notes the hours of events committed more than half
+of `Rollups:Lag` after their timestamp, each from its earliest late event, and saves them every 2 seconds (one note
+an hour, however often it is noted); the leader then builds each hour again from that event's bucket in each rollup
+that has built past it, the first 48 hours noted each pass (a day of buckets per write). The hours a rollup fails to
+build are noted again for it alone, and tried each pass until it builds them, while the others move on. Until an hour
+is built again, queries over it from the rollup miss its late events (a pass or two). Limits: a node that stops within
+those 2 seconds loses its notes; events imported with the `migrate events` command bypass ingest and aren't noted; and
+a rollup doesn't build again buckets that start before the event retention that may apply to its events (less an
+hour; with a day's interval, a late event up to a day inside that isn't built in either), since retention may have
+deleted some of their events, which a rewrite would drop from buckets that still count them:
 the **Events** setting and each [retention rule](/operations/retention#rules-by-level-or-filter), unless its filter and
 the rollup's can't match the same event (both compare the same property with `=` or `in` and share no value, such as
 a rule for `@Service = 'debug'` and a rollup of `@Service = 'payments'`). Retention made longer still counts as the
@@ -134,8 +138,8 @@ definitions are metadata, in [metadata backups](/operations/backup).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `Rollups:Enabled` | `true` | Build rollups and note late events. `false`: queries still read what was built |
+| `Rollups:Enabled` | `true` | Build rollups (on the leader). `false`: queries still read what was built; late events are still noted, and built in once it's back on |
 | `Rollups:Interval` | `00:01:00` | How often the leader builds |
-| `Rollups:Lag` | `00:05:00` | How long after a bucket ends it is built |
+| `Rollups:Lag` | `00:05:00` | How long after a bucket ends it is built (the same on every node) |
 
 See [Configuration](/reference/configuration#rollups).

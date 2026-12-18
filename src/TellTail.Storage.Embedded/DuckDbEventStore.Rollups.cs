@@ -91,32 +91,15 @@ public sealed partial class DuckDbEventStore : IRollupStore
     /// watermark) in the same transaction. Refused (nothing written) when the rollup isn't there any more, when
     /// <see cref="RollupWrite.Advance"/> finds the watermark elsewhere than <see cref="RollupWrite.From"/>, or when a range
     /// written again reaches past the watermark.
+    /// <para>
+    /// Downloads are bounded by the archive cache, not by <c>MaxQueryBytes</c> (a maintenance lease, as retention's): a
+    /// range whose archived segments are more than the cache holds reads them a cacheful at a time (each released before
+    /// the next is downloaded, each downloaded once), and adds up their partial aggregates once all are read.
+    /// </para>
     /// </remarks>
     public async Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(write);
-        if (await WriteRollupPartAsync(write, cancellationToken))
-        {
-            return;
-        }
-
-        // More archived data than the cache holds: written in halves (whole buckets), each downloading only its own
-        // segments. Advancing, the first half moves the watermark to where the second starts.
-        var buckets = (write.To - write.From).Ticks / write.Shape.Interval.Ticks;
-        var middle = write.From + (write.Shape.Interval * (buckets / 2));
-        await WriteRollupAsync(write with { To = middle }, cancellationToken);
-        await WriteRollupAsync(write with { From = middle }, cancellationToken);
-    }
-
-    /// <summary>
-    /// Writes <paramref name="write"/> in one transaction, unless it spans more than a bucket and its archived segments
-    /// are more than the archive cache holds (false, nothing written). Downloads are bounded that way, not by
-    /// <c>MaxQueryBytes</c> (a maintenance lease, as retention's): a bucket bigger than the limit still builds. A single
-    /// bucket of more than the cache holds reads its segments a cacheful at a time (each released before the next is
-    /// downloaded), and adds up their partial aggregates once all are read.
-    /// </summary>
-    private async Task<bool> WriteRollupPartAsync(RollupWrite write, CancellationToken cancellationToken)
-    {
         using var lease = EnterMaintenance();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -129,11 +112,6 @@ public sealed partial class DuckDbEventStore : IRollupStore
 
         var budget = _archiveCache?.Capacity ?? long.MaxValue;
         var archivedBytes = segments.Sum(s => _archived.GetValueOrDefault(s.Path)?.Bytes ?? 0);
-        if (archivedBytes > budget && write.To - write.From > write.Shape.Interval)
-        {
-            return false;
-        }
-
         var watermark = await RollupWatermarkAsync(connection, write.Key, cancellationToken)
             ?? throw new InvalidOperationException($"Rollup {write.Key} isn't in the store (deleted meanwhile).");
         if (write.Advance ? watermark != write.From : write.To > watermark)
@@ -214,7 +192,6 @@ public sealed partial class DuckDbEventStore : IRollupStore
         }
 
         await transaction.CommitAsync(cancellationToken);
-        return true;
     }
 
     private static Task DeleteRollupRowsAsync(DuckDBConnection connection, RollupWrite write, CancellationToken cancellationToken) =>
@@ -294,7 +271,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        if (await RollupStateAsync(connection, aggregation.Key, cancellationToken) is not { } state || !state.Covers(aggregation.RowsFrom, aggregation.RowsTo))
+        if (await RollupStateAsync(connection, aggregation.Key, cancellationToken) is not { } state || !state.Covers(shape.Signature, aggregation.RowsFrom, aggregation.RowsTo))
         {
             throw new InvalidOperationException($"Rollup {aggregation.Key} no longer covers {aggregation.RowsFrom:O} to {aggregation.RowsTo:O}.");
         }

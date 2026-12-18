@@ -1,10 +1,9 @@
 ﻿using System;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 
 #nullable disable
 
-namespace TellTail.Data.Migrations.Postgres
+namespace TellTail.Data.Migrations.Sqlite
 {
     /// <inheritdoc />
     public partial class Rollups : Migration
@@ -15,7 +14,7 @@ namespace TellTail.Data.Migrations.Postgres
             migrationBuilder.AddColumn<string>(
                 name: "DeletedBefore",
                 table: "RetentionSettings",
-                type: "text",
+                type: "TEXT",
                 nullable: false,
                 defaultValue: "[]");
 
@@ -23,10 +22,11 @@ namespace TellTail.Data.Migrations.Postgres
                 name: "RollupLateHours",
                 columns: table => new
                 {
-                    Id = table.Column<long>(type: "bigint", nullable: false)
-                        .Annotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn),
-                    Hour = table.Column<long>(type: "bigint", nullable: false),
-                    DataKey = table.Column<Guid>(type: "uuid", nullable: true)
+                    Id = table.Column<long>(type: "INTEGER", nullable: false)
+                        .Annotation("Sqlite:Autoincrement", true),
+                    Hour = table.Column<long>(type: "INTEGER", nullable: false),
+                    FromTicks = table.Column<long>(type: "INTEGER", nullable: false),
+                    DataKey = table.Column<Guid>(type: "TEXT", nullable: true)
                 },
                 constraints: table =>
                 {
@@ -37,18 +37,18 @@ namespace TellTail.Data.Migrations.Postgres
                 name: "Rollups",
                 columns: table => new
                 {
-                    Id = table.Column<int>(type: "integer", nullable: false)
-                        .Annotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn),
-                    Name = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
-                    NormalizedName = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
-                    Description = table.Column<string>(type: "character varying(500)", maxLength: 500, nullable: true),
-                    Query = table.Column<string>(type: "character varying(4096)", maxLength: 4096, nullable: false),
-                    Interval = table.Column<TimeSpan>(type: "interval", nullable: false),
-                    RetainDays = table.Column<int>(type: "integer", nullable: true),
-                    DataKey = table.Column<Guid>(type: "uuid", nullable: false),
-                    BuildError = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: true),
-                    CreatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
-                    UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
+                    Id = table.Column<int>(type: "INTEGER", nullable: false)
+                        .Annotation("Sqlite:Autoincrement", true),
+                    Name = table.Column<string>(type: "TEXT", maxLength: 100, nullable: false),
+                    NormalizedName = table.Column<string>(type: "TEXT", maxLength: 100, nullable: false),
+                    Description = table.Column<string>(type: "TEXT", maxLength: 500, nullable: true),
+                    Query = table.Column<string>(type: "TEXT", maxLength: 4096, nullable: false),
+                    Interval = table.Column<TimeSpan>(type: "TEXT", nullable: false),
+                    RetainDays = table.Column<int>(type: "INTEGER", nullable: true),
+                    DataKey = table.Column<Guid>(type: "TEXT", nullable: false),
+                    BuildError = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: true),
+                    CreatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
+                    UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false)
                 },
                 constraints: table =>
                 {

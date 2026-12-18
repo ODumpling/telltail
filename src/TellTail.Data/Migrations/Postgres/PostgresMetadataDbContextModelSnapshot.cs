@@ -1516,6 +1516,9 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<Guid?>("DataKey")
                         .HasColumnType("uuid");
 
+                    b.Property<long>("FromTicks")
+                        .HasColumnType("bigint");
+
                     b.Property<long>("Hour")
                         .HasColumnType("bigint");
 

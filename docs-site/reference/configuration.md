@@ -370,9 +370,9 @@ See [Rollups](/features/rollups).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `Rollups:Enabled` | `true` | Build rollups (on the leader) and note late events (on every node). `false`: queries still read what was built, up to where it was built |
+| `Rollups:Enabled` | `true` | Build rollups (on the leader). `false`: queries still read what was built, up to where it was built (without events that arrive late meanwhile); every node notes late events either way, so they're built in once it's back on |
 | `Rollups:Interval` | `00:01:00` | How often the leader builds the buckets that closed since its last pass; from 1 second to 1 day |
-| `Rollups:Lag` | `00:05:00` | How long after a bucket ends it is built. Events committed more than half of this after their timestamp are late: their hours are built again. From 1 minute to 1 day |
+| `Rollups:Lag` | `00:05:00` | How long after a bucket ends it is built. Events committed more than half of this after their timestamp are late: their hours are built again. From 1 minute to 1 day; set the same on every node |
 
 ## Assistant
 

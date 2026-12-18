@@ -320,29 +320,94 @@ public sealed class RollupTests : IAsyncDisposable
         await store.AggregateRollupAsync(old with { RowsFrom = floor }, Ct);
     }
 
-    // A late event's hour noted while a save of that hour runs (after its rebuild read the events) is saved again.
+    // A late event's hour noted while a save of that hour runs (after its rebuild read the events) is saved again: a
+    // note committed after the first, replacing it (one note an hour, from its earliest late event).
     [Fact]
     public async Task An_hour_noted_during_a_save_is_saved_again()
     {
         RollupLateEvents? late = null;
-        var during = DateTimeOffset.UtcNow.AddHours(-3);
-        var interceptor = new SaveHook(() => late!.OnCommitted([Event(during.AddMinutes(1))]));
+        var hour = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-3), TimeSpan.FromHours(1));
+        var interceptor = new SaveHook(() => late!.OnCommitted([Event(hour.AddMinutes(40))]));
         var server = Server(services: services => services.ConfigureDbContext<TellTail.Data.SqliteMetadataDbContext>(o => o.AddInterceptors(interceptor)));
 
-        // On its own (the server's doesn't run: rollups are off in tests), so nothing else saves meanwhile.
+        // On its own, so nothing else notes meanwhile.
         late = new RollupLateEvents(
             server.Services.GetRequiredService<IServiceScopeFactory>(), Microsoft.Extensions.Options.Options.Create(new RollupOptions()), TimeProvider.System,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<RollupLateEvents>.Instance);
         using var scope = server.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
 
-        late.OnCommitted([Event(during)]);
+        late.OnCommitted([Event(hour.AddMinutes(20)), Event(hour.AddMinutes(30))]);
         interceptor.Armed = true;
         await late.FlushAsync(Ct);
         interceptor.Armed = false;
-        Assert.Equal(1, await db.RollupLateHours.CountAsync(Ct));
+        var first = Assert.Single(await db.RollupLateHours.AsNoTracking().ToListAsync(Ct));
+        Assert.Equal((RollupLateEvents.HourOf(hour), TimeSpan.FromMinutes(20).Ticks), (first.Hour, first.FromTicks));
         await late.FlushAsync(Ct);
-        Assert.Equal(2, await db.RollupLateHours.CountAsync(Ct));
+        var again = Assert.Single(await db.RollupLateHours.AsNoTracking().ToListAsync(Ct));
+        Assert.True(again.Id > first.Id, "The hour wasn't saved again.");
+        Assert.Equal((first.Hour, first.FromTicks), (again.Hour, again.FromTicks));
+    }
+
+    // Late events are noted with rollups off (on this node, or everywhere for a while), so their hours are built again
+    // once the leader builds; an hour noted again and again stays one note, from its earliest late event.
+    [Fact]
+    public async Task Late_events_are_noted_with_rollups_off_one_note_an_hour()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var late = server.Services.GetRequiredService<RollupLateEvents>();
+        var hour = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-5), TimeSpan.FromHours(1));
+        using var scope = server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+        async Task<List<(long, long)>> NotesAsync() => [.. (await db.RollupLateHours.AsNoTracking().ToListAsync(Ct)).Select(n => (n.Hour, n.FromTicks)).Order()];
+
+        await IngestAsync(client, hour.AddMinutes(30), hour.AddMinutes(40));
+        await late.FlushAsync(Ct);
+        Assert.Equal([(RollupLateEvents.HourOf(hour), TimeSpan.FromMinutes(30).Ticks)], await NotesAsync());
+
+        await IngestAsync(client, hour.AddMinutes(50), hour.AddMinutes(55));
+        await late.FlushAsync(Ct);
+        await IngestAsync(client, hour.AddMinutes(10), hour.AddMinutes(15));
+        await IngestAsync(client, hour.AddHours(1), hour.AddHours(1).AddMinutes(5));
+        await late.FlushAsync(Ct);
+        Assert.Equal([(RollupLateEvents.HourOf(hour), TimeSpan.FromMinutes(10).Ticks), (RollupLateEvents.HourOf(hour) + 1, 0)], await NotesAsync());
+    }
+
+    // An event committed late but after a rollup's watermark (not late for it) builds nothing again; one before builds
+    // its bucket on, not the hour's earlier buckets.
+    [Fact]
+    public async Task Late_events_build_again_only_the_buckets_from_theirs()
+    {
+        var server = Server(services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var late = server.Services.GetRequiredService<RollupLateEvents>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddHours(-2), now.AddMinutes(-10));
+        var rollup = await CreateAsync(client, new { name = "minutes", query = "select count(*)", interval = "1m" });
+        await late.FlushAsync(Ct);
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        var watermark = Assert.Single(await store.ListRollupsAsync(Ct)).Value.Watermark;
+
+        // Three minutes late, at a rollup built to five minutes ago.
+        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = now.AddMinutes(-3), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await late.FlushAsync(Ct);
+        var pass = await runner.RunAsync(now, Ct);
+        Assert.Equal((0, 1), (pass.Written, pass.LateHours));
+
+        // Twenty minutes late: from its bucket to the watermark.
+        var written = store.Written.Count;
+        var at = watermark.AddMinutes(-15).AddSeconds(10);
+        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = at, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+        await late.FlushAsync(Ct);
+        pass = await runner.RunAsync(now, Ct);
+        Assert.Equal((1, 1), (pass.Written, pass.LateHours));
+        var write = Assert.Single(store.Written.Skip(written));
+        var hourEnd = RollupLateEvents.HourStart(RollupLateEvents.HourOf(at)) + TimeSpan.FromHours(1);
+        Assert.Equal((RollupPlanner.AlignDown(at, TimeSpan.FromMinutes(1)), hourEnd < watermark ? hourEnd : watermark), (write.From, write.To));
+        await AssertFromRollupAsync(client, rollup.Query + " group by time(1m)", now.AddHours(-3));
     }
 
     // Late hours: each rollup's within the retention that may hold its events (a rule whose filter can't match them
@@ -515,6 +580,82 @@ public sealed class RollupTests : IAsyncDisposable
         var pass = await runner.RunAsync(now, Ct);
         Assert.Equal((1, 0, (string?)null), (pass.LateHours, pass.Written, pass.Error));
         Assert.Equal(built.GetProperty("rows").GetRawText(), (await QueryAsync(client, range)).GetProperty("rows").GetRawText());
+    }
+
+    // Of two rollups matching a query that starts before both, the one whose buckets go back further answers: one that
+    // started earlier but has expired its buckets since holds less than one started later and keeping them all.
+    [Fact]
+    public async Task A_query_reads_the_rollup_whose_buckets_go_back_furthest()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var now = DateTimeOffset.UtcNow;
+        var hour = TimeSpan.FromHours(1);
+        await IngestAsync(client, now.AddDays(-5), now.AddHours(-1));
+        await CreateAsync(client, new { name = "kept", query = "select count(*)", interval = "1h", retainDays = 2 });
+        await CreateAsync(client, new { name = "all", query = "select count(*)", interval = "1h" });
+        Dictionary<string, Guid> keys;
+        using (var scope = server.Services.CreateScope())
+        {
+            keys = await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.ToDictionaryAsync(r => r.Name, r => r.DataKey, Ct);
+        }
+
+        // "kept" started ten days back (where the oldest event was then) and has expired all but its last two days; "all"
+        // started at the oldest event now, five days back.
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        var shape = RollupShape.Parse("select count(*)", hour);
+        var built = RollupPlanner.AlignDown(now.AddHours(-1), hour);
+        async Task BuildAsync(Guid key, DateTimeOffset from)
+        {
+            await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+            for (var at = from; at < built; at += TimeSpan.FromDays(1))
+            {
+                await store.WriteRollupAsync(new RollupWrite(key, shape, at, at.AddDays(1) < built ? at.AddDays(1) : built, Advance: true), Ct);
+            }
+        }
+
+        await BuildAsync(keys["kept"], RollupPlanner.AlignDown(now.AddDays(-10), hour));
+        await store.ExpireRollupAsync(keys["kept"], RollupPlanner.AlignDown(now.AddDays(-2).AddHours(-1), hour), Ct);
+        await BuildAsync(keys["all"], RollupPlanner.AlignDown(now.AddDays(-5), hour));
+        server.Services.GetRequiredService<RollupCatalog>().ProgressChanged();
+
+        var result = await QueryAsync(client, new { query = "select count(*)", from = now.AddDays(-7), to = now.AddHours(-1) });
+        Assert.Equal("all", result.GetProperty("rollup").GetProperty("name").GetString());
+        await AssertFromRollupAsync(client, "select count(*)", now.AddDays(-7), now.AddHours(-1));
+    }
+
+    // A rollup kept for less than it builds behind starts where it builds to, with nothing to build; one whose leader was
+    // away past its retention skips the buckets that expired meanwhile instead of building them only to delete them.
+    [Fact]
+    public async Task A_rollup_builds_only_the_buckets_its_retention_keeps()
+    {
+        var server = Server(
+            new() { ["Rollups:Lag"] = "1.00:00:00" },
+            s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var now = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-12), TimeSpan.FromDays(1)).AddHours(12);
+        await IngestAsync(client, now.AddDays(-6), now);
+
+        await CreateAsync(client, new { name = "daily", query = "select count(*)", interval = "1d", retainDays = 1 });
+        var pass = await runner.RunAsync(now, Ct);
+        Assert.Equal((0, 1, (string?)null), (pass.Written, pass.Started, pass.Error));
+        var until = RollupPlanner.AlignDown(now.AddDays(-1), TimeSpan.FromDays(1));
+        var daily = Assert.Single(await store.ListRollupsAsync(Ct)).Value;
+        Assert.Equal((until, until, (DateTimeOffset?)until), (daily.Since, daily.Watermark, daily.Floor));
+
+        await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h", retainDays = 2 });
+        Assert.Null((await runner.RunAsync(now.AddDays(-3), Ct)).Error);
+        var key = (await store.ListRollupsAsync(Ct)).Single(p => p.Value.Signature != daily.Signature).Key;
+        var written = store.Written.Count;
+        Assert.Null((await runner.RunAsync(now, Ct)).Error);
+        var expiry = RollupPlanner.AlignDown(now.AddDays(-2).AddHours(-1), TimeSpan.FromHours(1));
+        var writes = store.Written.Skip(written).Where(w => w.Key == key).ToList();
+        Assert.NotEmpty(writes);
+        Assert.All(writes, w => Assert.True(w.From >= expiry, $"Wrote from {w.From:O}, before {expiry:O}."));
+        var hourly = (await store.ListRollupsAsync(Ct))[key];
+        Assert.Equal((now.AddDays(-1), (DateTimeOffset?)expiry), (hourly.Watermark, hourly.Floor));
     }
 
     // An event's hour, from its ticks: one tick before an hour ends is in that hour (as hours of a double, it would be the next).
@@ -699,6 +840,18 @@ public sealed class RollupTests : IAsyncDisposable
         }
 
         Assert.Equal((Time(rowsFrom), Time(rowsTo)!.Value), covered);
+    }
+
+    // A range ending in year 1's first buckets (of an interval that doesn't divide the time from there to the epoch) has
+    // no bucket boundary to read to: none is read, rather than a bucket start before year 1.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("2026-11-02T00:00:00Z")]
+    public void A_query_ending_in_year_1_reads_no_buckets(string? from)
+    {
+        var watermark = DateTimeOffset.Parse("2026-11-03T00:00:00Z", CultureInfo.InvariantCulture);
+        var to = DateTimeOffset.MinValue.AddMinutes(1);
+        Assert.Null(RollupPlanner.Coverage(from is null ? null : DateTimeOffset.Parse(from, CultureInfo.InvariantCulture), to, watermark, TimeSpan.FromMinutes(7), null));
     }
 
     /// <summary>Leads only once <see cref="Lead"/> is called.</summary>

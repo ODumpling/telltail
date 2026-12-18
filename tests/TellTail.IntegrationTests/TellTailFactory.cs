@@ -89,8 +89,17 @@ public class TellTailFactory : WebApplicationFactory<Program>
         // Tests that count segments seal on their own schedule; compaction tests turn it on.
         builder.UseSetting("Storage:Compaction:Enabled", "false");
 
-        // Rollup tests run the leader's pass themselves (RollupRunner.RunAsync), as of a time they pick.
+        // Rollup tests run the leader's pass themselves (RollupRunner.RunAsync), as of a time they pick, and save the
+        // hours of late events themselves (RollupLateEvents.FlushAsync), so nothing else saves or takes them meanwhile.
         builder.UseSetting("Rollups:Enabled", "false");
+        builder.ConfigureTestServices(s =>
+        {
+            foreach (var saver in s.Where(d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(RollupLateEventsSaver)).ToList())
+            {
+                s.Remove(saver);
+            }
+        });
+
         foreach (var (key, value) in _settings)
         {
             builder.UseSetting(key, value);

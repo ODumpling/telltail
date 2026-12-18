@@ -134,9 +134,11 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
                 continue;
             }
 
-            if (best is not { } b || Better(aggregation.From, (covered.From, covered.To, built.Since), shape.Interval, (b.From, b.To, b.Since), b.Match.Shape.Interval))
+            // The first bucket it still has: where it started, unless it has expired buckets since.
+            var since = Later(built.Since, Later(Cutoff(entry.Definition, now), built.Floor))!.Value;
+            if (best is not { } b || Better(aggregation.From, (covered.From, covered.To, since), shape.Interval, (b.From, b.To, b.Since), b.Match.Shape.Interval))
             {
-                best = (entry, match, covered.From, covered.To, built.Since);
+                best = (entry, match, covered.From, covered.To, since);
             }
         }
 
@@ -168,6 +170,12 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
     public static (DateTimeOffset? From, DateTimeOffset To)? Coverage(
         DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset watermark, TimeSpan interval, DateTimeOffset? cutoff)
     {
+        if (to is { } end && end.UtcTicks < 2 * interval.Ticks)
+        {
+            // Ends before a bucket boundary there is (year 1): nothing built there.
+            return null;
+        }
+
         DateTimeOffset? rowsFrom = null;
         if (from is { } f)
         {
@@ -213,8 +221,9 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         return down == time ? down : down + interval;
     }
 
-    // Where the range starts before one started (Since, more than a bucket apart: not just aligned differently), the one
-    // started earlier (holding events since deleted, where the other holds what the events still do) wins; then covering
+    // Where the range starts before one's first bucket (Since: where it started, or its first not expired; more than a
+    // bucket apart: not just aligned differently), the one whose buckets go back further (holding events since deleted,
+    // where the other holds what the events still do) wins; then covering
     // more of the range (from the start beats any start); then the longer interval (fewer rows).
     private static bool Better(
         DateTimeOffset? start, (DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) a, TimeSpan aInterval,

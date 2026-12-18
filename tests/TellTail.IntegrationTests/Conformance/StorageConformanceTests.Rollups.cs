@@ -194,6 +194,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         };
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation, Ct));
         await store.AggregateRollupAsync(aggregation with { RowsFrom = progress.Floor }, Ct);
+
+        // Nor read in another layout (a node with an older one's progress).
+        var other = RollupMatcher.Match(TqlParser.ParseAggregate(Query), RollupShape.Parse(Query, TimeSpan.FromMinutes(5)))!;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation with { Match = other, RowsFrom = progress.Floor }, Ct));
         await store.DeleteRollupAsync(key, Ct);
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation with { RowsFrom = progress.Floor }, Ct));
     }

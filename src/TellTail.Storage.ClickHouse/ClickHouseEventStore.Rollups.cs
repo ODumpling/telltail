@@ -149,7 +149,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
         // As the caller saw it a moment ago, and still so once read (rows go only after the floor moves past them, or
         // after the state goes: RollupRunner.OrphanGrace), else refused: the caller reads the events.
-        if (await RollupStateAsync(aggregation.Key, cancellationToken) is not ({ } state, _) || !state.Covers(aggregation.RowsFrom, aggregation.RowsTo))
+        if (await RollupStateAsync(aggregation.Key, cancellationToken) is not ({ } state, _) || !state.Covers(shape.Signature, aggregation.RowsFrom, aggregation.RowsTo))
         {
             throw new InvalidOperationException($"Rollup {aggregation.Key} no longer covers {aggregation.RowsFrom:O} to {aggregation.RowsTo:O}.");
         }
@@ -227,7 +227,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         }, cancellationToken);
 
         if (await RollupStateAsync(aggregation.Key, cancellationToken) is not ({ } later, _)
-            || later.Since != state.Since || later.Signature != state.Signature || !later.Covers(aggregation.RowsFrom, aggregation.RowsTo))
+            || later.Since != state.Since || !later.Covers(shape.Signature, aggregation.RowsFrom, aggregation.RowsTo))
         {
             throw new InvalidOperationException($"Rollup {aggregation.Key} changed while read ({aggregation.RowsFrom:O} to {aggregation.RowsTo:O}).");
         }

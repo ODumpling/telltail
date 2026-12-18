@@ -1477,6 +1477,9 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<Guid?>("DataKey")
                         .HasColumnType("TEXT");
 
+                    b.Property<long>("FromTicks")
+                        .HasColumnType("INTEGER");
+
                     b.Property<long>("Hour")
                         .HasColumnType("INTEGER");
 

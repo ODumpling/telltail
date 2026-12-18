@@ -76,6 +76,12 @@ public sealed class RollupLateHour
     public long Hour { get; set; }
 
     /// <summary>
+    /// Where in the hour its earliest late event is, in ticks from the hour's start: the hour is built again from that
+    /// event's bucket (none, when the rollup hasn't built that far yet).
+    /// </summary>
+    public long FromTicks { get; set; }
+
+    /// <summary>
     /// The one rollup (by its <see cref="RollupDefinition.DataKey"/>) to build the hour again in: one whose rewrite of it
     /// failed, tried again; null for every rollup.
     /// </summary>

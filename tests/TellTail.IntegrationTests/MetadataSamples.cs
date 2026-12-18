@@ -204,7 +204,7 @@ internal static class MetadataSamples
 
         // Late-event marks for the rollups' leader job (2026-12-01 12:00): for every rollup, and one to try again for one.
         var lateHour = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds() / 3600;
-        db.RollupLateHours.Add(new RollupLateHour { Hour = lateHour });
+        db.RollupLateHours.Add(new RollupLateHour { Hour = lateHour, FromTicks = TimeSpan.FromMinutes(17).Ticks });
         db.RollupLateHours.Add(new RollupLateHour { Hour = lateHour, DataKey = Guid.Parse("8d2c47b3-6f1e-4a09-b5d8-3c7e91a0f264") });
 
         // An error group (the sample ingests no exception), with every status column set.

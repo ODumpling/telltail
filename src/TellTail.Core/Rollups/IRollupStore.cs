@@ -69,9 +69,12 @@ public interface IRollupStore
 /// </param>
 public sealed record RollupProgress(DateTimeOffset Watermark, string Signature, DateTimeOffset Since, DateTimeOffset? Floor = null)
 {
-    /// <summary>Whether its rows hold every bucket from <paramref name="from"/> (null: the start) to <paramref name="to"/>.</summary>
-    public bool Covers(DateTimeOffset? from, DateTimeOffset to) =>
-        to <= Watermark && (Floor is not { } floor || from is { } start && start >= floor);
+    /// <summary>
+    /// Whether its rows hold every bucket from <paramref name="from"/> (null: the start) to <paramref name="to"/>, in
+    /// <paramref name="signature"/>'s layout.
+    /// </summary>
+    public bool Covers(string signature, DateTimeOffset? from, DateTimeOffset to) =>
+        Signature == signature && to <= Watermark && (Floor is not { } floor || from is { } start && start >= floor);
 }
 
 /// <summary>Rows to write: <paramref name="Shape"/>'s partial aggregates of the events from <paramref name="From"/> to <paramref name="To"/>.</summary>
