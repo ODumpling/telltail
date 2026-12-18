@@ -1,4 +1,4 @@
-import type { AuthState, Role } from '@/lib/api'
+import type { AuthState, Role, SourcedRead } from '@/lib/api'
 
 /** Pages shown without the app shell, to signed-out users. */
 export const publicPaths = ['/login', '/setup']
@@ -24,9 +24,10 @@ export function hasRole(auth: AuthState | null | undefined, minimum: Role): bool
 
 /**
  * What a feature reads, for access policies: `unfiltered`, what a row filter can't narrow (error groups, service
- * performance, the service map, profiles, storage totals); `unrestricted`, what no policy applies to (metrics).
+ * performance, the service map, profiles, storage totals); `unrestricted`, what no policy applies to (metrics); a
+ * `SourcedRead`, what is also refused when a policy hides an attribute it is made from.
  */
-export type AccessNeed = 'unfiltered' | 'unrestricted'
+export type AccessNeed = 'unfiltered' | 'unrestricted' | SourcedRead
 
 /**
  * Whether the signed-in user's access policies let them use a feature that `need`s it: an Admin, a user no policy
@@ -35,7 +36,8 @@ export type AccessNeed = 'unfiltered' | 'unrestricted'
 export function accessAllows(auth: AuthState | null | undefined, need: AccessNeed): boolean {
   const access = auth?.user?.access
   if (!access) return true
-  return need === 'unfiltered' && !access.filtersRows && !access.problem
+  if (need === 'unrestricted' || access.filtersRows || access.problem) return false
+  return need === 'unfiltered' || !access.refused.includes(need)
 }
 
 const signedOutKey = 'telltail.signed-out'

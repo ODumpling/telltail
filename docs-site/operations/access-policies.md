@@ -19,7 +19,7 @@ Applies to:         Viewer, Editor; the users alice and bob; the read key "billi
 
 A caller several policies apply to gets **all of them**: their filters ANDed, every attribute any of them hides hidden. Policies only take away; there is no policy that grants more. A user listed by name and also by role gets each policy once.
 
-A change applies at once, on every node: each request works out the caller's policies again. A [live tail](/features/live-tail-signals) stream checks them every `LiveTail:RecheckInterval` (10 seconds; each stream of a connection on its own) and ends when they changed, as it does when the user is disabled; start it again to tail with the new ones.
+A change applies at once, on every node: each request works out the caller's policies again. A [live tail](/features/live-tail-signals) stream checks them, with the user's role as it is then, every `LiveTail:RecheckInterval` (10 seconds; each stream of a connection on its own) and ends when they changed (a role change that brings a policy in or out too), as it does when the user is disabled; start it again to tail with the new ones.
 
 ## What a restricted caller reads
 
@@ -51,7 +51,8 @@ A rule **runs as the user who last saved it** (created, edited or imported in a 
 - A restricted user sees a rule (its state, history and groups) only if it runs as someone restricted by at least their own policies. They don't see rules that run unrestricted, or under other policies, nor can they change them: they are `404`, and a template import that would update one is refused.
 - A rule's results are read through the policies its user has now. When those change (a policy is edited, added or taken away, or someone else saves the rule), its state and groups start over at its next evaluation, without a resolve, and restricted users don't see it until then; its history from before stays for unrestricted users only. An anomaly rule learns its baseline again.
 - Restricted users can't save metric rules, error-group rules (when their policies filter rows or hide `exception.type`, `exception.message` or `exception.stacktrace`), or rules whose query or signals read a hidden attribute.
-- A restricted Editor changes or deletes a notification channel only when they see every rule that notifies it (else the rules they can't see could be sent elsewhere): `403`, and a template import that would update it is refused. The channels list only the rules they see.
+- A restricted Editor changes or deletes a notification channel only when they see every rule that notifies it (else what the rules they can't see read could be sent elsewhere), and a signal or computed field only when they see every rule that reads through it (in its query or its signals; else they could change what those rules read): `403`, and a template import that would update one is refused. The channels list only the rules they see.
+- Saving a rule makes it read as you: the rule editor says so when it reads as someone else now (`runAs` in the API), since your save may let it read, and its channels receive, more than before.
 - A rule whose user is deleted or disabled stops evaluating, with the error *This rule runs as a user who no longer exists or is disabled*: save it again to run it as you.
 
 ## Read API keys

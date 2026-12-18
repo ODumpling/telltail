@@ -544,6 +544,12 @@ public sealed partial class TemplateService(
                 return Fail(SignalItem, template.Title, match, field, problem);
             }
 
+            if (match is not null && !options.CreateOnly && options.Alerts is { } alerts && !await alerts.MayChangeSignalAsync(match.Id, cancellationToken))
+            {
+                // Not one they may change (rules they can't see read through it): another title creates their own.
+                return Fail(SignalItem, template.Title, match, "title", "Alert rules an access policy keeps from you use a signal with this title: give yours another title.");
+            }
+
             var input = new SignalInput(template.Title, template.Filter, template.Group);
             return await ApplyAsync<SignalTemplate>(
                 SignalItem,
@@ -668,7 +674,7 @@ public sealed partial class TemplateService(
             {
                 errors["name"] = [problem];
             }
-            else if (match is not null && options.Alerts is { } alerts && !await alerts.MayChangeChannelAsync(match.Id, cancellationToken))
+            else if (match is not null && !options.CreateOnly && options.Alerts is { } alerts && !await alerts.MayChangeChannelAsync(match.Id, cancellationToken))
             {
                 // Not one they may change (it notifies rules that read what they can't): another name creates their own.
                 errors["name"] = ["A channel with this name notifies alert rules an access policy keeps from you: give yours another name."];
@@ -838,7 +844,7 @@ public sealed partial class TemplateService(
             }
 
             var alerts = options.Alerts;
-            if (alerts is not null && match is not null && !errors.ContainsKey("title") && !await alerts.CanSeeAsync(match, cancellationToken))
+            if (alerts is not null && match is not null && !options.CreateOnly && !errors.ContainsKey("title") && !await alerts.CanSeeAsync(match, cancellationToken))
             {
                 // Not one they may change (it reads what they can't): another title creates their own.
                 errors["title"] = ["An alert rule with this title reads what an access policy keeps from you: give yours another title."];

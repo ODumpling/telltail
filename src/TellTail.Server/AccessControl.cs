@@ -46,6 +46,18 @@ public sealed record DataAccessMetadata(DataAccess Access, IReadOnlyList<string>
 public static class AccessControl
 {
     /// <summary>
+    /// The reads refused to a caller whose policies hide an attribute they are made from (besides any row filter, as
+    /// <see cref="DataAccess.Unfiltered"/> reads), by the name the web app gates its pages on, with those attributes:
+    /// error groups, the service map, HTTP checks (their results are events).
+    /// </summary>
+    public static readonly IReadOnlyList<(string Name, IReadOnlyList<string> Sources)> SourcedReads =
+    [
+        ("errors", ScopedErrorGroupQuery.SourceAttributes),
+        ("serviceMap", ScopedTraceQuery.ServiceMapAttributes),
+        ("httpChecks", HttpCheckRunner.EventAttributes),
+    ];
+
+    /// <summary>
     /// Declares how the endpoint (or every endpoint of the group) reads stored telemetry, and for
     /// <see cref="DataAccess.Unfiltered"/> the attributes what it returns is made from (<paramref name="sources"/>).
     /// </summary>
@@ -121,9 +133,14 @@ public static class AccessControl
 
     /// <summary>
     /// The scope of <paramref name="user"/>: a signed-in user's (by id and role; an Admin's is unrestricted), else a read
-    /// API key's; everything with sign-in off. A caller that is neither reads nothing (403).
+    /// API key's; everything with sign-in off. A caller that is neither reads nothing (403). With
+    /// <paramref name="storedRole"/>, a user's role is read from the store rather than from <paramref name="user"/>: for
+    /// a principal kept longer than a request (a live tail connection's), whose role may have changed since (refused
+    /// when the user is now disabled, gone or without a role). A request's principal has it as stored: its sign-in is
+    /// checked again, roles and all, on every request.
     /// </summary>
-    public static async Task<AccessScope> ResolveAsync(ClaimsPrincipal user, AccessPolicyService policies, bool signInOn, CancellationToken cancellationToken)
+    public static async Task<AccessScope> ResolveAsync(
+        ClaimsPrincipal user, AccessPolicyService policies, bool signInOn, CancellationToken cancellationToken, bool storedRole = false)
     {
         if (!signInOn)
         {
@@ -134,7 +151,10 @@ public static class AccessControl
         {
             var id = user.FindFirstValue(ClaimTypes.NameIdentifier)
                 ?? throw new AccessDeniedException("Sign in again: your session doesn't say who you are.");
-            return await policies.ScopeForUserAsync(id, role, cancellationToken);
+            return storedRole
+                ? await policies.ScopeForStoredUserAsync(id, cancellationToken)
+                    ?? throw new AccessDeniedException("Sign in again: your account is disabled or has no role.")
+                : await policies.ScopeForUserAsync(id, role, cancellationToken);
         }
 
         if (ApiKeyAuthentication.GetApiKeyId(user) is { } keyId)

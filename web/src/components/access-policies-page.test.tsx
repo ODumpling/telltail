@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { parseHidden } from '@/lib/access-policies'
-import type { AccessPolicy, User } from '@/lib/api'
+import type { AccessPolicy, SourcedRead, User } from '@/lib/api'
 import { renderApp, signedIn } from '@/test/render-app'
 
 function policy(overrides: Partial<AccessPolicy>): AccessPolicy {
@@ -46,12 +46,12 @@ function stubApi(routes: Record<string, Handler>, auth: () => Response = signedI
   return fetchMock
 }
 
-/** A Viewer whose access policies filter rows (or only hide attributes). */
-const restricted = (filtersRows: boolean) => () =>
+/** A Viewer whose access policies filter rows (or only hide attributes, some of what `refused` reads are made from). */
+const restricted = (filtersRows: boolean, refused: SourcedRead[] = []) => () =>
   Response.json({
     enabled: true,
     setupRequired: false,
-    user: { userName: 'vic', role: 'Viewer', access: { policies: ['Tenant A'], filtersRows, hidden: ['Email'], problem: null } },
+    user: { userName: 'vic', role: 'Viewer', access: { policies: ['Tenant A'], filtersRows, hidden: ['Email'], refused, problem: null } },
   })
 
 describe('Settings > Access policies', () => {
@@ -170,6 +170,17 @@ describe('Access policies for a restricted user', () => {
     await waitFor(() => expect(nav).toHaveTextContent('Errors'))
     expect(nav).toHaveTextContent('Service map')
     expect(nav).not.toHaveTextContent('Metrics')
+  })
+
+  it('hide and explain what a hidden attribute is made into', async () => {
+    stubApi({}, restricted(false, ['serviceMap']))
+
+    renderApp('/service-map')
+
+    const nav = await screen.findByRole('navigation', { name: 'Main' })
+    await waitFor(() => expect(nav).toHaveTextContent('Errors'))
+    expect(nav).not.toHaveTextContent('Service map')
+    expect(await screen.findByRole('alert')).toHaveTextContent('An access policy hides attributes this page is made from')
   })
 
   it('explain a page opened directly', async () => {

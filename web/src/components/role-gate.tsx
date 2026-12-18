@@ -26,7 +26,9 @@ export function AccessGate({ need, children }: { need: AccessNeed; children: Rea
     <p role="alert" className="p-6 text-sm text-muted-foreground">
       {need === 'unrestricted'
         ? 'An access policy limits what you can read, so this page isn’t available to you.'
-        : 'An access policy limits which events and spans you can read, so this page isn’t available to you.'}{' '}
+        : data?.user?.access?.filtersRows || data?.user?.access?.problem
+          ? 'An access policy limits which events and spans you can read, so this page isn’t available to you.'
+          : 'An access policy hides attributes this page is made from, so it isn’t available to you.'}{' '}
       Ask an Admin if you need it.
     </p>
   )

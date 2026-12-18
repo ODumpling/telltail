@@ -5,7 +5,7 @@ import { AccessGate } from '@/components/role-gate'
 export const Route = createFileRoute('/checks')({
   // Check results are events too: hidden from a user whose access policy filters events.
   component: () => (
-    <AccessGate need="unfiltered">
+    <AccessGate need="httpChecks">
       <HttpChecksPage />
     </AccessGate>
   ),

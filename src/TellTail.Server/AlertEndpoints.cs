@@ -53,15 +53,30 @@ public static class AlertEndpoints
         var counts = await rules.GroupCountsAsync(cancellationToken: cancellationToken);
         var computed = await db.LoadComputedFieldsAsync(cancellationToken);
         var baselines = await rules.BaselinesAsync(cancellationToken: cancellationToken);
-        return TypedResults.Ok((await access.VisibleAsync(await rules.ListAsync(cancellationToken), cancellationToken)).Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback)));
+        var visible = await access.VisibleAsync(await rules.ListAsync(cancellationToken), cancellationToken);
+        var runners = editor ? await RunnerNamesAsync(db, visible, cancellationToken) : new Dictionary<string, string>();
+        return TypedResults.Ok(visible.Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback, runners)));
     }
 
     private static async Task<IResult> Get(
         int id, AlertRuleService rules, AlertAccess access, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db,
-        CancellationToken cancellationToken) =>
-        await rules.GetAsync(id, cancellationToken) is { } rule && await access.CanSeeAsync(rule, cancellationToken)
-            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(id, cancellationToken), rules.AnomalyLookback))
-            : TypedResults.NotFound();
+        CancellationToken cancellationToken)
+    {
+        if (await rules.GetAsync(id, cancellationToken) is not { } rule || !await access.CanSeeAsync(rule, cancellationToken))
+        {
+            return TypedResults.NotFound();
+        }
+
+        var editor = await IsEditor(authorization, user);
+        return TypedResults.Ok(ToDto(
+            rule,
+            editor,
+            await rules.GroupCountsAsync(id, cancellationToken),
+            await db.LoadComputedFieldsAsync(cancellationToken),
+            await rules.BaselinesAsync(id, cancellationToken),
+            rules.AnomalyLookback,
+            editor ? await RunnerNamesAsync(db, [rule], cancellationToken) : new Dictionary<string, string>()));
+    }
 
     /// <summary>Newest first: <c>limit</c> entries (default 50, at most 200); <c>group</c>: only those about that group.</summary>
     private static async Task<IResult> History(
@@ -268,13 +283,13 @@ public static class AlertEndpoints
         var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}{anomaly}";
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), created, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
+        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback, await RunnerNamesAsync(db, [rule], cancellationToken)));
     }
 
     private static async Task<IResult> Update(
         int id, AlertRuleInput request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
-        // A restricted Editor changes only rules they can see, and the rule then runs as them; anyone else's save runs it unrestricted.
+        // A restricted Editor changes only rules they can see; the rule then runs as whoever saves it (RunAs in the answer).
         var runAs = await access.RunAsAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -296,7 +311,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback, await RunnerNamesAsync(db, [rule], cancellationToken)));
     }
 
     private static async Task<IResult> Mute(
@@ -312,7 +327,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback, await RunnerNamesAsync(db, [rule], cancellationToken)));
     }
 
     private static async Task<IResult> Delete(
@@ -432,7 +447,8 @@ public static class AlertEndpoints
         IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts,
         ComputedFields computed,
         IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)>> baselines,
-        TimeSpan lookback)
+        TimeSpan lookback,
+        IReadOnlyDictionary<string, string> runners)
     {
         var groups = AlertQuery.IsGrouped(rule.Query, computed)
             ? new AlertGroupsDto(groupCounts.GetValueOrDefault(rule.Id).Count, groupCounts.GetValueOrDefault(rule.Id).Firing, rule.GroupsCapped)
@@ -466,7 +482,17 @@ public static class AlertEndpoints
         rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
         rule.ErrorGroupService,
         rule.ErrorGroupEnvironment,
-        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null);
+        rule.Condition == AlertConditionKind.Anomaly ? AnomalyDto(rule, baselines.GetValueOrDefault(rule.Id) ?? [], computed, lookback) : null,
+        rule.RunAsUserId is { } runner ? runners.GetValueOrDefault(runner) : null);
+    }
+
+    // The user names of who the rules run as, by user id (those gone are missing).
+    private static async Task<IReadOnlyDictionary<string, string>> RunnerNamesAsync(MetadataDbContext db, IEnumerable<AlertRule> rules, CancellationToken cancellationToken)
+    {
+        var ids = rules.Select(r => r.RunAsUserId).OfType<string>().Distinct().ToList();
+        return ids.Count == 0
+            ? new Dictionary<string, string>()
+            : await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id)).ToDictionaryAsync(u => u.Id, u => u.UserName ?? "", cancellationToken);
     }
 
     /// <summary>An anomaly rule's settings and how far its baselines have got.</summary>
@@ -549,6 +575,10 @@ public static class AlertEndpoints
     /// <param name="Service">An error-group rule's service; null for any (and for a query rule).</param>
     /// <param name="Environment">An error-group rule's environment; null for any (and for a query rule).</param>
     /// <param name="Anomaly">An anomaly rule's settings and baseline state; null for a threshold rule.</param>
+    /// <param name="RunAs">
+    /// Who the rule reads as (#181): the user who last saved it, as saving it makes it read as the one who saves. Null when
+    /// it reads everything (saved with sign-in off, or before access policies), when that user is gone, and for Viewers.
+    /// </param>
     public sealed record AlertRuleDto(
         int Id,
         string Title,
@@ -567,7 +597,8 @@ public static class AlertEndpoints
         string Kind = "query",
         string? Service = null,
         string? Environment = null,
-        AlertAnomalyDto? Anomaly = null);
+        AlertAnomalyDto? Anomaly = null,
+        string? RunAs = null);
 
     /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
     /// <param name="MinHistory">How much history its baseline needs before it fires (<c>14d</c>).</param>

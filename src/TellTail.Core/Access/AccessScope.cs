@@ -180,6 +180,8 @@ public sealed class AccessScope
         return TqlParser.Parse(text, target);
     }
 
+    private const string BuiltInsCantBeHidden = "Built-in properties can't be hidden; hide attributes or resource attributes.";
+
     // Resource attributes ingest copies to a built-in property (which can't be hidden), so hiding them would hide nothing.
     private static readonly FrozenDictionary<string, string> BuiltInCopies = new Dictionary<string, string>(StringComparer.Ordinal)
     {
@@ -197,6 +199,12 @@ public sealed class AccessScope
         if (string.IsNullOrWhiteSpace(name))
         {
             return (null, "Enter an attribute name.");
+        }
+
+        // Said before parsing: a condition on one (@Timestamp = 'x') would fail on its value, not on what it names.
+        if (name.TrimStart().StartsWith('@') && !name.TrimStart().StartsWith("@Resource.", StringComparison.OrdinalIgnoreCase))
+        {
+            return (null, BuiltInsCantBeHidden);
         }
 
         Property property;
@@ -218,7 +226,7 @@ public sealed class AccessScope
             ResourceProperty r when BuiltInCopies.TryGetValue(r.Key, out var copy) => (null,
                 $"{r} is also copied to {copy}, a built-in property, which can't be hidden; filter rows on {copy} instead."),
             ResourceProperty r => ((true, r.Key), null),
-            BuiltInProperty => (null, "Built-in properties can't be hidden; hide attributes or resource attributes."),
+            BuiltInProperty => (null, BuiltInsCantBeHidden),
             _ => (null, "Hide an attribute (Email, `user.email`) or a resource attribute (@Resource.host.name), not an expression or computed field."),
         };
     }

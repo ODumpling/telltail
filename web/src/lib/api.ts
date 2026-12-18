@@ -69,10 +69,14 @@ export const roles: readonly Role[] = ['Admin', 'Editor', 'Viewer']
 /**
  * What access policies (#181) take away from the signed-in user: `null` when none apply. `filtersRows`: they read only
  * some events and spans, so reads a row filter can't narrow (error groups, service performance, the service map,
- * profiles, storage totals) are refused; `hidden`: attribute names (as TQL writes them) kept from them; `problem`: a
- * policy can't be applied, so they read nothing.
+ * profiles, storage totals) are refused; `hidden`: attribute names (as TQL writes them) kept from them; `refused`: what
+ * is refused even without a row filter, as a policy hides an attribute it is made from; `problem`: a policy can't be
+ * applied, so they read nothing.
  */
-export type UserAccess = { policies: string[]; filtersRows: boolean; hidden: string[]; problem: string | null }
+export type UserAccess = { policies: string[]; filtersRows: boolean; hidden: string[]; refused: SourcedRead[]; problem: string | null }
+
+/** Reads refused when a policy hides an attribute they are made from: error groups, the service map, HTTP checks. */
+export type SourcedRead = 'errors' | 'serviceMap' | 'httpChecks'
 
 export type AuthUser = { userName: string; role: Role | null; access?: UserAccess | null }
 
@@ -2365,6 +2369,11 @@ export type AlertRule = Omit<AlertRuleInput, 'anomaly'> & {
   id: number
   /** An anomaly rule's settings and baseline; null for a threshold rule. */
   anomaly?: AlertAnomaly | null
+  /**
+   * Who the rule reads as (#181): the user who last saved it (saving it makes it read as whoever saves). Null when it
+   * reads everything, when that user is gone, and for Viewers.
+   */
+  runAs?: string | null
   state: AlertState
   createdAt: string
   updatedAt: string

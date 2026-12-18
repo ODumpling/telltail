@@ -12,7 +12,7 @@ export const Route = createFileRoute('/service-map')({
     return { range, from, to }
   },
   component: () => (
-    <AccessGate need="unfiltered">
+    <AccessGate need="serviceMap">
       <ServiceMapPage />
     </AccessGate>
   ),

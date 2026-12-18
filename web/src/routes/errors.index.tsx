@@ -32,7 +32,7 @@ export const Route = createFileRoute('/errors/')({
     }
   },
   component: () => (
-    <AccessGate need="unfiltered">
+    <AccessGate need="errors">
       <ErrorsPage />
     </AccessGate>
   ),

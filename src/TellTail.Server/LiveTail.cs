@@ -445,15 +445,17 @@ public sealed class TailHub(
         }
     }
 
-    // Compiled once per subscription; it then runs on every committed event, so it must be cheap.
-    // The caller's access scope, as stored now (a fresh scope: the hub's lives as long as the stream).
+    // The caller's access scope, as stored now (a fresh scope: the hub's lives as long as the stream), with the user's role
+    // as stored now too: the connection's principal keeps the role it signed in with, so a role changed since (a Viewer
+    // under a policy now) would otherwise go on reading as before.
     private async Task<AccessScope> ScopeAsync(ClaimsPrincipal? user, CancellationToken cancellationToken)
     {
         await using var scope = scopes.CreateAsyncScope();
         try
         {
             var access = await AccessControl.ResolveAsync(
-                user ?? new ClaimsPrincipal(), scope.ServiceProvider.GetRequiredService<AccessPolicyService>(), auth.Value.Enabled, cancellationToken);
+                user ?? new ClaimsPrincipal(), scope.ServiceProvider.GetRequiredService<AccessPolicyService>(), auth.Value.Enabled, cancellationToken,
+                storedRole: true);
             access.Demand(AccessNeed.Scoped);
             return access;
         }
@@ -476,6 +478,7 @@ public sealed class TailHub(
         }
     }
 
+    // Compiled once per subscription; they then run on every committed event, so they must be cheap.
     // The caller's filter (with the signals'), and the scope's (admit: what the caller may read, on the writer's side; strict, so
     // an event a regular expression of the policy can't be decided on isn't let through).
     private async Task<(Func<LogEvent, bool>? Filter, Func<LogEvent, bool>? Admit)> CompileFilterAsync(

@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
@@ -335,6 +336,7 @@ public static class LdapAuthentication
         ILdapDirectory directory,
         IServiceScopeFactory scopes,
         IOptions<LdapOptions> options,
+        AccessPolicyService policies,
         ILogger<LdapSignIn> logger)
     {
         /// <summary>Actor of changes the directory drives (provisioning, linking, role mapping) rather than an Admin.</summary>
@@ -576,7 +578,7 @@ public static class LdapAuthentication
             await held.CommitAsync(cancellationToken);
             await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: Scheme);
             var current = Role.All.FirstOrDefault((await users.GetRolesAsync(user)).Contains);
-            return (TypedResults.Ok(new AuthEndpoints.UserDto(user.UserName!, current)), null);
+            return (TypedResults.Ok(await AuthEndpoints.SignedInAsync(user, current, policies, cancellationToken)), null);
         }
 
         /// <summary>

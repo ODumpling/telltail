@@ -360,6 +360,20 @@ describe('Alerts', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Test failed: Webhook: HTTP 500')
   })
 
+  it('says when saving makes a rule read as the one saving it', async () => {
+    const actor = userEvent.setup()
+    const rules = [rule({ runAs: 'ed' }), rule({ id: 2, title: 'Mine', runAs: 'editor' })]
+    stubApi('Editor', { 'GET /api/alerts': () => Response.json(rules) })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Edit Error spike' }))
+    expect(screen.getByRole('form', { name: 'Edit Error spike' })).toHaveTextContent('This rule reads as ed. Saving it makes it read as you')
+
+    await actor.click(screen.getByRole('button', { name: 'Cancel' }))
+    await actor.click(screen.getByRole('button', { name: 'Edit Mine' }))
+    expect(screen.getByRole('form', { name: 'Edit Mine' })).not.toHaveTextContent('reads as')
+  })
+
   it('lets Editors set up channels once and test or delete them', async () => {
     const actor = userEvent.setup()
     let list = channels

@@ -12,7 +12,7 @@ export const Route = createFileRoute('/errors/$fingerprint')({
   component: function ErrorGroupRoute() {
     const { fingerprint } = Route.useParams()
     return (
-      <AccessGate need="unfiltered">
+      <AccessGate need="errors">
         <ErrorGroupPage key={fingerprint} fingerprint={fingerprint.toLowerCase()} />
       </AccessGate>
     )

@@ -15,15 +15,15 @@ type NavItem = { to: string; label: string; icon: LucideIcon; need?: AccessNeed 
 const navItems: NavItem[] = [
   { to: '/events', label: 'Events', icon: ScrollText },
   { to: '/traces', label: 'Traces', icon: ListTree },
-  { to: '/errors', label: 'Errors', icon: Bug, need: 'unfiltered' },
+  { to: '/errors', label: 'Errors', icon: Bug, need: 'errors' },
   { to: '/services', label: 'Services', icon: Gauge, need: 'unfiltered' },
-  { to: '/service-map', label: 'Service map', icon: Network, need: 'unfiltered' },
+  { to: '/service-map', label: 'Service map', icon: Network, need: 'serviceMap' },
   { to: '/metrics', label: 'Metrics', icon: ChartLine, need: 'unrestricted' },
   { to: '/profiles', label: 'Profiles', icon: Flame, need: 'unfiltered' },
   { to: '/dashboards', label: 'Dashboards', icon: LayoutDashboard },
   { to: '/workspaces', label: 'Workspaces', icon: Layers },
   { to: '/alerts', label: 'Alerts', icon: Bell },
-  { to: '/checks', label: 'Checks', icon: Activity, need: 'unfiltered' },
+  { to: '/checks', label: 'Checks', icon: Activity, need: 'httpChecks' },
   { to: '/settings', label: 'Settings', icon: Settings },
 ]
 
