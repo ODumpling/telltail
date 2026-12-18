@@ -56,7 +56,7 @@ public sealed record ReportBuild(ReportAttachment? Attachment, string? Error, IR
 public sealed record ReportOutcome(ReportRunStatus Status, string? Error, DateTimeOffset At, string? ScopeKey = null)
 {
     /// <summary>What a caller is told instead of an error that may hold what an access policy keeps from them.</summary>
-    public const string HiddenError = "Why isn't shown: this run read through other access policies than yours. Ask someone no policy restricts.";
+    public const string HiddenError = "What went wrong or was left out isn't shown: this run read through other access policies than yours. Ask someone no policy restricts.";
 
     /// <summary>The error as <paramref name="caller"/> may see it: whole when the run read all they may, and nothing else.</summary>
     public string? ErrorFor(AccessScope caller) =>
