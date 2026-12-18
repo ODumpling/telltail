@@ -455,7 +455,8 @@ internal static class TenantConsole
         }
 
         var refusal = await supervisor.DeleteAsync(tenant, cancellationToken);
-        await audit.RecordAsync(TenantAuditActions.TenantDelete, tenant, refusal, "With all of its data");
+        await audit.RecordAsync(TenantAuditActions.TenantDelete, tenant, refusal,
+            tenant.State == TenantState.Adopting ? "Gave up its adoption; no data was removed" : "With all of its data");
         return refusal is null ? TypedResults.NoContent() : ToResult(refusal);
     }
 

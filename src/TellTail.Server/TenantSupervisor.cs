@@ -836,7 +836,7 @@ internal sealed partial class TenantSupervisor(
             return ChangedMeanwhile(tenant);
         }
 
-        LogDeleted(tenant.Slug);
+        LogForgotten(tenant.Slug);
         return null;
     }
 
@@ -1005,6 +1005,9 @@ internal sealed partial class TenantSupervisor(
 
     [LoggerMessage(LogLevel.Information, "Tenant {Tenant} was deleted with its data")]
     private partial void LogDeleted(string tenant);
+
+    [LoggerMessage(LogLevel.Information, "The adoption of tenant {Tenant} was given up; no data was removed")]
+    private partial void LogForgotten(string tenant);
 
     [LoggerMessage(LogLevel.Error, "Deleting the data of tenant {Tenant} failed")]
     private partial void LogDeleteFailed(Exception exception, string tenant);

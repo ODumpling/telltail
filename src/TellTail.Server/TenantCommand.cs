@@ -278,8 +278,8 @@ public static class TenantCommand
             if (whose != Held.Done)
             {
                 await error.WriteLineAsync($"Not adopted: {e.GetBaseException().Message}");
-                var undone = whose == Held.ByThis;
-                while (whose == Held.ByThis && undo.TryPop(out var step))
+                var undone = whose is Held.ByThis or Held.GivenUp;
+                while (whose is Held.ByThis or Held.GivenUp && undo.TryPop(out var step))
                 {
                     try
                     {
@@ -293,9 +293,13 @@ public static class TenantCommand
                 }
 
                 // Not an entry that was there before: what its run moved may be where this one's settings don't look.
-                if (added && undone && await NothingLeftAsync(storage, stores))
+                if ((added || whose == Held.GivenUp) && undone && await NothingLeftAsync(storage, stores))
                 {
                     await registry.RemoveAsync(tenant.Id, CancellationToken.None);
+                    if (whose == Held.GivenUp)
+                    {
+                        await error.WriteLineAsync($"The adoption of {tenant.Slug} was given up in the console meanwhile. What this run moved is back where it was.");
+                    }
                 }
                 else
                 {
@@ -340,8 +344,11 @@ public static class TenantCommand
 
     private enum Held
     {
-        /// <summary>The entry is still this run's (or gone): what it did can be undone.</summary>
+        /// <summary>The entry is still this run's: what it did can be undone.</summary>
         ByThis,
+
+        /// <summary>The entry is gone, deleted in the console (another one may have the name): what this run did can be undone.</summary>
+        GivenUp,
 
         /// <summary>Another run went on with the adoption.</summary>
         ByAnother,
@@ -357,7 +364,7 @@ public static class TenantCommand
     {
         try
         {
-            return await registry.FindAsync(tenant.Slug, CancellationToken.None) is not { } entry || entry.Id != tenant.Id ? Held.ByThis
+            return await registry.FindAsync(tenant.Slug, CancellationToken.None) is not { } entry || entry.Id != tenant.Id ? Held.GivenUp
                 : entry.State != TenantState.Adopting ? Held.Done
                 : entry.StateChangedAt == tenant.StateChangedAt ? Held.ByThis : Held.ByAnother;
         }

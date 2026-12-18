@@ -385,6 +385,7 @@ public sealed class TenantCommandTests : IDisposable
         await RegistryAsync("CREATE TRIGGER refuse BEFORE UPDATE ON Tenants BEGIN SELECT RAISE(ABORT, 'on purpose'); END");
         Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await root.GetAsync("/api/tenants/acme", Ct)).StatusCode);
+        Assert.Contains("no data was removed", await root.GetStringAsync("/api/console/audit", Ct), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -403,7 +404,8 @@ public sealed class TenantCommandTests : IDisposable
         // Someone deletes it in the console after it was paused for long, and it goes on: here, before its last step.
         await RegistryAsync("CREATE TRIGGER deleted AFTER INSERT ON AuditEntries BEGIN DELETE FROM Tenants; END");
         var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
-        Assert.True(exitCode == 1 && output.Contains("Not adopted", StringComparison.Ordinal) && !output.Contains("Couldn't put back", StringComparison.Ordinal), output);
+        Assert.True(exitCode == 1 && output.Contains("Not adopted", StringComparison.Ordinal) && output.Contains("is back where it was", StringComparison.Ordinal)
+            && !output.Contains("Couldn't put back", StringComparison.Ordinal) && !output.Contains("Part of it", StringComparison.Ordinal), output);
         Assert.Empty(Directory.GetDirectories(Path.Combine(Data, "tenants")));
         await using (var install = TellTailFactory.WithDataPath(Other))
         {
