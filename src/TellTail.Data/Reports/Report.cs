@@ -1,3 +1,4 @@
+using TellTail.Core.Access;
 using TellTail.Data.Alerts;
 using TellTail.Data.Dashboards;
 using TellTail.Data.Signals;
@@ -145,4 +146,14 @@ public sealed class Report
 
     /// <summary>Why the latest run failed, or what it left out (panels that failed, rows cut); null when it went fully.</summary>
     public string? LastError { get; set; }
+
+    /// <summary>
+    /// What <see cref="LastError"/> may show: the latest run read through this access scope (<see cref="AccessScope.Key"/>),
+    /// and its error can quote values (a panel that fails on one) and counts. <see cref="Everything"/> when no policy
+    /// restricted its owner, null when it read nothing.
+    /// </summary>
+    public string? LastScopeKey { get; set; }
+
+    /// <summary><see cref="LastScopeKey"/> of a run no access policy restricted.</summary>
+    public const string Everything = "*";
 }

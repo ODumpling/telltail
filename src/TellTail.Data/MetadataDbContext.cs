@@ -344,6 +344,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         report.Property(r => r.Version).IsConcurrencyToken();
         report.Property(r => r.LastStatus).HasConversion<string>().HasMaxLength(16);
         report.Property(r => r.LastError).HasMaxLength(Report.MaxErrorLength);
+        report.Property(r => r.LastScopeKey).HasMaxLength(AccessScope.KeyLength);
         report.Property(r => r.Variables).HasConversion(
             v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
             v => JsonSerializer.Deserialize<Dictionary<string, List<string>>>(v, (JsonSerializerOptions?)null) ?? new(),

@@ -39,7 +39,8 @@ namespace TellTail.Data.Migrations.Sqlite
                     SendingSince = table.Column<long>(type: "INTEGER", nullable: true),
                     LastRunAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: true),
                     LastStatus = table.Column<string>(type: "TEXT", maxLength: 16, nullable: true),
-                    LastError = table.Column<string>(type: "TEXT", maxLength: 2000, nullable: true)
+                    LastError = table.Column<string>(type: "TEXT", maxLength: 2000, nullable: true),
+                    LastScopeKey = table.Column<string>(type: "TEXT", maxLength: 32, nullable: true)
                 },
                 constraints: table =>
                 {

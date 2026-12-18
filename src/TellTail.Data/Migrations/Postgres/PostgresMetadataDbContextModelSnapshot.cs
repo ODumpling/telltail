@@ -1561,6 +1561,10 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<DateTimeOffset?>("LastRunAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("LastScopeKey")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
                     b.Property<DateTimeOffset?>("LastSlot")
                         .HasColumnType("timestamp with time zone");
 

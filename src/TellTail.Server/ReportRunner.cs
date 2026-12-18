@@ -52,7 +52,16 @@ public sealed record ReportAttachment(string FileName, string ContentType, byte[
 public sealed record ReportBuild(ReportAttachment? Attachment, string? Error, IReadOnlyList<string> Notes, DateTimeOffset From, DateTimeOffset To, DateTimeOffset At);
 
 /// <summary>How sending a report ended (<see cref="Report.LastStatus"/>, <see cref="Report.LastError"/>).</summary>
-public sealed record ReportOutcome(ReportRunStatus Status, string? Error, DateTimeOffset At);
+/// <param name="ScopeKey">What it read through (<see cref="Report.LastScopeKey"/>); null when the error holds nothing it read.</param>
+public sealed record ReportOutcome(ReportRunStatus Status, string? Error, DateTimeOffset At, string? ScopeKey = null)
+{
+    /// <summary>What a caller is told instead of an error that may hold what an access policy keeps from them.</summary>
+    public const string HiddenError = "Why isn't shown: this run read through other access policies than yours. Ask someone no policy restricts.";
+
+    /// <summary>The error as <paramref name="caller"/> may see it: whole when the run read all they may, and nothing else.</summary>
+    public string? ErrorFor(AccessScope caller) =>
+        Error is null || ScopeKey is null || !caller.IsRestricted || ScopeKey == AlertScopes.KeyOf(caller) ? Error : HiddenError;
+}
 
 /// <summary>
 /// The scheduler's claim on a slot: the run holds it while the report still has this <see cref="Report.LastSlot"/> and
@@ -235,7 +244,7 @@ public sealed partial class ReportRunner(
                     }
 
                     making.Token.ThrowIfCancellationRequested();
-                    return await DeliverAsync(current, build, timeout.Token);
+                    return await DeliverAsync(current, build, timeout.Token) with { ScopeKey = reader is null ? null : AlertScopes.KeyOf(reader.Scope) ?? Report.Everything };
                 }
             }
         }
@@ -456,7 +465,8 @@ public sealed partial class ReportRunner(
                             .SetProperty(r => r.SendingSince, r => r.SendingSince == sending ? null : r.SendingSince);
                         if (latest)
                         {
-                            u.SetProperty(r => r.LastRunAt, outcome.At).SetProperty(r => r.LastStatus, outcome.Status).SetProperty(r => r.LastError, error);
+                            u.SetProperty(r => r.LastRunAt, outcome.At).SetProperty(r => r.LastStatus, outcome.Status)
+                                .SetProperty(r => r.LastError, error).SetProperty(r => r.LastScopeKey, outcome.ScopeKey);
                         }
                     },
                     CancellationToken.None) == 1)
@@ -510,7 +520,7 @@ public sealed partial class ReportRunner(
         var (cutOff, what) = running is null || sending > running ? (sending, "sending it (Send now)") : (running, "running it");
         return cutOff is { } since && !(report.LastRunAt > since)
             ? new ReportOutcome(ReportRunStatus.Failed, $"The node {what} stopped before it finished, so it may not have been sent.", since)
-            : report is { LastStatus: { } status, LastRunAt: { } at } ? new ReportOutcome(status, report.LastError, at) : null;
+            : report is { LastStatus: { } status, LastRunAt: { } at } ? new ReportOutcome(status, report.LastError, at, report.LastScopeKey) : null;
     }
 
     /// <summary>

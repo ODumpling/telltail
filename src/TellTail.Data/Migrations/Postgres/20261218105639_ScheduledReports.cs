@@ -40,7 +40,8 @@ namespace TellTail.Data.Migrations.Postgres
                     SendingSince = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                     LastRunAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                     LastStatus = table.Column<string>(type: "character varying(16)", maxLength: 16, nullable: true),
-                    LastError = table.Column<string>(type: "character varying(2000)", maxLength: 2000, nullable: true)
+                    LastError = table.Column<string>(type: "character varying(2000)", maxLength: 2000, nullable: true),
+                    LastScopeKey = table.Column<string>(type: "character varying(32)", maxLength: 32, nullable: true)
                 },
                 constraints: table =>
                 {

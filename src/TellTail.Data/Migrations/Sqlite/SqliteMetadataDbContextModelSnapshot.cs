@@ -1522,6 +1522,10 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<DateTimeOffset?>("LastRunAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("LastScopeKey")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
                     b.Property<long?>("LastSlot")
                         .HasColumnType("INTEGER");
 

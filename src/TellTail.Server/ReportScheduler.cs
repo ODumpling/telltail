@@ -170,7 +170,8 @@ public sealed partial class ReportScheduler(
                         if (await ClaimAsync(report, due.Slot, since: null, readIn, cancellationToken, u => u
                             .SetProperty(r => r.LastRunAt, now)
                             .SetProperty(r => r.LastStatus, ReportRunStatus.Skipped)
-                            .SetProperty(r => r.LastError, error)))
+                            .SetProperty(r => r.LastError, error)
+                            .SetProperty(r => r.LastScopeKey, (string?)null)))
                         {
                             LogSkipped(report.Title, due.Slot);
                         }
@@ -260,7 +261,8 @@ public sealed partial class ReportScheduler(
                     u => u.SetProperty(r => r.RunningSince, (DateTimeOffset?)null)
                         .SetProperty(r => r.LastRunAt, now)
                         .SetProperty(r => r.LastStatus, ReportRunStatus.Failed)
-                        .SetProperty(r => r.LastError, error),
+                        .SetProperty(r => r.LastError, error)
+                        .SetProperty(r => r.LastScopeKey, (string?)null),
                     cancellationToken)) == 1)
         {
             LogInterrupted(report.Title);

@@ -61,7 +61,7 @@ A rule **runs as the user who last saved it** (created, edited or imported in a 
 
 ## Scheduled reports
 
-A [report](/features/reports) **reads as its owner**, the user who last saved it, through their policies as they are at each run, whoever sends it by hand. If they change while it is being made, it is made again. Its recipients get what its owner may read, so a report of someone no policy restricts can show a restricted recipient more than TellTail would. Every user sees every report's settings, and any Editor can save one over: it then reads as them.
+A [report](/features/reports) **reads as its owner**, the user who last saved it, through their policies as they are at each run, whoever sends it by hand. If they change while it is being made, it is made again. Its recipients get what its owner may read, so a report of someone no policy restricts can show a restricted recipient more than TellTail would. Every user sees every report's settings, and any Editor can save one over: it then reads as them. Why its latest run failed, or what it left out, can quote what it read, so an Editor some policy restricts is told only if the run read through the same policies as theirs.
 
 What a report reads through, and where it goes, can also be changed without saving it. So a restricted Editor can't (`403`, and a template import that would is refused):
 

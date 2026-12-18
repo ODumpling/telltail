@@ -1187,6 +1187,7 @@ public sealed class ReportTests : IAsyncDisposable
                 new { level = "Information", service = "web", message = "web page", email = "w@private.test" },
             },
             Ct)).EnsureSuccessStatusCode();
+        (await _admin.PostAsJsonAsync("/api/computed-fields", new { name = "n", kind = "expression", expression = "to_number(@Level)" }, Ct)).EnsureSuccessStatusCode();
         var editor = await RestrictedEditorAsync();
 
         // Sent by the Admin, a search, an aggregate and a dashboard read as the editor who saved them.
@@ -1233,6 +1234,28 @@ public sealed class ReportTests : IAsyncDisposable
         await UpdateAsync(counts.Id, QueryReport("select count(*) group by @Service order by @Service"));
         await SendAsync(counts.Id);
         Assert.Equal("\"'@Service\",count(*)\r\napi,1\r\nweb,1\r\n", Csv(Sent()));
+
+        // Why a run failed can quote what it read: not to those who read through other policies, whoever owns it now.
+        var quoting = await _admin.PostAsJsonAsync("/api/dashboards", new
+        {
+            title = "Quoting",
+            variables = new[] { new { name = "svc", kind = "query", query = "select count(*) group by @Service order by @Service" } },
+            panels = new[] { new { title = "P", query = "select count(*) where $n = {{svc}}", visualization = "value", width = 6, height = 2 } },
+        }, Ct);
+        Assert.True(quoting.StatusCode == HttpStatusCode.Created, await quoting.Content.ReadAsStringAsync(Ct));
+        var quotingId = (await quoting.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var failing = await CreateAsync(DashboardReport(quotingId));
+        Assert.Contains("'api' is text", (await SendAsync(failing.Id)).Error, StringComparison.Ordinal);
+        Assert.Contains("'api' is text", (await GetAsync(failing.Id)).LastError, StringComparison.Ordinal);
+        var byEditor = (await (await editor.PostAsync($"/api/reports/{failing.Id}/send", null, Ct)).Content.ReadFromJsonAsync<ReportSendDto>(Ct))!;
+        Assert.Equal(("sent", ReportOutcome.HiddenError), (byEditor.Status, byEditor.Error));
+        async Task<string?> ShownAsync() => (await editor.GetFromJsonAsync<List<ReportDto>>("/api/reports", Ct))!.Single(r => r.Id == failing.Id).LastError;
+        Assert.Equal(ReportOutcome.HiddenError, await ShownAsync());
+        (await editor.PutAsJsonAsync($"/api/reports/{failing.Id}", DashboardReport(quotingId), Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(ReportOutcome.HiddenError, await ShownAsync());
+        Assert.Contains("'web' is text", (await SendAsync(failing.Id)).Error, StringComparison.Ordinal);
+        Assert.Contains("'web' is text", await ShownAsync(), StringComparison.Ordinal);
+        _mailer.Messages.Clear();
 
         // A preview reads as who asks for it.
         async Task<string> PreviewAsync(HttpClient client)
