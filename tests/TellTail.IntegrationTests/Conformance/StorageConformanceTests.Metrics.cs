@@ -440,7 +440,6 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("metric percentile(tied_buckets, 90)", "1.8")]
     public async Task A_series_points_at_one_time_ingested_together_are_taken_smaller_first(string query, string expected)
     {
-        Assert.SkipWhen(Backend is MigratedBackend, "Main's migration refuses segments holding rows that share a key (#334).");
         // A counter at 10 (the baseline), then two points at one time ingested together, 20 stored before 12; a histogram
         // the same, counts 2, then 5 and 3. Smaller first, as a counter's would be (#320): 12 then 20 is an increase of
         // 10 (20 then 12 would be a reset, 22), and the latest value is 20, whichever order the store reads them in. And

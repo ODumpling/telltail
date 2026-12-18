@@ -7,6 +7,7 @@ using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
 using TellTail.Data.Audit;
 using TellTail.Migration.Events;
@@ -75,10 +76,28 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             await IngestAsync(server, "dual-written", T0.AddDays(1));
             Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'dual-written'"));
 
-            // Paused, then a segment is sealed: it stays uncopied across the restart.
+            // A metric point too (council r1, Neon: the catch-up copies every signal's segments sealed since).
+            await server.Services.GetRequiredService<IMetricStore>().AppendAsync(
+                [
+                    new MetricPoint
+                    {
+                        Name = "dual-written",
+                        Type = TellTail.Query.MetricType.Gauge,
+                        Temporality = MetricTemporalities.Unspecified,
+                        Timestamp = T0.AddDays(1),
+                        StartTime = T0.AddDays(1),
+                        Value = 1,
+                        Attributes = new Dictionary<string, System.Text.Json.JsonElement>(),
+                        IngestedAt = T0.AddDays(1),
+                    },
+                ],
+                Ct);
+
+            // Paused, then segments are sealed: they stay uncopied across the restart.
             Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/pause", null, Ct)).StatusCode);
             Assert.Equal(MigrationPhases.Paused, (await StatusAsync(admin)).Status.Phase);
             await store.SealAsync(Ct);
+            await store.SealMetricsAsync(Ct);
         }
 
         await using (var server = TellTailFactory.WithDataPath(_dataPath))
@@ -91,8 +110,10 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume", null, Ct)).StatusCode);
             var ready = await WaitForAsync(admin, MigrationPhases.Ready);
             Assert.Equal((4, 4), (ready.Progress!.SegmentsDone, ready.Progress.SegmentsTotal));
-            // The new segment's row was dual-written: copied without a second copy.
+            // The new segments' rows were dual-written: copied without a second copy.
             Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'dual-written'"));
+            Assert.Equal(0L, Assert.Single(EventMigrationState.Read(_dataPath)!.Copied.Values, c => c.Signal == "metric_points").Inserted);
+            Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM metric_points WHERE name = 'dual-written'"));
 
             // Left hot at the cutover and not in ClickHouse (written before the migration's state was read): the
             // cutover seals and copies it.
@@ -157,16 +178,23 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
         await WaitForAsync(admin, MigrationPhases.Ready);
-        await ch.ExecuteNonQueryAsync("ALTER TABLE events DELETE WHERE message = 'segment 0 a' SETTINGS mutations_sync = 1", null, null, Ct);
+        // One row stored twice, another lost: the check copies the lost one (it stays) and refuses for the other (#334).
+        await ch.ExecuteNonQueryAsync("INSERT INTO events SELECT * FROM events WHERE message = 'segment 0 a'", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events DELETE WHERE message = 'segment 0 b' SETTINGS mutations_sync = 1", null, null, Ct);
 
         var refused = await admin.PostAsync($"{Api}/cutover", null, Ct);
         Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-        Assert.Contains("nothing was switched", await refused.Content.ReadAsStringAsync(Ct));
+        var body = await refused.Content.ReadAsStringAsync(Ct);
+        Assert.Contains("nothing was switched", body);
+        Assert.Contains("The check had copied 1 row(s) ClickHouse lacked first", body);
+        Assert.Contains("delete migration/clickhouse.json", body);
         var status = (await StatusAsync(admin)).Status;
         Assert.Equal(MigrationPhases.Ready, status.Phase);
         Assert.False(status.Verification!.Passed);
         var failed = Assert.Single(status.Verification.Days, d => d.Failed);
-        Assert.Equal(("events", 2L, 1L), (failed.Signal, failed.Embedded, failed.ClickHouse));
+        Assert.Equal(("events", 2L, 3L, 1L, 1L), (failed.Signal, failed.Embedded, failed.ClickHouse, failed.Duplicates, failed.Inserted));
+        Assert.Contains("delete migration/clickhouse.json", status.Verification.Recovery);
+        Assert.DoesNotContain("e.g.", status.Verification.Message);
         Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
 
         // Ingest was only held during the attempt.
@@ -394,6 +422,94 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
 
         Assert.Equal(["main;hot 1", $"main;<unknown frame {ProfileSample.FrameId("lost"):x16}> 2"], rows);
         Assert.Contains("lost profile frame names as placeholders", await admin.GetStringAsync("/api/audit?action=storage", Ct));
+    }
+
+    // #334 (council r5, Sol): a profile segment copied with "lost" as a placeholder and "found" from an older segment's
+    // frames file, deleted since; ClickHouse lost its row, so the cutover stages it again and stops at "found". The wizard
+    // offers placeholders: the resume has nothing left to copy, so its choice holds for the cutover that follows, which
+    // copies the row back with both as placeholders.
+    [Fact]
+    public async Task A_cutover_stopped_by_a_name_lost_since_the_copy_goes_on_once_resumed_with_placeholders()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await store.AppendAsync([Profile(1, "found") with { Timestamp = T0.AddDays(-2), EndTime = T0.AddDays(-2) }], Ct);
+        var older = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(2, "found", "lost")], Ct);
+        var lost = (await store.SealProfilesAsync(Ct))!;
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        MigrationStatus failed;
+        for (var deadline = DateTime.UtcNow.AddSeconds(60); (failed = (await StatusAsync(admin)).Status).Phase != MigrationPhases.Failed; await Task.Delay(100, Ct))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"Still {failed.Phase}");
+        }
+
+        Assert.True(failed.LostFrameNames);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        File.Delete(Path.Combine(_dataPath, older.Frames!));
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 2 SETTINGS mutations_sync = 1", null, null, Ct);
+        var stopped = await admin.PostAsync($"{Api}/cutover", null, Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, stopped.StatusCode);
+        Assert.Contains($"(one: {ProfileSample.FrameId("found"):x16})", await stopped.Content.ReadAsStringAsync(Ct));
+        Assert.True((await StatusAsync(admin)).Status.LostFrameNames);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+        Assert.Equal(1L, Convert.ToInt64(
+            await ch.ExecuteScalarAsync(
+                $"SELECT count() FROM profile_samples WHERE value = 2 AND stack = ['<unknown frame {ProfileSample.FrameId("found"):x16}>', " +
+                $"'<unknown frame {ProfileSample.FrameId("lost"):x16}>']",
+                null, null, Ct),
+            CultureInfo.InvariantCulture));
+    }
+
+    // Council r6 (Neon): after a cutover stopped at a name lost since the copy and was resumed with placeholders, the
+    // migration is started over (its state file deleted, the frames file back, a new database) without a restart. The new
+    // migration's cutover isn't told to use placeholders: it stops at a name lost since its own copy, as unasked.
+    [Fact]
+    public async Task A_migration_started_over_is_not_told_an_earlier_one_s_placeholder_choice()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await store.AppendAsync([Profile(1, "found") with { Timestamp = T0.AddDays(-2), EndTime = T0.AddDays(-2) }], Ct);
+        var older = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(2, "found")], Ct);
+        var lost = (await store.SealProfilesAsync(Ct))!;
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+        var olderFrames = Path.Combine(_dataPath, older.Frames!);
+        var kept = await File.ReadAllBytesAsync(olderFrames, Ct);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+        File.Delete(olderFrames);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 2 SETTINGS mutations_sync = 1", null, null, Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        File.Delete(Path.Combine(_dataPath, "migration", "clickhouse.json"));
+        await File.WriteAllBytesAsync(olderFrames, kept, Ct);
+        var (again, againDatabase) = Connection();
+        using var chAgain = clickHouse.Client(againDatabase);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, again, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        File.Delete(olderFrames);
+        await chAgain.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 2 SETTINGS mutations_sync = 1", null, null, Ct);
+        var stopped = await admin.PostAsync($"{Api}/cutover", null, Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, stopped.StatusCode);
+        Assert.Contains($"(one: {ProfileSample.FrameId("found"):x16})", await stopped.Content.ReadAsStringAsync(Ct));
     }
 
     // Ingested now, so the background sealer leaves the hot one hot.

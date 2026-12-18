@@ -19,12 +19,63 @@ public enum EventMigrationPhase
 /// <param name="Path">Relative to the data folder, as in the segment catalog.</param>
 /// <param name="Rows">Rows in the segment file.</param>
 /// <param name="Inserted">Rows the copy added (the others were already there: dual-written or copied before a crash).</param>
-/// <param name="Days">The file's rows per UTC day, so the cutover's per-day check needn't read it again (<c>null</c> in older checkpoints).</param>
+/// <param name="Days">
+/// The file's rows per UTC day and their fingerprint, so the cutover's per-day check needn't read it again (<c>null</c>, or
+/// without fingerprints, in older checkpoints: the cutover stages the file again for them).
+/// </param>
+/// <param name="PrintVersion">
+/// The rules the fingerprints were made by (the identity's columns, how attributes are rewritten): fingerprints of another
+/// version are made again (<see cref="CurrentPrintVersion"/>).
+/// </param>
+/// <param name="PlaceholderFrames">
+/// A profile segment's frame ids named nowhere that the copy stored as <c>&lt;unknown frame …&gt;</c>
+/// (<see cref="UnknownFrameNames.Placeholder"/>): staged again (the cutover's check, fingerprints), the file gets those
+/// so too, whatever that run was told; any other id named nowhere then (a name the copy found, lost since) fails unless
+/// that run says placeholders.
+/// </param>
 public sealed record SegmentCheckpoint(
-    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null);
+    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int PrintVersion = 0,
+    IReadOnlyList<ulong>? PlaceholderFrames = null)
+{
+    /// <summary>
+    /// The fingerprints' rules: 3 since rows are told by every column and attributes rewritten by #331's rules (#334; a
+    /// profile sample's trace and span ids as they are since 3); 0 before (or none).
+    /// </summary>
+    public const int CurrentPrintVersion = 3;
 
-/// <summary>Rows of one segment file on one UTC day; <paramref name="Unique"/> counts distinct row keys.</summary>
-public sealed record SegmentDay(DateOnly Day, long Rows, long Unique);
+    /// <summary>Whether its days have fingerprints made by the current rules.</summary>
+    [JsonIgnore]
+    public bool Fingerprinted =>
+        PrintVersion == CurrentPrintVersion && Days is not null && Days.All(d => d.Hash1 is not null && d.Hash2 is not null);
+}
+
+/// <summary>
+/// Rows of one segment file on one UTC day, and their fingerprint: the sums, modulo 2^64, of two hashes of each staged
+/// row's identity, as ClickHouse makes them (<c>null</c> in older checkpoints).
+/// </summary>
+public sealed record SegmentDay(DateOnly Day, long Rows, ulong? Hash1 = null, ulong? Hash2 = null);
+
+/// <summary>
+/// ClickHouse's rows and fingerprints per signal and day, counted while the server ran (the command without
+/// <c>--cutover</c>), with the segments copied then: the cutover counts again only the days of segments copied since.
+/// </summary>
+/// <param name="Versions">
+/// Per signal, the version of each day's data in ClickHouse when it was counted (<see cref="DayVersion"/>): a day whose
+/// version differs by the cutover had rows written or changed in place since, and is counted again (<c>null</c>, or a
+/// signal missing: unknown, every day is).
+/// </param>
+public sealed record SavedBaseline(
+    DateTimeOffset At, IReadOnlyList<string> Segments, IReadOnlyDictionary<string, IReadOnlyList<SegmentDay>> Days, int PrintVersion,
+    IReadOnlyDictionary<string, IReadOnlyList<DayVersion>>? Versions = null);
+
+/// <summary>
+/// The version of a day's data in a ClickHouse table (its partition): the highest block number of its active parts, or
+/// the mutation version a part was rewritten to, and the rows those parts hold. Inserts, mutations (also one ended part
+/// way) and attached or replaced partitions raise the version; a part dropped or detached changes the rows (or the
+/// version, if it held the highest); merges keep both (unless they purge rows a lightweight delete marked: rows change,
+/// so the day is counted again for nothing).
+/// </summary>
+public sealed record DayVersion(DateOnly Day, long Version, long Rows = 0);
 
 /// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment
@@ -36,6 +87,9 @@ public sealed record SegmentDay(DateOnly Day, long Rows, long Unique);
 public sealed record EventMigrationState
 {
     public const string FileName = "migration/clickhouse.json";
+
+    /// <summary>The copy's rules: 1 since a copy is exact in rows and their multiplicity (#334); 0 before.</summary>
+    public const int CurrentFormat = 1;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
@@ -53,23 +107,53 @@ public sealed record EventMigrationState
     /// <summary>Copied segments by path.</summary>
     public IReadOnlyDictionary<string, SegmentCheckpoint> Copied { get; init; } = new Dictionary<string, SegmentCheckpoint>();
 
+    /// <summary>
+    /// The rules of the copies that wrote this state (<see cref="CurrentFormat"/>); a state an earlier version wrote is
+    /// taken over by the current one, which notes the segments it may have copied part of (<see cref="Suspect"/>).
+    /// </summary>
+    public int Format { get; init; }
+
+    /// <summary>
+    /// Segment files on disk, not checkpointed, when a state an earlier version wrote was taken over: its copy, interrupted,
+    /// may have stored part of one, by other rules. Each is checked before it is copied (a row of it in ClickHouse in
+    /// another form refuses), and leaves the list once copied.
+    /// </summary>
+    public IReadOnlyList<string> Suspect { get; init; } = [];
+
+    /// <summary>ClickHouse's rows and fingerprints per day, as last counted while the server ran (<c>null</c>: none).</summary>
+    public SavedBaseline? Baseline { get; init; }
+
     public static string PathIn(string dataPath) => Path.Combine(dataPath, FileName);
 
-    /// <summary>The state in <paramref name="dataPath"/>, or <c>null</c> when no migration was started there.</summary>
+    /// <summary>
+    /// The state in <paramref name="dataPath"/>, or <c>null</c> when no migration was started there. Opened sharing
+    /// delete, so a <see cref="Write"/> may replace the file meanwhile; on Windows, an open that meets the replace (the file
+    /// briefly refused) is tried again.
+    /// </summary>
     public static EventMigrationState? Read(string dataPath)
     {
-        try
+        for (var attempt = 1; ; attempt++)
         {
-            using var file = File.OpenRead(PathIn(dataPath));
-            return JsonSerializer.Deserialize<EventMigrationState>(file, Json);
-        }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return null;
+            try
+            {
+                using var file = new FileStream(PathIn(dataPath), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return JsonSerializer.Deserialize<EventMigrationState>(file, Json);
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception e) when (Transient(e, attempt))
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(20 * attempt));
+            }
         }
     }
 
-    /// <summary>Replaces the file atomically (write a temp file, flush, rename), so a reader never sees half of it.</summary>
+    /// <summary>
+    /// Replaces the file atomically (write a temp file, flush, rename), so a reader never sees half of it. On Windows, a
+    /// rename refused while another process (a reader of an older version, a scanner) holds the file is tried again.
+    /// </summary>
     public void Write(string dataPath)
     {
         var path = PathIn(dataPath);
@@ -88,6 +172,22 @@ public sealed record EventMigrationState
             file.Flush(flushToDisk: true);
         }
 
-        File.Move(temp, path, overwrite: true);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(temp, path, overwrite: true);
+                return;
+            }
+            catch (Exception e) when (Transient(e, attempt))
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(20 * attempt));
+            }
+        }
     }
+
+    // Windows refuses to open (or replace) a file while it is being replaced (or held open without sharing delete):
+    // for a moment only, so it is tried a few times, for about a second in all.
+    private static bool Transient(Exception e, int attempt) =>
+        OperatingSystem.IsWindows() && attempt < 10 && e is IOException or UnauthorizedAccessException;
 }

@@ -1585,7 +1585,28 @@ export type MigrationPhase =
   | 'cutOver'
 
 /** Rows of one signal on one UTC day, in each store. */
-export type DayCount = { signal: string; day: string; embedded: number; clickHouse: number; duplicates: number }
+export type DayCount = {
+  signal: string
+  day: string
+  embedded: number
+  clickHouse: number
+  /** Copies of rows ClickHouse has more of than the embedded store (found when the day was checked row by row). */
+  duplicates: number
+  /** Copies of rows the embedded store has and ClickHouse still lacks after the check. */
+  missing: number
+  /** Copies of rows the check copied because ClickHouse lacked them. */
+  inserted: number
+  /** Rows only ClickHouse holds beside a row the segments hold with the same ids and ingest time: stored differently. */
+  changed: number
+  /** Rows only ClickHouse holds, deleted from the embedded store since their copy (e.g. by retention). */
+  deleted: number
+  /** Rows missing in ClickHouse, stored twice or stored differently: the cutover refuses. */
+  failed: boolean
+  /** ClickHouse holds rows deleted from the embedded store since their copy: a warning, never a refusal. */
+  moreInClickHouse: boolean
+  /** A few of the rows that differ: light key, then the copies in each store. */
+  samples?: string[] | null
+}
 
 export type SegmentCheckpoint = { signal: string; path: string; rows: number; inserted: number; copiedAt: string }
 
@@ -1607,7 +1628,8 @@ export type MigrationStatus = {
   /** Newest first; each was verified present in ClickHouse. */
   recentSegments: SegmentCheckpoint[]
   error: string | null
-  verification: { passed: boolean; at: string; days: DayCount[]; message: string | null } | null
+  /** The last cutover's check; `recovery` says what to do when it failed. */
+  verification: { passed: boolean; at: string; days: DayCount[]; message: string | null; recovery?: string | null } | null
   /** This server cut over: new events go to ClickHouse, reads move at the next restart. */
   restartRequired: boolean
   /**
