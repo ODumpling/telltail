@@ -132,6 +132,12 @@ public sealed class Report
     /// <summary>When the scheduler started running <see cref="LastSlot"/>; null when no scheduled run is going.</summary>
     public DateTimeOffset? RunningSince { get; set; }
 
+    /// <summary>
+    /// When someone sent it by hand (Send now), while that goes on; null otherwise. A second send meanwhile is refused;
+    /// one left behind by a node that stopped counts as over after <c>Reports:RunTimeout</c> and a minute.
+    /// </summary>
+    public DateTimeOffset? SendingSince { get; set; }
+
     /// <summary>When the latest run (scheduled or sent by hand) ended.</summary>
     public DateTimeOffset? LastRunAt { get; set; }
 

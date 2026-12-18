@@ -35,17 +35,19 @@ public static class ReportEndpoints
     }
 
     private static async Task<IResult> List(
-        ReportService reports, IAuthorizationService authorization, ClaimsPrincipal user, TimeProvider time, CancellationToken cancellationToken)
+        ReportService reports, ReportRunner runner, IAuthorizationService authorization, ClaimsPrincipal user, TimeProvider time,
+        CancellationToken cancellationToken)
     {
         var editor = await IsEditorAsync(authorization, user);
         var now = time.GetUtcNow();
-        return TypedResults.Ok((await reports.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, now)).ToList());
+        return TypedResults.Ok((await reports.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, now, runner)).ToList());
     }
 
     private static async Task<IResult> Get(
-        int id, ReportService reports, IAuthorizationService authorization, ClaimsPrincipal user, TimeProvider time, CancellationToken cancellationToken) =>
+        int id, ReportService reports, ReportRunner runner, IAuthorizationService authorization, ClaimsPrincipal user, TimeProvider time,
+        CancellationToken cancellationToken) =>
         await reports.GetAsync(id, cancellationToken) is { } report
-            ? TypedResults.Ok(ToDto(report, await IsEditorAsync(authorization, user), time.GetUtcNow()))
+            ? TypedResults.Ok(ToDto(report, await IsEditorAsync(authorization, user), time.GetUtcNow(), runner))
             : TypedResults.NotFound();
 
     /// <summary>What reports can do on this server.</summary>
@@ -61,8 +63,8 @@ public static class ReportEndpoints
             ReportTimeRange.Periods));
 
     private static async Task<IResult> Create(
-        ReportInput request, ReportService reports, ClaimsPrincipal user, IOptions<ReportOptions> options, IAuditLog audit, MetadataDbContext db,
-        TimeProvider time, CancellationToken cancellationToken)
+        ReportInput request, ReportService reports, ReportRunner runner, ClaimsPrincipal user, IOptions<ReportOptions> options, IAuditLog audit,
+        MetadataDbContext db, TimeProvider time, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -79,12 +81,12 @@ public static class ReportEndpoints
 
         await audit.RecordAsync(AuditActions.ReportCreate, Target(report!), ReportService.Summary(report!), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/reports/{report!.Id}", ToDto(report, editor: true, time.GetUtcNow()));
+        return TypedResults.Created($"/api/reports/{report!.Id}", ToDto(report, editor: true, time.GetUtcNow(), runner));
     }
 
     private static async Task<IResult> Update(
-        int id, ReportInput request, ReportService reports, ClaimsPrincipal user, IAuditLog audit, MetadataDbContext db, TimeProvider time,
-        CancellationToken cancellationToken)
+        int id, ReportInput request, ReportService reports, ReportRunner runner, ClaimsPrincipal user, IAuditLog audit, MetadataDbContext db,
+        TimeProvider time, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -108,7 +110,7 @@ public static class ReportEndpoints
 
         await audit.RecordAsync(AuditActions.ReportUpdate, Target(report), Changes(before, report), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(report, editor: true, time.GetUtcNow()));
+        return TypedResults.Ok(ToDto(report, editor: true, time.GetUtcNow(), runner));
     }
 
     private static async Task<IResult> Delete(int id, ReportService reports, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
@@ -128,7 +130,8 @@ public static class ReportEndpoints
 
     /// <summary>
     /// Makes and sends the saved report now (enabled or not) on this node, reading as its owner, over its range ending
-    /// now; its schedule is unaffected. Returns how it went (also saved as its latest run).
+    /// now; its schedule is unaffected. Returns how it went (also saved as its latest run); 409 while it is being sent by
+    /// hand already.
     /// </summary>
     private static async Task<IResult> Send(
         int id, ReportService reports, ReportRunner runner, MetadataRestoreGate restores, IAuditLog audit, CancellationToken cancellationToken)
@@ -140,7 +143,11 @@ public static class ReportEndpoints
         }
 
         // Not tied to the request from here: whoever asked going away mustn't leave an email sent but not recorded.
-        var outcome = await runner.SendNowAsync(id, readIn);
+        if (await runner.SendNowAsync(id, readIn) is not { } outcome)
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status409Conflict, title: "This report is being sent already. Its latest run says how it went once it ends.");
+        }
 
         // The outcome only: the error can name addresses.
         await audit.RecordAsync(
@@ -233,7 +240,7 @@ public static class ReportEndpoints
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
     }
 
-    private static ReportDto ToDto(Report report, bool editor, DateTimeOffset now) => new(
+    private static ReportDto ToDto(Report report, bool editor, DateTimeOffset now, ReportRunner runner) => new(
         report.Id,
         report.Title,
         ReportService.KindName(report.Kind),
@@ -259,7 +266,7 @@ public static class ReportEndpoints
         ReportService.StatusName(report.LastStatus),
         editor ? report.LastError : null,
         ReportService.NextRun(report, now),
-        report.RunningSince is not null);
+        report.RunningSince is not null || runner.IsSending(report.SendingSince, now));
 }
 
 /// <param name="Kind"><c>dashboard</c> or <c>query</c>.</param>
@@ -269,7 +276,7 @@ public static class ReportEndpoints
 /// <param name="LastStatus"><c>sent</c>, <c>partial</c>, <c>failed</c> or <c>skipped</c>; null before the first run.</param>
 /// <param name="LastError">Editors only: why the latest run failed, or what it left out.</param>
 /// <param name="NextRunAt">When it runs next (null when disabled); a slot already due runs at the next tick.</param>
-/// <param name="Running">The scheduler is running it now.</param>
+/// <param name="Running">It is being made or sent now, on its schedule or by hand.</param>
 public sealed record ReportDto(
     int Id,
     string Title,
@@ -298,7 +305,7 @@ public sealed record ReportDto(
     DateTimeOffset? NextRunAt,
     bool Running);
 
-/// <param name="EmailConfigured">Whether <c>Alerts:Email:*</c> is set up (reports can't be saved without it).</param>
+/// <param name="EmailConfigured">Whether <c>Alerts:Email:*</c> is set up (an enabled report can't be saved without it).</param>
 /// <param name="SchedulerEnabled"><c>Reports:Enabled</c>: whether reports run on their schedules.</param>
 /// <param name="MissedRunWindowMinutes">A missed run still goes if it is at most this late.</param>
 /// <param name="MinIntervalMinutes">The shortest time between two runs.</param>

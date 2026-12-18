@@ -202,7 +202,7 @@ describe('Reports', () => {
 
     renderApp('/reports')
     await user.click(await screen.findByRole('button', { name: 'New report' }))
-    const form = screen.getByRole('form', { name: 'New report' })
+    const form = await screen.findByRole('form', { name: 'New report' })
 
     // Checked before sending.
     await user.click(within(form).getByRole('button', { name: 'Create report' }))
@@ -324,7 +324,7 @@ describe('Reports', () => {
 
     renderApp('/reports')
     await user.click(await screen.findByRole('button', { name: 'Edit Daily ops' }))
-    let form = screen.getByRole('form', { name: 'Edit Daily ops' })
+    let form = await screen.findByRole('form', { name: 'Edit Daily ops' })
     expect(within(form).getByLabelText('City values')).toHaveValue('London, UK\nParis')
     expect(within(form).getByLabelText('Site value')).toHaveValue('HQ, main')
     await user.click(within(form).getByRole('button', { name: 'Save report' }))
@@ -332,7 +332,7 @@ describe('Reports', () => {
     expect(variables(0)).toEqual({ city: ['London, UK', 'Paris'], site: ['HQ, main'] })
 
     await user.click(screen.getByRole('button', { name: 'Edit Daily ops' }))
-    form = screen.getByRole('form', { name: 'Edit Daily ops' })
+    form = await screen.findByRole('form', { name: 'Edit Daily ops' })
     await user.type(within(form).getByLabelText('City values'), '\nBath, UK\n')
     await user.clear(within(form).getByLabelText('Site value'))
     await user.click(within(form).getByRole('button', { name: 'Save report' }))
@@ -367,7 +367,7 @@ describe('Reports', () => {
 
     renderApp('/reports')
     await user.click(await screen.findByRole('button', { name: 'Edit Hourly errors' }))
-    const form = screen.getByRole('form', { name: 'Edit Hourly errors' })
+    const form = await screen.findByRole('form', { name: 'Edit Hourly errors' })
     expect(within(form).getByRole('radio', { name: 'Every few minutes or hours' })).toBeChecked()
     await user.clear(within(form).getByLabelText('Every (minutes)'))
     await user.type(within(form).getByLabelText('Every (minutes)'), '30')
@@ -385,6 +385,124 @@ describe('Reports', () => {
       enabled: true,
       version: 3,
     })
+  })
+
+  it('needs the dashboards as they are now to edit a report, so its variables aren’t lost', async () => {
+    const user = userEvent.setup()
+    let dashboards: () => Response = () => new Response(null, { status: 500 })
+    const fetchMock = stub({ routes: { 'GET /api/dashboards': () => dashboards(), 'PUT /api/reports/4': () => Response.json(daily) } })
+
+    const { queryClient } = renderApp('/reports')
+    const edit = await screen.findByRole('button', { name: 'Edit Daily ops' })
+    // A copy from before the dashboard had variables.
+    queryClient.setQueryData(['dashboards'], [{ ...ops, variables: [] }], { updatedAt: Date.now() - 1000 })
+    await user.click(edit)
+    expect(await screen.findByText(/Couldn’t load the dashboards/)).toBeInTheDocument()
+    expect(screen.queryByRole('form', { name: 'Edit Daily ops' })).not.toBeInTheDocument()
+
+    dashboards = () => Response.json([ops, sites])
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    const form = await screen.findByRole('form', { name: 'Edit Daily ops' })
+    expect(within(form).getByLabelText('Environment value')).toHaveValue('prod')
+    await user.click(within(form).getByRole('button', { name: 'Save report' }))
+    await waitFor(() => expect(sent(fetchMock, 'PUT', '/api/reports/4')).toHaveLength(1))
+    expect(sent(fetchMock, 'PUT', '/api/reports/4')[0]).toMatchObject({ variables: { env: ['prod'] } })
+  })
+
+  it('loads the version saved meanwhile when a save is refused over it', async () => {
+    const user = userEvent.setup()
+    const theirs: Report = { ...daily, title: 'Daily ops (EU)', variables: { env: ['staging'] }, version: 4 }
+    const reports = [daily]
+    let refused = false
+    const fetchMock = stub({
+      reports,
+      routes: {
+        'PUT /api/reports/4': () => {
+          if (refused) return Response.json(theirs)
+          refused = true
+          reports[0] = theirs
+          return Response.json({ title: 'Someone else saved this report since this edit started. Load their version, then edit again.' }, { status: 409 })
+        },
+      },
+    })
+
+    renderApp('/reports')
+    await user.click(await screen.findByRole('button', { name: 'Edit Daily ops' }))
+    const form = await screen.findByRole('form', { name: 'Edit Daily ops' })
+    await user.type(within(form).getByLabelText('Title'), '!')
+    await user.click(within(form).getByRole('button', { name: 'Save report' }))
+    expect(await within(form).findByRole('alert')).toHaveTextContent('Someone else saved this report')
+    expect(within(form).getByLabelText('Title')).toHaveValue('Daily ops!')
+
+    await user.click(await within(form).findByRole('button', { name: /^Load their version/ }))
+    const again = await screen.findByRole('form', { name: 'Edit Daily ops (EU)' })
+    expect(within(again).getByLabelText('Title')).toHaveValue('Daily ops (EU)')
+    expect(within(again).getByLabelText('Environment value')).toHaveValue('staging')
+    expect(within(again).queryByRole('alert')).not.toBeInTheDocument()
+    await user.click(within(again).getByRole('button', { name: 'Save report' }))
+    await waitFor(() => expect(sent(fetchMock, 'PUT', '/api/reports/4')).toHaveLength(2))
+    expect(sent(fetchMock, 'PUT', '/api/reports/4')[1]).toMatchObject({ title: 'Daily ops (EU)', version: 4 })
+  })
+
+  /** A new report's form, opened from a link, whose save waits for `answer`. */
+  async function savingFromLink(user: ReturnType<typeof userEvent.setup>) {
+    let answer: (response: Response) => void = () => {}
+    const fetchMock = stub({ routes: { 'POST /api/reports': () => new Promise<Response>((resolve) => (answer = resolve)) as unknown as Response } })
+    const { router } = renderApp('/reports?new=dashboard&dashboardId=7')
+    const form = await screen.findByRole('form', { name: 'New report' })
+    await user.type(within(form).getByLabelText('Recipients'), 'ops@example.com')
+    await user.click(within(form).getByRole('button', { name: 'Create report' }))
+    await waitFor(() => expect(sent(fetchMock, 'POST', '/api/reports')).toHaveLength(1))
+    const lists = fetchMock.mock.calls.length
+    return {
+      router,
+      answered: async () => {
+        answer(Response.json({ ...daily, id: 9 }, { status: 201 }))
+        // The list is fetched again once the save's answer was handled.
+        await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(lists))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      },
+    }
+  }
+
+  it.each([
+    ['being opened', async () => {}],
+    ['shown', () => waitFor(() => expect(screen.queryByRole('form', { name: 'New report' })).not.toBeInTheDocument())],
+  ])('doesn’t come back from another page (%s) when a save left behind ends', async (_, ready) => {
+    const user = userEvent.setup()
+    const { router, answered } = await savingFromLink(user)
+    await user.click(screen.getByRole('link', { name: 'Traces' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/traces'))
+    await ready()
+
+    await answered()
+    expect(router.state.location.pathname).toBe('/traces')
+  })
+
+  it('keeps a form opened since when a save left behind ends', async () => {
+    const user = userEvent.setup()
+    const { router, answered } = await savingFromLink(user)
+    await user.click(screen.getByRole('link', { name: 'Reports' }))
+    await waitFor(() => expect(router.state.location.searchStr).toBe(''))
+    await user.click(await screen.findByRole('button', { name: 'New report' }))
+    await user.type(within(await screen.findByRole('form', { name: 'New report' })).getByLabelText('Title'), 'Another')
+
+    await answered()
+    expect(within(screen.getByRole('form', { name: 'New report' })).getByLabelText('Title')).toHaveValue('Another')
+  })
+
+  it.each([
+    ['a gateway timeout', () => new Response('<html>504</html>', { status: 504 }), /may still be going out/],
+    ['a dropped connection', () => Promise.reject(new TypeError('Failed to fetch')) as unknown as Response, /may still be going out/],
+    ['one being sent already', () => Response.json({ title: 'This report is being sent already.' }, { status: 409 }), /^This report is being sent already\.$/],
+  ])('says what is known of a report when the answer is %s', async (_, answer, text) => {
+    const user = userEvent.setup()
+    stub({ routes: { 'POST /api/reports/4/send': answer } })
+
+    renderApp('/reports')
+    const row = (await screen.findByRole('cell', { name: /^Daily ops/ })).closest('tr')!
+    await user.click(within(row).getByRole('button', { name: 'Send Daily ops now' }))
+    expect(await within(row).findByRole('alert')).toHaveTextContent(text)
   })
 
   it('says when email isn’t set up', async () => {

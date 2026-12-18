@@ -36,6 +36,7 @@ namespace TellTail.Data.Migrations.Sqlite
                     Version = table.Column<int>(type: "INTEGER", nullable: false),
                     LastSlot = table.Column<long>(type: "INTEGER", nullable: true),
                     RunningSince = table.Column<long>(type: "INTEGER", nullable: true),
+                    SendingSince = table.Column<long>(type: "INTEGER", nullable: true),
                     LastRunAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: true),
                     LastStatus = table.Column<string>(type: "TEXT", maxLength: 16, nullable: true),
                     LastError = table.Column<string>(type: "TEXT", maxLength: 2000, nullable: true)

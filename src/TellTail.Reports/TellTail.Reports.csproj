@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Inter (SIL Open Font License 1.1, Fonts/OFL.txt): drawn the same on every platform, with no system fonts needed. -->
     <EmbeddedResource Include="Fonts\*.ttf" LogicalName="TellTail.Reports.Fonts.%(Filename)%(Extension)" />
     <None Include="Fonts\OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="licenses\Inter-OFL.txt" />

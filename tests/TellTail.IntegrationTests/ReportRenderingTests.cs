@@ -169,6 +169,87 @@ public sealed partial class ReportRenderingTests
         }
     }
 
+    private static ReportPanel Chart(string title, double[] values)
+    {
+        var result = new AggregateResult(
+            [new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group), new ResultColumn("sum(Bytes)", ColumnType.Number, ColumnKind.Aggregate)],
+            [.. values.Select((v, i) => new object?[] { From.AddHours(i), v })],
+            false);
+        return new ReportPanel(
+            new DashboardPanel { Title = title, Query = "", Visualization = PanelVisualization.Chart, Width = 6, Height = 2 },
+            new PanelResult(result, From, From.AddHours(values.Length), false, false),
+            null);
+    }
+
+    // The labels of a chart's value axis are written whole: they were cut on the left (the leading digits) past 80 units.
+    [Theory]
+    [InlineData(0, 180, "0 | 50 | 100 | 150 | 200")]
+    [InlineData(0, 4e9, "0 | 1,000,000,000 | 2,000,000,000 | 3,000,000,000 | 4,000,000,000")]
+    [InlineData(0, 4e11, "0 | 100B | 200B | 300B | 400B")]
+    [InlineData(-4.1e13, 1e13, "-60T | -40T | -20T | 0 | 20T")]
+    [InlineData(0, 9.9e17, "0 | 250,000T | 500,000T | 750,000T | 1,000,000T")]
+    [InlineData(0, 4e30, "0 | 1E+30 | 2E+30 | 3E+30 | 4E+30")]
+    [InlineData(0, 0.0004, "0 | 0.0001 | 0.0002 | 0.0003 | 0.0004")]
+    [InlineData(0, 4e-13, "0 | 1E-13 | 2E-13 | 3E-13 | 4E-13")]
+    [InlineData(0, 5e-324, "0 | 0.25 | 0.5 | 0.75 | 1")]
+    [InlineData(0, 0, "0 | 0.25 | 0.5 | 0.75 | 1")]
+    public void Axis_labels_fit_whatever_the_size_of_the_values(double min, double max, string expected)
+    {
+        var (low, high, step) = DashboardRenderer.NiceScale(min, max, 4);
+        Assert.Equal(expected, string.Join(" | ", DashboardRenderer.AxisLabels(low, high, step, 74).Select(l => l.Text)));
+    }
+
+    [Fact]
+    public void A_panel_that_cannot_be_drawn_says_so_and_the_others_are_drawn()
+    {
+        var document = new ReportDocument(
+            "Dashboard", [], "", TimeZoneInfo.Utc, [Chart("Too wide", [-1.7e308, 1.7e308]), Chart("Tiny", [5e-324, 0]), Chart("Fine", [1, 2])]);
+        var undrawn = new List<string>();
+
+        var png = DashboardRenderer.RenderPng(document, (panel, _) => undrawn.Add(panel.Panel.Title));
+        var pdf = DashboardRenderer.RenderPdf(document, To, (panel, _) => undrawn.Add(panel.Panel.Title));
+
+        Assert.Equal(["Too wide", "Too wide"], undrawn);
+        Assert.NotEmpty(pdf);
+        using var image = SKBitmap.Decode(png);
+        // The first panel's message, and the third's line.
+        var scale = image.Width / DashboardRenderer.Width;
+        bool Has(Func<SKColor, bool> color, int panel) =>
+            (from x in Enumerable.Range(0, image.Width / 2)
+             from y in Enumerable.Range((int)((120 + (panel / 2 * 368)) * scale), (int)(200 * scale))
+             select image.GetPixel(x + (panel % 2 * (image.Width / 2)), y)).Any(color);
+        Assert.True(Has(c => c.Red > 180 && c.Green < 80, panel: 0));
+        Assert.False(Has(c => c.Red > 180 && c.Green < 80, panel: 2));
+        Assert.True(Has(c => c.Blue > c.Red + 40, panel: 2));
+    }
+
+    // With fewer buckets than labels, the last one was centred on the plot's right edge and lost its right half.
+    [Fact]
+    public void The_last_time_label_is_not_cut()
+    {
+        using var image = SKBitmap.Decode(DashboardRenderer.RenderPng(new ReportDocument("Dashboard", [], "", TimeZoneInfo.Utc, [Chart("Few", [1, 1, 1])])));
+        var scale = image.Width / DashboardRenderer.Width;
+
+        // The row of time labels: the lowest with any ink above the panel's bottom border (its left edge is at the margin).
+        var left = (int)(32 * scale) + 8;
+        var right = (int)((32 + ((DashboardRenderer.Width - 64 - 16) / 2)) * scale) - 8;
+        bool Ink(int x, int y) => image.GetPixel(x, y) is { Red: < 200 };
+        var border = Enumerable.Range(0, image.Height).Last(y => Enumerable.Range(left, 40).All(x => image.GetPixel(x, y) != SKColors.White) && Enumerable.Range(left, right - left).All(x => image.GetPixel(x, y) != SKColors.White));
+        var bottom = Enumerable.Range(0, border - 4).Last(y => Enumerable.Range(left, right - left).Any(x => Ink(x, y)));
+        var last = Enumerable.Range(left, right - left).Last(x => Enumerable.Range(bottom - (int)(8 * scale), (int)(8 * scale)).Any(y => Ink(x, y)));
+
+        // The panel's padding is 12 units, and the clip around its body 2 more: ink there is a label cut off.
+        Assert.True(last < right + 8 - (int)(12 * scale), $"Ink to {last}, the body ends at {right + 8 - (12 * scale)}.");
+    }
+
+    [Fact]
+    public void A_long_text_is_not_cut_inside_a_character()
+    {
+        var cut = DashboardRenderer.OneLine(new string('a', 499) + "😀" + new string('b', 100));
+        Assert.Equal(new string('a', 499), cut);
+        Assert.Equal(500, DashboardRenderer.OneLine(new string('a', 498) + "😀" + new string('b', 100)).Length);
+    }
+
     // A query report's CSV (ReportRunner.AggregateCsv): an empty cell keeps its place, first in the line too.
     [Fact]
     public void An_aggregate_csv_keeps_empty_cells_in_place()

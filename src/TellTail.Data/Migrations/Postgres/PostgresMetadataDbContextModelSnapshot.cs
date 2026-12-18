@@ -1502,6 +1502,9 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<DateTimeOffset?>("RunningSince")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTimeOffset?>("SendingSince")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("TimeRange")
                         .IsRequired()
                         .HasMaxLength(32)

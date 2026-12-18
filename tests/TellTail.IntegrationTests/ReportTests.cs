@@ -475,6 +475,40 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.False(after.Running);
     }
 
+    [Fact]
+    public async Task An_edit_saved_as_the_report_is_read_to_be_sent_is_not_mixed_with_the_one_before()
+    {
+        await IngestAsync();
+        var old = await AlertTests.CreateChannel(_admin, "Old", "email", recipients: "old@example.com");
+        var other = await AlertTests.CreateChannel(_admin, "Other", "email", recipients: "other@example.com");
+        object Report(string title, int channel) => new
+        {
+            title,
+            kind = "query",
+            query = "@Service = 'api'",
+            format = "csv",
+            intervalMinutes = 60,
+            timeRange = "24h",
+            channels = new[] { channel },
+        };
+        var report = await CreateAsync(Report("Before", old));
+
+        // The report is made; the edit is saved just before its channels are read to send it.
+        _searches.Next = () =>
+        {
+            _claims.NextRead = async () => await UpdateAsync(report.Id, Report("After", other));
+            return Task.CompletedTask;
+        };
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(5), Ct);
+
+        Assert.Null(_claims.NextRead);
+        var message = Sent();
+        Assert.Empty(_mailer.Messages);
+        Assert.Equal(
+            ("After", "other@example.com"),
+            (message.Subject![..message.Subject!.IndexOf(" (", StringComparison.Ordinal)], Assert.Single(message.To.Mailboxes).Address));
+    }
+
     [Theory]
     [InlineData("disable")]
     [InlineData("reschedule")]
@@ -640,6 +674,71 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Equal("Send now: sent", audited);
         Sent();
         Assert.Equal("sent", (await GetAsync(report.Id)).LastStatus);
+    }
+
+    // Whoever lost the answer to Send now (a proxy that gave up on it, say) and tries again doesn't email it twice.
+    [Fact]
+    public async Task A_report_being_sent_by_hand_is_not_sent_again_meanwhile()
+    {
+        await IngestAsync();
+        var report = await CreateAsync(QueryReport("@Service = 'api'"));
+        HttpStatusCode? again = null;
+        var title = "";
+        var running = false;
+        _searches.Next = async () =>
+        {
+            var response = await _admin.PostAsync($"/api/reports/{report.Id}/send", null, Ct);
+            again = response.StatusCode;
+            title = await response.Content.ReadAsStringAsync(Ct);
+            running = (await GetAsync(report.Id)).Running;
+        };
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+        Assert.Equal(HttpStatusCode.Conflict, again);
+        Assert.Contains("being sent already", title, StringComparison.Ordinal);
+        Assert.True(running);
+        Sent();
+        Assert.Empty(_mailer.Messages);
+
+        // Over: it can go again.
+        Assert.False((await GetAsync(report.Id)).Running);
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+        Sent();
+
+        // So it can when the node sending it stopped, once it could no longer be going on.
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var since = DateTimeOffset.UtcNow.AddMinutes(-10);
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.ExecuteUpdateAsync(u => u.SetProperty(r => r.SendingSince, since), Ct);
+        }
+
+        Assert.False((await GetAsync(report.Id)).Running);
+        Assert.Equal("sent", (await SendAsync(report.Id)).Status);
+        Sent();
+    }
+
+    // A value no scale fits: that panel says so, and the report still goes with the others.
+    [Fact]
+    public async Task A_panel_that_cannot_be_drawn_is_noted_and_the_report_still_goes()
+    {
+        (await _server.CreateClient().PostAsJsonAsync("/api/ingest/json", new[] { new { level = "Error", message = "wide", low = -1.7e308, high = 1.7e308 } }, Ct)).EnsureSuccessStatusCode();
+        var created = await _admin.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Extremes",
+                timeRange = "1h",
+                panels = new object[]
+                {
+                    new { title = "Wide", query = "select min(low), max(high) group by time(1h)", visualization = "chart", width = 6, height = 2 },
+                    new { title = "By level", query = "select count(*) group by @Level", visualization = "bar", width = 6, height = 2 },
+                },
+            },
+            Ct);
+        var dashboardId = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var outcome = await SendAsync((await CreateAsync(DashboardReport(dashboardId))).Id);
+        Assert.Equal("sent", outcome.Status);
+        Assert.Contains("Couldn't draw “Wide”", outcome.Error, StringComparison.Ordinal);
+        Sent();
     }
 
     [Fact]
@@ -845,6 +944,21 @@ public sealed class ReportTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_report_can_be_disabled_once_email_is_no_longer_set_up()
+    {
+        var report = await CreateAsync(QueryReport("@Level = 'Error'"));
+        var email = _server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<TellTail.Alerts.AlertOptions>>().Value.Email;
+        email.Host = "";
+
+        var edited = await _admin.PutAsJsonAsync($"/api/reports/{report.Id}", QueryReport("@Level = 'Fatal'"), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, edited.StatusCode);
+        Assert.Contains("Email isn't set up", await edited.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        await UpdateAsync(report.Id, QueryReport("@Level = 'Error'", enabled: false));
+        Assert.False((await GetAsync(report.Id)).Enabled);
+    }
+
+    [Fact]
     public async Task A_report_is_emailed_with_its_attachment_over_smtp()
     {
         await using var smtp = new SmtpReceiver();
@@ -897,12 +1011,29 @@ public sealed class ReportTests : IAsyncDisposable
             inner.ListPropertiesAsync(sampleSize, cancellationToken);
     }
 
-    /// <summary>What to do just before the scheduler claims a slot (<see cref="Next"/>), or an edit of a report is saved (<see cref="NextSave"/>).</summary>
+    /// <summary>
+    /// What to do just before the scheduler claims a slot (<see cref="Next"/>), a report's channels are read
+    /// (<see cref="NextRead"/>), or an edit of a report is saved (<see cref="NextSave"/>).
+    /// </summary>
     private sealed class ClaimHook : DbCommandInterceptor, ISaveChangesInterceptor
     {
         public Func<Task>? Next { get; set; }
 
+        public Func<Task>? NextRead { get; set; }
+
         public Func<Task>? NextSave { get; set; }
+
+        public override async ValueTask<InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, CommandEventData eventData, InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (NextRead is { } next && command.CommandText.Contains("\"ReportChannels\"", StringComparison.Ordinal))
+            {
+                NextRead = null;
+                await next();
+            }
+
+            return result;
+        }
 
         public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
             System.Data.Common.DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)

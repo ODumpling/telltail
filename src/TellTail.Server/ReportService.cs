@@ -366,7 +366,8 @@ public sealed class ReportService(
             errors["recipients"] = ["Enter at least one email address, or choose an email channel."];
         }
 
-        if (!preview && !alerts.Value.Email.IsConfigured)
+        // A disabled one is fine: turning a report off must work once email no longer does.
+        if (!preview && (input.Enabled ?? true) && !alerts.Value.Email.IsConfigured)
         {
             errors["recipients"] = ["Email isn't set up on this server: set Alerts:Email:Host and Alerts:Email:From."];
         }

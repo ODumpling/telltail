@@ -4,7 +4,7 @@ A scheduled report emails a summary on a schedule, so stakeholders get it withou
 
 Open **Reports** in the sidebar. Everyone sees the reports, their schedule and how their latest run went; Editors and Admins create, edit, delete and send them. To start from what is on screen, use **Schedule report** on a dashboard (with its variables as chosen) or **Schedule** on the Events page (with its query and signals).
 
-Reports are sent by email through the server's [alert email settings](/reference/configuration#alerts) (`Alerts:Email:*`): until those are set, reports can't be saved.
+Reports are sent by email through the server's [alert email settings](/reference/configuration#alerts) (`Alerts:Email:*`): until those are set, reports can't be saved (except disabled ones, so a report can still be turned off).
 
 ## Settings
 
@@ -23,13 +23,13 @@ Reports are sent by email through the server's [alert email settings](/reference
 
 A server has at most 200 reports (`Reports:MaxReports`). A dashboard, channel, signal or computed field a report uses can't be deleted until no report uses it.
 
-**Preview** (in the form) makes the report as it stands, over its range ending now, without saving or sending it. **Send now** makes and sends a saved report at once, over its range ending now; its schedule doesn't change. Once asked for it goes on even if you leave the page, and its outcome is the report's latest run.
+**Preview** (in the form) makes the report as it stands, over its range ending now, without saving or sending it. **Send now** makes and sends a saved report at once, over its range ending now; its schedule doesn't change. Once asked for it goes on even if you leave the page or the connection drops, and its outcome is the report's latest run. While a report is being sent this way it can't be sent this way again, on any node: if the answer never came, look at its latest run before trying again.
 
 ## When reports run
 
 The cluster's leader looks for reports that are due every 15 seconds (`Reports:TickInterval`) and runs at most 2 at once (`Reports:MaxConcurrency`; when more are due, the one due longest goes first); a run that takes longer than 5 minutes (`Reports:RunTimeout`), queries, drawing and sending together, fails.
 
-- **Cron and daylight saving time.** A cron expression is read in the report's time zone. On the day the clocks go forward, a time that doesn't exist (02:30 in Europe/Berlin on the last Sunday of March) runs at the first time that does (03:00); on the day they go back, a time that happens twice runs once.
+- **Cron and daylight saving time.** A cron expression is read in the report's time zone. On the day the clocks go forward, a time that doesn't exist (02:30 in Europe/Berlin on the last Sunday of March) runs at the first time that does (03:00); on the day they go back, a time that comes twice runs once if the expression names its minutes and hours (`30 2 * * *`, `0,30 1,2 * * *`), and both times if it steps through them (a `*`, `/` or range in either: `0 * * * *` goes every hour of the 25).
 - **Intervals** count from 1970-01-01 00:00 UTC, whatever the time zone: every 6 hours runs at 00:00, 06:00, 12:00 and 18:00 UTC.
 - **A new or changed schedule** (or a report enabled again) starts at the next run: runs before it was saved never go.
 - **Each run goes at most once**, across the cluster and across a change of leader: the leader marks the run as taken in the database before it starts. A run the leader loses leadership in before it starts sending is given back, and the next leader runs it; once sending, it finishes. Restoring a metadata backup also restores which runs went, so the latest one can go again if it went after the backup was made. If the node stops mid-run, the report's latest run reads *failed* (it may or may not have been sent) once it is 5 minutes and a minute old.
@@ -52,7 +52,9 @@ Limitations:
 
 - Nothing is interactive: no tooltips, drilldowns or hidden series. A table shows the rows that fit its panel.
 - **Maps** are drawn as a table of their places.
-- A panel whose query fails shows why in its place; the email and the report's latest run note it. The dashboard's signals and ad-hoc filters (chosen in the browser, not saved) aren't part of a report; its variables are.
+- A panel whose query fails shows why in its place, and one that can't be drawn (values too far apart for any scale, such as ±1.7e308) says so; the email and the report's latest run note it, and the rest of the report goes as usual.
+- A chart's axis writes values too long for it as `400B` (K, M, B and T are thousands, millions, billions and trillions) or `4E+17`.
+- The dashboard's signals and ad-hoc filters (chosen in the browser, not saved) aren't part of a report; its variables are.
 - Text uses the bundled Inter font (Latin, Greek and Cyrillic). Other scripts use a font the server's system has for them; a slim container image may have none, and shows boxes instead.
 - A PNG is drawn at twice the grid's size, or once when that would pass 40 million pixels; a dashboard too tall even then can only be sent as a PDF. A PDF or PNG larger than 10 MiB (`Reports:MaxAttachmentBytes`) isn't sent: the run fails.
 

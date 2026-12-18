@@ -1,5 +1,5 @@
-import { useId, useMemo, useState, type FormEvent, type ReactNode } from 'react'
-import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, Plus } from 'lucide-react'
 import { SignalChecklist } from '@/components/signal-picker'
@@ -10,18 +10,21 @@ import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  ApiError,
   authStateQuery,
   channelsQuery,
   createReport,
   dashboardsQuery,
   deleteReport,
   errorsFrom,
+  ForbiddenError,
   isMetricQuery,
   previewReport,
   reportConfigQuery,
   reportsQuery,
   sendReport,
   signalsQuery,
+  UnauthorizedError,
   updateReport,
   type Dashboard,
   type DashboardVariable,
@@ -90,27 +93,64 @@ function sendMessage(result: ReportSendResult): { text: string; error: boolean }
 }
 
 /**
+ * Why a send failed. Without an answer from the server itself (the connection dropped, a proxy gave up on it) the report
+ * may be going out all the same: sending goes on there.
+ */
+function sendFailed(error: Error): string {
+  const refused =
+    error instanceof UnauthorizedError ||
+    error instanceof ForbiddenError ||
+    (error instanceof ApiError && (error.title !== undefined || (error.status !== undefined && error.status < 500)))
+  return refused
+    ? (errorsFrom(error, 'Couldn’t send the report. Try again.').form ?? 'Couldn’t send the report. Try again.')
+    : 'No answer from the server, so the report may still be going out. Check its latest run before you send it again.'
+}
+
+/** The form that is open: a new report's, or one for `report` as it was when it opened. */
+type Opening = { report: Report | null }
+
+/**
  * Reports: dashboards (PDF or PNG) and queries (CSV) emailed on a schedule. Everyone sees them; Editors manage them,
  * send them now and preview them. A link from a dashboard or Events (`?new=`) opens a new one filled in from there.
  */
 export function ReportsPage() {
   const search = useSearch({ from: '/reports' })
   const navigate = useNavigate({ from: '/reports' })
+  const router = useRouter()
   const { data, isPending, isError } = useQuery(reportsQuery)
   const { data: config } = useQuery(reportConfigQuery)
   const { data: auth } = useQuery(authStateQuery)
   const canEdit = hasRole(auth, 'Editor')
-  const [editing, setEditing] = useState<Report | 'new' | null>(null)
+  const queryClient = useQueryClient()
+  const [opening, setOpening] = useState<Opening | null>(null)
   const atLimit = config !== undefined && (data?.length ?? 0) >= config.maxReports
   // A link's report opens once the user is known to be an Editor; closing it drops the link's parameters.
-  const linked = canEdit && search.new !== undefined && editing === null
-  const close = () => {
-    setEditing(null)
-    if (search.new !== undefined)
+  const link = useMemo<(Opening & { search: ReportsSearch }) | null>(() => (search.new === undefined ? null : { report: null, search }), [search])
+  const linked = canEdit && link !== null && opening === null
+  const shown = opening ?? (linked ? link : null)
+  // The form shown now: one whose save ends after it was left (for another page, or another form) closes nothing.
+  const current = useRef<Opening | null>(null)
+  useEffect(() => {
+    current.current = shown
+    return () => {
+      current.current = null
+    }
+  }, [shown])
+  const close = (from: Opening) => {
+    if (current.current !== from) return
+    setOpening(null)
+    // This page stays until the one being opened has loaded: don't come back from that.
+    if (search.new !== undefined && router.state.location.pathname === '/reports')
       void navigate({
         search: { new: undefined, dashboardId: undefined, vars: undefined, query: undefined, signals: undefined, range: undefined },
         replace: true,
       })
+  }
+  // Someone else saved the report being edited: start again from theirs (refetched by then).
+  const reload = (from: Opening) => {
+    const latest = queryClient.getQueryData(reportsQuery.queryKey)?.find((r) => r.id === from.report?.id)
+    if (latest) setOpening({ report: latest })
+    else close(from)
   }
 
   return (
@@ -123,8 +163,8 @@ export function ReportsPage() {
             signing in. A report reads data as whoever saved it last.
           </p>
         </div>
-        {canEdit && editing === null && !linked && data && (
-          <Button size="sm" disabled={atLimit} onClick={() => setEditing('new')}>
+        {canEdit && shown === null && data && (
+          <Button size="sm" disabled={atLimit} onClick={() => setOpening({ report: null })}>
             <Plus aria-hidden />
             New report
           </Button>
@@ -143,12 +183,13 @@ export function ReportsPage() {
         </p>
       )}
 
-      {(editing !== null || linked) && (
+      {shown !== null && (
         <ReportFormLoader
-          key={editing === null ? 'link' : editing === 'new' ? 'new' : editing.id}
-          report={editing === null || editing === 'new' ? null : editing}
-          link={editing === null ? search : undefined}
-          onDone={close}
+          key={shown.report ? `${shown.report.id}:${shown.report.version}` : opening ? 'new' : 'link'}
+          report={shown.report}
+          link={opening === null ? search : undefined}
+          onDone={() => close(shown)}
+          onReload={() => reload(shown)}
         />
       )}
 
@@ -177,7 +218,7 @@ export function ReportsPage() {
           </TableHeader>
           <TableBody>
             {data.map((report) => (
-              <ReportRow key={report.id} report={report} canEdit={canEdit} editing={editing !== null || linked} onEdit={() => setEditing(report)} />
+              <ReportRow key={report.id} report={report} canEdit={canEdit} editing={shown !== null} onEdit={() => setOpening({ report })} />
             ))}
           </TableBody>
         </Table>
@@ -220,7 +261,7 @@ function ReportRow({ report, canEdit, editing, onEdit }: { report: Report; canEd
       if (mounted()) setMessage(sendMessage(result))
     },
     onError: (e) => {
-      if (mounted()) setMessage({ text: errorsFrom(e, 'Couldn’t send the report. Try again.').form ?? 'Couldn’t send the report. Try again.', error: true })
+      if (mounted()) setMessage({ text: sendFailed(e), error: true })
     },
     onSettled: invalidate,
   })
@@ -360,11 +401,30 @@ function validate(form: FormState, dashboard: Dashboard | undefined): Record<str
   return errors
 }
 
-/** The form once what it needs is loaded: the dashboards (to fill a link's report in) and the channels. */
-function ReportFormLoader({ report, link, onDone }: { report: Report | null; link?: ReportsSearch; onDone: () => void }) {
-  const dashboards = useQuery(dashboardsQuery)
-  if (dashboards.isPending) return <p className="text-sm text-muted-foreground">Loading dashboards…</p>
-  return <ReportForm report={report} link={link} dashboards={dashboards.data ?? []} onDone={onDone} />
+/**
+ * The form once the dashboards are loaded, as they are now: a report's variable values are filled in from its dashboard's
+ * variables, so a form made without them (or from an old copy) would save the report without its values.
+ */
+function ReportFormLoader({ onDone, ...form }: { report: Report | null; link?: ReportsSearch; onDone: () => void; onReload: () => void }) {
+  const [opened] = useState(() => Date.now())
+  const dashboards = useQuery({ ...dashboardsQuery, refetchOnMount: 'always' })
+  if (dashboards.data && dashboards.dataUpdatedAt >= opened) return <ReportForm {...form} dashboards={dashboards.data} onDone={onDone} />
+  if (!dashboards.isError || dashboards.isFetching) return <p className="text-sm text-muted-foreground">Loading dashboards…</p>
+  return (
+    <div className="flex max-w-3xl flex-col gap-3 rounded-md border p-4">
+      <p role="alert" className="text-sm text-destructive">
+        Couldn’t load the dashboards, which the report’s form needs. Try again.
+      </p>
+      <div className="flex gap-2">
+        <Button type="button" size="sm" onClick={() => void dashboards.refetch()}>
+          Try again
+        </Button>
+        <Button type="button" size="sm" variant="ghost" onClick={onDone}>
+          Cancel
+        </Button>
+      </div>
+    </div>
+  )
 }
 
 function initialState(report: Report | null, link: ReportsSearch | undefined, dashboards: Dashboard[]): FormState {
@@ -414,11 +474,13 @@ function ReportForm({
   link,
   dashboards,
   onDone,
+  onReload,
 }: {
   report: Report | null
   link?: ReportsSearch
   dashboards: Dashboard[]
   onDone: () => void
+  onReload: () => void
 }) {
   const mounted = useMounted()
   const queryClient = useQueryClient()
@@ -426,6 +488,8 @@ function ReportForm({
   const [form, setForm] = useState<FormState>(() => initialState(report, link, dashboards))
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [preview, setPreview] = useState<ReportPreview | null>(null)
+  // Saved by someone else since this edit started (a save over theirs is refused): offer to start again from theirs.
+  const [conflict, setConflict] = useState(false)
   const { data: config } = useQuery(reportConfigQuery)
   const { data: channels } = useQuery(channelsQuery)
   const { data: signals } = useQuery(signalsQuery)
@@ -458,8 +522,12 @@ function ReportForm({
       void queryClient.invalidateQueries({ queryKey: reportsQuery.queryKey })
       onDone()
     },
-    onError: (error) => {
+    onError: async (error) => {
       if (mounted()) setErrors(errorsFrom(error, 'Couldn’t save the report. Try again.'))
+      if (report && error instanceof ApiError && error.status === 409) {
+        await queryClient.invalidateQueries({ queryKey: reportsQuery.queryKey })
+        if (mounted()) setConflict(true)
+      }
     },
   })
   const makePreview = useMutation({
@@ -795,6 +863,13 @@ function ReportForm({
         <p role="alert" className="text-sm text-destructive">
           {errors.form}
         </p>
+      )}
+      {conflict && (
+        <div>
+          <Button type="button" size="sm" variant="outline" onClick={onReload}>
+            Load their version (drops your changes)
+          </Button>
+        </div>
       )}
 
       {preview && <PreviewResult preview={preview} />}

@@ -282,6 +282,14 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(report.NextRunAt!.Value.AddHours(1), next.NextRunAt);
             report = next;
         }
+
+        // Sent by hand: marked, and unmarked again.
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.Equal(HttpStatusCode.OK, (await admin.PostAsync($"/api/reports/{report.Id}/send", null, Ct)).StatusCode);
+            Assert.True(mailer.Messages.TryDequeue(out _));
+            Assert.False((await admin.GetFromJsonAsync<ReportDto>($"/api/reports/{report.Id}", Ct))!.Running);
+        }
     }
 
     [Fact]

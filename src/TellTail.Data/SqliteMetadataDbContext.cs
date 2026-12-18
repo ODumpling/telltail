@@ -38,6 +38,7 @@ public sealed class SqliteMetadataDbContext(DbContextOptions<SqliteMetadataDbCon
         var report = modelBuilder.Entity<Report>();
         report.Property(r => r.LastSlot).HasConversion(new DateTimeOffsetToBinaryConverter());
         report.Property(r => r.RunningSince).HasConversion(new DateTimeOffsetToBinaryConverter());
+        report.Property(r => r.SendingSince).HasConversion(new DateTimeOffsetToBinaryConverter());
     }
 }
 

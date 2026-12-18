@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using TellTail.Alerts.Email;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Data;
@@ -24,6 +25,7 @@ public static class ReportServices
             .ValidateOnStart();
         builder.Services.TryAddSingleton<MetadataRestoreGate>();
         builder.Services.AddScoped<ReportService>();
+        builder.Services.TryAddSingleton<EmailNotifier>();
         builder.Services.TryAddSingleton<IReportMailer, EmailReportMailer>();
         builder.Services.AddSingleton<ReportRunner>();
         builder.Services.AddSingleton<ReportScheduler>();

@@ -191,9 +191,9 @@ public static class DashboardRenderer
         return new Layout(header, rects, bottom + 40 + Margin);
     }
 
-    /// <summary>The report as one PNG image.</summary>
+    /// <summary>The report as one PNG image. A panel that can't be drawn says so in its place, and is given to <paramref name="undrawn"/>.</summary>
     /// <exception cref="ReportTooLargeException">The dashboard is too tall for an image (use a PDF).</exception>
-    public static byte[] RenderPng(ReportDocument document)
+    public static byte[] RenderPng(ReportDocument document, Action<ReportPanel, Exception>? undrawn = null)
     {
         var layout = Measure(document);
         var scale = Width * 2 * layout.Height * 2 <= MaxPngPixels ? 2f : 1f;
@@ -210,7 +210,7 @@ public static class DashboardRenderer
         DrawHeader(canvas, document);
         for (var i = 0; i < document.Panels.Count; i++)
         {
-            DrawPanel(canvas, layout.Rects[i], document.Panels[i], document.Zone);
+            DrawPanel(canvas, layout.Rects[i], document.Panels[i], document.Zone, undrawn);
         }
 
         DrawFooter(canvas, document.Footer, layout.Height - Margin - 12, null);
@@ -219,8 +219,11 @@ public static class DashboardRenderer
         return data.ToArray();
     }
 
-    /// <summary>The report as a PDF: A4 landscape pages (a longer one where one band of rows is taller than a page).</summary>
-    public static byte[] RenderPdf(ReportDocument document, DateTimeOffset createdAt)
+    /// <summary>
+    /// The report as a PDF: A4 landscape pages (a longer one where one band of rows is taller than a page). A panel that
+    /// can't be drawn says so in its place, and is given to <paramref name="undrawn"/>.
+    /// </summary>
+    public static byte[] RenderPdf(ReportDocument document, DateTimeOffset createdAt, Action<ReportPanel, Exception>? undrawn = null)
     {
         var layout = Measure(document);
 
@@ -292,7 +295,7 @@ public static class DashboardRenderer
 
                 foreach (var i in panels)
                 {
-                    DrawPanel(canvas, layout.Rects[i], document.Panels[i], document.Zone);
+                    DrawPanel(canvas, layout.Rects[i], document.Panels[i], document.Zone, undrawn);
                 }
 
                 DrawFooter(canvas, document.Footer, top + units - Margin, pages.Count > 1
@@ -333,8 +336,9 @@ public static class DashboardRenderer
         return font.MeasureText(text);
     }
 
-    private static string OneLine(string text) =>
-        text.Length > 500 ? OneLine(text[..500]) : text.ReplaceLineEndings(" ").Replace('\t', ' ');
+    /// <summary>The text on one line, at most 500 characters of it (a cut never splits a surrogate pair: half of one draws nothing at all).</summary>
+    internal static string OneLine(string text) =>
+        (text.Length > 500 ? text[..(char.IsHighSurrogate(text[499]) ? 499 : 500)] : text).ReplaceLineEndings(" ").Replace('\t', ' ');
 
     private static string Fit(string text, SKFont font, float maxWidth)
     {
@@ -419,7 +423,7 @@ public static class DashboardRenderer
         }
     }
 
-    private static void DrawPanel(SKCanvas canvas, SKRect rect, ReportPanel panel, TimeZoneInfo zone)
+    private static void DrawPanel(SKCanvas canvas, SKRect rect, ReportPanel panel, TimeZoneInfo zone, Action<ReportPanel, Exception>? undrawn)
     {
         using (var border = Stroke(Border, 1))
         {
@@ -428,8 +432,9 @@ public static class DashboardRenderer
 
         Text(canvas, panel.Panel.Title, rect.Left + Padding, rect.Top + Padding + TitleSize, TitleSize, Foreground, bold: true, maxWidth: rect.Width - (2 * Padding));
         var body = new SKRect(rect.Left + Padding, rect.Top + Padding + TitleSize + 10, rect.Right - Padding, rect.Bottom - Padding);
-        canvas.Save();
-        canvas.ClipRect(new SKRect(body.Left - 2, body.Top - 2, body.Right + 2, body.Bottom + 2));
+        var clip = new SKRect(body.Left - 2, body.Top - 2, body.Right + 2, body.Bottom + 2);
+        var saved = canvas.Save();
+        canvas.ClipRect(clip);
         try
         {
             if (panel.Error is { } error)
@@ -441,9 +446,23 @@ public static class DashboardRenderer
                 DrawBody(canvas, body, panel.Panel, result, zone);
             }
         }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // One panel's data mustn't cost the report its other panels: say so over whatever was drawn of it.
+            undrawn?.Invoke(panel, ex);
+            canvas.RestoreToCount(saved);
+            canvas.Save();
+            canvas.ClipRect(clip);
+            using (var blank = Fill(Background))
+            {
+                canvas.DrawRect(clip, blank);
+            }
+
+            Message(canvas, body, "This panel couldn't be drawn.", Destructive);
+        }
         finally
         {
-            canvas.Restore();
+            canvas.RestoreToCount(saved);
         }
     }
 
@@ -640,18 +659,68 @@ public static class DashboardRenderer
         return local.ToString(format, CultureInfo.InvariantCulture);
     }
 
-    /// <summary>About <paramref name="count"/> round steps from <paramref name="min"/> to <paramref name="max"/>.</summary>
-    private static (double Min, double Max, double Step) NiceScale(double min, double max, int count)
+    /// <summary>
+    /// Draws labels under a plot for some of its <paramref name="times"/>, evenly spread, each at
+    /// <paramref name="x"/> of its index: the first starts there and the last ends there, so neither leaves the plot.
+    /// </summary>
+    private static void DrawTimeLabels(SKCanvas canvas, DateTimeOffset[] times, float width, Func<int, float> x, float y, TimeZoneInfo zone)
     {
-        if (max <= min)
+        var last = times.Length - 1;
+        var span = times[last] - times[0];
+        var ticks = Math.Clamp((int)(width / 110), 1, 8);
+        foreach (var index in Enumerable.Range(0, ticks + 1).Select(i => (int)Math.Round((double)i / ticks * last)).Distinct())
+        {
+            var align = last == 0 ? SKTextAlign.Center : index == 0 ? SKTextAlign.Left : index == last ? SKTextAlign.Right : SKTextAlign.Center;
+            Text(canvas, TimeLabel(times[index], span, zone), x(index), y, 10, Muted, align: align);
+        }
+    }
+
+    /// <summary>About <paramref name="count"/> round steps from <paramref name="min"/> to <paramref name="max"/>.</summary>
+    internal static (double Min, double Max, double Step) NiceScale(double min, double max, int count)
+    {
+        // Nothing to spread (or numbers too close to zero to divide): one step.
+        if (max - min < 1e-300)
         {
             max = min + 1;
         }
 
-        var rough = (max - min) / count;
+        var rough = (max / count) - (min / count);
         var power = Math.Pow(10, Math.Floor(Math.Log10(rough)));
         var step = new[] { 1, 2, 2.5, 5 }.Select(s => s * power).FirstOrDefault(s => s >= rough, 10 * power);
-        return (Math.Floor(min / step) * step, Math.Ceiling(max / step) * step, step);
+        var (low, high) = (Math.Floor(min / step) * step, Math.Ceiling(max / step) * step);
+
+        // Near the largest numbers, rounding outwards (or the distance itself) is past what a number can be.
+        return double.IsFinite(high - low) ? (low, high, step) : throw new ArithmeticException($"A scale from {min:R} to {max:R} is too wide to draw.");
+    }
+
+    /// <summary>The labels of a scale's steps, from <paramref name="low"/> up, all written alike and none wider than <paramref name="maxWidth"/> where that can be.</summary>
+    internal static List<(double Value, string Text)> AxisLabels(double low, double high, double step, float maxWidth)
+    {
+        var values = new List<double>();
+        for (var i = 0; low + (i * step) <= high + (step / 2); i++)
+        {
+            var value = low + (i * step);
+            values.Add(Math.Abs(value) < step / 2 ? 0 : value);
+        }
+
+        // In full (with the decimals the step has: up to two digits, 0.25) where that fits, else in thousands, millions, …,
+        // else as powers of ten.
+        var most = Math.Max(Math.Abs(low), Math.Abs(high));
+        var decimals = Math.Max(0, 1 - (int)Math.Floor(Math.Log10(step)));
+        var (unit, suffix) = most >= 1e12 ? (1e12, "T") : most >= 1e9 ? (1e9, "B") : most >= 1e6 ? (1e6, "M") : (1e3, "K");
+        var full = Written(1, $"#,##0.{new string('#', Math.Min(decimals, 12))}");
+        if (most < 1e15 && decimals <= 12 && Fits(full))
+        {
+            return full;
+        }
+
+        var compact = Written(unit, $"#,##0.##{suffix}");
+        return most >= 1e3 && Fits(compact) ? compact : Written(1, "0.##E+0");
+
+        List<(double Value, string Text)> Written(double divisor, string format) =>
+            [.. values.Select(v => (v, v == 0 ? "0" : (v / divisor).ToString(format, CultureInfo.InvariantCulture)))];
+
+        bool Fits(List<(double Value, string Text)> labels) => labels.Max(l => MeasureText(l.Text, 10)) <= maxWidth;
     }
 
     private static void DrawChart(SKCanvas canvas, SKRect body, TimeSeriesData data, PanelOptions? options, TimeZoneInfo zone)
@@ -666,13 +735,9 @@ public static class DashboardRenderer
         // Legend: one line of swatches and labels at the bottom (as many as fit, then how many more).
         var legendHeight = data.Series.Count > 1 || data.Hidden > 0 ? 18f : 0;
         var (low, high, step) = NiceScale(Math.Min(0, values.Min()), Math.Max(0, values.Max()), 4);
-        var labels = new List<(double Value, string Text)>();
-        for (var v = low; v <= high + (step / 2); v += step)
-        {
-            labels.Add((v, PanelData.FormatNumber(Math.Round(v, 10))));
-        }
-
-        var axis = Math.Min(80, labels.Max(l => MeasureText(l.Text, 10)) + 6);
+        const float MaxLabel = 74;
+        var labels = AxisLabels(low, high, step, MaxLabel);
+        var axis = labels.Max(l => MeasureText(l.Text, 10)) + 6;
         var plot = new SKRect(body.Left + axis, body.Top + 4, body.Right - 4, body.Bottom - legendHeight - 18);
         if (plot.Height < 10 || plot.Width < 10)
         {
@@ -694,20 +759,7 @@ public static class DashboardRenderer
             }
         }
 
-        var span = data.Times[^1] - data.Times[0];
-        var ticks = Math.Clamp((int)(plot.Width / 110), 1, 8);
-        var shownTicks = new HashSet<int>();
-        for (var i = 0; i <= ticks; i++)
-        {
-            var index = data.Times.Length == 1 ? 0 : (int)Math.Round((double)i / ticks * (data.Times.Length - 1));
-            if (!shownTicks.Add(index))
-            {
-                continue;
-            }
-
-            var align = i == 0 && data.Times.Length > 1 ? SKTextAlign.Left : i == ticks ? SKTextAlign.Right : SKTextAlign.Center;
-            Text(canvas, TimeLabel(data.Times[index], span, zone), X(data.Times[index]), plot.Bottom + 14, 10, Muted, align: align);
-        }
+        DrawTimeLabels(canvas, data.Times, plot.Width, i => X(data.Times[i]), plot.Bottom + 14, zone);
 
         for (var s = 0; s < data.Series.Count; s++)
         {
@@ -828,7 +880,7 @@ public static class DashboardRenderer
                 canvas.DrawRoundRect(SKRect.Create(x, y - 9, 9, 9), 2, 2, swatch);
             }
 
-            var share = item.Value > 0 && total > 0 ? $" · {item.Value / total:0.#%}" : "";
+            var share = item.Value > 0 && total > 0 ? " · " + (item.Value / total).ToString("0.#%", CultureInfo.InvariantCulture) : "";
             var value = PanelData.FormatNumber(item.Value) + share;
             var valueWidth = MeasureText(value, 11);
             Text(canvas, value, body.Right, y, 11, Muted, align: SKTextAlign.Right);
@@ -935,18 +987,7 @@ public static class DashboardRenderer
             Text(canvas, data.Buckets[b], plot.Left - 6, middle + 3.5f, 10, Muted, align: SKTextAlign.Right, maxWidth: labelWidth - 6);
         }
 
-        var span = data.Times[^1] - data.Times[0];
-        var ticks = Math.Clamp((int)(plot.Width / 110), 1, 8);
-        var shown = new HashSet<int>();
-        for (var i = 0; i <= ticks; i++)
-        {
-            var index = data.Times.Length == 1 ? 0 : (int)Math.Round((double)i / ticks * (data.Times.Length - 1));
-            if (shown.Add(index))
-            {
-                var align = i == 0 && data.Times.Length > 1 ? SKTextAlign.Left : i == ticks ? SKTextAlign.Right : SKTextAlign.Center;
-                Text(canvas, TimeLabel(data.Times[index], span, zone), plot.Left + ((index + 0.5f) * cellWidth), plot.Bottom + 13, 10, Muted, align: align);
-            }
-        }
+        DrawTimeLabels(canvas, data.Times, plot.Width, i => plot.Left + ((i + 0.5f) * cellWidth), plot.Bottom + 13, zone);
     }
 
     private static string CellText(object? value, TimeZoneInfo zone) => value switch

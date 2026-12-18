@@ -1465,6 +1465,9 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<long?>("RunningSince")
                         .HasColumnType("INTEGER");
 
+                    b.Property<long?>("SendingSince")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("TimeRange")
                         .IsRequired()
                         .HasMaxLength(32)

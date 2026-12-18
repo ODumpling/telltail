@@ -110,7 +110,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
             _options.RetryDelay,
             time,
             ct => AttemptAsync(mime, ct),
-            (attempt, error) => LogAttemptFailed(destination, attempt, error),
+            (attempt, error) => LogMessageAttemptFailed(destination, attempt, error),
             gate: null,
             cancellationToken);
 
@@ -304,4 +304,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
 
     [LoggerMessage(LogLevel.Warning, "Alert email to channel {Channel}, attempt {Attempt} failed: {Error}")]
     private partial void LogAttemptFailed(string channel, int attempt, string error);
+
+    [LoggerMessage(LogLevel.Warning, "Email of {Destination}, attempt {Attempt} failed: {Error}")]
+    private partial void LogMessageAttemptFailed(string destination, int attempt, string error);
 }

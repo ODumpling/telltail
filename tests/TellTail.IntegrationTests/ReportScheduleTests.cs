@@ -45,6 +45,26 @@ public sealed class ReportScheduleTests
         Assert.Equal(Utc(3, 28, 1, 30), schedule.Previous(Utc(3, 29, 0, 59)));
     }
 
+    [Theory]
+    [InlineData("0,30 2 * * *", 2)]
+    [InlineData("30 1,2 * * *", 2)]
+    [InlineData("*/30 2 * * *", 4)]
+    [InlineData("0 * * * *", 25)]
+    [InlineData("30 */2 * * *", 13)]
+    [InlineData("30 1-2 * * *", 3)]
+    public void Cron_runs_through_the_hour_that_comes_twice_only_if_it_steps(string cron, int runs)
+    {
+        // Europe/Berlin goes back at 03:00 on 25 October 2026: 02:00 to 03:00 comes twice in that 25-hour day.
+        var schedule = Schedule(cron, zone: "Europe/Berlin");
+        var count = 0;
+        for (var slot = schedule.Next(Utc(10, 24, 22).AddTicks(-1)); slot < Utc(10, 25, 23); slot = schedule.Next(slot!.Value))
+        {
+            count++;
+        }
+
+        Assert.Equal(runs, count);
+    }
+
     [Fact]
     public void A_schedule_is_accepted_or_not_whatever_the_next_clock_change_does_and_keeps_running_across_it()
     {

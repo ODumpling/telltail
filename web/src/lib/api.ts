@@ -1527,6 +1527,8 @@ export type ReportPreview = { fileName: string; contentType: string; content: st
 export const reportsQuery = queryOptions({
   queryKey: ['reports'],
   queryFn: () => getJson<Report[]>('/api/reports'),
+  // While one runs, until it says how it went.
+  refetchInterval: (query) => (query.state.data?.some((report) => report.running) ? 5_000 : false),
 })
 
 export const reportConfigQuery = queryOptions({

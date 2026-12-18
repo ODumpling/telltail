@@ -74,14 +74,12 @@ public interface IReportMailer
 }
 
 /// <summary>The <see cref="IReportMailer"/> that sends through the alert email settings.</summary>
-public sealed class EmailReportMailer(IEnumerable<IAlertNotifier> notifiers) : IReportMailer
+public sealed class EmailReportMailer(EmailNotifier email) : IReportMailer
 {
-    private readonly EmailNotifier _email = notifiers.OfType<EmailNotifier>().Single();
-
-    public (MailboxAddress? From, string? Error) Sender() => _email.Sender();
+    public (MailboxAddress? From, string? Error) Sender() => email.Sender();
 
     public Task<DeliveryResult> SendAsync(MimeMessage message, string destination, CancellationToken cancellationToken) =>
-        _email.SendMessageAsync(message, destination, cancellationToken);
+        email.SendMessageAsync(message, destination, cancellationToken);
 }
 
 /// <summary>
@@ -262,7 +260,8 @@ public sealed partial class ReportRunner(
             reports = reports.Where(r => r.Enabled && r.LastSlot == slot && r.RunningSince == since);
         }
 
-        return await reports.Include(r => r.Dashboard).Include(r => r.Channels).Include(r => r.Signals).AsSplitQuery().SingleOrDefaultAsync(cancellationToken);
+        // One query, not split ones: an edit saved between those would mix its recipients with the version before it.
+        return await reports.Include(r => r.Dashboard).Include(r => r.Channels).Include(r => r.Signals).AsSingleQuery().SingleOrDefaultAsync(cancellationToken);
     }
 
     /// <summary>
@@ -378,11 +377,11 @@ public sealed partial class ReportRunner(
     }
 
     /// <summary>
-    /// Records how a run ended on the report: when it ran, its status and error, and for a scheduled run that it no longer
-    /// runs (if <paramref name="claim"/> is still the one it has). Not saved if the metadata was restored since
-    /// <paramref name="readIn"/>; failures are logged, not thrown.
+    /// Records how a run ended on the report: when it ran, its status and error, and that it no longer runs (for a
+    /// scheduled run if <paramref name="claim"/>, for one sent by hand if <paramref name="sending"/>, is still the one it
+    /// has). Not saved if the metadata was restored since <paramref name="readIn"/>; failures are logged, not thrown.
     /// </summary>
-    public async Task SaveAsync(int id, ReportOutcome outcome, long readIn, ReportClaim? claim)
+    public async Task SaveAsync(int id, ReportOutcome outcome, long readIn, ReportClaim? claim, DateTimeOffset? sending = null)
     {
         try
         {
@@ -395,23 +394,14 @@ public sealed partial class ReportRunner(
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var error = outcome.Error is null ? null : Clip(outcome.Error);
-            if (claim is var (_, since))
-            {
-                await db.Reports.Where(r => r.Id == id).ExecuteUpdateAsync(
-                    u => u.SetProperty(r => r.LastRunAt, outcome.At)
-                        .SetProperty(r => r.LastStatus, outcome.Status)
-                        .SetProperty(r => r.LastError, error)
-                        .SetProperty(r => r.RunningSince, r => r.RunningSince == since ? null : r.RunningSince),
-                    CancellationToken.None);
-            }
-            else
-            {
-                await db.Reports.Where(r => r.Id == id).ExecuteUpdateAsync(
-                    u => u.SetProperty(r => r.LastRunAt, outcome.At)
-                        .SetProperty(r => r.LastStatus, outcome.Status)
-                        .SetProperty(r => r.LastError, error),
-                    CancellationToken.None);
-            }
+            var since = claim?.Since;
+            await db.Reports.Where(r => r.Id == id).ExecuteUpdateAsync(
+                u => u.SetProperty(r => r.LastRunAt, outcome.At)
+                    .SetProperty(r => r.LastStatus, outcome.Status)
+                    .SetProperty(r => r.LastError, error)
+                    .SetProperty(r => r.RunningSince, r => r.RunningSince == since ? null : r.RunningSince)
+                    .SetProperty(r => r.SendingSince, r => r.SendingSince == sending ? null : r.SendingSince),
+                CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -421,14 +411,50 @@ public sealed partial class ReportRunner(
 
     /// <summary>
     /// Makes and sends a report now, reading as its owner (Send now); the outcome is saved. Whoever asked going away
-    /// doesn't stop it: only <see cref="ReportOptions.RunTimeout"/> does, so what was sent is always recorded.
+    /// doesn't stop it: only <see cref="ReportOptions.RunTimeout"/> does, so what was sent is always recorded. Null if it
+    /// is being sent by hand already (on any node): whoever lost the answer to their first try and tries again doesn't
+    /// send it twice.
     /// </summary>
-    public async Task<ReportOutcome> SendNowAsync(int id, long readIn)
+    public async Task<ReportOutcome?> SendNowAsync(int id, long readIn)
     {
-        var outcome = await RunAsync(id, time.GetUtcNow(), claim: null, readIn, CancellationToken.None)
+        var at = time.GetUtcNow();
+        if (!await StartSendingAsync(id, at, readIn))
+        {
+            return null;
+        }
+
+        var outcome = await RunAsync(id, at, claim: null, readIn, CancellationToken.None)
             ?? new ReportOutcome(ReportRunStatus.Failed, "It was deleted (or the metadata restored) while it was being made, so it wasn't sent.", time.GetUtcNow());
-        await SaveAsync(id, outcome, readIn, claim: null);
+        await SaveAsync(id, outcome, readIn, claim: null, sending: at);
         return outcome;
+    }
+
+    /// <summary>Whether a report sent by hand at <paramref name="since"/> (<see cref="Report.SendingSince"/>) is still being sent at <paramref name="now"/>.</summary>
+    public bool IsSending(DateTimeOffset? since, DateTimeOffset now) => since is { } at && now - at <= options.Value.RunTimeout + ReportScheduler.InterruptedAfter;
+
+    /// <summary>
+    /// Marks the report as being sent by hand, in one conditional update; false if it already is. A report that is gone
+    /// (or metadata restored) counts as marked: the run then finds that out.
+    /// </summary>
+    private async Task<bool> StartSendingAsync(int id, DateTimeOffset at, long readIn)
+    {
+        using var hold = await restores.TryEnterAsync(readIn, CancellationToken.None);
+        if (hold is null)
+        {
+            return true;
+        }
+
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var read = await db.Reports.Where(r => r.Id == id).Select(r => new { r.SendingSince }).SingleOrDefaultAsync(CancellationToken.None);
+        if (read is null)
+        {
+            return true;
+        }
+
+        var last = read.SendingSince;
+        return !IsSending(last, at)
+            && await db.Reports.Where(r => r.Id == id && r.SendingSince == last).ExecuteUpdateAsync(u => u.SetProperty(r => r.SendingSince, at), CancellationToken.None) == 1;
     }
 
     /// <summary>The error of a run stopped at <see cref="ReportOptions.RunTimeout"/>.</summary>
@@ -510,15 +536,32 @@ public sealed partial class ReportRunner(
             dashboard.Title, lines, $"Scheduled report “{report.Title}” · made {ReportSchedule.Format(time.GetUtcNow(), zone)} · TellTail", zone, panels);
         var stamp = Stamp(at, zone);
         var max = options.Value.MaxAttachmentBytes;
+        var undrawn = new List<string>();
+        void Undrawn(ReportPanel panel, Exception ex)
+        {
+            LogPanelFailed(ex, panel.Panel.Title, dashboard.Title);
+            undrawn.Add(panel.Panel.Title);
+        }
+
+        void NoteUndrawn()
+        {
+            if (undrawn.Count > 0)
+            {
+                notes.Add($"Couldn't draw {string.Join(", ", undrawn.Select(t => $"“{t}”"))} (see the server's log).");
+            }
+        }
+
         if (report.Format == ReportFormat.Png)
         {
-            var png = DashboardRenderer.RenderPng(document);
+            var png = DashboardRenderer.RenderPng(document, Undrawn);
+            NoteUndrawn();
             return png.Length > max
                 ? throw new ReportFailedException($"The PNG is {QueryTooLargeException.DescribeBytes(png.Length)}, over the {QueryTooLargeException.DescribeBytes(max)} an attachment can be (Reports:MaxAttachmentBytes): send it as a PDF.")
                 : new ReportAttachment($"{Slug(report.Title)}-{stamp}.png", "image/png", png);
         }
 
-        var pdf = DashboardRenderer.RenderPdf(document, time.GetUtcNow());
+        var pdf = DashboardRenderer.RenderPdf(document, time.GetUtcNow(), Undrawn);
+        NoteUndrawn();
         return pdf.Length > max
             ? throw new ReportFailedException($"The PDF is {QueryTooLargeException.DescribeBytes(pdf.Length)}, over the {QueryTooLargeException.DescribeBytes(max)} an attachment can be (Reports:MaxAttachmentBytes).")
             : new ReportAttachment($"{Slug(report.Title)}-{stamp}.pdf", "application/pdf", pdf);
@@ -1012,6 +1055,9 @@ public sealed partial class ReportRunner(
 
     [LoggerMessage(LogLevel.Error, "Report {Id} failed")]
     private partial void LogRunFailed(Exception ex, int id);
+
+    [LoggerMessage(LogLevel.Warning, "Couldn't draw panel {Panel} of dashboard {Dashboard} in a report")]
+    private partial void LogPanelFailed(Exception ex, string panel, string dashboard);
 
     [LoggerMessage(LogLevel.Warning, "Couldn't save the outcome of report {Id}")]
     private partial void LogSaveFailed(Exception ex, int id);

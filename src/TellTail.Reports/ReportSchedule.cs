@@ -22,8 +22,8 @@ public sealed record ReportDue(DateTimeOffset Slot, ReportDueAction Action, int 
 
 /// <summary>
 /// When a report runs: a five-field cron expression read in a time zone (daylight saving time as the zone has it: a time
-/// that doesn't exist on the day the clocks go forward runs at the first one that does, a time that happens twice when
-/// they go back runs once), or every <see cref="Interval"/> counted from the Unix epoch (UTC, so a 6-hour interval runs
+/// that doesn't exist on the day the clocks go forward runs at the first one that does; a time that comes twice when they
+/// go back runs once, or both times if the expression steps through the minutes or hours: <c>0 * * * *</c> goes hourly), or every <see cref="Interval"/> counted from the Unix epoch (UTC, so a 6-hour interval runs
 /// at 00:00, 06:00, 12:00 and 18:00 UTC). A run's time is its slot; slots are whole minutes.
 /// </summary>
 public sealed class ReportSchedule
