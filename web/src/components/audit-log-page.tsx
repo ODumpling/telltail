@@ -14,6 +14,7 @@ const selectClass =
 const actionFilters: readonly { value: string; label: string }[] = [
   { value: 'auth', label: 'Sign-ins and setup' },
   { value: 'user', label: 'User changes' },
+  { value: 'access_policy', label: 'Access policies' },
   { value: 'apikey', label: 'API key changes' },
   { value: 'access_token', label: 'Access tokens' },
   { value: 'ingest_filter', label: 'Ingest filters' },
@@ -38,6 +39,9 @@ const actionLabels: Record<string, string> = {
   'user.password_reset': 'Password reset',
   'user.delete': 'User deleted',
   'user.link': 'Single sign-on linked',
+  'access_policy.create': 'Access policy created',
+  'access_policy.update': 'Access policy changed',
+  'access_policy.delete': 'Access policy deleted',
   'apikey.create': 'API key created',
   'apikey.revoke': 'API key revoked',
   'access_token.create': 'Access token created',

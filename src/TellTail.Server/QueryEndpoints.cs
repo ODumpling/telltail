@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.LookupTables;
@@ -11,7 +12,7 @@ public static class QueryEndpoints
 {
     public static RouteGroupBuilder MapQueryEndpoints(this RouteGroupBuilder api)
     {
-        api.MapPost("/query", Run).WithName("RunQuery").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapPost("/query", Run).WithName("RunQuery").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }
 
@@ -40,7 +41,7 @@ public static class QueryEndpoints
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, CancellationToken cancellationToken)
+        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, RequestAccessScope access, CancellationToken cancellationToken)
     {
         QueryVariables? variables = null;
         if (request.Variables is { } given)
@@ -60,6 +61,7 @@ public static class QueryEndpoints
 
         AggregateQuery query;
         var computed = await signals.ComputedFieldsAsync(cancellationToken);
+        var scope = await access.GetAsync(cancellationToken);
         var infos = await LookupInfosAsync(request.Query ?? "", lookupTables, cancellationToken);
         QueryLookups lookups;
         try
@@ -78,13 +80,15 @@ public static class QueryEndpoints
 
             lookups = await LookupsAsync(infos, lookupCache, cancellationToken);
             query = TqlParser.ParseAggregate(request.Query ?? "", computed, variables, lookups);
+            // What the caller's access policies hide can't be read, anywhere in the query (the read would refuse it).
+            scope.CheckReads(query);
         }
         catch (TqlException ex)
         {
             return Invalid(ex);
         }
 
-        if (Filters(request.Filters, computed) is { } filters)
+        if (Filters(request.Filters, computed, scope) is { } filters)
         {
             if (filters.Errors is { } filterErrors)
             {
@@ -120,6 +124,18 @@ public static class QueryEndpoints
         // The signals' own filter, for the drilldown (written into its where when it uses now()), then ANDed before the
         // query's where as SignalService.CombineAsync does; measured with the whole query.
         var (signalFilter, signalError, signalsTooLarge) = await signals.CombineAsync(signalIds, null, computed, query, cancellationToken);
+        if (signalError is null)
+        {
+            try
+            {
+                scope.CheckReads(signalFilter);
+            }
+            catch (TqlException ex)
+            {
+                signalError = "A chosen signal can't be used: " + ex.Message;
+            }
+        }
+
         if (signalError is not null)
         {
             return signalsTooLarge
@@ -222,7 +238,8 @@ public static class QueryEndpoints
     public const int MaxFilters = 20;
 
     // The ad-hoc filters as conditions, or their errors (keyed filters[i]); null when there are none.
-    private static (List<Predicate> Conditions, Dictionary<string, string[]>? Errors)? Filters(IReadOnlyList<QueryFilter?>? filters, ComputedFields computed)
+    private static (List<Predicate> Conditions, Dictionary<string, string[]>? Errors)? Filters(
+        IReadOnlyList<QueryFilter?>? filters, ComputedFields computed, AccessScope scope)
     {
         if (filters is not { Count: > 0 })
         {
@@ -241,7 +258,9 @@ public static class QueryEndpoints
             var filter = filters[i];
             try
             {
-                conditions.Add(TqlParser.ParseFilterCondition(filter?.Property ?? "", filter?.Operator ?? "", filter?.Value ?? "", computed: computed));
+                var condition = TqlParser.ParseFilterCondition(filter?.Property ?? "", filter?.Operator ?? "", filter?.Value ?? "", computed: computed);
+                scope.CheckReads(condition);
+                conditions.Add(condition);
             }
             catch (TqlException ex)
             {

@@ -172,6 +172,13 @@ public sealed class AlertRule : IAlertSeriesState
 
     public DateTimeOffset UpdatedAt { get; set; }
 
+    /// <summary>
+    /// The user an access policy restricted when they last saved the rule (#181): it reads only what that user may read
+    /// now (their policies as they are at each evaluation; nothing once they are gone or disabled), and only users who
+    /// may read all of that see it. Null when an unrestricted user (or config) saved it: it reads everything.
+    /// </summary>
+    public string? RunAsUserId { get; set; }
+
     // Evaluation state, written by the scheduler. For a grouped rule, a summary of its groups: firing while any group is
     // (since the earliest), and the value of the group furthest past the threshold.
 

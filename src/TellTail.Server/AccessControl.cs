@@ -1,0 +1,162 @@
+using System.Security.Claims;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
+using TellTail.Core.Errors;
+using TellTail.Core.Events;
+using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
+using TellTail.Core.Traces;
+using TellTail.Data.Access;
+using TellTail.Query;
+
+namespace TellTail.Server;
+
+/// <summary>How an endpoint reads stored telemetry, for access policies (#181); every endpoint a non-Admin can call declares one.</summary>
+public enum DataAccess
+{
+    /// <summary>
+    /// Reads events or spans only through the caller's scope: the scoped read services (<see cref="IEventQuery"/>, ...),
+    /// or <see cref="RequestAccessScope"/> where it reads otherwise (pins, live tail, alert rules).
+    /// </summary>
+    Scoped,
+
+    /// <summary>Reads what a row filter can't narrow (error groups, profiles, storage totals): refused (403) to a caller whose policy filters rows.</summary>
+    Unfiltered,
+
+    /// <summary>Reads what no access policy applies to (metrics): refused to any caller a policy restricts.</summary>
+    Unrestricted,
+
+    /// <summary>Returns no stored telemetry: settings, definitions (signals, dashboards, alert rules' text), the caller's own things.</summary>
+    None,
+}
+
+/// <summary>An endpoint's <see cref="DataAccess"/>.</summary>
+public sealed record DataAccessMetadata(DataAccess Access);
+
+/// <summary>
+/// Access policies at request time (#181): the caller's <see cref="AccessScope"/> (<see cref="RequestAccessScope"/>), the
+/// scoped read services every endpoint gets for the read interfaces, and the middleware that refuses what an endpoint's
+/// <see cref="DataAccess"/> can't serve a restricted caller and turns a refused read into a 403 (and a query error from a
+/// read into a 400).
+/// </summary>
+public static class AccessControl
+{
+    /// <summary>Declares how the endpoint (or every endpoint of the group) reads stored telemetry.</summary>
+    public static TBuilder WithDataAccess<TBuilder>(this TBuilder builder, DataAccess access)
+        where TBuilder : IEndpointConventionBuilder =>
+        builder.WithMetadata(new DataAccessMetadata(access));
+
+    /// <summary>
+    /// Registers the access policies and the read services: the store's own as <see cref="StoreReads"/> (registered by
+    /// the storage), and <see cref="IEventQuery"/>, <see cref="ITraceQuery"/>, <see cref="IMetricQuery"/>,
+    /// <see cref="IProfileQuery"/>, <see cref="IServicePerformanceQuery"/> and <see cref="IErrorGroupQuery"/> per request,
+    /// through the caller's scope.
+    /// </summary>
+    public static IHostApplicationBuilder AddAccessControl(this IHostApplicationBuilder builder)
+    {
+        builder.Services.TryAddScoped<AccessPolicyService>();
+        builder.Services.AddScoped<RequestAccessScope>();
+        builder.Services.AddScoped<AlertAccess>();
+        builder.Services.AddScoped<IEventQuery>(sp => new ScopedEventQuery(sp.GetRequiredService<StoreReads>().Events, sp.GetRequiredService<RequestAccessScope>()));
+        builder.Services.AddScoped<ITraceQuery>(sp => new ScopedTraceQuery(sp.GetRequiredService<StoreReads>().Traces, sp.GetRequiredService<RequestAccessScope>()));
+        builder.Services.AddScoped<IMetricQuery>(sp => new ScopedMetricQuery(sp.GetRequiredService<StoreReads>().Metrics, sp.GetRequiredService<RequestAccessScope>()));
+        builder.Services.AddScoped<IProfileQuery>(sp => new ScopedProfileQuery(sp.GetRequiredService<StoreReads>().Profiles, sp.GetRequiredService<RequestAccessScope>()));
+        builder.Services.AddScoped<IServicePerformanceQuery>(sp =>
+            new ScopedServicePerformanceQuery(sp.GetRequiredService<StoreReads>().ServicePerformance, sp.GetRequiredService<RequestAccessScope>()));
+        builder.Services.AddScoped<IErrorGroupQuery>(sp =>
+            new ScopedErrorGroupQuery(sp.GetRequiredService<StoreReads>().ErrorGroups, sp.GetRequiredService<RequestAccessScope>()));
+        return builder;
+    }
+
+    /// <summary>
+    /// Refuses (403) a request to an <see cref="DataAccess.Unfiltered"/> or <see cref="DataAccess.Unrestricted"/>
+    /// endpoint the caller's scope can't be applied to, before it runs; answers a read a scoped service refused
+    /// (<see cref="AccessDeniedException"/>) with a 403, and a query a read refused (<see cref="TqlException"/>: a hidden
+    /// attribute) with a 400 saying where. After authorization: the caller is known.
+    /// </summary>
+    public static WebApplication UseAccessControl(this WebApplication app)
+    {
+        app.Use(async (http, next) =>
+        {
+            var access = http.GetEndpoint()?.Metadata.GetMetadata<DataAccessMetadata>()?.Access;
+            try
+            {
+                if (access is DataAccess.Unfiltered or DataAccess.Unrestricted)
+                {
+                    var scope = await http.RequestServices.GetRequiredService<RequestAccessScope>().GetAsync(http.RequestAborted);
+                    scope.Demand(access == DataAccess.Unfiltered ? AccessNeed.Unfiltered : AccessNeed.Unrestricted);
+                }
+
+                await next(http);
+            }
+            catch (AccessDeniedException ex) when (!http.Response.HasStarted)
+            {
+                await Denied(ex.Message).ExecuteAsync(http);
+            }
+            catch (TqlException ex) when (!http.Response.HasStarted)
+            {
+                await TypedResults.Problem(
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Invalid query",
+                    detail: ex.Message,
+                    extensions: new Dictionary<string, object?> { ["position"] = ex.Span.Start, ["length"] = ex.Span.Length }).ExecuteAsync(http);
+            }
+        });
+        return app;
+    }
+
+    /// <summary>The 403 a refused read answers.</summary>
+    public static IResult Denied(string? message = null) =>
+        TypedResults.Problem(statusCode: StatusCodes.Status403Forbidden, title: message ?? AccessScope.DeniedMessage, extensions: new Dictionary<string, object?> { ["code"] = DeniedCode });
+
+    /// <summary>The <c>code</c> of a refused read's problem.</summary>
+    public const string DeniedCode = "access_policy";
+
+    /// <summary>
+    /// The scope of <paramref name="user"/>: a signed-in user's (by id and role; an Admin's is unrestricted), else a read
+    /// API key's; everything with sign-in off. A caller that is neither reads nothing (403).
+    /// </summary>
+    public static async Task<AccessScope> ResolveAsync(ClaimsPrincipal user, AccessPolicyService policies, bool signInOn, CancellationToken cancellationToken)
+    {
+        if (!signInOn)
+        {
+            return AccessScope.Unrestricted;
+        }
+
+        if (user.GetRole() is { } role)
+        {
+            var id = user.FindFirstValue(ClaimTypes.NameIdentifier)
+                ?? throw new AccessDeniedException("Sign in again: your session doesn't say who you are.");
+            return await policies.ScopeForUserAsync(id, role, cancellationToken);
+        }
+
+        if (ApiKeyAuthentication.GetApiKeyId(user) is { } keyId)
+        {
+            return await policies.ScopeForApiKeyAsync(keyId, cancellationToken);
+        }
+
+        throw new AccessDeniedException("Sign in, or send an API key that can read.");
+    }
+}
+
+/// <summary>
+/// The caller's <see cref="AccessScope"/>, worked out once per request (when first needed) from the policies as stored
+/// now. Only within a request: what reads on its own behalf uses <see cref="StoreReads"/> and applies a scope itself.
+/// </summary>
+public sealed class RequestAccessScope(IHttpContextAccessor accessor, AccessPolicyService policies, IOptions<AuthOptions> auth) : IAccessScopeSource
+{
+    private AccessScope? _scope;
+
+    public async ValueTask<AccessScope> GetAsync(CancellationToken cancellationToken)
+    {
+        if (_scope is not null)
+        {
+            return _scope;
+        }
+
+        var http = accessor.HttpContext
+            ?? throw new InvalidOperationException("The scoped read services serve requests: read through StoreReads, with a scope, elsewhere.");
+        return _scope = await AccessControl.ResolveAsync(http.User, policies, auth.Value.Enabled, cancellationToken);
+    }
+}

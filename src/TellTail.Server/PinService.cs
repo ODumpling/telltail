@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Pins;
@@ -11,21 +12,63 @@ public sealed record PinAuthor(string? Id, string? Name);
 
 /// <summary>
 /// Pinned events (<see cref="PinnedEvent"/>): copies of stored events in the metadata store, which retention never
-/// touches, so an incident's evidence and its links outlive the events' retention.
+/// touches, so an incident's evidence and its links outlive the events' retention. Read through the caller's access
+/// scope (#181), as the store is: a pin whose copy the scope's filter doesn't match is as if it didn't exist, and a copy
+/// is returned without the hidden attributes (pinning stores the event whole).
 /// </summary>
-public sealed class PinService(MetadataDbContext db, TimeProvider time)
+public sealed class PinService(MetadataDbContext db, TimeProvider time, RequestAccessScope access, StoreReads reads)
 {
     /// <summary>How events are stored in <see cref="PinnedEvent.Event"/>: as the API serializes them.</summary>
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { MaxDepth = 512 };
 
-    /// <summary>Every pin without its event copy, most recently pinned first.</summary>
-    public async Task<IReadOnlyList<PinnedEvent>> ListAsync(CancellationToken cancellationToken = default) =>
+    /// <summary>Every pin the caller may read, without its event copy, most recently pinned first.</summary>
+    public async Task<IReadOnlyList<PinnedEvent>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        var scope = await ScopeAsync(cancellationToken);
+        var pins = scope.FiltersRows
+            ? await VisibleAsync(await db.PinnedEvents.AsNoTracking().ToListAsync(cancellationToken), scope, cancellationToken)
+            : await Summaries().ToListAsync(cancellationToken);
         // Sorted here: SQLite can't order by DateTimeOffset.
-        (await Summaries().ToListAsync(cancellationToken)).OrderByDescending(p => p.PinnedAt).ThenByDescending(p => p.Timestamp).ToList();
+        return pins.OrderByDescending(p => p.PinnedAt).ThenByDescending(p => p.Timestamp).ToList();
+    }
 
-    /// <summary>The pin without its event copy, or null.</summary>
-    public Task<PinnedEvent?> GetSummaryAsync(Guid eventId, CancellationToken cancellationToken = default) =>
-        Summaries().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
+    /// <summary>The pin without its event copy, or null (also when the caller may not read it).</summary>
+    public async Task<PinnedEvent?> GetSummaryAsync(Guid eventId, CancellationToken cancellationToken = default)
+    {
+        var scope = await ScopeAsync(cancellationToken);
+        if (!scope.FiltersRows)
+        {
+            return await Summaries().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
+        }
+
+        var pin = await db.PinnedEvents.AsNoTracking().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
+        return pin is null ? null : (await VisibleAsync([pin], scope, cancellationToken)).SingleOrDefault();
+    }
+
+    // The caller's scope (refused, 403, when a policy of theirs is broken).
+    private async Task<AccessScope> ScopeAsync(CancellationToken cancellationToken)
+    {
+        var scope = await access.GetAsync(cancellationToken);
+        scope.Demand(AccessNeed.Scoped);
+        return scope;
+    }
+
+    // The pins whose copies the scope's filter matches, without their copies.
+    private async Task<List<PinnedEvent>> VisibleAsync(List<PinnedEvent> pins, AccessScope scope, CancellationToken cancellationToken)
+    {
+        var mapping = await CaseMappingAsync(scope, cancellationToken);
+        var visible = pins.Where(p => scope.Allows(JsonSerializer.Deserialize<LogEvent>(p.Event, Json)!, mapping)).ToList();
+        foreach (var pin in visible)
+        {
+            pin.Event = "";
+        }
+
+        return visible;
+    }
+
+    // The store's case mapping when the scope's filter changes case (ci_contains, lower(), upper()), as live tail reads it.
+    private async Task<CaseMapping?> CaseMappingAsync(AccessScope scope, CancellationToken cancellationToken) =>
+        scope.EventFilter is { } filter && EventPredicate.ChangesCase(filter) ? await reads.Events.CaseMappingAsync(cancellationToken) : null;
 
     /// <summary>Pins with <see cref="PinnedEvent.Event"/> left empty, so the copies aren't read.</summary>
     private IQueryable<PinnedEvent> Summaries() => db.PinnedEvents.AsNoTracking().Select(p => new PinnedEvent
@@ -42,14 +85,25 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time)
         PinnedByName = p.PinnedByName,
     });
 
+    /// <summary>Whether the event is pinned, whoever may read it (a second pin would fail).</summary>
     public Task<bool> IsPinnedAsync(Guid eventId, CancellationToken cancellationToken = default) =>
         db.PinnedEvents.AnyAsync(p => p.EventId == eventId, cancellationToken);
 
-    /// <summary>The pinned copy of the event, or null if it isn't pinned.</summary>
+    /// <summary>
+    /// The pinned copy of the event as the caller may read it (without hidden attributes), or null if it isn't pinned or
+    /// the caller may not read it.
+    /// </summary>
     public async Task<LogEvent?> GetEventAsync(Guid eventId, CancellationToken cancellationToken = default)
     {
         var json = await db.PinnedEvents.AsNoTracking().Where(p => p.EventId == eventId).Select(p => p.Event).SingleOrDefaultAsync(cancellationToken);
-        return json is null ? null : JsonSerializer.Deserialize<LogEvent>(json, Json)!;
+        if (json is null)
+        {
+            return null;
+        }
+
+        var e = JsonSerializer.Deserialize<LogEvent>(json, Json)!;
+        var scope = await ScopeAsync(cancellationToken);
+        return !scope.IsRestricted ? e : scope.Allows(e, await CaseMappingAsync(scope, cancellationToken)) ? scope.Strip(e) : null;
     }
 
     /// <summary>Pins a copy of <paramref name="e"/>; null if it's already pinned.</summary>

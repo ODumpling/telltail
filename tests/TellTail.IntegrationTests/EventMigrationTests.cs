@@ -6,6 +6,7 @@ using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
@@ -94,7 +95,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
 
             // A crash mid-segment: some of the next segment's rows already in ClickHouse.
             var second = (await store.ListSegmentsAsync(Ct)).OrderBy(s => s.MinTimestamp).ElementAt(1);
-            var secondRows = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(
+            var secondRows = await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(
                 new EventSearch { From = second.MinTimestamp, To = second.MaxTimestamp.AddTicks(10), Limit = 10 }, Ct);
             using (var target = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connection }, Ct))
             {
@@ -114,8 +115,8 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
             Assert.Contains("--cutover", output);
             Assert.DoesNotContain(password, output);
 
-            embedded = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 100 }, Ct);
-            trace = await server.Services.GetRequiredService<ITraceQuery>().GetTraceAsync(TraceId, cancellationToken: Ct);
+            embedded = await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Limit = 100 }, Ct);
+            trace = await server.Services.GetRequiredService<StoreReads>().Traces.GetTraceAsync(TraceId, cancellationToken: Ct);
         }
 
         // Server stopped: the cutover seals and copies the rest, verifies, switches.
@@ -150,11 +151,11 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         await using (var server = TellTailFactory.WithDataPath(_dataPath, elsewhere))
         {
             Assert.IsType<ClickHouseEventStore>(server.Services.GetRequiredService<IEventStore>());
-            var migrated = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 100 }, Ct);
+            var migrated = await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Limit = 100 }, Ct);
             Assert.Equal(embedded.Select(Describe), migrated.Select(Describe));
             var big = TellTail.Query.TqlParser.Parse("big > 1");
-            Assert.Equal(3, (await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Filter = big }, Ct)).Count);
-            var migratedTrace = await server.Services.GetRequiredService<ITraceQuery>().GetTraceAsync(TraceId, cancellationToken: Ct);
+            Assert.Equal(3, (await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch { Filter = big }, Ct)).Count);
+            var migratedTrace = await server.Services.GetRequiredService<StoreReads>().Traces.GetTraceAsync(TraceId, cancellationToken: Ct);
             Assert.Equal(trace.Select(s => (s.SpanId, s.Kind)), migratedTrace.Select(s => (s.SpanId, s.Kind)));
             Assert.Equal(SpanKinds.Client, Assert.Single(migratedTrace, s => s.SpanId == "s5").Kind);
         }

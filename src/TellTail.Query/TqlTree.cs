@@ -166,5 +166,65 @@ public static class TqlTree
     /// <summary>What each term of a word search adds to <see cref="Size"/>.</summary>
     public const int SearchTermSize = 2;
 
+    /// <summary>
+    /// Every property <paramref name="node"/> names, as written or as it may run, each once: through the definitions of
+    /// computed fields (<c>$name</c>, with <see cref="PropertyRead.Via"/> the field) and of a piped query's fields, every
+    /// stage of a pipeline (used or not), both sides of a condition partly on an All variable, and the array of an array
+    /// element. For checking what a query may read (access policies): it may list more than the query runs, never less.
+    /// </summary>
+    public static IReadOnlyList<PropertyRead> Properties(this TqlNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        var reads = new List<PropertyRead>();
+        // By reference: a field's definition is shared by its uses, and an All-variable part's rest is one of its sides.
+        var seen = new HashSet<TqlNode>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<(TqlNode Node, ComputedProperty? Via)>();
+        pending.Push((node, null));
+        while (pending.TryPop(out var next))
+        {
+            if (!seen.Add(next.Node))
+            {
+                continue;
+            }
+
+            // Inside a computed field's definition, positions are the definition's: report the field, where it is used.
+            var via = next.Node is ComputedProperty { Local: null } computed ? next.Via ?? computed : next.Via;
+            if (next.Node is Property property)
+            {
+                reads.Add(new PropertyRead(property, next.Via));
+            }
+
+            foreach (var child in EveryChild(next.Node))
+            {
+                pending.Push((child, via));
+            }
+        }
+
+        return reads;
+    }
+
+    // Children as Properties walks them: Children, and what it leaves out because it doesn't run (the sides of an
+    // All-variable part, a condition on an All variable, the stages of a pipeline whose fields aren't used).
+    private static IEnumerable<TqlNode> EveryChild(TqlNode node) => node switch
+    {
+        AllVariableCondition c => [c.Shape],
+        AllVariablePart p => [p.Left, p.Right, p.Rest],
+        Pipeline p => [.. p.Stages, .. p.Columns.Select(c => c.Value)],
+        EvalStage e => e.Fields,
+        ParseStage p => [p.Text, .. p.Fields],
+        LookupStage l => [l.Value, .. l.Fields],
+        StatsStage s => [.. s.Aggregates, .. s.Keys],
+        SortStage s => s.Keys,
+        FieldsStage f => f.Fields,
+        _ => Children(node),
+    };
+
     private static IEnumerable<TqlNode> Optional(TqlNode? node) => node is null ? [] : [node];
+}
+
+/// <summary>A property a query reads (<see cref="TqlTree.Properties"/>), and the computed field it reads it through, if any.</summary>
+public readonly record struct PropertyRead(Property Property, ComputedProperty? Via)
+{
+    /// <summary>Where the query names what reads the property: the computed field's use, else the property's own.</summary>
+    public TextSpan At => Via?.Span ?? Property.Span;
 }

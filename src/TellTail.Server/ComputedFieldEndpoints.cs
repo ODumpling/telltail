@@ -16,7 +16,7 @@ public static class ComputedFieldEndpoints
 {
     public static RouteGroupBuilder MapComputedFieldEndpoints(this RouteGroupBuilder api)
     {
-        var fields = api.MapGroup("/computed-fields").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var fields = api.MapGroup("/computed-fields").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         fields.MapGet("", List).WithName("ListComputedFields");
         fields.MapGet("/{id:int}", Get).WithName("GetComputedField");
 

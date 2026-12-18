@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data.Users;
 
@@ -168,7 +169,7 @@ public sealed class EventContextTests : IAsyncDisposable
         var at = new DateTimeOffset(T0.UtcTicks - (T0.UtcTicks % TimeSpan.TicksPerMicrosecond), TimeSpan.Zero);
         await IngestAsync(client, Enumerable.Range(0, 3).Select(i => new { timestamp = at, message = $"tie{i}" }));
         // The store directly: a search over the API can't cover the tie under so short a MaxRange.
-        var stored = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch(), Ct);
+        var stored = await server.Services.GetRequiredService<StoreReads>().Events.SearchAsync(new EventSearch(), Ct);
         var ids = stored.Select(e => e.Id).Order().ToList();
         Assert.Equal(3, ids.Count);
 

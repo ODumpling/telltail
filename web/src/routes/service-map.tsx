@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { ServiceMapPage } from '@/components/service-map-page'
 import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -10,5 +11,9 @@ export const Route = createFileRoute('/service-map')({
     const { range, from, to } = parseTimeRange(search)
     return { range, from, to }
   },
-  component: ServiceMapPage,
+  component: () => (
+    <AccessGate need="unfiltered">
+      <ServiceMapPage />
+    </AccessGate>
+  ),
 })

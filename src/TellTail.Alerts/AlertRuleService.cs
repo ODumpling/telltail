@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts.Anomaly;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Alerts;
@@ -49,6 +50,14 @@ public sealed record AlertAnomalyInput(double? Sensitivity = null, string? Direc
 /// saved.
 /// </summary>
 public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan, bool Conflict = false);
+
+/// <summary>
+/// The user saving a rule when an access policy restricts them (#181): the rule runs as them
+/// (<see cref="AlertRule.RunAsUserId"/>, through their scope when it runs), so it may only read what
+/// <paramref name="Scope"/> lets them; a query reading a hidden attribute, a metric query and (with a row filter) an
+/// error-group rule are refused.
+/// </summary>
+public sealed record AlertRunAs(string UserId, AccessScope Scope);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
 public sealed class AlertRuleService(
@@ -178,14 +187,18 @@ public sealed class AlertRuleService(
         return group;
     }
 
-    /// <summary>The new rule, or why the input is invalid.</summary>
-    public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, CancellationToken cancellationToken = default)
+    /// <summary>The new rule, or why the input is invalid; it reads everything.</summary>
+    public Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, CancellationToken cancellationToken = default) =>
+        CreateAsync(input, null, cancellationToken);
+
+    /// <summary>The new rule, run as <paramref name="runAs"/> (null: it reads everything), or why the input is invalid.</summary>
+    public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, AlertRunAs? runAs, CancellationToken cancellationToken = default)
     {
         // One that uses computed fields is checked and saved holding their lock, so none it uses goes meanwhile.
         await using var locked = ComputedFieldStore.UseComputedFields(input.Query) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var now = time.GetUtcNow();
         var rule = new AlertRule { Title = "", Query = "", CreatedAt = now };
-        if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, rule, runAs, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
@@ -199,8 +212,13 @@ public sealed class AlertRuleService(
     /// Replaces the rule's settings (its state is kept; it is evaluated again on the next scheduler pass). Also returns
     /// the rule as read for this update (for the audit entry). All null if it doesn't exist.
     /// </summary>
+    public Task<(AlertRule? Before, AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(
+        int id, AlertRuleInput input, CancellationToken cancellationToken = default) =>
+        UpdateAsync(id, input, null, cancellationToken);
+
+    /// <summary><see cref="UpdateAsync(int, AlertRuleInput, CancellationToken)"/>, the rule run as <paramref name="runAs"/> from now on (null: it reads everything).</summary>
     public async Task<(AlertRule? Before, AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(
-        int id, AlertRuleInput input, CancellationToken cancellationToken = default)
+        int id, AlertRuleInput input, AlertRunAs? runAs, CancellationToken cancellationToken = default)
     {
         await using var locked = ComputedFieldStore.UseComputedFields(input.Query) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
@@ -233,7 +251,7 @@ public sealed class AlertRuleService(
             Channels = [.. rule.Channels],
             Signals = [.. rule.Signals],
         };
-        if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, rule, runAs, cancellationToken) is { } errors)
         {
             return (null, null, errors);
         }
@@ -325,8 +343,69 @@ public sealed class AlertRuleService(
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>
         await db.AlertRules.Where(r => r.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
 
+    /// <summary>What a restricted user can't save a rule for: refused for an error-group rule.</summary>
+    public const string ErrorGroupsDenied = "Error-group rules aren't available to you: an access policy limits which events you can read.";
+
+    /// <summary>What a restricted user can't save a rule for: refused for a metric query.</summary>
+    public const string MetricsDenied = "Metric rules aren't available to you: an access policy limits what you can read.";
+
+    /// <summary>
+    /// Adds what a rule run as <paramref name="scope"/> can't read to <paramref name="errors"/>: an error-group rule with
+    /// a row filter, a metric query, or a query or chosen signal reading a hidden attribute. Returns where in the query.
+    /// </summary>
+    private static TextSpan? CheckRunAs(
+        AccessScope scope, bool errorGroupRule, string query, ComputedFields? computed, List<Signal> signals, Dictionary<string, string[]> errors)
+    {
+        if (scope.Problem is { } problem)
+        {
+            errors[errorGroupRule ? "kind" : "query"] = [problem];
+            return null;
+        }
+
+        if (errorGroupRule)
+        {
+            if (scope.FiltersRows)
+            {
+                errors["kind"] = [ErrorGroupsDenied];
+            }
+
+            return null;
+        }
+
+        if (AlertQuery.IsMetric(query))
+        {
+            errors["query"] = [MetricsDenied];
+            return null;
+        }
+
+        var parsed = AlertQuery.Parse(query, computed);
+        try
+        {
+            scope.CheckReads(parsed);
+        }
+        catch (TqlException ex)
+        {
+            errors["query"] = [ex.Message];
+            return ex.Span;
+        }
+
+        if (signals.Count > 0 && !errors.ContainsKey("signalIds") && SignalFilter.Narrow(signals, parsed, computed).Query is { } narrowed)
+        {
+            try
+            {
+                scope.CheckReads(narrowed);
+            }
+            catch (TqlException ex)
+            {
+                errors["signalIds"] = [$"A chosen signal can't be used: {ex.Message}"];
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Copies valid input onto <paramref name="rule"/>; returns the errors instead if any field is invalid.</summary>
-    private async Task<AlertRuleErrors?> ApplyAsync(AlertRuleInput input, AlertRule rule, CancellationToken cancellationToken)
+    private async Task<AlertRuleErrors?> ApplyAsync(AlertRuleInput input, AlertRule rule, AlertRunAs? runAs, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         TextSpan? querySpan = null;
@@ -465,6 +544,11 @@ public sealed class AlertRuleService(
             errors["signalIds"] = [tooLarge];
         }
 
+        if (runAs is { Scope.IsRestricted: true } && !errors.ContainsKey("query"))
+        {
+            querySpan = CheckRunAs(runAs.Scope, errorGroupRule, query, computed, signals, errors) ?? querySpan;
+        }
+
         if (errors.Count > 0)
         {
             return new AlertRuleErrors(errors, querySpan);
@@ -481,6 +565,7 @@ public sealed class AlertRuleService(
             }
         }
 
+        rule.RunAsUserId = runAs is { Scope.IsRestricted: true } ? runAs.UserId : null;
         rule.Kind = kind.Value;
         rule.ErrorGroupService = service;
         rule.ErrorGroupEnvironment = environment;

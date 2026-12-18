@@ -18,7 +18,7 @@ public static class AlertChannelEndpoints
 {
     public static RouteGroupBuilder MapAlertChannelEndpoints(this RouteGroupBuilder alerts)
     {
-        var channels = alerts.MapGroup("/channels");
+        var channels = alerts.MapGroup("/channels").WithDataAccess(DataAccess.None);
         channels.MapGet("", List).WithName("ListAlertChannels");
 
         var manage = channels.MapGroup("").RequireAuthorization(UserAuthentication.EditorPolicy);

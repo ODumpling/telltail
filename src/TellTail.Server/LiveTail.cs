@@ -5,7 +5,9 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
+using TellTail.Data.Access;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Users;
 using TellTail.Query;
@@ -273,12 +275,14 @@ public sealed class LiveTailSubscription : IDisposable
 /// committed events matching the TQL filter AND the selected signals' filters (ids; unknown ones ignored; all events if
 /// neither; first an empty batch once subscribed) until the client cancels the stream or disconnects. An invalid filter
 /// or a <c>select</c> query fails the stream before it starts. A signed-in user (cookie or access token) or an API key
-/// with read permission (<see cref="UserAuthentication.ReadPolicy"/>).
+/// with read permission (<see cref="UserAuthentication.ReadPolicy"/>). Under an access policy (#181) a stream gets only
+/// the events the caller's scope lets them read, without its hidden attributes, and a filter reading one fails it; a
+/// change to the caller's scope (a policy, their role) ends the connection at the next re-check.
 /// </summary>
 [Authorize(Policy = UserAuthentication.ReadPolicy)]
 public sealed class TailHub(
     LiveTailBroadcaster broadcaster,
-    IEventQuery events,
+    StoreReads reads,
     IServiceScopeFactory scopes,
     IOptions<LiveTailOptions> options,
     IOptions<AuthOptions> auth,
@@ -301,13 +305,14 @@ public sealed class TailHub(
     {
         // A new stream on an open connection (a new filter) keeps the connection's re-check clock.
         var check = (SignInCheck)Context.Items[typeof(SignInCheck)]!;
-        if (!await SignInHoldsAsync(check))
+        if (!await SignInHoldsAsync(check, null))
         {
             Context.Abort();
             yield break;
         }
 
-        var predicate = await CompileFilterAsync(filter, signals ?? [], cancellationToken);
+        var access = await ScopeAsync(Context.User, cancellationToken);
+        var predicate = await CompileFilterAsync(filter, signals ?? [], access, cancellationToken);
         LiveTailSubscription subscription;
         try
         {
@@ -328,7 +333,7 @@ public sealed class TailHub(
                 var due = interval - time.GetElapsedTime(Volatile.Read(ref check.At));
                 var min = interval > TimeSpan.Zero ? 0 : IdleRecheckWait.Ticks;
                 var batch = await ReadAsync(subscription, Math.Clamp(due.Ticks, min, MaxRecheckWait.Ticks), cancellationToken);
-                if (!await SignInHoldsAsync(check))
+                if (!await SignInHoldsAsync(check, access))
                 {
                     Context.Abort();
                     yield break;
@@ -336,7 +341,7 @@ public sealed class TailHub(
 
                 if (batch is not null)
                 {
-                    yield return batch;
+                    yield return access.IsRestricted ? batch with { Events = access.Strip(batch.Events) } : batch;
                 }
             }
         }
@@ -358,7 +363,8 @@ public sealed class TailHub(
     // The cookie, token or key was checked when the connection opened; re-check once RecheckInterval has passed so a disabled or
     // deleted user, one whose sessions or token were ended, one who lost the Viewer role, or a revoked key stops receiving events. (Expiry:
     // CloseOnAuthenticationExpiration.)
-    private async Task<bool> SignInHoldsAsync(SignInCheck check)
+    // With a stream's scope (access), it must also be the caller's still: a stream never goes on under a policy changed since.
+    private async Task<bool> SignInHoldsAsync(SignInCheck check, AccessScope? access)
     {
         if (time.GetElapsedTime(Volatile.Read(ref check.At)) < options.Value.RecheckInterval)
         {
@@ -366,6 +372,11 @@ public sealed class TailHub(
         }
 
         if (!await IsStillAllowedAsync(Context.User))
+        {
+            return false;
+        }
+
+        if (access is not null && (await TryScopeAsync(Context.User))?.Key != access.Key)
         {
             return false;
         }
@@ -395,7 +406,37 @@ public sealed class TailHub(
     }
 
     // Compiled once per subscription; it then runs on every committed event, so it must be cheap.
-    private async Task<Func<LogEvent, bool>?> CompileFilterAsync(string? filter, int[] signals, CancellationToken cancellationToken)
+    // The caller's access scope, as stored now (a fresh scope: the hub's lives as long as the stream).
+    private async Task<AccessScope> ScopeAsync(ClaimsPrincipal? user, CancellationToken cancellationToken)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        try
+        {
+            var access = await AccessControl.ResolveAsync(
+                user ?? new ClaimsPrincipal(), scope.ServiceProvider.GetRequiredService<AccessPolicyService>(), auth.Value.Enabled, cancellationToken);
+            access.Demand(AccessNeed.Scoped);
+            return access;
+        }
+        catch (AccessDeniedException ex)
+        {
+            throw new HubException(ex.Message);
+        }
+    }
+
+    // ScopeAsync for a re-check: null when it is refused now.
+    private async Task<AccessScope?> TryScopeAsync(ClaimsPrincipal? user)
+    {
+        try
+        {
+            return await ScopeAsync(user, CancellationToken.None);
+        }
+        catch (HubException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<Func<LogEvent, bool>?> CompileFilterAsync(string? filter, int[] signals, AccessScope access, CancellationToken cancellationToken)
     {
         // Read now, from the shared store, as the search endpoints read them: computed fields (as they are when the
         // subscription starts) and the signals' filters.
@@ -413,6 +454,7 @@ public sealed class TailHub(
             try
             {
                 predicate = TqlParser.Parse(filter, computed: computed);
+                access.CheckReads(predicate);
             }
             catch (TqlException ex)
             {
@@ -430,7 +472,18 @@ public sealed class TailHub(
         {
             var (combined, error, _) = await signalService.CombineAsync(ids, predicate, computed, cancellationToken: cancellationToken);
             predicate = error is null ? combined : throw new HubException(error);
+            try
+            {
+                access.CheckReads(predicate);
+            }
+            catch (TqlException ex)
+            {
+                throw new HubException($"A chosen signal can't be used: {ex.Message}");
+            }
         }
+
+        // Only what the caller may read: the scope's filter first, on every event, as the search endpoints apply it.
+        predicate = access.RestrictEvents(predicate);
 
         if (predicate is null)
         {
@@ -444,7 +497,7 @@ public sealed class TailHub(
         {
             if (EventPredicate.ChangesCase(predicate))
             {
-                caseMapping = await events.CaseMappingAsync(cancellationToken);
+                caseMapping = await reads.Events.CaseMappingAsync(cancellationToken);
             }
         }
         catch (InvalidOperationException ex)
@@ -520,7 +573,7 @@ public static class LiveTail
     /// </summary>
     public static WebApplication MapLiveTail(this WebApplication app)
     {
-        app.MapHub<TailHub>(TailHub.Path, o => o.CloseOnAuthenticationExpiration = true).Add(endpoint =>
+        app.MapHub<TailHub>(TailHub.Path, o => o.CloseOnAuthenticationExpiration = true).WithDataAccess(DataAccess.Scoped).Add(endpoint =>
         {
             var next = endpoint.RequestDelegate!;
             endpoint.RequestDelegate = http =>

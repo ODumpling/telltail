@@ -14,7 +14,7 @@ public static class AccessTokenEndpoints
 {
     public static IEndpointRouteBuilder MapAccessTokenEndpoints(this IEndpointRouteBuilder app)
     {
-        var own = app.MapGroup($"{AuthEndpoints.Path}/tokens").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var own = app.MapGroup($"{AuthEndpoints.Path}/tokens").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         own.MapGet("", ListOwn).WithName("ListAccessTokens");
         own.MapPost("", Create).WithName("CreateAccessToken");
         own.MapDelete("/{id:int}", RevokeOwn).WithName("RevokeAccessToken");

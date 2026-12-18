@@ -36,7 +36,7 @@ public static class ErrorEndpoints
 
     public static RouteGroupBuilder MapErrorEndpoints(this RouteGroupBuilder api)
     {
-        var errors = api.MapGroup("/errors");
+        var errors = api.MapGroup("/errors").WithDataAccess(DataAccess.Unfiltered);
         errors.MapGet("", List).WithName("ListErrorGroups").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         errors.MapGet("/{fingerprint}", Get).WithName("GetErrorGroup").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         errors.MapPut("/{fingerprint}/status", SetStatus).WithName("SetErrorGroupStatus").RequireAuthorization(UserAuthentication.EditorPolicy).WithQueryLimits();

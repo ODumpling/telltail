@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { StoragePage } from '@/components/storage-page'
 import { isUsageBreakdown, isUsageRange, type StorageSearch } from '@/lib/storage-usage'
 
@@ -10,5 +11,9 @@ export const Route = createFileRoute('/settings/storage')({
     by: isUsageBreakdown(search.by) ? search.by : undefined,
     sort: search.sort === 'events' ? 'events' : undefined,
   }),
-  component: StoragePage,
+  component: () => (
+    <AccessGate need="unfiltered">
+      <StoragePage />
+    </AccessGate>
+  ),
 })

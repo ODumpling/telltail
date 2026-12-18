@@ -44,7 +44,7 @@ public static class StorageAdminEndpoints
 
     public static RouteGroupBuilder MapStorageAdminEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/admin/storage", GetStorage).WithName("GetStorage").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        api.MapGet("/admin/storage", GetStorage).WithName("GetStorage").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Unfiltered);
         api.MapGet("/admin/storage/usage", GetUsage).WithName("GetStorageUsage").RequireAuthorization(UserAuthentication.AdminPolicy).WithQueryLimits();
         return api;
     }

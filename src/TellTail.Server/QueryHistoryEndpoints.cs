@@ -17,7 +17,7 @@ public static class QueryHistoryEndpoints
 {
     public static RouteGroupBuilder MapQueryHistoryEndpoints(this RouteGroupBuilder api)
     {
-        var history = api.MapGroup("/query-history").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var history = api.MapGroup("/query-history").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         history.MapGet("", List).WithName("ListQueryHistory");
         history.MapPost("", Record).WithName("RecordQuery");
         history.MapDelete("", Clear).WithName("ClearQueryHistory");

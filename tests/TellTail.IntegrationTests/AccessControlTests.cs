@@ -1,0 +1,648 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Alerts;
+using TellTail.Alerts.Anomaly;
+using TellTail.Core.Access;
+using TellTail.Core.Errors;
+using TellTail.Core.Events;
+using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
+using TellTail.Core.Traces;
+using TellTail.Data;
+using TellTail.Data.Access;
+using TellTail.Data.Users;
+using TellTail.Server;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Access policies (#181) over HTTP: managing them, and each read path a restricted user or read API key has, narrowed
+/// to the rows its policies allow and without the attributes they hide. How the stores apply a scope is in
+/// <see cref="StorageConformanceTests{TBackend}"/> (Access), on every store.
+/// </summary>
+public sealed class AccessControlTests : IAsyncDisposable
+{
+    private const string Password = TellTailFactory.AdminPassword;
+    private const string Range = "from=2026-12-03T09:00:00Z&to=2026-12-03T11:00:00Z";
+    private static readonly DateTimeOffset T0 = new(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly TellTailFactory _server = TellTailFactory.With(AlertTests.Settings());
+    private readonly HttpClient _admin;
+
+    public AccessControlTests() => _admin = _server.CreateAuthenticatedClient();
+
+    public async ValueTask DisposeAsync()
+    {
+        await _server.DisposeAsync();
+        SqliteConnection.ClearAllPools();
+    }
+
+    // Tenants a and b; an Email on most, a host on the api ones.
+    private const string Sample =
+        """
+        [
+          { "timestamp": "2026-12-03T10:00:00Z", "level": "Information", "message": "order placed", "service": "api", "Tenant": "a", "Email": "a1@example.com", "resource": { "host.name": "h1" } },
+          { "timestamp": "2026-12-03T10:00:01Z", "level": "Error", "message": "order failed", "service": "api", "Tenant": "b", "Email": "b1@example.com", "resource": { "host.name": "h2" } },
+          { "timestamp": "2026-12-03T10:00:02Z", "level": "Information", "message": "page viewed", "service": "web", "Tenant": "a", "Email": "a2@example.com" },
+          { "timestamp": "2026-12-03T10:00:03Z", "level": "Error", "message": "secret b", "service": "web", "Tenant": "b" }
+        ]
+        """;
+
+    private static object TenantA(string[]? roles = null, string[]? users = null, int[]? keys = null) => new
+    {
+        name = "Tenant A",
+        description = "Only tenant a, without emails or hosts",
+        filter = "Tenant = 'a'",
+        hiddenAttributes = new[] { "Email", "@Resource.host.name" },
+        roles = roles ?? [Role.Viewer],
+        userIds = users ?? [],
+        apiKeyIds = keys ?? [],
+    };
+
+    [Fact]
+    public async Task Admin_creates_validates_changes_and_deletes_policies()
+    {
+        var viewer = await CreateUserAsync("vic", Role.Viewer);
+        var key = await CreateKeyAsync(["read"]);
+        var browserKey = (await (await _admin.PostAsJsonAsync("/api/apikeys", new { title = "shop", @public = true, allowedOrigins = new[] { "https://shop.example.com" } }, Ct))
+            .Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("apiKey").GetProperty("id").GetInt32();
+
+        await AssertInvalidAsync(new { name = "" }, "name");
+        await AssertInvalidAsync(new { name = "x", filter = "Tenant = " }, "filter");
+        await AssertInvalidAsync(new { name = "x", filter = "select count(*)" }, "filter");
+        await AssertInvalidAsync(new { name = "x", filter = "Tenant = 'a' | stats count(*)" }, "filter");
+        await AssertInvalidAsync(new { name = "x", filter = "$kb > 1" }, "filter");
+        // Spans have no message template: a filter must suit both.
+        await AssertInvalidAsync(new { name = "x", filter = "@MessageTemplate = 'x'" }, "filter");
+        await AssertInvalidAsync(new { name = "x", hiddenAttributes = new[] { "user.email" } }, "hiddenAttributes", "`user.email`");
+        await AssertInvalidAsync(new { name = "x", hiddenAttributes = new[] { "@Service" } }, "hiddenAttributes");
+        await AssertInvalidAsync(new { name = "x", hiddenAttributes = new[] { "Email = 'x'" } }, "hiddenAttributes");
+        await AssertInvalidAsync(new { name = "x", roles = new[] { "Admin" } }, "roles", "never restricted");
+        await AssertInvalidAsync(new { name = "x", userIds = new[] { "no such user" } }, "userIds");
+        await AssertInvalidAsync(new { name = "x", apiKeyIds = new[] { 9999 } }, "apiKeyIds");
+        await AssertInvalidAsync(new { name = "x", apiKeyIds = new[] { browserKey } }, "apiKeyIds");
+
+        var created = await _admin.PostAsJsonAsync("/api/access-policies", new
+        {
+            name = "  Tenant A ",
+            filter = "Tenant = 'a'",
+            hiddenAttributes = new[] { "Email", " `user.email` ", "Email", "@Resource.host.name" },
+            roles = new[] { "viewer", "Editor" },
+            userIds = new[] { viewer },
+            apiKeyIds = new[] { key.Id },
+        }, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var policy = (await created.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!;
+        Assert.Equal(("Tenant A", "Tenant = 'a'", 1, (string?)null), (policy.Name, policy.Filter, policy.Version, policy.Problem));
+        Assert.Equal(["Email", "`user.email`", "@Resource.host.name"], policy.HiddenAttributes);
+        Assert.Equal([Role.Editor, Role.Viewer], policy.Roles);
+        Assert.Equal([viewer], policy.UserIds);
+        Assert.Equal([key.Id], policy.ApiKeyIds);
+        Assert.Equal($"/api/access-policies/{policy.Id}", created.Headers.Location!.OriginalString);
+
+        // Names are unique.
+        await AssertInvalidAsync(new { name = "Tenant A" }, "name");
+
+        var listed = await _admin.GetFromJsonAsync<List<AccessPolicyEndpoints.AccessPolicyDto>>("/api/access-policies", Ct);
+        Assert.Equal(policy.Id, Assert.Single(listed!).Id);
+
+        var updated = await _admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Tenant A", filter = "Tenant = 'b'", roles = new[] { "Viewer" }, version = 1 }, Ct);
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        var after = (await updated.Content.ReadFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>(Ct))!;
+        Assert.Equal(("Tenant = 'b'", 2), (after.Filter, after.Version));
+        Assert.Empty(after.HiddenAttributes);
+
+        // An update from a version read before that one: someone else's change isn't overwritten.
+        var stale = await _admin.PutAsJsonAsync($"/api/access-policies/{policy.Id}", new { name = "Tenant A", version = 1 }, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+
+        Assert.Equal(HttpStatusCode.NotFound, (await _admin.PutAsJsonAsync("/api/access-policies/9999", new { name = "y" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await _admin.DeleteAsync($"/api/access-policies/{policy.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _admin.GetAsync($"/api/access-policies/{policy.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _admin.DeleteAsync($"/api/access-policies/{policy.Id}", Ct)).StatusCode);
+
+        // Only Admins manage them.
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        Assert.Equal(HttpStatusCode.Forbidden, (await editor.GetAsync("/api/access-policies", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await editor.PostAsJsonAsync("/api/access-policies", new { name = "mine" }, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_restricted_viewer_reads_only_allowed_events_without_hidden_attributes()
+    {
+        await SeedAsync();
+        await PolicyAsync(TenantA());
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        // Search, by time and by relevance; the admin is never restricted.
+        Assert.Equal(["secret b", "page viewed", "order failed", "order placed"], Messages(await EventsAsync(_admin)));
+        var events = await EventsAsync(viewer);
+        Assert.Equal(["page viewed", "order placed"], Messages(events));
+        Assert.All(events, e => Assert.False(e.GetProperty("attributes").TryGetProperty("Email", out _)));
+        Assert.All(events, e => Assert.False(e.GetProperty("resource").TryGetProperty("host.name", out _)));
+        Assert.Equal(["order placed"], Messages(await EventsAsync(viewer, "'order'", order: "relevance")));
+        Assert.Empty(await EventsAsync(viewer, "Tenant = 'b' or @Level = 'Error'"));
+        Assert.Empty(await EventsAsync(viewer, "'secret'"));
+
+        // Reading a hidden attribute is refused where it is written, rather than treated as missing (which would tell values apart).
+        await AssertRefusedAsync(viewer.GetAsync($"/api/events?{Range}&filter={Uri.EscapeDataString("Email = 'b1@example.com'")}", Ct), "filter");
+        await AssertRefusedAsync(viewer.GetAsync($"/api/events?{Range}&filter={Uri.EscapeDataString("has(@Resource.host.name)")}", Ct), "filter");
+
+        // One event, its context and its computed fields.
+        var all = await EventsAsync(_admin);
+        var placed = all.Single(e => Message(e) == "order placed").GetProperty("id").GetString();
+        var failed = all.Single(e => Message(e) == "order failed").GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/events/{failed}", Ct)).StatusCode);
+        var one = await viewer.GetFromJsonAsync<JsonElement>($"/api/events/{placed}", Ct);
+        Assert.False(one.GetProperty("attributes").TryGetProperty("Email", out _));
+        Assert.Equal("a", one.GetProperty("attributes").GetProperty("Tenant").GetString());
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/events/{failed}/context", Ct)).StatusCode);
+        var context = await viewer.GetFromJsonAsync<JsonElement>($"/api/events/{placed}/context", Ct);
+        var around = context.GetProperty("older").GetProperty("events").EnumerateArray().Concat(context.GetProperty("newer").GetProperty("events").EnumerateArray()).ToList();
+        Assert.Equal(["page viewed"], Messages(around));
+        Assert.All(around, e => Assert.False(e.GetProperty("attributes").TryGetProperty("Email", out _)));
+
+        // Exports.
+        var csv = await viewer.GetStringAsync($"/api/events/export?format=csv&{Range}", Ct);
+        Assert.Contains("order placed", csv, StringComparison.Ordinal);
+        Assert.DoesNotContain("order failed", csv, StringComparison.Ordinal);
+        Assert.DoesNotContain("@example.com", csv, StringComparison.Ordinal);
+        Assert.DoesNotContain("h1", csv, StringComparison.Ordinal);
+        var json = await viewer.GetStringAsync($"/api/events/export?format=json&{Range}", Ct);
+        Assert.DoesNotContain("secret b", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("@example.com", json, StringComparison.Ordinal);
+
+        // Autocomplete: no hidden names, no values of rows outside the scope.
+        var properties = await viewer.GetFromJsonAsync<JsonElement>("/api/properties", Ct);
+        var text = properties.GetRawText();
+        Assert.Contains("Tenant", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Email", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("host.name", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"b\"", text, StringComparison.Ordinal);
+        Assert.Contains("Email", (await _admin.GetFromJsonAsync<JsonElement>("/api/properties", Ct)).GetRawText(), StringComparison.Ordinal);
+
+        // Patterns and rate changes count only the allowed rows.
+        var patterns = await viewer.GetFromJsonAsync<JsonElement>($"/api/events/patterns?{Range}", Ct);
+        Assert.Equal(2, patterns.GetProperty("total").GetInt64());
+        Assert.DoesNotContain("secret", patterns.GetRawText(), StringComparison.Ordinal);
+        var rate = await viewer.GetAsync($"/api/events/rate-change?from=2026-12-03T10:00:00Z&to=2026-12-03T10:00:04Z", Ct);
+        Assert.Equal(HttpStatusCode.OK, rate.StatusCode);
+        Assert.DoesNotContain("secret", await rate.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("select count(*)", "2")]
+    [InlineData("select count(*) group by Tenant", "a|2")]
+    [InlineData("select count(*) where Tenant = 'b' or @Level = 'Error' group by @Service", "")]
+    [InlineData("| stats count(*) as n by Tenant", "a|2")]
+    [InlineData("@Level = 'Information' or Tenant = 'b' | eval t = Tenant | stats count(*) by t", "a|2")]
+    [InlineData("| parse @Message '(\\w+) (\\w+)' as first, second | stats count(*) by first | sort first", "order|1;page|1")]
+    public async Task Queries_count_only_allowed_rows(string query, string expected)
+    {
+        await SeedAsync();
+        await PolicyAsync(TenantA());
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        Assert.Equal(expected, await QueryAsync(viewer, query));
+    }
+
+    [Theory]
+    [InlineData("select count(*) group by Email")]
+    [InlineData("select count(distinct Email)")]
+    [InlineData("select count(*) group by @Resource.host.name")]
+    [InlineData("| eval e = Email | stats count(*) by e")]
+    [InlineData("| sort Email | limit 1")]
+    [InlineData("| fields Email")]
+    public async Task Queries_reading_hidden_attributes_are_refused(string query)
+    {
+        await SeedAsync();
+        await PolicyAsync(TenantA());
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        var response = await viewer.PostAsJsonAsync("/api/query", new { query, from = T0.AddHours(-1), to = T0.AddHours(1) }, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Contains("hidden from you by an access policy", problem.GetRawText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Ad_hoc_filters_signals_and_computed_fields_cant_read_hidden_attributes()
+    {
+        await SeedAsync();
+        await PolicyAsync(TenantA());
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var signal = await SignalTests.CreateAsync(_admin, "Emails", "Email like '%@example.com'");
+        (await _admin.PostAsJsonAsync("/api/computed-fields", new { name = "mail", kind = "expression", expression = "Email" }, Ct)).EnsureSuccessStatusCode();
+
+        var filtered = await viewer.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = T0.AddHours(-1), to = T0.AddHours(1), filters = new[] { new { property = "Email", @operator = "=", value = "x" } } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, filtered.StatusCode);
+        var withSignal = await viewer.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = T0.AddHours(-1), to = T0.AddHours(1), signals = new[] { signal.Id } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, withSignal.StatusCode);
+        await AssertRefusedAsync(viewer.GetAsync($"/api/events?{Range}&signals={signal.Id}", Ct), "signals");
+        await AssertRefusedAsync(viewer.GetAsync($"/api/events?{Range}&filter={Uri.EscapeDataString("$mail = 'a1@example.com'")}", Ct), "filter");
+
+        // A computed field over a hidden attribute shows as an error, not its value.
+        var placed = (await EventsAsync(viewer)).Single(e => Message(e) == "order placed").GetProperty("id").GetString();
+        var failed = (await EventsAsync(_admin)).Single(e => Message(e) == "order failed").GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/events/{failed}/computed", Ct)).StatusCode);
+        var computed = await viewer.GetStringAsync($"/api/events/{placed}/computed", Ct);
+        Assert.DoesNotContain("a1@example.com", computed, StringComparison.Ordinal);
+        Assert.Contains("a1@example.com", await _admin.GetStringAsync($"/api/events/{placed}/computed", Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_read_api_key_reads_through_its_policies()
+    {
+        await SeedAsync();
+        var restricted = await CreateKeyAsync(["read"]);
+        var open = await CreateKeyAsync(["read"]);
+        await PolicyAsync(TenantA(roles: [], keys: [restricted.Id]));
+
+        Assert.Equal(["page viewed", "order placed"], Messages(await EventsAsync(Bearer(restricted.Token))));
+        Assert.Equal(4, (await EventsAsync(Bearer(open.Token))).Count);
+        Assert.Equal("2", await QueryAsync(Bearer(restricted.Token), "select count(*)"));
+        // The Viewer role isn't listed this time.
+        Assert.Equal(4, (await EventsAsync(_server.CreateAuthenticatedClient(Role.Viewer))).Count);
+    }
+
+    [Fact]
+    public async Task Policies_apply_at_once_combine_and_never_restrict_an_admin()
+    {
+        await SeedAsync();
+        var vic = await CreateUserAsync("vic", Role.Viewer);
+        var client = await SignInAsync("vic");
+        Assert.Equal(4, (await EventsAsync(client)).Count);
+
+        // Listed by user: applies though the role isn't listed.
+        var tenant = await PolicyAsync(TenantA(roles: [], users: [vic]));
+        Assert.Equal(["page viewed", "order placed"], Messages(await EventsAsync(client)));
+
+        // Two policies: both filters, every hidden attribute.
+        await PolicyAsync(new { name = "Web", filter = "@Service = 'web'", hiddenAttributes = new[] { "Tenant" }, roles = new[] { Role.Viewer } });
+        var both = await EventsAsync(client);
+        Assert.Equal(["page viewed"], Messages(both));
+        Assert.False(both[0].GetProperty("attributes").TryGetProperty("Tenant", out _));
+
+        var state = await client.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
+        var access = state.GetProperty("user").GetProperty("access");
+        Assert.Equal(["Tenant A", "Web"], access.GetProperty("policies").EnumerateArray().Select(p => p.GetString()).Order(StringComparer.Ordinal));
+        Assert.True(access.GetProperty("filtersRows").GetBoolean());
+        Assert.Equal(["@Resource.host.name", "Email", "Tenant"], access.GetProperty("hidden").EnumerateArray().Select(p => p.GetString()));
+
+        // An Admin listed by user, or by a role they get later, reads everything.
+        await PolicyAsync(new { name = "Admins too", filter = "Tenant = 'none'", userIds = new[] { await AdminIdAsync() } });
+        Assert.Equal(4, (await EventsAsync(_admin)).Count);
+        Assert.Equal(JsonValueKind.Null, ((await _admin.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct)).GetProperty("user").TryGetProperty("access", out var none) ? none.ValueKind : JsonValueKind.Null));
+
+        // Gone: back to everything, at once.
+        (await _admin.DeleteAsync($"/api/access-policies/{tenant}", Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(["secret b", "page viewed"], Messages(await EventsAsync(client)));
+    }
+
+    [Fact]
+    public async Task Reads_a_row_filter_cant_narrow_are_refused()
+    {
+        await SeedAsync();
+        await PolicyAsync(TenantA());
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        foreach (var path in new[]
+        {
+            "/api/errors", "/api/traces/service-map", "/api/traces/services", "/api/traces/services/api/operations", "/api/profiles/types",
+            "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
+        })
+        {
+            var response = await viewer.GetAsync(path, Ct);
+            Assert.True(response.StatusCode == HttpStatusCode.Forbidden, $"{path}: {response.StatusCode}");
+            Assert.Equal(AccessControl.DeniedCode, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("code").GetString());
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await _admin.GetAsync("/api/errors", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_policy_that_only_hides_attributes_keeps_unfiltered_reads_but_not_metrics()
+    {
+        await SeedAsync();
+        await PolicyAsync(new { name = "No emails", hiddenAttributes = new[] { "Email" }, roles = new[] { Role.Viewer } });
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        Assert.Equal(4, (await EventsAsync(viewer)).Count);
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/errors", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/traces/services", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("/api/admin/storage", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/metrics", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_policy_that_cant_be_applied_lets_nothing_be_read()
+    {
+        await SeedAsync();
+        var id = await PolicyAsync(TenantA());
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            // As an upgrade could leave one: its filter no longer parses.
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var policy = await db.AccessPolicies.SingleAsync(p => p.Id == id, Ct);
+            policy.Filter = "Tenant = ";
+            await db.SaveChangesAsync(Ct);
+        }
+
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var refused = await viewer.GetAsync($"/api/events?{Range}", Ct);
+
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        var problem = await refused.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Contains("'Tenant A' can't be applied", problem.GetProperty("title").GetString(), StringComparison.Ordinal);
+        // The caller isn't told the filter; the Admin is told what's wrong.
+        Assert.DoesNotContain("Tenant =", problem.GetRawText(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/query", new { query = "select count(*)" }, Ct)).StatusCode);
+        var stored = await _admin.GetFromJsonAsync<AccessPolicyEndpoints.AccessPolicyDto>($"/api/access-policies/{id}", Ct);
+        Assert.StartsWith("Its filter no longer parses", stored!.Problem, StringComparison.Ordinal);
+        Assert.Equal(4, (await EventsAsync(_admin)).Count);
+    }
+
+    [Fact]
+    public async Task Trace_reads_see_only_allowed_spans_without_hidden_attributes()
+    {
+        var traceId = OtlpTraceTests.NewTraceId();
+        (await _server.CreateClient().PostAsync("/v1/traces", OtlpTraceTests.Protobuf(OtlpTraceTests.Request(traceId)), Ct)).EnsureSuccessStatusCode();
+        var noRoute = await PolicyAsync(new { name = "No routes", hiddenAttributes = new[] { "`http.route`" }, roles = new[] { Role.Viewer } });
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        var trace = await viewer.GetFromJsonAsync<JsonElement>($"/api/traces/{traceId}", Ct);
+        var spans = trace.GetProperty("spans").EnumerateArray().ToList();
+        Assert.Equal(2, spans.Count);
+        Assert.All(spans, s => Assert.False(s.GetProperty("attributes").TryGetProperty("http.route", out _)));
+        Assert.Contains("http.route", await _admin.GetStringAsync($"/api/traces/{traceId}", Ct), StringComparison.Ordinal);
+        await AssertRefusedAsync(viewer.GetAsync($"/api/traces?filter={Uri.EscapeDataString("`http.route` = '/orders/{id}'")}", Ct), "filter");
+
+        // A row filter the spans don't match: no trace to list or open.
+        (await _admin.PutAsJsonAsync($"/api/access-policies/{noRoute}", new { name = "No routes", filter = "@Service = 'billing'", roles = new[] { Role.Viewer } }, Ct)).EnsureSuccessStatusCode();
+        var listed = await viewer.GetFromJsonAsync<JsonElement>($"/api/traces?filter={Uri.EscapeDataString($"@TraceId = '{traceId}'")}", Ct);
+        Assert.DoesNotContain(traceId, listed.GetRawText(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/traces/{traceId}", Ct)).StatusCode);
+        Assert.Contains(traceId, (await _admin.GetFromJsonAsync<JsonElement>($"/api/traces?filter={Uri.EscapeDataString($"@TraceId = '{traceId}'")}", Ct)).GetRawText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Pins_of_events_outside_the_scope_are_not_seen()
+    {
+        await SeedAsync();
+        var all = await EventsAsync(_admin);
+        var placed = all.Single(e => Message(e) == "order placed").GetProperty("id").GetString();
+        var failed = all.Single(e => Message(e) == "order failed").GetProperty("id").GetString();
+        (await _admin.PostAsJsonAsync("/api/pins", new { eventId = placed }, Ct)).EnsureSuccessStatusCode();
+        (await _admin.PostAsJsonAsync("/api/pins", new { eventId = failed }, Ct)).EnsureSuccessStatusCode();
+        await PolicyAsync(TenantA(roles: [Role.Viewer, Role.Editor]));
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+
+        var pins = await editor.GetFromJsonAsync<JsonElement>("/api/pins", Ct);
+        Assert.Contains("order placed", pins.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("order failed", pins.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("@example.com", pins.GetRawText(), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.GetAsync($"/api/pins/{failed}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await editor.GetAsync($"/api/pins/{placed}", Ct)).StatusCode);
+
+        // Pinning it (already pinned or not) doesn't say it exists.
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.PostAsJsonAsync("/api/pins", new { eventId = failed }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.DeleteAsync($"/api/pins/{failed}", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Alert_rules_run_as_the_restricted_user_who_saved_them()
+    {
+        await SeedAsync();
+        await PolicyAsync(TenantA(roles: [Role.Editor]));
+        await PolicyAsync(new { name = "Tenant B", filter = "Tenant = 'b'", roles = new[] { Role.Viewer } });
+        var edId = await CreateUserAsync("ed", Role.Editor);
+        var ed = await SignInAsync("ed");
+        var other = _server.CreateAuthenticatedClient(Role.Viewer);
+        var runner = _server.Services.GetRequiredService<AlertRunner>();
+        var rule = new { title = "Api", query = "@Service = 'api'", @operator = ">", threshold = 0, window = "1m", interval = "10s", suppressFor = "5m", channelIds = Array.Empty<int>() };
+
+        var mine = await CreateAlertAsync(ed, rule);
+        var admins = await CreateAlertAsync(_admin, rule);
+        await runner.EvaluateAsync(mine, T0.AddSeconds(30), Ct);
+        await runner.EvaluateAsync(admins, T0.AddSeconds(30), Ct);
+
+        Assert.Equal(1, (await AlertStateAsync(_admin, mine)).GetProperty("lastValue").GetDouble());
+        Assert.Equal(2, (await AlertStateAsync(_admin, admins)).GetProperty("lastValue").GetDouble());
+
+        // A restricted reader sees a rule only when it runs within their own policies.
+        Assert.Equal([mine], (await ed.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray().Select(a => a.GetProperty("id").GetInt32()));
+        Assert.Equal(HttpStatusCode.NotFound, (await ed.GetAsync($"/api/alerts/{admins}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await ed.GetAsync($"/api/alerts/{admins}/history", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await ed.DeleteAsync($"/api/alerts/{admins}", Ct)).StatusCode);
+        Assert.Empty((await other.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"/api/alerts/{mine}", Ct)).StatusCode);
+        Assert.Equal(2, (await _admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).GetArrayLength());
+
+        // What a restricted user can't save: hidden attributes, metrics, error groups.
+        await AssertAlertRefusedAsync(ed, rule with { query = "Email = 'x'" }, "hidden from you by an access policy");
+        await AssertAlertRefusedAsync(ed, rule with { query = "metric rate(http.server.requests)" }, AlertRuleService.MetricsDenied);
+        var errorGroups = await ed.PostAsJsonAsync("/api/alerts", new { title = "New errors", kind = "errorGroups", interval = "1m", channelIds = Array.Empty<int>() }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, errorGroups.StatusCode);
+        Assert.Contains(AlertRuleService.ErrorGroupsDenied, await errorGroups.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        // Its user disabled: it stops reading, and says why.
+        (await _admin.PatchAsJsonAsync($"/api/users/{edId}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+        await runner.EvaluateAsync(mine, T0.AddSeconds(40), Ct);
+        Assert.Equal(AlertReads.RunnerGone, (await AlertStateAsync(_admin, mine)).GetProperty("lastError").GetString());
+
+        // Saved again by the Admin: it runs unrestricted.
+        (await _admin.PutAsJsonAsync($"/api/alerts/{mine}", rule, Ct)).EnsureSuccessStatusCode();
+        await runner.EvaluateAsync(mine, T0.AddSeconds(50), Ct);
+        Assert.Equal(2, (await AlertStateAsync(_admin, mine)).GetProperty("lastValue").GetDouble());
+    }
+
+    [Fact]
+    public async Task Live_tail_sends_only_allowed_events_without_hidden_attributes()
+    {
+        await PolicyAsync(TenantA());
+        await using var hub = LiveTailTests.Hub(_server, await _server.SignInCookieAsync(Role.Viewer, "tailer"));
+        await hub.StartAsync(Ct);
+        var batches = await LiveTailTests.TailAsync(hub, Ct);
+
+        (await _server.CreateClient().PostAsync("/api/ingest/json", new StringContent(Sample, Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
+
+        var seen = new List<LogEvent>();
+        while (seen.Count < 2)
+        {
+            seen.AddRange((await batches.ReadAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct)).Events);
+        }
+
+        Assert.Equal(["order placed", "page viewed"], seen.Select(e => e.Message));
+        Assert.All(seen, e => Assert.False(e.Attributes.ContainsKey("Email")));
+        Assert.All(seen, e => Assert.False(e.Resource.ContainsKey("host.name")));
+
+        // The stream ends with the hub's error (the client wraps it).
+        var refused = await Assert.ThrowsAnyAsync<Exception>(async () =>
+        {
+            var reader = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", "Email = 'x'", null, Ct);
+            await reader.ReadAsync(Ct);
+        });
+        Assert.Contains("hidden from you by an access policy", (refused.InnerException ?? refused).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Like <see cref="AuditTests"/> for audit entries: every endpoint a non-Admin can call says how it reads stored
+    /// telemetry (<see cref="DataAccess"/>), and one that takes a read service isn't declared as reading none.
+    /// </summary>
+    [Fact]
+    public void Every_endpoint_a_non_admin_can_call_declares_how_it_reads_telemetry()
+    {
+        var endpoints = _server.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>().ToList();
+        var undeclared = endpoints
+            .Where(e => NonAdminCanCall(e) && e.Metadata.GetMetadata<DataAccessMetadata>() is null)
+            .Select(Name).Distinct().Order(StringComparer.Ordinal).ToList();
+        Assert.Empty(undeclared);
+
+        // The read services, and what reads around a scope (allowed only where named).
+        Type[] scopedReads = [typeof(IEventQuery), typeof(ITraceQuery), typeof(IMetricQuery), typeof(IProfileQuery), typeof(IServicePerformanceQuery), typeof(IErrorGroupQuery), typeof(PinService), typeof(PropertyCatalogCache), typeof(AlertReads), typeof(AnomalyBaselines), typeof(ErrorGroupAlerts)];
+        Type[] unscopedReads = [typeof(StoreReads), typeof(DuckDbEventStore), typeof(TellTail.Storage.ClickHouse.ClickHouseEventStore), typeof(IEventStore)];
+        // Pinning copies the whole event once the scoped read found it; storage totals are refused to a caller whose rows are filtered.
+        string[] readsAroundScope = ["PinEvent", "GetStorage"];
+        var misdeclared = endpoints
+            .Where(e => NonAdminCanCall(e) && e.Metadata.GetMetadata<MethodInfo>() is { } handler && handler.GetParameters().Any(p =>
+                (scopedReads.Contains(p.ParameterType) && e.Metadata.GetMetadata<DataAccessMetadata>()?.Access == DataAccess.None)
+                || (unscopedReads.Contains(p.ParameterType) && !readsAroundScope.Contains(Name(e)))))
+            .Select(Name).Distinct().Order(StringComparer.Ordinal).ToList();
+        Assert.Empty(misdeclared);
+
+        static bool NonAdminCanCall(RouteEndpoint e)
+        {
+            if (e.Metadata.GetMetadata<IAllowAnonymous>() is not null || e.Metadata.GetMetadata<IAuthorizeData>() is null)
+            {
+                return false;
+            }
+
+            var policies = e.Metadata.GetOrderedMetadata<IAuthorizeData>().Select(a => a.Policy).ToList();
+            return !policies.Contains(UserAuthentication.AdminPolicy) && !policies.Contains(ApiKeyAuthentication.IngestPolicy);
+        }
+
+        static string Name(RouteEndpoint e) => e.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName ?? e.RoutePattern.RawText!;
+    }
+
+    private async Task SeedAsync()
+    {
+        var response = await _admin.PostAsync("/api/ingest/json", new StringContent(Sample, Encoding.UTF8, "application/json"), Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    private async Task<int> PolicyAsync(object policy)
+    {
+        var response = await _admin.PostAsJsonAsync("/api/access-policies", policy, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+    }
+
+    private async Task AssertInvalidAsync(object policy, string field, string? contains = null)
+    {
+        var response = await _admin.PostAsJsonAsync("/api/access-policies", policy, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        Assert.True(errors.TryGetProperty(field, out var messages), errors.GetRawText());
+        if (contains is not null)
+        {
+            Assert.Contains(contains, messages[0].GetString(), StringComparison.Ordinal);
+        }
+    }
+
+    private static async Task AssertRefusedAsync(Task<HttpResponseMessage> send, string field)
+    {
+        var response = await send;
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Contains("access policy", problem.GetProperty("errors").GetProperty(field)[0].GetString(), StringComparison.Ordinal);
+    }
+
+    private static async Task AssertAlertRefusedAsync(HttpClient client, object rule, string message)
+    {
+        var response = await client.PostAsJsonAsync("/api/alerts", rule, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains(message, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("query")[0].GetString(), StringComparison.Ordinal);
+    }
+
+    private static async Task<int> CreateAlertAsync(HttpClient client, object rule)
+    {
+        var response = await client.PostAsJsonAsync("/api/alerts", rule, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+    }
+
+    private static async Task<JsonElement> AlertStateAsync(HttpClient client, int id) =>
+        (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+
+    private static async Task<List<JsonElement>> EventsAsync(HttpClient client, string? filter = null, string? order = null)
+    {
+        var url = $"/api/events?{Range}&limit=100"
+            + (filter is null ? "" : "&filter=" + Uri.EscapeDataString(filter))
+            + (order is null ? "" : "&order=" + order);
+        var response = await client.GetAsync(url, Ct);
+        Assert.True(response.IsSuccessStatusCode, $"{url}: {response.StatusCode} {await response.Content.ReadAsStringAsync(Ct)}");
+        return [.. (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("events").EnumerateArray()];
+    }
+
+    private static string Message(JsonElement e) => e.GetProperty("message").GetString()!;
+
+    private static List<string> Messages(IEnumerable<JsonElement> events) => [.. events.Select(Message)];
+
+    // The rows as text, a row's cells joined by |, rows by ; in order (the stores order groups of equal counts as they will).
+    private static async Task<string> QueryAsync(HttpClient client, string query)
+    {
+        var response = await client.PostAsJsonAsync("/api/query", new { query, from = T0.AddHours(-1), to = T0.AddHours(1) }, Ct);
+        Assert.True(response.IsSuccessStatusCode, $"{query}: {response.StatusCode} {await response.Content.ReadAsStringAsync(Ct)}");
+        var rows = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").EnumerateArray()
+            .Select(r => string.Join('|', r.EnumerateArray().Select(c => c.ValueKind == JsonValueKind.String ? c.GetString() : c.GetRawText())));
+        return string.Join(';', rows.Order(StringComparer.Ordinal));
+    }
+
+    private async Task<string> CreateUserAsync(string userName, string role)
+    {
+        var response = await _admin.PostAsJsonAsync("/api/users", new { userName, password = Password, role }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<UserEndpoints.UserSummary>(Ct))!.Id;
+    }
+
+    private async Task<HttpClient> SignInAsync(string userName)
+    {
+        var client = _server.CreateClient();
+        client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        (await client.PostAsJsonAsync("/api/auth/login", new { userName, password = Password }, Ct)).EnsureSuccessStatusCode();
+        return client;
+    }
+
+    private async Task<string> AdminIdAsync() =>
+        (await _admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == TellTailFactory.AdminUserName).Id;
+
+    private async Task<(int Id, string Token)> CreateKeyAsync(string[] permissions)
+    {
+        var response = await _admin.PostAsJsonAsync("/api/apikeys", new { title = "key " + Guid.NewGuid().ToString("N")[..8], permissions }, Ct);
+        var created = (await response.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        return (created.ApiKey.Id, created.Token);
+    }
+
+    private HttpClient Bearer(string token)
+    {
+        var client = _server.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return client;
+    }
+}

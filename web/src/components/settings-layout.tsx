@@ -1,7 +1,7 @@
 import { Link, Outlet } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { authStateQuery } from '@/lib/api'
-import { hasRole } from '@/lib/auth'
+import { accessAllows, hasRole } from '@/lib/auth'
 import { settingsSections } from '@/lib/settings'
 
 export function SettingsLayout() {
@@ -12,7 +12,7 @@ export function SettingsLayout() {
         <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
         <nav aria-label="Settings" className="mt-3 flex gap-1 border-b">
           {settingsSections
-            .filter(({ minimum }) => hasRole(auth, minimum))
+            .filter(({ minimum, need }) => hasRole(auth, minimum) && (!need || accessAllows(auth, need)))
             .map(({ to, label }) => (
               <Link
                 key={to}

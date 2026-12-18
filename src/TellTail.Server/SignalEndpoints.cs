@@ -13,7 +13,7 @@ public static class SignalEndpoints
 {
     public static RouteGroupBuilder MapSignalEndpoints(this RouteGroupBuilder api)
     {
-        var signals = api.MapGroup("/signals").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var signals = api.MapGroup("/signals").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         signals.MapGet("", List).WithName("ListSignals");
         signals.MapGet("/{id:int}", Get).WithName("GetSignal");
 

@@ -6,6 +6,7 @@ using ClickHouse.Driver;
 using DotNet.Testcontainers.Builders;
 using Microsoft.Extensions.DependencyInjection;
 using Testcontainers.ClickHouse;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
@@ -74,13 +75,13 @@ public sealed class Dataset(TellTailFactory server, CommittedEvents committed)
 
     public IEventStore Store => Server.Services.GetRequiredService<IEventStore>();
 
-    public IEventQuery Query => Server.Services.GetRequiredService<IEventQuery>();
+    public IEventQuery Query => Server.Services.GetRequiredService<StoreReads>().Events;
 
-    public ITraceQuery Traces => Server.Services.GetRequiredService<ITraceQuery>();
+    public ITraceQuery Traces => Server.Services.GetRequiredService<StoreReads>().Traces;
 
-    public IMetricQuery Metrics => Server.Services.GetRequiredService<IMetricQuery>();
+    public IMetricQuery Metrics => Server.Services.GetRequiredService<StoreReads>().Metrics;
 
-    public IProfileQuery Profiles => Server.Services.GetRequiredService<IProfileQuery>();
+    public IProfileQuery Profiles => Server.Services.GetRequiredService<StoreReads>().Profiles;
 
     /// <summary>Every event written so far, as committed (before the store saw it).</summary>
     public CommittedEvents Committed => committed;

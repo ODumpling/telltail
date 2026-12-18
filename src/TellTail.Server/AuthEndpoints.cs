@@ -1,10 +1,13 @@
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
+using TellTail.Query;
 
 namespace TellTail.Server;
 
@@ -45,6 +48,7 @@ public static class AuthEndpoints
     private static async Task<IResult> GetState(
         HttpContext http,
         UserManager<TellTailUser> users,
+        AccessPolicyService policies,
         IOptions<AuthOptions> options,
         IOptions<OidcOptions> oidc,
         IOptions<LdapOptions> ldap,
@@ -57,7 +61,9 @@ public static class AuthEndpoints
             return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null, Ldap: null, Saml: null, Windows: null));
         }
 
-        var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name, http.User.GetRole()) : null;
+        var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name }
+            ? new UserDto(name, http.User.GetRole(), await AccessOfAsync(http.User, policies, cancellationToken))
+            : null;
         var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
         var provider = oidc.Value.Enabled ? new OidcProvider(oidc.Value.DisplayName) : null;
         var directory = ldap.Value.Enabled && ldap.Value.PasswordSignIn ? new LdapProvider(ldap.Value.DisplayName) : null;
@@ -189,8 +195,37 @@ public static class AuthEndpoints
     public sealed record Credentials(string? UserName, string? Password);
 
 
-    /// <summary>The signed-in user; <see cref="Role"/> is one of <see cref="Data.Users.Role.All"/>.</summary>
-    public sealed record UserDto(string UserName, string? Role);
+    /// <summary>
+    /// The signed-in user; <see cref="Role"/> is one of <see cref="Data.Users.Role.All"/>. <see cref="Access"/>: what access
+    /// policies keep from them, so the UI hides what they can't use (the server refuses it either way); null when nothing.
+    /// </summary>
+    public sealed record UserDto(string UserName, string? Role, UserAccessDto? Access = null);
+
+    /// <summary>
+    /// The access policies that apply to the signed-in user (#181), by name, and what they do: <see cref="FiltersRows"/>
+    /// when they narrow which events and spans are read (so what can't be narrowed, error groups, service performance and
+    /// the service map, profiles, is refused), <see cref="Hidden"/> the attribute names kept from them (metrics are
+    /// refused whenever any policy applies). <see cref="Problem"/>: a policy can't be applied, so nothing can be read.
+    /// </summary>
+    public sealed record UserAccessDto(IReadOnlyList<string> Policies, bool FiltersRows, IReadOnlyList<string> Hidden, string? Problem);
+
+    // What access policies keep from the signed-in user; null when none applies (Admins, sign-in off).
+    private static async Task<UserAccessDto?> AccessOfAsync(ClaimsPrincipal user, AccessPolicyService policies, CancellationToken cancellationToken)
+    {
+        if (user.GetRole() is not { } role || user.FindFirstValue(ClaimTypes.NameIdentifier) is not { } id)
+        {
+            return null;
+        }
+
+        var scope = await policies.ScopeForUserAsync(id, role, cancellationToken);
+        return scope.IsRestricted
+            ? new UserAccessDto(
+                [.. scope.Rules.Select(r => r.Name)],
+                scope.FiltersRows,
+                [.. scope.HiddenAttributes.Select(TqlNames.Name).Concat(scope.HiddenResources.Select(k => new ResourceProperty(k, default).ToString())).Order(StringComparer.Ordinal)],
+                scope.Problem)
+            : null;
+    }
 
     /// <summary>
     /// <see cref="Oidc"/> is set when OIDC sign-in is configured, <see cref="Ldap"/> when LDAP sign-in is, <see cref="Saml"/>

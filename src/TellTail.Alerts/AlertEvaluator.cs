@@ -64,9 +64,8 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// caller saves it and the notification isn't sent again); cancelled before, it throws.
 /// </summary>
 public sealed partial class AlertEvaluator(
-    IEventQuery events,
+    AlertReads reads,
     ErrorGroupAlerts errorGroups,
-    IMetricQuery metrics,
     AlertNotifications notifications,
     AlertDeliveryGate gate,
     IOptions<QueryLimitOptions> limits,
@@ -137,6 +136,9 @@ public sealed partial class AlertEvaluator(
         AlertGroupResult? groups = null;
         try
         {
+            // As the rule's user, if an access policy restricts them (AlertReads).
+            var scope = await reads.ScopeAsync(rule, cancellationToken);
+            var (events, metrics) = (reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope));
             if (AlertQuery.IsMetric(rule.Query))
             {
                 var metric = MetricQueryOf(rule);
@@ -233,7 +235,10 @@ public sealed partial class AlertEvaluator(
         ErrorGroupFind found;
         try
         {
-            found = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => errorGroups.FindAsync(rule, now, ct), cancellationToken);
+            found = await QueryTimeout.RunAsync(
+                limits.Value.AlertTimeout,
+                async ct => await errorGroups.FindAsync(rule, await reads.ScopeAsync(rule, ct), now, ct),
+                cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {

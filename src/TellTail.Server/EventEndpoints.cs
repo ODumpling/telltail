@@ -15,11 +15,11 @@ public static class EventEndpoints
     public static RouteGroupBuilder MapEventEndpoints(this RouteGroupBuilder api)
     {
         api.MapPost("/ingest/json", IngestJson).WithName("IngestJson").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
-        api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/events/export", Export).WithName("ExportEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/events/{id}/computed", Computed).WithName("GetEventComputedFields").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/events/{id}/context", Context).WithName("GetEventContext").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/events/export", Export).WithName("ExportEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/events/{id}/computed", Computed).WithName("GetEventComputedFields").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/events/{id}/context", Context).WithName("GetEventContext").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }
 
@@ -222,7 +222,7 @@ public static class EventEndpoints
 
     private static async Task<IResult> Search(
         IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after, string? signals, string? order,
-        SignalService signalService, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+        SignalService signalService, RequestAccessScope access, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         var byRelevance = order?.ToLowerInvariant() switch
         {
@@ -248,7 +248,7 @@ public static class EventEndpoints
                 new Dictionary<string, string[]> { ["after"] = ["Invalid cursor; use the next value from a previous page."] });
         }
 
-        var (combined, invalid) = await ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, cancellationToken);
+        var (combined, invalid) = await ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, access, cancellationToken);
         if (invalid is not null)
         {
             return invalid;
@@ -328,7 +328,8 @@ public static class EventEndpoints
     /// </summary>
     private static async Task<IResult> Export(
         HttpContext http, IEventQuery query, string? format, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter,
-        string? signals, SignalService signalService, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+        string? signals, SignalService signalService, RequestAccessScope access, IOptions<QueryLimitOptions> limits, TimeProvider time,
+        CancellationToken cancellationToken)
     {
         if (!EventExportWriter.TryParseFormat(format, out var exportFormat))
         {
@@ -340,7 +341,7 @@ public static class EventEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["limit"] = ["The limit must be at least 1."] });
         }
 
-        var (combined, invalid) = await ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, cancellationToken);
+        var (combined, invalid) = await ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, access, cancellationToken);
         if (invalid is not null)
         {
             return invalid;
@@ -396,12 +397,14 @@ public static class EventEndpoints
     /// The TQL <c>filter</c> ANDed with the combined saved <c>signals</c> (ids, <c>1,4</c>), or the 400 to return: malformed
     /// signal ids, then an invalid filter (with <c>position</c>/<c>length</c>) whatever the range (live mode relies on
     /// it), then a range wider than <c>Query:MaxRange</c>, then signals that can't be combined, or are too large to run
-    /// with the filter (<see cref="QueryLimits.SignalsTooLarge"/>).
+    /// with the filter (<see cref="QueryLimits.SignalsTooLarge"/>). A filter or signal reading what the caller's access
+    /// policies hide (<paramref name="access"/>) is invalid too (the read would refuse it).
     /// </summary>
     internal static async Task<(Predicate? Filter, IResult? Error)> ResolveFilterAsync(
         string? filter, string? signals, DateTimeOffset? from, DateTimeOffset? to, SignalService signalService,
-        QueryLimitOptions limits, TimeProvider time, CancellationToken cancellationToken)
+        QueryLimitOptions limits, TimeProvider time, RequestAccessScope access, CancellationToken cancellationToken)
     {
+        var scope = await access.GetAsync(cancellationToken);
         var computed = await signalService.ComputedFieldsAsync(cancellationToken);
         if (!SignalService.TryParseIds(signals, out var signalIds))
         {
@@ -414,6 +417,7 @@ public static class EventEndpoints
             try
             {
                 predicate = TqlParser.Parse(filter, computed: computed);
+                scope.CheckReads(predicate);
             }
             catch (TqlException ex)
             {
@@ -430,6 +434,18 @@ public static class EventEndpoints
         }
 
         var (combined, signalError, tooLarge) = await signalService.CombineAsync(signalIds, predicate, computed, cancellationToken: cancellationToken);
+        if (signalError is null && signalIds.Length > 0)
+        {
+            try
+            {
+                scope.CheckReads(combined);
+            }
+            catch (TqlException ex)
+            {
+                signalError = $"A chosen signal can't be used: {ex.Message}";
+            }
+        }
+
         return signalError is null ? (combined, null)
             : tooLarge ? (null, QueryLimits.SignalsTooLarge(signalError))
             : (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] }));
@@ -459,7 +475,8 @@ public static class EventEndpoints
     /// longer parses. Empty when there are no computed fields.
     /// </summary>
     private static async Task<IResult> Computed(
-        string id, IEventQuery query, PinService pins, MetadataDbContext db, TimeProvider time, CancellationToken cancellationToken)
+        string id, IEventQuery query, PinService pins, MetadataDbContext db, RequestAccessScope access, TimeProvider time,
+        CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(id, out var guid))
         {
@@ -479,6 +496,7 @@ public static class EventEndpoints
         }
 
         CaseMapping? caseMapping = null;
+        var scope = await access.GetAsync(cancellationToken);
         var values = new List<ComputedValueDto>();
         foreach (var name in computed.Names.Order(StringComparer.OrdinalIgnoreCase))
         {
@@ -490,6 +508,17 @@ public static class EventEndpoints
             catch (TqlException ex)
             {
                 values.Add(new ComputedValueDto(name, null, $"The definition doesn't parse: {ex.Message}"));
+                continue;
+            }
+
+            try
+            {
+                // Its value from the event without what the caller's access policies hide would mislead: said instead.
+                scope.CheckReads(definition);
+            }
+            catch (TqlException ex)
+            {
+                values.Add(new ComputedValueDto(name, null, ex.Message));
                 continue;
             }
 

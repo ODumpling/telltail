@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Claims;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Data.Audit;
 using TellTail.Data.Pins;
@@ -14,7 +15,7 @@ public static class PinEndpoints
 {
     public static RouteGroupBuilder MapPinEndpoints(this RouteGroupBuilder api)
     {
-        var pins = api.MapGroup("/pins").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var pins = api.MapGroup("/pins").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.Scoped);
         pins.MapGet("", List).WithName("ListPins");
         pins.MapGet("/{eventId:guid}", Get).WithName("GetPin");
 
@@ -24,6 +25,7 @@ public static class PinEndpoints
         return api;
     }
 
+    /// <summary>The pins the caller may read (their copies match the caller's access policies).</summary>
     private static async Task<IResult> List(PinService pins, CancellationToken cancellationToken) =>
         TypedResults.Ok((await pins.ListAsync(cancellationToken)).Select(ToDto));
 
@@ -36,7 +38,8 @@ public static class PinEndpoints
     /// already pinned.
     /// </summary>
     private static async Task<IResult> Pin(
-        PinInput request, HttpContext http, IEventQuery query, PinService pins, IAuditLog audit, CancellationToken cancellationToken)
+        PinInput request, HttpContext http, IEventQuery query, StoreReads reads, RequestAccessScope access, PinService pins, IAuditLog audit,
+        CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         if (!Guid.TryParse(request.EventId, out var eventId))
@@ -58,14 +61,21 @@ public static class PinEndpoints
         // Before the storage lookup, which can be slow.
         if (await pins.IsPinnedAsync(eventId, cancellationToken))
         {
-            return AlreadyPinned();
+            // One the caller may not read is, to them, not stored.
+            return await pins.GetSummaryAsync(eventId, cancellationToken) is null ? NotStored() : AlreadyPinned();
         }
 
+        // Through the caller's access: an event they may not read isn't stored, to them.
         var stored = await EventEndpoints.FindAsync(query, eventId, cancellationToken);
+        if (stored is not null && (await access.GetAsync(cancellationToken)).IsRestricted)
+        {
+            // Pinned whole, as anyone's pin is: every reader gets the copy through their own scope (PinService).
+            stored = await EventEndpoints.FindAsync(reads.Events, eventId, cancellationToken);
+        }
+
         if (stored is null)
         {
-            return TypedResults.Problem(
-                statusCode: StatusCodes.Status404NotFound, title: "This event isn’t stored, so it can’t be pinned. Retention may have removed it.");
+            return NotStored();
         }
 
         // Only the lookup runs under Query:Timeout (and stops if the client leaves): the pin and its audit entry are quick
@@ -92,6 +102,9 @@ public static class PinEndpoints
         await audit.RecordAsync(AuditActions.EventUnpin, Target(pin), cancellationToken: cancellationToken);
         return TypedResults.NoContent();
     }
+
+    private static IResult NotStored() => TypedResults.Problem(
+        statusCode: StatusCodes.Status404NotFound, title: "This event isn’t stored, so it can’t be pinned. Retention may have removed it.");
 
     private static IResult AlreadyPinned() =>
         TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "This event is already pinned.");

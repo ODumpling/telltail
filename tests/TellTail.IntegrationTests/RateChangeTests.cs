@@ -283,7 +283,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
         {
             services.AddSingleton(sp => new FailingQuery(sp.GetRequiredService<DuckDbEventStore>(), running));
-            services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<FailingQuery>());
+            services.ReadEventsWith(sp => sp.GetRequiredService<FailingQuery>());
         });
         var client = server.CreateAuthenticatedClient();
         var start = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
@@ -435,7 +435,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
         {
             services.AddSingleton(sp => new CancelledAsErrorQuery(sp.GetRequiredService<DuckDbEventStore>()));
-            services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<CancelledAsErrorQuery>());
+            services.ReadEventsWith(sp => sp.GetRequiredService<CancelledAsErrorQuery>());
         });
         var client = server.CreateAuthenticatedClient();
         await IngestAsync(client, Enumerable.Range(0, 40).Select(i => Event(11 + (i / 20), i % 20, "\"Color\": \"red\"")));
@@ -456,7 +456,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" }, services =>
         {
             services.AddSingleton(sp => new RecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), limits));
-            services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<RecordingQuery>());
+            services.ReadEventsWith(sp => sp.GetRequiredService<RecordingQuery>());
         });
         var client = server.CreateAuthenticatedClient();
         await IngestAsync(client, Enumerable.Range(0, 20).Select(i => Event(11, i, "\"Color\": \"red\""))
@@ -553,7 +553,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
             {
                 if (calls is not null)
                 {
-                    services.AddSingleton<IEventQuery>(sp => new RowRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), calls));
+                    services.ReadEventsWith(sp => new RowRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), calls));
                 }
             });
             var client = server.CreateAuthenticatedClient();
@@ -637,7 +637,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         // on 40 in the spike (5 in the baseline; 40 when the spike is empty).
         var having = new List<AggregateQuery>();
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" }, services =>
-            services.AddSingleton<IEventQuery>(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
+            services.ReadEventsWith(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
         var client = server.CreateAuthenticatedClient();
         foreach (var (hour, rows) in new[] { (11, baseline ? (spike ? 5 : 40) : 0), (12, spike ? 40 : 0) }.Where(w => w.Item2 > 0))
         {
@@ -665,7 +665,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     {
         var having = new List<AggregateQuery>();
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "50" }, services =>
-            services.AddSingleton<IEventQuery>(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
+            services.ReadEventsWith(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
         var client = server.CreateAuthenticatedClient();
         var start = new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
         await IngestAsync(client, Enumerable.Range(0, 300).Select(i => At(start.AddSeconds(i * 12), $"\"service\": \"s{i}\"")));
@@ -684,7 +684,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         // (before r19, it was queried), which lists nothing but whether more changed.
         var having = new List<AggregateQuery>();
         await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
-            services.AddSingleton<IEventQuery>(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
+            services.ReadEventsWith(sp => new HavingRecordingQuery(sp.GetRequiredService<DuckDbEventStore>(), having)));
         var client = server.CreateAuthenticatedClient();
         foreach (var (hour, target) in new[] { (11, 5), (12, 50) })
         {
@@ -791,7 +791,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         // events or more, counted by the store past the 500 fetched, whatever was sampled), over the 0.05 / (2 x 702) each
         // has, it may be chance (before r16, against the 500 fetched, significant).
         await using var server = TellTailFactory.With(new Dictionary<string, string>(), services =>
-            services.AddSingleton<IEventQuery>(sp => new CommonSampleQuery(sp.GetRequiredService<DuckDbEventStore>())));
+            services.ReadEventsWith(sp => new CommonSampleQuery(sp.GetRequiredService<DuckDbEventStore>())));
         var client = server.CreateAuthenticatedClient();
         foreach (var (hour, prefix, count) in new[] { (11, "before", 300), (12, "after", 408) })
         {

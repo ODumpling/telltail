@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { ServicesPage } from '@/components/services-page'
 import type { PerformanceSort } from '@/lib/api'
 import { parsePerformanceSort } from '@/lib/service-performance'
@@ -12,5 +13,9 @@ export const Route = createFileRoute('/services/')({
     const { range, from, to } = parseTimeRange(search)
     return { sort: parsePerformanceSort(search.sort), range, from, to }
   },
-  component: ServicesPage,
+  component: () => (
+    <AccessGate need="unfiltered">
+      <ServicesPage />
+    </AccessGate>
+  ),
 })

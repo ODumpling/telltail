@@ -5,20 +5,21 @@ import { Activity, Bell, Bug, ChartLine, Flame, Gauge, Layers, LayoutDashboard, 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { authStateQuery, logout, versionQuery } from '@/lib/api'
-import { hasRole, signedOut } from '@/lib/auth'
+import { accessAllows, hasRole, signedOut, type AccessNeed } from '@/lib/auth'
 import { useMounted } from '@/lib/use-mounted'
 import { useWorkspace } from '@/lib/workspaces'
 
-type NavItem = { to: string; label: string; icon: LucideIcon }
+// `need`: shown only when the user's access policies allow what the page reads (`accessAllows`).
+type NavItem = { to: string; label: string; icon: LucideIcon; need?: AccessNeed }
 
 const navItems: NavItem[] = [
   { to: '/events', label: 'Events', icon: ScrollText },
   { to: '/traces', label: 'Traces', icon: ListTree },
-  { to: '/errors', label: 'Errors', icon: Bug },
-  { to: '/services', label: 'Services', icon: Gauge },
-  { to: '/service-map', label: 'Service map', icon: Network },
-  { to: '/metrics', label: 'Metrics', icon: ChartLine },
-  { to: '/profiles', label: 'Profiles', icon: Flame },
+  { to: '/errors', label: 'Errors', icon: Bug, need: 'unfiltered' },
+  { to: '/services', label: 'Services', icon: Gauge, need: 'unfiltered' },
+  { to: '/service-map', label: 'Service map', icon: Network, need: 'unfiltered' },
+  { to: '/metrics', label: 'Metrics', icon: ChartLine, need: 'unrestricted' },
+  { to: '/profiles', label: 'Profiles', icon: Flame, need: 'unfiltered' },
   { to: '/dashboards', label: 'Dashboards', icon: LayoutDashboard },
   { to: '/workspaces', label: 'Workspaces', icon: Layers },
   { to: '/alerts', label: 'Alerts', icon: Bell },
@@ -27,6 +28,7 @@ const navItems: NavItem[] = [
 ]
 
 export function AppShell({ children }: { children: ReactNode }) {
+  const { data: auth } = useQuery(authStateQuery)
   return (
     <div className="flex min-h-svh">
       <aside className="flex w-56 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground">
@@ -36,7 +38,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
         <WorkspaceSwitcher />
         <nav aria-label="Main" className="flex flex-1 flex-col gap-0.5 px-2">
-          {navItems.map(({ to, label, icon: Icon }) => (
+          {navItems
+            .filter(({ need }) => !need || accessAllows(auth, need))
+            .map(({ to, label, icon: Icon }) => (
             <Link
               key={to}
               to={to}

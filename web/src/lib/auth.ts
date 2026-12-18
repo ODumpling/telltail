@@ -22,6 +22,22 @@ export function hasRole(auth: AuthState | null | undefined, minimum: Role): bool
   return !!role && rank[role] >= rank[minimum]
 }
 
+/**
+ * What a feature reads, for access policies: `unfiltered`, what a row filter can't narrow (error groups, service
+ * performance, the service map, profiles, storage totals); `unrestricted`, what no policy applies to (metrics).
+ */
+export type AccessNeed = 'unfiltered' | 'unrestricted'
+
+/**
+ * Whether the signed-in user's access policies let them use a feature that `need`s it: an Admin, a user no policy
+ * applies to, and everyone with sign-in off can. Only for hiding UI: the server refuses the reads.
+ */
+export function accessAllows(auth: AuthState | null | undefined, need: AccessNeed): boolean {
+  const access = auth?.user?.access
+  if (!access) return true
+  return need === 'unfiltered' && !access.filtersRows && !access.problem
+}
+
 const signedOutKey = 'telltail.signed-out'
 
 /**

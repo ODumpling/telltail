@@ -15,9 +15,9 @@ public static class TraceEndpoints
 
     public static RouteGroupBuilder MapTraceEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/traces/service-map", GetServiceMap).WithName("GetServiceMap").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        api.MapGet("/traces/{traceId}", GetTrace).WithName("GetTrace").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
+        api.MapGet("/traces/service-map", GetServiceMap).WithName("GetServiceMap").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Unfiltered);
+        api.MapGet("/traces/{traceId}", GetTrace).WithName("GetTrace").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }
 
@@ -29,7 +29,7 @@ public static class TraceEndpoints
     /// </summary>
     private static async Task<IResult> List(
         ITraceQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? sort,
-        IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+        RequestAccessScope access, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         if (limits.Value.CheckRange(from, to, time) is { } tooWide)
         {
@@ -47,6 +47,7 @@ public static class TraceEndpoints
             try
             {
                 predicate = TqlParser.Parse(filter, TqlTarget.Spans);
+                (await access.GetAsync(cancellationToken)).CheckReads(predicate);
             }
             catch (TqlException ex)
             {

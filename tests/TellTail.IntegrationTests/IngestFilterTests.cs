@@ -247,7 +247,7 @@ public sealed class IngestFilterTests
         PendingCaseMapping? store = null;
         await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services => services
             .AddSingleton<TimeProvider>(clock)
-            .AddSingleton<IEventQuery>(sp => store = new PendingCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), read.Task)));
+            .ReadEventsWith(sp => store = new PendingCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), read.Task)));
         var admin = factory.CreateAuthenticatedClient();
         var filters = new[] { new { filter = "@Message ci_contains 'é'", mode = "drop" } };
         Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters }, Ct)).StatusCode);
