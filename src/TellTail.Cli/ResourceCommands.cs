@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace TellTail.Cli;
 
 /// <summary>
-/// <c>signals</c>, <c>dashboards</c>, <c>alerts</c> and <c>apikeys</c>: list, get, create, update and delete through the
+/// <c>signals</c>, <c>dashboards</c>, <c>alerts</c>, <c>reports</c> and <c>apikeys</c>: list, get, create, update and delete through the
 /// API. Bodies are the API's own JSON, passed through: <c>get</c> prints what <c>update -f</c> takes back.
 /// </summary>
 public static class ResourceCommands
@@ -139,6 +139,23 @@ public static class ResourceCommands
         return new Command("apikeys", "API keys (Admin): list, get, create, delete (revoke).") { list, get, create, delete };
     }
 
+    public static Command Reports(CliHost host, GlobalOptions global)
+    {
+        var command = Crud(
+            host, global, "reports", "report", "api/reports", "Scheduled reports: list, get, create, update, delete, send.",
+            ["ID", "TITLE", "SENDS", "SCHEDULE", "ENABLED", "LAST RUN"],
+            r =>
+            [
+                Id(r), Str(r, "title"),
+                Str(r, "kind") == "dashboard" ? $"{Str(r, "dashboardTitle")} ({Str(r, "format")})" : $"query ({Str(r, "format")})",
+                Str(r, "schedule"),
+                r.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.True ? "yes" : "no",
+                Str(r, "lastStatus") is { Length: > 0 } status ? $"{status} {Str(r, "lastRunAt")}" : "",
+            ]);
+        command.Subcommands.Add(SendReport(host, global));
+        return command;
+    }
+
     private static Command Crud(
         CliHost host, GlobalOptions global, string name, string noun, string path, string description,
         IReadOnlyList<string> headers, Func<JsonElement, IReadOnlyList<string>> row)
@@ -219,6 +236,20 @@ public static class ResourceCommands
             await api.SendJsonAsync(HttpMethod.Put, $"api/alerts/{Format(parse.GetValue(id))}/muted", body, cancellationToken);
             await host.Error.WriteLineAsync($"{(muted ? "Muted" : "Unmuted")} alert {Format(parse.GetValue(id))}.");
             return ExitCodes.Ok;
+        });
+    }
+
+    /// <summary><c>reports send</c>: makes and sends the report now; exits 1 unless every destination got it.</summary>
+    private static Command SendReport(CliHost host, GlobalOptions global)
+    {
+        var id = IdArgument("The report's id");
+        var command = new Command("send", "Make and send a report now (it is saved as its latest run); prints how it went.") { id };
+        return command.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            var result = (await api.SendJsonAsync(HttpMethod.Post, $"api/reports/{Format(parse.GetValue(id))}/send", null, cancellationToken))!.Value;
+            await CliApp.WriteJsonAsync(host, result);
+            return Str(result, "status") == "sent" ? ExitCodes.Ok : ExitCodes.Error;
         });
     }
 

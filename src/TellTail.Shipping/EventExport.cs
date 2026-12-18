@@ -146,11 +146,18 @@ public sealed partial class EventExportWriter : IDisposable
         EndCsvLine();
     }
 
-    private void AppendCell(string? value)
+    // Every line starts with a value that is never empty (a column name, the timestamp).
+    private void AppendCell(string? value) => AppendCsvCell(_line, value, first: _line.Length == 0);
+
+    /// <summary>
+    /// Appends one RFC 4180 cell to a CSV line, after a <c>,</c> unless it is the line's <paramref name="first"/>, defused as
+    /// the export's cells are: a formula start gets a leading <c>'</c> (also after a <c>;</c> or line break inside the value).
+    /// </summary>
+    public static void AppendCsvCell(StringBuilder line, string? value, bool first)
     {
-        if (_line.Length > 0)
+        if (!first)
         {
-            _line.Append(',');
+            line.Append(',');
         }
 
         if (string.IsNullOrEmpty(value))
@@ -168,17 +175,17 @@ public sealed partial class EventExportWriter : IDisposable
 
         if (guarded || value.AsSpan().IndexOfAny(",\"\r\n") >= 0)
         {
-            _line.Append('"');
+            line.Append('"');
             if (guarded)
             {
-                _line.Append('\'');
+                line.Append('\'');
             }
 
-            _line.Append(value.Replace("\"", "\"\"", StringComparison.Ordinal)).Append('"');
+            line.Append(value.Replace("\"", "\"\"", StringComparison.Ordinal)).Append('"');
         }
         else
         {
-            _line.Append(value);
+            line.Append(value);
         }
     }
 

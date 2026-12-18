@@ -73,6 +73,7 @@ export default defineConfig({
           { text: 'Computed fields', link: '/features/computed-fields' },
           { text: 'Dashboards and alerts', link: '/features/dashboards-alerts' },
           { text: 'HTTP checks', link: '/features/http-checks' },
+          { text: 'Scheduled reports', link: '/features/reports' },
           { text: 'Pinned events', link: '/features/pinned-events' },
           { text: 'Workspaces', link: '/features/workspaces' },
           { text: 'Plugins', link: '/features/plugins' },

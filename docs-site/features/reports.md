@@ -1,0 +1,68 @@
+# Scheduled reports
+
+A scheduled report emails a summary on a schedule, so stakeholders get it without signing in: a [dashboard](/features/dashboards-alerts) drawn as a PDF or PNG, or a query's result as a CSV.
+
+Open **Reports** in the sidebar. Everyone sees the reports, their schedule and how their latest run went; Editors and Admins create, edit, delete and send them. To start from what is on screen, use **Schedule report** on a dashboard (with its variables as chosen) or **Schedule** on the Events page (with its query and signals).
+
+Reports are sent by email through the server's [alert email settings](/reference/configuration#alerts) (`Alerts:Email:*`): until those are set, reports can't be saved.
+
+## Settings
+
+| Field | Meaning |
+| --- | --- |
+| Title | The email's subject (with the run's time) and the attachment's file name |
+| What | A dashboard, sent as **PDF** (A4 landscape pages) or **PNG** (one image); or a query, sent as **CSV** |
+| Dashboard | The dashboard, and a value for each of its [variables](/features/dashboards-alerts#variables) (left out: the value the dashboard starts with). A query variable without a value takes its first value at run time, as the dashboard does |
+| Query | TQL: an aggregate (`select ...`, a piped query), a metric query, or a search filter (its events, newest first, as the [CSV export](/query/#export) writes them), with optional [signals](/features/live-tail-signals) |
+| Schedule | A five-field cron expression (`minute hour day-of-month month day-of-week`, such as `0 8 * * 1-5`), or every so many minutes (5 minutes to 31 days). Runs must be at least 5 minutes apart |
+| Time zone | An IANA name such as `Europe/Berlin` (default `UTC`): where the cron expression and calendar time ranges are read, and how times are shown |
+| Time range | What each run reads, ending at the run: a duration (`15m`, `24h`, `7d`, `2w`, at most 400 days), or a calendar period in the report's time zone: `today`, `this-week` or `this-month` (up to the run), `previous-day`, `previous-week` (Monday to Monday) or `previous-month` |
+| Recipients | Email addresses, comma-separated (up to 50) |
+| Channels | [Email channels](/features/dashboards-alerts#channels) it also goes to. Other kinds of channel can't carry an attachment |
+| Enabled | Off: the report isn't scheduled, but can still be sent by hand |
+
+A server has at most 200 reports (`Reports:MaxReports`). A dashboard, channel, signal or computed field a report uses can't be deleted until no report uses it.
+
+**Preview** (in the form) makes the report as it stands, over its range ending now, without saving or sending it. **Send now** makes and sends a saved report at once, over its range ending now; its schedule doesn't change.
+
+## When reports run
+
+The cluster's leader looks for reports that are due every 15 seconds (`Reports:TickInterval`) and runs at most 2 at once (`Reports:MaxConcurrency`); a run that takes longer than 5 minutes (`Reports:RunTimeout`), queries, drawing and sending together, fails.
+
+- **Cron and daylight saving time.** A cron expression is read in the report's time zone. On the day the clocks go forward, a time that doesn't exist (02:30 in Europe/Berlin on the last Sunday of March) runs at the first time that does (03:00); on the day they go back, a time that happens twice runs once.
+- **Intervals** count from 1970-01-01 00:00 UTC, whatever the time zone: every 6 hours runs at 00:00, 06:00, 12:00 and 18:00 UTC.
+- **A new or changed schedule** (or a report enabled again) starts at the next run: runs before it was saved never go.
+- **Each run goes at most once**, across the cluster and across a change of leader: the leader marks the run as taken in the database before it starts. A run the leader loses leadership in before it starts sending is given back, and the next leader runs it; once sending, it finishes. If the node stops mid-run, the report's latest run reads *failed* (it may or may not have been sent) once it is 5 minutes and a minute old.
+- **Missed runs.** When no node ran reports at a run's time (the server was down), only the latest missed run goes, late, and only if it is at most 12 hours late (`Reports:MissedRunWindow`); otherwise it is recorded as *skipped*. Earlier missed runs never go: a stakeholder gets one report, not a backlog.
+
+## Who a report reads as
+
+A report's queries read as its **owner**: the Editor or Admin who last saved it (the server itself while sign-in is off). If the owner is deleted or disabled, the report fails (*It reads as …, who is disabled*) until an Editor saves it, which makes them its owner. A preview reads as whoever asks for it.
+
+## What is sent
+
+One email goes to the report's own recipients and one to each email channel (in name order); an address that already got the report from an earlier one isn't sent it again. The email has the report's title, its time range, the dashboard or query and the schedule, a link to the dashboard or query in TellTail over the same range (with `Alerts:PublicUrl` set), and the attachment. Delivery is retried as for alert email (`Alerts:Email:MaxAttempts`). The latest run is *sent*, *partial* (some destinations failed: its error says which and why), *failed* or *skipped*; its error also notes what the report left out.
+
+### Dashboards (PDF and PNG)
+
+Dashboards are drawn on the server, without a browser, as they look in the light theme on a wide screen: the 12-column grid with each panel's width and height, the dashboard's title, the time range and the variables' values on top, each panel's title and its visualization: line charts (up to 8 series, the rest summed up in the legend), tables (the rows that fit, then *…and N more rows*), values and gauges with their thresholds and units, pies and donuts, horizontal and vertical bars, and heatmaps. A PDF is A4 landscape, breaking pages only between rows of panels (a row taller than a page gets a taller page), with page numbers.
+
+Limitations:
+
+- Nothing is interactive: no tooltips, drilldowns or hidden series. A table shows the rows that fit its panel.
+- **Maps** are drawn as a table of their places.
+- A panel whose query fails shows why in its place; the email and the report's latest run note it. The dashboard's signals and ad-hoc filters (chosen in the browser, not saved) aren't part of a report; its variables are.
+- Text uses the bundled Inter font (Latin, Greek and Cyrillic). Other scripts use a font the server's system has for them; a slim container image may have none, and shows boxes instead.
+- A PNG is drawn at twice the grid's size, or once when that would pass 40 million pixels; a dashboard too tall even then can only be sent as a PDF. A PDF or PNG larger than 10 MiB (`Reports:MaxAttachmentBytes`) isn't sent: the run fails.
+
+### Queries (CSV)
+
+An aggregate or metric query's CSV has a header of column names and a line per row, as the Events page exports it; a search's has the [event export's columns](/query/#export). As in those exports, a value starting with `=`, `+`, `-` or `@` gets a leading `'`, so spreadsheets don't run it as a formula. A CSV holds at most 10,000 rows (`Reports:MaxRows`, and at most `Query:MaxRows`) and is cut to the rows that fit in 10 MiB; when it is cut, the email and the latest run say so. Each query runs under `Query:Timeout` and `Query:MaxRange`.
+
+## API and CLI
+
+Reports are under [`/api/reports`](/reference/api#scheduled-reports). The [CLI](/guide/cli) has `telltail reports` (`list`, `get`, `create`, `update`, `delete`, `send`). Reports aren't part of [config as code](/features/templates) yet.
+
+## Configuration
+
+See [Scheduled reports](/reference/configuration#scheduled-reports) in the configuration reference.

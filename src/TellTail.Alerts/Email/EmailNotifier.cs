@@ -88,6 +88,32 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
             cancellationToken);
     }
 
+    /// <summary>The sender (<c>Alerts:Email:From</c>), or why this server can't send email.</summary>
+    public (MailboxAddress? From, string? Error) Sender()
+    {
+        if (!_options.IsConfigured)
+        {
+            return (null, "Email isn't set up on this server (Alerts:Email:Host and From).");
+        }
+
+        return MailboxAddress.TryParse(_options.From, out var from) ? (from, null) : (null, "Alerts:Email:From is not an email address.");
+    }
+
+    /// <summary>
+    /// Sends a composed message (scheduled reports) as alert email is sent: through the SMTP server in
+    /// <c>Alerts:Email:*</c>, each attempt within its timeout, connection errors, timeouts and 4xx replies retried with
+    /// backoff up to <c>MaxAttempts</c>. <paramref name="destination"/> names it in the log. Failures are returned.
+    /// </summary>
+    public Task<DeliveryResult> SendMessageAsync(MimeMessage mime, string destination, CancellationToken cancellationToken) =>
+        DeliveryRetry.RunAsync(
+            _options.MaxAttempts,
+            _options.RetryDelay,
+            time,
+            ct => AttemptAsync(mime, ct),
+            (attempt, error) => LogAttemptFailed(destination, attempt, error),
+            gate: null,
+            cancellationToken);
+
     /// <summary>The message: subject = the summary line, a plain-text part and an HTML part.</summary>
     public static MimeMessage Compose(AlertMessage m, MailboxAddress from, IEnumerable<string> recipients)
     {

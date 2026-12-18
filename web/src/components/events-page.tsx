@@ -1,8 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
+import { Mail, Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
 import { drillFor } from '@/components/drilldown'
@@ -19,6 +19,7 @@ import { SignalsSidebar } from '@/components/signals-sidebar'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import {
   aggregateQuery,
+  authStateQuery,
   eventsInfiniteQuery,
   ExportError,
   exportEvents,
@@ -32,6 +33,7 @@ import {
   type EventPattern,
   type LogEvent,
 } from '@/lib/api'
+import { hasRole } from '@/lib/auth'
 import { saveFile, type ExportOption } from '@/lib/export'
 import { maxQueryLength } from '@/lib/drilldown'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
@@ -57,6 +59,8 @@ export function EventsPage() {
   )
   const navigate = useNavigate({ from: '/events/' })
   const queryClient = useQueryClient()
+  const { data: auth } = useQuery(authStateQuery)
+  const canEdit = hasRole(auth, 'Editor')
   // Selected signals (shared saved filters) narrow the filter on the server (OR within a group, AND across groups), for
   // searches, aggregates and live.
   const [liveWanted, setLiveWanted] = useState(false)
@@ -369,6 +373,25 @@ export function EventsPage() {
             </Button>
           )}
           <SaveQueryButton key={`${filter}\n${signals.ids.join(',')}`} query={filter} kind={aggregate ? 'aggregates' : 'events'} signalIds={signals.ids} />
+          {canEdit && (
+            <Button variant="outline" size="sm" asChild>
+              {/* A report of this search or query, with its signals (a range it was viewed with, too). */}
+              <Link
+                to="/reports"
+                search={{
+                  new: 'query',
+                  dashboardId: undefined,
+                  vars: undefined,
+                  query: filter || undefined,
+                  signals: formatSignalIds(signals.ids),
+                  range: preset,
+                }}
+              >
+                <Mail aria-hidden />
+                Schedule
+              </Link>
+            </Button>
+          )}
           <Button variant="outline" size="sm" onClick={reload} disabled={refreshing || live}>
             <RefreshCw className={refreshing ? 'animate-spin' : undefined} aria-hidden />
             Refresh

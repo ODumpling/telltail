@@ -38,7 +38,7 @@ public static class QueryEndpoints
     /// the <c>where</c> can't be written out as a filter. Its <c>now()</c> is written in as the instant the query ran
     /// (also given as its <c>now</c>), and so are the signals when they use <c>now()</c> (<c>signalsInWhere</c>).
     /// </summary>
-    private static async Task<IResult> Run(
+    internal static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
         TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, CancellationToken cancellationToken)
     {

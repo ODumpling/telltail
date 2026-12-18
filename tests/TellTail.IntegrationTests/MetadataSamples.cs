@@ -13,6 +13,7 @@ using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Errors;
 using TellTail.Data.Inputs;
+using TellTail.Data.Reports;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -33,7 +34,7 @@ internal static class MetadataSamples
 
     /// <summary>
     /// Fills every metadata table through <paramref name="server"/> (whose data folder is <paramref name="dataPath"/>): an
-    /// admin and a viewer, keys, settings, outputs, a plugin instance, a check, alerts, dashboards, signals, a workspace,
+    /// admin and a viewer, keys, settings, outputs, a plugin instance, a check, alerts, dashboards, signals, reports, a workspace,
     /// a pin, query history, a token, and rows nothing in the API creates (external logins, claims, alert history, ...).
     /// </summary>
     public static async Task<Sample> PopulateAsync(TellTailFactory server, string dataPath)
@@ -104,6 +105,8 @@ internal static class MetadataSamples
         // An error-group rule: its kind, filters and read cursor.
         Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync(
             "/api/alerts", new { title = "New errors", kind = "errorGroups", interval = "1m", service = "billing", environment = "prod", channelIds = new[] { channelId } }, Ct)).StatusCode);
+        // Before "Ops" (tests delete that one, which a report using it would refuse), so "Ops" keeps the highest id.
+        var reportedId = await CreateDashboard(admin, "Reported");
         dashboardId = await CreateDashboard(admin, "Ops");
         var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
         Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
@@ -212,6 +215,47 @@ internal static class MetadataSamples
             RegressedAt = new DateTimeOffset(2026, 12, 1, 11, 30, 0, TimeSpan.Zero),
             StatusChangedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero),
             StatusChangedBy = TellTailFactory.AdminUserName,
+        });
+        // Scheduled reports: a dashboard one sent to a channel, a query one narrowed by a signal. Both off, so the
+        // scheduler (on in these servers) leaves them as they are.
+        var reportChannel = await db.NotificationChannels.SingleAsync(c => c.Id == channelId, Ct);
+        var reportSignal = await db.Signals.SingleAsync(s => s.Id == signalId, Ct);
+        db.Reports.Add(new Report
+        {
+            Title = "Daily ops",
+            Kind = ReportKind.Dashboard,
+            DashboardId = reportedId,
+            Variables = new() { ["service"] = ["api", "web"] },
+            Format = ReportFormat.Pdf,
+            Cron = "0 8 * * 1-5",
+            TimeZone = "Europe/Berlin",
+            TimeRange = "previous-day",
+            Recipients = "ops@example.com, lead@example.com",
+            Channels = [reportChannel],
+            OwnerId = user.Id,
+            OwnerName = user.UserName,
+            CreatedAt = new DateTimeOffset(2026, 12, 1, 9, 0, 0, TimeSpan.FromHours(1)),
+            UpdatedAt = new DateTimeOffset(2026, 12, 1, 9, 5, 0, TimeSpan.Zero),
+            Version = 2,
+            LastSlot = new DateTimeOffset(2026, 12, 1, 7, 0, 0, TimeSpan.Zero),
+            LastRunAt = new DateTimeOffset(2026, 11, 30, 7, 0, 9, TimeSpan.Zero),
+            LastStatus = ReportRunStatus.Partial,
+            LastError = "Couldn't send to “Hook”: it isn't an email channel any more.",
+            Enabled = false,
+        });
+        db.Reports.Add(new Report
+        {
+            Title = "Hourly errors",
+            Kind = ReportKind.Query,
+            Query = "select count(*) group by @Service",
+            Signals = [reportSignal],
+            Format = ReportFormat.Csv,
+            IntervalMinutes = 60,
+            TimeRange = "1h",
+            Recipients = "ops@example.com",
+            Enabled = false,
+            CreatedAt = new DateTimeOffset(2026, 12, 1, 9, 0, 0, TimeSpan.Zero),
+            UpdatedAt = new DateTimeOffset(2026, 12, 1, 9, 0, 0, TimeSpan.Zero),
         });
         db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
         db.UsedSamlMessages.Add(new UsedSamlMessage { Id = new string('a', UsedSamlMessage.IdLength), ExpiresAt = new DateTimeOffset(2026, 12, 1, 12, 5, 0, TimeSpan.Zero) });

@@ -303,7 +303,7 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
     }
 
     /// <summary>
-    /// The signals, alert rules and dashboard panels whose queries name <paramref name="name"/> (ignoring case), each
+    /// The signals, alert rules, dashboard panels and query reports whose queries name <paramref name="name"/> (ignoring case), each
     /// with how to parse its query with a given set of fields.
     /// </summary>
     private async Task<List<(string What, Action<TellTail.Query.ComputedFields> Parse)>> UsesAsync(string name, CancellationToken cancellationToken)
@@ -346,6 +346,15 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
                     uses.Add(($"dashboard “{dashboard.Title}” variable {variable.Name}", computed => DashboardService.ParseQuery(query, computed, earlier, before, lookups)));
                 }
             }
+        }
+
+        // Query reports' queries are checked as they run: with the columns of the lookup tables they name.
+        var reports = (await db.Reports.AsNoTracking().Where(r => r.Query != null).Select(r => new { r.Title, r.Query }).ToListAsync(cancellationToken))
+            .Where(r => Names(r.Query!)).OrderBy(r => r.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+        var reportLookups = await db.LoadLookupColumnsAsync(reports.Select(r => r.Query), cancellationToken);
+        foreach (var report in reports)
+        {
+            uses.Add(($"report “{report.Title}”", computed => ReportService.ParseQuery(report.Query!, computed, reportLookups)));
         }
 
         return uses;

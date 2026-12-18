@@ -318,6 +318,21 @@ See [HTTP checks](/features/http-checks). Header values are never returned: chec
 | `DELETE` | `/api/http-checks/{id}` | Editor | Delete (its events stay) |
 | `POST` | `/api/http-checks/{id}/run` | Editor | Run the saved check now on this node and store its event → `{ at, success, outcome, statusCode, durationMs, error, certificateExpiresInDays }` |
 
+## Scheduled reports
+
+See [Scheduled reports](/features/reports). A report's queries read as its owner, the Editor who last saved it.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/reports` | Viewer | `[{ id, title, kind, dashboardId, dashboardTitle, variables, query, signals, format, cron, intervalMinutes, timeZone, timeRange, schedule, recipients, channels: [ids], enabled, ownerName, createdAt, updatedAt, version, lastRunAt, lastStatus, lastError, nextRunAt, running }]` by title; `lastStatus` is `sent`, `partial`, `failed` or `skipped` (null before the first run); `recipients` and `lastError` are null for Viewers |
+| `GET` | `/api/reports/config` | Viewer | `{ emailConfigured, schedulerEnabled, maxReports, maxRows, maxAttachmentBytes, missedRunWindowMinutes, minIntervalMinutes, periods }` |
+| `GET` | `/api/reports/{id}` | Viewer | One report |
+| `POST` | `/api/reports` | Editor | `{ title, kind: "dashboard" \| "query", dashboardId?, variables?: { name: [values] }, query?, signals?: [ids], format: "pdf" \| "png" \| "csv", cron? \| intervalMinutes?, timeZone?, timeRange, recipients?, channels?: [ids], enabled? }` → `201`, owned by the caller. A dashboard is sent as `pdf` or `png`, a query as `csv`; exactly one of `cron` (five fields) and `intervalMinutes` (5 to 44640), runs at least 5 minutes apart; `timeZone` an IANA name (default `UTC`); `timeRange` a duration (`24h`, `7d`) or `today`, `previous-day`, `this-week`, `previous-week`, `this-month`, `previous-month`; at least one address or email channel; email must be set up (`Alerts:Email:*`). At most `Reports:MaxReports` reports (`409`) |
+| `PUT` | `/api/reports/{id}` | Editor | Same body, plus `version` (the one the edit started from: `409` if it was saved since); the caller becomes its owner. A changed schedule (or enabling it again) starts from the next slot |
+| `DELETE` | `/api/reports/{id}` | Editor | Delete |
+| `POST` | `/api/reports/{id}/send` | Editor | Make and send the saved report now (enabled or not) on this node, as its owner, over its range ending now → `{ status, error, at }` (also saved as its latest run); its schedule is unaffected |
+| `POST` | `/api/reports/preview` | Editor | A report as in `POST /api/reports` (recipients not needed), made now as the caller and neither saved nor sent → `{ fileName, contentType, content (base64), notes, from, to }`; `400` with why it can't be made as its `title` (a PNG too large to draw); `503` if it took longer than `Reports:RunTimeout` |
+
 ## Assistant
 
 See [Assistant](/features/assistant). Off until an Admin sets an endpoint and turns it on; while off, the `POST` endpoints are `404` with `code: "assistant_off"`. Each user gets `Assistant:RequestsPerHour` requests to `query`, `explain-query` and `explain` together (`429`, `code: "assistant_rate_limited"`, `retryAfter` in seconds). The endpoint failing is a `502` and not answering in `Assistant:Timeout` (one deadline for every call a request makes) a `504`, with the reason in `title`.

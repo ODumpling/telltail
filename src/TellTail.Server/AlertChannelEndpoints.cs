@@ -80,6 +80,11 @@ public static class AlertChannelEndpoints
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var channel = await channels.GetAsync(id, cancellationToken);
+        if (channel is not null && await ReportService.TitlesAsync(db, r => r.Channels.Any(c => c.Id == id), cancellationToken) is { Count: > 0 } reports)
+        {
+            return ReportService.InUse("channel", reports);
+        }
+
         if (channel is null || await channels.DeleteAsync(id, cancellationToken) is not { } result)
         {
             return TypedResults.NotFound();

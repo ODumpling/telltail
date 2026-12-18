@@ -369,6 +369,22 @@ See [HTTP checks](/features/http-checks).
 | `HttpChecks:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |
 | `HttpChecks:DeniedNetworks` | — | List of CIDRs always blocked, unless also allowed |
 
+## Scheduled reports
+
+See [Scheduled reports](/features/reports). Reports are emailed through the alert email settings (`Alerts:Email:*`); their links use `Alerts:PublicUrl`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Reports:Enabled` | `true` | Run reports on their schedules (on the leader). `false`: reports are kept and can be sent by hand |
+| `Reports:TickInterval` | `00:00:15` | How often the leader looks for reports that are due (so a run starts up to this late) |
+| `Reports:MaxConcurrency` | `2` | Most reports running at once; one more waits for the next tick |
+| `Reports:RunTimeout` | `00:05:00` | Longest one run may take (queries, drawing and sending); it fails past this |
+| `Reports:MissedRunWindow` | `12:00:00` | A run missed while no node ran reports (the server was down) still goes if it is at most this late; an older one is skipped. Only the latest missed run ever goes |
+| `Reports:MaxAttachmentBytes` | `10485760` | Largest attachment (at least 65536): a PDF or PNG past it fails, a CSV is cut to the rows that fit |
+| `Reports:MaxRows` | `10000` | Most rows a CSV holds (also at most `Query:MaxRows`) |
+| `Reports:MaxReports` | `200` | Most reports a server has |
+| `Reports:PanelConcurrency` | `4` | Panel queries of one dashboard report running at once |
+
 ## Assistant
 
 See [Assistant](/features/assistant). The endpoint itself is set in **Settings › Assistant**; these limit what it may cost and reach. The server makes the requests, so they follow the same address rules as alert webhooks, checked on every connection.

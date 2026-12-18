@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Design;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using TellTail.Data.Audit;
 using TellTail.Data.Errors;
+using TellTail.Data.Reports;
 using TellTail.Data.Users;
 
 namespace TellTail.Data;
@@ -32,6 +33,11 @@ public sealed class SqliteMetadataDbContext(DbContextOptions<SqliteMetadataDbCon
         var errorGroup = modelBuilder.Entity<ErrorGroup>();
         errorGroup.Property(g => g.CreatedAt).HasConversion(new DateTimeOffsetToBinaryConverter());
         errorGroup.Property(g => g.StatusChangedAt).HasConversion(new DateTimeOffsetToBinaryConverter());
+
+        // The report scheduler claims a slot by comparing it with the last one, and finds runs left behind by their start.
+        var report = modelBuilder.Entity<Report>();
+        report.Property(r => r.LastSlot).HasConversion(new DateTimeOffsetToBinaryConverter());
+        report.Property(r => r.RunningSince).HasConversion(new DateTimeOffsetToBinaryConverter());
     }
 }
 

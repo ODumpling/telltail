@@ -30,6 +30,7 @@ public static class CliApp
         root.Subcommands.Add(ResourceCommands.Signals(host, global));
         root.Subcommands.Add(ResourceCommands.Dashboards(host, global));
         root.Subcommands.Add(ResourceCommands.Alerts(host, global));
+        root.Subcommands.Add(ResourceCommands.Reports(host, global));
         root.Subcommands.Add(ResourceCommands.ApiKeys(host, global));
         root.Subcommands.Add(TemplateCommands.Create(host, global));
         root.Subcommands.Add(AdminCommands.Admin(host, global));

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <PackageReference Include="Cronos" Version="0.13.0" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <!-- Linux without fontconfig or other system libraries (the Docker image, service packages); text uses the bundled fonts. -->
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.159.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TellTail.Core\TellTail.Core.csproj" />
+    <ProjectReference Include="..\TellTail.Data\TellTail.Data.csproj" />
+    <ProjectReference Include="..\TellTail.Query\TellTail.Query.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Inter (SIL Open Font License 1.1, Fonts/OFL.txt): drawn the same on every platform, with no system fonts needed. -->
+    <EmbeddedResource Include="Fonts\*.ttf" LogicalName="TellTail.Reports.Fonts.%(Filename)%(Extension)" />
+    <None Include="Fonts\OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="licenses\Inter-OFL.txt" />
+  </ItemGroup>
+
+</Project>

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import { setEditorText } from '@/test/editor'
 import type { AggregateResult, Dashboard, DashboardPanel, Role, Signal } from '@/lib/api'
+import { parseVarsParam } from '@/lib/dashboard-variables'
 import { maxSelectedSignals } from '@/lib/signals'
 
 // uPlot draws on a canvas jsdom doesn't have; count the charts instead.
@@ -152,6 +153,29 @@ describe('Dashboard', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toMatchObject({ filter: 'select count(*) group by @Service', range: '24h' })
+  })
+
+  it('lets Editors schedule the dashboard as a report, with the variables and range it is viewed with', async () => {
+    const actor = userEvent.setup()
+    stubApi('Editor', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })
+
+    const { router } = renderApp(`/dashboards/7?range=7d&signals=1&vars=${encodeURIComponent(JSON.stringify({ env: ['prod'] }))}`)
+
+    await actor.click(await screen.findByRole('link', { name: 'Schedule report' }))
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/reports'))
+    expect(router.state.location.search).toMatchObject({ new: 'dashboard', dashboardId: 7, range: '7d' })
+    expect(parseVarsParam(router.state.location.search.vars)).toEqual({ env: ['prod'] })
+    expect(router.state.location.search).not.toHaveProperty('signals')
+  })
+
+  it('doesn’t offer Viewers to schedule a report', async () => {
+    stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })
+
+    renderApp('/dashboards/7')
+
+    expect(await screen.findByRole('heading', { name: 'Service health' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Schedule report' })).not.toBeInTheDocument()
   })
 
   it('opens a metric panel in Metrics, without the signals, which don’t apply to it', async () => {

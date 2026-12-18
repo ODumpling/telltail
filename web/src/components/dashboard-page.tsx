@@ -13,7 +13,7 @@ import {
 } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Mail, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
 import { drillFor, pickPoint, useOpenDrill, type Drill, type DrillLink } from '@/components/drilldown'
 import { FilterBar, VariableControls, VariablesEditor } from '@/components/dashboard-variables'
@@ -216,6 +216,25 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
             <RefreshCw aria-hidden />
             Refresh
           </Button>
+          {canEdit && (
+            <Button variant="outline" size="sm" asChild>
+              {/* The variables as chosen here; signals and ad-hoc filters aren't part of a report. */}
+              <Link
+                to="/reports"
+                search={{
+                  new: 'dashboard',
+                  dashboardId: dashboard.id,
+                  vars: search.vars,
+                  query: undefined,
+                  signals: undefined,
+                  range: search.range === 'all' ? undefined : search.range,
+                }}
+              >
+                <Mail aria-hidden />
+                Schedule report
+              </Link>
+            </Button>
+          )}
           {canEdit && (
             <Button size="sm" onClick={onEdit}>
               <Pencil aria-hidden />

@@ -26,6 +26,7 @@ using TellTail.Data.Pipelines;
 using TellTail.Data.Plugins;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Redaction;
+using TellTail.Data.Reports;
 using TellTail.Data.Retention;
 using TellTail.Data.Signals;
 using TellTail.Data.Users;
@@ -73,6 +74,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
     public DbSet<Dashboard> Dashboards => Set<Dashboard>();
+
+    public DbSet<Report> Reports => Set<Report>();
 
     public DbSet<Signal> Signals => Set<Signal>();
 
@@ -309,6 +312,42 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             variable.ToJson();
             variable.Property(v => v.Kind).HasConversion<string>();
         });
+
+        var report = modelBuilder.Entity<Report>();
+        report.Property(r => r.Title).HasMaxLength(Report.MaxTitleLength);
+        report.Property(r => r.Kind).HasConversion<string>().HasMaxLength(16);
+        report.Property(r => r.Format).HasConversion<string>().HasMaxLength(16);
+        report.Property(r => r.Query).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
+        report.Property(r => r.Cron).HasMaxLength(Report.MaxCronLength);
+        report.Property(r => r.TimeZone).HasMaxLength(Report.MaxTimeZoneLength);
+        report.Property(r => r.TimeRange).HasMaxLength(Report.MaxTimeRangeLength);
+        report.Property(r => r.Recipients).HasMaxLength(Report.MaxRecipientsLength);
+        report.Property(r => r.OwnerId).HasMaxLength(450);
+        report.Property(r => r.OwnerName).HasMaxLength(Report.MaxOwnerNameLength);
+        report.Property(r => r.Version).IsConcurrencyToken();
+        report.Property(r => r.LastStatus).HasConversion<string>().HasMaxLength(16);
+        report.Property(r => r.LastError).HasMaxLength(Report.MaxErrorLength);
+        report.Property(r => r.Variables).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<Dictionary<string, List<string>>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<Dictionary<string, List<string>>>(
+                (a, b) => a!.Count == b!.Count && a.All(kv => b.ContainsKey(kv.Key) && b[kv.Key].SequenceEqual(kv.Value)),
+                v => v.Aggregate(0, (hash, kv) => HashCode.Combine(hash, kv.Key, kv.Value.Count)),
+                v => v.ToDictionary(kv => kv.Key, kv => new List<string>(kv.Value))));
+
+        // A dashboard, channel or signal a report uses can't be deleted (the report would stop, or silently broaden);
+        // deleting a report drops its links.
+        report.HasOne(r => r.Dashboard).WithMany().HasForeignKey(r => r.DashboardId).OnDelete(DeleteBehavior.Restrict);
+        report.HasMany(r => r.Channels).WithMany().UsingEntity(
+            "ReportChannels",
+            l => l.HasOne(typeof(NotificationChannel)).WithMany().HasForeignKey("ChannelId").OnDelete(DeleteBehavior.Restrict),
+            r => r.HasOne(typeof(Report)).WithMany().HasForeignKey("ReportId").OnDelete(DeleteBehavior.Cascade),
+            j => j.HasKey("ReportId", "ChannelId"));
+        report.HasMany(r => r.Signals).WithMany().UsingEntity(
+            "ReportSignals",
+            l => l.HasOne(typeof(Signal)).WithMany().HasForeignKey("SignalId").OnDelete(DeleteBehavior.Restrict),
+            r => r.HasOne(typeof(Report)).WithMany().HasForeignKey("ReportId").OnDelete(DeleteBehavior.Cascade),
+            j => j.HasKey("ReportId", "SignalId"));
 
         var signal = modelBuilder.Entity<Signal>();
         signal.Property(s => s.Title).HasMaxLength(Signal.MaxTitleLength);
