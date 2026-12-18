@@ -26,9 +26,35 @@ namespace TellTail.Data.Migrations.Postgres
                 maxLength: 32,
                 nullable: true);
 
+            migrationBuilder.AddColumn<DateTimeOffset>(
+                name: "RunScopeSince",
+                table: "AlertRules",
+                type: "timestamp with time zone",
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "ChangedByUserId",
+                table: "AlertRuleChannels",
+                type: "character varying(450)",
+                maxLength: 450,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "ChangedUnderPolicies",
+                table: "AlertRuleChannels",
+                type: "text",
+                nullable: true);
+
             migrationBuilder.AddColumn<string>(
                 name: "ScopeKey",
                 table: "AlertHistory",
+                type: "character varying(32)",
+                maxLength: 32,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "ScopeKey",
+                table: "AlertGroups",
                 type: "character varying(32)",
                 maxLength: 32,
                 nullable: true);
@@ -77,8 +103,24 @@ namespace TellTail.Data.Migrations.Postgres
                 table: "AlertRules");
 
             migrationBuilder.DropColumn(
+                name: "RunScopeSince",
+                table: "AlertRules");
+
+            migrationBuilder.DropColumn(
+                name: "ChangedByUserId",
+                table: "AlertRuleChannels");
+
+            migrationBuilder.DropColumn(
+                name: "ChangedUnderPolicies",
+                table: "AlertRuleChannels");
+
+            migrationBuilder.DropColumn(
                 name: "ScopeKey",
                 table: "AlertHistory");
+
+            migrationBuilder.DropColumn(
+                name: "ScopeKey",
+                table: "AlertGroups");
         }
     }
 }

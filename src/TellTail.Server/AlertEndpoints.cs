@@ -49,33 +49,20 @@ public static class AlertEndpoints
         AlertRuleService rules, AlertAccess access, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db,
         CancellationToken cancellationToken)
     {
-        var editor = await IsEditor(authorization, user);
-        var counts = await rules.GroupCountsAsync(cancellationToken: cancellationToken);
-        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
-        var baselines = await rules.BaselinesAsync(cancellationToken: cancellationToken);
         var visible = await access.VisibleAsync(await rules.ListAsync(cancellationToken), cancellationToken);
-        var runners = editor ? await RunnerNamesAsync(db, visible, cancellationToken) : new Dictionary<string, string>();
-        return TypedResults.Ok(visible.Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback, runners)));
+        return TypedResults.Ok(await ToDtosAsync(visible, await IsEditor(authorization, user), rules, db, cancellationToken));
     }
 
     private static async Task<IResult> Get(
         int id, AlertRuleService rules, AlertAccess access, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db,
         CancellationToken cancellationToken)
     {
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule || !await access.CanSeeAsync(rule, cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view)
         {
             return TypedResults.NotFound();
         }
 
-        var editor = await IsEditor(authorization, user);
-        return TypedResults.Ok(ToDto(
-            rule,
-            editor,
-            await rules.GroupCountsAsync(id, cancellationToken),
-            await db.LoadComputedFieldsAsync(cancellationToken),
-            await rules.BaselinesAsync(id, cancellationToken),
-            rules.AnomalyLookback,
-            editor ? await RunnerNamesAsync(db, [rule], cancellationToken) : new Dictionary<string, string>()));
+        return TypedResults.Ok(await ToDtoAsync(view, await IsEditor(authorization, user), rules, db, cancellationToken));
     }
 
     /// <summary>Newest first: <c>limit</c> entries (default 50, at most 200); <c>group</c>: only those about that group.</summary>
@@ -83,27 +70,25 @@ public static class AlertEndpoints
         int id, AlertRuleService rules, AlertAccess access, int? limit, string? group, IAuthorizationService authorization, ClaimsPrincipal user,
         CancellationToken cancellationToken)
     {
-        if (!await access.CanSeeAsync(await rules.GetAsync(id, cancellationToken), cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view)
         {
             return TypedResults.NotFound();
         }
 
         var editor = await IsEditor(authorization, user);
-        // A restricted caller: only entries read through the scope the rule reads through now (AlertScopes).
-        var restricted = (await access.CallerAsync(cancellationToken)).IsRestricted;
-        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, string.IsNullOrEmpty(group) ? null : group, restricted, cancellationToken))
+        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, string.IsNullOrEmpty(group) ? null : group, view.ScopeKey, cancellationToken))
             .Select(e => ToDto(e, editor)));
     }
 
     /// <summary>A grouped rule's groups with their state, firing first (none for an ungrouped rule).</summary>
     private static async Task<IResult> Groups(int id, AlertRuleService rules, AlertAccess access, CancellationToken cancellationToken)
     {
-        if (!await access.CanSeeAsync(await rules.GetAsync(id, cancellationToken), cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view)
         {
             return TypedResults.NotFound();
         }
 
-        return TypedResults.Ok((await rules.GroupsAsync(id, cancellationToken)).Select(ToDto));
+        return TypedResults.Ok((await rules.GroupsAsync(id, view.ScopeKey, cancellationToken)).Select(g => ToDto(g, view)));
     }
 
     /// <summary>
@@ -114,7 +99,7 @@ public static class AlertEndpoints
         int id, string? group, int? days, AlertRuleService rules, AlertAccess access, AlertReads reads, AnomalyBaselines baselines, MetadataDbContext db,
         TimeProvider time, CancellationToken cancellationToken)
     {
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule || !await access.CanSeeAsync(rule, cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { Rule: var rule } view)
         {
             return TypedResults.NotFound();
         }
@@ -139,8 +124,10 @@ public static class AlertEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["query"] = [ex.Message] });
         }
 
-        // Read as the rule reads (its user's scope), as the baselines were learned.
-        var scope = await reads.ScopeAsync(rule, cancellationToken);
+        // Read as the rule reads now (its user's scope: for a restricted caller, the one they were let see it by), with the
+        // baselines learned through that scope.
+        var scope = view.Scope ?? await reads.ScopeAsync(rule, cancellationToken);
+        rule.RunScopeKey = AlertScopes.KeyOf(scope);
         return TypedResults.Ok(await baselines.ChartAsync(
             db, rule, query, scope, computed, string.IsNullOrEmpty(group) ? null : group, days ?? AnomalyCharts.DefaultDays, time.GetUtcNow(), cancellationToken));
     }
@@ -232,17 +219,16 @@ public static class AlertEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule
-            || !await access.CanSeeAsync(rule, cancellationToken)
-            || await rules.SetGroupMutedAsync(id, groupId, request.Muted, cancellationToken) is not { } group)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
+            || await rules.SetGroupMutedAsync(id, groupId, request.Muted, view.ScopeKey, cancellationToken) is not { } group)
         {
             return TypedResults.NotFound();
         }
 
         await audit.RecordAsync(
-            request.Muted ? AuditActions.AlertGroupMute : AuditActions.AlertGroupUnmute, Target(rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
+            request.Muted ? AuditActions.AlertGroupMute : AuditActions.AlertGroupUnmute, Target(view.Rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(group));
+        return TypedResults.Ok(ToDto(group, view));
     }
 
     /// <summary>
@@ -254,14 +240,13 @@ public static class AlertEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule
-            || !await access.CanSeeAsync(rule, cancellationToken)
-            || await rules.DeleteGroupAsync(id, groupId, cancellationToken) is not { } group)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view
+            || await rules.DeleteGroupAsync(id, groupId, view.ScopeKey, cancellationToken) is not { } group)
         {
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.AlertGroupDelete, Target(rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.AlertGroupDelete, Target(view.Rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
@@ -283,7 +268,7 @@ public static class AlertEndpoints
         var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}{anomaly}";
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), created, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback, await RunnerNamesAsync(db, [rule], cancellationToken)));
+        return TypedResults.Created($"/api/alerts/{rule.Id}", await SavedAsync(rule.Id, rules, access, db, cancellationToken));
     }
 
     private static async Task<IResult> Update(
@@ -293,7 +278,7 @@ public static class AlertEndpoints
         var runAs = await access.RunAsAsync(cancellationToken);
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (!await access.CanSeeAsync(await rules.GetAsync(id, cancellationToken), cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null)
         {
             return TypedResults.NotFound();
         }
@@ -311,15 +296,22 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback, await RunnerNamesAsync(db, [rule], cancellationToken)));
+        return TypedResults.Ok(await SavedAsync(id, rules, access, db, cancellationToken));
     }
+
+    // The rule just saved, as its Editor sees it (read afresh: not the tracked one, whose state would be cut to it). Null
+    // when it went meanwhile, or the caller may no longer see it.
+    private static async Task<AlertRuleDto?> SavedAsync(int id, AlertRuleService rules, AlertAccess access, MetadataDbContext db, CancellationToken cancellationToken) =>
+        await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is { } view
+            ? await ToDtoAsync(view, editor: true, rules, db, cancellationToken)
+            : null;
 
     private static async Task<IResult> Mute(
         int id, MuteRequest request, AlertRuleService rules, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (!await access.CanSeeAsync(await rules.GetAsync(id, cancellationToken), cancellationToken)
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is null
             || await rules.SetMutedAsync(id, request.Muted, cancellationToken) is not { } rule)
         {
             return TypedResults.NotFound();
@@ -327,7 +319,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken), await rules.BaselinesAsync(rule.Id, cancellationToken), rules.AnomalyLookback, await RunnerNamesAsync(db, [rule], cancellationToken)));
+        return TypedResults.Ok(await SavedAsync(id, rules, access, db, cancellationToken));
     }
 
     private static async Task<IResult> Delete(
@@ -335,13 +327,12 @@ public static class AlertEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var rule = await rules.GetAsync(id, cancellationToken);
-        if (rule is null || !await access.CanSeeAsync(rule, cancellationToken) || !await rules.DeleteAsync(id, cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { } view || !await rules.DeleteAsync(id, cancellationToken))
         {
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.AlertDelete, Target(rule), cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.AlertDelete, Target(view.Rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
@@ -396,7 +387,7 @@ public static class AlertEndpoints
     private static async Task<IResult> Test(
         int id, AlertRuleService rules, AlertAccess access, AlertRunner runner, IAuditLog audit, CancellationToken cancellationToken)
     {
-        if (await rules.GetAsync(id, cancellationToken) is not { } rule || !await access.CanSeeAsync(rule, cancellationToken))
+        if (await access.ViewAsync(await rules.GetAsync(id, cancellationToken), cancellationToken) is not { Rule: var rule })
         {
             return TypedResults.NotFound();
         }
@@ -440,6 +431,25 @@ public static class AlertEndpoints
 
     private static async Task<bool> IsEditor(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
+
+    private static async Task<AlertRuleDto> ToDtoAsync(AlertView view, bool editor, AlertRuleService rules, MetadataDbContext db, CancellationToken cancellationToken) =>
+        (await ToDtosAsync([view], editor, rules, db, cancellationToken))[0];
+
+    private static async Task<IReadOnlyList<AlertRuleDto>> ToDtosAsync(
+        IReadOnlyList<AlertView> views, bool editor, AlertRuleService rules, MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        if (views.Count == 0)
+        {
+            return [];
+        }
+
+        var shown = views.Select(v => v.Rule).ToList();
+        var counts = await rules.GroupCountsAsync(shown, ownScope: views[0].Scope is not null, cancellationToken);
+        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
+        var baselines = await rules.BaselinesAsync(shown.Count == 1 ? shown[0].Id : null, cancellationToken);
+        var runners = editor ? await RunnerNamesAsync(db, shown, cancellationToken) : new Dictionary<string, string>();
+        return [.. shown.Select(r => ToDto(r, editor, counts, computed, baselines, rules.AnomalyLookback, runners))];
+    }
 
     private static AlertRuleDto ToDto(
         AlertRule rule,
@@ -538,17 +548,26 @@ public static class AlertEndpoints
     /// <summary>What Viewers see when some of a rule's channels failed.</summary>
     internal const string SomeDeliveriesFailed = "Delivery failed for some channels.";
 
-    private static AlertGroupDto ToDto(AlertGroupState group) => new(
-        group.Id,
-        group.Name,
-        JsonElement.Parse(group.Values),
-        group.Status == AlertStatus.Firing ? "firing" : "ok",
-        group.LastValue,
-        group.LastSeenAt,
-        group.FiringSince,
-        group.LastNotifiedAt,
-        group.Muted,
-        group.LastExpected);
+    // A group (not tracked) as the rule's caller sees it: one restricted, nothing from before the rule read through its scope.
+    private static AlertGroupDto ToDto(AlertGroupState group, AlertView view)
+    {
+        if (view.Scope is not null)
+        {
+            AlertScopes.ShowOnly(group, view.Rule.RunScopeSince);
+        }
+
+        return new(
+            group.Id,
+            group.Name,
+            JsonElement.Parse(group.Values),
+            group.Status == AlertStatus.Firing ? "firing" : "ok",
+            group.LastValue,
+            group.LastSeenAt,
+            group.FiringSince,
+            group.LastNotifiedAt,
+            group.Muted,
+            group.LastExpected);
+    }
 
     private static AlertHistoryDto ToDto(AlertHistoryEntry entry, bool editor) => new(
         entry.Id,

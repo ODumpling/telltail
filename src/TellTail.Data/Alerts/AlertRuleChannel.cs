@@ -32,4 +32,14 @@ public sealed class AlertRuleChannel : IChannelDelivery
     /// </summary>
     [ConcurrencyCheck]
     public int Revision { get; set; }
+
+    /// <summary>
+    /// The user an access policy restricted who last pointed the channel somewhere else while the rule notified it (#181);
+    /// null when nobody has since the rule was saved (saving it accepts its channels as they are), or someone unrestricted
+    /// did. The rule sends there only while it reads no more than that user may (<c>AlertReads.WithheldAsync</c>).
+    /// </summary>
+    public string? ChangedByUserId { get; set; }
+
+    /// <summary>The access policies <see cref="ChangedByUserId"/> was under then (ids); null when that is.</summary>
+    public List<int>? ChangedUnderPolicies { get; set; }
 }

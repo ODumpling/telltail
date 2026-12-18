@@ -319,6 +319,7 @@ public static class UserEndpoints
         SignInManager<TellTailUser> signIn,
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
+        AlertAccess alerts,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
@@ -345,13 +346,15 @@ public static class UserEndpoints
             return Conflict("At least one enabled Admin must remain.");
         }
 
+        var stopped = await alerts.UserDeletingAsync(id, cancellationToken);
         var deleted = await users.DeleteAsync(user);
         if (!deleted.Succeeded)
         {
             return ValidationProblem(deleted);
         }
 
-        await audit.RecordAsync(AuditActions.UserDelete, Target(user), role is null ? null : $"Role: {role}", cancellationToken: cancellationToken);
+        var details = new[] { role is null ? null : $"Role: {role}", stopped.Count == 0 ? null : $"Alert rules stopped: {string.Join(", ", stopped)}" }.OfType<string>().ToList();
+        await audit.RecordAsync(AuditActions.UserDelete, Target(user), details.Count == 0 ? null : string.Join("; ", details), cancellationToken: cancellationToken);
         await held.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }

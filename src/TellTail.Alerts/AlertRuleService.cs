@@ -107,29 +107,39 @@ public sealed class AlertRuleService(
 
     /// <summary>
     /// Newest first; only the entries about group <paramref name="groupId"/>, if given, and with
-    /// <paramref name="currentScope"/> only those read through the scope the rule reads through now
-    /// (<see cref="AlertRule.RunScopeKey"/>: what a user an access policy restricts is shown).
+    /// <paramref name="scopeKey"/> only those read through that scope (what a user an access policy restricts is shown of
+    /// a rule: the scope it reads through now).
     /// </summary>
     public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(
-        int id, int limit, string? groupId = null, bool currentScope = false, CancellationToken cancellationToken = default) =>
+        int id, int limit, string? groupId = null, string? scopeKey = null, CancellationToken cancellationToken = default) =>
         await db.AlertHistory.AsNoTracking()
             .Where(h => h.RuleId == id && (groupId == null || h.GroupId == groupId))
-            .Where(h => !currentScope || h.ScopeKey == db.AlertRules.Where(r => r.Id == id).Select(r => r.RunScopeKey).FirstOrDefault())
+            .Where(h => scopeKey == null || h.ScopeKey == scopeKey)
             .OrderByDescending(h => h.Id)
             .Take(Math.Clamp(limit, 1, AlertRunner.MaxHistory)).ToListAsync(cancellationToken);
 
-    /// <summary>A grouped rule's groups: firing first, then by name.</summary>
-    public async Task<IReadOnlyList<AlertGroupState>> GroupsAsync(int id, CancellationToken cancellationToken = default) =>
-        [.. (await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == id).ToListAsync(cancellationToken))
+    /// <summary>A grouped rule's groups (with <paramref name="scopeKey"/> only those read through that scope): firing first, then by name.</summary>
+    public async Task<IReadOnlyList<AlertGroupState>> GroupsAsync(int id, string? scopeKey = null, CancellationToken cancellationToken = default) =>
+        [.. (await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == id && (scopeKey == null || g.ScopeKey == scopeKey)).ToListAsync(cancellationToken))
             .OrderBy(g => g.Status == AlertStatus.Firing ? 0 : 1).ThenBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal)];
 
-    /// <summary>How many groups each rule has, and how many of them are firing (rules without groups are left out).</summary>
-    public async Task<IReadOnlyDictionary<int, (int Count, int Firing)>> GroupCountsAsync(int? id = null, CancellationToken cancellationToken = default) =>
-        (await db.AlertGroups.AsNoTracking().Where(g => id == null || g.RuleId == id)
+    /// <summary>
+    /// How many groups each of <paramref name="rules"/> has, and how many of them are firing (rules without groups are left
+    /// out); with <paramref name="ownScope"/> only those read through the scope of its <see cref="AlertRule.RunScopeKey"/>.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, (int Count, int Firing)>> GroupCountsAsync(
+        IReadOnlyList<AlertRule> rules, bool ownScope = false, CancellationToken cancellationToken = default)
+    {
+        var id = rules.Count == 1 ? rules[0].Id : (int?)null;
+        var scopes = rules.ToDictionary(r => r.Id, r => r.RunScopeKey);
+        return (await db.AlertGroups.AsNoTracking().Where(g => id == null || g.RuleId == id)
+                .GroupBy(g => new { g.RuleId, g.ScopeKey })
+                .Select(g => new { g.Key.RuleId, g.Key.ScopeKey, Count = g.Count(), Firing = g.Count(x => x.Status == AlertStatus.Firing) })
+                .ToListAsync(cancellationToken))
+            .Where(g => scopes.TryGetValue(g.RuleId, out var scope) && (!ownScope || g.ScopeKey == scope))
             .GroupBy(g => g.RuleId)
-            .Select(g => new { RuleId = g.Key, Count = g.Count(), Firing = g.Count(x => x.Status == AlertStatus.Firing) })
-            .ToListAsync(cancellationToken))
-        .ToDictionary(g => g.RuleId, g => (g.Count, g.Firing));
+            .ToDictionary(g => g.Key, g => (g.Sum(x => x.Count), g.Sum(x => x.Firing)));
+    }
 
     /// <summary>
     /// Each anomaly rule's stored baselines in brief (no slots), by rule: what they were learned for, when, from when
@@ -143,10 +153,10 @@ public sealed class AlertRuleService(
         .GroupBy(b => b.RuleId)
         .ToDictionary(g => g.Key, g => g.Select(b => (b.Basis, b.ComputedAt, b.HistoryFrom, b.LearnedFrom, b.Shortened)).ToList());
 
-    /// <summary>Mutes or unmutes one group of a rule; null if the rule or group doesn't exist.</summary>
-    public async Task<AlertGroupState?> SetGroupMutedAsync(int id, string groupId, bool muted, CancellationToken cancellationToken = default)
+    /// <summary>Mutes or unmutes one group of a rule; null if the rule or group doesn't exist (with <paramref name="scopeKey"/>: read through that scope).</summary>
+    public async Task<AlertGroupState?> SetGroupMutedAsync(int id, string groupId, bool muted, string? scopeKey = null, CancellationToken cancellationToken = default)
     {
-        var updated = await db.AlertGroups.Where(g => g.RuleId == id && g.Id == groupId)
+        var updated = await db.AlertGroups.Where(g => g.RuleId == id && g.Id == groupId && (scopeKey == null || g.ScopeKey == scopeKey))
             .ExecuteUpdateAsync(set => set.SetProperty(g => g.Muted, muted), cancellationToken);
         return updated == 0 ? null : await db.AlertGroups.AsNoTracking().SingleOrDefaultAsync(g => g.RuleId == id && g.Id == groupId, cancellationToken);
     }
@@ -157,12 +167,12 @@ public sealed class AlertRuleService(
     /// <summary>
     /// Removes one group of a rule (its state, mute and deliveries; no resolve is sent, and the group starts afresh if
     /// the results have it again), records that in the history and summarizes the rule's state from the groups left;
-    /// null if the rule or group doesn't exist (or went meanwhile).
+    /// null if the rule or group doesn't exist (with <paramref name="scopeKey"/>: read through that scope), or went meanwhile.
     /// </summary>
-    public async Task<AlertGroupState?> DeleteGroupAsync(int id, string groupId, CancellationToken cancellationToken = default)
+    public async Task<AlertGroupState?> DeleteGroupAsync(int id, string groupId, string? scopeKey = null, CancellationToken cancellationToken = default)
     {
         var rule = await db.AlertRules.Include(r => r.Groups).AsSingleQuery().SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
-        if (rule?.Groups.FirstOrDefault(g => g.Id == groupId) is not { } group)
+        if (rule?.Groups.FirstOrDefault(g => g.Id == groupId && (scopeKey == null || g.ScopeKey == scopeKey)) is not { } group)
         {
             return null;
         }
@@ -180,7 +190,7 @@ public sealed class AlertRuleService(
             Detail = GroupRemovedDetail,
             GroupId = group.Id,
             GroupName = group.Name,
-            ScopeKey = rule.RunScopeKey,
+            ScopeKey = group.ScopeKey,
         });
         try
         {
@@ -574,15 +584,19 @@ public sealed class AlertRuleService(
             }
         }
 
-        // Run as who saved it (AlertReads); results read through another scope start over (AlertScopes).
-        var scopeKey = runAs is null ? null : AlertScopes.KeyOf(runAs.Scope);
-        if (rule.Id != 0 && rule.RunScopeKey != scopeKey)
+        // Run as who saved it (AlertReads), who accepts its channels as they are (WithheldAsync). Its state stays the one of
+        // the scope it was read through, until an evaluation reads it through this one (AlertScopes); a new one has none yet.
+        rule.RunAsUserId = runAs?.UserId;
+        if (rule.Id == 0)
         {
-            await db.Entry(rule).Collection(r => r.Groups).LoadAsync(cancellationToken);
+            rule.RunScopeKey = runAs is null ? null : AlertScopes.KeyOf(runAs.Scope);
         }
 
-        rule.RunAsUserId = runAs?.UserId;
-        AlertScopes.Pin(rule, scopeKey);
+        foreach (var link in rule.ChannelStates)
+        {
+            (link.ChangedByUserId, link.ChangedUnderPolicies) = (null, null);
+        }
+
         rule.Kind = kind.Value;
         rule.ErrorGroupService = service;
         rule.ErrorGroupEnvironment = environment;

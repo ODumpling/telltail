@@ -114,7 +114,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters; `403` with an access token |
 | `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens; `403` with an access token for enabling a user or raising a role (demoting and disabling work) |
 | `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token; `409` for a user linked to the directory while LDAP is on |
-| `DELETE` | `/api/users/{id}` | Admin | Delete a user |
+| `DELETE` | `/api/users/{id}` | Admin | Delete a user. Alert rules they saved go on, except those of a user an [access policy](/operations/access-policies#alert-rules) applies to, which stop until someone saves them again |
 | `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
 | `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties?, public?, allowedOrigins?, requestsPerMinute?, clientRequestsPerMinute? }` → `201 { apiKey, token }` (the only time the token is returned). `public: true` makes a [public (browser) key](/ingest/browser): ingest only, `allowedOrigins` required, rate limits optional (the `Ingest:Browser:*` defaults when left out) |
 | `DELETE` | `/api/apikeys/{id}` | Admin | Revoke |
@@ -318,7 +318,7 @@ Config as code: signals, dashboards, notification channels and alert rules as po
 
 ## HTTP checks
 
-See [HTTP checks](/features/http-checks). Header values are never returned: checks list `headerNames`. Their results are events too, so a caller whose [access policy](/operations/access-policies) filters rows (or hides an attribute of the results) is refused all of these (`403`).
+See [HTTP checks](/features/http-checks). Header values are never returned: checks list `headerNames`. Their results are events too, so a caller whose [access policy](/operations/access-policies) filters rows (or hides an attribute of the results) is refused all of these (`403`); `properties` leave out those a policy hides, setting one is `400`, and an update keeps them.
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |

@@ -69,8 +69,8 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
     /// <summary>
     /// Starts buffering committed events for <paramref name="owner"/> (a connection) of <paramref name="client"/> (a user
     /// or API key; null when sign-in is off); dispose to stop. Reads return only the events <paramref name="filter"/>
-    /// accepts (all if null). Only events <paramref name="admit"/> accepts (an access policy's filter, #181) are held at all,
-    /// so drops count only those; it runs on the writer's loop, so it must be cheap.
+    /// accepts (all if null). Only events <paramref name="admit"/> accepts (an access policy's filter, #181) reach its buffer,
+    /// so drops count only those; it runs on the subscription's own task, so a slow one ends that tail, never slows ingest.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The owner already has <see cref="MaxPerConnection"/> subscriptions, the client <see cref="LiveTailOptions.MaxSubscriptionsPerClient"/>,
@@ -100,6 +100,7 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
             _subscriptions = [.. _subscriptions, subscription];
         }
 
+        subscription.Start();
         return subscription;
     }
 
@@ -124,11 +125,16 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
 /// A subscriber's bounded buffer of committed events. Offering a commit is O(1) (the batch is queued by reference),
 /// so subscribers add almost nothing to the ingest loop; once more than <c>capacity</c> events are held, the oldest
 /// are dropped (and counted). The filter runs on the reader's side, outside the lock, so it never slows ingest; the
-/// buffer and the drop count are in committed events, before filtering. An access policy's filter (admit) runs on the
-/// writer's side, so a restricted subscriber's buffer and drops hold only what it may read: drops never count others.
+/// buffer and the drop count are in committed events, before filtering. An access policy's filter (admit) runs between
+/// the two, on a task of the subscription's own, so a restricted subscriber's buffer and drops hold only what it may read:
+/// drops never count others. Events it hasn't been run on yet can't be dropped (the count would tell of events the
+/// subscriber may not read), so a subscription more than <see cref="MaxUnadmitted"/> events behind on it ends instead.
 /// </summary>
 public sealed class LiveTailSubscription : IDisposable
 {
+    /// <summary>Events a subscription may have waiting for its access policy's filter before a commit ends it.</summary>
+    public const int MaxUnadmitted = 100_000;
+
     private readonly LiveTailBroadcaster _broadcaster;
     private readonly int _capacity;
     private readonly Func<LogEvent, bool>? _filter;
@@ -143,6 +149,11 @@ public sealed class LiveTailSubscription : IDisposable
     private int _count;
     private long _dropped;
 
+    // Commits waiting for admit (none without one), the events in them, and whether the subscription ended.
+    private readonly Channel<IReadOnlyList<LogEvent>>? _unadmitted;
+    private int _unadmittedCount;
+    private volatile bool _ended;
+
     internal LiveTailSubscription(
         LiveTailBroadcaster broadcaster, string owner, string? client, int capacity, Func<LogEvent, bool>? filter, Func<LogEvent, bool>? admit)
     {
@@ -150,6 +161,7 @@ public sealed class LiveTailSubscription : IDisposable
         _capacity = capacity;
         _filter = filter;
         _admit = admit;
+        _unadmitted = admit is null ? null : Channel.CreateUnbounded<IReadOnlyList<LogEvent>>(new() { SingleReader = true });
         Owner = owner;
         Client = client;
     }
@@ -159,13 +171,74 @@ public sealed class LiveTailSubscription : IDisposable
     /// <summary>The user or API key the subscription counts against, or null.</summary>
     public string? Client { get; }
 
+    /// <summary>Starts running admit on the commits offered (nothing to do without one).</summary>
+    internal void Start()
+    {
+        if (_unadmitted is not null)
+        {
+            _ = Task.Run(AdmitAsync);
+        }
+    }
+
+    /// <summary>Takes a commit, on the writer's loop.</summary>
     internal void Offer(IReadOnlyList<LogEvent> events)
     {
-        if (_admit is not null)
+        if (_unadmitted is null)
         {
-            events = Admitted(events, _admit);
+            Buffer(events);
+            return;
         }
 
+        if (_ended || events.Count == 0)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _unadmittedCount) > MaxUnadmitted)
+        {
+            End(new LiveTailBehindException());
+            return;
+        }
+
+        Interlocked.Add(ref _unadmittedCount, events.Count);
+        _unadmitted.Writer.TryWrite(events);
+    }
+
+    // Buffers the events admit accepts, commit by commit, until the subscription ends.
+    private async Task AdmitAsync()
+    {
+        try
+        {
+            await foreach (var events in _unadmitted!.Reader.ReadAllAsync())
+            {
+                // The commit in hand doesn't count as waiting: one larger than MaxUnadmitted ends no tail that keeps up.
+                Interlocked.Add(ref _unadmittedCount, -events.Count);
+                var admitted = Admitted(events);
+                if (_ended)
+                {
+                    return;
+                }
+
+                Buffer(admitted);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Never an event let through undecided: the tail ends (and its reader reports it).
+            End(ex);
+        }
+    }
+
+    // No more events: the reader gets the error once it has read what is buffered.
+    private void End(Exception? error)
+    {
+        _ended = true;
+        _unadmitted?.Writer.TryComplete();
+        _signal.Writer.TryComplete(error);
+    }
+
+    private void Buffer(IReadOnlyList<LogEvent> events)
+    {
         if (events.Count == 0)
         {
             return;
@@ -201,12 +274,17 @@ public sealed class LiveTailSubscription : IDisposable
     }
 
     // The events admit accepts: the same list when it accepts them all (each tested once).
-    private static IReadOnlyList<LogEvent> Admitted(IReadOnlyList<LogEvent> events, Func<LogEvent, bool> admit)
+    private IReadOnlyList<LogEvent> Admitted(IReadOnlyList<LogEvent> events)
     {
         List<LogEvent>? kept = null;
         for (var i = 0; i < events.Count; i++)
         {
-            if (admit(events[i]))
+            if (_ended)
+            {
+                return [];
+            }
+
+            if (_admit!(events[i]))
             {
                 kept?.Add(events[i]);
             }
@@ -224,6 +302,7 @@ public sealed class LiveTailSubscription : IDisposable
     /// since the last call. Reads at most <paramref name="max"/> buffered events per message, so a message may hold
     /// fewer matches than that.
     /// </summary>
+    /// <exception cref="LiveTailBehindException">The subscription ended: its access policy's filter fell too far behind.</exception>
     public async Task<LiveTailBatch> ReadAsync(int max, CancellationToken cancellationToken)
     {
         while (true)
@@ -296,9 +375,13 @@ public sealed class LiveTailSubscription : IDisposable
     public void Dispose()
     {
         _broadcaster.Remove(this);
-        _signal.Writer.TryComplete();
+        End(null);
     }
 }
+
+/// <summary>A subscription ended because its access policy's filter couldn't keep up with the events committed.</summary>
+public sealed class LiveTailBehindException() : Exception(
+    "Live tail stopped: checking events against your access policy couldn't keep up with how fast they arrive. Start it again, or ask an administrator for a simpler policy filter.");
 
 /// <summary>
 /// SignalR hub at <see cref="Path"/>: <c>Tail(filter, signals)</c> streams <see cref="LiveTailBatch"/>es of newly
@@ -443,6 +526,10 @@ public sealed class TailHub(
         {
             return null;
         }
+        catch (LiveTailBehindException ex)
+        {
+            throw new HubException(ex.Message);
+        }
     }
 
     // The caller's access scope, as stored now (a fresh scope: the hub's lives as long as the stream), with the user's role
@@ -478,9 +565,9 @@ public sealed class TailHub(
         }
     }
 
-    // Compiled once per subscription; they then run on every committed event, so they must be cheap.
-    // The caller's filter (with the signals'), and the scope's (admit: what the caller may read, on the writer's side; strict, so
-    // an event a regular expression of the policy can't be decided on isn't let through).
+    // Compiled once per subscription; they then run on every committed event (neither on the writer's loop).
+    // The caller's filter (with the signals'), and the scope's (admit: what the caller may read; strict, so an event a
+    // regular expression of the policy can't be decided on isn't let through).
     private async Task<(Func<LogEvent, bool>? Filter, Func<LogEvent, bool>? Admit)> CompileFilterAsync(
         string? filter, int[] signals, AccessScope access, CancellationToken cancellationToken)
     {

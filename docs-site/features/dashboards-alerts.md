@@ -128,7 +128,7 @@ Dashboards saved before panel types and options existed keep working unchanged: 
 
 An alert rule turns a query into one number, compares it with a threshold (or [what is usual](#anomaly-rules)) on a schedule, and notifies channels when the condition starts and stops holding. A rule of the other kind, [new or regressed error groups](#new-or-regressed-error-groups), notifies them of errors not seen before and of resolved ones that come back.
 
-A rule saved by a user an [access policy](/operations/access-policies#alert-rules) restricts runs as them: it counts only what they could read, and only users restricted by at least the same policies see it.
+A rule reads events as the user who last saved it. One saved by a user an [access policy](/operations/access-policies#alert-rules) restricts counts only what they can read, as their policies are when it runs, and other restricted users see it only if they are under no policy that its user isn't. Saving someone else's rule makes it read as you, which the editor tells you first. It goes on when its user is disabled, or deleted when no policy applied to them; the rules of a deleted user under a policy stop until someone saves them again.
 
 ### Rules
 

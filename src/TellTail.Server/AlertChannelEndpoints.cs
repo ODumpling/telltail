@@ -65,7 +65,7 @@ public static class AlertChannelEndpoints
             return AccessControl.Denied(AlertAccess.ChannelDenied);
         }
 
-        var (before, channel, errors) = await channels.UpdateAsync(id, request, cancellationToken);
+        var (before, channel, errors) = await channels.UpdateAsync(id, request, await access.ChangedByAsync(cancellationToken), cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);

@@ -354,6 +354,10 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
 
+                    b.Property<string>("ScopeKey")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
                     b.Property<string>("Shortened")
                         .IsRequired()
                         .HasColumnType("text");
@@ -532,6 +536,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
 
+                    b.Property<DateTimeOffset?>("RunScopeSince")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -566,6 +573,13 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.Property<int>("RuleId")
                         .HasColumnType("integer");
+
+                    b.Property<string>("ChangedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<string>("ChangedUnderPolicies")
+                        .HasColumnType("text");
 
                     b.Property<bool>("FiringNotified")
                         .HasColumnType("boolean");

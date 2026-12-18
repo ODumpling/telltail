@@ -213,6 +213,8 @@ describe('Settings > Users', () => {
 
     await actor.click(screen.getByRole('button', { name: 'Delete bob' }))
     await waitFor(() => expect(screen.queryByRole('cell', { name: 'bob' })).not.toBeInTheDocument())
+    // Says what becomes of their alert rules.
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('if an access policy applies to them, those stop'))
   })
 
   it('a password reset that finishes after another user’s form opened says so and leaves that form open', async () => {

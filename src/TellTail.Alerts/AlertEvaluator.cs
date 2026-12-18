@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts.Anomaly;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
@@ -59,6 +60,9 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// suppression when the group fires again isn't sent the firing, still showing the last one, and gets reminders and the
 /// resolve of the new firing saying when the one it shows started). A channel that rejects one group's notification
 /// is still tried for the others, and its error stays on the rule even if a later group's notification gets through.
+/// A rule reads as its user (<see cref="AlertReads"/>, #181): at the first evaluation through another access scope than its
+/// state was read through (<see cref="AlertRule.RunScopeKey"/>), what is firing goes on if it is met in what the rule
+/// reads now, else it resolves with <see cref="AlertScopes.ScopeChangedReason"/>, groups no longer in the results too.
 /// A failed evaluation (including a query that runs past <c>Query:AlertTimeout</c>) keeps the status and records an
 /// error once until it succeeds again. Cancelled after a notification got through, it still returns the state (so the
 /// caller saves it and the notification isn't sent again); cancelled before, it throws.
@@ -134,11 +138,13 @@ public sealed partial class AlertEvaluator(
         double? noData;
         double? value = null;
         AlertGroupResult? groups = null;
+        AccessScope? scope = null;
+        IReadOnlySet<int> withheld;
         try
         {
-            // As the rule's user (AlertReads); results read through another scope before start over (AlertScopes).
-            var scope = await reads.ScopeAsync(rule, cancellationToken);
-            AlertScopes.Pin(rule, AlertScopes.KeyOf(scope));
+            // As the rule's user (AlertReads).
+            scope = await reads.ScopeAsync(rule, cancellationToken);
+            withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
             var (events, metrics) = (reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope));
             if (AlertQuery.IsMetric(rule.Query))
             {
@@ -185,19 +191,20 @@ public sealed partial class AlertEvaluator(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            var message = Truncate(ex is TqlException ? $"Invalid query: {ex.Message}" : ex.Message);
-            if (rule.LastError != message)
-            {
-                entries.Add(Entry(rule, null, now, AlertHistoryKind.Error, null, AlertDelivery.None, message));
-            }
-
-            rule.LastError = message;
+            AddError(rule, scope, now, Truncate(ex is TqlException ? $"Invalid query: {ex.Message}" : ex.Message)!, entries);
             return entries;
         }
 
         rule.LastError = null;
+
+        // From here its state is what this scope reads; a firing read through another is resolved or goes on by what this
+        // one reads (AlertScopes).
+        var (scopeKey, scopeSince) = (rule.RunScopeKey, rule.RunScopeSince);
         var evaluation = new Evaluation
         {
+            ScopeChanged = AlertScopes.Enter(rule, AlertScopes.KeyOf(scope), now),
+            PreviousScopeKey = scopeKey,
+            Withheld = withheld,
             Computed = computed,
             Anomaly = rule.Condition == AlertConditionKind.Anomaly
                 ? new AnomalyJudge(rule, baselines, computed, AnomalyBaselines.Lookback(options.Value, limits.Value), now, noData == 0)
@@ -206,6 +213,21 @@ public sealed partial class AlertEvaluator(
         var delivered = groups is null
             ? await EvaluateRuleAsync(rule, value, now, evaluation, entries, cancellationToken)
             : await EvaluateGroupsAsync(rule, groupBy, noData, groups, now, evaluation, entries, cancellationToken);
+        if (evaluation.ScopeChanged)
+        {
+            // What the rule as a whole resolved was fired on through the scope before: told only to who sees that one's.
+            foreach (var entry in entries.Where(e => e.Kind == AlertHistoryKind.Resolved && e.GroupId is null))
+            {
+                entry.ScopeKey = evaluation.PreviousScopeKey;
+            }
+
+            if (evaluation.CutShort)
+            {
+                // Some groups still hold what the scope before read: the next evaluation goes on from there.
+                (rule.RunScopeKey, rule.RunScopeSince) = (scopeKey, scopeSince);
+            }
+        }
+
         if (!delivered)
         {
             // Nothing got out: drop the evaluation rather than record deliveries the stop cut short.
@@ -234,31 +256,22 @@ public sealed partial class AlertEvaluator(
         }
 
         ErrorGroupFind found;
+        AccessScope? scope = null;
+        IReadOnlySet<int> withheld;
         try
         {
-            found = await QueryTimeout.RunAsync(
-                limits.Value.AlertTimeout,
-                async ct =>
-                {
-                    var scope = await reads.ScopeAsync(rule, ct);
-                    AlertScopes.Pin(rule, AlertScopes.KeyOf(scope));
-                    return await errorGroups.FindAsync(rule, scope, now, ct);
-                },
-                cancellationToken);
+            scope = await reads.ScopeAsync(rule, cancellationToken);
+            withheld = await reads.WithheldAsync(rule, scope, cancellationToken);
+            found = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => errorGroups.FindAsync(rule, scope, now, ct), cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            var message = Truncate(ex.Message);
-            if (rule.LastError != message)
-            {
-                entries.Add(Entry(rule, null, now, AlertHistoryKind.Error, null, AlertDelivery.None, message));
-            }
-
-            rule.LastError = message;
+            AddError(rule, scope, now, Truncate(ex.Message)!, entries);
             return entries;
         }
 
         rule.LastError = null;
+        AlertScopes.Enter(rule, AlertScopes.KeyOf(scope), now);
         rule.LastValue = found.Total;
         if (found.Total == 0)
         {
@@ -278,6 +291,7 @@ public sealed partial class AlertEvaluator(
         var notification = new AlertNotification(AlertNotificationKind.Firing, rule, found.Total, now, now)
         {
             Gate = gate.For(rule),
+            Withheld = withheld,
             ErrorGroups = found.Groups,
         };
         var results = await notifications.SendAsync(notification, rule.Channels, cancellationToken);
@@ -317,15 +331,44 @@ public sealed partial class AlertEvaluator(
         return entries;
     }
 
+    // Records why an evaluation failed (once until it succeeds again), as read through scope (null: not known yet); the
+    // rule's state stays the one its last scope read.
+    private static void AddError(AlertRule rule, AccessScope? scope, DateTimeOffset now, string message, List<AlertHistoryEntry> entries)
+    {
+        if (rule.LastError != message)
+        {
+            var entry = Entry(rule, null, now, AlertHistoryKind.Error, null, AlertDelivery.None, message);
+            entry.ScopeKey = scope is null ? entry.ScopeKey : AlertScopes.KeyOf(scope);
+            entries.Add(entry);
+        }
+
+        rule.LastError = message;
+    }
+
     /// <summary>
     /// Sends a test notification for the rule (its saved settings) and returns the history entry. <paramref name="computed"/>:
     /// the computed fields its query may use, for the message.
     /// </summary>
     public async Task<AlertHistoryEntry> TestAsync(AlertRule rule, DateTimeOffset now, ComputedFields? computed, CancellationToken cancellationToken)
     {
+        // It holds nothing read, so who sees the rule now sees its entry too, whatever its state was read through.
+        var scopeKey = rule.RunScopeKey;
+        IReadOnlySet<int>? withheld = null;
+        try
+        {
+            var scope = await reads.ScopeAsync(rule, cancellationToken);
+            (scopeKey, withheld) = (AlertScopes.KeyOf(scope), await reads.WithheldAsync(rule, scope, cancellationToken));
+        }
+        catch (AccessDeniedException)
+        {
+            // Its user is gone: the test still says whether its channels work.
+        }
+
         var (delivery, error) = await notifications.SendAsync(
-            new AlertNotification(AlertNotificationKind.Test, rule, null, now, null) { Computed = computed }, cancellationToken);
-        return Entry(rule, null, now, AlertHistoryKind.Test, null, delivery, error);
+            new AlertNotification(AlertNotificationKind.Test, rule, null, now, null) { Computed = computed, Withheld = withheld }, cancellationToken);
+        var entry = Entry(rule, null, now, AlertHistoryKind.Test, null, delivery, error);
+        entry.ScopeKey = scopeKey;
+        return entry;
     }
 
     /// <summary>
@@ -488,6 +531,7 @@ public sealed partial class AlertEvaluator(
                 delivered |= sent;
                 if (cutShort)
                 {
+                    evaluation.CutShort = true;
                     return delivered;
                 }
 
@@ -503,6 +547,11 @@ public sealed partial class AlertEvaluator(
         rule.LastValue = value;
         rule.LastExpected = evaluation.Anomaly?.Band("")?.Expected;
         var met = Met(evaluation, rule, rule, "", value, now, out var reason);
+        if (evaluation.ScopeChanged)
+        {
+            met = MetThroughNewScope(evaluation, rule, "", met, ref reason);
+        }
+
         var at = entries.Count;
         delivered |= await StepAsync(rule, Series.Of(rule, evaluation), value, met, now, entries, cancellationToken);
         Explain(entries, at, null, reason);
@@ -558,20 +607,27 @@ public sealed partial class AlertEvaluator(
                 break;
             }
 
+            // Last in the results of another scope: not in what the rule reads now, whatever the cap leaves out.
             var sameKeys = SameKeys(group, columns);
-            if (!sameKeys || missingKnown)
+            var sameScope = group.ScopeKey == rule.RunScopeKey;
+            if (!sameKeys || !sameScope || missingKnown)
             {
                 // Grouped by other keys than now (the query changed): resolved, and dropped below.
-                if (sameKeys)
+                if (sameKeys && sameScope)
                 {
                     group.LastValue = missingValue;
                     group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
                 }
 
                 string? reason = null;
-                var met = sameKeys && Met(evaluation, rule, group, group.Id, missingValue, now, out reason);
+                var met = sameKeys && sameScope && Met(evaluation, rule, group, group.Id, missingValue, now, out reason);
+                if (!sameScope)
+                {
+                    met = MetThroughNewScope(evaluation, group, group.Id, met, ref reason);
+                }
+
                 var at = entries.Count;
-                var (sent, cutShort) = await StepGroupAsync(rule, group, sameKeys ? missingValue : null, met, now, evaluation, entries, cancellationToken);
+                var (sent, cutShort) = await StepGroupAsync(rule, group, sameKeys && sameScope ? missingValue : null, met, now, evaluation, entries, cancellationToken);
                 Explain(entries, at, group.Id, reason);
                 delivered |= sent;
                 if (cutShort)
@@ -592,7 +648,7 @@ public sealed partial class AlertEvaluator(
             var expired = now - MissingSince(rule, group) >= expiry;
             if (!sameKeys
                 || (group.Status == AlertStatus.Ok && !WithinSuppression(rule, group, now)
-                    && (expired || (!group.Muted && !Met(evaluation, rule, group.Id, noEvents) && !Unresolved(rule, group)))))
+                    && (expired || (!group.Muted && (!sameScope || !Met(evaluation, rule, group.Id, noEvents)) && !Unresolved(rule, group)))))
             {
                 if (sameKeys && expired && Owed(rule, group).ToList<IChannelDelivery>() is { Count: > 0 } owed)
                 {
@@ -670,12 +726,30 @@ public sealed partial class AlertEvaluator(
             group.LastValue = value;
             group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
             var met = Met(evaluation, rule, group, group.Id, value, now, out var reason);
+            var previous = group.ScopeKey;
+            var newScope = previous != rule.RunScopeKey && !evaluation.Created.Contains(group.Id);
+            if (newScope)
+            {
+                met = MetThroughNewScope(evaluation, group, group.Id, met, ref reason);
+            }
+
+            group.ScopeKey = rule.RunScopeKey;
             var at = entries.Count;
             var (sent, cutShort) = await StepGroupAsync(rule, group, value, met, now, evaluation, entries, cancellationToken);
             Explain(entries, at, group.Id, reason);
+            if (newScope)
+            {
+                // What it resolved was fired on through the scope before (as for the rule as a whole).
+                foreach (var entry in entries.Skip(at).Where(e => e.Kind == AlertHistoryKind.Resolved))
+                {
+                    entry.ScopeKey = previous;
+                }
+            }
+
             delivered |= sent;
             if (cutShort)
             {
+                group.ScopeKey = previous;
                 stopped = true;
                 break;
             }
@@ -699,6 +773,7 @@ public sealed partial class AlertEvaluator(
 
         // Stopped part way, the groups not reached say nothing about the cap: it stays as it was.
         rule.GroupsCapped = stopped ? rule.GroupsCapped || capped : capped;
+        evaluation.CutShort = stopped;
         return delivered;
     }
 
@@ -792,6 +867,20 @@ public sealed partial class AlertEvaluator(
         }
 
         return true;
+    }
+
+    // Whether a series whose state was read through another scope than the rule reads through now (AlertScopes) meets the
+    // condition in what it reads now: one firing resolves otherwise, and `reason` says it may be no recovery; so does one an
+    // anomaly rule has no baseline for yet (met: it would stay as it was), as that firing isn't what this scope read.
+    private static bool MetThroughNewScope(Evaluation evaluation, IAlertSeriesState state, string seriesId, bool met, ref string? reason)
+    {
+        met = met && (evaluation.Anomaly is not { } anomaly || anomaly.Band(seriesId) is not null);
+        if (!met && state.Status == AlertStatus.Firing)
+        {
+            reason = evaluation.Reasons[seriesId] = AlertScopes.ScopeChangedReason;
+        }
+
+        return met;
     }
 
     // Puts why a series resolved (reason, if any) on the resolve entries added for it since `at`.
@@ -1078,7 +1167,8 @@ public sealed partial class AlertEvaluator(
         var group = series.Group is { } g ? AlertGroupKey.Of(g) : null;
         var notification = new AlertNotification(kind, rule, value, now, firingSince ?? series.State.FiringSince, reminder, group)
         {
-            Gate = gate.For(rule, series.Group?.Id, stored: series.Group is not { } created || !evaluation.Created.Contains(created.Id)),
+            Gate = gate.For(rule, series.Group?.Id, stored: series.Group is not { } created || !evaluation.Created.Contains(created.Id), resolve),
+            Withheld = evaluation.Withheld,
             SingleAttempt = once.Count > 0 ? once : null,
             ChannelFiringSince = shown,
             Computed = evaluation.Computed,
@@ -1217,7 +1307,7 @@ public sealed partial class AlertEvaluator(
             Detail = Truncate(detail),
             GroupId = group?.Id,
             GroupName = group?.Name,
-            ScopeKey = rule.RunScopeKey,
+            ScopeKey = group is null ? rule.RunScopeKey : group.ScopeKey,
         };
 
     private static string? Truncate(string? text) =>
@@ -1262,6 +1352,18 @@ public sealed partial class AlertEvaluator(
         /// <summary>Channels that failed or rejected a notification in this evaluation: a later success doesn't clear the error.</summary>
         public HashSet<int> Erred { get; } = [];
 
+        /// <summary>Whether the rule's state was read through another access scope before this evaluation (<see cref="AlertScopes.Enter"/>).</summary>
+        public bool ScopeChanged { get; init; }
+
+        /// <summary>The scope the rule's state was read through before this evaluation.</summary>
+        public string? PreviousScopeKey { get; init; }
+
+        /// <summary>Set when a stop left groups unevaluated.</summary>
+        public bool CutShort { get; set; }
+
+        /// <summary>The channels the rule sends nothing to (<see cref="AlertReads.WithheldAsync"/>).</summary>
+        public required IReadOnlySet<int> Withheld { get; init; }
+
         /// <summary>The groups this evaluation created (not stored yet).</summary>
         public HashSet<string> Created { get; } = new(StringComparer.Ordinal);
 
@@ -1270,7 +1372,7 @@ public sealed partial class AlertEvaluator(
 
         /// <summary>
         /// Why series (by id) resolved without a recovery (no baseline to judge them by, a level shift or a stopped count learned as
-        /// normal), for their resolve notifications.
+        /// normal, a rule that reads something else now), for their resolve notifications.
         /// </summary>
         public Dictionary<string, string> Reasons { get; } = new(StringComparer.Ordinal);
 

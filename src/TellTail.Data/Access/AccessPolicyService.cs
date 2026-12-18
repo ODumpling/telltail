@@ -101,17 +101,18 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
 
     /// <summary>
     /// The scope of the stored user <paramref name="userId"/> as they are now (their role read from the store); null when
-    /// they no longer exist or are disabled. For what runs as a user without a request (an alert rule).
+    /// they no longer exist, have no role or are disabled (unless <paramref name="includeDisabled"/>). For what reads as a
+    /// user beyond one request: a live tail, or an alert rule (which goes on reading as a user who is disabled since).
     /// </summary>
-    public async Task<AccessScope?> ScopeForStoredUserAsync(string userId, CancellationToken cancellationToken = default) =>
-        (await ScopesForStoredUsersAsync([userId], cancellationToken)).GetValueOrDefault(userId);
+    public async Task<AccessScope?> ScopeForStoredUserAsync(string userId, bool includeDisabled = false, CancellationToken cancellationToken = default) =>
+        (await ScopesForStoredUsersAsync([userId], includeDisabled, cancellationToken)).GetValueOrDefault(userId);
 
     /// <summary>
-    /// <see cref="ScopeForStoredUserAsync"/> for several users at once: those that no longer exist, are disabled or have
-    /// no role are left out.
+    /// <see cref="ScopeForStoredUserAsync"/> for several users at once: those that no longer exist, have no role or are
+    /// disabled (unless <paramref name="includeDisabled"/>) are left out.
     /// </summary>
     public async Task<IReadOnlyDictionary<string, AccessScope>> ScopesForStoredUsersAsync(
-        IReadOnlyCollection<string> userIds, CancellationToken cancellationToken = default)
+        IReadOnlyCollection<string> userIds, bool includeDisabled = false, CancellationToken cancellationToken = default)
     {
         var scopes = new Dictionary<string, AccessScope>(StringComparer.Ordinal);
         if (userIds.Count == 0)
@@ -120,10 +121,10 @@ public sealed class AccessPolicyService(MetadataDbContext db, TimeProvider time)
         }
 
         var ids = userIds.ToArray();
-        var enabled = await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id) && !u.Disabled).Select(u => u.Id).ToListAsync(cancellationToken);
-        var roles = await db.UserRoles.AsNoTracking().Where(r => enabled.Contains(r.UserId)).ToListAsync(cancellationToken);
-        IReadOnlyList<AccessPolicy> policies = enabled.Count == 0 ? [] : await RulesAsync(cancellationToken);
-        foreach (var id in enabled)
+        var users = await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id) && (includeDisabled || !u.Disabled)).Select(u => u.Id).ToListAsync(cancellationToken);
+        var roles = await db.UserRoles.AsNoTracking().Where(r => users.Contains(r.UserId)).ToListAsync(cancellationToken);
+        IReadOnlyList<AccessPolicy> policies = users.Count == 0 ? [] : await RulesAsync(cancellationToken);
+        foreach (var id in users)
         {
             var roleIds = roles.Where(r => r.UserId == id).Select(r => r.RoleId).ToList();
             if (Role.All.FirstOrDefault(role => roleIds.Contains(Role.Id(role))) is { } role)

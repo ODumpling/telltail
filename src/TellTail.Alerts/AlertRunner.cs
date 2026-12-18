@@ -174,7 +174,7 @@ public sealed partial class AlertRunner(
         var generation = restores.Generation;
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        var rule = await db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.Signals).AsSplitQuery()
+        var rule = await db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
         if (rule is null)
         {

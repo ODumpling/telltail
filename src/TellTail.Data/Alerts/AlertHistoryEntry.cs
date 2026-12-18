@@ -73,8 +73,9 @@ public sealed class AlertHistoryEntry
     public string? GroupName { get; set; }
 
     /// <summary>
-    /// The access scope the rule read through when this was written (<see cref="AlertRule.RunScopeKey"/>): only entries of
-    /// the rule's current one are shown to users an access policy restricts.
+    /// The access scope what this entry says was read through (as <see cref="AlertRule.RunScopeKey"/>; a group's entry: its
+    /// <see cref="AlertGroupState.ScopeKey"/>): a user an access policy restricts is shown only the entries of the scope the
+    /// rule reads through now.
     /// </summary>
     public string? ScopeKey { get; set; }
 }

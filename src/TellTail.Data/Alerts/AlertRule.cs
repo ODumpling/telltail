@@ -174,16 +174,24 @@ public sealed class AlertRule : IAlertSeriesState
 
     /// <summary>
     /// The user who last saved the rule (#181): it reads only what that user may read now (their access policies as they
-    /// are at each evaluation; nothing once they are gone or disabled), and a user an access policy restricts sees it only
-    /// if they may read all of that. Null when it was saved with sign-in off (or before access policies): it reads everything.
+    /// are at each evaluation, also once they are disabled; nothing once they are gone), and a user an access policy
+    /// restricts sees it only if they may read all of that. Null when it was saved with sign-in off (or before access
+    /// policies), or that user was deleted while no policy applied to them: it reads everything.
     /// </summary>
     public string? RunAsUserId { get; set; }
 
     /// <summary>
-    /// The access scope (<c>AccessScope.Key</c>) the rule's results (its state, groups, history entries and baselines) were
-    /// read through; null for everything. When the scope it reads through changes, they start over (<c>AlertScopes.Pin</c>).
+    /// The access scope (<c>AccessScope.Key</c>) the rule's state below was read through; null for everything. Written with
+    /// that state, by the evaluation that reads it (<c>AlertScopes.Enter</c>), never by a save: where it isn't the scope the
+    /// rule reads through now, the state is another scope's, and a user an access policy restricts isn't shown it.
     /// </summary>
     public string? RunScopeKey { get; set; }
+
+    /// <summary>
+    /// When the rule first read through <see cref="RunScopeKey"/> after another scope; null if it never read through
+    /// another. What its state says of before then (a firing's start, the last notification) comes from the other.
+    /// </summary>
+    public DateTimeOffset? RunScopeSince { get; set; }
 
     // Evaluation state, written by the scheduler. For a grouped rule, a summary of its groups: firing while any group is
     // (since the earliest), and the value of the group furthest past the threshold.

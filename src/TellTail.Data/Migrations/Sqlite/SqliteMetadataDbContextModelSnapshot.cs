@@ -341,6 +341,10 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasMaxLength(1000)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ScopeKey")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Shortened")
                         .IsRequired()
                         .HasColumnType("TEXT");
@@ -515,6 +519,9 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasMaxLength(32)
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTimeOffset?>("RunScopeSince")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -549,6 +556,13 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<int>("RuleId")
                         .HasColumnType("INTEGER");
+
+                    b.Property<string>("ChangedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ChangedUnderPolicies")
+                        .HasColumnType("TEXT");
 
                     b.Property<bool>("FiringNotified")
                         .HasColumnType("INTEGER");

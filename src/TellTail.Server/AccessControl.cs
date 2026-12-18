@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using TellTail.Alerts;
 using TellTail.Core.Access;
 using TellTail.Core.Errors;
 using TellTail.Core.Events;
@@ -76,6 +77,7 @@ public static class AccessControl
         builder.Services.TryAddScoped<AccessPolicyService>();
         builder.Services.AddScoped<RequestAccessScope>();
         builder.Services.AddScoped<AlertAccess>();
+        builder.Services.AddOptions<AlertRunAsOptions>().Configure<IOptions<AuthOptions>>((runAs, auth) => runAs.Enforced = auth.Value.Enabled);
         builder.Services.AddScoped<IEventQuery>(sp => new ScopedEventQuery(sp.GetRequiredService<StoreReads>().Events, sp.GetRequiredService<RequestAccessScope>()));
         builder.Services.AddScoped<ITraceQuery>(sp => new ScopedTraceQuery(sp.GetRequiredService<StoreReads>().Traces, sp.GetRequiredService<RequestAccessScope>()));
         builder.Services.AddScoped<IMetricQuery>(sp => new ScopedMetricQuery(sp.GetRequiredService<StoreReads>().Metrics, sp.GetRequiredService<RequestAccessScope>()));
@@ -152,7 +154,7 @@ public static class AccessControl
             var id = user.FindFirstValue(ClaimTypes.NameIdentifier)
                 ?? throw new AccessDeniedException("Sign in again: your session doesn't say who you are.");
             return storedRole
-                ? await policies.ScopeForStoredUserAsync(id, cancellationToken)
+                ? await policies.ScopeForStoredUserAsync(id, cancellationToken: cancellationToken)
                     ?? throw new AccessDeniedException("Sign in again: your account is disabled or has no role.")
                 : await policies.ScopeForUserAsync(id, role, cancellationToken);
         }

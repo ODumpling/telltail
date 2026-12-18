@@ -25,9 +25,35 @@ namespace TellTail.Data.Migrations.Sqlite
                 maxLength: 32,
                 nullable: true);
 
+            migrationBuilder.AddColumn<DateTimeOffset>(
+                name: "RunScopeSince",
+                table: "AlertRules",
+                type: "TEXT",
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "ChangedByUserId",
+                table: "AlertRuleChannels",
+                type: "TEXT",
+                maxLength: 450,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "ChangedUnderPolicies",
+                table: "AlertRuleChannels",
+                type: "TEXT",
+                nullable: true);
+
             migrationBuilder.AddColumn<string>(
                 name: "ScopeKey",
                 table: "AlertHistory",
+                type: "TEXT",
+                maxLength: 32,
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "ScopeKey",
+                table: "AlertGroups",
                 type: "TEXT",
                 maxLength: 32,
                 nullable: true);
@@ -76,8 +102,24 @@ namespace TellTail.Data.Migrations.Sqlite
                 table: "AlertRules");
 
             migrationBuilder.DropColumn(
+                name: "RunScopeSince",
+                table: "AlertRules");
+
+            migrationBuilder.DropColumn(
+                name: "ChangedByUserId",
+                table: "AlertRuleChannels");
+
+            migrationBuilder.DropColumn(
+                name: "ChangedUnderPolicies",
+                table: "AlertRuleChannels");
+
+            migrationBuilder.DropColumn(
                 name: "ScopeKey",
                 table: "AlertHistory");
+
+            migrationBuilder.DropColumn(
+                name: "ScopeKey",
+                table: "AlertGroups");
         }
     }
 }

@@ -14,8 +14,8 @@ namespace TellTail.Server;
 /// Alert rules under access policies (#181). A rule's values, groups and history come from what it reads, as the user who
 /// last saved it (<see cref="AlertRule.RunAsUserId"/>, <see cref="AlertReads"/>). A caller a policy restricts sees (and
 /// changes) only rules that read no more than they may: run as a user under at least every policy that applies to the
-/// caller, with results read through the scope that user has now (<see cref="AlertRule.RunScopeKey"/>, so none from
-/// before that user's access changed). Others see every rule. A save runs the rule as the caller (<see cref="RunAsAsync"/>),
+/// caller; and of what those hold, only what was read through the scope that user has now (<see cref="AlertView"/>), so
+/// nothing from before that user's access changed. Others see every rule, whole. A save runs the rule as the caller (<see cref="RunAsAsync"/>),
 /// and a restricted caller changes a notification channel, a signal or a computed field only if they see every rule that
 /// notifies it or reads through it (<see cref="MayChangeChannelAsync"/>, <see cref="MayChangeSignalAsync"/>,
 /// <see cref="MayChangeComputedFieldAsync"/>), or they could change what such a rule reads or where it sends that.
@@ -38,22 +38,35 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         return scope;
     }
 
-    /// <summary>The rules of <paramref name="rules"/> the caller may see, in order.</summary>
-    public async Task<IReadOnlyList<AlertRule>> VisibleAsync(IReadOnlyList<AlertRule> rules, CancellationToken cancellationToken)
+    /// <summary>
+    /// What the caller may see of <paramref name="rules"/> (not tracked), in order; the state of each is cut to it for a
+    /// restricted caller (<see cref="AlertScopes.ShowOnly(AlertRule, string)"/>).
+    /// </summary>
+    public async Task<IReadOnlyList<AlertView>> VisibleAsync(IReadOnlyList<AlertRule> rules, CancellationToken cancellationToken)
     {
         var caller = await CallerAsync(cancellationToken);
         if (!caller.IsRestricted)
         {
-            return rules;
+            return [.. rules.Select(r => new AlertView(r, null))];
         }
 
         var runners = await RunnersAsync(rules.Select(r => r.RunAsUserId), cancellationToken);
-        return [.. rules.Where(r => Sees(caller, runners, r.RunAsUserId, r.RunScopeKey))];
+        var views = new List<AlertView>();
+        foreach (var rule in rules)
+        {
+            if (ScopeSeen(caller, runners, rule.RunAsUserId) is { } scope)
+            {
+                AlertScopes.ShowOnly(rule, AlertScopes.KeyOf(scope));
+                views.Add(new AlertView(rule, scope));
+            }
+        }
+
+        return views;
     }
 
-    /// <summary>Whether the caller may see <paramref name="rule"/> (null: no such rule).</summary>
-    public async Task<bool> CanSeeAsync(AlertRule? rule, CancellationToken cancellationToken) =>
-        rule is not null && (await VisibleAsync([rule], cancellationToken)).Count == 1;
+    /// <summary>What the caller may see of <paramref name="rule"/> (not tracked); null when nothing (or there is no such rule).</summary>
+    public async Task<AlertView?> ViewAsync(AlertRule? rule, CancellationToken cancellationToken) =>
+        rule is null ? null : (await VisibleAsync([rule], cancellationToken)).SingleOrDefault();
 
     /// <summary>The ids of the rules the caller may see; null when they see every rule.</summary>
     public async Task<IReadOnlySet<int>?> VisibleIdsAsync(CancellationToken cancellationToken)
@@ -65,9 +78,9 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         }
 
         var rules = await db.AlertRules.AsNoTracking().Where(r => r.RunAsUserId != null)
-            .Select(r => new { r.Id, r.RunAsUserId, r.RunScopeKey }).ToListAsync(cancellationToken);
+            .Select(r => new { r.Id, r.RunAsUserId }).ToListAsync(cancellationToken);
         var runners = await RunnersAsync(rules.Select(r => r.RunAsUserId), cancellationToken);
-        return rules.Where(r => Sees(caller, runners, r.RunAsUserId, r.RunScopeKey)).Select(r => r.Id).ToHashSet();
+        return rules.Where(r => ScopeSeen(caller, runners, r.RunAsUserId) is not null).Select(r => r.Id).ToHashSet();
     }
 
     /// <summary>
@@ -124,6 +137,30 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         return new AlertRunAs(id, caller);
     }
 
+    /// <summary>
+    /// Who points a channel somewhere else, for the rules it notifies (<see cref="AlertRuleChannel.ChangedByUserId"/>): the
+    /// caller when an access policy restricts them, else null.
+    /// </summary>
+    public async Task<AlertRunAs?> ChangedByAsync(CancellationToken cancellationToken) =>
+        await RunAsAsync(cancellationToken) is { Scope.IsRestricted: true } caller ? caller : null;
+
+    /// <summary>
+    /// Before the user <paramref name="userId"/> is deleted (in the caller's transaction): the rules they saved go on
+    /// reading everything if no access policy applies to them. Otherwise those stop (<see cref="AlertReads.RunnerGone"/>),
+    /// as nothing says any more what they may read: returns their titles.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> UserDeletingAsync(string userId, CancellationToken cancellationToken)
+    {
+        var titles = await db.AlertRules.AsNoTracking().Where(r => r.RunAsUserId == userId).Select(r => r.Title).ToListAsync(cancellationToken);
+        if (titles.Count == 0 || await policies.ScopeForStoredUserAsync(userId, includeDisabled: true, cancellationToken) is not { IsRestricted: false })
+        {
+            return [.. titles.Order(StringComparer.OrdinalIgnoreCase)];
+        }
+
+        await db.AlertRules.Where(r => r.RunAsUserId == userId).ExecuteUpdateAsync(set => set.SetProperty(r => r.RunAsUserId, (string?)null), cancellationToken);
+        return [];
+    }
+
     // Whether the caller sees every rule that matches (always, unrestricted).
     private async Task<bool> SeesEveryRuleAsync(Expression<Func<AlertRule, bool>> uses, CancellationToken cancellationToken)
     {
@@ -136,12 +173,25 @@ public sealed class AlertAccess(RequestAccessScope access, AccessPolicyService p
         return users.All(visible.Contains);
     }
 
-    // The current scopes of the rules' users (those gone or disabled are missing).
+    // The current scopes of the rules' users (those gone are missing), as the rules read (AlertReads).
     private Task<IReadOnlyDictionary<string, AccessScope>> RunnersAsync(IEnumerable<string?> users, CancellationToken cancellationToken) =>
-        policies.ScopesForStoredUsersAsync([.. users.OfType<string>().Distinct()], cancellationToken);
+        policies.ScopesForStoredUsersAsync([.. users.OfType<string>().Distinct()], includeDisabled: true, cancellationToken);
 
-    // Whether a restricted caller sees a rule run as user whose results were read through key: run as a user under at least
-    // every policy that applies to the caller, through the scope that user has now.
-    private static bool Sees(AccessScope caller, IReadOnlyDictionary<string, AccessScope> runners, string? user, string? key) =>
-        user is not null && runners.TryGetValue(user, out var runner) && AccessPolicyService.Covers(caller, runner) && AlertScopes.KeyOf(runner) == key;
+    // The scope a rule run as user reads through now, if a restricted caller sees the rule: run as a user under at least
+    // every policy that applies to the caller.
+    private static AccessScope? ScopeSeen(AccessScope caller, IReadOnlyDictionary<string, AccessScope> runners, string? user) =>
+        user is not null && runners.TryGetValue(user, out var runner) && AccessPolicyService.Covers(caller, runner) ? runner : null;
+}
+
+/// <summary>What a caller may see of an alert rule.</summary>
+/// <param name="Rule">The rule, its state cut to what was read through <paramref name="Scope"/>.</param>
+/// <param name="Scope">
+/// For a caller an access policy restricts: the scope the rule reads through now, as it was when the caller was let see it.
+/// Its groups, history and chart are read by this one, not worked out again, so a policy changed meanwhile shows no more.
+/// Null for everyone else: they see all of it.
+/// </param>
+public sealed record AlertView(AlertRule Rule, AccessScope? Scope)
+{
+    /// <summary>The key of <see cref="Scope"/>: what the rule's groups and history entries must have been read through. Null: any.</summary>
+    public string? ScopeKey => Scope is null ? null : AlertScopes.KeyOf(Scope);
 }

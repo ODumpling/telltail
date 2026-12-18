@@ -33,7 +33,7 @@ namespace TellTail.IntegrationTests;
 /// to the rows its policies allow and without the attributes they hide. How the stores apply a scope is in
 /// <see cref="StorageConformanceTests{TBackend}"/> (Access), on every store.
 /// </summary>
-public sealed class AccessControlTests : IAsyncDisposable
+public sealed partial class AccessControlTests : IAsyncDisposable
 {
     private const string Password = TellTailFactory.AdminPassword;
     private const string Range = "from=2026-12-03T09:00:00Z&to=2026-12-03T11:00:00Z";
@@ -205,6 +205,59 @@ public sealed class AccessControlTests : IAsyncDisposable
         Assert.DoesNotContain("secret", await rate.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task A_rate_change_is_counted_and_explained_from_the_allowed_rows_only()
+    {
+        // Tenant a: 10 an hour, then 40 (30 of them errors of web); tenant b: 10 then 500 errors of "secret".
+        var spike = T0.AddHours(1);
+        IEnumerable<object> Of(string tenant, string service, string level, int count, DateTimeOffset from) =>
+            Enumerable.Range(0, count).Select(i => (object)new { timestamp = from.AddSeconds(i), level, message = "request", service, Tenant = tenant });
+        // With its names as they are (not camel case).
+        object[] events =
+        [
+            .. Of("a", "api", "Information", 10, T0), .. Of("b", "api", "Information", 10, T0),
+            .. Of("a", "api", "Information", 10, spike), .. Of("a", "web", "Error", 30, spike), .. Of("b", "secret", "Error", 500, spike),
+        ];
+        (await _admin.PostAsJsonAsync("/api/ingest/json", events, JsonSerializerOptions.Default, Ct)).EnsureSuccessStatusCode();
+        await PolicyAsync(TenantA());
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        var url = $"/api/events/rate-change?from={Uri.EscapeDataString(spike.ToString("O"))}&to={Uri.EscapeDataString(spike.AddHours(1).ToString("O"))}";
+        var change = await viewer.GetFromJsonAsync<JsonElement>(url, Ct);
+
+        Assert.Equal((40, 10), (change.GetProperty("events").GetInt64(), change.GetProperty("baselineEvents").GetInt64()));
+        Assert.Contains("web", change.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("secret", change.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("\"b\"", change.GetRawText(), StringComparison.Ordinal);
+        Assert.Contains("secret", await _admin.GetStringAsync(url, Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Http_checks_dont_show_or_take_the_properties_a_policy_hides()
+    {
+        var id = (await (await _admin.PostAsJsonAsync("/api/http-checks", new { name = "Shop", url = "https://shop.example.com/", enabled = false, properties = new Dictionary<string, string> { ["Team"] = "core", ["Owner"] = "ann" } }, Ct))
+            .Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        await PolicyAsync(new { name = "No owners", hiddenAttributes = new[] { "Owner" }, roles = new[] { Role.Viewer, Role.Editor } });
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+
+        Assert.DoesNotContain("ann", await _server.CreateAuthenticatedClient(Role.Viewer).GetStringAsync("/api/http-checks", Ct), StringComparison.Ordinal);
+        Assert.DoesNotContain("ann", await editor.GetStringAsync($"/api/http-checks/{id}", Ct), StringComparison.Ordinal);
+
+        // Saved by someone who doesn't see it: kept. Setting it: refused.
+        var saved = await editor.PutAsJsonAsync($"/api/http-checks/{id}", new { name = "Shop", url = "https://shop.example.com/", enabled = false, properties = new Dictionary<string, string> { ["Team"] = "web" } }, Ct);
+        Assert.DoesNotContain("ann", await saved.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        var properties = (await _admin.GetFromJsonAsync<JsonElement>($"/api/http-checks/{id}", Ct)).GetProperty("properties");
+        Assert.Equal(("web", "ann"), (properties.GetProperty("Team").GetString(), properties.GetProperty("Owner").GetString()));
+        var refused = await editor.PutAsJsonAsync($"/api/http-checks/{id}", new { name = "Shop", url = "https://shop.example.com/", properties = new Dictionary<string, string> { ["Owner"] = "bob" } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Contains("hidden from you", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+
+        // Where rows are filtered, not to be seen or run at all.
+        await PolicyAsync(TenantA(roles: [Role.Editor]));
+        Assert.Equal(HttpStatusCode.Forbidden, (await editor.GetAsync($"/api/http-checks/{id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await editor.PostAsync($"/api/http-checks/{id}/run", null, Ct)).StatusCode);
+    }
+
     [Theory]
     [InlineData("select count(*)", "2")]
     [InlineData("select count(*) group by Tenant", "a|2")]
@@ -324,8 +377,9 @@ public sealed class AccessControlTests : IAsyncDisposable
 
         foreach (var path in new[]
         {
-            "/api/errors", "/api/traces/service-map", "/api/traces/services", "/api/traces/services/api/operations", "/api/profiles/types",
-            "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x", "/api/http-checks",
+            "/api/errors", "/api/traces/service-map", "/api/traces/services", "/api/traces/services/api/operations", "/api/traces/services/api/latency",
+            "/api/traces/services/api/series", "/api/profiles/types", "/api/admin/storage", "/api/metrics", "/api/metrics/attributes?metric=x",
+            "/api/http-checks", "/api/http-checks/1",
         })
         {
             var response = await viewer.GetAsync(path, Ct);
@@ -432,7 +486,7 @@ public sealed class AccessControlTests : IAsyncDisposable
         await SeedAsync();
         await PolicyAsync(TenantA(roles: [Role.Editor]));
         await PolicyAsync(new { name = "Tenant B", filter = "Tenant = 'b'", roles = new[] { Role.Viewer } });
-        var edId = await CreateUserAsync("ed", Role.Editor);
+        await CreateUserAsync("ed", Role.Editor);
         var ed = await SignInAsync("ed");
         var other = _server.CreateAuthenticatedClient(Role.Viewer);
         var runner = _server.Services.GetRequiredService<AlertRunner>();
@@ -461,11 +515,6 @@ public sealed class AccessControlTests : IAsyncDisposable
         var errorGroups = await ed.PostAsJsonAsync("/api/alerts", new { title = "New errors", kind = "errorGroups", interval = "1m", channelIds = Array.Empty<int>() }, Ct);
         Assert.Equal(HttpStatusCode.BadRequest, errorGroups.StatusCode);
         Assert.Contains(AlertRuleService.ErrorGroupsDenied, await errorGroups.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
-
-        // Its user disabled: it stops reading, and says why.
-        (await _admin.PatchAsJsonAsync($"/api/users/{edId}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
-        await runner.EvaluateAsync(mine, T0.AddSeconds(40), Ct);
-        Assert.Equal(AlertReads.RunnerGone, (await AlertStateAsync(_admin, mine)).GetProperty("lastError").GetString());
 
         // Saved again by the Admin: it runs unrestricted.
         (await _admin.PutAsJsonAsync($"/api/alerts/{mine}", rule, Ct)).EnsureSuccessStatusCode();
@@ -519,15 +568,19 @@ public sealed class AccessControlTests : IAsyncDisposable
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
 
         // Until it runs through Ed's scope now, what it holds was read more widely: kept from them.
-        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/alerts/{id}", Ct)).StatusCode);
-        Assert.Empty((await viewer.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+        var before = await AlertStateAsync(viewer, id);
+        Assert.Equal(("ok", JsonValueKind.Null, JsonValueKind.Null), (before.GetProperty("status").GetString(), before.GetProperty("lastValue").ValueKind, before.GetProperty("lastEvaluatedAt").ValueKind));
+        Assert.Empty(await HistoryAsync(viewer, id));
 
         await runner.EvaluateAsync(id, T0.AddSeconds(40), Ct);
         Assert.Equal(1, (await AlertStateAsync(viewer, id)).GetProperty("lastValue").GetDouble());
-        var history = await viewer.GetFromJsonAsync<List<AlertEndpoints.AlertHistoryDto>>($"/api/alerts/{id}/history", Ct);
-        Assert.Equal([1d], history!.Where(e => e.Value is not null).Select(e => e.Value!.Value));
-        var all = await _admin.GetFromJsonAsync<List<AlertEndpoints.AlertHistoryDto>>($"/api/alerts/{id}/history", Ct);
-        Assert.Equal([1d, 2d], all!.Where(e => e.Value is not null).Select(e => e.Value!.Value));
+        // Nothing new happened since (it goes on firing): the entry of before is the Admin's alone.
+        Assert.Empty(await HistoryAsync(viewer, id));
+        Assert.Equal(2, Assert.Single(await HistoryAsync(_admin, id)).Value);
+
+        // What happens from now on was read through the policy.
+        await runner.EvaluateAsync(id, T0.AddMinutes(10), Ct);
+        Assert.Equal("resolved", Assert.Single(await HistoryAsync(viewer, id)).Kind);
     }
 
     [Fact]
@@ -657,6 +710,64 @@ public sealed class AccessControlTests : IAsyncDisposable
         var batch = await restricted.ReadAsync(100, Ct);
         Assert.Equal(["a2", "a3"], batch.Events.Select(e => e.Message));
         Assert.Equal(1, batch.Dropped);
+    }
+
+    [Fact]
+    public async Task A_slow_policy_filter_never_holds_up_ingest_and_ends_a_tail_too_far_behind()
+    {
+        var broadcaster = new LiveTailBroadcaster(Microsoft.Extensions.Options.Options.Create(new LiveTailOptions()));
+        using var stuck = new ManualResetEventSlim();
+        bool Admit(LogEvent e)
+        {
+            stuck.Wait(Ct);
+            return e.Service == "a";
+        }
+
+        using var slow = broadcaster.Subscribe("c", admit: Admit);
+        using var behind = broadcaster.Subscribe("d", admit: Admit);
+        IReadOnlyList<LogEvent> many = [.. Enumerable.Repeat(Event("b", "b"), (LiveTailSubscription.MaxUnadmitted / 2) + 1)];
+
+        // On this thread, as the batch writer's: returns though neither filter has judged an event.
+        broadcaster.OnCommitted([Event("a1", "a")]);
+        broadcaster.OnCommitted([Event("b1", "b"), Event("a2", "a")]);
+        slow.Dispose();
+        using var kept = broadcaster.Subscribe("c", admit: Admit);
+        broadcaster.OnCommitted([Event("b2", "b"), Event("a3", "a")]);
+        Assert.False(stuck.IsSet);
+        for (var i = 0; i < 3; i++)
+        {
+            // Three, as the filter may hold one already.
+            broadcaster.OnCommitted(many);
+        }
+
+        broadcaster.OnCommitted([Event("a4", "a")]);
+        stuck.Set();
+
+        // Too many waiting for the filter: the tail ends, after what was let through, rather than say how many it left out.
+        var seen = new List<string>();
+        await Assert.ThrowsAsync<LiveTailBehindException>(async () =>
+        {
+            while (true)
+            {
+                var batch = await kept.ReadAsync(100, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+                Assert.Equal(0, batch.Dropped);
+                seen.AddRange(batch.Events.Select(e => e.Message));
+            }
+        });
+        Assert.DoesNotContain("a4", seen);
+        await Assert.ThrowsAsync<LiveTailBehindException>(async () =>
+        {
+            while (true)
+            {
+                await behind.ReadAsync(100, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+            }
+        });
+
+        // One that keeps up goes on.
+        using var fine = broadcaster.Subscribe("e", admit: e => e.Service == "a");
+        broadcaster.OnCommitted(many);
+        broadcaster.OnCommitted([Event("b3", "b"), Event("a5", "a")]);
+        Assert.Equal(["a5"], (await fine.ReadAsync(100, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct)).Events.Select(e => e.Message));
     }
 
     [Fact]

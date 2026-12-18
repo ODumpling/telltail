@@ -69,9 +69,6 @@ public sealed partial class AnomalyBaselines(
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())))[..AlertBaseline.BasisLength];
     }
 
-    /// <summary>The baseline error of a rule whose user's access changed since it was last evaluated.</summary>
-    public const string ScopeChanged = "The access policies of the user this rule runs as changed: it learns again after its next evaluation.";
-
     /// <summary>How far back baselines learn: <c>Alerts:Anomaly:Lookback</c>, no wider than <c>Query:MaxRange</c>.</summary>
     public static TimeSpan Lookback(AlertOptions options, QueryLimitOptions limits) =>
         limits.MaxRange is { } max && max > TimeSpan.Zero && max < options.Anomaly.LookbackLimit ? max : options.Anomaly.LookbackLimit;
@@ -187,7 +184,8 @@ public sealed partial class AnomalyBaselines(
     /// <summary>
     /// Learns an anomaly rule's baselines afresh and replaces its stored ones, recording when, from what
     /// (<see cref="AlertRule.BaselineBasis"/>) and any error (the stored ones are then kept). False if the rule doesn't
-    /// exist or isn't an anomaly rule. Not saved when the metadata was restored meanwhile.
+    /// exist or isn't an anomaly rule, or reads through another access scope now than its state was read through: it is
+    /// learned once its next evaluation has read through that one. Not saved when the metadata was restored meanwhile.
     /// </summary>
     public async Task<bool> RefreshAsync(int ruleId, DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -215,9 +213,7 @@ public sealed partial class AnomalyBaselines(
             var scope = await reads.ScopeAsync(rule, deadline.Token);
             if (AlertScopes.KeyOf(scope) != rule.RunScopeKey)
             {
-                // Learned now, they would be read through another scope than the rule's results: once it is evaluated, it reads
-                // through that one (AlertScopes.Pin) and learns again.
-                throw new InvalidOperationException(ScopeChanged);
+                return false;
             }
 
             var learned = await LearnAsync(query, scope, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);

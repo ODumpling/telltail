@@ -31,6 +31,9 @@ public sealed record AlertNotification(
     /// </summary>
     public IReadOnlySet<int>? SingleAttempt { get; init; }
 
+    /// <summary>Channels (by id) it isn't sent to: each fails with <see cref="AlertReads.ChannelWithheld"/> (<see cref="AlertReads.WithheldAsync"/>).</summary>
+    public IReadOnlySet<int>? Withheld { get; init; }
+
     /// <summary>
     /// Channels (by id) told another firing start than <see cref="FiringSince"/>: ones that still show an earlier firing
     /// of the group (kept across a re-fire within their suppression), or whose resolve of one is still due.
@@ -48,7 +51,8 @@ public sealed record AlertNotification(
 
     /// <summary>
     /// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it
-    /// by, or whose baseline learned the level it fired on as normal), as its history entry says. Null otherwise.
+    /// by, or whose baseline learned the level it fired on as normal; a rule that reads something else now), as its history
+    /// entry says. Null otherwise.
     /// </summary>
     public string? Reason { get; init; }
 
@@ -126,7 +130,9 @@ public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IO
         var message = AlertMessage.From(notification, url);
         var shown = notification.ChannelFiringSince?.Values.Distinct()
             .ToDictionary(s => s, s => AlertMessage.From(notification with { FiringSince = s }, url));
-        return await Task.WhenAll(ordered.Select(async c => (c, await SendAsync(MessageFor(c), c, notification.Gate?.Invoke(c), cancellationToken))));
+        return await Task.WhenAll(ordered.Select(async c => (c, notification.Withheld?.Contains(c.Id) == true
+            ? new DeliveryResult(0, AlertReads.ChannelWithheld)
+            : await SendAsync(MessageFor(c), c, notification.Gate?.Invoke(c), cancellationToken))));
 
         AlertMessage MessageFor(NotificationChannel channel) =>
             shown is not null && notification.ChannelFiringSince!.TryGetValue(channel.Id, out var since) ? shown[since] : message;

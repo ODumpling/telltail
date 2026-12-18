@@ -105,14 +105,17 @@ public sealed partial class NotificationChannelService(
 
     /// <summary>
     /// The channel as read for this update (for the audit entry) and as saved, or the field errors; all null if it
-    /// doesn't exist. Runs in the caller's transaction if one is open.
+    /// doesn't exist. Runs in the caller's transaction if one is open. <paramref name="changedBy"/>: the user changing it
+    /// when an access policy restricts them, recorded for the rules it notifies when it now delivers somewhere else
+    /// (<see cref="AlertRuleChannel.ChangedByUserId"/>); null for anyone else, whose change clears that.
     /// </summary>
     public Task<(NotificationChannel? Before, NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> UpdateAsync(
-        int id, NotificationChannelInput input, CancellationToken cancellationToken = default) => UpdateAsync(id, input, secretsOptional: false, cancellationToken);
+        int id, NotificationChannelInput input, AlertRunAs? changedBy = null, CancellationToken cancellationToken = default) =>
+        UpdateAsync(id, input, secretsOptional: false, changedBy, cancellationToken);
 
-    /// <summary>As <see cref="UpdateAsync(int, NotificationChannelInput, CancellationToken)"/>; <paramref name="secretsOptional"/> as for create.</summary>
+    /// <summary>As <see cref="UpdateAsync(int, NotificationChannelInput, AlertRunAs, CancellationToken)"/>; <paramref name="secretsOptional"/> as for create.</summary>
     public async Task<(NotificationChannel? Before, NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> UpdateAsync(
-        int id, NotificationChannelInput input, bool secretsOptional, CancellationToken cancellationToken = default)
+        int id, NotificationChannelInput input, bool secretsOptional, AlertRunAs? changedBy = null, CancellationToken cancellationToken = default)
     {
         var channel = await db.NotificationChannels.Include(c => c.Rules).SingleOrDefaultAsync(c => c.Id == id, cancellationToken);
         if (channel is null)
@@ -160,6 +163,13 @@ public sealed partial class NotificationChannelService(
                     .SetProperty(l => l.NotificationError, (string?)null)
                     .SetProperty(l => l.Revision, l => l.Revision + 1),
                 cancellationToken);
+        }
+
+        if (changedBy is null || NewReceiver(before, channel))
+        {
+            var (user, policies) = (changedBy?.UserId, changedBy?.Scope.PolicyIds.ToList());
+            await db.Set<AlertRuleChannel>().Where(l => l.ChannelId == id).ExecuteUpdateAsync(
+                set => set.SetProperty(l => l.ChangedByUserId, user).SetProperty(l => l.ChangedUnderPolicies, policies), cancellationToken);
         }
 
         if (transaction is not null)

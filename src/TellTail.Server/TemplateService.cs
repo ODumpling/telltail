@@ -119,7 +119,7 @@ public sealed partial class TemplateService(
         if (rules is not null && alerts is not null)
         {
             // Only the rules the exporter may see (#181).
-            rules = [.. await alerts.VisibleAsync(rules, cancellationToken)];
+            rules = [.. (await alerts.VisibleAsync(rules, cancellationToken)).Select(v => v.Rule)];
         }
 
         var plugins = channels is null ? null : await PluginNamesAsync(cancellationToken);
@@ -776,7 +776,8 @@ public sealed partial class TemplateService(
                     }
                     else
                     {
-                        (before, saved, saveErrors) = await service._channels.UpdateAsync(match.Id, input, secretsOptional: true, cancellationToken);
+                        var changedBy = options.Alerts is null ? null : await options.Alerts.ChangedByAsync(cancellationToken);
+                        (before, saved, saveErrors) = await service._channels.UpdateAsync(match.Id, input, secretsOptional: true, changedBy, cancellationToken);
                         saveErrors ??= saved is null ? Gone<object>(null) : null;
                     }
 
@@ -844,7 +845,7 @@ public sealed partial class TemplateService(
             }
 
             var alerts = options.Alerts;
-            if (alerts is not null && match is not null && !options.CreateOnly && !errors.ContainsKey("title") && !await alerts.CanSeeAsync(match, cancellationToken))
+            if (alerts is not null && match is not null && !options.CreateOnly && !errors.ContainsKey("title") && await alerts.VisibleIdsAsync(cancellationToken) is { } visible && !visible.Contains(match.Id))
             {
                 // Not one they may change (it reads what they can't): another title creates their own.
                 errors["title"] = ["An alert rule with this title reads what an access policy keeps from you: give yours another title."];
