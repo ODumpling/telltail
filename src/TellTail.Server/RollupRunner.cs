@@ -1,0 +1,476 @@
+using System.Collections.Concurrent;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using TellTail.Core.Cluster;
+using TellTail.Core.Events;
+using TellTail.Core.Rollups;
+using TellTail.Data;
+using TellTail.Data.Retention;
+using TellTail.Data.Rollups;
+
+namespace TellTail.Server;
+
+/// <summary>Rollup settings (<c>Rollups:*</c>).</summary>
+public sealed class RollupOptions
+{
+    public const string SectionName = "Rollups";
+
+    /// <summary>Builds rollups (on the cluster leader) and notes late events (on every node). Off: queries still read what was built.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>How often the leader builds the buckets that closed since its last pass.</summary>
+    public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// How long after a bucket ends it is built: events arriving later than this (stamped earlier) are late, and their
+    /// buckets are built again. Between 1 minute and 1 day.
+    /// </summary>
+    public TimeSpan Lag { get; set; } = TimeSpan.FromMinutes(5);
+}
+
+/// <summary>One pass of <see cref="RollupRunner"/>: what it did.</summary>
+/// <param name="Written">Ranges of buckets written (new, and built again for late events).</param>
+/// <param name="Started">Rollups started (new, changed or rebuilt).</param>
+/// <param name="Deleted">Rollups whose buckets were deleted (their definition was deleted, changed or rebuilt).</param>
+/// <param name="LateHours">Hours with late events taken.</param>
+public sealed record RollupPass(int Written, int Started, int Deleted, int LateHours, string? Error = null);
+
+/// <summary>
+/// Builds the rollups' buckets in the event store (<see cref="IRollupStore"/>), one pass at a time, on the leader
+/// (<see cref="RollupJob"/>). Each pass, per definition:
+/// <list type="bullet">
+/// <item>a rollup the store doesn't have (new, or its query or interval changed, or rebuilt: a new data key), or has in
+/// another layout, starts at the oldest stored event;</item>
+/// <item>its watermark moves forward over the buckets that closed at least <see cref="RollupOptions.Lag"/> ago, a day of
+/// buckets per write (empty stretches skipped), at most <see cref="MaxWritesPerPass"/> writes per pass so every
+/// rollup moves;</item>
+/// <item>buckets older than its retention are deleted (hourly).</item>
+/// </list>
+/// Then the hours with late events (<see cref="RollupLateEvents"/>) are built again in every rollup that has passed
+/// them, and buckets of data keys no definition has (deleted, changed or rebuilt) are deleted once no node can still
+/// read them (<see cref="OrphanGrace"/>).
+/// </summary>
+/// <remarks>
+/// Every write is a whole range read from the events and replacing the range's buckets, so a pass that stops part-way
+/// (a leader that failed over) and the next leader's pass that writes the same range again leave it written once, and a
+/// watermark only moves past a range once it is written. Late events are built again only within the shortest raw
+/// retention (less an hour): older buckets may hold events the store has since deleted, which a rewrite would lose.
+/// </remarks>
+public sealed partial class RollupRunner(
+    IRollupStore store, IServiceScopeFactory scopes, RollupCatalog catalog, IOptions<RollupOptions> options, TimeProvider time,
+    ILogger<RollupRunner> logger)
+{
+    /// <summary>Writes one rollup gets per pass at most (each a day of buckets, or one bucket of a longer interval).</summary>
+    public const int MaxWritesPerPass = 24;
+
+    /// <summary>Late hours taken per pass at most.</summary>
+    public const int MaxLateHoursPerPass = 1000;
+
+    /// <summary>How long a data key no definition has keeps its buckets: past every node's cached definitions.</summary>
+    public static readonly TimeSpan OrphanGrace = TimeSpan.FromMinutes(2);
+
+    private static readonly TimeSpan RetentionMargin = TimeSpan.FromHours(1);
+    private static readonly TimeSpan ExpireEvery = TimeSpan.FromHours(1);
+
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Dictionary<Guid, DateTimeOffset> _orphans = [];
+    private readonly Dictionary<Guid, DateTimeOffset> _expired = [];
+
+    /// <summary>One pass as of <paramref name="now"/> (the clock when null).</summary>
+    public async Task<RollupPass> RunAsync(DateTimeOffset? now = null, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return await PassAsync(now ?? time.GetUtcNow(), cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogFailed(ex);
+            return new RollupPass(0, 0, 0, 0, ex.Message);
+        }
+        finally
+        {
+            catalog.ProgressChanged();
+            _gate.Release();
+        }
+    }
+
+    private async Task<RollupPass> PassAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        List<RollupEntry> definitions;
+        RetentionSettings retention;
+        using (var scope = scopes.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            definitions = [.. (await db.Rollups.AsNoTracking().ToListAsync(cancellationToken)).OrderBy(r => r.Id).Select(RollupCatalog.Entry)];
+            retention = await scope.ServiceProvider.GetRequiredService<RetentionSettingsService>().GetAsync(cancellationToken);
+        }
+
+        var progress = await store.ListRollupsAsync(cancellationToken);
+        int written = 0, started = 0, deleted = 0;
+        string? error = null;
+        var target = RollupPlanner.AlignDown(now - options.Value.Lag, TimeSpan.FromMinutes(1));
+        foreach (var entry in definitions)
+        {
+            if (entry.Shape is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                var (writes, start) = await BuildAsync(entry, progress.GetValueOrDefault(entry.Definition.DataKey), target, now, cancellationToken);
+                written += writes;
+                started += start ? 1 : 0;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The others still move.
+                LogBuildFailed(ex, entry.Definition.Name);
+                error ??= $"{entry.Definition.Name}: {ex.Message}";
+            }
+        }
+
+        // As built now (a write that failed part-way still moved the watermark past what it wrote).
+        progress = await store.ListRollupsAsync(cancellationToken);
+        var late = await RebuildLateAsync(definitions, progress, retention, now, cancellationToken);
+        written += late.Written;
+
+        // Buckets of data keys no definition has, once every node has read the definitions since.
+        var keys = definitions.Select(d => d.Definition.DataKey).ToHashSet();
+        foreach (var orphan in progress.Keys.Where(k => !keys.Contains(k)))
+        {
+            var seen = _orphans.TryGetValue(orphan, out var at) ? at : _orphans[orphan] = now;
+            if (now - seen >= OrphanGrace)
+            {
+                await store.DeleteRollupAsync(orphan, cancellationToken);
+                _orphans.Remove(orphan);
+                deleted++;
+                LogDeleted(orphan);
+            }
+        }
+
+        foreach (var gone in _orphans.Keys.Where(k => !progress.ContainsKey(k) || keys.Contains(k)).ToList())
+        {
+            _orphans.Remove(gone);
+        }
+
+        foreach (var gone in _expired.Keys.Where(k => !keys.Contains(k)).ToList())
+        {
+            _expired.Remove(gone);
+        }
+
+        return new RollupPass(written, started, deleted, late.Hours, error);
+    }
+
+    // One rollup's pass: started if the store doesn't have it (in this layout), moved forward to the buckets closed by
+    // target, and its expired buckets deleted.
+    private async Task<(int Written, bool Started)> BuildAsync(
+        RollupEntry entry, RollupProgress? built, DateTimeOffset target, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var shape = entry.Shape!;
+        var key = entry.Definition.DataKey;
+        var until = RollupPlanner.AlignDown(target, shape.Interval);
+        var started = false;
+        if (built is null || built.Signature != shape.Signature)
+        {
+            // From the oldest event (or where it builds to, with none older), so it covers every bucket before its
+            // watermark; an event committed later before that is late, so noted (RollupLateEvents).
+            var first = await store.FirstEventAsync(null, cancellationToken);
+            var start = RollupPlanner.AlignDown(first is { } f && f < until ? f : until, shape.Interval);
+            await store.StartRollupAsync(key, shape.Signature, start, cancellationToken);
+            built = new RollupProgress(start, shape.Signature);
+            started = true;
+            LogStarted(entry.Definition.Name, start);
+        }
+
+        var watermark = built.Watermark;
+        var written = 0;
+        var chunk = shape.Interval * Math.Max(1, (long)(TimeSpan.FromDays(1) / shape.Interval));
+        for (var writes = 0; watermark < until && writes < MaxWritesPerPass; writes++)
+        {
+            var end = watermark + chunk < until ? watermark + chunk : until;
+            if (until - watermark > chunk)
+            {
+                // Catching up: skip a stretch without events in one step.
+                var next = await store.FirstEventAsync(watermark, cancellationToken);
+                var skipTo = next is { } n ? RollupPlanner.AlignDown(n, shape.Interval) : until;
+                if (skipTo > watermark)
+                {
+                    skipTo = skipTo < until ? skipTo : until;
+                    await store.AdvanceRollupAsync(key, watermark, skipTo, cancellationToken);
+                    watermark = skipTo;
+                    continue;
+                }
+            }
+
+            await store.WriteRollupAsync(new RollupWrite(key, shape, watermark, end, Advance: true), cancellationToken);
+            watermark = end;
+            written++;
+        }
+
+        if (entry.Definition.RetainDays is { } days && (!_expired.TryGetValue(key, out var last) || now - last >= ExpireEvery))
+        {
+            // Kept an hour past what queries read (RollupPlanner.Cutoff), for clocks a little apart.
+            var before = RollupPlanner.AlignDown(now - TimeSpan.FromDays(days) - RetentionMargin, shape.Interval);
+            await store.ExpireRollupAsync(key, before, cancellationToken);
+            _expired[key] = now;
+        }
+
+        return (written, started);
+    }
+
+    // Builds again, in each rollup that has built past them, the hours late events were noted in (within the shortest
+    // raw retention), then deletes the notes taken.
+    private async Task<(int Written, int Hours)> RebuildLateAsync(
+        List<RollupEntry> definitions, IReadOnlyDictionary<Guid, RollupProgress> progress, RetentionSettings retention, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var notes = await db.RollupLateHours.AsNoTracking().OrderBy(h => h.Id).Take(MaxLateHoursPerPass).ToListAsync(cancellationToken);
+        if (notes.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        var hours = notes.Select(n => n.Hour).Distinct().Order().ToList();
+        var horizon = Horizon(retention, now);
+        var written = 0;
+        foreach (var entry in definitions)
+        {
+            if (entry.Shape is not { } shape || !progress.TryGetValue(entry.Definition.DataKey, out var built) || built.Signature != shape.Signature)
+            {
+                continue;
+            }
+
+            // Each hour as whole buckets, below the watermark and within the horizon, joined where they meet.
+            var ranges = new List<(DateTimeOffset From, DateTimeOffset To)>();
+            foreach (var hour in hours)
+            {
+                var start = DateTimeOffset.UnixEpoch + TimeSpan.FromHours(hour);
+                var from = RollupPlanner.AlignDown(start, shape.Interval);
+                var to = RollupPlanner.AlignUp(start + TimeSpan.FromHours(1), shape.Interval);
+                if (horizon is { } h && from < h)
+                {
+                    from = RollupPlanner.AlignUp(h, shape.Interval);
+                }
+
+                to = to < built.Watermark ? to : built.Watermark;
+                if (from >= to)
+                {
+                    continue;
+                }
+
+                if (ranges.Count > 0 && ranges[^1].To >= from)
+                {
+                    ranges[^1] = (ranges[^1].From, to > ranges[^1].To ? to : ranges[^1].To);
+                }
+                else
+                {
+                    ranges.Add((from, to));
+                }
+            }
+
+            foreach (var (from, to) in ranges)
+            {
+                await store.WriteRollupAsync(new RollupWrite(entry.Definition.DataKey, shape, from, to, Advance: false), cancellationToken);
+                written++;
+            }
+        }
+
+        var ids = notes.Select(n => n.Id).ToList();
+        await db.RollupLateHours.Where(h => ids.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
+        LogLate(hours.Count, written);
+        return (written, hours.Count);
+    }
+
+    /// <summary>
+    /// The oldest time a late event is built into rollups from: within the shortest raw event retention (less an hour),
+    /// so a rewrite never drops events retention deleted; null when events are kept for good.
+    /// </summary>
+    public static DateTimeOffset? Horizon(RetentionSettings retention, DateTimeOffset now)
+    {
+        var days = retention.EventRules.Select(r => r.Days).Concat(retention.EventsDays is { } d ? [d] : []).ToList();
+        return days.Count == 0 ? null : now - TimeSpan.FromDays(days.Min()) + RetentionMargin;
+    }
+
+    [LoggerMessage(LogLevel.Information, "Rollup {Rollup} started; built from {Start}")]
+    private partial void LogStarted(string rollup, DateTimeOffset start);
+
+    [LoggerMessage(LogLevel.Information, "Deleted the buckets of rollup data key {Key}: no rollup uses it")]
+    private partial void LogDeleted(Guid key);
+
+    [LoggerMessage(LogLevel.Information, "Rollups: {Hours} hours with late events, {Written} ranges built again")]
+    private partial void LogLate(int hours, int written);
+
+    [LoggerMessage(LogLevel.Error, "Rollup pass failed")]
+    private partial void LogFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Error, "Building rollup {Rollup} failed; the next pass tries again")]
+    private partial void LogBuildFailed(Exception exception, string rollup);
+}
+
+/// <summary>
+/// Runs <see cref="RollupRunner"/> every <see cref="RollupOptions.Interval"/> (the first after one interval) while this
+/// node leads (<see cref="ILeaderElection"/>); a node that loses leadership stops mid-pass. Off when
+/// <see cref="RollupOptions.Enabled"/> is false.
+/// </summary>
+public sealed class RollupJob(RollupRunner runner, ILeaderElection leadership, IOptions<RollupOptions> options, TimeProvider time) : BackgroundService
+{
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        options.Value.Enabled ? leadership.RunWhileLeaderAsync(RunTermAsync, stoppingToken) : Task.CompletedTask;
+
+    private async Task RunTermAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(options.Value.Interval, time);
+        while (await timer.WaitForNextTickAsync(cancellationToken))
+        {
+            await runner.RunAsync(cancellationToken: cancellationToken);
+        }
+    }
+}
+
+/// <summary>
+/// Notes, on every node, the hours of events committed late: stamped more than half of <see cref="RollupOptions.Lag"/>
+/// before they were committed, so a rollup may have been built past them. Off the ingest path: the hours are kept in
+/// memory and saved (<see cref="RollupLateHour"/>) every <see cref="FlushInterval"/> for the leader's runner, which
+/// builds them again. A node that stops between a commit and the next save loses those notes (rebuild the rollup to
+/// count such events).
+/// </summary>
+public sealed partial class RollupLateEvents(IServiceScopeFactory scopes, IOptions<RollupOptions> options, TimeProvider time, ILogger<RollupLateEvents> logger)
+    : BackgroundService, ICommittedEventsListener
+{
+    public static readonly TimeSpan FlushInterval = TimeSpan.FromSeconds(2);
+
+    /// <summary>Hours held at most between saves; more are dropped (and logged).</summary>
+    public const int MaxPending = 100_000;
+
+    private readonly ConcurrentDictionary<long, byte> _pending = new();
+    private long _dropped;
+
+    public void OnCommitted(IReadOnlyList<LogEvent> events)
+    {
+        if (!options.Value.Enabled)
+        {
+            return;
+        }
+
+        var late = time.GetUtcNow() - options.Value.Lag / 2;
+        long? previous = null;
+        foreach (var e in events)
+        {
+            if (e.Timestamp >= late)
+            {
+                continue;
+            }
+
+            var hour = (long)Math.Floor((e.Timestamp - DateTimeOffset.UnixEpoch).TotalHours);
+            if (hour == previous)
+            {
+                continue;
+            }
+
+            previous = hour;
+            if (_pending.Count >= MaxPending && !_pending.ContainsKey(hour))
+            {
+                Interlocked.Increment(ref _dropped);
+                continue;
+            }
+
+            _pending.TryAdd(hour, 0);
+        }
+    }
+
+    /// <summary>Saves the hours noted so far (for tests; the loop does this every <see cref="FlushInterval"/>).</summary>
+    public async Task FlushAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref _dropped, 0) is var dropped and > 0)
+        {
+            LogDropped(dropped);
+        }
+
+        var hours = _pending.Keys.ToList();
+        if (hours.Count == 0)
+        {
+            return;
+        }
+
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        db.RollupLateHours.AddRange(hours.Select(h => new RollupLateHour { Hour = h }));
+        await db.SaveChangesAsync(cancellationToken);
+        foreach (var hour in hours)
+        {
+            _pending.TryRemove(hour, out _);
+        }
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (!options.Value.Enabled)
+        {
+            return;
+        }
+
+        using var timer = new PeriodicTimer(FlushInterval, time);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                try
+                {
+                    await FlushAsync(stoppingToken);
+                }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    // Kept for the next save.
+                    LogFailed(ex);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+
+        // What was noted since the last save, on the way down.
+        try
+        {
+            using var last = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await FlushAsync(last.Token);
+        }
+        catch (Exception ex)
+        {
+            LogFailed(ex);
+        }
+    }
+
+    [LoggerMessage(LogLevel.Warning, "Saving the hours of late events for rollups failed; retrying")]
+    private partial void LogFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Warning, "Dropped {Count} hours of late events for rollups (too many waiting to be saved); rebuild rollups to count them")]
+    private partial void LogDropped(long count);
+}
+
+public static class RollupServices
+{
+    /// <summary>Rollups: definitions, the planner queries ask, the leader's runner and every node's late-event notes.</summary>
+    public static IHostApplicationBuilder AddRollups(this IHostApplicationBuilder builder)
+    {
+        builder.Services.AddOptions<RollupOptions>()
+            .BindConfiguration(RollupOptions.SectionName)
+            .Validate(o => o.Interval >= TimeSpan.FromSeconds(1) && o.Interval <= TimeSpan.FromDays(1), "Rollups: Interval must be between 1 second and 1 day.")
+            .Validate(o => o.Lag >= TimeSpan.FromMinutes(1) && o.Lag <= TimeSpan.FromDays(1), "Rollups: Lag must be between 1 minute and 1 day.")
+            .ValidateOnStart();
+        builder.Services.AddScoped<RollupService>();
+        builder.Services.AddSingleton<RollupCatalog>();
+        builder.Services.AddSingleton<RollupPlanner>();
+        builder.Services.AddSingleton<RollupRunner>();
+        builder.Services.AddHostedService<RollupJob>();
+        builder.Services.AddSingleton<RollupLateEvents>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<RollupLateEvents>());
+        builder.Services.AddSingleton<ICommittedEventsListener>(sp => sp.GetRequiredService<RollupLateEvents>());
+        return builder;
+    }
+}

@@ -208,6 +208,36 @@ public static class ClickHouseSchema
                 ADD COLUMN IF NOT EXISTS pattern Nullable(String),
                 ADD INDEX IF NOT EXISTS idx_pattern pattern TYPE bloom_filter GRANULARITY 4
             """);
+
+        // Rollups (ClickHouseEventStore.Rollups.cs): each rollup's partial aggregates per bucket and group, keyed by the
+        // rollup's data key. A range written again (a leader failing over part-way) replaces its rows by version on
+        // merges and in reads (FINAL), so it is never counted twice.
+        yield return (9,
+            """
+            CREATE TABLE IF NOT EXISTS rollup_rows (
+                key     UUID,
+                bucket  DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
+                texts   Array(Nullable(String)),
+                numbers Array(Nullable(Float64)),
+                vals    Array(Nullable(Float64)),
+                version UInt64
+            ) ENGINE = ReplacingMergeTree(version)
+            PARTITION BY toYYYYMM(bucket)
+            ORDER BY (key, bucket, texts, numbers)
+            SETTINGS allow_nullable_key = 1
+            """);
+
+        // Each rollup's watermark (every bucket before it is in rollup_rows) and row layout; the latest watermark wins.
+        yield return (10,
+            """
+            CREATE TABLE IF NOT EXISTS rollup_state (
+                key       UUID,
+                signature String,
+                watermark DateTime64(9, 'UTC'),
+                version   UInt64
+            ) ENGINE = ReplacingMergeTree(version)
+            ORDER BY key
+            """);
     }
 
     /// <summary>Every step's version, in order: a database migrated to the latest has these in <see cref="MigrationsTable"/>.</summary>

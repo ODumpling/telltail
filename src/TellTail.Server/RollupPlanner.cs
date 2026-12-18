@@ -1,0 +1,218 @@
+using Microsoft.EntityFrameworkCore;
+using TellTail.Core.Events;
+using TellTail.Core.Rollups;
+using TellTail.Data;
+using TellTail.Data.Rollups;
+using TellTail.Query;
+using TellTail.Query.Rollups;
+
+namespace TellTail.Server;
+
+/// <summary>A rollup definition as queries and the runner use it: parsed, or why it no longer parses.</summary>
+public sealed record RollupEntry(RollupDefinition Definition, RollupShape? Shape, string? Error);
+
+/// <summary>
+/// What this node knows of the rollups: their definitions (read again every <see cref="DefinitionsMaxAge"/>, and at once
+/// after a change on this node) and how far the store has built each (every <see cref="ProgressMaxAge"/>, and at once
+/// after a pass of this node's runner). Either may be a little behind: a definition changed on another node is still
+/// read under its old data key for up to <see cref="DefinitionsMaxAge"/> (the runner deletes old buckets only well after
+/// that, <see cref="RollupRunner.OrphanGrace"/>), and a watermark behind the store's only reads more events.
+/// </summary>
+public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore store, TimeProvider time)
+{
+    public static readonly TimeSpan DefinitionsMaxAge = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan ProgressMaxAge = TimeSpan.FromSeconds(10);
+
+    private volatile Cached<IReadOnlyList<RollupEntry>>? _definitions;
+    private volatile Cached<IReadOnlyDictionary<Guid, RollupProgress>>? _progress;
+
+    /// <summary>Reads the definitions (and progress) again on next use: one changed on this node.</summary>
+    public void Invalidate()
+    {
+        _definitions = null;
+        _progress = null;
+    }
+
+    /// <summary>Reads the progress again on next use: this node's runner moved it.</summary>
+    public void ProgressChanged() => _progress = null;
+
+    public async Task<IReadOnlyList<RollupEntry>> DefinitionsAsync(CancellationToken cancellationToken)
+    {
+        if (_definitions is { } cached && time.GetUtcNow() - cached.At < DefinitionsMaxAge)
+        {
+            return cached.Value;
+        }
+
+        var at = time.GetUtcNow();
+        using var scope = scopes.CreateScope();
+        var rows = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.AsNoTracking().ToListAsync(cancellationToken);
+        IReadOnlyList<RollupEntry> entries = [.. rows.OrderBy(r => r.Id).Select(Entry)];
+        _definitions = new(at, entries);
+        return entries;
+    }
+
+    public async Task<IReadOnlyDictionary<Guid, RollupProgress>> ProgressAsync(CancellationToken cancellationToken)
+    {
+        if (_progress is { } cached && time.GetUtcNow() - cached.At < ProgressMaxAge)
+        {
+            return cached.Value;
+        }
+
+        var at = time.GetUtcNow();
+        var progress = await store.ListRollupsAsync(cancellationToken);
+        _progress = new(at, progress);
+        return progress;
+    }
+
+    /// <summary>A definition, parsed.</summary>
+    public static RollupEntry Entry(RollupDefinition rollup)
+    {
+        var (shape, error) = RollupService.Parse(rollup);
+        return new RollupEntry(rollup, shape, error);
+    }
+
+    private sealed record Cached<T>(DateTimeOffset At, T Value);
+}
+
+/// <summary>
+/// Answers a <c>select</c> query from a rollup when one matches it (<see cref="RollupMatcher"/>) and has built some of
+/// its range: the buckets the rollup has (whole buckets inside the range, before its watermark, not expired), plus the
+/// events in the rest of the range, aggregated the same way, so the result is the one the events give (sums and averages
+/// up to floating-point rounding). Of several that match, the one covering the most of the range, then with the longest
+/// interval, then the oldest.
+/// </summary>
+/// <remarks>
+/// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) asks, and only for a query with a range
+/// start, or over all time from a rollup that keeps its buckets for good. Piped and metric queries, alert rules and the
+/// event list always read the events. A rollup keeps buckets of events the store has since deleted (its own retention is
+/// separate): over such times the result counts what was stored then.
+/// </remarks>
+public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore store, TimeProvider time, ILogger<RollupPlanner> logger)
+{
+    /// <summary>The query's result from a rollup, or null when none can answer it (read the events instead).</summary>
+    public async Task<AggregateResult?> TryAggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(aggregation);
+        if (aggregation.Ranges is not null || aggregation.Query.Pipeline is not null)
+        {
+            return null;
+        }
+
+        var definitions = await catalog.DefinitionsAsync(cancellationToken);
+        if (definitions.Count == 0)
+        {
+            return null;
+        }
+
+        var progress = await catalog.ProgressAsync(cancellationToken);
+        var now = aggregation.Now ?? time.GetUtcNow();
+        (RollupEntry Entry, RollupMatch Match, DateTimeOffset? From, DateTimeOffset To)? best = null;
+        foreach (var entry in definitions)
+        {
+            if (entry.Shape is not { } shape
+                || !progress.TryGetValue(entry.Definition.DataKey, out var built) || built.Signature != shape.Signature
+                || RollupMatcher.Match(aggregation.Query, shape) is not { } match
+                || Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Cutoff(entry.Definition, now)) is not { } covered)
+            {
+                continue;
+            }
+
+            if (best is not { } b || Better(covered, shape.Interval, (b.From, b.To), b.Match.Shape.Interval))
+            {
+                best = (entry, match, covered.From, covered.To);
+            }
+        }
+
+        if (best is not { } chosen)
+        {
+            return null;
+        }
+
+        try
+        {
+            var result = await store.AggregateRollupAsync(
+                new RollupAggregation
+                {
+                    Key = chosen.Entry.Definition.DataKey,
+                    Match = chosen.Match,
+                    Events = aggregation,
+                    RowsFrom = chosen.From,
+                    RowsTo = chosen.To,
+                },
+                cancellationToken);
+            return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.From, chosen.To) };
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+        {
+            // Read the events instead: a rollup only ever saves time.
+            LogFailed(ex, chosen.Entry.Definition.Name);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The buckets of a rollup a query from <paramref name="from"/> to <paramref name="to"/> reads (from null: from the
+    /// start): whole buckets of <paramref name="interval"/> inside the range, before <paramref name="watermark"/> and not
+    /// before <paramref name="cutoff"/> (its retention); null when there are none. Over all time (no
+    /// <paramref name="from"/>), only a rollup that has kept every bucket (no cutoff) is read.
+    /// </summary>
+    public static (DateTimeOffset? From, DateTimeOffset To)? Coverage(
+        DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset watermark, TimeSpan interval, DateTimeOffset? cutoff)
+    {
+        DateTimeOffset? rowsFrom = null;
+        if (from is { } f)
+        {
+            rowsFrom = AlignUp(f, interval);
+            if (cutoff is { } c && c > rowsFrom)
+            {
+                rowsFrom = c;
+            }
+        }
+        else if (cutoff is not null)
+        {
+            return null;
+        }
+
+        var rowsTo = to is { } t && AlignDown(t, interval) < watermark ? AlignDown(t, interval) : watermark;
+        return rowsFrom is { } start && start >= rowsTo ? null : (rowsFrom, rowsTo);
+    }
+
+    /// <summary>The first bucket a rollup still keeps as of <paramref name="now"/> (null: all of them).</summary>
+    public static DateTimeOffset? Cutoff(RollupDefinition rollup, DateTimeOffset now) =>
+        rollup.RetainDays is { } days ? AlignUp(now - TimeSpan.FromDays(days), rollup.Interval) : null;
+
+    /// <summary>The start of the bucket of <paramref name="interval"/> holding <paramref name="time"/> (buckets from the Unix epoch).</summary>
+    public static DateTimeOffset AlignDown(DateTimeOffset time, TimeSpan interval)
+    {
+        var ticks = (time.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) % interval.Ticks;
+        return new DateTimeOffset(time.UtcTicks - (ticks < 0 ? ticks + interval.Ticks : ticks), TimeSpan.Zero);
+    }
+
+    /// <summary>The first bucket start of <paramref name="interval"/> at or after <paramref name="time"/>.</summary>
+    public static DateTimeOffset AlignUp(DateTimeOffset time, TimeSpan interval)
+    {
+        var down = AlignDown(time, interval);
+        return down == time ? down : down + interval;
+    }
+
+    // Covering more of the range wins (from the start beats any start), then the longer interval (fewer rows).
+    private static bool Better((DateTimeOffset? From, DateTimeOffset To) a, TimeSpan aInterval, (DateTimeOffset? From, DateTimeOffset To) b, TimeSpan bInterval)
+    {
+        if ((a.From is null) != (b.From is null))
+        {
+            return a.From is null;
+        }
+
+        var aSpan = a.To - (a.From ?? a.To);
+        var bSpan = b.To - (b.From ?? b.To);
+        if (a.From is null && a.To != b.To)
+        {
+            return a.To > b.To;
+        }
+
+        return aSpan != bSpan ? aSpan > bSpan : aInterval > bInterval;
+    }
+
+    [LoggerMessage(LogLevel.Warning, "Reading rollup {Rollup} failed; the query reads the events instead")]
+    private partial void LogFailed(Exception exception, string rollup);
+}

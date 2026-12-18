@@ -45,6 +45,7 @@ public static class ApiEndpoints
         api.MapDashboardEndpoints();
         api.MapSignalEndpoints();
         api.MapComputedFieldEndpoints();
+        api.MapRollupEndpoints();
         api.MapTemplateEndpoints();
         api.MapWorkspaceEndpoints();
         api.MapPinEndpoints();

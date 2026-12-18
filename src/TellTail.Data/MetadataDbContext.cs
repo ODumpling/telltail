@@ -27,6 +27,7 @@ using TellTail.Data.Plugins;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
+using TellTail.Data.Rollups;
 using TellTail.Data.Signals;
 using TellTail.Data.Users;
 using TellTail.Data.Workspaces;
@@ -81,6 +82,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<ErrorGroup> ErrorGroups => Set<ErrorGroup>();
 
     public DbSet<ComputedField> ComputedFields => Set<ComputedField>();
+
+    public DbSet<RollupDefinition> Rollups => Set<RollupDefinition>();
+
+    public DbSet<RollupLateHour> RollupLateHours => Set<RollupLateHour>();
 
     public DbSet<QueryHistoryEntry> QueryHistory => Set<QueryHistoryEntry>();
 
@@ -325,6 +330,16 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         computed.Property(c => c.Expression).HasMaxLength(TellTail.Query.ComputedFields.MaxDefinitionLength);
         computed.Property(c => c.Description).HasMaxLength(ComputedField.MaxDescriptionLength);
         computed.Ignore(c => c.Definition);
+
+        var rollup = modelBuilder.Entity<RollupDefinition>();
+        rollup.ToTable("Rollups");
+        rollup.Property(r => r.Name).HasMaxLength(RollupDefinition.MaxNameLength);
+        rollup.Property(r => r.NormalizedName).HasMaxLength(RollupDefinition.MaxNameLength);
+        rollup.HasIndex(r => r.NormalizedName).IsUnique();
+        rollup.Property(r => r.Description).HasMaxLength(RollupDefinition.MaxDescriptionLength);
+        rollup.Property(r => r.Query).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
+
+        modelBuilder.Entity<RollupLateHour>().ToTable("RollupLateHours");
 
         var pin = modelBuilder.Entity<PinnedEvent>();
         pin.HasKey(p => p.EventId);

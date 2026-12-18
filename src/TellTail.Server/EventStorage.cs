@@ -5,6 +5,7 @@ using TellTail.Core.Errors;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
+using TellTail.Core.Rollups;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Migration.Events;
@@ -18,7 +19,7 @@ public static partial class EventStorage
     /// <summary>
     /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/> and <see cref="IEventQuery"/>,
     /// <see cref="ISpanStore"/> / <see cref="ITraceQuery"/>, <see cref="IMetricStore"/> / <see cref="IMetricQuery"/>,
-    /// <see cref="IProfileStore"/> / <see cref="IProfileQuery"/> and <see cref="IErrorGroupQuery"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>
+    /// <see cref="IProfileStore"/> / <see cref="IProfileQuery"/>, <see cref="IErrorGroupQuery"/> and <see cref="IRollupStore"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>
     /// and the retention job). Embedded (default): DuckDB, with the background jobs that seal hot events and spans into
     /// Parquet segments and compact them; its writes go through <see cref="DualWriteStore"/>. ClickHouse: one database, no sealing. Without a
     /// configured provider, a cut-over event migration (<see cref="EventMigrationState"/>) selects ClickHouse.
@@ -69,6 +70,7 @@ public static partial class EventStorage
             builder.Services.AddSingleton<IMetricQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<IProfileQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
+            builder.Services.AddSingleton<IRollupStore>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddHostedService<SegmentSealer>();
             builder.Services.AddSingleton<SegmentCompactor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentCompactor>());
@@ -156,6 +158,7 @@ public static partial class EventStorage
         builder.Services.AddSingleton<IMetricQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IProfileQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
+        builder.Services.AddSingleton<IRollupStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
     }
 
     internal static void AddStorageOptions(this IHostApplicationBuilder builder) =>

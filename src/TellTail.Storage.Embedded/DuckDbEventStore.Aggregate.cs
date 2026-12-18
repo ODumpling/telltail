@@ -67,12 +67,18 @@ public sealed partial class DuckDbEventStore
             command.Parameters.Add(parameter);
         }
 
-        var columns = aggregation.Query.Columns;
+        return await ReadAggregateAsync(command, aggregation.Query.Columns, aggregation.Limit, cancellationToken);
+    }
+
+    // An aggregate query's rows, in column order, at most limit (more mark the result truncated).
+    private static async Task<AggregateResult> ReadAggregateAsync(
+        DuckDBCommand command, IReadOnlyList<ResultColumn> columns, int limit, CancellationToken cancellationToken)
+    {
         var rows = new List<object?[]>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            if (rows.Count == aggregation.Limit)
+            if (rows.Count == limit)
             {
                 return new AggregateResult(columns, rows, Truncated: true);
             }

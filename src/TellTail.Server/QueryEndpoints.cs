@@ -40,7 +40,7 @@ public static class QueryEndpoints
     /// </summary>
     private static async Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, CancellationToken cancellationToken)
+        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, RollupPlanner rollups, CancellationToken cancellationToken)
     {
         QueryVariables? variables = null;
         if (request.Variables is { } given)
@@ -131,16 +131,18 @@ public static class QueryEndpoints
             : query.Where is null ? signalFilter
             : new AndPredicate(signalFilter, query.Where, query.Where.Span);
 
-        var result = await events.AggregateAsync(
-            new EventAggregation
-            {
-                Query = query with { Where = where },
-                From = request.From,
-                To = to,
-                Now = now,
-                Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
-            },
-            cancellationToken);
+        var aggregation = new EventAggregation
+        {
+            Query = query with { Where = where },
+            From = request.From,
+            To = to,
+            Now = now,
+            Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
+        };
+
+        // From a rollup that matches, where one has built part of the range (the same result, read faster); else the events.
+        var result = (request.Rollups == false ? null : await rollups.TryAggregateAsync(aggregation, cancellationToken))
+            ?? await events.AggregateAsync(aggregation, cancellationToken);
         var drilldown = Drilldown.Of(query, computed, now, signalFilter);
         return TypedResults.Ok(result with { Query = resolved, Drilldown = drilldown is null ? null : drilldown with { From = request.From, To = to } });
     }
@@ -310,6 +312,10 @@ public static class QueryEndpoints
     /// drilldown's <c>to</c> is then left out, and <c>Query:MaxRange</c> is checked up to the clock, as the list checks
     /// it. Ignored when <c>to</c> is given.
     /// </param>
+    /// <param name="Rollups">
+    /// <c>false</c>: read the events even where a rollup could answer the query (to compare); by default a matching
+    /// rollup answers for the part of the range it has built, and the result says which (<c>rollup</c>).
+    /// </param>
     public sealed record QueryRequest(
         string? Query,
         DateTimeOffset? From,
@@ -318,7 +324,8 @@ public static class QueryEndpoints
         IReadOnlyList<int>? Signals = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>?>? Variables = null,
         IReadOnlyList<QueryFilter?>? Filters = null,
-        bool? OpenEnd = null);
+        bool? OpenEnd = null,
+        bool? Rollups = null);
 
     /// <summary>An ad-hoc filter: <c>property operator value</c>.</summary>
     /// <param name="Property">One property as TQL writes it (<c>@Service</c>, <c>Http.Route</c>, <c>`http.method`</c>).</param>
