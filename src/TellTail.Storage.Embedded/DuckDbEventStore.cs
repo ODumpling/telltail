@@ -201,7 +201,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             keepAlive = new DuckDBConnection(connectionString);
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
-            command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema;
+            command.CommandText = Schema + SpanSchema + MetricSchema + ProfileSchema + CatalogSchema + ArchiveSchema + RollupSchema;
             command.ExecuteNonQuery();
 
             var upgradedProfileRows = UpgradeHotProfileStacks(keepAlive);

@@ -44,6 +44,7 @@ import { Route as SettingsPipelinesRouteImport } from './routes/settings.pipelin
 import { Route as SettingsPluginsRouteImport } from './routes/settings.plugins'
 import { Route as SettingsRedactionRouteImport } from './routes/settings.redaction'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
+import { Route as SettingsRollupsRouteImport } from './routes/settings.rollups'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
 import { Route as SettingsTemplatesRouteImport } from './routes/settings.templates'
 import { Route as SettingsUsersRouteImport } from './routes/settings.users'
@@ -226,6 +227,11 @@ const SettingsRetentionRoute = SettingsRetentionRouteImport.update({
   path: '/retention',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsRollupsRoute = SettingsRollupsRouteImport.update({
+  id: '/rollups',
+  path: '/rollups',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsStorageRoute = SettingsStorageRouteImport.update({
   id: '/storage',
   path: '/storage',
@@ -288,6 +294,7 @@ export interface FileRoutesByFullPath {
   '/settings/plugins': typeof SettingsPluginsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
+  '/settings/rollups': typeof SettingsRollupsRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -330,6 +337,7 @@ export interface FileRoutesByTo {
   '/settings/plugins': typeof SettingsPluginsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
+  '/settings/rollups': typeof SettingsRollupsRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -374,6 +382,7 @@ export interface FileRoutesById {
   '/settings/plugins': typeof SettingsPluginsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
+  '/settings/rollups': typeof SettingsRollupsRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -419,6 +428,7 @@ export interface FileRouteTypes {
     | '/settings/plugins'
     | '/settings/redaction'
     | '/settings/retention'
+    | '/settings/rollups'
     | '/settings/storage'
     | '/settings/templates'
     | '/settings/users'
@@ -461,6 +471,7 @@ export interface FileRouteTypes {
     | '/settings/plugins'
     | '/settings/redaction'
     | '/settings/retention'
+    | '/settings/rollups'
     | '/settings/storage'
     | '/settings/templates'
     | '/settings/users'
@@ -504,6 +515,7 @@ export interface FileRouteTypes {
     | '/settings/plugins'
     | '/settings/redaction'
     | '/settings/retention'
+    | '/settings/rollups'
     | '/settings/storage'
     | '/settings/templates'
     | '/settings/users'
@@ -789,6 +801,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRetentionRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/rollups': {
+      id: '/settings/rollups'
+      path: '/rollups'
+      fullPath: '/settings/rollups'
+      preLoaderRoute: typeof SettingsRollupsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/storage': {
       id: '/settings/storage'
       path: '/storage'
@@ -850,6 +869,7 @@ interface SettingsRouteChildren {
   SettingsPluginsRoute: typeof SettingsPluginsRoute
   SettingsRedactionRoute: typeof SettingsRedactionRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
+  SettingsRollupsRoute: typeof SettingsRollupsRoute
   SettingsStorageRoute: typeof SettingsStorageRoute
   SettingsTemplatesRoute: typeof SettingsTemplatesRoute
   SettingsUsersRoute: typeof SettingsUsersRoute
@@ -872,6 +892,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsPluginsRoute: SettingsPluginsRoute,
   SettingsRedactionRoute: SettingsRedactionRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
+  SettingsRollupsRoute: SettingsRollupsRoute,
   SettingsStorageRoute: SettingsStorageRoute,
   SettingsTemplatesRoute: SettingsTemplatesRoute,
   SettingsUsersRoute: SettingsUsersRoute,

@@ -18,6 +18,8 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Inputs;
+using TellTail.Data.Retention;
+using TellTail.Data.Rollups;
 using TellTail.Data.Users;
 
 namespace TellTail.Migration;
@@ -90,11 +92,13 @@ public static class MetadataBackup
     /// Never backed up or replaced: the audit log (an append-only record of what happened on this server; a restore
     /// is recorded in it, never rewrites it), the sign-in cookie keys (the deployment's own, so restoring keeps
     /// sessions signed in as the restored users allow), the SAML messages already used (restoring older ones would
-    /// forget newer ones, which could then be replayed until they expire), and the object storage inputs' progress
-    /// (restoring an older copy would read again, and store twice, every object finished since).
+    /// forget newer ones, which could then be replayed until they expire), the object storage inputs' progress
+    /// (restoring an older copy would read again, and store twice, every object finished since), and the hours of late
+    /// events the rollups are still to build again (restoring older ones would forget those noted since, leaving their
+    /// events out of the rollups).
     /// </summary>
     public static readonly IReadOnlyList<Type> Excluded =
-        [typeof(AuditEntry), typeof(DataProtectionKey), typeof(UsedSamlMessage), typeof(S3InputState), typeof(S3InputObject)];
+        [typeof(AuditEntry), typeof(DataProtectionKey), typeof(UsedSamlMessage), typeof(S3InputState), typeof(S3InputObject), typeof(RollupLateHour)];
 
     private static readonly JsonSerializerOptions Values = new() { Converters = { new JsonStringEnumConverter() } };
 
@@ -456,9 +460,12 @@ public static class MetadataBackup
     /// <summary>
     /// Replaces every backed-up table with the backup's rows (ids kept) in the caller's transaction, which must be open
     /// on <paramref name="db"/>; then moves PostgreSQL identity sequences past both the restored ids and the ids used
-    /// before (an id is never handed out twice).
+    /// before (an id is never handed out twice). A rollup that isn't built here now (by data key) gets a new data key:
+    /// built again from the events, whatever the event store holds of it.
+    /// <paramref name="time"/> (default: the system clock) says when the restore runs.
     /// </summary>
-    public static async Task RestoreAsync(MetadataDbContext db, BackupContents contents, CancellationToken cancellationToken = default)
+    public static async Task RestoreAsync(
+        MetadataDbContext db, BackupContents contents, TimeProvider? time = null, CancellationToken cancellationToken = default)
     {
         if (db.Database.CurrentTransaction is null)
         {
@@ -467,7 +474,7 @@ public static class MetadataBackup
 
         try
         {
-            await ReplaceAsync(db, contents, cancellationToken);
+            await ReplaceAsync(db, contents, (time ?? TimeProvider.System).GetUtcNow(), cancellationToken);
         }
         catch (Exception ex) when (IsBusy(ex))
         {
@@ -496,7 +503,8 @@ public static class MetadataBackup
         return false;
     }
 
-    private static async Task ReplaceAsync(MetadataDbContext db, BackupContents contents, CancellationToken cancellationToken)
+    private static async Task ReplaceAsync(
+        MetadataDbContext db, BackupContents contents, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var types = Tables(db);
         var helper = db.GetService<ISqlGenerationHelper>();
@@ -510,6 +518,11 @@ public static class MetadataBackup
         }
 
         var before = db.Database.IsNpgsql() ? await SequencesAsync(db, types, cancellationToken) : [];
+
+        // How far retention may have deleted this store's events (the backup's limits replace these, as a save does).
+        var retention = await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+        // The rollups built here, by data key: their buckets are up to date.
+        var built = await db.Rollups.AsNoTracking().Select(r => r.DataKey).ToListAsync(cancellationToken);
         foreach (var type in types.Reverse())
         {
             var delete = $"DELETE FROM {Table(type)}";
@@ -533,6 +546,26 @@ public static class MetadataBackup
         {
             db.ChangeTracker.Clear();
             throw new BackupException(BackupError.Invalid, $"The backup's rows don't fit this server's metadata store: {(ex.InnerException ?? ex).Message}", ex);
+        }
+
+        if (retention is not null)
+        {
+            // Kept, with the backup's: they are about the events stored here, which the restore doesn't touch, so rollups
+            // never build late events again before them (RetentionSettings.DeletedBefore).
+            var restored = await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+            var kept = RetentionSettings.Merge(RetentionSettings.DeletedBeforeAfter(retention, now).Concat(restored?.DeletedBefore ?? []));
+            await db.RetentionSettings.ExecuteUpdateAsync(set => set.SetProperty(r => r.DeletedBefore, kept), cancellationToken);
+        }
+
+        // A restored rollup nothing here builds any more (deleted, or changed, since the backup) may have missed late events
+        // meanwhile (noted only for rollups there are): built again from the events, under a new data key. Whatever the
+        // event store holds of it: buckets it lists none of now may still have been written since.
+        var stale = await db.Rollups.AsNoTracking().Where(r => !built.Contains(r.DataKey)).Select(r => new { r.Id }).ToListAsync(cancellationToken);
+        foreach (var rollup in stale)
+        {
+            var (key, at) = (Guid.NewGuid(), now);
+            await db.Rollups.Where(r => r.Id == rollup.Id).ExecuteUpdateAsync(
+                set => set.SetProperty(r => r.DataKey, key).SetProperty(r => r.DataKeyAt, at).SetProperty(r => r.BuildError, (string?)null), cancellationToken);
         }
 
         if (db.Database.IsNpgsql())

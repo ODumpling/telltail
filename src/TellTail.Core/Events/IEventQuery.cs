@@ -98,6 +98,13 @@ public sealed record AggregateResult(IReadOnlyList<ResultColumn> Columns, IReadO
     public Drilldown? Drilldown { get; init; }
 
     /// <summary>
+    /// The rollup the result was read from, for the part of the range its rows cover (the rest from the events), for
+    /// <c>POST /api/query</c>; null (and left out of the JSON) when it was read from the events alone.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Rollups.RollupUse? Rollup { get; init; }
+
+    /// <summary>
     /// A Json column's value from the store's text: a number that isn't an integer is written as .NET writes its double
     /// (<c>1.5E+300</c>), so every backend returns the same text; anything else as the store wrote it.
     /// </summary>

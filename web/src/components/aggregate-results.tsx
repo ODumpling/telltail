@@ -5,6 +5,7 @@ import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { dragged, nearestLine, pickPoint, useOpenDrill, type Drill } from '@/components/drilldown'
 import { ExportMenu } from '@/components/export-menu'
+import { RollupHint } from '@/components/rollup-hint'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AggregateQueryResult, ResultColumn } from '@/lib/api'
@@ -33,7 +34,8 @@ export function AggregateResults({ result, drill }: { result: AggregateQueryResu
           {result.truncated && ' (more matched; narrow the time range or use wider time buckets)'}
           {view === 'chart' && series && series.hidden > 0 && `. Chart shows the ${maxSeries} largest series; the table has all.`}
         </p>
-        <div className="flex shrink-0 gap-2">
+        <div className="flex shrink-0 items-center gap-2">
+          <RollupHint rollup={result.rollup} />
           {series && (
             <div role="group" aria-label="View" className="flex gap-1">
               {(['chart', 'table'] as const).map((v) => (

@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace TellTail.Cli;
 
 /// <summary>
-/// <c>signals</c>, <c>dashboards</c>, <c>alerts</c> and <c>apikeys</c>: list, get, create, update and delete through the
+/// <c>signals</c>, <c>dashboards</c>, <c>alerts</c>, <c>rollups</c> and <c>apikeys</c>: list, get, create, update and delete through the
 /// API. Bodies are the API's own JSON, passed through: <c>get</c> prints what <c>update -f</c> takes back.
 /// </summary>
 public static class ResourceCommands
@@ -30,6 +30,23 @@ public static class ResourceCommands
                 a.TryGetProperty("muted", out var muted) && muted.ValueKind == JsonValueKind.True ? "yes" : "no", Str(a, "query")]);
         command.Subcommands.Add(Mute(host, global, muted: true));
         command.Subcommands.Add(Mute(host, global, muted: false));
+        return command;
+    }
+
+    public static Command Rollups(CliHost host, GlobalOptions global)
+    {
+        var command = Crud(
+            host, global, "rollups", "rollup", "api/rollups", "Rollups (buckets long-range queries read): list, get, create, update, delete, rebuild.",
+            ["ID", "NAME", "INTERVAL", "STATUS", "BUILT TO", "QUERY"],
+            r => [Id(r), Str(r, "name"), Str(r, "interval"), Str(r, "status"), Str(r, "builtTo"), Str(r, "query")]);
+        var id = IdArgument("The rollup's id");
+        command.Subcommands.Add(new Command("rebuild", "Build a rollup's buckets again from the events stored now.") { id }.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            await api.SendJsonAsync(HttpMethod.Post, $"api/rollups/{Format(parse.GetValue(id))}/rebuild", null, cancellationToken);
+            await host.Error.WriteLineAsync($"Rebuilding rollup {Format(parse.GetValue(id))}: queries read the events until it is built.");
+            return ExitCodes.Ok;
+        }));
         return command;
     }
 

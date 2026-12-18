@@ -251,6 +251,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         // Each table on its own: one whose drop or TTL change keeps failing doesn't hold off the other's restart.
         (int Partitions, long Rows, long Bytes) events = default, spans = default, metrics = default, profiles = default;
         ExceptionDispatchInfo? failure = null;
+        var eventsApplied = false;
         foreach (var (table, column, age) in new[]
         {
             ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans), ("metric_points", "timestamp", policy.Metrics),
@@ -285,6 +286,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
                 }
 
                 await SetTtlAsync(table, column, age, cancellationToken);
+                eventsApplied |= table == "events";
                 // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
                 if (age is not null)
                 {
@@ -295,6 +297,12 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             {
                 failure ??= ExceptionDispatchInfo.Capture(e);
             }
+        }
+
+        if (failure is { } failed && eventsApplied)
+        {
+            // The events' TTL is the policy's, whatever failed: none deletes them by an earlier one.
+            throw new RetentionIncompleteException(failed.SourceException);
         }
 
         failure?.Throw();

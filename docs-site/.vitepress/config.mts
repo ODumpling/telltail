@@ -71,6 +71,7 @@ export default defineConfig({
           { text: 'Profiles', link: '/features/profiles' },
           { text: 'Live tail and signals', link: '/features/live-tail-signals' },
           { text: 'Computed fields', link: '/features/computed-fields' },
+          { text: 'Rollups', link: '/features/rollups' },
           { text: 'Dashboards and alerts', link: '/features/dashboards-alerts' },
           { text: 'HTTP checks', link: '/features/http-checks' },
           { text: 'Pinned events', link: '/features/pinned-events' },

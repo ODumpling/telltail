@@ -28,7 +28,7 @@ public static class RetentionEndpoints
         TypedResults.Ok(ToDto(await settings.GetAsync(cancellationToken), runner.LastRun, embedded is not null));
 
     private static async Task<IResult> Save(
-        RetentionRequest request, RetentionSettingsService settings, RetentionRunner runner, IAuditLog audit,
+        RetentionRequest request, RetentionSettingsService settings, RetentionRunner runner, IAuditLog audit, TimeProvider time,
         [FromServices] DuckDbEventStore? embedded, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
@@ -44,9 +44,8 @@ public static class RetentionEndpoints
         }
 
         var rules = request.EventRules?.Select(r => new EventRetentionRule(r.Filter.Trim(), r.Days)).ToList();
-        var before = await settings.GetAsync(cancellationToken);
-        var saved = await settings.SaveAsync(
-            request.EventsDays, request.SpansDays, request.MetricsDays, request.AuditDays, rules, request.ProfilesDays, cancellationToken);
+        var (before, saved) = await settings.SaveAsync(
+            request.EventsDays, request.SpansDays, request.MetricsDays, request.AuditDays, rules, request.ProfilesDays, time.GetUtcNow(), cancellationToken);
         var changes = Changes(
             ("Events", before.EventsDays, saved.EventsDays), ("Spans", before.SpansDays, saved.SpansDays),
             ("Metrics", before.MetricsDays, saved.MetricsDays), ("Profiles", before.ProfilesDays, saved.ProfilesDays), ("Audit log", before.AuditDays, saved.AuditDays));

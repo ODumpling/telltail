@@ -2,9 +2,11 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Rollups;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Query;
+using TellTail.Query.Rollups;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
@@ -660,6 +662,125 @@ public sealed class ArchiveStoreTests : IDisposable
         var policy = new RetentionPolicy(TimeSpan.FromDays(90), null) { EventRules = [new RetentionRule(TqlParser.Parse("@Service = 'a'"), TimeSpan.FromDays(10))] };
         Assert.Equal(1, (await store.ApplyRetentionAsync(policy, Now, Ct)).SegmentsDeleted);
         Assert.Equal([segments[1].Id], (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(24)]
+    public async Task A_rollup_builds_over_more_archived_data_than_a_query_may_read_a_cache_full_at_a_time(int intervalHours)
+    {
+        var day = new DateTimeOffset(Now.AddDays(-30).UtcDateTime.Date, TimeSpan.Zero);
+        AggregateResult expected;
+        var query = TqlParser.ParseAggregate("select count(*), sum(Bytes), min(Bytes), max(Bytes) group by @Service order by @Service");
+        using (var archiving = Open())
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                var at = day.AddHours(i + 1);
+                var service = i % 2 == 0 ? "alpha" : "beta";
+                await archiving.AppendAsync(
+                    [.. Enumerable.Range(0, 3).Select(m => Event(at.AddMinutes(m), service, $"hour {i}") with
+                    {
+                        Attributes = new Dictionary<string, JsonElement> { ["Bytes"] = JsonSerializer.SerializeToElement((i * 10) + m) },
+                    })],
+                    Ct);
+                await archiving.SealAsync(Ct);
+            }
+
+            Assert.Equal(4, (await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+            expected = await archiving.AggregateAsync(new EventAggregation { Query = query, Limit = 10 }, Ct);
+            Assert.Equal(2, expected.Rows.Count);
+        }
+
+        // A cache of one byte and a query limit of one: the day is written a bucket at a time, past the query limit (and a
+        // day's bucket a segment at a time).
+        using var store = Open(cacheBytes: 1, maxQueryBytes: 1);
+        var cache = Path.Combine(_dataPath, "archive-cache");
+        var mostOnDisk = 0;
+        _archive.BeforeDownload = (_, _) =>
+        {
+            mostOnDisk = Math.Max(mostOnDisk, CachedFiles(cache));
+            return Task.CompletedTask;
+        };
+        var downloads = _archive.Downloads;
+        var shape = RollupShape.Parse("select count(*), sum(Bytes), min(Bytes), max(Bytes) group by @Service", TimeSpan.FromHours(intervalHours));
+        var key = Guid.NewGuid();
+        await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
+
+        await store.WriteRollupAsync(new RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
+
+        Assert.Equal(day.AddDays(1), (await store.ListRollupsAsync(Ct))[key].Watermark);
+        Assert.Equal(downloads + 4, _archive.Downloads);
+        Assert.True(mostOnDisk <= 1, $"{mostOnDisk} archived segments were on disk at once.");
+        var result = await store.AggregateRollupAsync(
+            new RollupAggregation
+            {
+                Key = key,
+                Match = RollupMatcher.Match(query, shape)!,
+                Events = new EventAggregation { Query = query, From = day, To = day.AddDays(1), Limit = 10 },
+                RowsFrom = day,
+                RowsTo = day.AddDays(1),
+            },
+            Ct);
+        Assert.Equal(expected.Rows, result.Rows);
+    }
+
+    // Segments archived while a rollup build reads a cacheful at a time are read from their local files (kept while it
+    // runs), as they were listed: the build downloads only what it was sized for.
+    [Fact]
+    public async Task A_rollup_build_reads_segments_archived_meanwhile_from_their_local_files()
+    {
+        var day = new DateTimeOffset(Now.AddDays(-30).UtcDateTime.Date, TimeSpan.Zero);
+        var query = TqlParser.ParseAggregate("select count(*) group by @Service order by @Service");
+        AggregateResult expected;
+        using (var archiving = Open())
+        {
+            // The later two hours archived, the earlier two local (read last: segments are read newest first).
+            foreach (var i in new[] { 2, 3, 0, 1 })
+            {
+                if (i == 0)
+                {
+                    Assert.Equal(2, (await archiving.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+                }
+
+                await archiving.AppendAsync([.. Enumerable.Range(0, 3).Select(m => Event(day.AddHours(i + 1).AddMinutes(m), i % 2 == 0 ? "alpha" : "beta", $"hour {i}"))], Ct);
+                await archiving.SealAsync(Ct);
+            }
+
+            expected = await archiving.AggregateAsync(new EventAggregation { Query = query, Limit = 10 }, Ct);
+        }
+
+        // Two archived segments, a cacheful each, then the two local ones, archived as the first download starts.
+        using var store = Open(cacheBytes: 1, maxQueryBytes: 1);
+        var archivedMeanwhile = -1;
+        _archive.BeforeDownload = async (_, _) =>
+        {
+            if (archivedMeanwhile < 0)
+            {
+                archivedMeanwhile = 0;
+                archivedMeanwhile = (await store.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived;
+            }
+        };
+        var downloads = _archive.Downloads;
+        var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
+        var key = Guid.NewGuid();
+        await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
+
+        await store.WriteRollupAsync(new RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
+
+        Assert.Equal(2, archivedMeanwhile);
+        Assert.Equal(downloads + 2, _archive.Downloads);
+        var result = await store.AggregateRollupAsync(
+            new RollupAggregation
+            {
+                Key = key,
+                Match = RollupMatcher.Match(query, shape)!,
+                Events = new EventAggregation { Query = query, From = day, To = day.AddDays(1), Limit = 10 },
+                RowsFrom = day,
+                RowsTo = day.AddDays(1),
+            },
+            Ct);
+        Assert.Equal(expected.Rows, result.Rows);
     }
 
     [Fact]

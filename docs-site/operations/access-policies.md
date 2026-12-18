@@ -28,7 +28,7 @@ Every read goes through the caller's policies on the server, on both stores:
 | Read | With a row filter | With hidden attributes |
 | --- | --- | --- |
 | Events: search (by time and by relevance), one event and its context, exports, patterns, rate changes | Only the rows it allows; counts and orders are of those rows | Removed from each event; a filter reading one is refused |
-| Queries (`/api/query`, dashboard panels, `telltail query`): aggregate and piped queries, ad-hoc filters, signals | Counted, grouped and sorted over the allowed rows only | Refused when the query, a filter, a signal or a computed field it uses reads one (in any stage: `where`, `eval`, `parse`, `stats`, `sort`, `fields`, ...) |
+| Queries (`/api/query`, dashboard panels, `telltail query`): aggregate and piped queries, ad-hoc filters, signals | Counted, grouped and sorted over the allowed rows only, also when a [rollup](/features/rollups#which-queries-read-a-rollup) answers | Refused when the query, a filter, a signal or a computed field it uses reads one (in any stage: `where`, `eval`, `parse`, `stats`, `sort`, `fields`, ...) |
 | Autocomplete (`/api/properties`) | Sampled from the allowed rows | Not listed |
 | Traces: search, one trace (waterfall) | Only the allowed spans: a trace's summary counts only them, a trace without any isn't found | Removed from spans, their events and links |
 | Live tail | Only the allowed events; the count of events a stream missed by falling behind counts only those; a regular expression of the filter that can't be decided in time, or for certain, on a value (live tail gives each value a time limit) keeps the event out. A filter that can't keep up with the events arriving (100,000 waiting for it) ends the stream with an error, and never slows ingest | Removed; a filter or signal reading one is refused |
@@ -42,7 +42,7 @@ Some reads can't be narrowed by a row filter, so they are refused (`403`, `code:
 
 **A policy that can't be applied** (its filter or a hidden name no longer parses, say after an upgrade changed TQL) lets its callers read nothing (`403`) until an Admin fixes it: **Settings › Access policies** shows the problem. Callers are told only the policy's name.
 
-What a restricted user can still see: definitions, which hold no stored data (signals, dashboards and their queries, computed fields, workspaces, alert rules they may see, notification channels), and their own query history.
+What a restricted user can still see: definitions, which hold no stored data (signals, dashboards and their queries, computed fields, rollups, workspaces, alert rules they may see, notification channels), and their own query history.
 
 ## Alert rules
 

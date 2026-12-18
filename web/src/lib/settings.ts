@@ -20,6 +20,7 @@ export const settingsSections: readonly {
     | '/settings/storage'
     | '/settings/templates'
     | '/settings/computed-fields'
+    | '/settings/rollups'
     | '/settings/pinned-events'
     | '/settings/access-tokens'
   label: string
@@ -42,6 +43,7 @@ export const settingsSections: readonly {
   { to: '/settings/storage', label: 'Storage', minimum: 'Viewer', need: 'unfiltered' },
   { to: '/settings/templates', label: 'Templates', minimum: 'Editor' },
   { to: '/settings/computed-fields', label: 'Computed fields', minimum: 'Viewer' },
+  { to: '/settings/rollups', label: 'Rollups', minimum: 'Viewer' },
   { to: '/settings/pinned-events', label: 'Pinned events', minimum: 'Viewer' },
   { to: '/settings/access-tokens', label: 'Access tokens', minimum: 'Viewer' },
 ]

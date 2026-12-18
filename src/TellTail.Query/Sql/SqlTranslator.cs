@@ -77,59 +77,68 @@ public static partial class SqlTranslator
             return context.Pipeline(query, pipeline, source, conditions, limit);
         }
 
-        context.Query(query);
+        return new SqlStatement(context.Select(query, source, conditions, limit), context.Parameters);
+    }
 
-        // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
-        // parameters) appears once.
-        var select = new List<string>();
-        for (var i = 0; i < query.GroupBy.Count; i++)
+    private sealed partial class Context
+    {
+        // A select query's SQL over source (see TranslateAggregate).
+        public string Select(AggregateQuery query, string source, IReadOnlyList<string> conditions, string limit)
         {
-            select.Add($"{context.GroupKey(query.GroupBy[i])} AS g{i}");
-        }
+            Query(query);
 
-        for (var i = 0; i < query.Aggregates.Count; i++)
-        {
-            select.Add($"{context.Aggregate(query.Aggregates[i])} AS a{i}");
-            context.AggregateAliases[query.Aggregates[i].ToString()] = $"a{i}";
-        }
+            // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
+            // parameters) appears once.
+            var select = new List<string>();
+            for (var i = 0; i < query.GroupBy.Count; i++)
+            {
+                select.Add($"{GroupKey(query.GroupBy[i])} AS g{i}");
+            }
 
-        var where = new List<string>(conditions);
-        if (query.Where is not null)
-        {
-            where.Add(context.Condition(query.Where).ToString());
-        }
+            for (var i = 0; i < query.Aggregates.Count; i++)
+            {
+                select.Add($"{Aggregate(query.Aggregates[i])} AS a{i}");
+                AggregateAliases[query.Aggregates[i].ToString()] = $"a{i}";
+            }
 
-        var sql = new StringBuilder("SELECT ").AppendJoin(", ", select).Append(" FROM ").Append(source);
-        if (where.Count > 0)
-        {
-            sql.Append(" WHERE ").AppendJoin(" AND ", where);
-        }
+            var where = new List<string>(conditions);
+            if (query.Where is not null)
+            {
+                where.Add(Condition(query.Where).ToString());
+            }
 
-        if (query.GroupBy.Count > 0)
-        {
-            sql.Append(" GROUP BY ").AppendJoin(", ", Enumerable.Range(0, query.GroupBy.Count).Select(i => $"g{i}"));
-        }
+            var sql = new StringBuilder("SELECT ").AppendJoin(", ", select).Append(" FROM ").Append(source);
+            if (where.Count > 0)
+            {
+                sql.Append(" WHERE ").AppendJoin(" AND ", where);
+            }
 
-        if (query.Having is not null)
-        {
-            sql.Append(" HAVING ");
-            context.Write(query.Having, sql);
-        }
+            if (query.GroupBy.Count > 0)
+            {
+                sql.Append(" GROUP BY ").AppendJoin(", ", Enumerable.Range(0, query.GroupBy.Count).Select(i => $"g{i}"));
+            }
 
-        if (query.GroupBy.Count > 0 || query.OrderBy.Count > 0)
-        {
-            // The query's order, then the default one, which also breaks its ties (each group has its own keys).
-            var keys = Enumerable.Range(0, query.GroupBy.Count).ToList();
-            var time = keys.Where(i => query.GroupBy[i] is TimeBucket).ToList();
-            var order = query.OrderBy.SelectMany(context.OrderKey)
-                .Concat(time.Select(i => $"g{i} ASC"))
-                .Concat(context.OrderKey(new OrderKey(query.Aggregates[0], Descending: true, query.Aggregates[0].Span)))
-                .Concat(keys.Except(time).Select(i => $"g{i} ASC NULLS LAST"));
-            sql.Append(" ORDER BY ").AppendJoin(", ", order);
-        }
+            if (query.Having is not null)
+            {
+                sql.Append(" HAVING ");
+                Write(query.Having, sql);
+            }
 
-        sql.Append(" LIMIT ").Append(limit);
-        return new SqlStatement(sql.ToString(), context.Parameters);
+            if (query.GroupBy.Count > 0 || query.OrderBy.Count > 0)
+            {
+                // The query's order, then the default one, which also breaks its ties (each group has its own keys).
+                var keys = Enumerable.Range(0, query.GroupBy.Count).ToList();
+                var time = keys.Where(i => query.GroupBy[i] is TimeBucket).ToList();
+                var order = query.OrderBy.SelectMany(OrderKey)
+                    .Concat(time.Select(i => $"g{i} ASC"))
+                    .Concat(OrderKey(new OrderKey(query.Aggregates[0], Descending: true, query.Aggregates[0].Span)))
+                    .Concat(keys.Except(time).Select(i => $"g{i} ASC NULLS LAST"));
+                sql.Append(" ORDER BY ").AppendJoin(", ", order);
+            }
+
+            sql.Append(" LIMIT ").Append(limit);
+            return sql.ToString();
+        }
     }
 
     private static (string Column, SqlType Type, bool Nullable) Column(BuiltIn field, TqlTarget target) => field switch
@@ -170,7 +179,13 @@ public static partial class SqlTranslator
     {
         public List<SqlParameter> Parameters { get; } = [];
 
-        private (string Column, SqlType Type, bool Nullable) Column(BuiltIn field) => SqlTranslator.Column(field, target);
+        private (string Column, SqlType Type, bool Nullable) Column(BuiltIn field)
+        {
+            var column = SqlTranslator.Column(field, target);
+
+            // Over a rollup's rows, a key is its column there (it holds the value the event's column did).
+            return _rollup is { } rollup && rollup.Properties.TryGetValue("@" + field, out var key) ? (key, column.Type, column.Nullable) : column;
+        }
 
         // An aggregate query's aggregates (by their text) and their result column aliases: having and order by read
         // a selected aggregate from its column.
@@ -261,7 +276,7 @@ public static partial class SqlTranslator
             }
         }
 
-        public SqlFragment GroupKey(GroupKey key) => key switch
+        public SqlFragment GroupKey(GroupKey key) => _rollup is not null ? RollupGroupKey(key) : key switch
         {
             TimeBucket bucket => dialect.TimeBucket(Column(BuiltIn.Timestamp).Column, Bind((long)bucket.Width.TotalMilliseconds, SqlType.Integer)),
             PropertyGroup group => Value(group.Property),
@@ -271,6 +286,11 @@ public static partial class SqlTranslator
 
         public SqlFragment Aggregate(Aggregate aggregate)
         {
+            if (_rollup is not null)
+            {
+                return RollupAggregate(aggregate);
+            }
+
             if (aggregate.Argument is null)
             {
                 return "count(*)";
@@ -712,7 +732,7 @@ public static partial class SqlTranslator
             {
                 // Severity, not alphabetical. The parser only lets canonical names through; other stored levels have no rank (false).
                 var rank = BuiltInExtensions.Severity(((StringLiteral)c.Value).Value);
-                return $"coalesce({LevelRank()} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
+                return $"coalesce({LevelRank(Column(BuiltIn.Level).Column)} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
             }
 
             var (value, type) = c.Value is NowLiteral current ? (now + current.Offset, SqlType.Timestamp) : Value(c.Value);
@@ -1037,7 +1057,8 @@ public static partial class SqlTranslator
             });
         }
 
-        private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Key(resource.Key));
+        private string Resource(ResourceProperty resource) =>
+            _rollup is { } rollup && rollup.Properties.TryGetValue(resource.ToString(), out var key) ? key : dialect.MapValue(ResourceColumn, Key(resource.Key));
 
         // In an in list, each read of the property goes through the same parameter (a resource key: its terms read the
         // map each), so the SQL repeats one expression rather than one per read.

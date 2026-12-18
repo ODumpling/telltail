@@ -582,24 +582,32 @@ public sealed partial class DuckDbEventStore
     /// </summary>
     private QueryLease EnterMaintenance() => new(this, limit: null);
 
-    /// <summary><paramref name="segments"/> with each path made the full path of a file to read (archived ones downloaded).</summary>
-    private async Task<List<SegmentFile>> FetchAsync(IReadOnlyList<SegmentFile> segments, CancellationToken cancellationToken)
+    /// <summary>
+    /// <paramref name="segments"/> with each path made the full path of a file to read (archived ones downloaded; with
+    /// <paramref name="archived"/>, only those it holds: the others were local when listed, and their files stay while
+    /// the query that listed them runs).
+    /// </summary>
+    private async Task<List<SegmentFile>> FetchAsync(
+        IReadOnlyList<SegmentFile> segments, CancellationToken cancellationToken, IReadOnlySet<string>? archived = null)
     {
-        var paths = await ReadPathsAsync([.. segments.Select(s => s.Path)], cancellationToken);
+        var paths = await ReadPathsAsync([.. segments.Select(s => s.Path)], cancellationToken, archived);
         return [.. segments.Select((s, i) => s with { Path = paths[i] })];
     }
 
     /// <summary>
     /// The full path of a file to read for each segment path (relative, as cataloged): local segments' own files, archived
-    /// ones' downloads, pinned until the current query (<see cref="EnterQuery"/>) exits. Fetches run a few at a time and
-    /// stop on <paramref name="cancellationToken"/>.
+    /// ones' downloads, pinned until the current query (<see cref="EnterQuery"/>) exits; with
+    /// <paramref name="archivedWhenListed"/>, only those it holds are downloaded (the others' local files stay while the
+    /// query that listed them runs, archived since or not). Fetches run a few at a time and stop on
+    /// <paramref name="cancellationToken"/>.
     /// </summary>
-    private async Task<string[]> ReadPathsAsync(IReadOnlyList<string> relativePaths, CancellationToken cancellationToken)
+    private async Task<string[]> ReadPathsAsync(
+        IReadOnlyList<string> relativePaths, CancellationToken cancellationToken, IReadOnlySet<string>? archivedWhenListed = null)
     {
         var paths = relativePaths.Select(FullPath).ToArray();
         var archived = relativePaths
             .Select((path, i) => (Path: path, Index: i, Archived: _archived.GetValueOrDefault(path)))
-            .Where(p => p.Archived is not null)
+            .Where(p => p.Archived is not null && (archivedWhenListed is null || archivedWhenListed.Contains(p.Path)))
             .ToList();
         if (archived.Count == 0)
         {

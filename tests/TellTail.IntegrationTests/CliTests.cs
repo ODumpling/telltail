@@ -299,6 +299,35 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task Rollups_are_created_listed_rebuilt_and_deleted()
+    {
+        var token = await AccessTokenAsync();
+
+        var created = await RunAsync(
+            ["rollups", "create", "-f", "-", "--token", token], stdin: """{"name":"Levels","query":"select count(*) group by @Level","interval":"5m"}""");
+        Assert.Equal(0, created.Code);
+        var id = JsonDocument.Parse(created.Out).RootElement.GetProperty("id").GetInt32();
+
+        var list = await RunAsync(["rollups", "list", "--token", token]);
+        Assert.StartsWith("ID", list.Out, StringComparison.Ordinal);
+        Assert.Contains("INTERVAL", list.Out, StringComparison.Ordinal);
+        Assert.Contains("Levels", list.Out, StringComparison.Ordinal);
+        Assert.Contains("select count(*) group by @Level", list.Out, StringComparison.Ordinal);
+
+        var rebuilt = await RunAsync(["rollups", "rebuild", $"{id}", "--token", token]);
+        Assert.Equal(0, rebuilt.Code);
+        Assert.Contains($"Rebuilding rollup {id}", rebuilt.Error, StringComparison.Ordinal);
+        Assert.Equal(ExitCodes.NotFound, (await RunAsync(["rollups", "rebuild", "999", "--token", token])).Code);
+
+        var invalid = await RunAsync(
+            ["rollups", "create", "-f", "-", "--token", token], stdin: """{"name":"P95","query":"select percentile(Elapsed, 95)","interval":"5m"}""");
+        Assert.Equal(ExitCodes.Invalid, invalid.Code);
+
+        Assert.Equal(0, (await RunAsync(["rollups", "delete", $"{id}", "--token", token])).Code);
+        Assert.Equal(ExitCodes.NotFound, (await RunAsync(["rollups", "get", $"{id}", "--token", token])).Code);
+    }
+
+    [Fact]
     public async Task Templates_export_to_a_directory_and_import_back_with_a_dry_run_first()
     {
         var token = await AccessTokenAsync();

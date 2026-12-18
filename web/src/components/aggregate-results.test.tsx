@@ -64,6 +64,7 @@ describe('Aggregate queries', () => {
     expect(call[1]?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
     expect(JSON.parse(String(call[1]?.body))).toEqual({ query: 'select count(*) group by time(1h), @Service', limit: 10_000 })
     expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('/api/events'))).toBe(false)
+    expect(screen.queryByText(/From rollup/)).not.toBeInTheDocument()
 
     const plot = plots.at(-1)!
     expect(plot.options.series.slice(1).map((s) => s.label)).toEqual(['api', 'web', '(none)'])
@@ -94,6 +95,17 @@ describe('Aggregate queries', () => {
       [expect.any(String), 'api', '1'],
       [expect.any(String), '(none)', '1'],
     ])
+  })
+
+  it('says when a rollup answered part of the range, and over when', async () => {
+    stubApi(() => Response.json({ ...byService, rollup: { id: 3, name: 'Requests', from: null, to: '2026-12-03T12:00:00Z' } }))
+
+    renderApp(`/events?filter=${encodeURIComponent('select count(*) group by time(1h), @Service')}`)
+
+    const hint = await screen.findByText('From rollup Requests')
+    const description = `Read from rollup Requests from the start to ${new Date('2026-12-03T12:00:00Z').toLocaleString()}, and from the events for the rest of the range. Its buckets still count events retention has deleted since.`
+    expect(hint.parentElement).toHaveAttribute('title', description)
+    expect(hint.parentElement).toHaveTextContent(description)
   })
 
   it('shows results without a time bucket as a table only, with JSON values', async () => {

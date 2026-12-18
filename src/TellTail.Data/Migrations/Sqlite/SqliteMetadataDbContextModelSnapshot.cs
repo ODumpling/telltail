@@ -1461,6 +1461,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<int?>("AuditDays")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("DeletedBefore")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("EventRules")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
@@ -1488,8 +1494,89 @@ namespace TellTail.Data.Migrations.Sqlite
                         {
                             Id = 1,
                             AuditDays = 365,
+                            DeletedBefore = "[]",
                             EventRules = "[]"
                         });
+                });
+
+            modelBuilder.Entity("TellTail.Data.Rollups.RollupDefinition", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("BuildError")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("DataKey")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("DataKeyAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Description")
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<TimeSpan>("Interval")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("NormalizedName")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Query")
+                        .IsRequired()
+                        .HasMaxLength(4096)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("RetainDays")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("NormalizedName")
+                        .IsUnique();
+
+                    b.ToTable("Rollups", (string)null);
+                });
+
+            modelBuilder.Entity("TellTail.Data.Rollups.RollupLateHour", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid?>("DataKey")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("FromTicks")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("Hour")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("Queued")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Hour");
+
+                    b.ToTable("RollupLateHours", (string)null);
                 });
 
             modelBuilder.Entity("TellTail.Data.Signals.Signal", b =>

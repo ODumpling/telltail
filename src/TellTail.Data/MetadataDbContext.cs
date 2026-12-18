@@ -29,6 +29,7 @@ using TellTail.Data.Plugins;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
+using TellTail.Data.Rollups;
 using TellTail.Data.Signals;
 using TellTail.Data.Users;
 using TellTail.Data.Workspaces;
@@ -86,6 +87,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<ComputedField> ComputedFields => Set<ComputedField>();
 
+    public DbSet<RollupDefinition> Rollups => Set<RollupDefinition>();
+
+    public DbSet<RollupLateHour> RollupLateHours => Set<RollupLateHour>();
+
     public DbSet<QueryHistoryEntry> QueryHistory => Set<QueryHistoryEntry>();
 
     public DbSet<Workspace> Workspaces => Set<Workspace>();
@@ -118,6 +123,12 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             new ValueComparer<List<EventRetentionRule>>(
                 (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, rule) => HashCode.Combine(hash, rule)), v => new List<EventRetentionRule>(v)))
             .HasDefaultValue(new List<EventRetentionRule>());
+        retention.Property(r => r.DeletedBefore).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<List<RetentionBoundary>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<List<RetentionBoundary>>(
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, b) => HashCode.Combine(hash, b)), v => new List<RetentionBoundary>(v)))
+            .HasDefaultValue(new List<RetentionBoundary>());
         retention.HasData(new RetentionSettings());
 
         var redaction = modelBuilder.Entity<RedactionSettings>();
@@ -342,6 +353,18 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         computed.Property(c => c.Expression).HasMaxLength(TellTail.Query.ComputedFields.MaxDefinitionLength);
         computed.Property(c => c.Description).HasMaxLength(ComputedField.MaxDescriptionLength);
         computed.Ignore(c => c.Definition);
+
+        var rollup = modelBuilder.Entity<RollupDefinition>();
+        rollup.ToTable("Rollups");
+        rollup.Property(r => r.Name).HasMaxLength(RollupDefinition.MaxNameLength);
+        rollup.Property(r => r.NormalizedName).HasMaxLength(RollupDefinition.MaxNameLength);
+        rollup.HasIndex(r => r.NormalizedName).IsUnique();
+        rollup.Property(r => r.Description).HasMaxLength(RollupDefinition.MaxDescriptionLength);
+        rollup.Property(r => r.Query).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
+        rollup.Property(r => r.BuildError).HasMaxLength(RollupDefinition.MaxBuildErrorLength);
+
+        // Every save and every leader pass looks notes up by hour.
+        modelBuilder.Entity<RollupLateHour>().ToTable("RollupLateHours").HasIndex(h => h.Hour);
 
         var pin = modelBuilder.Entity<PinnedEvent>();
         pin.HasKey(p => p.EventId);
