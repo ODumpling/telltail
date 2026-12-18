@@ -484,6 +484,37 @@ public sealed class TenantTests : IDisposable
         Assert.InRange(tenant.GetProperty("lastErrorAt").GetDateTimeOffset(), DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddSeconds(5));
     }
 
+    [Fact]
+    public async Task Snapshots_go_to_a_folder_for_each_tenant_that_its_admins_arent_shown()
+    {
+        var destination = Directory.CreateTempSubdirectory("telltail-tenant-snapshots-").FullName;
+        try
+        {
+            await using var server = Server(("Tenants:Defaults:Snapshots:Destination", destination));
+            var acme = await server.CreateTenantAsync(await server.SuperAdminAsync(), "acme");
+            var started = await acme.PostAsync("/api/admin/snapshots", null, Ct);
+            Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
+            Assert.Equal(JsonValueKind.Null, (await started.JsonAsync()).GetProperty("destination").ValueKind);
+
+            JsonElement status = default;
+            await Tenancy.EventuallyAsync(
+                async () => (status = await acme.GetFromJsonAsync<JsonElement>("/api/admin/snapshots", Ct)).GetProperty("lastRun").ValueKind != JsonValueKind.Null, "the snapshot");
+            Assert.True(status.GetProperty("lastRun").GetProperty("succeeded").GetBoolean(), status.ToString());
+            Assert.True(status.GetProperty("configured").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, status.GetProperty("destination").ValueKind);
+            Assert.StartsWith("acme-", Path.GetFileName(Assert.Single(Directory.GetDirectories(destination))), StringComparison.Ordinal);
+
+            var audit = await acme.GetFromJsonAsync<JsonElement>("/api/audit?action=snapshot", Ct);
+            var details = audit.GetProperty("entries").EnumerateArray().Select(e => e.GetProperty("details").GetString()!).ToList();
+            Assert.Equal(2, details.Count);
+            Assert.All(details, text => Assert.DoesNotContain(Path.GetFileName(destination), text, StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(destination, recursive: true);
+        }
+    }
+
     private sealed class Failing : Microsoft.AspNetCore.Hosting.IStartupFilter
     {
         public Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> Configure(Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> next) => app =>

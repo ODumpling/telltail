@@ -403,7 +403,7 @@ public sealed partial class EventSnapshotService(
             _lastSuccess = run;
             await AuditAsync(
                 AuditOutcome.Success,
-                $"{how}: snapshot {manifest.Id} to {Location}; {Count(manifest.Segments, "segment")}, "
+                to => $"{how}: snapshot {manifest.Id}{to}; {Count(manifest.Segments, "segment")}, "
                 + $"{Count(manifest.HotRows, "unsealed row")}, {Count(manifest.Files.Count, "file")} ({manifest.CopiedFiles.ToString(CultureInfo.InvariantCulture)} copied, "
                 + $"{manifest.CopiedBytes.ToString(CultureInfo.InvariantCulture)} bytes; {Count(manifest.VerifiedFiles, "reused file")} checked, "
                 + $"{manifest.RepairedFiles.Count.ToString(CultureInfo.InvariantCulture)} copied again); deleted {Count(pruned.SnapshotsDeleted, "older snapshot")}"
@@ -417,7 +417,7 @@ public sealed partial class EventSnapshotService(
             {
                 // Not the exception's message: it may carry what the destination said. The log has it.
                 var why = ex is SnapshotException refused ? $" ({refused.Error})" : "";
-                await AuditAsync(AuditOutcome.Failure, $"{how}: snapshot {id} to {Location} failed{why}; see the server log");
+                await AuditAsync(AuditOutcome.Failure, to => $"{how}: snapshot {id}{to} failed{why}; see the server log");
             }
             catch (Exception auditError)
             {
@@ -447,11 +447,13 @@ public sealed partial class EventSnapshotService(
         return run;
     }
 
-    private async Task AuditAsync(AuditOutcome outcome, string details)
+    /// <summary><paramref name="details"/> is given where to (<c> to /backups</c>): nothing in a tenant (<see cref="TenantContainer.Shown"/>).</summary>
+    private async Task AuditAsync(AuditOutcome outcome, Func<string, string> details)
     {
         await using var scope = scopes.CreateAsyncScope();
+        var to = scope.ServiceProvider.GetService<TenantContext>().Shown(Location) is { } location ? $" to {location}" : "";
         await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
-            AuditActions.SnapshotCreate, SnapshotEndpoints.Target, details, outcome, AuditActor.System("event snapshot"), CancellationToken.None);
+            AuditActions.SnapshotCreate, SnapshotEndpoints.Target, details(to), outcome, AuditActor.System("event snapshot"), CancellationToken.None);
     }
 
     private static string Count(long n, string noun) => n == 1 ? $"1 {noun}" : $"{n.ToString(CultureInfo.InvariantCulture)} {noun}s";

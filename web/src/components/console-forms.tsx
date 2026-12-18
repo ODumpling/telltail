@@ -40,6 +40,7 @@ export function ConsoleForm({
         if (!pending) onSubmit()
       }}
     >
+      <h2 className="font-medium">{label}</h2>
       {children}
       {error && (
         <p role="alert" className="text-sm text-destructive">

@@ -58,7 +58,12 @@ function Snapshots({ status }: { status: SnapshotStatus }) {
     <div className="flex flex-col gap-3">
       <p className="text-sm text-muted-foreground">
         Segments, the catalog and recent events, copied to{' '}
-        <code className="font-mono break-all">{status.destination}</code>. Each snapshot copies only files the earlier
+        {status.destination ? (
+          <code className="font-mono break-all">{status.destination}</code>
+        ) : (
+          'where the server’s operator chose'
+        )}
+        . Each snapshot copies only files the earlier
         ones don’t have.{' '}
         {schedule.enabled ? (
           <>

@@ -267,7 +267,7 @@ function InstalledPlugins() {
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
           Plugins are installed on the server’s host, not here: each is a folder with a{' '}
           <code className="font-mono">telltail-plugin.json</code> manifest
-          {data ? (
+          {data?.path ? (
             <>
               {' '}
               in <code className="font-mono break-all">{data.path}</code>

@@ -315,8 +315,14 @@ function Schedule({ status }: { status: BackupStatus }) {
   return (
     <div className="flex flex-col gap-3">
       <p className="text-sm text-muted-foreground">
-        Every {formatEvery(schedule.intervalSeconds)} to <code className="font-mono break-all">{schedule.directory}</code>,
-        keeping {keep}.{status.nextRunAt ? ` Next: ${formatDateTime(status.nextRunAt)}.` : ''}
+        Every {formatEvery(schedule.intervalSeconds)}
+        {schedule.directory && (
+          <>
+            {' '}
+            to <code className="font-mono break-all">{schedule.directory}</code>
+          </>
+        )}
+        , keeping {keep}.{status.nextRunAt ? ` Next: ${formatDateTime(status.nextRunAt)}.` : ''}
       </p>
       {lastRun && !lastRun.succeeded ? (
         <p role="alert" className="text-sm text-destructive">

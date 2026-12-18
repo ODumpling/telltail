@@ -1865,8 +1865,8 @@ export async function runRetention(): Promise<RetentionRun> {
   return (await (await send('POST', '/api/retention/run')).json()) as RetentionRun
 }
 
-/** Scheduled metadata backups (`Backup:*` settings); `maxAgeSeconds` 0 keeps them by count only. */
-export type BackupSchedule = { enabled: boolean; directory: string; intervalSeconds: number; retain: number; maxAgeSeconds: number }
+/** Scheduled metadata backups (`Backup:*` settings); `maxAgeSeconds` 0 keeps them by count only, `directory` is null in a tenant. */
+export type BackupSchedule = { enabled: boolean; directory: string | null; intervalSeconds: number; retain: number; maxAgeSeconds: number }
 
 /** A scheduled backup on this node since it started; `error` says why it failed. */
 export type BackupRun = { at: string; succeeded: boolean; file: string | null; rows: number; error: string | null }
@@ -1983,8 +1983,8 @@ export const snapshotStatusQuery = queryOptions({
  * Starts a snapshot in the background; its `id` is followed in the status (`currentId`, then `lastRun`). A refusal (one is
  * already running, no destination, ClickHouse) is an {@link ApiError}.
  */
-export async function createSnapshot(): Promise<{ id: string; destination: string }> {
-  return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string }
+export async function createSnapshot(): Promise<{ id: string; destination: string | null }> {
+  return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string | null }
 }
 
 /** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */
@@ -3187,7 +3187,7 @@ export type PluginsInfo = {
   /** `Plugins:Enabled` on this node. */
   enabled: boolean
   /** The plugins folder on this node. */
-  path: string
+  path: string | null
   plugins: InstalledPlugin[]
   /** Folders that couldn't be loaded, and why. */
   errors: { folder: string; error: string }[]

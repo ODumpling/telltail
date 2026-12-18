@@ -61,7 +61,7 @@ jobs:
       # are split over two shards to keep the longest chain short.
       # browser: the slowest class (browser ingest, about 12 minutes), with the object storage tests, which pull an image.
       TEST_SHARDS: |
-        clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClickHouseSpillMemoryTests AccessControlClickHouseTests
+        clickhouse: ClickHouseConformanceTests ClickHouseStorageTests ClusterTests ClusterTenantIsolationTests TenantClusterTests ClickHouseSpillMemoryTests AccessControlClickHouseTests
         clickhouse-current: CurrentClickHouseConformanceTests ClickHouse269ConformanceTests CurrentClickHouseSpillMemoryTests
         migrated: MigratedConformanceTests EventMigrationTests StorageMigrationTests
         migrated-current: CurrentMigratedConformanceTests CurrentClickHouseEventMigrationTests

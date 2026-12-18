@@ -55,6 +55,12 @@ internal sealed class TenantErrors
 
 internal static class TenantContainer
 {
+    /// <summary>
+    /// What an endpoint says of where the server keeps something (a folder, a bucket): null in a tenant
+    /// (<paramref name="tenant"/> set), whose Admins may not be the operator's.
+    /// </summary>
+    public static string? Shown(this TenantContext? tenant, string? location) => tenant is null ? location : null;
+
     /// <summary>The tenant whose container <paramref name="builder"/> builds; null for the process's own.</summary>
     public static TenantContext? Tenant(this IHostApplicationBuilder builder) =>
         builder.Properties.TryGetValue(typeof(TenantContext), out var tenant) ? (TenantContext)tenant : null;

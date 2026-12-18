@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
@@ -25,7 +26,7 @@ public static partial class BackupEndpoints
         return api;
     }
 
-    private static IResult GetStatus(MetadataBackups backups, IOptions<BackupOptions> options)
+    private static IResult GetStatus(MetadataBackups backups, IOptions<BackupOptions> options, [FromServices] TenantContext? tenant)
     {
         var settings = options.Value;
         IReadOnlyList<BackupFile> files;
@@ -41,7 +42,7 @@ public static partial class BackupEndpoints
         }
 
         return TypedResults.Ok(new BackupStatusDto(
-            new ScheduleDto(settings.Enabled, backups.Directory, (int)settings.Interval.TotalSeconds, settings.Retain, (int)settings.MaxAge.TotalSeconds),
+            new ScheduleDto(settings.Enabled, tenant.Shown(backups.Directory), (int)settings.Interval.TotalSeconds, settings.Retain, (int)settings.MaxAge.TotalSeconds),
             backups.LastRun,
             backups.LastSuccess?.At,
             settings.Enabled ? backups.NextDue() : null,
@@ -255,7 +256,7 @@ public static partial class BackupEndpoints
 
     /// <param name="IntervalSeconds">Time between scheduled backups.</param>
     /// <param name="MaxAgeSeconds">0: kept by count only.</param>
-    public sealed record ScheduleDto(bool Enabled, string Directory, int IntervalSeconds, int Retain, int MaxAgeSeconds);
+    public sealed record ScheduleDto(bool Enabled, string? Directory, int IntervalSeconds, int Retain, int MaxAgeSeconds);
 
     /// <param name="LastRun">This node's last scheduled backup since it started (in scaled mode the leader writes them).</param>
     /// <param name="NextRunAt">When the next scheduled backup is due (null when off).</param>

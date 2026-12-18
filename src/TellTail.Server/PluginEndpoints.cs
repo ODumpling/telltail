@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
 using TellTail.Data.Audit;
@@ -36,12 +37,12 @@ public static class PluginEndpoints
         return api;
     }
 
-    private static IResult ListPlugins(PluginCatalog catalog, PluginSupervisor supervisor)
+    private static IResult ListPlugins(PluginCatalog catalog, PluginSupervisor supervisor, [FromServices] TenantContext? tenant)
     {
         var scan = catalog.Scan();
         return TypedResults.Ok(new PluginsDto(
             supervisor.Enabled,
-            catalog.Root,
+            tenant.Shown(catalog.Root),
             [.. scan.Plugins.OrderBy(p => p.Manifest.Name, StringComparer.OrdinalIgnoreCase).Select(p => ToDto(p.Manifest, Path.GetFileName(p.Folder)))],
             [.. scan.Errors.Select(e => new PluginErrorDto(e.Folder, e.Error))]));
     }
@@ -387,7 +388,8 @@ public static class PluginEndpoints
     /// <param name="Enabled">Whether this node runs plugins (<c>Plugins:Enabled</c>).</param>
     /// <param name="Path">The folder plugins are installed in, on this node.</param>
     /// <param name="Errors">Folders that couldn't be loaded, and why.</param>
-    public sealed record PluginsDto(bool Enabled, string Path, IReadOnlyList<PluginDto> Plugins, IReadOnlyList<PluginErrorDto> Errors);
+    /// <param name="Path">The plugins folder; null in a tenant, whose Admins don't install plugins.</param>
+    public sealed record PluginsDto(bool Enabled, string? Path, IReadOnlyList<PluginDto> Plugins, IReadOnlyList<PluginErrorDto> Errors);
 
     /// <param name="Folder">The plugin's folder name under the plugins folder.</param>
     public sealed record PluginDto(

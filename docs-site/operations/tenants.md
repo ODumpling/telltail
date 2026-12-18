@@ -8,7 +8,7 @@ One TellTail can host several **tenants**: isolated teams or customers, each wit
 | `acme.logs.example.com` | The tenant `acme` |
 | `admin.logs.example.com` | The **console**, where super-admins create, rename, disable and delete tenants |
 
-To its users a tenant is a TellTail of its own: they sign in at its address, and its Admins manage its users, keys and settings. Nothing in it shows that there are others.
+To its users a tenant is a TellTail of its own: they sign in at its address, and its Admins manage its users, keys and settings. Nothing in it shows that there are others, or where the server keeps its files.
 
 ## How tenants are kept apart
 
@@ -58,7 +58,7 @@ The server may run while the command does. A tenant takes requests as soon as it
 
 ### Behind a proxy
 
-The proxy must pass the `Host` header on unchanged (`proxy_set_header Host $host;` in nginx; Caddy, Traefik and Kubernetes Ingresses do by default). `X-Forwarded-Host` isn't read. If you set `AllowedHosts`, include `*.logs.example.com`. In the [Helm chart](/operations/scaling#kubernetes-helm), add the wildcard host to `ingress.hosts` and `ingress.tls`, and the settings to `env`.
+The proxy must pass the `Host` header on unchanged (`proxy_set_header Host $host;` in nginx; Caddy, Traefik and Kubernetes Ingresses do by default). `X-Forwarded-Host` isn't read. If you set `AllowedHosts`, include `*.logs.example.com`. In the [Helm chart](/operations/scaling#kubernetes-helm), add the base domain and the wildcard host (`*.logs.example.com`) to `ingress.hosts` and `ingress.tls` (and to `otlpGrpcIngress`, if you use it), and the settings to `env`.
 
 Agents and SDKs send to the tenant's address: `https://acme.logs.example.com/v1/logs`, or OTLP/gRPC to the same port as before with the tenant's host name (it picks the tenant there too).
 

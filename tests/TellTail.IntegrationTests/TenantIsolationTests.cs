@@ -368,6 +368,12 @@ public abstract class TenantIsolationTests(TenantIsolationFixture fixture)
                 }
 
                 AssertNothingOfOthers(home, endpoint, body);
+
+                // Where the server keeps things is the operator's business, not a tenant's.
+                if (home != fixture.Default && body.Replace(@"\\", @"\", StringComparison.Ordinal).Contains(fixture.Server.DataPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    problems.Add($"{home.Host} {endpoint} shows a path on the server: {body}");
+                }
             }
         }
 
