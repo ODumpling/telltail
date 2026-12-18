@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
@@ -246,6 +247,50 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
         Assert.Empty(audit.GetProperty("entries").EnumerateArray());
     }
 
+    // An hour noted again just as the leader deletes the note it built it from: the new note waits behind the hours noted
+    // since, as one saved before or after does, rather than taking the turn of a note already built.
+    [Fact]
+    public async Task An_hour_noted_again_while_its_note_is_deleted_waits_its_turn_on_postgres()
+    {
+        var connection = NewDatabase();
+        var race = new AfterDelete("RollupLateHours");
+        await using var server = TellTailFactory.WithDataPath(
+            _dataPath, PostgresSettings(connection), services: services => services.ConfigureDbContext<PostgresMetadataDbContext>(o => o.AddInterceptors(race)));
+        var admin = server.CreateAuthenticatedClient();
+        var hour = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddHours(-5), TimeSpan.FromHours(1));
+        async Task IngestAsync(int minute) =>
+            (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(minute), message = "m" } }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PostAsJsonAsync("/api/rollups", new { name = "count", query = "select count(*)", interval = "1h" }, Ct)).EnsureSuccessStatusCode();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var late = server.Services.GetRequiredService<RollupLateEvents>();
+        await IngestAsync(10);
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        await late.FlushAsync(Ct);
+        await IngestAsync(20);
+
+        // The save of that event's note starts once the leader has deleted the first, and waits for the leader's commit.
+        Task? saving = null;
+        race.Arm(async () =>
+        {
+            saving = Task.Run(() => late.FlushAsync(Ct), Ct);
+            await using var watching = new NpgsqlConnection(connection);
+            await watching.OpenAsync(Ct);
+            await using var waiting = new NpgsqlCommand(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'", watching);
+            while (!saving.IsCompleted && (long)(await waiting.ExecuteScalarAsync(Ct))! == 0)
+            {
+                await Task.Delay(10, Ct);
+            }
+        });
+        var pass = await runner.RunAsync(cancellationToken: Ct);
+        Assert.Equal((1, (string?)null), (pass.LateHours, pass.Error));
+        Assert.NotNull(saving);
+        await saving;
+
+        await using var db = Postgres(connection);
+        Assert.Null((await db.RollupLateHours.AsNoTracking().SingleAsync(Ct)).Queued);
+    }
+
     [Fact]
     public async Task An_alert_rule_whose_channel_is_deleted_mid_save_is_a_conflict_on_postgres()
     {
@@ -470,6 +515,25 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
 
     private static PostgresMetadataDbContext Postgres(string connection) =>
         new(new DbContextOptionsBuilder<PostgresMetadataDbContext>().UseNpgsql(connection).Options);
+
+    /// <summary>Once armed, runs an action just after the next delete from <c>table</c>, inside its transaction.</summary>
+    private sealed class AfterDelete(string table) : DbCommandInterceptor
+    {
+        private Func<Task>? _action;
+
+        public void Arm(Func<Task> action) => _action = action;
+
+        public override async ValueTask<int> NonQueryExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData, int result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains($"DELETE FROM \"{table}\"", StringComparison.Ordinal) && Interlocked.Exchange(ref _action, null) is { } action)
+            {
+                await action();
+            }
+
+            return result;
+        }
+    }
 
     /// <summary>Once armed, commits an action on its own connection just before the next save that touches <c>table</c>.</summary>
     internal sealed class RaceOnSave(string table) : SaveChangesInterceptor

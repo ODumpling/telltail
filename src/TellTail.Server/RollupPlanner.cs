@@ -78,9 +78,10 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// Answers a <c>select</c> query from a rollup when one matches it (<see cref="RollupMatcher"/>) and has built some of
 /// its range: the buckets the rollup has (whole buckets inside the range, before its watermark, not expired), plus the
 /// events in the rest of the range, aggregated the same way, so the result is the one the events give (sums and averages
-/// up to floating-point rounding). Of several that match: where the range starts before one of them started, the one
-/// started first (it may hold events since deleted); then the one covering the most of the range; then the longest
-/// interval; then the oldest. Buckets before a rollup's floor (expired) are never read.
+/// up to floating-point rounding). Of several that match: where the range starts before one of them was started, the one
+/// started first (it counted every event the other did, and may hold some deleted before the other was started), unless
+/// the other's buckets go back further; then the one whose buckets go back furthest; then the one covering the most of
+/// the range; then the longest interval; then the oldest. Buckets before a rollup's floor (expired) are never read.
 /// </summary>
 /// <remarks>
 /// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) asks, and only for a query with a range
@@ -123,7 +124,7 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
 
         var progress = await catalog.ProgressAsync(cancellationToken);
         var now = aggregation.Now ?? time.GetUtcNow();
-        (RollupEntry Entry, RollupMatch Match, DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since)? best = null;
+        (RollupEntry Entry, RollupMatch Match, Reach Reach)? best = null;
         foreach (var entry in definitions)
         {
             if (entry.Shape is not { } shape
@@ -136,9 +137,10 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
 
             // The first bucket it still has: where it started, unless it has expired buckets since.
             var since = Later(built.Since, Later(Cutoff(entry.Definition, now), built.Floor))!.Value;
-            if (best is not { } b || Better(aggregation.From, (covered.From, covered.To, since), shape.Interval, (b.From, b.To, b.Since), b.Match.Shape.Interval))
+            var reach = new Reach(covered.From, covered.To, since, built.Started, shape.Interval);
+            if (best is not { } b || Better(aggregation.From, reach, b.Reach))
             {
-                best = (entry, match, covered.From, covered.To, since);
+                best = (entry, match, reach);
             }
         }
 
@@ -154,11 +156,11 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
                 Key = chosen.Entry.Definition.DataKey,
                 Match = chosen.Match,
                 Events = aggregation,
-                RowsFrom = chosen.From,
-                RowsTo = chosen.To,
+                RowsFrom = chosen.Reach.From,
+                RowsTo = chosen.Reach.To,
             },
             cancellationToken);
-        return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.From, chosen.To) };
+        return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.Reach.From, chosen.Reach.To) };
     }
 
     /// <summary>
@@ -221,23 +223,36 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         return down == time ? down : down + interval;
     }
 
-    // Where the range starts before one's first bucket (Since: where it started, or its first not expired), the one whose
-    // buckets the query reads go back further wins (the first it reads that holds events: from its first bucket, or the
-    // range's first whole one when later), holding events since deleted where the other reads what the events still
-    // hold, or none (before it started); then covering more of the range (from the start beats any start); then the
-    // longer interval (fewer rows).
-    private static bool Better(
-        DateTimeOffset? start, (DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) a, TimeSpan aInterval,
-        (DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) b, TimeSpan bInterval)
+    /// <summary>
+    /// What a rollup would answer of a query's range: its buckets from <paramref name="From"/> (null: the start) to
+    /// <paramref name="To"/>; its first bucket is <paramref name="Since"/> (where it started, or its first not expired).
+    /// </summary>
+    private readonly record struct Reach(DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since, DateTimeOffset Started, TimeSpan Interval)
     {
-        if (start is null || start < (a.Since > b.Since ? a.Since : b.Since))
+        // The first bucket the query reads that it counted events for when it was started.
+        public DateTimeOffset First => From is { } from && from > Since ? from : Since;
+    }
+
+    // Where the range starts before one was started, events may have been deleted before it was, which the one started
+    // first holds, as it does all the other counted (whatever the other's first bucket: late events are built in before
+    // it too), so it wins when it's read from no later than the other's first bucket. Not when it is built more than a
+    // day less far: only the last day's events are sure to be there still (retention is in whole days).
+    // Then, where the range starts before one's first bucket, the one whose first bucket read is earlier wins; then the
+    // one covering more of the range (from the start beats any start); then the longer interval (fewer rows).
+    private static bool Better(DateTimeOffset? start, Reach a, Reach b)
+    {
+        if (a.Started != b.Started && (start is null || start < (a.Started > b.Started ? a.Started : b.Started)))
         {
-            static DateTimeOffset First((DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since) r) =>
-                r.From is { } from && from > r.Since ? from : r.Since;
-            if (First(a) != First(b))
+            var (first, later) = a.Started < b.Started ? (a, b) : (b, a);
+            if ((first.From is not { } from || from <= later.First) && later.To - first.To <= TimeSpan.FromDays(1))
             {
-                return First(a) < First(b);
+                return a.Started < b.Started;
             }
+        }
+
+        if ((start is null || start < (a.Since > b.Since ? a.Since : b.Since)) && a.First != b.First)
+        {
+            return a.First < b.First;
         }
 
         if ((a.From is null) != (b.From is null))
@@ -252,7 +267,7 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
             return a.To > b.To;
         }
 
-        return aSpan != bSpan ? aSpan > bSpan : aInterval > bInterval;
+        return aSpan != bSpan ? aSpan > bSpan : a.Interval > b.Interval;
     }
 
     [LoggerMessage(LogLevel.Warning, "Reading rollup {Rollup} failed; the query reads the events instead")]

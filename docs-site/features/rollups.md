@@ -51,9 +51,16 @@ Over a range, the rollup answers for the whole buckets inside it that it has bui
 for the rest (the partial buckets at either end, the buckets it hasn't built yet, and those past its retention), and
 both are added up into the query's rows. The rows are the ones the events give, up to floating-point rounding in sums
 and averages of fractional numbers (which may also decide a `having` or an `order by` with `limit` comparing such a
-sum within that rounding, as reading the events in another order may). Of several rollups that match, when the range
-starts before the first bucket one of them keeps, the one whose buckets the range reads go back furthest wins (see
-[Retention](#retention)); then the one covering the most of the range, then the one with the longer interval.
+sum within that rounding, as reading the events in another order may).
+
+Of several rollups that match, in this order:
+
+1. When the range starts before one of them was started (made, rebuilt or changed), the one started first: it counted
+   every event the other did, and may count some deleted before the other was started. Not when the other's buckets in
+   the range go back further than the first it reads, or reach more than a day further on.
+2. When the range starts before the first bucket one of them keeps, the one whose buckets the range reads go back
+   furthest (see [Retention](#retention)).
+3. The one covering the most of the range, then the one with the longer interval.
 
 A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries)
 (`{ id, name, from, to }`, the buckets' range), and **From rollup _name_** above the results (on a dashboard panel, an
@@ -80,11 +87,12 @@ The cluster leader builds them, every `Rollups:Interval` (a minute):
 
 Writes are idempotent: each reads a range of events and replaces that range's buckets, and the rollup's progress
 (`builtTo`, its watermark) only moves past a range once it is written, so a leader that fails over part-way and the
-next one that writes the same range again leave it right. In ClickHouse, each write is versioned by the server's clock
-as it starts, so one from a later read of the events wins, also over a leader that lost the lead finishing its own, and
-the watermark never moves back. In the embedded store, a range whose [archived](/operations/tiered-storage) segments
-are more than the archive cache holds reads them a cacheful at a time (each downloaded once) and adds up their partial
-aggregates, so a build isn't held to `Storage:Archive:MaxQueryBytes`.
+next one that writes the same range again leave it right. In ClickHouse, each write is versioned by the server's
+clock as it starts, so one from a later read of the events wins, also over a leader that lost the lead finishing
+its own; such a leader doesn't move the watermark back either, nor change a rollup started again or deleted
+meanwhile. In the embedded store, a range whose [archived](/operations/tiered-storage) segments are more than the
+archive cache holds reads them a cacheful at a time (each downloaded once) and adds up their partial aggregates,
+so a build isn't held to `Storage:Archive:MaxQueryBytes`.
 
 **Failures.** A rollup that can't be built (its writes fail) is shown as **Failing** (`status: failing`, with `error`
 saying why) until a pass builds it again; each pass tries, and the other rollups build meanwhile. Queries read its
@@ -133,9 +141,9 @@ counts only the events still stored. Per-filter retention rules make the differe
 it had when it was built.
 
 A query over a range older than a rollup's retention reads the events there (if any are left), and so does one over
-buckets that expired: keeping a rollup longer later doesn't bring them back. With several matching rollups, a query
-whose range starts before the first bucket one of them keeps reads the one whose buckets the range reads go back
-furthest, which may still count events retention has deleted since.
+buckets that expired: keeping a rollup longer later doesn't bring them back. With several matching rollups, a query over
+such times reads the one that may still count the most events retention has deleted since
+([Which queries read a rollup](#which-queries-read-a-rollup)).
 
 ## Storage
 

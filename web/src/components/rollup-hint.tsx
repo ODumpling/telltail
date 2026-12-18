@@ -5,7 +5,7 @@ import { formatDateTime } from '@/lib/format'
 /** What a result read from a rollup: which, and over what (the rest of the range from the events). */
 function rollupDescription(rollup: RollupUse): string {
   const range = rollup.from ? `${formatDateTime(rollup.from)} to ${formatDateTime(rollup.to)}` : `the start to ${formatDateTime(rollup.to)}`
-  return `Read from rollup ${rollup.name} from ${range}, and from the events for the rest of the range: the same result, faster.`
+  return `Read from rollup ${rollup.name} from ${range}, and from the events for the rest of the range. Its buckets still count events retention has deleted since.`
 }
 
 /**

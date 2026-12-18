@@ -143,7 +143,6 @@ public sealed partial class MetadataBackups(
 
                 // Key derivation is deliberately slow: off the request thread.
                 contents = await Task.Run(() => MetadataBackup.Open(db, archive, passphrase), cancellationToken);
-                var storedRollups = await StoredRollupsAsync(cancellationToken);
                 var summary = contents.Summary;
                 // Only this node's evaluations and runs: in scaled mode the leader's, unless this is the leader (see MetadataRestoreGate).
                 using (await restores.PauseAsync(cancellationToken))
@@ -151,7 +150,7 @@ public sealed partial class MetadataBackups(
                     try
                     {
                         await using var held = await gate.EnterAsync(db, cancellationToken);
-                        await MetadataBackup.RestoreAsync(db, contents, storedRollups, time, cancellationToken);
+                        await MetadataBackup.RestoreAsync(db, contents, time, cancellationToken);
                         await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
                             AuditActions.BackupRestore,
                             BackupEndpoints.Target,
@@ -174,20 +173,6 @@ public sealed partial class MetadataBackups(
         finally
         {
             _restoring.Release();
-        }
-    }
-
-    // The rollups (by data key) whose buckets the event store holds; null when it can't say (any may be).
-    private async Task<IReadOnlySet<Guid>?> StoredRollupsAsync(CancellationToken cancellationToken)
-    {
-        try
-        {
-            return services.GetService<IRollupStore>() is { } store ? (await store.ListRollupsAsync(cancellationToken)).Keys.ToHashSet() : null;
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            LogRollupsUnknown(ex);
-            return null;
         }
     }
 
@@ -442,9 +427,6 @@ public sealed partial class MetadataBackups(
 
     [LoggerMessage(LogLevel.Warning, "Restored the metadata store from a backup ({Rows} rows, schema {Schema}, taken {CreatedAt})")]
     private partial void LogRestored(int rows, string schema, DateTimeOffset createdAt);
-
-    [LoggerMessage(LogLevel.Warning, "Couldn't list the rollups event storage holds; restored rollups no longer built here are built again")]
-    private partial void LogRollupsUnknown(Exception exception);
 }
 
 /// <summary>

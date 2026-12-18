@@ -229,8 +229,8 @@ public sealed partial class RollupRunner(
             var kept = expiry is { } e ? (e < until ? e : until) : (DateTimeOffset?)null;
             var first = await store.FirstEventAsync(kept, cancellationToken);
             var start = RollupPlanner.AlignDown(first is { } f && f < until ? f : until, shape.Interval);
-            await store.StartRollupAsync(key, shape.Signature, start, kept, cancellationToken);
-            built = new RollupProgress(start, shape.Signature, start, kept);
+            await store.StartRollupAsync(key, shape.Signature, start, now, kept, cancellationToken);
+            built = new RollupProgress(start, shape.Signature, start, now, kept);
             started = true;
             LogStarted(entry.Definition.Name, start);
         }
@@ -412,6 +412,7 @@ public sealed partial class RollupRunner(
         var ids = notes.Select(n => n.Id).ToList();
         await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
         {
+            await db.Database.WaitForTransactionLockAsync(RollupLateEvents.QueueLockKey, cancellationToken);
             await db.RollupLateHours.Where(h => ids.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
             // An hour noted again while this pass built it (its notes replaced, keeping their turn) waits at the back now:
             // else hours noted every pass would keep the front, and those after them would wait for good.
@@ -563,6 +564,12 @@ public sealed partial class RollupLateEvents(IServiceScopeFactory scopes, IOptio
 {
     public static readonly TimeSpan FlushInterval = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// The Postgres advisory lock a save and the leader's deletes of the notes it built take in turn: else a save could
+    /// read a note the leader is deleting, and its replacement, unseen by the leader, would keep the note's turn.
+    /// </summary>
+    internal const long QueueLockKey = 0x5454_4C45_4144_000A;
+
     /// <summary>Hours held at most between saves; more are dropped (and logged).</summary>
     public const int MaxPending = 100_000;
 
@@ -653,6 +660,7 @@ public sealed partial class RollupLateEvents(IServiceScopeFactory scopes, IOptio
             using var scope = scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            await db.Database.WaitForTransactionLockAsync(QueueLockKey, cancellationToken);
             var noted = hours.Keys.ToList();
             var earlier = await db.RollupLateHours.Where(h => h.DataKey == null && noted.Contains(h.Hour))
                 .Select(h => new { h.Id, h.Hour, h.FromTicks, Queued = h.Queued ?? h.Id }).ToListAsync(cancellationToken);

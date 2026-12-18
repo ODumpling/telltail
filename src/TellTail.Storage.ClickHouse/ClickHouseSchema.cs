@@ -210,13 +210,15 @@ public static class ClickHouseSchema
             """);
 
         // Rollups (ClickHouseEventStore.Rollups.cs): each rollup's partial aggregates per bucket and group, keyed by the
-        // rollup's data key. A range written again (a leader failing over part-way, late events) gets a higher version:
+        // rollup's data key and its build (a new one each time it is started, so a writer still at an earlier one
+        // changes nothing read). A range written again (a leader failing over part-way, late events) gets a higher version:
         // its rows replace the earlier ones on merges and in reads (FINAL), and the earlier ones left (groups the range
         // no longer has) are deleted, so nothing is counted twice or kept from before.
         yield return (9,
             """
             CREATE TABLE IF NOT EXISTS rollup_rows (
                 key     UUID,
+                build   UUID,
                 bucket  DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
                 texts   Array(Nullable(String)),
                 numbers Array(Nullable(Float64)),
@@ -224,33 +226,36 @@ public static class ClickHouseSchema
                 version UInt64
             ) ENGINE = ReplacingMergeTree(version)
             PARTITION BY toYYYYMM(bucket)
-            ORDER BY (key, bucket, texts, numbers)
+            ORDER BY (key, build, bucket, texts, numbers)
             SETTINGS allow_nullable_key = 1
             """);
 
-        // Each rollup's watermark (every bucket before it is in rollup_rows), where it started and row layout; the latest
-        // version wins (each change a higher one than the last, whatever the clock).
+        // Each rollup's build, watermark (every bucket before it is in rollup_rows), where and when it started, and row
+        // layout; the latest version wins (each change a higher one than the last, whatever the clock).
         yield return (10,
             """
             CREATE TABLE IF NOT EXISTS rollup_state (
                 key       UUID,
+                build     UUID,
                 signature String,
                 watermark DateTime64(9, 'UTC'),
                 since     DateTime64(9, 'UTC'),
+                started   DateTime64(9, 'UTC'),
                 version   UInt64
             ) ENGINE = ReplacingMergeTree(version)
             ORDER BY key
             """);
 
-        // Each rollup's floor (its buckets before it expired, or were never built): the highest wins, whatever order
+        // Each build's floor (its buckets before it expired, or were never built): the highest wins, whatever order
         // writers insert in, so one acting on an older view (a leader failing over) never moves it back.
         yield return (11,
             """
             CREATE TABLE IF NOT EXISTS rollup_floors (
                 key   UUID,
+                build UUID,
                 floor DateTime64(9, 'UTC')
             ) ENGINE = ReplacingMergeTree(floor)
-            ORDER BY key
+            ORDER BY (key, build)
             """);
     }
 

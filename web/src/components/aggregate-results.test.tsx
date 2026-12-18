@@ -103,7 +103,7 @@ describe('Aggregate queries', () => {
     renderApp(`/events?filter=${encodeURIComponent('select count(*) group by time(1h), @Service')}`)
 
     const hint = await screen.findByText('From rollup Requests')
-    const description = `Read from rollup Requests from the start to ${new Date('2026-12-03T12:00:00Z').toLocaleString()}, and from the events for the rest of the range: the same result, faster.`
+    const description = `Read from rollup Requests from the start to ${new Date('2026-12-03T12:00:00Z').toLocaleString()}, and from the events for the rest of the range. Its buckets still count events retention has deleted since.`
     expect(hint.parentElement).toHaveAttribute('title', description)
     expect(hint.parentElement).toHaveTextContent(description)
   })

@@ -21,6 +21,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
             signature VARCHAR NOT NULL,
             watermark TIMESTAMPTZ NOT NULL,
             since     TIMESTAMPTZ NOT NULL,
+            started   TIMESTAMPTZ NOT NULL,
             floor     TIMESTAMPTZ
         );
         CREATE TABLE IF NOT EXISTS rollup_rows (
@@ -36,14 +37,14 @@ public sealed partial class DuckDbEventStore : IRollupStore
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT key, watermark, signature, since, floor FROM rollup_state";
+        command.CommandText = "SELECT key, watermark, signature, since, started, floor FROM rollup_state";
         var rollups = new Dictionary<Guid, RollupProgress>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             rollups[reader.GetGuid(0)] = new RollupProgress(
                 reader.GetFieldValue<DateTimeOffset>(1), reader.GetString(2), reader.GetFieldValue<DateTimeOffset>(3),
-                reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4));
+                reader.GetFieldValue<DateTimeOffset>(4), reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5));
         }
 
         return rollups;
@@ -73,15 +74,16 @@ public sealed partial class DuckDbEventStore : IRollupStore
     }
 
     public async Task StartRollupAsync(
-        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
+        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset started, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await RollupCommandAsync(connection, "DELETE FROM rollup_rows WHERE key = $key", cancellationToken, ("key", key));
         await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
         await RollupCommandAsync(
-            connection, "INSERT INTO rollup_state (key, signature, watermark, since, floor) VALUES ($key, $signature, $watermark, $watermark, $floor)",
-            cancellationToken, ("key", key), ("signature", signature), ("watermark", watermark), ("floor", floor));
+            connection,
+            "INSERT INTO rollup_state (key, signature, watermark, since, started, floor) VALUES ($key, $signature, $watermark, $watermark, $started, $floor)",
+            cancellationToken, ("key", key), ("signature", signature), ("watermark", watermark), ("started", started), ("floor", floor));
         await transaction.CommitAsync(cancellationToken);
     }
 
@@ -115,11 +117,12 @@ public sealed partial class DuckDbEventStore : IRollupStore
         var archived = segments.Where(s => _archived.ContainsKey(s.Path)).Select(s => s.Path).ToHashSet(StringComparer.Ordinal);
         var budget = _archiveCache?.Capacity ?? long.MaxValue;
         var archivedBytes = segments.Sum(s => archived.Contains(s.Path) ? _archived.GetValueOrDefault(s.Path)?.Bytes ?? 0 : 0);
-        var watermark = await RollupWatermarkAsync(connection, write.Key, cancellationToken)
+        var progress = await RollupStateAsync(connection, write.Key, cancellationToken)
             ?? throw new InvalidOperationException($"Rollup {write.Key} isn't in the store (deleted meanwhile).");
-        if (write.Advance ? watermark != write.From : write.To > watermark)
+        if (progress.Signature != write.Shape.Signature || (write.Advance ? progress.Watermark != write.From : write.To > progress.Watermark))
         {
-            throw new InvalidOperationException($"Rollup {write.Key} reaches {watermark:O}: can't write {write.From:O} to {write.To:O} (advance: {write.Advance}).");
+            throw new InvalidOperationException(
+                $"Rollup {write.Key} reaches {progress.Watermark:O} (or has another layout): can't write {write.From:O} to {write.To:O} (advance: {write.Advance}).");
         }
 
         List<List<SegmentFile>> parts = archivedBytes > budget ? [.. SegmentBatches(segments, archived, budget)] : [segments];
@@ -352,13 +355,13 @@ public sealed partial class DuckDbEventStore : IRollupStore
     private static async Task<RollupProgress?> RollupStateAsync(DuckDBConnection connection, Guid key, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT watermark, signature, since, floor FROM rollup_state WHERE key = $key";
+        command.CommandText = "SELECT watermark, signature, since, started, floor FROM rollup_state WHERE key = $key";
         command.Parameters.Add(new DuckDBParameter("key", key));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new RollupProgress(
                 reader.GetFieldValue<DateTimeOffset>(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2),
-                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3))
+                reader.GetFieldValue<DateTimeOffset>(3), reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4))
             : null;
     }
 

@@ -73,8 +73,8 @@ export function RollupsPage() {
             A rollup keeps a <code className="font-mono">select</code> query’s counts, sums, minimums, maximums and averages
             per time bucket. A <code className="font-mono">select</code> that it covers (its filter, plus any conditions on its
             keys; some of its <code className="font-mono">group by</code> keys; buckets of its interval or a multiple) reads its
-            buckets instead of every event, and the newest events for the rest: the same result, faster. Dashboard panels and
-            query results read from one say so.
+            buckets instead of every event, and the newest events for the rest. Its buckets still count events retention has
+            deleted since. Dashboard panels and query results read from one say so.
           </p>
         </div>
         {canEdit && editing === null && data && (

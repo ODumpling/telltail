@@ -171,9 +171,13 @@ public sealed class BackupTests : IDisposable
             return scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.AsNoTracking().ToDictionary(r => r.Name, r => r.DataKey);
         }
 
+        // One nothing has built yet: were it only kept if event storage lists nothing for it, it could still have been built,
+        // missed late events and gone between that listing and the restore.
+        var unbuilt = await CreateRollupAsync("levels", "select count(*) group by @Level");
         var before = KeysNow();
         var archive = await CreateAsync(admin);
         (await admin.DeleteAsync($"/api/rollups/{deleted}", Ct)).EnsureSuccessStatusCode();
+        (await admin.DeleteAsync($"/api/rollups/{unbuilt}", Ct)).EnsureSuccessStatusCode();
 
         // A late event in a bucket both built, built in again for the rollup there is only.
         (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = hour.AddMinutes(20), service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
@@ -184,6 +188,7 @@ public sealed class BackupTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
         var after = KeysNow();
         Assert.NotEqual(before["count"], after["count"]);
+        Assert.NotEqual(before["levels"], after["levels"]);
         Assert.Equal(before["services"], after["services"]);
         Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
         admin = server.CreateAuthenticatedClient();
@@ -912,7 +917,8 @@ public sealed class BackupTests : IDisposable
     /// <summary>
     /// Every table a backup holds (not the audit log, which each request adds to, the sign-in keys, the used SAML messages,
     /// the object storage inputs' progress or the late events' hours) as sorted JSON rows; the retention settings without
-    /// how far retention may have deleted events (about the server's own events: a restore keeps it, adding the backup's).
+    /// how far retention may have deleted events (about the server's own events: a restore keeps it, adding the backup's), and
+    /// rollups without their data key (a restore gives a new one to each the server doesn't build).
     /// </summary>
     internal static async Task<Dictionary<string, List<string>>> DumpAsync(TellTailFactory server)
     {
@@ -924,12 +930,18 @@ public sealed class BackupTests : IDisposable
         dump.Remove("S3Inputs");
         dump.Remove("S3InputObjects");
         dump.Remove("RollupLateHours");
-        dump["RetentionSettings"] = [.. dump["RetentionSettings"].Select(row =>
+        void Without(string table, params string[] columns) => dump[table] = [.. dump[table].Select(row =>
         {
-            var settings = JsonNode.Parse(row)!.AsObject();
-            settings.Remove(nameof(TellTail.Data.Retention.RetentionSettings.DeletedBefore));
-            return settings.ToJsonString();
+            var values = JsonNode.Parse(row)!.AsObject();
+            foreach (var column in columns)
+            {
+                values.Remove(column);
+            }
+
+            return values.ToJsonString();
         })];
+        Without("RetentionSettings", nameof(TellTail.Data.Retention.RetentionSettings.DeletedBefore));
+        Without("Rollups", nameof(TellTail.Data.Rollups.RollupDefinition.DataKey), nameof(TellTail.Data.Rollups.RollupDefinition.DataKeyAt));
         return dump;
     }
 

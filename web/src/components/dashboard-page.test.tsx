@@ -154,7 +154,7 @@ describe('Dashboard', () => {
     const byServicePanel = await screen.findByRole('region', { name: 'By service' })
     const from = new Date(rollup.from).toLocaleString()
     const to = new Date(rollup.to).toLocaleString()
-    expect(await within(byServicePanel).findByText(`Read from rollup Requests from ${from} to ${to}, and from the events for the rest of the range: the same result, faster.`)).toBeInTheDocument()
+    expect(await within(byServicePanel).findByText(`Read from rollup Requests from ${from} to ${to}, and from the events for the rest of the range. Its buckets still count events retention has deleted since.`)).toBeInTheDocument()
     const latency = screen.getByRole('region', { name: 'Latency' })
     expect(await within(latency).findByText('1,234.568')).toBeInTheDocument()
     expect(within(latency).queryByText(/rollup/)).not.toBeInTheDocument()

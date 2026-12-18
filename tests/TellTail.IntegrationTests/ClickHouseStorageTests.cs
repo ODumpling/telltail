@@ -414,12 +414,12 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
         var key = Guid.NewGuid();
         var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
-        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
         await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct);
 
         using var ch = fixture.Client(database);
-        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_rows SELECT key, bucket, texts, numbers, vals, 9000000000000000000 FROM rollup_rows FINAL", null, null, Ct);
-        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, signature, watermark, since, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_rows SELECT key, build, bucket, texts, numbers, vals, 9000000000000000000 FROM rollup_rows FINAL", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, build, signature, watermark, since, started, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
         await ch.ExecuteNonQueryAsync("DELETE FROM events WHERE service = 'gone'", null, null, Ct);
 
         await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: false), Ct);
@@ -435,22 +435,22 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         await store.ExpireRollupAsync(key, from.AddHours(1), Ct);
         await store.ExpireRollupAsync(key, from, Ct);
         await store.AdvanceRollupAsync(key, from.AddHours(2), from.AddHours(3), Ct);
-        await ch.ExecuteNonQueryAsync($"INSERT INTO rollup_floors VALUES ('{key}', '2026-11-02 00:00:00')", null, null, Ct);
+        await ch.ExecuteNonQueryAsync($"INSERT INTO rollup_floors SELECT key, build, '2026-11-02 00:00:00' FROM rollup_state FINAL WHERE key = '{key}'", null, null, Ct);
         async Task<(DateTimeOffset, DateTimeOffset?)> ProgressAsync() => (await store.ListRollupsAsync(Ct))[key] is var p ? (p.Watermark, p.Floor) : default;
         Assert.Equal((from.AddHours(3), from.AddHours(1)), await ProgressAsync());
         Assert.Equal(0UL, Convert.ToUInt64((await Row(ch, $"SELECT count() FROM rollup_rows FINAL WHERE key = '{key}'"))[0], CultureInfo.InvariantCulture));
 
         // Started again: with its floor from the start, or none.
-        await store.StartRollupAsync(key, shape.Signature, from.AddHours(2), from.AddHours(2), Ct);
+        await store.StartRollupAsync(key, shape.Signature, from.AddHours(2), DateTimeOffset.UtcNow, from.AddHours(2), Ct);
         Assert.Equal((from.AddHours(2), from.AddHours(2)), await ProgressAsync());
-        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
         Assert.Equal((from, (DateTimeOffset?)null), await ProgressAsync());
     }
 
-    // A rollup started again in another layout, cut short after its state and before its old rows went: nothing reads
-    // those rows as the new layout's meanwhile, and the next start finishes the job.
+    // A rollup started again in another layout, cut short before its old rows went: nothing reads those rows as the new
+    // layout's, and it builds on from there.
     [Fact]
-    public async Task A_rollup_start_cut_short_reads_none_of_the_old_rows_and_is_started_again()
+    public async Task A_rollup_start_cut_short_reads_none_of_the_old_rows()
     {
         var server = fixture.Server(out var database);
         await PostAsync(server.CreateAuthenticatedClient(), """[{ "timestamp": "2026-11-02T10:05:00Z", "service": "api", "message": "a" }]""");
@@ -459,33 +459,131 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var from = DateTimeOffset.Parse("2026-11-02T10:00:00Z", CultureInfo.InvariantCulture);
         var old = RollupShape.Parse("select count(*) group by @Service", hour);
         var store = server.Services.GetRequiredService<IRollupStore>();
-        await store.StartRollupAsync(key, old.Signature, from, cancellationToken: Ct);
+        await store.StartRollupAsync(key, old.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
         await store.WriteRollupAsync(new RollupWrite(key, old, from, from.AddHours(2), Advance: true), Ct);
 
-        var cut = true;
-        using var cutShort = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
+        using var cutShort = Hooked(database, body =>
         {
-            if (cut && request.Content is { } content)
+            if (body.Contains("DELETE FROM rollup_rows", StringComparison.Ordinal))
             {
-                content.LoadIntoBufferAsync().GetAwaiter().GetResult();
-                if (content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("DELETE FROM rollup_rows", StringComparison.Ordinal))
-                {
-                    throw new IOException("Connection lost.");
-                }
+                throw new IOException("Connection lost.");
             }
         });
         var shape = RollupShape.Parse("select count(*) group by @Level", hour);
-        await Assert.ThrowsAsync<IOException>(() => cutShort.StartRollupAsync(key, shape.Signature, from.AddHours(3), cancellationToken: Ct));
+        await Assert.ThrowsAsync<IOException>(() => cutShort.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct));
 
         var progress = (await store.ListRollupsAsync(Ct))[key];
+        Assert.Equal((shape.Signature, from), (progress.Signature, progress.Watermark));
         Assert.False(progress.Covers(shape.Signature, from, from.AddHours(1)));
         Assert.False(progress.Covers(old.Signature, from, from.AddHours(1)));
+        await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(2), Advance: true), Ct);
+        Assert.Equal([1.0], await CountsAsync(store, key, shape, from, from.AddHours(2)));
+    }
 
-        cut = false;
-        await cutShort.StartRollupAsync(key, shape.Signature, from.AddHours(3), cancellationToken: Ct);
-        Assert.Equal((shape.Signature, from.AddHours(3)), (await store.ListRollupsAsync(Ct))[key] is var p ? (p.Signature, p.Watermark) : default);
-        using var ch = fixture.Client(database);
-        Assert.Equal(0UL, Convert.ToUInt64((await Row(ch, $"SELECT count() FROM rollup_rows FINAL WHERE key = '{key}'"))[0], CultureInfo.InvariantCulture));
+    // A leader that lost the lead finishes writing a range into a rollup its successor has started again, in another
+    // layout, and built meanwhile: none of its rows are read, and one it wrote for late events says it failed (so they
+    // are noted again).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stale_write_is_not_read_once_the_rollup_is_started_again(bool advance)
+    {
+        var server = fixture.Server(out var database);
+        await PostAsync(server.CreateAuthenticatedClient(), """[{ "timestamp": "2026-11-02T00:05:00Z", "service": "api", "message": "a", "Bytes": 7, "Wrong": 70 }]""");
+        var key = Guid.NewGuid();
+        var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
+        var old = RollupShape.Parse("select max(Wrong)", TimeSpan.FromHours(1));
+        var shape = RollupShape.Parse("select max(Bytes)", TimeSpan.FromHours(1));
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        await store.StartRollupAsync(key, old.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        if (!advance)
+        {
+            await store.WriteRollupAsync(new RollupWrite(key, old, from, from.AddHours(1), Advance: true), Ct);
+        }
+
+        var successor = true;
+        using var stale = Hooked(database, body =>
+        {
+            if (successor && body.Contains("INSERT INTO rollup_rows", StringComparison.Ordinal))
+            {
+                successor = false;
+                store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct).GetAwaiter().GetResult();
+                store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct).GetAwaiter().GetResult();
+            }
+        });
+        var write = stale.WriteRollupAsync(new RollupWrite(key, old, from, from.AddHours(1), advance), Ct);
+        if (advance)
+        {
+            await write;
+        }
+        else
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => write);
+        }
+
+        Assert.False(successor);
+        Assert.Equal(shape.Signature, (await store.ListRollupsAsync(Ct))[key].Signature);
+        Assert.Equal([7.0], await CountsAsync(store, key, shape, from, from.AddHours(1)));
+
+        // Nor does it write in its own layout once it reads the new one's state.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stale.WriteRollupAsync(new RollupWrite(key, old, from, from.AddHours(1), Advance: false), Ct));
+    }
+
+    // A leader that stalled while starting a rollup goes on once its successor has started and built it: it says so, and
+    // the successor's rows and watermark stay.
+    [Fact]
+    public async Task A_stale_start_changes_nothing_once_the_rollup_is_started_by_another()
+    {
+        var server = fixture.Server(out var database);
+        await PostAsync(server.CreateAuthenticatedClient(), """[{ "timestamp": "2026-11-02T00:05:00Z", "service": "api", "message": "a", "Bytes": 7 }]""");
+        var key = Guid.NewGuid();
+        var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
+        var shape = RollupShape.Parse("select max(Bytes)", TimeSpan.FromHours(1));
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        var successor = true;
+        using var stale = Hooked(database, body =>
+        {
+            // Its first write, after it read that the store has none.
+            if (successor && (body.Contains("INSERT INTO", StringComparison.Ordinal) || body.Contains("DELETE FROM", StringComparison.Ordinal)))
+            {
+                successor = false;
+                store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct).GetAwaiter().GetResult();
+                store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct).GetAwaiter().GetResult();
+            }
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stale.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct));
+
+        Assert.False(successor);
+        Assert.Equal(from.AddHours(1), (await store.ListRollupsAsync(Ct))[key].Watermark);
+        Assert.Equal([7.0], await CountsAsync(store, key, shape, from, from.AddHours(1)));
+    }
+
+    // A store on the test's database that shows each request's body to a hook before sending it.
+    private ClickHouseEventStore Hooked(string database, Action<string> sending) =>
+        ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
+        {
+            if (request.Content is { } content)
+            {
+                content.LoadIntoBufferAsync().GetAwaiter().GetResult();
+                sending(content.ReadAsStringAsync().GetAwaiter().GetResult());
+            }
+        });
+
+    // The last column of the shape's own query over its rows.
+    private static async Task<List<double>> CountsAsync(IRollupStore store, Guid key, RollupShape shape, DateTimeOffset from, DateTimeOffset to)
+    {
+        var result = await store.AggregateRollupAsync(
+            new RollupAggregation
+            {
+                Key = key,
+                Match = RollupMatcher.Match(shape.Query, shape)!,
+                Events = new EventAggregation { Query = shape.Query, From = from, To = to },
+                RowsFrom = from,
+                RowsTo = to,
+            },
+            Ct);
+        return [.. result.Rows.Select(r => Convert.ToDouble(r[^1], CultureInfo.InvariantCulture))];
     }
 
     // A leader that lost the lead finishes moving the watermark it read before its successor moved it further: the
@@ -499,7 +597,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
         var shape = RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
         var store = server.Services.GetRequiredService<IRollupStore>();
-        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
 
         var successor = true;
         using var stale = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
@@ -534,7 +632,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
         var shape = RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
         var store = server.Services.GetRequiredService<IRollupStore>();
-        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
 
         var successor = true;
         using var stale = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
@@ -545,7 +643,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
                 if (content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("INSERT INTO rollup_state", StringComparison.Ordinal))
                 {
                     successor = false;
-                    (restart ? store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct) : store.DeleteRollupAsync(key, Ct))
+                    (restart ? store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct) : store.DeleteRollupAsync(key, Ct))
                         .GetAwaiter().GetResult();
                 }
             }
