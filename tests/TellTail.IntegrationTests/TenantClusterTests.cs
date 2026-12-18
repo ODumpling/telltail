@@ -111,6 +111,8 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         await Served(secondB, "globex", HttpStatusCode.OK);
         Assert.Equal(1, await DatabasesAsync(settings, tenant.DatabaseName));
         clock.Advance(TenantSupervisor.StaleAfter);
+        Assert.Equal(HttpStatusCode.Conflict, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
+        clock.Advance(TenantSupervisor.StoppedAfter - TenantSupervisor.StaleAfter);
         var deleted = await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct);
         Assert.True(deleted.StatusCode == HttpStatusCode.NoContent, await deleted.Content.ReadAsStringAsync(Ct));
         Assert.Equal(0, await DatabasesAsync(settings, tenant.DatabaseName));

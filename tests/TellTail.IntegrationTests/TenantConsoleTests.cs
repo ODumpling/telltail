@@ -94,6 +94,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         // Paths nothing serves are 404 (the app's fallback pages aside), not a sign-in prompt.
         Assert.Equal(HttpStatusCode.NotFound, (await anonymous.GetAsync("/api/events", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await anonymous.PostAsync("/api/ingest/json", null, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _server.CreateClient().PostAsync($"http://{Tenancy.ConsoleHost}/api/ingest/json", null, Ct)).StatusCode);
         Assert.Contains(TellTailFactory.IndexMarker, await anonymous.GetStringAsync("/tenants", Ct), StringComparison.Ordinal);
     }
 
@@ -235,7 +236,16 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         Assert.Null(await registry.CreateSessionAsync(checkedAnn!, Ct));
         Assert.Null(await registry.CreateTokenAsync(ann.Id, session.Id, "after", TimeSpan.FromDays(1), Ct));
         Assert.Empty(await registry.ListTokensAsync(ann.Id, Ct));
-        Assert.NotNull(await registry.CreateSessionAsync((await registry.CheckPasswordAsync("ann", NewPassword + "!", Ct)).Admin!, Ct));
+
+        // Nor one made in a session that ran out meanwhile, or with another access token.
+        var secret = (await registry.CreateSessionAsync((await registry.CheckPasswordAsync("ann", NewPassword + "!", Ct)).Admin!, Ct))!;
+        session = (await registry.FindTokenAsync(secret, SuperAdminTokenKind.Session, Ct))!;
+        var (token, _) = (await registry.CreateTokenAsync(ann.Id, session.Id, "in time", TimeSpan.FromDays(1), Ct))!.Value;
+        Assert.Null(await registry.CreateTokenAsync(ann.Id, token.Id, "of a token", TimeSpan.FromDays(1), Ct));
+        var clock = new MovableClock();
+        clock.Advance(TenantRegistry.SessionLifetime);
+        var later = new TenantRegistry(_server.Services.GetRequiredService<TenantStorage>(), clock);
+        Assert.Null(await later.CreateTokenAsync(ann.Id, session.Id, "late", TimeSpan.FromDays(1), Ct));
     }
 
     /// <summary>As AuditTests does for the server's own endpoints: a new one that changes something needs a recipe here.</summary>

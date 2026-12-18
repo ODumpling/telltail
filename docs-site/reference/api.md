@@ -405,7 +405,7 @@ See [Tenants](/operations/tenants). With `Tenants:Enabled`, the console's host (
 | `POST` | `/api/tenants/{slug}/disable` | Super-admin | Stop serving it; its data stays → the tenant |
 | `POST` | `/api/tenants/{slug}/enable` | Super-admin | Serve it again → the tenant (its `status` says whether it started) |
 | `POST` | `/api/tenants/{slug}/admins` | Super-admin | `{ userName, password }`: add an Admin to a running tenant, recorded in its own audit log too; `403` with an access token |
-| `DELETE` | `/api/tenants/{slug}` | Super-admin | Remove a disabled tenant and all its data. Needs `?confirm=<slug>`; `409` while it is active, or in scaled mode within a minute of its disable |
+| `DELETE` | `/api/tenants/{slug}` | Super-admin | Remove a disabled tenant and all its data. Needs `?confirm=<slug>`; `409` while it is active, or in scaled mode within two minutes of its disable |
 | `GET` | `/api/console/super-admins` | Super-admin | `[{ id, userName, createdAt }]` |
 | `POST` | `/api/console/super-admins` | Super-admin | `{ userName, password }` → `201`; `403` with an access token |
 | `PUT` | `/api/console/super-admins/{id}/password` | Super-admin | `{ password }`; ends their sessions and access tokens; `403` with an access token |

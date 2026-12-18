@@ -380,7 +380,35 @@ public sealed class TenantCommandTests : IDisposable
         await server.Services.GetRequiredService<TenantRegistry>().AddAsync("acme", "Acme", Ct, TenantState.Adopting);
         Assert.Equal(HttpStatusCode.Conflict, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
         await RegistryAsync($"UPDATE Tenants SET StateChangedAt = StateChangedAt - {TenantSupervisor.CreateTimeout.Ticks}");
+
+        // Only its entry goes, and no store is removed: the adoption may have gone on since we looked.
+        await RegistryAsync("CREATE TRIGGER refuse BEFORE UPDATE ON Tenants BEGIN SELECT RAISE(ABORT, 'on purpose'); END");
         Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync("/api/tenants/acme?confirm=acme", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await root.GetAsync("/api/tenants/acme", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task An_adoption_that_was_given_up_while_it_was_paused_puts_everything_back()
+    {
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(install.CreateClient(), null, "stays"));
+        }
+
+        await using (var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings()))
+        {
+            await server.ConsoleAsync();
+        }
+
+        // Someone deletes it in the console after it was paused for long, and it goes on: here, before its last step.
+        await RegistryAsync("CREATE TRIGGER deleted AFTER INSERT ON AuditEntries BEGIN DELETE FROM Tenants; END");
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+        Assert.True(exitCode == 1 && output.Contains("Not adopted", StringComparison.Ordinal) && !output.Contains("Couldn't put back", StringComparison.Ordinal), output);
+        Assert.Empty(Directory.GetDirectories(Path.Combine(Data, "tenants")));
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            Assert.Equal(["stays"], await Tenancy.MessagesAsync(install.CreateAuthenticatedClient()));
+        }
     }
 
     [Fact]

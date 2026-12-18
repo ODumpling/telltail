@@ -32,6 +32,15 @@ public sealed class TenantTests : IDisposable
 
     private TellTailFactory Server(params (string Key, string Value)[] settings) => TellTailFactory.WithDataPath(_data, Tenancy.Settings(settings));
 
+    private async Task RegistryAsync(string sql)
+    {
+        await using var registry = new SqliteConnection($"Data Source={Path.Combine(_data, TenantStorage.FolderName, "registry.db")};Pooling=False");
+        await registry.OpenAsync(Ct);
+        await using var command = registry.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync(Ct);
+    }
+
     private string[] TenantFolders() => [.. Directory.EnumerateDirectories(Path.Combine(_data, TenantStorage.FolderName)).Select(f => Path.GetFileName(f)!)];
 
     public void Dispose()
@@ -298,18 +307,54 @@ public sealed class TenantTests : IDisposable
         var root = await server.SuperAdminAsync();
 
         // Fails, but keeps what the statement did: the tenant is active, and other nodes may serve it already.
-        await using (var registry = new SqliteConnection($"Data Source={Path.Combine(_data, TenantStorage.FolderName, "registry.db")};Pooling=False"))
-        {
-            await registry.OpenAsync(Ct);
-            await using var command = registry.CreateCommand();
-            command.CommandText = "CREATE TRIGGER unanswered AFTER UPDATE OF State ON Tenants WHEN NEW.State = 'Active' BEGIN SELECT RAISE(FAIL, 'connection lost'); END";
-            await command.ExecuteNonQueryAsync(Ct);
-        }
-
+        await RegistryAsync("CREATE TRIGGER unanswered AFTER UPDATE OF State ON Tenants WHEN NEW.State = 'Active' BEGIN SELECT RAISE(FAIL, 'connection lost'); END");
         await server.CreateTenantAsync(root, "acme");
         Assert.Equal(HttpStatusCode.OK, await Status(await server.SignInAsync("acme"), "/api/users"));
         Assert.Equal("active", (await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("state").GetString());
         Assert.Single(TenantFolders());
+    }
+
+    [Fact]
+    public async Task A_creation_whose_answer_was_lost_doesnt_serve_a_tenant_that_was_disabled_since()
+    {
+        // As long as this node doesn't read the registry by itself.
+        await using var server = Server(("Tenants:RefreshInterval", "00:00:30"));
+        var root = await server.SuperAdminAsync();
+        await RegistryAsync(
+            """
+            CREATE TRIGGER unanswered AFTER UPDATE OF State ON Tenants WHEN NEW.State = 'Active'
+            BEGIN UPDATE Tenants SET State = 'Disabled' WHERE Id = NEW.Id; SELECT RAISE(FAIL, 'connection lost'); END
+            """);
+        (await root.PostAsJsonAsync("/api/tenants", Tenancy.NewTenant("acme"), Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.NotFound, await Status(server.Tenant("acme"), "/api/version"));
+        var tenant = await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct);
+        Assert.Equal(("disabled", "stopped"), (tenant.GetProperty("state").GetString(), tenant.GetProperty("status").GetString()));
+
+        // It is all there.
+        await RegistryAsync("DROP TRIGGER unanswered");
+        (await root.PostAsync("/api/tenants/acme/enable", null, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.OK, await Status(await server.SignInAsync("acme"), "/api/users"));
+    }
+
+    [Fact]
+    public void A_node_that_cant_read_the_registry_knows_in_time_that_it_must_stop_its_tenants()
+    {
+        // Whatever the interval, with reads that all take as long as they may to fail: when is what was read stale?
+        for (var interval = 1; interval <= 30; interval++)
+        {
+            var since = TimeSpan.Zero;
+            while (since < TenantSupervisor.StaleAfter)
+            {
+                since += TenantSupervisor.NextRead(TimeSpan.FromSeconds(interval), since) + TenantSupervisor.ReadTimeout;
+            }
+
+            Assert.True(since <= TenantSupervisor.StaleAfter + TenantSupervisor.ReadTimeout, $"every {interval} s: after {since}");
+        }
+
+        // Then their requests are let finish, or cut off, and their jobs stopped, before another node may delete one's data.
+        var stopping = 2 * TenantApp.DrainTimeout + new HostOptions().ShutdownTimeout;
+        Assert.True(TenantSupervisor.StaleAfter + TenantSupervisor.ReadTimeout + stopping <= TenantSupervisor.StoppedAfter);
+        Assert.Equal(TimeSpan.FromSeconds(5), TenantSupervisor.NextRead(TimeSpan.FromSeconds(5), TimeSpan.FromHours(1)));
     }
 
     [Fact]

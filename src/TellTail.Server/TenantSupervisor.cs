@@ -61,7 +61,13 @@ internal sealed partial class TenantSupervisor(
     internal static readonly TimeSpan StaleAfter = TimeSpan.FromMinutes(1);
 
     /// <summary>How long one read of the registry may take.</summary>
-    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// How long after its disable every node has stopped a tenant. The last to are those that can't read the registry: after
+    /// <see cref="StaleAfter"/> and one more try (<see cref="NextRead"/>), and then requests and jobs still get to finish.
+    /// </summary>
+    internal static readonly TimeSpan StoppedAfter = StaleAfter + TimeSpan.FromMinutes(1);
 
     /// <summary>How long a node may take to make a tenant before another one takes it for given up.</summary>
     internal static readonly TimeSpan CreateTimeout = TimeSpan.FromMinutes(5);
@@ -94,7 +100,7 @@ internal sealed partial class TenantSupervisor(
         _routes.TryGetValue(slug, out var slot) ? (true, Stale ? null : slot.App) : (false, null);
 
     /// <summary>Whether this node hasn't been able to read the registry for so long that others count on it having stopped its tenants.</summary>
-    private bool Stale => _cluster && time.GetElapsedTime(Interlocked.Read(ref _readAt)) > StaleAfter;
+    private bool Stale => _cluster && time.GetElapsedTime(Interlocked.Read(ref _readAt)) >= StaleAfter;
 
     /// <summary>
     /// Learns which tenants there are before the server takes requests, so theirs are asked to come back (503) until they
@@ -102,8 +108,9 @@ internal sealed partial class TenantSupervisor(
     /// </summary>
     public async Task LoadAsync(CancellationToken cancellationToken)
     {
+        var asked = time.GetTimestamp();
         var tenants = await registry.ListAsync(cancellationToken);
-        Interlocked.Exchange(ref _readAt, time.GetTimestamp());
+        Interlocked.Exchange(ref _readAt, asked);
         _routes = tenants.Where(t => t.State == TenantState.Active).ToDictionary(t => t.Slug, t => _slots.GetOrAdd(t.Id, _ => new Slot(t)), StringComparer.Ordinal);
     }
 
@@ -165,9 +172,16 @@ internal sealed partial class TenantSupervisor(
                 }
             }
 
-            await Task.Delay(options.RefreshInterval, time, stoppingToken);
+            await Task.Delay(_cluster ? NextRead(options.RefreshInterval, time.GetElapsedTime(Interlocked.Read(ref _readAt))) : options.RefreshInterval, time, stoppingToken);
         }
     }
+
+    /// <summary>
+    /// How long to wait before the registry is read again: not past the moment at which what was read
+    /// <paramref name="sinceRead"/> ago goes stale, so that this node knows then whether to stop its tenants.
+    /// </summary>
+    internal static TimeSpan NextRead(TimeSpan refreshInterval, TimeSpan sinceRead) =>
+        StaleAfter - sinceRead is var left && left > TimeSpan.Zero && left < refreshInterval ? left : refreshInterval;
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
@@ -222,8 +236,11 @@ internal sealed partial class TenantSupervisor(
         {
             using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             reading.CancelAfter(ReadTimeout);
+
+            // As of when it was asked: what another node changes while the answer is on its way isn't in it.
+            var asked = time.GetTimestamp();
             var tenants = await registry.ListAsync(reading.Token);
-            Interlocked.Exchange(ref _readAt, time.GetTimestamp());
+            Interlocked.Exchange(ref _readAt, asked);
             var routes = new Dictionary<string, Slot>(StringComparer.Ordinal);
             foreach (var tenant in tenants)
             {
@@ -270,9 +287,10 @@ internal sealed partial class TenantSupervisor(
     private async Task StopLeftoverAsync(Guid id, Slot slot, bool gone)
     {
         await StopAsync(slot, lifetime.ApplicationStopping);
-        if (gone && !slot.Wanted && _slots.TryRemove(id, out _) && storage.Of(slot.Tenant) is { KeptInFolder: false } stores)
+        if (gone && !slot.Wanted && _slots.TryRemove(id, out _) && slot.Tenant.State != TenantState.Adopting && storage.Of(slot.Tenant) is { KeptInFolder: false } stores)
         {
-            // This node's queues: the one that deleted the tenant couldn't reach them.
+            // This node's queues: the one that deleted the tenant couldn't reach them. Not those of an adoption that was given
+            // up (ForgetAsync): it puts them back.
             TenantStorage.DropFolder(stores);
         }
     }
@@ -565,30 +583,44 @@ internal sealed partial class TenantSupervisor(
 
     /// <summary>
     /// Removes what was made of a tenant; what can't be removed stays in the registry. False, with nothing removed, when the
-    /// tenant is there after all: it was made active, and only the answer to that was lost.
+    /// tenant is there after all: it was made active, and only the answer to that was lost. It may be disabled again by now.
     /// </summary>
     private async Task<bool> UndoAsync(Slot slot, TenantStores stores)
     {
         try
         {
             // First, and only if it isn't active: another node may be serving it by now.
+            var kept = false;
             await _deciding.WaitAsync(CancellationToken.None);
             try
             {
                 if (await registry.SetStateAsync(slot.Tenant.Id, [TenantState.Provisioning], TenantState.Deleting, CancellationToken.None) is null
                     && await registry.FindAsync(slot.Tenant.Slug, CancellationToken.None) is { State: not TenantState.Deleting } there && there.Id == slot.Tenant.Id)
                 {
-                    Activated(slot, there);
-                    return false;
+                    if (there.State == TenantState.Active)
+                    {
+                        Activated(slot, there);
+                        return false;
+                    }
+
+                    kept = true;
+                    slot.Tenant = there;
                 }
+
+                slot.Wanted = false;
+                slot.Creating = !kept;
             }
             finally
             {
                 _deciding.Release();
             }
 
-            slot.Wanted = false;
             await StopAsync(slot, CancellationToken.None);
+            if (kept)
+            {
+                return false;
+            }
+
             await storage.DropAsync(stores, CancellationToken.None);
             await registry.RemoveAsync(stores.Tenant.Id, CancellationToken.None);
         }
@@ -658,7 +690,7 @@ internal sealed partial class TenantSupervisor(
         }
     }
 
-    /// <summary>Stops serving the tenant, here before this returns and on other nodes within a minute; its data stays. Null once done.</summary>
+    /// <summary>Stops serving the tenant, here before this returns and on other nodes when they next read the registry (all have by <see cref="StoppedAfter"/>); its data stays. Null once done.</summary>
     public async Task<TenantRefusal?> DisableAsync(Tenant tenant, AuditActor actor, CancellationToken cancellationToken)
     {
         Slot? slot;
@@ -731,10 +763,10 @@ internal sealed partial class TenantSupervisor(
             return new(StatusCodes.Status409Conflict, $"The data of {tenant.Slug} can't be removed now", outOfReach);
         }
 
-        // Other nodes stop a tenant within a minute of its disable (or of losing the registry), and may be making one.
+        // Other nodes may still be stopping a tenant, or making one.
         var wait = !_cluster ? TimeSpan.Zero : tenant.State switch
         {
-            TenantState.Disabled => StaleAfter,
+            TenantState.Disabled => StoppedAfter,
             TenantState.Provisioning => CreateTimeout + StaleAfter,
             _ => TimeSpan.Zero,
         };
@@ -745,15 +777,19 @@ internal sealed partial class TenantSupervisor(
                 $"Other nodes may still be stopping it: try again in {Math.Ceiling(left.TotalSeconds):0} seconds.");
         }
 
+        if (tenant.State == TenantState.Adopting)
+        {
+            return await ForgetAsync(tenant, cancellationToken);
+        }
+
         Slot? slot;
         await _deciding.WaitAsync(cancellationToken);
         try
         {
-            // Only as it was looked at: what was decided above doesn't hold for a tenant that was enabled and disabled since,
-            // or whose adoption went on.
+            // Only as it was looked at: what was decided above doesn't hold for a tenant that was enabled and disabled since.
             if (await registry.SetStateAsync(tenant.Id, [tenant.State], TenantState.Deleting, cancellationToken, since: tenant.StateChangedAt) is null)
             {
-                return new(StatusCodes.Status409Conflict, $"The tenant {tenant.Slug} was changed meanwhile", "Look at it again, then delete it if it still should go.");
+                return ChangedMeanwhile(tenant);
             }
 
             slot = Unroute(tenant);
@@ -785,6 +821,24 @@ internal sealed partial class TenantSupervisor(
         LogDeleted(tenant.Slug);
         return null;
     }
+
+    /// <summary>
+    /// Gives up an adoption that moved nothing. Only its entry goes, unless the adoption went on: what there is of the tenant
+    /// by now was moved by a run that was paused for long, which puts it back when it finds the entry gone.
+    /// </summary>
+    private async Task<TenantRefusal?> ForgetAsync(Tenant tenant, CancellationToken cancellationToken)
+    {
+        if (!await registry.RemoveAsync(tenant.Id, cancellationToken, since: tenant.StateChangedAt))
+        {
+            return ChangedMeanwhile(tenant);
+        }
+
+        LogDeleted(tenant.Slug);
+        return null;
+    }
+
+    private static TenantRefusal ChangedMeanwhile(Tenant tenant) =>
+        new(StatusCodes.Status409Conflict, $"The tenant {tenant.Slug} was changed meanwhile", "Look at it again, then delete it if it still should go.");
 
     private Slot? Unroute(Tenant tenant)
     {

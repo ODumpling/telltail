@@ -107,15 +107,18 @@ internal static class TenantConsole
     }
 
     /// <summary>
-    /// Every request that may change something must carry the CSRF header, the sign-in too, unless it carries an access
-    /// token: a browser adds neither to a request another site makes it send. The cookie's <c>SameSite</c> alone isn't
-    /// enough, as tenants' hosts are the same site as this one.
+    /// Every request that may change something as the cookie's super-admin must carry the CSRF header, and the sign-in too,
+    /// unless it carries an access token: a browser adds neither to a request another site makes it send. The cookie's
+    /// <c>SameSite</c> alone isn't enough, as tenants' hosts are the same site as this one.
     /// </summary>
     private static Task RequireCsrfHeaderAsync(HttpContext http, RequestDelegate next)
     {
         var method = http.Request.Method;
         var safe = HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method);
-        return safe || SuperAdminAuthentication.TryGetToken(http.Request, out _) || !string.IsNullOrEmpty(http.Request.Headers[UserAuthentication.CsrfHeader])
+        return safe
+            || SuperAdminAuthentication.TryGetToken(http.Request, out _)
+            || !string.IsNullOrEmpty(http.Request.Headers[UserAuthentication.CsrfHeader])
+            || !(http.Request.Cookies.ContainsKey(SuperAdminAuthentication.CookieName) || http.Request.Path.StartsWithSegments(ConsolePath))
             ? next(http)
             : TypedResults.Problem(
                 statusCode: StatusCodes.Status400BadRequest,

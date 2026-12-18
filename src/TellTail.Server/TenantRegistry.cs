@@ -201,11 +201,17 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
         return await db.Tenants.Where(t => t.Id == id).ExecuteUpdateAsync(s => s.SetProperty(t => t.Name, name), cancellationToken) == 1;
     }
 
-    /// <summary>Forgets the tenant; only once its stores are gone.</summary>
-    public async Task RemoveAsync(Guid id, CancellationToken cancellationToken)
+    /// <summary>Forgets the tenant; only once its stores are gone. False when it is gone already, or its state changed after <paramref name="since"/>.</summary>
+    public async Task<bool> RemoveAsync(Guid id, CancellationToken cancellationToken, DateTimeOffset? since = null)
     {
         await using var db = Open();
-        await db.Tenants.Where(t => t.Id == id).ExecuteDeleteAsync(cancellationToken);
+        var tenants = db.Tenants.Where(t => t.Id == id);
+        if (since is { } changedAt)
+        {
+            tenants = tenants.Where(t => t.StateChangedAt == changedAt);
+        }
+
+        return await tenants.ExecuteDeleteAsync(cancellationToken) == 1;
     }
 
     // Super-admins
@@ -382,8 +388,8 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
             ExpiresAt = now + lifetime,
         };
         await using var db = Open();
-        return await IssueAsync(db, token, () => db.Tokens.AnyAsync(t => t.Id == sessionId && t.SuperAdminId == superAdminId, cancellationToken), cancellationToken)
-            ? (token, secret) : null;
+        var sessions = db.Tokens.Where(t => t.Id == sessionId && t.SuperAdminId == superAdminId && t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt > now);
+        return await IssueAsync(db, token, () => sessions.AnyAsync(cancellationToken), cancellationToken) ? (token, secret) : null;
     }
 
     /// <summary>The unexpired session or token (a <paramref name="kind"/>) with this secret, with its super-admin.</summary>
