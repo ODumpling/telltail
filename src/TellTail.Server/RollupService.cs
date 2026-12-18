@@ -86,7 +86,6 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
             // Its buckets would hold something else: build them again.
             (rollup.DataKey, rollup.DataKeyAt) = (Guid.NewGuid(), time.GetUtcNow());
             rollup.BuildError = null;
-            rollup.LateSkippedTo = null;
         }
 
         rollup.UpdatedAt = time.GetUtcNow();
@@ -106,7 +105,6 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         var now = time.GetUtcNow();
         (rollup.DataKey, rollup.DataKeyAt) = (Guid.NewGuid(), now);
         rollup.BuildError = null;
-        rollup.LateSkippedTo = null;
         rollup.UpdatedAt = now;
         return await SaveAsync(rollup, before, cancellationToken);
     }
@@ -264,7 +262,6 @@ public sealed class RollupService(MetadataDbContext db, TimeProvider time)
         DataKey = rollup.DataKey,
         DataKeyAt = rollup.DataKeyAt,
         BuildError = rollup.BuildError,
-        LateSkippedTo = rollup.LateSkippedTo,
         CreatedAt = rollup.CreatedAt,
         UpdatedAt = rollup.UpdatedAt,
     };

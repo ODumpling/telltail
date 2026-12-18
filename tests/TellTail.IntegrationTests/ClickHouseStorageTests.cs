@@ -414,12 +414,12 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
         var key = Guid.NewGuid();
         var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
-        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
         await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct);
 
         using var ch = fixture.Client(database);
         await ch.ExecuteNonQueryAsync("INSERT INTO rollup_rows SELECT key, build, bucket, texts, numbers, vals, 9000000000000000000 FROM rollup_rows FINAL", null, null, Ct);
-        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, build, signature, watermark, since, started, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, build, signature, watermark, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
         await ch.ExecuteNonQueryAsync("DELETE FROM events WHERE service = 'gone'", null, null, Ct);
 
         await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: false), Ct);
@@ -441,9 +441,9 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Equal(0UL, Convert.ToUInt64((await Row(ch, $"SELECT count() FROM rollup_rows FINAL WHERE key = '{key}'"))[0], CultureInfo.InvariantCulture));
 
         // Started again: with its floor from the start, or none.
-        await store.StartRollupAsync(key, shape.Signature, from.AddHours(2), DateTimeOffset.UtcNow, from.AddHours(2), Ct);
+        await store.StartRollupAsync(key, shape.Signature, from.AddHours(2), from.AddHours(2), Ct);
         Assert.Equal((from.AddHours(2), from.AddHours(2)), await ProgressAsync());
-        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
         Assert.Equal((from, (DateTimeOffset?)null), await ProgressAsync());
     }
 
@@ -459,7 +459,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var from = DateTimeOffset.Parse("2026-11-02T10:00:00Z", CultureInfo.InvariantCulture);
         var old = RollupShape.Parse("select count(*) group by @Service", hour);
         var store = server.Services.GetRequiredService<IRollupStore>();
-        await store.StartRollupAsync(key, old.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, old.Signature, from, cancellationToken: Ct);
         await store.WriteRollupAsync(new RollupWrite(key, old, from, from.AddHours(2), Advance: true), Ct);
 
         using var cutShort = Hooked(database, body =>
@@ -470,7 +470,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             }
         });
         var shape = RollupShape.Parse("select count(*) group by @Level", hour);
-        await Assert.ThrowsAsync<IOException>(() => cutShort.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct));
+        await Assert.ThrowsAsync<IOException>(() => cutShort.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct));
 
         var progress = (await store.ListRollupsAsync(Ct))[key];
         Assert.Equal((shape.Signature, from), (progress.Signature, progress.Watermark));
@@ -495,7 +495,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var old = RollupShape.Parse("select max(Wrong)", TimeSpan.FromHours(1));
         var shape = RollupShape.Parse("select max(Bytes)", TimeSpan.FromHours(1));
         var store = server.Services.GetRequiredService<IRollupStore>();
-        await store.StartRollupAsync(key, old.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, old.Signature, from, cancellationToken: Ct);
         if (!advance)
         {
             await store.WriteRollupAsync(new RollupWrite(key, old, from, from.AddHours(1), Advance: true), Ct);
@@ -507,7 +507,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             if (successor && body.Contains("INSERT INTO rollup_rows", StringComparison.Ordinal))
             {
                 successor = false;
-                store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct).GetAwaiter().GetResult();
+                store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct).GetAwaiter().GetResult();
                 store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct).GetAwaiter().GetResult();
             }
         });
@@ -547,12 +547,12 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
             if (successor && (body.Contains("INSERT INTO", StringComparison.Ordinal) || body.Contains("DELETE FROM", StringComparison.Ordinal)))
             {
                 successor = false;
-                store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct).GetAwaiter().GetResult();
+                store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct).GetAwaiter().GetResult();
                 store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: true), Ct).GetAwaiter().GetResult();
             }
         });
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => stale.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stale.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct));
 
         Assert.False(successor);
         Assert.Equal(from.AddHours(1), (await store.ListRollupsAsync(Ct))[key].Watermark);
@@ -597,7 +597,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
         var shape = RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
         var store = server.Services.GetRequiredService<IRollupStore>();
-        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
 
         var successor = true;
         using var stale = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
@@ -632,7 +632,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
         var shape = RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
         var store = server.Services.GetRequiredService<IRollupStore>();
-        await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
 
         var successor = true;
         using var stale = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
@@ -643,7 +643,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
                 if (content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("INSERT INTO rollup_state", StringComparison.Ordinal))
                 {
                     successor = false;
-                    (restart ? store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct) : store.DeleteRollupAsync(key, Ct))
+                    (restart ? store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct) : store.DeleteRollupAsync(key, Ct))
                         .GetAwaiter().GetResult();
                 }
             }

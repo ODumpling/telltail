@@ -49,7 +49,6 @@ namespace TellTail.Data.Migrations.Sqlite
                     DataKey = table.Column<Guid>(type: "TEXT", nullable: false),
                     DataKeyAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
                     BuildError = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: true),
-                    LateSkippedTo = table.Column<DateTimeOffset>(type: "TEXT", nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false)
                 },

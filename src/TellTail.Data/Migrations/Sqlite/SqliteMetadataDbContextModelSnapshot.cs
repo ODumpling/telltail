@@ -1442,9 +1442,6 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<TimeSpan>("Interval")
                         .HasColumnType("TEXT");
 
-                    b.Property<DateTimeOffset?>("LateSkippedTo")
-                        .HasColumnType("TEXT");
-
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(100)

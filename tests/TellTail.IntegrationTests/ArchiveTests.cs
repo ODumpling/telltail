@@ -705,7 +705,7 @@ public sealed class ArchiveStoreTests : IDisposable
         var downloads = _archive.Downloads;
         var shape = RollupShape.Parse("select count(*), sum(Bytes), min(Bytes), max(Bytes) group by @Service", TimeSpan.FromHours(intervalHours));
         var key = Guid.NewGuid();
-        await store.StartRollupAsync(key, shape.Signature, day, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
 
         await store.WriteRollupAsync(new RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
 
@@ -764,7 +764,7 @@ public sealed class ArchiveStoreTests : IDisposable
         var downloads = _archive.Downloads;
         var shape = RollupShape.Parse("select count(*) group by @Service", TimeSpan.FromHours(1));
         var key = Guid.NewGuid();
-        await store.StartRollupAsync(key, shape.Signature, day, DateTimeOffset.UtcNow, cancellationToken: Ct);
+        await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
 
         await store.WriteRollupAsync(new RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
 

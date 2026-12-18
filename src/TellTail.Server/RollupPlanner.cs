@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Core.Events;
 using TellTail.Core.Rollups;
@@ -77,12 +78,11 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// <summary>
 /// Answers a <c>select</c> query from a rollup when one matches it (<see cref="RollupMatcher"/>) and has built some of
 /// its range: the buckets the rollup has (whole buckets inside the range, before its watermark, not expired), plus the
-/// events in the rest of the range, aggregated the same way, so the result is the one the events give (sums and averages
-/// up to floating-point rounding; with events deleted since counted too, and late ones left out where they may have been). Of several that match: where the range starts before one of them was started, the one
-/// started first (it counted every event the other did, and may hold some deleted before the other was started), unless
-/// late events were left out of its buckets there, or the other's buckets go back further, or on over times more than a
-/// day ago; then the one whose buckets go back furthest; then one no late events were left out of; then the one covering
-/// the most of the range; then the longest interval; then the oldest. Buckets before a rollup's floor (expired) are never read.
+/// events in the rest of the range, aggregated the same way. While retention has deleted none of the events, that is the
+/// result the events give (sums and averages up to floating-point rounding; late events once they are built in). Of
+/// several rollups that match, the one that counted the most events over the range answers: each holds some of the events
+/// there ever were (retention may have deleted some before one was started, or late ones been left out of another), so
+/// that one misses the fewest. Buckets before a rollup's floor (expired) are never read.
 /// </summary>
 /// <remarks>
 /// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) asks, and only for a query with a range
@@ -92,6 +92,18 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// </remarks>
 public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore store, TimeProvider time, ILogger<RollupPlanner> logger)
 {
+    // The most rollups whose events are counted to choose one (those covering the most of the range).
+    private const int MaxCompared = 5;
+
+    // What a rollup may leave to the events, of what another covers, and still be compared: a partial day at each end (a
+    // day is the longest interval).
+    private static readonly TimeSpan MaxBehind = TimeSpan.FromDays(2);
+
+    // Retention is in whole days, so events of the last day are all there still.
+    private static readonly TimeSpan Recent = TimeSpan.FromDays(1);
+
+    private static readonly AggregateQuery CountQuery = TqlParser.ParseAggregate("select count(*)");
+
     /// <summary>The query's result from a rollup, or null when none can answer it (read the events instead).</summary>
     public async Task<AggregateResult?> TryAggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken)
     {
@@ -125,45 +137,87 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
 
         var progress = await catalog.ProgressAsync(cancellationToken);
         var now = aggregation.Now ?? time.GetUtcNow();
-        (RollupEntry Entry, RollupMatch Match, Reach Reach)? best = null;
+        var candidates = new List<Candidate>();
         foreach (var entry in definitions)
         {
-            if (entry.Shape is not { } shape
-                || !progress.TryGetValue(entry.Definition.DataKey, out var built) || built.Signature != shape.Signature
-                || RollupMatcher.Match(aggregation.Query, shape) is not { } match
-                || Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Later(Cutoff(entry.Definition, now), built.Floor)) is not { } covered)
+            if (entry.Shape is { } shape
+                && progress.TryGetValue(entry.Definition.DataKey, out var built) && built.Signature == shape.Signature
+                && RollupMatcher.Match(aggregation.Query, shape) is { } match
+                && Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Later(Cutoff(entry.Definition, now), built.Floor)) is { } covered)
             {
-                continue;
-            }
-
-            // The first bucket it still has: where it started, unless it has expired buckets since.
-            var since = Later(built.Since, Later(Cutoff(entry.Definition, now), built.Floor))!.Value;
-            var lacking = entry.Definition.LateSkippedTo is { } skipped && (covered.From is not { } first || first < skipped);
-            var reach = new Reach(covered.From, covered.To, since, built.Started, shape.Interval, lacking);
-            if (best is not { } b || Better(aggregation.From, now, reach, b.Reach))
-            {
-                best = (entry, match, reach);
+                candidates.Add(new Candidate(entry, match, covered.From, covered.To));
             }
         }
 
-        if (best is not { } chosen)
+        if (candidates.Count == 0)
         {
             return null;
         }
 
+        var chosen = candidates.Count == 1 ? candidates[0] : await ChooseAsync(aggregation, candidates, now, choosing, cancellationToken);
         choosing(chosen.Entry.Definition.Name);
-        var result = await store.AggregateRollupAsync(
-            new RollupAggregation
-            {
-                Key = chosen.Entry.Definition.DataKey,
-                Match = chosen.Match,
-                Events = aggregation,
-                RowsFrom = chosen.Reach.From,
-                RowsTo = chosen.Reach.To,
-            },
-            cancellationToken);
-        return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.Reach.From, chosen.Reach.To) };
+        var result = await store.AggregateRollupAsync(Read(aggregation, chosen, chosen.To), cancellationToken);
+        return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.From, chosen.To) };
     }
+
+    // The rollup that counted the most events of the query's filter, over what any of them covers (the events are the same
+    // for all outside it); of those that counted as many, the one covering the most of the range, then the longest interval
+    // (fewer rows), then the oldest. One that leaves more than MaxBehind of it to the events is passed over: counting those
+    // would cost what a rollup saves (one just made, still building; one that failed for days).
+    private async Task<Candidate> ChooseAsync(
+        EventAggregation aggregation, List<Candidate> candidates, DateTimeOffset now, Action<string> choosing, CancellationToken cancellationToken)
+    {
+        var ordered = candidates.OrderByDescending(c => c.To - (c.From ?? DateTimeOffset.MinValue))
+            .ThenByDescending(c => c.Interval).ThenBy(c => c.Entry.Definition.Id).ToList();
+        var (from, to) = (candidates.Min(c => c.From), candidates.Max(c => c.To));
+        if (from >= now - Recent)
+        {
+            return ordered[0];
+        }
+
+        var compared = ordered.Where(c => (c.From - from ?? TimeSpan.Zero) + (to - c.To) <= MaxBehind).Take(MaxCompared).ToList();
+        if (compared.Count < 2)
+        {
+            return ordered[0];
+        }
+
+        // Where all reach into the last day, only to where each does: from there on, the events are all there for any.
+        var end = compared.Min(c => c.To);
+        if (end < now - Recent || compared.Any(c => c.From >= AlignDown(end, c.Interval)))
+        {
+            end = to;
+        }
+
+        var count = aggregation with { Query = CountQuery with { Where = aggregation.Query.Where }, From = from, To = end };
+        (Candidate Candidate, double Events)? best = null;
+        foreach (var candidate in compared)
+        {
+            choosing(candidate.Entry.Definition.Name);
+            if (RollupMatcher.Match(count.Query, candidate.Match.Shape) is not { } match)
+            {
+                continue;
+            }
+
+            var reach = AlignDown(end, candidate.Interval);
+            var counted = await store.AggregateRollupAsync(Read(count, candidate with { Match = match }, reach < candidate.To ? reach : candidate.To), cancellationToken);
+            var events = Convert.ToDouble(counted.Rows[0][0], CultureInfo.InvariantCulture);
+            if (best is not { } b || events > b.Events)
+            {
+                best = (candidate, events);
+            }
+        }
+
+        return best?.Candidate ?? ordered[0];
+    }
+
+    private static RollupAggregation Read(EventAggregation aggregation, Candidate rollup, DateTimeOffset to) => new()
+    {
+        Key = rollup.Entry.Definition.DataKey,
+        Match = rollup.Match,
+        Events = aggregation,
+        RowsFrom = rollup.From,
+        RowsTo = to,
+    };
 
     /// <summary>
     /// The buckets of a rollup a query from <paramref name="from"/> to <paramref name="to"/> reads (from null: from the
@@ -225,64 +279,10 @@ public sealed partial class RollupPlanner(RollupCatalog catalog, IRollupStore st
         return down == time ? down : down + interval;
     }
 
-    /// <summary>
-    /// What a rollup would answer of a query's range: its buckets from <paramref name="From"/> (null: the start) to
-    /// <paramref name="To"/>; its first bucket is <paramref name="Since"/> (where it started, or its first not expired);
-    /// <paramref name="Lacking"/> when late events were left out of buckets it would read
-    /// (<see cref="RollupDefinition.LateSkippedTo"/>).
-    /// </summary>
-    private readonly record struct Reach(
-        DateTimeOffset? From, DateTimeOffset To, DateTimeOffset Since, DateTimeOffset Started, TimeSpan Interval, bool Lacking)
+    // A rollup that matches a query, and the buckets of its range it would read: from From (null: the start) to To.
+    private sealed record Candidate(RollupEntry Entry, RollupMatch Match, DateTimeOffset? From, DateTimeOffset To)
     {
-        // The first bucket the query reads that it counted events for when it was started.
-        public DateTimeOffset First => From is { } from && from > Since ? from : Since;
-    }
-
-    // Where the range starts before one was started, events may have been deleted before it was, which the one started
-    // first holds, as it does all the other counted (whatever the other's first bucket: late events are built in before
-    // it too), so it wins when it's read from no later than the other's first bucket. Not when late events were left out
-    // of it there, which the other may count; nor when the other is read further, unless only over the last day, whose
-    // events are sure to be there still (retention is in whole days).
-    // Then, where the range starts before one's first bucket, the one whose first bucket read is earlier wins; then one
-    // that lacks no late events (read as far, but for the last day); then the one covering more of the range (from the start beats any start); then the
-    // longer interval (fewer rows).
-    private static bool Better(DateTimeOffset? start, DateTimeOffset now, Reach a, Reach b)
-    {
-        if (a.Started != b.Started && (start is null || start < (a.Started > b.Started ? a.Started : b.Started)))
-        {
-            var (first, later) = a.Started < b.Started ? (a, b) : (b, a);
-            if (!first.Lacking && (first.From is not { } from || from <= later.First) && Reaches(first, later))
-            {
-                return a.Started < b.Started;
-            }
-        }
-
-        if ((start is null || start < (a.Since > b.Since ? a.Since : b.Since)) && a.First != b.First)
-        {
-            return a.First < b.First;
-        }
-
-        if (a.Lacking != b.Lacking && (a.Lacking ? Reaches(b, a) : Reaches(a, b)))
-        {
-            return b.Lacking;
-        }
-
-        if ((a.From is null) != (b.From is null))
-        {
-            return a.From is null;
-        }
-
-        var aSpan = a.To - (a.From ?? a.To);
-        var bSpan = b.To - (b.From ?? b.To);
-        if (a.From is null && a.To != b.To)
-        {
-            return a.To > b.To;
-        }
-
-        return aSpan != bSpan ? aSpan > bSpan : a.Interval > b.Interval;
-
-        // Whether nothing is lost past where one's buckets end by reading it rather than the other.
-        bool Reaches(Reach one, Reach other) => other.To <= one.To || one.To >= now - TimeSpan.FromDays(1);
+        public TimeSpan Interval => Match.Shape.Interval;
     }
 
     [LoggerMessage(LogLevel.Warning, "Reading rollup {Rollup} failed; the query reads the events instead")]

@@ -239,8 +239,6 @@ public static class ClickHouseSchema
                 build     UUID,
                 signature String,
                 watermark DateTime64(9, 'UTC'),
-                since     DateTime64(9, 'UTC'),
-                started   DateTime64(9, 'UTC'),
                 version   UInt64
             ) ENGINE = ReplacingMergeTree(version)
             ORDER BY key

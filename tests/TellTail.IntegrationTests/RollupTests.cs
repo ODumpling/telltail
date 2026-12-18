@@ -773,7 +773,7 @@ public sealed class RollupTests : IAsyncDisposable
         var built = RollupPlanner.AlignDown(now.AddHours(-1), hour);
         async Task BuildAsync(Guid key, DateTimeOffset from)
         {
-            await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+            await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
             for (var at = from; at < built; at += TimeSpan.FromDays(1))
             {
                 await store.WriteRollupAsync(new RollupWrite(key, shape, at, at.AddDays(1) < built ? at.AddDays(1) : built, Advance: true), Ct);
@@ -816,7 +816,7 @@ public sealed class RollupTests : IAsyncDisposable
         var shape = RollupShape.Parse("select count(*)", hour);
         async Task BuildAsync(Guid key, DateTimeOffset from, DateTimeOffset to)
         {
-            await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+            await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
             await store.WriteRollupAsync(new RollupWrite(key, shape, from, to, Advance: true), Ct);
         }
 
@@ -856,7 +856,7 @@ public sealed class RollupTests : IAsyncDisposable
         async Task BuildAsync(Guid key, TimeSpan interval, DateTimeOffset from, DateTimeOffset to)
         {
             var shape = RollupShape.Parse("select count(*)", interval);
-            await store.StartRollupAsync(key, shape.Signature, from, DateTimeOffset.UtcNow, cancellationToken: Ct);
+            await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
             await store.WriteRollupAsync(new RollupWrite(key, shape, from, to, Advance: true), Ct);
         }
 
@@ -974,7 +974,7 @@ public sealed class RollupTests : IAsyncDisposable
         var shape = RollupShape.Parse("select count(*)", hour);
         async Task BuildAsync(Guid key, DateTimeOffset to)
         {
-            await store.StartRollupAsync(key, shape.Signature, start, DateTimeOffset.UtcNow, cancellationToken: Ct);
+            await store.StartRollupAsync(key, shape.Signature, start, cancellationToken: Ct);
             await store.WriteRollupAsync(new RollupWrite(key, shape, start, to, Advance: true), Ct);
         }
 
@@ -991,15 +991,17 @@ public sealed class RollupTests : IAsyncDisposable
 
     // A daily rollup made first stops at midnight in a past range that ends mid-day, whose last hours' events retention has
     // deleted; the hourly one made after holds those hours, so it answers.
-    [Fact]
-    public async Task A_query_reads_the_rollup_holding_the_end_of_a_past_range()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_query_reads_the_rollup_holding_the_end_of_a_past_range(bool older)
     {
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         var day = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-6), TimeSpan.FromDays(1));
         (await client.PostAsJsonAsync(
             "/api/ingest/json",
-            new[] { day.AddDays(-2), day.AddHours(1), day.AddHours(30) }.Select(t => new { timestamp = t, service = "a", message = "m" }),
+            new[] { day.AddDays(older ? -2 : 1.25), day.AddHours(1) }.Append(day.AddHours(30)).Distinct().Select(t => new { timestamp = t, service = "a", message = "m" }),
             Ct)).EnsureSuccessStatusCode();
         await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
         var runner = server.Services.GetRequiredService<RollupRunner>();
@@ -1018,11 +1020,13 @@ public sealed class RollupTests : IAsyncDisposable
     }
 
     // A late event is left out of a rollup where retention may have deleted others; one made after counts it, so it answers,
-    // whether it starts before the first one or in the same bucket. Building the first again forgets what it left out.
+    // whatever their intervals and wherever each starts.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_query_reads_the_rollup_counting_late_events_left_out_of_one_started_first(bool sameStart)
+    [InlineData("1h", false)]
+    [InlineData("1h", true)]
+    [InlineData("1d", false)]
+    [InlineData("1d", true)]
+    public async Task A_query_reads_the_rollup_counting_late_events_left_out_of_one_made_before(string interval, bool older)
     {
         var server = Server();
         var client = server.CreateAuthenticatedClient();
@@ -1034,48 +1038,69 @@ public sealed class RollupTests : IAsyncDisposable
             await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
         }
 
-        async Task<DateTimeOffset?> SkippedToAsync(string name)
-        {
-            using var scope = server.Services.CreateScope();
-            return await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.Where(r => r.Name == name).Select(r => r.LateSkippedTo).SingleAsync(Ct);
-        }
-
         var runner = server.Services.GetRequiredService<RollupRunner>();
         var retention = server.Services.GetRequiredService<RetentionRunner>();
-        if (sameStart)
+        var late = RollupPlanner.AlignDown(now.AddDays(-5), TimeSpan.FromDays(1)).AddHours(15);
+        if (older)
         {
-            await IngestAtAsync(now.AddDays(-5.5), "b");
+            await IngestAtAsync(late.AddHours(-5), "b");
         }
 
-        await IngestAtAsync(now.AddDays(-1), "a");
-        var first = await CreateAsync(client, new { name = "first", query = "select count(*)", interval = "1h" });
+        await IngestAtAsync(now.AddDays(-2), "b");
+        await CreateAsync(client, new { name = "first", query = "select count(*)", interval });
         Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
 
-        // A policy that would have deleted older events of the service, applied, then lifted.
+        // A policy that would have deleted older events of service a, applied, then lifted.
         (await client.PutAsJsonAsync("/api/retention", new { eventRules = new[] { new { filter = "@Service = 'a'", days = 2 } } }, Ct)).EnsureSuccessStatusCode();
         Assert.Null((await retention.RunAsync(Ct)).Error);
         (await client.PutAsJsonAsync("/api/retention", new { }, Ct)).EnsureSuccessStatusCode();
         Assert.Null((await retention.RunAsync(Ct)).Error);
-        Assert.Null(await SkippedToAsync("first"));
-        var late = now.AddDays(-5);
         await IngestAtAsync(late, "a");
         var pass = await runner.RunAsync(cancellationToken: Ct);
         Assert.Equal((1, 0, (string?)null), (pass.LateHours, pass.Written, pass.Error));
-        Assert.Equal(RollupPlanner.AlignDown(late, TimeSpan.FromHours(1)).AddHours(1), await SkippedToAsync("first"));
 
         await CreateAsync(client, new { name = "second", query = "select count(*)", interval = "1h" });
         Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
-        var query = new { query = "select count(*)", from = now.AddDays(-6), to = now };
+        foreach (var from in new DateTimeOffset?[] { null, now.AddDays(-30), late.AddHours(-15), late.AddHours(-15.5) })
+        {
+            var result = await QueryAsync(client, new { query = "select count(*)", from, to = now });
+            Assert.Equal("second", result.GetProperty("rollup").GetProperty("name").GetString());
+            Assert.Equal(older ? "[[3]]" : "[[2]]", result.GetProperty("rows").GetRawText());
+        }
+    }
+
+    // A late event left out of both rollups doesn't cost the events only the one made before retention deleted them holds.
+    [Fact]
+    public async Task A_query_reads_the_rollup_holding_deleted_events_though_both_left_out_a_late_one()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var day = RollupPlanner.AlignDown(DateTimeOffset.UtcNow.AddDays(-7), TimeSpan.FromDays(1));
+        async Task IngestAtAsync(string service, params DateTimeOffset[] times)
+        {
+            (await client.PostAsJsonAsync("/api/ingest/json", times.Select(t => new { timestamp = t, service, message = "m" }), Ct)).EnsureSuccessStatusCode();
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+            await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
+        }
+
+        await IngestAtAsync("web", day.AddHours(1), day.AddHours(50));
+        await IngestAtAsync("debug", [.. Enumerable.Range(2, 10).Select(h => day.AddHours(h))]);
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        (await client.PutAsJsonAsync("/api/retention", new { eventRules = new[] { new { filter = "@Service = 'debug'", days = 2 } } }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct)).Error);
+        await CreateAsync(client, new { name = "daily", query = "select count(*)", interval = "1d" });
+        Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+        await IngestAtAsync("web", day.AddHours(74));
+        var pass = await runner.RunAsync(cancellationToken: Ct);
+        Assert.Equal((1, 0, (string?)null), (pass.LateHours, pass.Written, pass.Error));
+
+        var query = new { query = "select count(*)", from = day, to = day.AddDays(5) };
         var result = await QueryAsync(client, query);
-        Assert.Equal("second", result.GetProperty("rollup").GetProperty("name").GetString());
-        Assert.Equal(sameStart ? "[[3]]" : "[[2]]", result.GetProperty("rows").GetRawText());
-
-        // After what was left out, the one started first still answers.
-        result = await QueryAsync(client, new { query = "select count(*)", from = now.AddDays(-4), to = now });
-        Assert.Equal("first", result.GetProperty("rollup").GetProperty("name").GetString());
-
-        (await client.PostAsync($"/api/rollups/{first.Id}/rebuild", null, Ct)).EnsureSuccessStatusCode();
-        Assert.Null(await SkippedToAsync("first"));
+        Assert.Equal("hourly", result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal("[[12]]", result.GetProperty("rows").GetRawText());
+        Assert.Equal("[[3]]", (await QueryAsync(client, new { query.query, query.from, query.to, rollups = false })).GetProperty("rows").GetRawText());
     }
 
     // A rollup kept for less than it builds behind starts where it builds to, with nothing to build; one whose leader was
@@ -1097,7 +1122,7 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal((0, 1, (string?)null), (pass.Written, pass.Started, pass.Error));
         var until = RollupPlanner.AlignDown(now.AddDays(-1), TimeSpan.FromDays(1));
         var daily = Assert.Single(await store.ListRollupsAsync(Ct)).Value;
-        Assert.Equal((until, until, (DateTimeOffset?)until), (daily.Since, daily.Watermark, daily.Floor));
+        Assert.Equal((until, (DateTimeOffset?)until), (daily.Watermark, daily.Floor));
 
         await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h", retainDays = 2 });
         Assert.Null((await runner.RunAsync(now.AddDays(-3), Ct)).Error);
@@ -1199,7 +1224,7 @@ public sealed class RollupTests : IAsyncDisposable
 
         var kept = RollupPlanner.AlignDown(now - TimeSpan.FromDays(2) - TimeSpan.FromHours(1), TimeSpan.FromHours(1));
         var progress = (await server.Services.GetRequiredService<IRollupStore>().ListRollupsAsync(Ct)).Values.Single();
-        Assert.Equal((kept, (DateTimeOffset?)kept), (progress.Since, progress.Floor));
+        Assert.Equal(kept, progress.Floor);
         await AssertFromRollupAsync(client, rollup.Query, now.AddDays(-1));
 
         // Kept for good now: the days before it started are read from the events.
@@ -1256,8 +1281,8 @@ public sealed class RollupTests : IAsyncDisposable
         public Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default) => inner.FirstEventAsync(after, cancellationToken);
 
         public Task StartRollupAsync(
-            Guid key, string signature, DateTimeOffset watermark, DateTimeOffset started, DateTimeOffset? floor = null, CancellationToken cancellationToken = default) =>
-            inner.StartRollupAsync(key, signature, watermark, started, floor, cancellationToken);
+            Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default) =>
+            inner.StartRollupAsync(key, signature, watermark, floor, cancellationToken);
 
         public async Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default)
         {

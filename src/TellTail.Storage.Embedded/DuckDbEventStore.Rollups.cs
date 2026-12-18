@@ -20,8 +20,6 @@ public sealed partial class DuckDbEventStore : IRollupStore
             key       UUID NOT NULL,
             signature VARCHAR NOT NULL,
             watermark TIMESTAMPTZ NOT NULL,
-            since     TIMESTAMPTZ NOT NULL,
-            started   TIMESTAMPTZ NOT NULL,
             floor     TIMESTAMPTZ
         );
         CREATE TABLE IF NOT EXISTS rollup_rows (
@@ -37,14 +35,13 @@ public sealed partial class DuckDbEventStore : IRollupStore
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT key, watermark, signature, since, started, floor FROM rollup_state";
+        command.CommandText = "SELECT key, watermark, signature, floor FROM rollup_state";
         var rollups = new Dictionary<Guid, RollupProgress>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             rollups[reader.GetGuid(0)] = new RollupProgress(
-                reader.GetFieldValue<DateTimeOffset>(1), reader.GetString(2), reader.GetFieldValue<DateTimeOffset>(3),
-                reader.GetFieldValue<DateTimeOffset>(4), reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5));
+                reader.GetFieldValue<DateTimeOffset>(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3));
         }
 
         return rollups;
@@ -74,7 +71,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
     }
 
     public async Task StartRollupAsync(
-        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset started, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
+        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -82,8 +79,8 @@ public sealed partial class DuckDbEventStore : IRollupStore
         await RollupCommandAsync(connection, "DELETE FROM rollup_state WHERE key = $key", cancellationToken, ("key", key));
         await RollupCommandAsync(
             connection,
-            "INSERT INTO rollup_state (key, signature, watermark, since, started, floor) VALUES ($key, $signature, $watermark, $watermark, $started, $floor)",
-            cancellationToken, ("key", key), ("signature", signature), ("watermark", watermark), ("started", started), ("floor", floor));
+            "INSERT INTO rollup_state (key, signature, watermark, floor) VALUES ($key, $signature, $watermark, $floor)",
+            cancellationToken, ("key", key), ("signature", signature), ("watermark", watermark), ("floor", floor));
         await transaction.CommitAsync(cancellationToken);
     }
 
@@ -355,13 +352,12 @@ public sealed partial class DuckDbEventStore : IRollupStore
     private static async Task<RollupProgress?> RollupStateAsync(DuckDBConnection connection, Guid key, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT watermark, signature, since, started, floor FROM rollup_state WHERE key = $key";
+        command.CommandText = "SELECT watermark, signature, floor FROM rollup_state WHERE key = $key";
         command.Parameters.Add(new DuckDBParameter("key", key));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new RollupProgress(
-                reader.GetFieldValue<DateTimeOffset>(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2),
-                reader.GetFieldValue<DateTimeOffset>(3), reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4))
+                reader.GetFieldValue<DateTimeOffset>(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2))
             : null;
     }
 

@@ -24,12 +24,12 @@ public interface IRollupStore
     Task<DateTimeOffset?> FirstEventAsync(DateTimeOffset? after, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Starts a rollup: no rows, covered up to <paramref name="watermark"/> (where it starts reading events, its
-    /// <see cref="RollupProgress.Since"/>) as of <paramref name="started"/>, rows in <paramref name="signature"/>'s
-    /// layout, and with <paramref name="floor"/> (if any) from the start, all at once. Replaces whatever the key held.
+    /// Starts a rollup: no rows, covered up to <paramref name="watermark"/> (where it starts reading events), rows in
+    /// <paramref name="signature"/>'s layout, and with <paramref name="floor"/> (if any) from the start, all at once.
+    /// Replaces whatever the key held.
     /// </summary>
     Task StartRollupAsync(
-        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset started, DateTimeOffset? floor = null, CancellationToken cancellationToken = default);
+        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Aggregates the events from <see cref="RollupWrite.From"/> to <see cref="RollupWrite.To"/> (bucket bounds) into
@@ -64,17 +64,7 @@ public interface IRollupStore
 /// (null: from the start; buckets before it expired), in <paramref name="Signature"/>'s layout
 /// (<see cref="RollupShape.Signature"/>).
 /// </summary>
-/// <param name="Since">
-/// Where it started reading events (the oldest stored then): before it, its buckets are empty, as the events were then,
-/// where an older rollup may still count events since deleted (late ones built in later aside).
-/// </param>
-/// <param name="Started">
-/// When it was started: it has counted every event stored then or since (from its floor on), but for late ones left out
-/// because retention may have deleted others there; so one started later holds nothing else it doesn't, and may lack
-/// events deleted in between.
-/// </param>
-public sealed record RollupProgress(
-    DateTimeOffset Watermark, string Signature, DateTimeOffset Since, DateTimeOffset Started, DateTimeOffset? Floor = null)
+public sealed record RollupProgress(DateTimeOffset Watermark, string Signature, DateTimeOffset? Floor = null)
 {
     /// <summary>
     /// Whether its rows hold every bucket from <paramref name="from"/> (null: the start) to <paramref name="to"/>, in

@@ -50,7 +50,6 @@ namespace TellTail.Data.Migrations.Postgres
                     DataKey = table.Column<Guid>(type: "uuid", nullable: false),
                     DataKeyAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
                     BuildError = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: true),
-                    LateSkippedTo = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
                 },

@@ -49,22 +49,18 @@ every part of it is one the rollup has:
 
 Over a range, the rollup answers for the whole buckets inside it that it has built and still keeps; the events answer
 for the rest (the partial buckets at either end, the buckets it hasn't built yet, and those past its retention), and
-both are added up into the query's rows. While retention has deleted none of the events, the rows are the ones the events
-give (but for late events it hasn't built in yet; see [Retention](#retention) for the rest), up to floating-point rounding in sums
-and averages of fractional numbers (which may also decide a `having` or an `order by` with `limit` comparing such a
-sum within that rounding, as reading the events in another order may).
+both are added up into the query's rows. While retention has deleted none of the events, the rows are
+the ones the events give (once late events are built in; over times retention has emptied, see [Retention](#retention)),
+up to floating-point rounding in sums and averages of fractional numbers (which may also decide a `having` or an
+`order by` with `limit` comparing such a sum within that rounding, as reading the events in another order may).
 
-Of several rollups that match, in this order:
-
-1. When the range starts before one of them was started (made, rebuilt or changed), the one started first: it counted
-   every event the other did, and may count some deleted before the other was started. Not when the other's buckets in
-   the range go back further than the first it reads, or go on past its last over times more than a day ago (an hourly
-   rollup, say, over a past range that ends mid-day, where a daily one stops at midnight), or when late events were left
-   out of its buckets there (retention may have deleted others; see [Late events](#how-rollups-are-built)).
-2. When the range starts before the first bucket one of them keeps, the one whose buckets the range reads go back
-   furthest (see [Retention](#retention)).
-3. One that no late events were left out of there, unless the other's buckets go on past its last as in 1.
-4. The one covering the most of the range, then the one with the longer interval.
+Of several rollups that match, the one that counted the most events of the query's `where` over the range answers: an
+older one may still count events [retention has deleted](#retention) since, a newer one may count
+[late events](#how-rollups-are-built) left out of an older. Of those that counted as many, the one covering the most of
+the range answers, then the one with the longer interval. To choose, the query first counts the events in each (up to
+5; a `count(*)` over its buckets, and over the events of a part of a day at either end it doesn't cover), unless the
+range is within the last day. A rollup that leaves more than two days of what another covers to the events isn't
+compared: one just made that is still building, one failing for days, or one whose older buckets expired.
 
 A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries)
 (`{ id, name, from, to }`, the buckets' range), and **From rollup _name_** above the results (on a dashboard panel, an
@@ -146,8 +142,7 @@ it had when it was built.
 
 A query over a range older than a rollup's retention reads the events there (if any are left), and so does one over
 buckets that expired: keeping a rollup longer later doesn't bring them back. With several matching rollups, a query over
-such times reads the one that may still count the most events retention has deleted since
-([Which queries read a rollup](#which-queries-read-a-rollup)).
+such times reads the one that counted the most events ([Which queries read a rollup](#which-queries-read-a-rollup)).
 
 ## Storage
 

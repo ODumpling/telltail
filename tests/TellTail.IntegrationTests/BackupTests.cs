@@ -185,22 +185,7 @@ public sealed class BackupTests : IDisposable
         var pass = await runner.RunAsync(cancellationToken: Ct);
         Assert.Equal((1, 1, (string?)null), (pass.LateHours, pass.Written, pass.Error));
 
-        // What was left out of the buckets kept since the backup stays known.
-        async Task<DateTimeOffset?> SkippedToAsync(DateTimeOffset? set = null)
-        {
-            using var scope = server.Services.CreateScope();
-            var rollup = scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.Where(r => r.Name == "services");
-            if (set is not null)
-            {
-                await rollup.ExecuteUpdateAsync(s => s.SetProperty(r => r.LateSkippedTo, set), Ct);
-            }
-
-            return await rollup.Select(r => r.LateSkippedTo).SingleAsync(Ct);
-        }
-
-        await SkippedToAsync(hour.AddDays(-3));
         Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
-        Assert.Equal(hour.AddDays(-3), await SkippedToAsync());
         var after = KeysNow();
         Assert.NotEqual(before["count"], after["count"]);
         Assert.NotEqual(before["levels"], after["levels"]);

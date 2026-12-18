@@ -37,7 +37,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     }
 
     public async Task StartRollupAsync(
-        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset started, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
+        Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
     {
         // A build of its own: nothing reads it until its state goes in (after its floor), which at once stops every read
         // and write of the build before; that one's rows go last (cut short before then, they stay unread until the
@@ -49,7 +49,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
             await AddFloorAsync(key, build, f, cancellationToken);
         }
 
-        await SetStateAsync(key, build, new RollupProgress(watermark, signature, watermark, started), previous?.Version, cancellationToken);
+        await SetStateAsync(key, build, new RollupProgress(watermark, signature), previous?.Version, cancellationToken);
         if ((await RollupStateAsync(key, cancellationToken))?.Build != build)
         {
             throw new InvalidOperationException($"Rollup {key} was started or moved by another node meanwhile.");
@@ -279,15 +279,15 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
         var where = key is null ? "" : " WHERE key = {r_key:UUID}";
         var states = await ReadAsync(
-            "SELECT key, watermark, signature, since, started, build, version FROM rollup_state FINAL" + where,
+            "SELECT key, watermark, signature, build, version FROM rollup_state FINAL" + where,
             parameters,
             async reader =>
             {
                 var states = new Dictionary<Guid, RollupState>();
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    var progress = new RollupProgress(Utc(reader.GetValue(1)), reader.GetString(2), Utc(reader.GetValue(3)), Utc(reader.GetValue(4)));
-                    states[reader.GetGuid(0)] = new RollupState(progress, reader.GetGuid(5), Convert.ToUInt64(reader.GetValue(6), CultureInfo.InvariantCulture));
+                    var progress = new RollupProgress(Utc(reader.GetValue(1)), reader.GetString(2));
+                    states[reader.GetGuid(0)] = new RollupState(progress, reader.GetGuid(3), Convert.ToUInt64(reader.GetValue(4), CultureInfo.InvariantCulture));
                 }
 
                 return states;
@@ -334,13 +334,11 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         parameters.AddParameter("r_build", build);
         parameters.AddParameter("r_signature", progress.Signature);
         parameters.AddParameter("r_watermark", Microseconds(progress.Watermark));
-        parameters.AddParameter("r_since", Microseconds(progress.Since));
-        parameters.AddParameter("r_started", Microseconds(progress.Started));
         parameters.AddParameter("r_after", after ?? 0);
         await WriteAsync(
-            "INSERT INTO rollup_state (key, build, signature, watermark, since, started, version) "
-            + "SELECT {r_key:UUID}, {r_build:UUID}, {r_signature:String}, {r_watermark:DateTime64(9, 'UTC')}, {r_since:DateTime64(9, 'UTC')}, "
-            + $"{{r_started:DateTime64(9, 'UTC')}}, {VersionAfter} "
+            "INSERT INTO rollup_state (key, build, signature, watermark, version) "
+            + "SELECT {r_key:UUID}, {r_build:UUID}, {r_signature:String}, {r_watermark:DateTime64(9, 'UTC')}, "
+            + $"{VersionAfter} "
             + "FROM (SELECT maxOrDefault(version) AS latest FROM rollup_state WHERE key = {r_key:UUID}) WHERE latest = {r_after:UInt64}",
             parameters,
             cancellationToken);

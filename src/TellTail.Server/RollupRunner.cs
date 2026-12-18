@@ -229,8 +229,8 @@ public sealed partial class RollupRunner(
             var kept = expiry is { } e ? (e < until ? e : until) : (DateTimeOffset?)null;
             var first = await store.FirstEventAsync(kept, cancellationToken);
             var start = RollupPlanner.AlignDown(first is { } f && f < until ? f : until, shape.Interval);
-            await store.StartRollupAsync(key, shape.Signature, start, now, kept, cancellationToken);
-            built = new RollupProgress(start, shape.Signature, start, now, kept);
+            await store.StartRollupAsync(key, shape.Signature, start, kept, cancellationToken);
+            built = new RollupProgress(start, shape.Signature, kept);
             started = true;
             LogStarted(entry.Definition.Name, start);
         }
@@ -333,7 +333,6 @@ public sealed partial class RollupRunner(
         var notes = await db.RollupLateHours.Where(h => hours.Contains(h.Hour)).Select(h => new { h.Id, h.Hour, h.DataKey, h.FromTicks }).ToListAsync(cancellationToken);
         var written = 0;
         var again = new List<RollupLateHour>();
-        var skipped = new List<(RollupDefinition Rollup, DateTimeOffset To)>();
         foreach (var entry in built)
         {
             var key = entry.Definition.DataKey;
@@ -370,7 +369,6 @@ public sealed partial class RollupRunner(
             // A day of buckets a write at most, as the forward build.
             var chunk = shape.Interval * Math.Max(1, (long)(TimeSpan.FromDays(1) / shape.Interval));
             var writing = DateTimeOffset.MinValue;
-            var skippedTo = entry.Definition.LateSkippedTo;
             try
             {
                 foreach (var (from, to) in ranges)
@@ -381,13 +379,6 @@ public sealed partial class RollupRunner(
                         if (await HorizonAsync(shape.Where, floor, entry.Definition.DataKeyAt) is { } horizon && at < RollupPlanner.AlignUp(horizon, shape.Interval))
                         {
                             at = RollupPlanner.AlignUp(horizon, shape.Interval);
-                            // Left out of the buckets before it (those not before the floor, which no query reads).
-                            var left = at < to ? at : to;
-                            if (floor is null || left > floor)
-                            {
-                                skippedTo = Later(skippedTo, left);
-                            }
-
                             if (at >= to)
                             {
                                 break;
@@ -415,11 +406,6 @@ public sealed partial class RollupRunner(
                     FromTicks = Math.Max(h.FromTicks, (writing - RollupLateEvents.HourStart(h.Hour)).Ticks),
                 }));
             }
-
-            if (skippedTo is { } last && last != entry.Definition.LateSkippedTo)
-            {
-                skipped.Add((entry.Definition, last));
-            }
         }
 
         // The notes taken go and those to try again come at once: if this fails, every note is kept for the next pass.
@@ -434,19 +420,7 @@ public sealed partial class RollupRunner(
                 .ExecuteUpdateAsync(set => set.SetProperty(h => h.Queued, (long?)null), cancellationToken);
             db.RollupLateHours.AddRange(again);
             await db.SaveChangesAsync(cancellationToken);
-            foreach (var (rollup, to) in skipped)
-            {
-                await db.Rollups.Where(r => r.Id == rollup.Id && r.DataKey == rollup.DataKey)
-                    .ExecuteUpdateAsync(set => set.SetProperty(r => r.LateSkippedTo, (DateTimeOffset?)to), cancellationToken);
-            }
-
             await transaction.CommitAsync(cancellationToken);
-        }
-
-        if (skipped.Count > 0)
-        {
-            // Queries here choose by it at once (other nodes once they read the definitions again).
-            catalog.Invalidate();
         }
 
         LogLate(hours.Count, written);
