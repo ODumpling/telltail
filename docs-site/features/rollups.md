@@ -65,7 +65,8 @@ leaves more than two days of what another covers to the events (kept for less, s
 first counted over its own buckets alone, and over everything only if it holds over 1% more there than the others do.
 One that can't be counted (its read fails, is past a limit or takes more than its part of the time) is left out.
 Choosing takes at most a quarter of `Query:Timeout`: after that the one that counted the most over the whole range so far
-answers (the server's log names the one that took too long). If none could be counted, the one covering the most answers.
+answers (the server's log names the one that took too long). If none could be counted, the one covering the most answers,
+and if even reading which rollups there are took that long, the events do.
 The shortcuts (a range within the last day, buckets alone, not counting the last day where the rollups all reach into it) don't look for
 late events waiting to be built in: until they are, the rollup chosen may miss them even if another that matches
 wouldn't.

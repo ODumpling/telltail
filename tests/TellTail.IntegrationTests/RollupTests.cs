@@ -1161,8 +1161,11 @@ public sealed class RollupTests : IAsyncDisposable
 
     // One covering less that has more over what it covers is compared with the widest by what that counted already, over it
     // all: counting it again might take the time left, and then one with far fewer events would answer.
-    [Fact]
-    public async Task A_count_over_the_whole_range_stands_when_one_covering_less_is_compared()
+    // Also when the one covering less ends earlier: daily buckets, to midnight.
+    [Theory]
+    [InlineData("1h")]
+    [InlineData("1d")]
+    public async Task A_count_over_the_whole_range_stands_when_one_covering_less_is_compared(string interval)
     {
         var server = Server(
             new() { ["Query:Timeout"] = "00:00:20" },
@@ -1173,12 +1176,13 @@ public sealed class RollupTests : IAsyncDisposable
         await IngestAsync(client, now.AddDays(-30), now.AddHours(-1));
         await CreateAsync(client, new { name = "widest", query = "select count(*) group by @Service", interval = "1h" });
         await CreateAsync(client, new { name = "other", query = "select count(*) group by @Service", interval = "5m" });
-        await CreateAsync(client, new { name = "less", query = "select count(*) group by @Service", interval = "1h", retainDays = 10 });
+        await CreateAsync(client, new { name = "less", query = "select count(*) group by @Service", interval, retainDays = 10 });
+        var behind = interval == "1d" ? now.AddDays(-2) : now.AddHours(-2);
         do
         {
             Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
         }
-        while ((await store.ListRollupsAsync(Ct)).Values.Any(p => p.Watermark < now.AddHours(-2)));
+        while ((await store.ListRollupsAsync(Ct)).Values.Any(p => p.Watermark < behind));
 
         using var scope = server.Services.CreateScope();
         var keys = await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.ToDictionaryAsync(r => r.DataKey, r => r.Name, Ct);
@@ -1246,6 +1250,27 @@ public sealed class RollupTests : IAsyncDisposable
 
         Assert.Contains(store.Read, r => keys[r.Key] == "widest" && r.Events.To == middle);
         Assert.Equal("less", keys[Assert.Single(store.Read, r => r.Events.Query.GroupBy.Count > 0).Key]);
+    }
+
+    // Reading which rollups there are counts as choosing one.
+    [Fact]
+    public async Task The_events_answer_when_the_rollups_cant_be_listed_in_time()
+    {
+        var server = Server(
+            new() { ["Query:Timeout"] = "00:00:08" },
+            s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-3), now.AddHours(-1));
+        await CreateAsync(client, new { name = "hourly", query = "select count(*)", interval = "1h" });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
+
+        store.ListingStalls = true;
+        server.Services.GetRequiredService<RollupCatalog>().Invalidate();
+        var answer = await QueryAsync(client, new { query = "select count(*)", from = now.AddDays(-4), to = now });
+        Assert.False(answer.TryGetProperty("rollup", out _));
+        Assert.True(answer.GetProperty("rows")[0][0].GetDouble() > 0);
     }
 
     // The widest rollup is quick to count over part of the range and too slow over it all: the one covering less that
@@ -1640,8 +1665,16 @@ public sealed class RollupTests : IAsyncDisposable
         /// <summary>How far each rollup says it is built; null for how far it is.</summary>
         public Func<Guid, DateTimeOffset>? Watermarks { get; set; }
 
+        /// <summary>Whether listing the rollups never ends (until cancelled).</summary>
+        public bool ListingStalls { get; set; }
+
         public async Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default)
         {
+            if (ListingStalls)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
             var rollups = await inner.ListRollupsAsync(cancellationToken);
             return Watermarks is { } at ? rollups.ToDictionary(r => r.Key, r => r.Value with { Watermark = at(r.Key) }) : rollups;
         }

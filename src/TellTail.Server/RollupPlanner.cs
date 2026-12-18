@@ -140,13 +140,26 @@ public sealed partial class RollupPlanner(
 
     private async Task<AggregateResult?> AggregateAsync(EventAggregation aggregation, Action<string> choosing, CancellationToken cancellationToken)
     {
-        var definitions = await catalog.DefinitionsAsync(cancellationToken);
-        if (definitions.Count == 0)
+        // All of choosing, also reading what rollups there are and how far each is, where that isn't cached.
+        using var budget = new Budget(limits.Value.Timeout / ChoosingShare, cancellationToken);
+        IReadOnlyList<RollupEntry> definitions;
+        IReadOnlyDictionary<Guid, RollupProgress> progress;
+        try
         {
+            definitions = await catalog.DefinitionsAsync(budget.Token);
+            if (definitions.Count == 0)
+            {
+                return null;
+            }
+
+            progress = await catalog.ProgressAsync(budget.Token);
+        }
+        catch (Exception) when (budget.Token.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            LogNoneRead();
             return null;
         }
 
-        var progress = await catalog.ProgressAsync(cancellationToken);
         var now = aggregation.Now ?? time.GetUtcNow();
         var candidates = new List<Candidate>();
         foreach (var entry in definitions)
@@ -165,7 +178,7 @@ public sealed partial class RollupPlanner(
             return null;
         }
 
-        var chosen = candidates.Count == 1 ? candidates[0] : await ChooseAsync(aggregation, candidates, now, choosing, cancellationToken);
+        var chosen = candidates.Count == 1 ? candidates[0] : await ChooseAsync(aggregation, candidates, now, choosing, budget, cancellationToken);
         choosing(chosen.Entry.Definition.Name);
         var result = await store.AggregateRollupAsync(Read(aggregation, chosen), cancellationToken);
         return result with { Rollup = new RollupUse(chosen.Entry.Definition.Id, chosen.Entry.Definition.Name, chosen.From, chosen.To) };
@@ -175,7 +188,7 @@ public sealed partial class RollupPlanner(
     // for all outside it); of those that counted as many, the one covering the most of the range, then the longest interval
     // (fewer rows), then the oldest. Out of time, the best so far (none counted: the one covering the most).
     private async Task<Candidate> ChooseAsync(
-        EventAggregation aggregation, List<Candidate> candidates, DateTimeOffset now, Action<string> choosing, CancellationToken cancellationToken)
+        EventAggregation aggregation, List<Candidate> candidates, DateTimeOffset now, Action<string> choosing, Budget budget, CancellationToken cancellationToken)
     {
         var ordered = candidates.OrderByDescending(c => c.To - (c.From ?? DateTimeOffset.MinValue))
             .ThenByDescending(c => c.Interval).ThenBy(c => c.Entry.Definition.Id).ToList();
@@ -194,19 +207,11 @@ public sealed partial class RollupPlanner(
 
         // What each counted from the start of it all, and up to when.
         var known = new Dictionary<Candidate, (DateTimeOffset End, double Count)>();
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var allowed = limits.Value.Timeout / ChoosingShare;
-        var started = Stopwatch.GetTimestamp();
-        if (allowed > TimeSpan.Zero)
-        {
-            budget.CancelAfter(allowed);
-        }
-
         try
         {
             await CompareAsync();
         }
-        catch (Exception) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (Exception) when (budget.Token.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             missed = true;
             LogTooSlow(counting.Entry.Definition.Name);
@@ -233,10 +238,9 @@ public sealed partial class RollupPlanner(
                 foreach (var candidate in compared.OrderBy(c => c.Match.Shape.Keys.Count).ThenByDescending(c => c.Interval))
                 {
                     using var part = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-                    if (allowed > TimeSpan.Zero && waiting > 1)
+                    if (budget.Left is { } left && waiting > 1)
                     {
-                        var left = allowed - Stopwatch.GetElapsedTime(started);
-                        part.CancelAfter(left > TimeSpan.Zero ? left / waiting : TimeSpan.Zero);
+                        part.CancelAfter(left / waiting);
                     }
 
                     waiting--;
@@ -265,7 +269,14 @@ public sealed partial class RollupPlanner(
                     continue;
                 }
 
+                // Up to where the best was counted already, if that is later: the events from the earlier end on are all there
+                // for any (see End), and it needn't be counted again.
                 var end = End(to, [candidate, best]);
+                if (known.TryGetValue(best, out var sofar) && sofar.End > end)
+                {
+                    end = sofar.End;
+                }
+
                 if (await CountAsync(candidate, from, end) is not { } all)
                 {
                     continue;
@@ -335,13 +346,13 @@ public sealed partial class RollupPlanner(
                 missed = true;
                 return null;
             }
-            catch (Exception) when (token.IsCancellationRequested && !budget.IsCancellationRequested)
+            catch (Exception) when (token.IsCancellationRequested && !budget.Token.IsCancellationRequested)
             {
                 missed = true;
                 LogTooSlow(candidate.Entry.Definition.Name);
                 return null;
             }
-            catch (Exception ex) when (!budget.IsCancellationRequested)
+            catch (Exception ex) when (!budget.Token.IsCancellationRequested)
             {
                 missed = true;
                 LogNotCounted(ex, candidate.Entry.Definition.Name);
@@ -419,11 +430,39 @@ public sealed partial class RollupPlanner(
         return down == time ? down : down + interval;
     }
 
+    // The time choosing a rollup may take; none set: as long as the query.
+    private sealed class Budget : IDisposable
+    {
+        private readonly CancellationTokenSource _source;
+        private readonly TimeSpan _allowed;
+        private readonly long _started = Stopwatch.GetTimestamp();
+
+        public Budget(TimeSpan allowed, CancellationToken cancellationToken)
+        {
+            _allowed = allowed;
+            _source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (allowed > TimeSpan.Zero)
+            {
+                _source.CancelAfter(allowed);
+            }
+        }
+
+        public CancellationToken Token => _source.Token;
+
+        public TimeSpan? Left => _allowed <= TimeSpan.Zero ? null
+            : _allowed - Stopwatch.GetElapsedTime(_started) is var left && left > TimeSpan.Zero ? left : TimeSpan.Zero;
+
+        public void Dispose() => _source.Dispose();
+    }
+
     // A rollup that matches a query, and the buckets of its range it would read: from From (null: the start) to To.
     private sealed record Candidate(RollupEntry Entry, RollupMatch Match, DateTimeOffset? From, DateTimeOffset To)
     {
         public TimeSpan Interval => Match.Shape.Interval;
     }
+
+    [LoggerMessage(LogLevel.Warning, "Reading which rollups there are took too long; the query reads the events instead")]
+    private partial void LogNoneRead();
 
     [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup}, to choose one for a query, failed")]
     private partial void LogNotCounted(Exception exception, string rollup);
