@@ -6,11 +6,14 @@ using System.Text.Json;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using TellTail.Core.Events;
 using TellTail.Core.Rollups;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
+using TellTail.Data.Retention;
 using TellTail.Query.Rollups;
+using TellTail.Server;
 using TellTail.Storage.ClickHouse;
 using static TellTail.Server.StorageAdminEndpoints;
 
@@ -442,6 +445,161 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Equal((from.AddHours(2), from.AddHours(2)), await ProgressAsync());
         await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
         Assert.Equal((from, (DateTimeOffset?)null), await ProgressAsync());
+    }
+
+    // A rollup started again in another layout, cut short after its state and before its old rows went: nothing reads
+    // those rows as the new layout's meanwhile, and the next start finishes the job.
+    [Fact]
+    public async Task A_rollup_start_cut_short_reads_none_of_the_old_rows_and_is_started_again()
+    {
+        var server = fixture.Server(out var database);
+        await PostAsync(server.CreateAuthenticatedClient(), """[{ "timestamp": "2026-11-02T10:05:00Z", "service": "api", "message": "a" }]""");
+        var key = Guid.NewGuid();
+        var hour = TimeSpan.FromHours(1);
+        var from = DateTimeOffset.Parse("2026-11-02T10:00:00Z", CultureInfo.InvariantCulture);
+        var old = RollupShape.Parse("select count(*) group by @Service", hour);
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        await store.StartRollupAsync(key, old.Signature, from, cancellationToken: Ct);
+        await store.WriteRollupAsync(new RollupWrite(key, old, from, from.AddHours(2), Advance: true), Ct);
+
+        var cut = true;
+        using var cutShort = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
+        {
+            if (cut && request.Content is { } content)
+            {
+                content.LoadIntoBufferAsync().GetAwaiter().GetResult();
+                if (content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("DELETE FROM rollup_rows", StringComparison.Ordinal))
+                {
+                    throw new IOException("Connection lost.");
+                }
+            }
+        });
+        var shape = RollupShape.Parse("select count(*) group by @Level", hour);
+        await Assert.ThrowsAsync<IOException>(() => cutShort.StartRollupAsync(key, shape.Signature, from.AddHours(3), cancellationToken: Ct));
+
+        var progress = (await store.ListRollupsAsync(Ct))[key];
+        Assert.False(progress.Covers(shape.Signature, from, from.AddHours(1)));
+        Assert.False(progress.Covers(old.Signature, from, from.AddHours(1)));
+
+        cut = false;
+        await cutShort.StartRollupAsync(key, shape.Signature, from.AddHours(3), cancellationToken: Ct);
+        Assert.Equal((shape.Signature, from.AddHours(3)), (await store.ListRollupsAsync(Ct))[key] is var p ? (p.Signature, p.Watermark) : default);
+        using var ch = fixture.Client(database);
+        Assert.Equal(0UL, Convert.ToUInt64((await Row(ch, $"SELECT count() FROM rollup_rows FINAL WHERE key = '{key}'"))[0], CultureInfo.InvariantCulture));
+    }
+
+    // A leader that lost the lead finishes moving the watermark it read before its successor moved it further: the
+    // successor's stays, though the stale write reaches the server last.
+    [Fact]
+    public async Task A_rollup_watermark_never_moves_back()
+    {
+        var server = fixture.Server(out var database);
+        await PostAsync(server.CreateAuthenticatedClient(), """[{ "timestamp": "2026-11-02T00:05:00Z", "service": "api", "message": "a" }]""");
+        var key = Guid.NewGuid();
+        var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
+        var shape = RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+
+        var successor = true;
+        using var stale = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
+        {
+            if (successor && request.Content is { } content)
+            {
+                content.LoadIntoBufferAsync().GetAwaiter().GetResult();
+                if (content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("INSERT INTO rollup_state", StringComparison.Ordinal))
+                {
+                    // The successor, having read the same state, builds the hour and the next one first.
+                    successor = false;
+                    store.AdvanceRollupAsync(key, from, from.AddHours(2), Ct).GetAwaiter().GetResult();
+                }
+            }
+        });
+        await stale.AdvanceRollupAsync(key, from, from.AddHours(1), Ct);
+
+        Assert.False(successor);
+        Assert.Equal(from.AddHours(2), (await store.ListRollupsAsync(Ct))[key].Watermark);
+    }
+
+    // A leader that lost the lead finishes moving the watermark after its successor deleted the rollup, or started it
+    // again from the same place (its rows deleted): the stale write brings back no state and claims none of the hour.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stale_advance_changes_nothing_once_the_rollup_is_deleted_or_started_again(bool restart)
+    {
+        var server = fixture.Server(out var database);
+        await PostAsync(server.CreateAuthenticatedClient(), """[{ "timestamp": "2026-11-02T00:05:00Z", "service": "api", "message": "a" }]""");
+        var key = Guid.NewGuid();
+        var from = DateTimeOffset.Parse("2026-11-02T00:00:00Z", CultureInfo.InvariantCulture);
+        var shape = RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
+        var store = server.Services.GetRequiredService<IRollupStore>();
+        await store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct);
+
+        var successor = true;
+        using var stale = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
+        {
+            if (successor && request.Content is { } content)
+            {
+                content.LoadIntoBufferAsync().GetAwaiter().GetResult();
+                if (content.ReadAsStringAsync().GetAwaiter().GetResult().Contains("INSERT INTO rollup_state", StringComparison.Ordinal))
+                {
+                    successor = false;
+                    (restart ? store.StartRollupAsync(key, shape.Signature, from, cancellationToken: Ct) : store.DeleteRollupAsync(key, Ct))
+                        .GetAwaiter().GetResult();
+                }
+            }
+        });
+        await stale.AdvanceRollupAsync(key, from, from.AddHours(1), Ct);
+
+        Assert.False(successor);
+        var states = await store.ListRollupsAsync(Ct);
+        if (restart)
+        {
+            Assert.Equal(from, states[key].Watermark);
+        }
+        else
+        {
+            Assert.False(states.ContainsKey(key));
+        }
+    }
+
+    // Once the events' policy is in force, a pass settles the boundaries of the policies it replaced though another
+    // table's step failed: one that keeps failing doesn't keep them moving with time (holding back rollups) for good.
+    [Fact]
+    public async Task Retention_settles_once_the_events_policy_is_in_force_though_another_table_failed()
+    {
+        var server = fixture.Server(out var database);
+        var client = server.CreateAuthenticatedClient();
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 2 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Null((await server.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct)).Error);
+        (await client.PutAsJsonAsync("/api/retention", new { }, Ct)).EnsureSuccessStatusCode();
+        using var scope = server.Services.CreateScope();
+        var settings = scope.ServiceProvider.GetRequiredService<RetentionSettingsService>();
+        Assert.Null(Assert.Single((await settings.GetAsync(Ct)).DeletedBefore).Settled);
+
+        var failed = false;
+        using var store = ClickHouseEventStore.Connect(fixture.ConnectionString(database) + ";Compression=false", request =>
+        {
+            var body = "";
+            if (request.Content is { } content)
+            {
+                content.LoadIntoBufferAsync().GetAwaiter().GetResult();
+                body = content.ReadAsStringAsync().GetAwaiter().GetResult();
+            }
+
+            if ((request.RequestUri + body).Contains("spans", StringComparison.Ordinal))
+            {
+                failed = true;
+                throw new IOException("The spans table is unreachable.");
+            }
+        });
+        var run = await new RetentionRunner(store, server.Services.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System, NullLogger<RetentionRunner>.Instance)
+            .RunAsync(Ct);
+
+        Assert.True(failed);
+        Assert.NotNull(run.Error);
+        Assert.NotNull(Assert.Single((await settings.GetAsync(Ct)).DeletedBefore).Settled);
     }
 
     private async Task AssertStoppedAsync(string queryId)

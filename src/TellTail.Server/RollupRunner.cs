@@ -413,6 +413,10 @@ public sealed partial class RollupRunner(
         await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
         {
             await db.RollupLateHours.Where(h => ids.Contains(h.Id)).ExecuteDeleteAsync(cancellationToken);
+            // An hour noted again while this pass built it (its notes replaced, keeping their turn) waits at the back now:
+            // else hours noted every pass would keep the front, and those after them would wait for good.
+            await db.RollupLateHours.Where(h => hours.Contains(h.Hour) && h.Queued != null)
+                .ExecuteUpdateAsync(set => set.SetProperty(h => h.Queued, (long?)null), cancellationToken);
             db.RollupLateHours.AddRange(again);
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);

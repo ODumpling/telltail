@@ -52,11 +52,12 @@ for the rest (the partial buckets at either end, the buckets it hasn't built yet
 both are added up into the query's rows. The rows are the ones the events give, up to floating-point rounding in sums
 and averages of fractional numbers (which may also decide a `having` or an `order by` with `limit` comparing such a
 sum within that rounding, as reading the events in another order may). Of several rollups that match, when the range
-starts before the first bucket one of them keeps, the one whose buckets go back furthest wins (see
+starts before the first bucket one of them keeps, the one whose buckets the range reads go back furthest wins (see
 [Retention](#retention)); then the one covering the most of the range, then the one with the longer interval.
 
-A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries) (`{ id, name, from, to }`,
-the buckets' range), and **from rollup _name_** under the chart. Set `rollups: false` in the request to read the
+A result read partly from a rollup says so: `rollup` in the [API result](/reference/api#events-and-queries)
+(`{ id, name, from, to }`, the buckets' range), and **From rollup _name_** above the results (on a dashboard panel, an
+icon in its header), saying when pointed at which buckets it read. Set `rollups: false` in the request to read the
 events alone (to compare).
 
 Everything else reads the events: piped and metric queries, the event list, alert rules (they look at recent minutes,
@@ -80,10 +81,10 @@ The cluster leader builds them, every `Rollups:Interval` (a minute):
 Writes are idempotent: each reads a range of events and replaces that range's buckets, and the rollup's progress
 (`builtTo`, its watermark) only moves past a range once it is written, so a leader that fails over part-way and the
 next one that writes the same range again leave it right. In ClickHouse, each write is versioned by the server's clock
-as it starts, so one from a later read of the events wins, also over a leader that lost the lead finishing its own. In
-the embedded store, a range whose [archived](/operations/tiered-storage) segments are more than the archive cache
-holds reads them a cacheful at a time (each downloaded once) and adds up their partial aggregates, so a build isn't
-held to `Storage:Archive:MaxQueryBytes`.
+as it starts, so one from a later read of the events wins, also over a leader that lost the lead finishing its own, and
+the watermark never moves back. In the embedded store, a range whose [archived](/operations/tiered-storage) segments
+are more than the archive cache holds reads them a cacheful at a time (each downloaded once) and adds up their partial
+aggregates, so a build isn't held to `Storage:Archive:MaxQueryBytes`.
 
 **Failures.** A rollup that can't be built (its writes fail) is shown as **Failing** (`status: failing`, with `error`
 saying why) until a pass builds it again; each pass tries, and the other rollups build meanwhile. Queries read its
@@ -94,27 +95,28 @@ events by its own clock and its own `Rollups:Lag`: set the same `Rollups:Lag` on
 well within half of it of each other (NTP does), or a node may not note an event the leader has already built past.
 
 **Late events.** An event that arrives after its bucket was built (an agent catching up, a backfill, a clock behind)
-would be missing from the rollup. Every node (with rollups on or off) notes the hours of events committed more than half
-of `Rollups:Lag` after their timestamp, each from its earliest late event, and saves them every 2 seconds (one note
-an hour, however often it is noted); the leader then builds each hour again from that event's bucket in each rollup
-that has built past it, the first 48 hours noted each pass (a day of buckets per write; an hour noted again keeps its
-turn). The hours a rollup fails to build are noted again for it alone, and tried each pass until it builds them, while
-the others move on. Until an hour is built again, queries over it from the rollup miss its late events (a pass or two).
-Limits: a node that stops within those 2 seconds loses its notes; events imported with the `migrate events` command
-bypass ingest and aren't noted; and a rollup doesn't build again buckets that start before the event retention that
-may apply to its events (less an hour; with a day's interval, a late event up to a day inside that isn't built in
-either), since retention may have deleted some of their events, which a rewrite would drop from buckets that still
-count them: the **Events** setting and each [retention rule](/operations/retention#rules-by-level-or-filter), unless its filter and
-the rollup's can't match the same event (both compare the same property with `=` or `in` and share no value, such as
-a rule for `@Service = 'debug'` and a rollup of `@Service = 'payments'`). Retention made longer still counts as the
-shorter one until a retention pass has applied the longer one (ClickHouse deletes by the shorter one's TTL until
-then; the server keeps, for the event setting and each rule's filter, how far it may have deleted events, and a
-metadata restore keeps it), so a late event in an hour the shorter one emptied isn't built in either, in rollups that
-may have built that hour before then. A rollup made, rebuilt or given a new query or interval an hour or more after
-that pass never counted what the shorter one deleted, and builds such late events in. Retention is read again before
-each write, so a policy shortened while a pass runs applies to its next write.
-**Rebuild** a rollup (its **Rebuild** button, or `POST /api/rollups/{id}/rebuild`) to build it again from the events
-stored now.
+would be missing from the rollup. Every node (with rollups on or off) notes the hours of events committed more
+than half of `Rollups:Lag` after their timestamp, each from its earliest late event, and saves them every 2 seconds
+(one note an hour, however often it is noted); the leader then builds each hour again from that event's bucket in
+each rollup that has built past it, the first 48 hours noted each pass (a day of buckets per write; an hour noted
+again keeps its turn, and one noted again while it is built waits behind the rest). The hours a rollup fails to
+build are noted again for it alone, and tried each pass until it builds them, while the others move on. Until an
+hour is built again, queries over it from the rollup miss its late events (a pass or two). Limits: a node that
+stops within those 2 seconds loses its notes; events imported with the `migrate events` command bypass ingest
+and aren't noted; and a rollup doesn't build again buckets that start before the event retention that may apply
+to its events (less an hour; with a day's interval, a late event up to a day inside that isn't built in either),
+since retention may have deleted some of their events, which a rewrite would drop from buckets that still count
+them: the **Events** setting and each [retention rule](/operations/retention#rules-by-level-or-filter), unless
+its filter and the rollup's can't match the same event (both compare the same property with `=` or `in` and share
+no value, such as a rule for `@Service = 'debug'` and a rollup of `@Service = 'payments'`). Retention made longer
+still counts as the shorter one until a retention pass has applied the longer one to the events, whatever its steps
+for spans, metrics or profiles do (ClickHouse deletes by the shorter one's TTL until then; the server keeps, for
+the event setting and each rule's filter, how far it may have deleted events, and a metadata restore keeps it),
+so a late event in an hour the shorter one emptied isn't built in either, in rollups that may have built that
+hour before then. A rollup made, rebuilt or given a new query or interval an hour or more after that pass never
+counted what the shorter one deleted, and builds such late events in. Retention is read again before each write,
+so a policy shortened while a pass runs applies to its next write. **Rebuild** a rollup (its **Rebuild** button,
+or `POST /api/rollups/{id}/rebuild`) to build it again from the events stored now.
 
 **Changing a rollup.** A new query (other than how it is written) or interval builds its buckets again from the
 events, and queries read the events until they are; renaming it, or changing its description or retention, keeps them.
@@ -132,8 +134,8 @@ it had when it was built.
 
 A query over a range older than a rollup's retention reads the events there (if any are left), and so does one over
 buckets that expired: keeping a rollup longer later doesn't bring them back. With several matching rollups, a query
-whose range starts before the first bucket one of them keeps reads the one whose buckets go back furthest, which may
-still count events retention has deleted since.
+whose range starts before the first bucket one of them keeps reads the one whose buckets the range reads go back
+furthest, which may still count events retention has deleted since.
 
 ## Storage
 

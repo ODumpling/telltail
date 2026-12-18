@@ -388,6 +388,10 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public SqlFragment NullIfZero(SqlFragment expression) => $"nullIf({expression}, 0)";
 
+    // Of a type that can't be NULL, they are its default (0), or NaN (an average); arithmetic inside them may be moved
+    // out (min(x + 1) is min(x) + 1: 1).
+    public bool AggregatesOfNoRowsAreNull => false;
+
     // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.
     public SqlFragment NullIfNaN(SqlFragment expression) => $"arrayFilter(v -> NOT isNaN(v), [toNullable({expression})])[1]";
 

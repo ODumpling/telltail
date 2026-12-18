@@ -48,16 +48,18 @@ public static partial class SqlTranslator
         ArgumentNullException.ThrowIfNull(stored);
         var context = new Context(dialect, parameterPrefix, TqlTarget.Events, events?.Columns, now ?? DateTimeOffset.UtcNow);
         var rows = events is null ? stored : $"{stored} UNION ALL {context.RollupStates(match.Shape, events)}";
-        context.ReadRollup(match);
+        context.ReadRollup(match, events);
         return new SqlStatement(context.Select(query with { Where = match.Residual }, $"({rows}) AS r", [], limit), context.Parameters);
     }
 
     private sealed partial class Context
     {
-        // Set while writing a query over a rollup's rows: its keys, buckets and partial aggregates are read from them.
+        // Set while writing a query over a rollup's rows: its keys, buckets and partial aggregates are read from them; and
+        // the events its other rows come from, when any.
         private RollupMatch? _rollup;
+        private RollupEvents? _rollupEvents;
 
-        public void ReadRollup(RollupMatch match) => _rollup = match;
+        public void ReadRollup(RollupMatch match, RollupEvents? events) => (_rollup, _rollupEvents) = (match, events);
 
         public string RollupStates(RollupShape shape, RollupEvents events)
         {
@@ -118,12 +120,13 @@ public static partial class SqlTranslator
         }
 
         // An aggregate of the query over the rows: their partial aggregates added up (a count of no rows is 0, as of no
-        // events; a sum, minimum or maximum of none is NULL), an average as their sum over their numeric count.
+        // events; a sum, minimum or maximum of none is NULL), an average as their sum over their numeric count. A query
+        // of one row (no group keys) over no rows gives what the events give for none, where that may not be NULL.
         private SqlFragment RollupAggregate(Aggregate aggregate)
         {
             var reading = _rollup!.Aggregates[aggregate.ToString()];
             var state = RollupShape.StateColumn(reading.State);
-            return reading.Function switch
+            SqlFragment merged = reading.Function switch
             {
                 AggregateFunction.Count => $"coalesce(sum({state}), 0)",
                 AggregateFunction.Sum => $"sum({state})",
@@ -132,6 +135,22 @@ public static partial class SqlTranslator
                 AggregateFunction.Avg => $"(sum({state}) / {dialect.NullIfZero($"sum({RollupShape.StateColumn(reading.Count!.Value)})")})",
                 _ => throw new NotSupportedException($"{aggregate} isn't read from a rollup."),
             };
+            if (dialect.AggregatesOfNoRowsAreNull || reading.Function == AggregateFunction.Count || _query!.GroupBy.Count > 0
+                || _rollupEvents is not { } events)
+            {
+                return merged;
+            }
+
+            var rollup = _rollup;
+            _rollup = null;
+            try
+            {
+                return $"CASE WHEN count(*) = 0 THEN (SELECT {Aggregate(aggregate)} FROM {events.Source} WHERE false) ELSE {merged} END";
+            }
+            finally
+            {
+                _rollup = rollup;
+            }
         }
     }
 }

@@ -462,9 +462,11 @@ public static class MetadataBackup
     /// on <paramref name="db"/>; then moves PostgreSQL identity sequences past both the restored ids and the ids used
     /// before (an id is never handed out twice). A rollup whose buckets the event store holds (<paramref name="storedRollups"/>,
     /// by data key; null: any may be) but no rollup here builds any more gets a new data key: built again from the events.
+    /// <paramref name="time"/> (default: the system clock) says when the restore runs.
     /// </summary>
     public static async Task RestoreAsync(
-        MetadataDbContext db, BackupContents contents, IReadOnlySet<Guid>? storedRollups = null, CancellationToken cancellationToken = default)
+        MetadataDbContext db, BackupContents contents, IReadOnlySet<Guid>? storedRollups = null, TimeProvider? time = null,
+        CancellationToken cancellationToken = default)
     {
         if (db.Database.CurrentTransaction is null)
         {
@@ -473,7 +475,7 @@ public static class MetadataBackup
 
         try
         {
-            await ReplaceAsync(db, contents, storedRollups, cancellationToken);
+            await ReplaceAsync(db, contents, storedRollups, (time ?? TimeProvider.System).GetUtcNow(), cancellationToken);
         }
         catch (Exception ex) when (IsBusy(ex))
         {
@@ -502,7 +504,8 @@ public static class MetadataBackup
         return false;
     }
 
-    private static async Task ReplaceAsync(MetadataDbContext db, BackupContents contents, IReadOnlySet<Guid>? storedRollups, CancellationToken cancellationToken)
+    private static async Task ReplaceAsync(
+        MetadataDbContext db, BackupContents contents, IReadOnlySet<Guid>? storedRollups, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var types = Tables(db);
         var helper = db.GetService<ISqlGenerationHelper>();
@@ -551,7 +554,7 @@ public static class MetadataBackup
             // Kept, with the backup's: they are about the events stored here, which the restore doesn't touch, so rollups
             // never build late events again before them (RetentionSettings.DeletedBefore).
             var restored = await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken);
-            var kept = RetentionSettings.Merge(RetentionSettings.DeletedBeforeAfter(retention, DateTimeOffset.UtcNow).Concat(restored?.DeletedBefore ?? []));
+            var kept = RetentionSettings.Merge(RetentionSettings.DeletedBeforeAfter(retention, now).Concat(restored?.DeletedBefore ?? []));
             await db.RetentionSettings.ExecuteUpdateAsync(set => set.SetProperty(r => r.DeletedBefore, kept), cancellationToken);
         }
 
@@ -563,7 +566,7 @@ public static class MetadataBackup
             .ToList();
         foreach (var rollup in stale)
         {
-            var (key, at) = (Guid.NewGuid(), DateTimeOffset.UtcNow);
+            var (key, at) = (Guid.NewGuid(), now);
             await db.Rollups.Where(r => r.Id == rollup.Id).ExecuteUpdateAsync(
                 set => set.SetProperty(r => r.DataKey, key).SetProperty(r => r.DataKeyAt, at).SetProperty(r => r.BuildError, (string?)null), cancellationToken);
         }

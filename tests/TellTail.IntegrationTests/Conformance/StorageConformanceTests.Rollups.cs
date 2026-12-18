@@ -29,6 +29,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("errors", "select count(*), sum(Bytes) where @Level = 'Error' group by Http.Route", "1h"),
         ("buckets", "select count(*) group by Elapsed / 100, @Resource.host", "15m"),
         ("status", "select count(*), max(Bytes) group by Status, @Resource.host", "10m"),
+        ("types", "select sum(@EventType + 1), min(@EventType + 1), max(@EventType + 1), avg(@EventType + 1)", "30m"),
     ];
 
     // From, to: aligned, unaligned, open-ended (to: now) and all time.
@@ -70,15 +71,28 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
     }
 
+    // Over a range without events (aligned, or with ends the events answer): what the events give for none, also where a
+    // store gives 0 for a number expression's sum, minimum or maximum of no rows.
+    [Theory]
+    [InlineData("select sum(@EventType + 1), min(@EventType + 1), max(@EventType + 1), avg(@EventType + 1)")]
+    [InlineData("select sum(@EventType + 1) group by time(1h)")]
+    [InlineData("select count(*), sum(Elapsed), min(Elapsed), avg(Elapsed) where @Service = 'none'")]
+    public async Task Rollups_of_no_events_give_the_events_result(string query)
+    {
+        var data = await RollupDatasetAsync();
+        await AssertRollupResultAsync(data, query, "2026-11-02T12:00:00Z", "2026-11-02T18:00:00Z", fromRollup: true);
+        await AssertRollupResultAsync(data, query, "2026-11-02T12:07:00Z", "2026-11-02T17:53:00Z", fromRollup: true);
+    }
+
     // Of the rollups that match, the one covering the most of the range, then the longest interval.
     [Fact]
     public async Task A_query_reads_the_rollup_covering_the_most()
     {
         var data = await RollupDatasetAsync();
 
-        // All of 00:00-06:00 is covered by each: the longest interval.
+        // All of 00:00-06:00 is covered by each that answers it: the longest interval (30m).
         var whole = await RollupQueryAsync(data, new { query = "select count(*)", from = "2026-11-02T00:00:00Z", to = "2026-11-02T06:00:00Z" });
-        Assert.Equal("buckets", whole.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal("types", whole.GetProperty("rollup").GetProperty("name").GetString());
 
         // Up to now: the 5m one has built the furthest.
         var open = await RollupQueryAsync(data, new { query = "select count(*)", from = "2026-11-02T00:00:00Z" });

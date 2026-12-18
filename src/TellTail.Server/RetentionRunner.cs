@@ -70,7 +70,19 @@ public sealed partial class RetentionRunner(
                     }
                 }
 
-                var result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
+                RetentionResult result;
+                try
+                {
+                    result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
+                }
+                catch (RetentionIncompleteException)
+                {
+                    // Another table's step failed (one that keeps failing would otherwise hold the boundaries open for
+                    // good), but the events' policy is in force.
+                    await SettleAsync(settings, cancellationToken);
+                    throw;
+                }
+
                 if (!result.Paused)
                 {
                     await SettleAsync(settings, cancellationToken);

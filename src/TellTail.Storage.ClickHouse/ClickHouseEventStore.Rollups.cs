@@ -38,15 +38,14 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     public async Task StartRollupAsync(
         Guid key, string signature, DateTimeOffset watermark, DateTimeOffset? floor = null, CancellationToken cancellationToken = default)
     {
-        // Whatever the key held goes, after its new state (covering nothing until a write moves the watermark, in the new
-        // layout) when it had one: from then on a read of the old layout is refused, also by its check after reading, and
-        // one of the new reads the events, so none takes the rows being deleted as there. Without one, nothing reads it
-        // until the state goes in, after the floor.
-        var state = new RollupProgress(watermark, signature, watermark);
+        // Whatever the key held goes, after a state of no layout when it had one: from then on every read of it is refused
+        // (also by its check after reading), so none takes the rows being deleted as there, and a start cut short is
+        // started again (its layout isn't the rollup's). Its new state goes in last, after the floor; without an earlier
+        // one, nothing reads it until then.
         var previous = await RollupStateAsync(key, cancellationToken);
         if (previous is { } held)
         {
-            await SetStateAsync(key, state, held.Version, cancellationToken);
+            await SetStateAsync(key, new RollupProgress(watermark, Restarting, watermark), held.Version, advance: false, cancellationToken);
         }
 
         var parameters = new ClickHouseParameterCollection();
@@ -58,11 +57,12 @@ public sealed partial class ClickHouseEventStore : IRollupStore
             await AddFloorAsync(key, f, cancellationToken);
         }
 
-        if (previous is null)
-        {
-            await SetStateAsync(key, state, null, cancellationToken);
-        }
+        var restarting = previous is null ? null : await RollupStateAsync(key, cancellationToken);
+        await SetStateAsync(key, new RollupProgress(watermark, signature, watermark), restarting?.Version, advance: false, cancellationToken);
     }
+
+    // The layout of a rollup being started again: none (no shape's signature is empty).
+    private const string Restarting = "";
 
     /// <inheritdoc />
     /// <remarks>
@@ -111,7 +111,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
         if (write.Advance)
         {
-            await SetStateAsync(write.Key, progress with { Watermark = write.To }, stateVersion, cancellationToken);
+            await SetStateAsync(write.Key, progress with { Watermark = write.To }, stateVersion, advance: true, cancellationToken);
         }
     }
 
@@ -122,7 +122,7 @@ public sealed partial class ClickHouseEventStore : IRollupStore
             throw new InvalidOperationException($"Rollup {key} doesn't reach {from:O} (deleted or moved meanwhile).");
         }
 
-        await SetStateAsync(key, progress with { Watermark = to }, version, cancellationToken);
+        await SetStateAsync(key, progress with { Watermark = to }, version, advance: true, cancellationToken);
     }
 
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
@@ -208,7 +208,9 @@ public sealed partial class ClickHouseEventStore : IRollupStore
             }
         }
 
-        var events = ranges.Count == 0 ? null : new RollupEvents("events", [ranges.Count == 1 ? ranges[0] : $"({string.Join(" OR ", ranges)})"]);
+        // None: still the events, read for none, so a query of one row over no rows gives what they give for none (an
+        // aggregate of no rows isn't always NULL here: ClickHouseDialect.AggregatesOfNoRowsAreNull).
+        var events = new RollupEvents("events", [ranges.Count switch { 0 => "false", 1 => ranges[0], _ => $"({string.Join(" OR ", ranges)})" }]);
         var statement = SqlTranslator.TranslateRollupAggregate(
             query, aggregation.Match, ClickHouseDialect.Instance, stored, events, "{limit:UInt32}", now: aggregation.Events.Now);
         AddParameters(parameters, statement.Parameters);
@@ -307,8 +309,12 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     private async Task<(RollupProgress Progress, ulong Version)?> RollupStateAsync(Guid key, CancellationToken cancellationToken) =>
         (await RollupStatesAsync(key, cancellationToken)).TryGetValue(key, out var state) ? state : null;
 
-    // A state row (its floor aside: AddFloorAsync), at a version above the one it follows (the latest wins).
-    private async Task SetStateAsync(Guid key, RollupProgress progress, ulong? after, CancellationToken cancellationToken)
+    // A state row (its floor aside: AddFloorAsync), at a version above the one it follows (the latest wins). A start sets
+    // it; an advance only while the state it read (version after) is still the latest: a leader that lost the lead,
+    // finishing a write it read the state for before its successor moved the watermark on, deleted the rollup or started
+    // it again, changes nothing (two at the same instant may both land: the later wins, at worst a watermark back where
+    // the next pass builds again).
+    private async Task SetStateAsync(Guid key, RollupProgress progress, ulong? after, bool advance, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("r_key", key);
@@ -316,10 +322,14 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         parameters.AddParameter("r_watermark", Microseconds(progress.Watermark));
         parameters.AddParameter("r_since", Microseconds(progress.Since));
         parameters.AddParameter("r_after", after ?? 0);
+        const string Watermark = "{r_watermark:DateTime64(9, 'UTC')}";
+        const string Since = "{r_since:DateTime64(9, 'UTC')}";
+        const string Insert = "INSERT INTO rollup_state (key, signature, watermark, since, version) SELECT {r_key:UUID}, {r_signature:String}, ";
         await WriteAsync(
-            "INSERT INTO rollup_state (key, signature, watermark, since, version) "
-            + $"SELECT {{r_key:UUID}}, {{r_signature:String}}, {{r_watermark:DateTime64(9, 'UTC')}}, {{r_since:DateTime64(9, 'UTC')}}, {VersionAfter}",
-            parameters, cancellationToken);
+            $"{Insert}{Watermark}, {Since}, {VersionAfter}"
+                + (advance ? " FROM (SELECT version FROM rollup_state FINAL WHERE key = {r_key:UUID}) WHERE version = {r_after:UInt64}" : ""),
+            parameters,
+            cancellationToken);
     }
 
     // Moves a rollup's floor up to floor (a lower one than it has changes nothing).

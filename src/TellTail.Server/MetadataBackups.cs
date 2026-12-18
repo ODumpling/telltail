@@ -151,7 +151,7 @@ public sealed partial class MetadataBackups(
                     try
                     {
                         await using var held = await gate.EnterAsync(db, cancellationToken);
-                        await MetadataBackup.RestoreAsync(db, contents, storedRollups, cancellationToken);
+                        await MetadataBackup.RestoreAsync(db, contents, storedRollups, time, cancellationToken);
                         await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
                             AuditActions.BackupRestore,
                             BackupEndpoints.Target,
