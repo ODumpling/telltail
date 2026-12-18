@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Rollups;
 using TellTail.Data;
@@ -91,7 +92,8 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// separate): over such times the result counts what was stored then.
 /// </remarks>
 public sealed partial class RollupPlanner(
-    RollupCatalog catalog, IRollupStore store, IEventQuery events, TimeProvider time, ILogger<RollupPlanner> logger)
+    RollupCatalog catalog, IRollupStore store, IEventQuery events, IOptions<QueryLimitOptions> limits, TimeProvider time,
+    ILogger<RollupPlanner> logger)
 {
     // The most rollups whose events are counted to choose one (those covering the most of the range).
     private const int MaxCompared = 5;
@@ -106,6 +108,9 @@ public sealed partial class RollupPlanner(
     // How many times the events of the best another must hold, over what it has, to be counted over all it leaves to the
     // events: not for a late event or two.
     private const double Fuller = 1.01;
+
+    // The share of Query:Timeout choosing may take: the rest is for the query itself.
+    private const int ChoosingShare = 4;
 
     private static readonly AggregateQuery CountQuery = TqlParser.ParseAggregate("select count(*)");
 
@@ -167,7 +172,7 @@ public sealed partial class RollupPlanner(
 
     // The rollup that counted the most events of the query's filter, over what any of them covers (the events are the same
     // for all outside it); of those that counted as many, the one covering the most of the range, then the longest interval
-    // (fewer rows), then the oldest.
+    // (fewer rows), then the oldest. Out of time, the best so far (none counted: the one covering the most).
     private async Task<Candidate> ChooseAsync(
         EventAggregation aggregation, List<Candidate> candidates, DateTimeOffset now, Action<string> choosing, CancellationToken cancellationToken)
     {
@@ -184,46 +189,68 @@ public sealed partial class RollupPlanner(
         var count = aggregation with { Query = CountQuery with { Where = aggregation.Query.Where } };
         var whole = ordered.ToLookup(c => (c.From - from ?? TimeSpan.Zero) + (to - c.To) <= MaxBehind);
         var best = ordered[0];
-        var compared = whole[true].ToList();
-        if (compared.Count > 1)
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (limits.Value.Timeout > TimeSpan.Zero)
         {
-            var end = End(to, compared);
-            double? most = null;
-            foreach (var candidate in compared)
-            {
-                if (await CountAsync(candidate, from, end) is { } counted && (most is null || counted > most))
-                {
-                    (best, most) = (candidate, counted);
-                }
-            }
+            budget.CancelAfter(limits.Value.Timeout / ChoosingShare);
         }
 
-        // One that leaves more to the events (kept for less, still building, failing for days) is counted only over what it
-        // has, reading next to none of them; counting the best there reads events only where answering from it would. Only
-        // if it has more there (events deleted since) are both counted over it all.
-        foreach (var candidate in whole[false].Where(c => c != best))
+        try
         {
-            var there = End(candidate.To, [candidate, best]);
-            if (await CountAsync(candidate, candidate.From, there) is not { } own)
-            {
-                continue;
-            }
-
-            var others = await CountAsync(best, candidate.From, there);
-            if (others is { } o && own <= o * Fuller)
-            {
-                continue;
-            }
-
-            // The best so far can't be counted over it all (a failed read over part of it isn't enough): this one answers.
-            var end = End(to, [candidate, best]);
-            if (await CountAsync(candidate, from, end) is { } all && (await CountAsync(best, from, end) is not { } most || all > most))
-            {
-                best = candidate;
-            }
+            await CompareAsync();
+        }
+        catch (Exception ex) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            LogOutOfTime(ex, best.Entry.Definition.Name);
         }
 
         return best;
+
+        async Task CompareAsync()
+        {
+            var compared = whole[true].ToList();
+            if (compared.Count > 1)
+            {
+                var end = End(to, compared);
+                double? most = null;
+
+                // The likely quickest first (fewest keys, then the longest interval), so one that takes all the time there
+                // is leaves another to answer.
+                foreach (var candidate in compared.OrderBy(c => c.Match.Shape.Keys.Count).ThenByDescending(c => c.Interval))
+                {
+                    if (await CountAsync(candidate, from, end) is { } counted
+                        && (most is null || counted > most || (counted == most && ordered.IndexOf(candidate) < ordered.IndexOf(best))))
+                    {
+                        (best, most) = (candidate, counted);
+                    }
+                }
+            }
+
+            // One that leaves more to the events (kept for less, still building, failing for days) is counted only over what
+            // it has, reading next to none of them; counting the best there reads events only where answering from it would.
+            // Only if it has more there (events deleted since) are both counted over it all.
+            foreach (var candidate in whole[false].Where(c => c != best))
+            {
+                var there = End(candidate.To, [candidate, best]);
+                if (await CountAsync(candidate, candidate.From, there) is not { } own)
+                {
+                    continue;
+                }
+
+                var others = await CountAsync(best, candidate.From, there);
+                if (others is { } o && own <= o * Fuller)
+                {
+                    continue;
+                }
+
+                // The best so far can't be counted over it all (a failed read over part of it isn't enough): this one answers.
+                var end = End(to, [candidate, best]);
+                if (await CountAsync(candidate, from, end) is { } all && (await CountAsync(best, from, end) is not { } most || all > most))
+                {
+                    best = candidate;
+                }
+            }
+        }
 
         // Where rollups all reach into the last day, counting stops where each does: from there on, the events are all
         // there for any. Not if that leaves part of a longer interval's bucket from before then to the events.
@@ -248,8 +275,8 @@ public sealed partial class RollupPlanner(
             try
             {
                 var counted = rowsFrom >= rowsTo
-                    ? await events.AggregateAsync(over, cancellationToken)
-                    : await store.AggregateRollupAsync(Read(over, new Candidate(candidate.Entry, match, rowsFrom, rowsTo)), cancellationToken);
+                    ? await events.AggregateAsync(over, budget.Token)
+                    : await store.AggregateRollupAsync(Read(over, new Candidate(candidate.Entry, match, rowsFrom, rowsTo)), budget.Token);
                 return Convert.ToDouble(counted.Rows[0][0], CultureInfo.InvariantCulture);
             }
             catch (QueryTooLargeException)
@@ -257,7 +284,7 @@ public sealed partial class RollupPlanner(
                 // As it would be each time: not worth a warning.
                 return null;
             }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not (OperationCanceledException or QueryTimeoutException))
+            catch (Exception ex) when (!budget.IsCancellationRequested && ex is not (OperationCanceledException or QueryTimeoutException))
             {
                 LogNotCounted(ex, candidate.Entry.Definition.Name);
                 return null;
@@ -342,6 +369,9 @@ public sealed partial class RollupPlanner(
 
     [LoggerMessage(LogLevel.Warning, "Counting the events of rollup {Rollup} failed; the query chooses among the others")]
     private partial void LogNotCounted(Exception exception, string rollup);
+
+    [LoggerMessage(LogLevel.Debug, "Counting the events of the rollups a query matches took too long; it reads {Rollup}, the best so far")]
+    private partial void LogOutOfTime(Exception exception, string rollup);
 
     [LoggerMessage(LogLevel.Warning, "Reading rollup {Rollup} failed; the query reads the events instead")]
     private partial void LogFailed(Exception exception, string rollup);

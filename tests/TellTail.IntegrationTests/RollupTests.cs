@@ -1187,6 +1187,37 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal((await QueryAsync(client, new { query.query, query.from, query.to, rollups = false })).GetProperty("rows").GetRawText(), result.GetProperty("rows").GetRawText());
     }
 
+    // A rollup too slow to count doesn't take the query's whole time: one counted before it answers, also where the slow
+    // one (here of more rows, by its key) would be read of those that count the same.
+    [Theory]
+    [InlineData("hourly", "select count(*)", "1h", "minutes", "select count(*)", "5m")]
+    [InlineData("minutes", "select count(*)", "5m", "services", "select count(*) group by @Service", "1h")]
+    public async Task A_rollup_too_slow_to_count_leaves_the_query_time_to_read_another(
+        string quick, string quickQuery, string quickInterval, string slow, string slowQuery, string slowInterval)
+    {
+        var server = Server(
+            new() { ["Query:Timeout"] = "00:00:12" },
+            services: s => s.AddSingleton<IRollupStore>(sp => new FlakyRollupStore(sp.GetRequiredService<DuckDbEventStore>())));
+        var client = server.CreateAuthenticatedClient();
+        var store = (FlakyRollupStore)server.Services.GetRequiredService<IRollupStore>();
+        var now = DateTimeOffset.UtcNow;
+        await IngestAsync(client, now.AddDays(-5), now.AddHours(-1));
+        await CreateAsync(client, new { name = quick, query = quickQuery, interval = quickInterval });
+        await CreateAsync(client, new { name = slow, query = slowQuery, interval = slowInterval });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
+        var query = new { query = "select count(*)", from = RollupPlanner.AlignDown(now.AddDays(-4), TimeSpan.FromHours(1)), to = RollupPlanner.AlignDown(now.AddHours(-3), TimeSpan.FromHours(1)) };
+        var expected = await QueryAsync(client, query);
+        Assert.Equal(slowInterval == "1h" ? slow : quick, expected.GetProperty("rollup").GetProperty("name").GetString());
+
+        using var scope = server.Services.CreateScope();
+        store.ReadsStallFor = (await scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>().Rollups.SingleAsync(r => r.Name == slow, Ct)).DataKey;
+        store.Read.Clear();
+        var result = await QueryAsync(client, query);
+        Assert.Contains(store.Read, r => r.Key == store.ReadsStallFor);
+        Assert.Equal(quick, result.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal(expected.GetProperty("rows").GetRawText(), result.GetProperty("rows").GetRawText());
+    }
+
     // A daily rollup, and an hourly one behind it made once retention had deleted some of the day's events: the daily one's
     // last bucket is counted, though the hourly one ends inside it, within the last day.
     [Fact]
@@ -1468,6 +1499,9 @@ public sealed class RollupTests : IAsyncDisposable
         /// <summary>The rollups <see cref="ReadsThrow"/> is for; null for all.</summary>
         public Guid? ReadsThrowFor { get; set; }
 
+        /// <summary>The rollup whose reads never end (until cancelled).</summary>
+        public Guid? ReadsStallFor { get; set; }
+
         /// <summary>How many of those reads throw, from now on.</summary>
         public int ReadsToThrow { get; set; } = int.MaxValue;
 
@@ -1504,12 +1538,17 @@ public sealed class RollupTests : IAsyncDisposable
 
         public Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default) => inner.ExpireRollupAsync(key, before, cancellationToken);
 
-        public Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
+        public async Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
         {
             Read.Enqueue(aggregation);
+            if (ReadsStallFor == aggregation.Key)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
             return ReadsThrow is { } error && (ReadsThrowFor is null || ReadsThrowFor == aggregation.Key) && ReadsToThrow > 0 && ReadsToThrow-- > 0
                 ? throw error
-                : inner.AggregateRollupAsync(aggregation, cancellationToken);
+                : await inner.AggregateRollupAsync(aggregation, cancellationToken);
         }
     }
 
