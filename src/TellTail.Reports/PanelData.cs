@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Numerics;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TellTail.Core.Events;
@@ -50,16 +52,46 @@ public static partial class PanelData
 
     public const int DefaultBarLimit = 10;
 
-    /// <summary>A group key value as text: null is "(none)", strings as they are, times as ISO instants, other values as JSON.</summary>
+    private static readonly JsonSerializerOptions Readable = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>
+    /// A value as text: null is "(none)", strings as they are (an attribute's too, which arrives as JSON), times as ISO
+    /// instants, other values as JSON.
+    /// </summary>
     public static string FormatValue(object? value) => value switch
     {
         null => "(none)",
         string text => text,
         DateTimeOffset time => time.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture),
         double number => Number(number),
-        JsonElement json => json.ValueKind == JsonValueKind.String ? JsonSerializer.Serialize(json.GetString()) : json.GetRawText(),
+        JsonElement json => json.ValueKind switch
+        {
+            JsonValueKind.Null or JsonValueKind.Undefined => "(none)",
+            JsonValueKind.String => json.GetString() ?? "",
+            JsonValueKind.Number => IsInteger(json) ? json.GetRawText() : Number(json.GetDouble()),
+
+            // Written again: what is stored has its non-ASCII characters escaped.
+            _ => JsonSerializer.Serialize(json, Readable),
+        },
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
     };
+
+    private static bool IsInteger(JsonElement number) => !number.GetRawText().AsSpan().ContainsAny('.', 'e', 'E');
+
+    /// <summary>A value as a number, an attribute's too (which arrives as JSON); null for anything else.</summary>
+    public static double? NumberOf(object? value) => value switch
+    {
+        double number when double.IsFinite(number) => number,
+        JsonElement { ValueKind: JsonValueKind.Number } json when json.TryGetDouble(out var number) && double.IsFinite(number) => number,
+        _ => null,
+    };
+
+    /// <summary>
+    /// <see cref="NumberOf"/> for a value that is shown: null for an attribute's integer past 2^53 (an ID), which is shown
+    /// with all its digits instead (<see cref="FormatValue"/>), as in the web app.
+    /// </summary>
+    public static double? ShownNumber(object? value) =>
+        NumberOf(value) is { } number && !(value is JsonElement json && IsInteger(json) && Math.Abs(number) > 9007199254740991) ? number : null;
 
     /// <summary>
     /// A number as JavaScript writes it, and so the web app: the shortest digits that read back as it, in full up to 21
@@ -100,7 +132,11 @@ public static partial class PanelData
     /// <summary>A number for display: up to 3 decimals, grouped, with the unit after it.</summary>
     public static string FormatNumber(double value, string? unit = null)
     {
-        var text = value.ToString("#,##0.###", CultureInfo.InvariantCulture);
+        // Formatted from its shortest digits: a double's own custom format keeps only 15, and 1766016000123457 has 16.
+        var digits = value.ToString("R", CultureInfo.InvariantCulture);
+        var text = !double.IsFinite(value) ? digits
+            : Math.Abs(value) < 1e28 ? decimal.Parse(digits, NumberStyles.Float, CultureInfo.InvariantCulture).ToString("#,##0.###", CultureInfo.InvariantCulture)
+            : BigInteger.Parse(digits, NumberStyles.Float, CultureInfo.InvariantCulture).ToString("N0", CultureInfo.InvariantCulture);
         if (text == "-0")
         {
             text = "0";
@@ -150,11 +186,12 @@ public static partial class PanelData
 
     private static string Key(object? value) => value switch
     {
-        null => "null",
+        null or JsonElement { ValueKind: JsonValueKind.Null } => "null",
         string text => "s:" + text,
         double number => "n:" + Number(number),
         DateTimeOffset time => "t:" + time.UtcTicks.ToString(CultureInfo.InvariantCulture),
-        JsonElement json => "j:" + json.GetRawText(),
+        JsonElement { ValueKind: JsonValueKind.String } json => "s:" + json.GetString(),
+        JsonElement json => "j:" + FormatValue(json),
         _ => "o:" + value,
     };
 
@@ -325,14 +362,14 @@ public static partial class PanelData
         }
 
         var keyIndex = groups[0];
-        var buckets = new Dictionary<string, (string Label, double? Number, object? Value)>();
+        var buckets = new Dictionary<string, (string Label, double? Number)>();
         var values = new Dictionary<string, Dictionary<long, double?>>();
         var dataTicks = new List<long>();
         foreach (var row in result.Rows)
         {
             var raw = row[keyIndex];
             var key = Key(raw);
-            buckets.TryAdd(key, (FormatValue(raw), raw is double d ? d : null, raw));
+            buckets.TryAdd(key, (FormatValue(raw), NumberOf(raw)));
             if (AsTime(row[timeIndex]) is not { } time)
             {
                 return null;

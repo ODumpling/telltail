@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using SkiaSharp;
 using TellTail.Core.Events;
@@ -269,10 +270,9 @@ public sealed partial class ReportRenderingTests
     [Fact]
     public void An_aggregate_csv_keeps_negative_numbers_as_numbers()
     {
-        using var number = System.Text.Json.JsonDocument.Parse("-12345678901234567890");
         var result = new AggregateResult(
             [new ResultColumn("Offset", ColumnType.Number, ColumnKind.Group), new ResultColumn("Account", ColumnType.Json, ColumnKind.Group), new ResultColumn("sum(Delta)", ColumnType.Number, ColumnKind.Aggregate)],
-            [[-5.0, number.RootElement.Clone(), -1.5], [2.0, "-1+1", -1e20], [0.0, "x", double.NegativeInfinity]],
+            [[-5.0, Json("-12345678901234567890"), -1.5], [2.0, "-1+1", -1e20], [0.0, "x", double.NegativeInfinity]],
             false);
 
         var csv = TellTail.Server.ReportRunner.AggregateCsv(result, 1_000_000, out _);
@@ -280,6 +280,108 @@ public sealed partial class ReportRenderingTests
         Assert.Equal(
             "Offset,Account,sum(Delta)\r\n-5,-12345678901234567890,-1.5\r\n2,\"'-1+1\",-100000000000000000000\r\n0,x,\"'-Infinity\"\r\n",
             Encoding.UTF8.GetString(csv));
+    }
+
+    // As the Events page exports it: an attribute's object with its characters as they are, its number as JavaScript has it.
+    [Fact]
+    public void An_aggregate_csv_writes_attributes_as_the_web_app_does()
+    {
+        var result = new AggregateResult(
+            [new ResultColumn("Value", ColumnType.Json, ColumnKind.Group)],
+            [[Json("""{"city":"Z\u00FCrich","size":[1,2.5]}""")], [Json("1.50")], [Json("\"R\\u0026D\"")], [Json("true")]],
+            false);
+
+        Assert.Equal(
+            "Value\r\n\"{\"\"city\"\":\"\"Zürich\"\",\"\"size\"\":[1,2.5]}\"\r\n1.5\r\nR&D\r\ntrue\r\n",
+            Encoding.UTF8.GetString(TellTail.Server.ReportRunner.AggregateCsv(result, 1_000_000, out _)));
+    }
+
+    private static JsonElement Json(string json) => JsonSerializer.Deserialize<JsonElement>(json);
+
+    // An attribute's value arrives as JSON: its text is drawn as it is, not as JSON.
+    [Theory]
+    [InlineData("\"eu-west\"", "eu-west")]
+    [InlineData("\"Z\\u00FCrich\"", "Zürich")]
+    [InlineData("\"R\\u0026D <'+'>\"", "R&D <'+'>")]
+    [InlineData("12.50", "12.5")]
+    [InlineData("1e3", "1000")]
+    [InlineData("12345678901234567890", "12345678901234567890")]
+    [InlineData("true", "true")]
+    [InlineData("null", "(none)")]
+    [InlineData("{\"a\":\"Z\\u00FCrich\"}", "{\"a\":\"Zürich\"}")]
+    public void An_attributes_value_is_labelled_as_in_the_web_app(string json, string expected)
+    {
+        Assert.Equal(expected, PanelData.FormatValue(Json(json)));
+
+        var key = new ResultColumn("region", ColumnType.Json, ColumnKind.Group);
+        var count = new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate);
+        PanelResult Panel(params ResultColumn[] columns) =>
+            new(new AggregateResult(columns, [columns.Length == 3 ? [From, Json(json), 2.0] : [Json(json), 2.0]], false), From, From.AddHours(1), false, false);
+        var overTime = Panel(new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group), key, count);
+        Assert.Equal(expected, Assert.Single(PanelData.ToCategories(Panel(key, count), 10)!.Items).Label);
+        Assert.Equal(expected, Assert.Single(PanelData.ToTimeSeries(overTime)!.Series).Label);
+        Assert.Equal(expected, Assert.Single(PanelData.ToHeatmap(overTime, out _)!.Buckets));
+    }
+
+    [Fact]
+    public void A_heatmap_orders_an_attributes_numbers_as_numbers()
+    {
+        var result = new AggregateResult(
+            [new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group), new ResultColumn("size", ColumnType.Json, ColumnKind.Group), new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate)],
+            [.. new object?[] { Json("100"), Json("\"big\""), Json("5"), null, Json("20"), Json("10.5"), Json("-3") }.Select(size => new object?[] { From, size, 1.0 })],
+            false);
+
+        Assert.Equal(["-3", "5", "10.5", "20", "100", "big", "(none)"], PanelData.ToHeatmap(new PanelResult(result, From, From.AddHours(1), false, false), out _)!.Buckets);
+    }
+
+    // last(depth) of a number: with its unit and thresholds. An ID past 2^53 keeps its digits instead.
+    [Theory]
+    [InlineData("12345.678", 12345.678)]
+    [InlineData("-5", -5.0)]
+    [InlineData("9007199254740991", 9007199254740991.0)]
+    [InlineData("9007199254740993", null)]
+    [InlineData("1e300", 1e300)]
+    [InlineData("\"12\"", null)]
+    [InlineData("null", null)]
+    public void An_attributes_number_is_shown_as_one(string json, double? expected) => Assert.Equal(expected, PanelData.ShownNumber(Json(json)));
+
+    // Expected: what toLocaleString('en', { maximumFractionDigits: 3 }) gives in JavaScript (but for -0).
+    [Theory]
+    [InlineData(1766016000123457, "1,766,016,000,123,457")]
+    [InlineData(1234567890123.456, "1,234,567,890,123.456")]
+    [InlineData(-1234567890123456.75, "-1,234,567,890,123,456.8")]
+    [InlineData(12345.6789, "12,345.679")]
+    [InlineData(1.0005, "1.001")]
+    [InlineData(0.0004, "0")]
+    [InlineData(-0.0004, "0")]
+    [InlineData(5e-324, "0")]
+    [InlineData(0, "0")]
+    [InlineData(1.2345678901234567e20, "123,456,789,012,345,670,000")]
+    [InlineData(1.2345678901234567e30, "1,234,567,890,123,456,700,000,000,000,000")]
+    public void Numbers_are_shown_with_all_their_digits(double value, string expected) => Assert.Equal(expected, PanelData.FormatNumber(value));
+
+    // What doesn't fit a pie's legend or a panel's bars is counted: it was cut off, or written over.
+    [Theory]
+    [InlineData(5, false, 0, 100, 5, null)]
+    [InlineData(5, true, 0, 100, 6, null)]
+    [InlineData(10, false, 0, 100, 10, null)]
+    [InlineData(10, false, 3, 100, 9, "4 more not shown")]
+    [InlineData(25, false, 0, 100, 9, "16 more not shown")]
+    [InlineData(25, true, 0, 100, 9, "16 more and Other not shown")]
+    [InlineData(1, true, 0, 10, 1, "Other not shown")]
+    [InlineData(2, false, 0, 5, 1, "1 more not shown")]
+    [InlineData(5, false, 2000, 100, 5, "2,000 more not shown")]
+    public void Categories_that_do_not_fit_are_counted(int count, bool other, int hidden, float height, int fitting, string? more)
+    {
+        var items = Enumerable.Range(0, count).Select(i => new Category($"c{i}", 1)).ToList();
+        if (other)
+        {
+            items.Add(new Category("Other", 1, Other: true));
+        }
+
+        var data = new CategoryData(items, "count(*)", hidden);
+        Assert.Equal(fitting, DashboardRenderer.Fitting(data, height, 10));
+        Assert.Equal(more, DashboardRenderer.NotShown(data, fitting));
     }
 
     // Expected: what String(value) gives in JavaScript.

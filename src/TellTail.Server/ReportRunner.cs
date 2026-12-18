@@ -715,8 +715,7 @@ public sealed partial class ReportRunner(
                 string s => s,
                 double d => PanelData.Number(d),
                 DateTimeOffset t => JsonSerializer.Serialize(t, Json).Trim('"'),
-                JsonElement { ValueKind: JsonValueKind.String } json => json.GetString() ?? "",
-                JsonElement json => json.GetRawText(),
+                JsonElement json => PanelData.FormatValue(json),
                 _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
             };
             if (text.Length <= QueryVariables.MaxValueLength && !text.Contains('\0') && !options.Contains(text))
@@ -854,8 +853,8 @@ public sealed partial class ReportRunner(
             string text => text,
             double number => PanelData.Number(number),
             DateTimeOffset at => at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
-            JsonElement { ValueKind: JsonValueKind.String } json => json.GetString(),
-            JsonElement json => json.GetRawText(),
+            JsonElement { ValueKind: JsonValueKind.Null } => null,
+            JsonElement json => PanelData.FormatValue(json),
             _ => Convert.ToString(value, CultureInfo.InvariantCulture),
         };
     }

@@ -550,7 +550,7 @@ public static class DashboardRenderer
 
     private static void DrawValue(SKCanvas canvas, SKRect body, object? value, string? name, int rows, PanelOptions? options)
     {
-        var number = value is double d && double.IsFinite(d) ? d : (double?)null;
+        var number = PanelData.ShownNumber(value);
         var step = number is { } n ? ThresholdFor(n, options?.Thresholds) : null;
         var shown = number is { } v ? PanelData.FormatNumber(v, options?.Unit) : value is null ? "—" : PanelData.FormatValue(value);
         var size = Math.Clamp(body.Height * 0.32f, 16, 44);
@@ -866,13 +866,24 @@ public static class DashboardRenderer
         {
             using var hole = Fill(Background);
             canvas.DrawCircle(center, radius * 0.6f, hole);
+
+            // The total, small enough to be whole: a number cut short reads as another one.
+            var sum = PanelData.FormatNumber(total);
+            var size = Math.Clamp(diameter * 0.11f, 9, 28);
+            size = Math.Min(size, size * radius * 1.05f / MeasureText(sum, size, bold: true));
+            if (size >= 5)
+            {
+                Text(canvas, sum, center.X, center.Y + (size * 0.36f), size, Foreground, bold: true, align: SKTextAlign.Center);
+            }
         }
 
+        // The entries that fit, and a line for how many don't.
         var x = oval.Right + 16;
         var rowHeight = 18f;
-        var rows = Math.Max(1, (int)(body.Height / rowHeight));
-        var y = body.MidY - (Math.Min(rows, data.Items.Count + (data.Hidden > 0 ? 1 : 0)) * rowHeight / 2) + 12;
-        for (var i = 0; i < data.Items.Count && i < rows; i++)
+        var listed = Fitting(data, body.Height, rowHeight);
+        var more = NotShown(data, listed);
+        var y = body.MidY - ((listed + (more is null ? 0 : 1)) * rowHeight / 2) + 12;
+        for (var i = 0; i < listed; i++)
         {
             var item = data.Items[i];
             using (var swatch = Fill(item.Other ? Muted : SeriesColor(options, i)))
@@ -888,10 +899,31 @@ public static class DashboardRenderer
             y += rowHeight;
         }
 
-        if (data.Hidden > 0)
+        if (more is not null)
         {
-            Text(canvas, string.Create(CultureInfo.InvariantCulture, $"{data.Hidden} more not shown"), x + 14, y, 10, Muted);
+            Text(canvas, more, x + 14, y, 10, Muted);
         }
+    }
+
+    /// <summary>How many of the categories fit at <paramref name="rowHeight"/> each, with a row left for <see cref="NotShown"/> if it has something to say.</summary>
+    internal static int Fitting(CategoryData data, float height, float rowHeight)
+    {
+        var rows = (int)(height / rowHeight);
+        return data.Items.Count + (data.Hidden > 0 ? 1 : 0) <= rows ? data.Items.Count : Math.Clamp(rows - 1, 1, data.Items.Count);
+    }
+
+    /// <summary>What is missing when only the first <paramref name="listed"/> categories are drawn; null if nothing is.</summary>
+    internal static string? NotShown(CategoryData data, int listed)
+    {
+        // "Other" stands for several groups, so it isn't counted as one.
+        var other = data.Items.Skip(listed).Any(c => c.Other);
+        var count = data.Hidden + data.Items.Skip(listed).Count(c => !c.Other);
+        return (count, other) switch
+        {
+            (0, false) => null,
+            (0, true) => "Other not shown",
+            _ => string.Create(CultureInfo.InvariantCulture, $"{count:N0} more{(other ? " and Other" : "")} not shown"),
+        };
     }
 
     private static void DrawBars(SKCanvas canvas, SKRect body, CategoryData data, PanelOptions? options)
@@ -908,8 +940,12 @@ public static class DashboardRenderer
         var max = Math.Max(0, data.Items.Max(c => c.Value));
         var min = Math.Min(0, data.Items.Min(c => c.Value));
         var range = max - min == 0 ? 1 : max - min;
-        var items = data.Items.ToList();
-        var footer = data.Hidden > 0 ? 14f : 0;
+
+        // Horizontal bars any closer write over each other: those that fit, and a line for how many don't.
+        const float MinRowHeight = 14;
+        var items = data.Items.Take(options?.Orientation == BarOrientation.Vertical ? data.Items.Count : Fitting(data, body.Height, MinRowHeight)).ToList();
+        var more = NotShown(data, items.Count);
+        var footer = more is null ? 0 : MinRowHeight;
 
         if (options?.Orientation == BarOrientation.Vertical)
         {
@@ -949,9 +985,9 @@ public static class DashboardRenderer
             }
         }
 
-        if (data.Hidden > 0)
+        if (more is not null)
         {
-            Text(canvas, string.Create(CultureInfo.InvariantCulture, $"{data.Hidden} more not shown"), body.Left, body.Bottom - 2, 10, Muted);
+            Text(canvas, more, body.Left, body.Bottom - 2, 10, Muted);
         }
     }
 
@@ -959,7 +995,7 @@ public static class DashboardRenderer
     {
         var color = Color(options?.Colors.FirstOrDefault(), Palette[0]);
         var labelWidth = Math.Min(body.Width * 0.2f, data.Buckets.Max(b => MeasureText(b, 10)) + 6);
-        var plot = new SKRect(body.Left + labelWidth, body.Top, body.Right, body.Bottom - 16);
+        var plot = new SKRect(body.Left + labelWidth, body.Top, body.Right, body.Bottom - 32);
         var cellWidth = plot.Width / data.Times.Length;
         var cellHeight = plot.Height / data.Buckets.Count;
         const float MinShade = 0.25f;
@@ -988,14 +1024,27 @@ public static class DashboardRenderer
         }
 
         DrawTimeLabels(canvas, data.Times, plot.Width, i => plot.Left + ((i + 0.5f) * cellWidth), plot.Bottom + 13, zone);
+
+        // The scale: what the shades stand for.
+        const float Ramp = 64;
+        var y = body.Bottom - 3;
+        var most = PanelData.FormatNumber(data.Max);
+        var x = plot.Left + Text(canvas, data.Aggregate, plot.Left, y, 10, Muted, maxWidth: Math.Max(20, plot.Width - Ramp - MeasureText(most, 10) - 30)) + 8;
+        x += Text(canvas, "0", x, y, 10, Muted) + 4;
+        using (var shader = SKShader.CreateLinearGradient(new SKPoint(x, 0), new SKPoint(x + Ramp, 0), [color.WithAlpha(0), color], SKShaderTileMode.Clamp))
+        using (var paint = Fill(color))
+        {
+            paint.Shader = shader;
+            canvas.DrawRoundRect(SKRect.Create(x, y - 8, Ramp, 8), 2, 2, paint);
+        }
+
+        Text(canvas, most, x + Ramp + 4, y, 10, Muted);
     }
 
     private static string CellText(object? value, TimeZoneInfo zone) => value switch
     {
-        null => "",
         double number => PanelData.FormatNumber(number),
         DateTimeOffset time => TimeZoneInfo.ConvertTime(time, zone).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
-        JsonElement json => json.ValueKind == JsonValueKind.String ? json.GetString() ?? "" : json.GetRawText(),
         _ => PanelData.FormatValue(value),
     };
 
@@ -1040,14 +1089,15 @@ public static class DashboardRenderer
             canvas.DrawLine(body.Left, y + 5, body.Right, y + 5, line);
         }
 
-        foreach (var row in texts)
+        for (var r = 0; r < texts.Count; r++)
         {
+            var row = texts[r];
             y += RowHeight;
             x = body.Left;
             for (var i = 0; i < columns.Count && x < body.Right; i++)
             {
                 var numeric = columns[i].Type == ColumnType.Number;
-                Text(canvas, row[i], numeric ? x + widths[i] - 8 : x, y, 11, Foreground, align: numeric ? SKTextAlign.Right : SKTextAlign.Left, maxWidth: widths[i] - 8);
+                Text(canvas, row[i], numeric ? x + widths[i] - 8 : x, y, 11, result.Rows[r][i] is null ? Muted : Foreground, align: numeric ? SKTextAlign.Right : SKTextAlign.Left, maxWidth: widths[i] - 8);
                 x += widths[i];
             }
         }

@@ -10,6 +10,8 @@ using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Reports;
 using TellTail.Data.Users;
+using TellTail.Query;
+using TellTail.Reports;
 using TellTail.Server;
 using TellTail.Storage.Embedded;
 
@@ -320,6 +322,26 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Equal("sent", outcome.Status);
         Assert.Contains("first 2 rows", outcome.Error, StringComparison.Ordinal);
         Assert.Equal(3, Encoding.UTF8.GetString(FakeReportMailer.Attachment(Sent()).Content).Split("\r\n", StringSplitOptions.RemoveEmptyEntries).Length);
+    }
+
+    // From the store, where an attribute is a JSON column with its characters escaped.
+    [Fact]
+    public async Task A_panel_grouped_by_an_attribute_is_labelled_with_its_text()
+    {
+        var events = new object[]
+        {
+            new { message = "x", region = "Zürich", depth = 12345.678 },
+            new { message = "x", region = "Zürich", depth = 12345.678 },
+            new { message = "x", region = "R&D", depth = 12345.678 },
+        };
+        (await _server.CreateClient().PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        var store = _server.Services.GetRequiredService<IEventQuery>();
+        async Task<PanelResult> QueryAsync(string tql) =>
+            new(await store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate(tql) }, Ct), null, null, Ordered: false, Partial: false);
+
+        Assert.Equal(["Zürich", "R&D"], PanelData.ToCategories(await QueryAsync("select count(*) group by region"), 10)!.Items.Select(c => c.Label));
+        Assert.Equal(["R&D", "Zürich"], PanelData.ToTimeSeries(await QueryAsync("select count(*) group by time(1d), region"))!.Series.Select(s => s.Label).Order(StringComparer.Ordinal));
+        Assert.Equal(12345.678, PanelData.ShownNumber((await QueryAsync("select last(depth)")).Result.Rows[0][0]));
     }
 
     [Fact]
