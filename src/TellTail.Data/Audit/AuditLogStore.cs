@@ -11,15 +11,7 @@ public sealed class AuditLogStore(MetadataDbContext db)
     /// <summary>Saves <paramref name="entry"/> (in the caller's transaction, if one is open), truncating long fields.</summary>
     public async Task AppendAsync(AuditEntry entry, CancellationToken cancellationToken = default)
     {
-        entry.Timestamp = entry.Timestamp.ToUniversalTime();
-        entry.ActorId = Truncate(entry.ActorId, AuditEntry.MaxNameLength);
-        entry.ActorName = Truncate(entry.ActorName, AuditEntry.MaxNameLength);
-        entry.TargetId = Truncate(entry.TargetId, AuditEntry.MaxNameLength);
-        entry.TargetName = Truncate(entry.TargetName, AuditEntry.MaxNameLength);
-        entry.Details = Truncate(entry.Details, AuditEntry.MaxDetailsLength);
-        entry.IpAddress = Truncate(entry.IpAddress, AuditEntry.MaxIpLength);
-        entry.UserAgent = Truncate(entry.UserAgent, AuditEntry.MaxUserAgentLength);
-        db.AuditEntries.Add(entry);
+        db.AuditEntries.Add(entry.Truncated());
         await db.SaveChangesAsync(cancellationToken);
     }
 
@@ -75,8 +67,6 @@ public sealed class AuditLogStore(MetadataDbContext db)
         var utc = cutoff.ToUniversalTime();
         return db.AuditEntries.Where(e => e.Timestamp < utc).ExecuteDeleteAsync(cancellationToken);
     }
-
-    private static string? Truncate(string? value, int max) => value is { } v && v.Length > max ? v[..max] : value;
 }
 
 /// <summary>Filters for <see cref="AuditLogStore.SearchAsync"/>; null means any.</summary>

@@ -45,7 +45,7 @@ public static class AuditEndpoints
         return TypedResults.Ok(new AuditPage(page, next));
     }
 
-    private static AuditEntryDto ToDto(AuditEntry e) => new(
+    internal static AuditEntryDto ToDto(AuditEntry e) => new(
         e.Id,
         e.Timestamp,
         new AuditActorDto(Camel(e.ActorType.ToString()), e.ActorId, e.ActorName),

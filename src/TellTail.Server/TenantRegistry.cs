@@ -1,0 +1,329 @@
+using System.Buffers.Text;
+using System.Data.Common;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using TellTail.Data.ApiKeys;
+using TellTail.Data.Audit;
+using TellTail.Data.Tenants;
+
+namespace TellTail.Server;
+
+/// <summary>How a super-admin's sign-in went.</summary>
+internal enum SuperAdminSignIn
+{
+    Succeeded,
+    Failed,
+    LockedOut,
+}
+
+/// <summary>
+/// The tenant registry (<see cref="TenantRegistryDbContext"/>): tenants, super-admins, their sessions and tokens, and the
+/// audit log of what they did. Only <see cref="TenantSupervisor"/>, the super-admins' console and <see cref="TenantCommand"/>
+/// have one; no tenant's container does.
+/// </summary>
+internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
+{
+    public static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
+
+    /// <summary>Wrong passwords in a row that lock a super-admin out for <see cref="LockoutTime"/>, as for users.</summary>
+    public const int MaxFailedSignIns = 5;
+
+    public static readonly TimeSpan LockoutTime = TimeSpan.FromMinutes(5);
+
+    /// <summary>Fewest characters a password may have, as for users.</summary>
+    public const int MinPasswordLength = 12;
+
+    private const int TokenPrefixLength = 12;
+
+    private static readonly PasswordHasher<SuperAdmin> Hasher = new();
+
+    // What a password is checked against when there is nothing to check it against, so every answer takes as long.
+    private static readonly Lazy<string> StandIn = new(() => Hasher.HashPassword(null!, Convert.ToBase64String(RandomNumberGenerator.GetBytes(24))));
+
+    private TenantRegistryDbContext Open() => storage.Postgres is { } postgres
+        ? new PostgresTenantRegistryDbContext(PostgresTenantRegistryDbContext.OptionsFor(postgres))
+        : new SqliteTenantRegistryDbContext(SqliteTenantRegistryDbContext.OptionsFor(storage.Root));
+
+    /// <summary>Creates the registry if needed and applies pending migrations; nodes starting together take turns.</summary>
+    public async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(storage.Root);
+        await using var turn = storage.Postgres is { } postgres ? await Cluster.TakeStartupTurnAsync(postgres, cancellationToken) : null;
+        await using var db = Open();
+        await db.Database.MigrateAsync(cancellationToken);
+        _ = Task.Run(() => StandIn.Value, CancellationToken.None);
+    }
+
+    // Tenants
+
+    public async Task<IReadOnlyList<Tenant>> ListAsync(CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.Tenants.AsNoTracking().OrderBy(t => t.Slug).ToListAsync(cancellationToken);
+    }
+
+    public async Task<Tenant?> FindAsync(string slug, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.Tenants.AsNoTracking().SingleOrDefaultAsync(t => t.Slug == slug, cancellationToken);
+    }
+
+    /// <summary>A new entry in state <see cref="TenantState.Provisioning"/>, or null when the slug is taken (in any state).</summary>
+    public async Task<Tenant?> AddAsync(string slug, string name, CancellationToken cancellationToken)
+    {
+        var id = Guid.NewGuid();
+        var now = time.GetUtcNow();
+        var tenant = new Tenant
+        {
+            Id = id,
+            Slug = slug,
+            Name = name,
+            State = TenantState.Provisioning,
+            StorageName = Tenant.StorageNameOf(slug, id),
+            StorageProvider = storage.StorageProvider,
+            MetadataProvider = storage.MetadataProvider,
+            CreatedAt = now,
+            StateChangedAt = now,
+        };
+        await using var db = Open();
+        db.Tenants.Add(tenant);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            return tenant;
+        }
+        catch (DbUpdateException) when (FindTaken(slug))
+        {
+            return null;
+        }
+
+        bool FindTaken(string taken)
+        {
+            using var check = Open();
+            return check.Tenants.Any(t => t.Slug == taken);
+        }
+    }
+
+    /// <summary>Moves the tenant from one of the states <paramref name="from"/> to <paramref name="to"/>; false when it isn't in one (any more).</summary>
+    public async Task<bool> SetStateAsync(Guid id, TenantState[] from, TenantState to, CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        await using var db = Open();
+        return await db.Tenants.Where(t => t.Id == id && from.Contains(t.State))
+            .ExecuteUpdateAsync(s => s.SetProperty(t => t.State, to).SetProperty(t => t.StateChangedAt, now), cancellationToken) == 1;
+    }
+
+    public async Task<bool> RenameAsync(Guid id, string name, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.Tenants.Where(t => t.Id == id).ExecuteUpdateAsync(s => s.SetProperty(t => t.Name, name), cancellationToken) == 1;
+    }
+
+    /// <summary>Forgets the tenant; only once its stores are gone.</summary>
+    public async Task RemoveAsync(Guid id, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        await db.Tenants.Where(t => t.Id == id).ExecuteDeleteAsync(cancellationToken);
+    }
+
+    // Super-admins
+
+    public async Task<IReadOnlyList<SuperAdmin>> ListSuperAdminsAsync(CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.SuperAdmins.AsNoTracking().OrderBy(a => a.NormalizedName).ToListAsync(cancellationToken);
+    }
+
+    /// <summary>Why a super-admin can't be called <paramref name="name"/> or have <paramref name="password"/>, or null.</summary>
+    public static string? CheckCredentials(string? name, string? password) =>
+        string.IsNullOrWhiteSpace(name) || name.Trim().Length > SuperAdmin.MaxNameLength || name.Any(char.IsControl)
+            ? $"Use a user name of 1 to {SuperAdmin.MaxNameLength} characters."
+            : CheckPassword(password);
+
+    public static string? CheckPassword(string? password) =>
+        password is null || password.Length < MinPasswordLength ? $"Use a password of at least {MinPasswordLength} characters." : null;
+
+    /// <summary>A new super-admin, or null when the name is taken.</summary>
+    public async Task<SuperAdmin?> AddSuperAdminAsync(string name, string password, CancellationToken cancellationToken)
+    {
+        var admin = new SuperAdmin { UserName = name.Trim(), NormalizedName = SuperAdmin.Normalize(name), PasswordHash = "", CreatedAt = time.GetUtcNow() };
+        admin.PasswordHash = Hasher.HashPassword(admin, password);
+        await using var db = Open();
+        if (await db.SuperAdmins.AnyAsync(a => a.NormalizedName == admin.NormalizedName, cancellationToken))
+        {
+            return null;
+        }
+
+        db.SuperAdmins.Add(admin);
+        await db.SaveChangesAsync(cancellationToken);
+        return admin;
+    }
+
+    /// <summary>Sets a super-admin's password, ends their sessions and deletes their tokens, and lifts a lockout; null when there is none with this id.</summary>
+    public async Task<SuperAdmin?> SetPasswordAsync(int id, string password, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        if (await db.SuperAdmins.SingleOrDefaultAsync(a => a.Id == id, cancellationToken) is not { } admin)
+        {
+            return null;
+        }
+
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        admin.PasswordHash = Hasher.HashPassword(admin, password);
+        admin.FailedSignIns = 0;
+        admin.LockedUntil = null;
+        await db.SaveChangesAsync(cancellationToken);
+        await db.Tokens.Where(t => t.SuperAdminId == id).ExecuteDeleteAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return admin;
+    }
+
+    /// <summary>Removes a super-admin with their sessions and tokens, unless they are the last one.</summary>
+    public async Task<(SuperAdmin? Removed, bool Last)> RemoveSuperAdminAsync(int id, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        if (await db.SuperAdmins.AsNoTracking().SingleOrDefaultAsync(a => a.Id == id, cancellationToken) is not { } admin)
+        {
+            return (null, false);
+        }
+
+        // One statement, so two removals at once can't both find the other still there (Postgres: they lock each other's row
+        // and read again; SQLite has one writer).
+        await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+        try
+        {
+            var removed = await db.SuperAdmins.Where(a => a.Id == id && db.SuperAdmins.Any(other => other.Id != id)).ExecuteDeleteAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return removed == 1 ? (admin, false) : (null, true);
+        }
+        catch (DbException ex) when (ex.SqlState == PostgresErrorCodes.SerializationFailure)
+        {
+            return (null, true);
+        }
+    }
+
+    /// <summary>Checks a password; wrong ones in a row lock the account for a while. An unknown name takes as long to answer as a wrong password.</summary>
+    public async Task<(SuperAdminSignIn Result, SuperAdmin? Admin)> CheckPasswordAsync(string name, string password, CancellationToken cancellationToken)
+    {
+        var normalized = SuperAdmin.Normalize(name);
+        var now = time.GetUtcNow();
+        await using var db = Open();
+        var admin = await db.SuperAdmins.AsNoTracking().SingleOrDefaultAsync(a => a.NormalizedName == normalized, cancellationToken);
+        var locked = admin?.LockedUntil > now;
+        var valid = Hasher.VerifyHashedPassword(admin!, admin is null || locked ? StandIn.Value : admin.PasswordHash, password) != PasswordVerificationResult.Failed;
+        if (admin is null || locked)
+        {
+            return (admin is null ? SuperAdminSignIn.Failed : SuperAdminSignIn.LockedOut, admin);
+        }
+
+        var rows = db.SuperAdmins.Where(a => a.Id == admin.Id);
+        if (valid)
+        {
+            await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, (DateTimeOffset?)null), cancellationToken);
+            return (SuperAdminSignIn.Succeeded, admin);
+        }
+
+        // Counted in the database: attempts at once on several nodes all count.
+        await rows.ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, a => a.FailedSignIns + 1), cancellationToken);
+        DateTimeOffset? until = now + LockoutTime;
+        await rows.Where(a => a.FailedSignIns >= MaxFailedSignIns)
+            .ExecuteUpdateAsync(s => s.SetProperty(a => a.FailedSignIns, 0).SetProperty(a => a.LockedUntil, until), cancellationToken);
+        return (SuperAdminSignIn.Failed, admin);
+    }
+
+    // Sessions and tokens
+
+    /// <summary>A new browser session for <paramref name="admin"/>; returns what its cookie holds.</summary>
+    public async Task<string> CreateSessionAsync(SuperAdmin admin, CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        var secret = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+        await using var db = Open();
+        await db.Tokens.Where(t => t.Kind == SuperAdminTokenKind.Session && t.ExpiresAt <= now).ExecuteDeleteAsync(cancellationToken);
+        db.Tokens.Add(new SuperAdminToken
+        {
+            SuperAdminId = admin.Id,
+            Kind = SuperAdminTokenKind.Session,
+            Name = "",
+            TokenHash = ApiKeyTokens.Hash(secret),
+            TokenPrefix = "",
+            CreatedAt = now,
+            ExpiresAt = now + SessionLifetime,
+        });
+        await db.SaveChangesAsync(cancellationToken);
+        return secret;
+    }
+
+    public async Task<(SuperAdminToken Token, string Secret)> CreateTokenAsync(int superAdminId, string name, TimeSpan lifetime, CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        var secret = SuperAdminToken.Prefix + Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+        var token = new SuperAdminToken
+        {
+            SuperAdminId = superAdminId,
+            Kind = SuperAdminTokenKind.Access,
+            Name = name,
+            TokenHash = ApiKeyTokens.Hash(secret),
+            TokenPrefix = secret[..TokenPrefixLength],
+            CreatedAt = now,
+            ExpiresAt = now + lifetime,
+        };
+        await using var db = Open();
+        db.Tokens.Add(token);
+        await db.SaveChangesAsync(cancellationToken);
+        return (token, secret);
+    }
+
+    /// <summary>The unexpired session or token (a <paramref name="kind"/>) with this secret, with its super-admin.</summary>
+    public async Task<SuperAdminToken?> FindTokenAsync(string secret, SuperAdminTokenKind kind, CancellationToken cancellationToken)
+    {
+        var hash = ApiKeyTokens.Hash(secret);
+        await using var db = Open();
+        var token = await db.Tokens.AsNoTracking().Include(t => t.SuperAdmin).SingleOrDefaultAsync(t => t.TokenHash == hash && t.Kind == kind, cancellationToken);
+        return token is not null && token.ExpiresAt > time.GetUtcNow() ? token : null;
+    }
+
+    /// <summary>The access tokens of a super-admin, newest first.</summary>
+    public async Task<IReadOnlyList<SuperAdminToken>> ListTokensAsync(int superAdminId, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.Tokens.AsNoTracking()
+            .Where(t => t.SuperAdminId == superAdminId && t.Kind == SuperAdminTokenKind.Access)
+            .OrderByDescending(t => t.Id).ToListAsync(cancellationToken);
+    }
+
+    /// <summary>Deletes a session or token of the super-admin; null when they have none with this id.</summary>
+    public async Task<SuperAdminToken?> DeleteTokenAsync(int superAdminId, int id, SuperAdminTokenKind kind, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        var token = await db.Tokens.SingleOrDefaultAsync(t => t.Id == id && t.SuperAdminId == superAdminId && t.Kind == kind, cancellationToken);
+        if (token is null)
+        {
+            return null;
+        }
+
+        db.Tokens.Remove(token);
+        await db.SaveChangesAsync(cancellationToken);
+        return token;
+    }
+
+    // Audit log
+
+    public async Task AppendAsync(AuditEntry entry, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        db.AuditEntries.Add(entry.Truncated());
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>Newest first; <paramref name="before"/> is the id of the last entry already seen.</summary>
+    public async Task<IReadOnlyList<AuditEntry>> AuditAsync(long? before, int limit, CancellationToken cancellationToken)
+    {
+        await using var db = Open();
+        return await db.AuditEntries.AsNoTracking()
+            .Where(e => before == null || e.Id < before)
+            .OrderByDescending(e => e.Id).Take(limit).ToListAsync(cancellationToken);
+    }
+}

@@ -1,0 +1,91 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.Security.Claims;
+using System.Text.Encodings.Web;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.Extensions.Options;
+using TellTail.Data.Tenants;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// Signs super-admins in to their console (<see cref="TenantConsole"/>), the only place that has this scheme: with the
+/// session cookie a password sign-in sets, or <c>Authorization: Bearer tts_…</c>. Both are random secrets looked up in the
+/// registry on every request, so signing out, revoking one or removing the super-admin ends them at once; no tenant's keys
+/// are involved.
+/// </summary>
+internal sealed class SuperAdminAuthentication(
+    IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, TenantRegistry registry)
+    : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+{
+    public const string SchemeName = "SuperAdmin";
+    public const string CookieName = "TellTail.SuperAdmin";
+
+    /// <summary>Claim holding the id of the session or token a request signed in with.</summary>
+    private const string TokenIdClaim = "telltail:super_admin_token";
+
+    /// <summary>Claim holding the access token's name; a session has none.</summary>
+    private const string TokenNameClaim = "telltail:super_admin_token_name";
+
+    protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
+    {
+        SuperAdminTokenKind kind;
+        if (TryGetToken(Request, out var secret))
+        {
+            kind = SuperAdminTokenKind.Access;
+        }
+        else if (Request.Cookies.TryGetValue(CookieName, out secret) && !string.IsNullOrEmpty(secret))
+        {
+            kind = SuperAdminTokenKind.Session;
+        }
+        else
+        {
+            return AuthenticateResult.NoResult();
+        }
+
+        if (await registry.FindTokenAsync(secret, kind, Context.RequestAborted) is not { SuperAdmin: { } admin } token)
+        {
+            return AuthenticateResult.Fail("Invalid, expired or revoked sign-in.");
+        }
+
+        var identity = new ClaimsIdentity(
+            [
+                new Claim(ClaimTypes.NameIdentifier, admin.Id.ToString(CultureInfo.InvariantCulture)),
+                new Claim(ClaimTypes.Name, admin.UserName),
+                new Claim(TokenIdClaim, token.Id.ToString(CultureInfo.InvariantCulture)),
+            ],
+            Scheme.Name);
+        if (kind == SuperAdminTokenKind.Access)
+        {
+            identity.AddClaim(new Claim(TokenNameClaim, token.Name));
+        }
+
+        return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name));
+    }
+
+    protected override Task HandleChallengeAsync(AuthenticationProperties properties)
+    {
+        Response.StatusCode = StatusCodes.Status401Unauthorized;
+        Response.Headers.WWWAuthenticate = "Bearer";
+        return Task.CompletedTask;
+    }
+
+    /// <summary>The request's access token: one a browser can't add to a request another site makes.</summary>
+    public static bool TryGetToken(HttpRequest request, [NotNullWhen(true)] out string? token)
+    {
+        var authorization = request.Headers.Authorization.ToString();
+        const string bearer = "Bearer ";
+        token = authorization.StartsWith(bearer, StringComparison.OrdinalIgnoreCase) ? authorization[bearer.Length..].Trim() : null;
+        return token is not null && token.StartsWith(SuperAdminToken.Prefix, StringComparison.Ordinal);
+    }
+
+    /// <summary>The signed-in super-admin's id.</summary>
+    public static int IdOf(ClaimsPrincipal user) => int.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier)!, CultureInfo.InvariantCulture);
+
+    /// <summary>The id of the session the request signed in with; null with an access token.</summary>
+    public static int? SessionIdOf(ClaimsPrincipal user) =>
+        user.HasClaim(c => c.Type == TokenNameClaim) || user.FindFirstValue(TokenIdClaim) is not { } id ? null : int.Parse(id, CultureInfo.InvariantCulture);
+
+    /// <summary>The access token's name; null with a session.</summary>
+    public static string? TokenNameOf(ClaimsPrincipal user) => user.FindFirstValue(TokenNameClaim);
+}

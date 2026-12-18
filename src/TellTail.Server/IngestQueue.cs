@@ -23,6 +23,9 @@ public enum EnqueueResult
 
     /// <summary>The request alone has more events than <see cref="IngestOptions.QueueCapacity"/>; it can never fit.</summary>
     TooLarge,
+
+    /// <summary>The store holds <c>Storage:MaxBytes</c> already (<see cref="StorageQuota"/>); nothing is accepted until there is room.</summary>
+    OverLimit,
 }
 
 /// <summary>
@@ -42,6 +45,7 @@ public sealed partial class IngestQueue
     private readonly IngestMetrics _metrics;
     private readonly ILogger<IngestQueue> _logger;
     private readonly TimeProvider _time;
+    private readonly StorageQuota? _quota;
     private readonly Action<Exception> _eventFingerprintFailed;
     private readonly Action<Exception> _spanFingerprintFailed;
     private readonly Action<Exception> _patternFailed;
@@ -49,8 +53,9 @@ public sealed partial class IngestQueue
     private long _nextFingerprintLog = long.MinValue;
     private long _nextPatternLog = long.MinValue;
 
-    public IngestQueue(IOptions<IngestOptions> options, IngestMetrics metrics, ILogger<IngestQueue> logger, TimeProvider time)
+    public IngestQueue(IOptions<IngestOptions> options, IngestMetrics metrics, ILogger<IngestQueue> logger, TimeProvider time, StorageQuota? quota = null)
     {
+        _quota = quota;
         _capacity = options.Value.QueueCapacity;
         _metrics = metrics;
         _logger = logger;
@@ -103,6 +108,11 @@ public sealed partial class IngestQueue
         if (count > _capacity)
         {
             return EnqueueResult.TooLarge;
+        }
+
+        if (_quota is { Reached: true })
+        {
+            return EnqueueResult.OverLimit;
         }
 
         if (Interlocked.Add(ref _depth, count) > _capacity)

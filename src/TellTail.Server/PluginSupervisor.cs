@@ -935,6 +935,11 @@ public sealed class PluginInputSink(
                     continue;
                 }
 
+                if (result == EnqueueResult.OverLimit)
+                {
+                    throw new PluginRpcException(PluginErrorCodes.Failed, $"Not stored: {StorageQuota.Message}");
+                }
+
                 throw result == EnqueueResult.TooLarge
                     ? new PluginRpcException(PluginErrorCodes.Failed, $"Too many events in one message; send at most {queue.Capacity}.", retry: false)
                     : new PluginRpcException(PluginErrorCodes.Failed, "Not stored: the server is shutting down.");

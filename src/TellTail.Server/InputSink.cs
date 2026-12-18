@@ -81,7 +81,8 @@ public sealed class InputSink(
                     break;
                 }
 
-                if (result != EnqueueResult.Full)
+                // Over the storage limit, an input waits too: what it reads stays where it is.
+                if (result is not (EnqueueResult.Full or EnqueueResult.OverLimit))
                 {
                     throw new OperationCanceledException("The server is shutting down.");
                 }

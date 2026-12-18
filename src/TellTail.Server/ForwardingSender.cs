@@ -1,6 +1,7 @@
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Net;
 using TellTail.Data.Forwarding;
 
 namespace TellTail.Server;
@@ -32,7 +33,19 @@ public sealed class ForwardingSender(
 
     private readonly ShippingSender _sender = new(handler, options.Value.RequestTimeout, time, "TellTail-Forwarding/1.0");
 
-    public static SocketsHttpHandler CreateHandler() => ShippingSender.CreateHandler();
+    /// <param name="policy">Which addresses outputs may reach (a tenant's), through no proxy; null: any, as the operator's own.</param>
+    public static SocketsHttpHandler CreateHandler(OutboundAddressPolicy? policy = null)
+    {
+        var handler = ShippingSender.CreateHandler();
+        if (policy is not null)
+        {
+            // A proxy would be the one to connect, past the check.
+            handler.UseProxy = false;
+            handler.ConnectCallback = (context, cancellationToken) => OutboundConnection.ConnectAsync(policy, context, cancellationToken);
+        }
+
+        return handler;
+    }
 
     public Task<SendResult> SendAsync(OutputSettings output, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken) =>
         output.Kind == ForwardingKind.Plugin

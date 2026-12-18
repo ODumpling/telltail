@@ -1,0 +1,128 @@
+using System.Net;
+using System.Text.RegularExpressions;
+using TellTail.Core.Storage;
+using TellTail.Data.Tenants;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// <c>Tenants:*</c> (read at startup): several isolated tenants in one server, each at a host name of its own
+/// (<see cref="TenantHosting"/>). What a tenant is configured with is <see cref="TenantConfiguration"/>'s.
+/// </summary>
+public sealed partial class TenantOptions
+{
+    public const string SectionName = "Tenants";
+
+    /// <summary>Hosts tenants. Off (default): the server is as without the feature.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>
+    /// The domain tenants are under: tenant <c>acme</c> is served at <c>acme.&lt;BaseDomain&gt;</c>, the super-admins' console at
+    /// <c>admin.&lt;BaseDomain&gt;</c>, the default tenant (this server's own) at the domain itself. Required while enabled.
+    /// </summary>
+    public string? BaseDomain { get; set; }
+
+    /// <summary>
+    /// More host names of the default tenant. The base domain, IP addresses and <c>localhost</c> always are; any other name
+    /// is answered with 404 rather than by the default tenant.
+    /// </summary>
+    public string[]? DefaultHosts { get; set; }
+
+    /// <summary>How often a node reads the registry, for changes made on another one.</summary>
+    public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Most tenants there can be. Unset: as many as <see cref="MemoryBytes"/> each fit in the memory left beside the default
+    /// tenant; no limit when tenants' events are in ClickHouse.
+    /// </summary>
+    public int? MaxTenants { get; set; }
+
+    /// <summary>
+    /// Most memory a tenant's embedded store takes (its <c>Storage:MemoryBytes</c>), at least
+    /// <see cref="StorageOptions.MinMemoryBytes"/>.
+    /// </summary>
+    public long MemoryBytes { get; set; } = 1024L * 1024 * 1024;
+
+    internal static TenantOptions From(IConfiguration configuration) =>
+        configuration.GetSection(SectionName).Get<TenantOptions>() ?? new();
+
+    /// <summary>The share of the machine's memory DuckDB takes when it isn't told (its own default), split between the stores.</summary>
+    private const double StoresShare = 0.8;
+
+    /// <summary>The memory the process may use: the machine's, or its container's limit.</summary>
+    internal static long MachineBytes => GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+
+    /// <summary>The default tenant's embedded store's limit, when <c>Storage:MemoryBytes</c> is unset: half of what one store alone takes.</summary>
+    internal static long DefaultTenantMemory(long machineBytes) =>
+        Math.Max(StorageOptions.MinMemoryBytes, (long)(machineBytes * StoresShare / 2));
+
+    /// <summary>How many embedded tenants fit in <paramref name="machineBytes"/> beside the default tenant; at least one.</summary>
+    internal int Fitting(long machineBytes) => (int)Math.Clamp((long)(machineBytes * StoresShare / 2) / MemoryBytes, 1, int.MaxValue);
+
+    /// <summary>The most tenants there can be; null without a limit.</summary>
+    internal int? Limit(bool embedded) => MaxTenants ?? (embedded ? Fitting(MachineBytes) : null);
+
+    /// <summary>A tenant store's threads: a quarter of the cores, 1 to 4.</summary>
+    internal static int TenantThreads(int cores) => Math.Clamp(cores / 4, 1, 4);
+
+    /// <summary>Whether <paramref name="host"/> is one of <see cref="DefaultHosts"/>, so no tenant's.</summary>
+    internal bool IsDefaultHost(string host) => DefaultHosts?.Any(h => NormalizeHost(h) == NormalizeHost(host)) == true;
+
+    /// <summary>What is wrong with the settings, if anything.</summary>
+    internal IEnumerable<string> Problems()
+    {
+        if (NormalizeHost(BaseDomain) is not { } domain || !DomainPattern().IsMatch(domain) || IPAddress.TryParse(domain, out _))
+        {
+            yield return "Tenants:BaseDomain must be set to a domain name such as logs.example.com: tenants are served at names under it.";
+            yield break;
+        }
+
+        // Windows' and Postgres' limits on names aren't met by any domain that passes: only the host name's own matters.
+        if (domain.Length + 1 + Tenant.MaxSlugLength > 253)
+        {
+            yield return "Tenants:BaseDomain is too long for tenants' names to fit in front of it.";
+        }
+
+        foreach (var host in DefaultHosts ?? [])
+        {
+            if (NormalizeHost(host) is not { } name || !DomainPattern().IsMatch(name))
+            {
+                yield return $"Tenants:DefaultHosts: '{host}' isn't a host name (no scheme, port or wildcard).";
+            }
+            else if (name == $"{Tenant.ConsoleSlug}.{domain}")
+            {
+                yield return $"Tenants:DefaultHosts: {name} is the super-admins' console.";
+            }
+        }
+
+        if (RefreshInterval < TimeSpan.FromSeconds(1) || RefreshInterval > TimeSpan.FromSeconds(30))
+        {
+            yield return "Tenants:RefreshInterval must be 1 to 30 seconds.";
+        }
+
+        if (MaxTenants is <= 0)
+        {
+            yield return "Tenants:MaxTenants must be positive.";
+        }
+
+        if (MemoryBytes < StorageOptions.MinMemoryBytes)
+        {
+            yield return $"Tenants:MemoryBytes must be at least {StorageOptions.MinMemoryBytes} (640 MiB): sealing a tenant's events needs about that much.";
+        }
+    }
+
+    /// <summary>A host name as compared: lower case, without the one trailing dot a name may have; null when empty.</summary>
+    internal static string? NormalizeHost(string? host)
+    {
+        host = host?.Trim().ToLowerInvariant();
+        if (host is { Length: > 1 } && host[^1] == '.')
+        {
+            host = host[..^1];
+        }
+
+        return string.IsNullOrEmpty(host) ? null : host;
+    }
+
+    [GeneratedRegex(@"\A([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\z", RegexOptions.CultureInvariant)]
+    private static partial Regex DomainPattern();
+}

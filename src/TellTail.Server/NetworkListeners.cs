@@ -908,6 +908,10 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
                 case EnqueueResult.Full:
                     await Task.Delay(retryAfter, Time, _abort.Token);
                     break;
+                case EnqueueResult.OverLimit:
+                    // Waiting would fill the listener's buffers for as long as the limit is reached.
+                    Metrics.Dropped("storage_limit", events.Count);
+                    return;
                 default:
                     Metrics.Dropped("shutdown", events.Count);
                     return;

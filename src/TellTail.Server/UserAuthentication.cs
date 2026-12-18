@@ -122,7 +122,9 @@ public static class UserAuthentication
         // metadata database, see Cluster.AddCluster).
         // Encrypted at rest when possible (KeyProtection).
         var cluster = ClusterOptions.From(builder.Configuration).Enabled;
-        builder.Services.AddDataProtection().SetApplicationName("TellTail").ProtectKeys(builder, cluster);
+        // A tenant's has a key ring of its own, and its own name in what the keys protect.
+        var application = builder.Tenant() is { } tenant ? $"TellTail/{tenant.Id:N}" : "TellTail";
+        builder.Services.AddDataProtection().SetApplicationName(application).ProtectKeys(builder, cluster);
         if (!cluster)
         {
             builder.Services.AddOptions<KeyManagementOptions>().Configure<IServiceProvider>((keys, sp) =>
