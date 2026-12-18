@@ -66,7 +66,7 @@ public static partial class PanelData
         {
             JsonValueKind.Null or JsonValueKind.Undefined => "(none)",
             JsonValueKind.String => json.GetString() ?? "",
-            JsonValueKind.Number => IsInteger(json) ? json.GetRawText() : Number(json.GetDouble()),
+            JsonValueKind.Number => IsInteger(json) ? Integer(json) : Number(json.GetDouble()),
 
             // Written again: what is stored has its non-ASCII characters escaped.
             _ => WriteJson(new StringBuilder(), json).ToString(),
@@ -83,10 +83,10 @@ public static partial class PanelData
             case JsonValueKind.Object:
                 text.Append('{');
                 var first = true;
-                foreach (var property in json.EnumerateObject())
+                foreach (var (name, value) in Properties(json))
                 {
-                    WriteString(first ? text : text.Append(','), property.Name).Append(':');
-                    WriteJson(text, property.Value);
+                    WriteString(first ? text : text.Append(','), name).Append(':');
+                    WriteJson(text, value);
                     first = false;
                 }
 
@@ -103,6 +103,8 @@ public static partial class PanelData
                 return WriteString(text, json.GetString() ?? "");
             case JsonValueKind.Number when !IsInteger(json):
                 return double.IsFinite(json.GetDouble()) ? text.Append(Number(json.GetDouble())) : text.Append("null");
+            case JsonValueKind.Number:
+                return text.Append(Integer(json));
             default:
                 return text.Append(json.GetRawText());
         }
@@ -129,6 +131,17 @@ public static partial class PanelData
             return text.Append('"');
         }
     }
+
+    // In the order of a JavaScript object: names that are array indexes first, ascending, the others as written.
+    private static IEnumerable<(string Name, JsonElement Value)> Properties(JsonElement json) =>
+        json.EnumerateObject().Select(p => (p.Name, p.Value)).OrderBy(p => Index(p.Name) ?? uint.MaxValue);
+
+    private static uint? Index(string name) =>
+        uint.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out var index) && index < uint.MaxValue
+            && index.ToString(CultureInfo.InvariantCulture) == name ? index : null;
+
+    // With all its digits; JavaScript writes -0 as 0.
+    private static string Integer(JsonElement number) => number.GetRawText() is var text && text == "-0" ? "0" : text;
 
     private static bool IsInteger(JsonElement number) => !number.GetRawText().AsSpan().ContainsAny('.', 'e', 'E');
 

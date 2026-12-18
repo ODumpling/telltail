@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -310,6 +311,8 @@ public sealed partial class ReportRenderingTests
     [InlineData("null", "(none)")]
     [InlineData("{\"a\":\"Z\\u00FCrich\"}", "{\"a\":\"Zürich\"}")]
     [InlineData("{ \"\\uD83D\\uDE00\": [1.50, 12345678901234567890, \"a\\u00A0b\", null], \"b\": {} }", "{\"😀\":[1.5,12345678901234567890,\"a\u00A0b\",null],\"b\":{}}")]
+    [InlineData("{\"9\":-0,\"b\":1,\"1\":2,\"01\":3,\"a\":-0.0}", "{\"1\":2,\"9\":0,\"b\":1,\"01\":3,\"a\":0}")]
+    [InlineData("-0", "0")]
     [InlineData("[\"q\\\"\\\\\\n\\u0001\", true]", "[\"q\\\"\\\\\\n\\u0001\",true]")]
     public void An_attributes_value_is_labelled_as_in_the_web_app(string json, string expected)
     {
@@ -402,6 +405,37 @@ public sealed partial class ReportRenderingTests
     [InlineData(new float[] { 2400 }, new float[] { 40 }, 30, new float[] { 30 })]
     public void A_tables_columns_fit_its_panel_with_numbers_whole(float[] natural, float[] least, float available, float[] expected) =>
         Assert.Equal(expected, DashboardRenderer.ColumnWidths(natural, least, available));
+
+    // Two panels alike but for the last digit of a number: drawn alike, that digit was cut.
+    [Theory]
+    [InlineData(PanelVisualization.Pie, 1, false)]
+    [InlineData(PanelVisualization.Pie, 1, true)]
+    [InlineData(PanelVisualization.Pie, 2, false)]
+    [InlineData(PanelVisualization.Heatmap, 1, false)]
+    [InlineData(PanelVisualization.Heatmap, 2, false)]
+    [InlineData(PanelVisualization.Table, 2, false)]
+    public void Numbers_are_whole_in_the_narrowest_panels(PanelVisualization visualization, int width, bool label)
+    {
+        byte[] Draw(string last)
+        {
+            var count = new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate);
+            var number = double.Parse("123456" + (label ? "7" : last), CultureInfo.InvariantCulture);
+            var result = visualization switch
+            {
+                PanelVisualization.Heatmap => new AggregateResult([new ResultColumn("time(1h)", ColumnType.Time, ColumnKind.Group), new ResultColumn("Size", ColumnType.Number, ColumnKind.Group), count], [[From, 100.0, number]], false),
+                PanelVisualization.Table => new AggregateResult(
+                    [new ResultColumn("@Service", ColumnType.String, ColumnKind.Group), new ResultColumn("last(RequestId)", ColumnType.Json, ColumnKind.Aggregate)],
+                    [["a-service-with-quite-a-long-name", Json("176601600012345" + last)]],
+                    false),
+                _ => new AggregateResult([new ResultColumn("Kind", ColumnType.String, ColumnKind.Group), count], [["v" + (label ? last : ""), number]], false),
+            };
+            var panel = new DashboardPanel { Title = "", Query = "", Visualization = visualization, Width = width, Height = 1 };
+            return DashboardRenderer.RenderPng(new ReportDocument("", [], "", TimeZoneInfo.Utc, [new(panel, new PanelResult(result, From, To, false, false), null)]));
+        }
+
+        Assert.Equal(Draw("7"), Draw("7"));
+        Assert.NotEqual(Draw("7"), Draw("8"));
+    }
 
     [Fact]
     public void What_is_not_shown_is_said_briefly_in_a_narrow_panel()

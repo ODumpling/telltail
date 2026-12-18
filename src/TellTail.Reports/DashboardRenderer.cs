@@ -329,6 +329,18 @@ public static class DashboardRenderer
         return font.MeasureText(text);
     }
 
+    // Smaller where there isn't room for it, so it is whole: a number cut short reads as another one. Under 5 units it
+    // can't be read, and isn't drawn.
+    private static void WholeText(
+        SKCanvas canvas, string text, float x, float y, float size, SKColor color, float maxWidth, bool bold = false, SKTextAlign align = SKTextAlign.Left)
+    {
+        size = Math.Min(size, size * maxWidth / MeasureText(text, size, bold));
+        if (size >= 5)
+        {
+            Text(canvas, text, x, y, size, color, bold, align);
+        }
+    }
+
     private static float MeasureText(string text, float size, bool bold = false)
     {
         text = OneLine(text);
@@ -661,13 +673,20 @@ public static class DashboardRenderer
 
     /// <summary>
     /// Draws labels under a plot for some of its <paramref name="times"/>, evenly spread, each at
-    /// <paramref name="x"/> of its index: the first starts there and the last ends there, so neither leaves the plot.
+    /// <paramref name="x"/> of its index: the first starts there and the last ends there, so neither leaves the plot. Only the first where there
+    /// isn't room for two.
     /// </summary>
     private static void DrawTimeLabels(SKCanvas canvas, DateTimeOffset[] times, float width, Func<int, float> x, float y, TimeZoneInfo zone)
     {
         var last = times.Length - 1;
         var span = times[last] - times[0];
         var ticks = Math.Clamp((int)(width / 110), 1, 8);
+        if (ticks == 1 && MeasureText(TimeLabel(times[0], span, zone), 10) + MeasureText(TimeLabel(times[last], span, zone), 10) + 6 > width)
+        {
+            Text(canvas, TimeLabel(times[0], span, zone), x(0), y, 10, Muted, maxWidth: width);
+            return;
+        }
+
         foreach (var index in Enumerable.Range(0, ticks + 1).Select(i => (int)Math.Round((double)i / ticks * last)).Distinct())
         {
             var align = last == 0 ? SKTextAlign.Center : index == 0 ? SKTextAlign.Left : index == last ? SKTextAlign.Right : SKTextAlign.Center;
@@ -837,8 +856,17 @@ public static class DashboardRenderer
         var positive = data.Items.Where(c => c.Value > 0).ToList();
         var total = positive.Sum(c => c.Value);
         var diameter = Math.Min(body.Height - 4, body.Width * 0.45f);
+
+        // Beside its legend, or above it in the narrowest panels.
+        const float MinLegendWidth = 90;
+        var stacked = body.Width - diameter - 18 < MinLegendWidth;
+        if (stacked)
+        {
+            diameter = Math.Min(body.Width - 4, body.Height * 0.4f);
+        }
+
         var radius = diameter / 2;
-        var center = new SKPoint(body.Left + radius + 2, body.MidY);
+        var center = stacked ? new SKPoint(body.MidX, body.Top + radius + 2) : new SKPoint(body.Left + radius + 2, body.MidY);
         var oval = new SKRect(center.X - radius, center.Y - radius, center.X + radius, center.Y + radius);
         var start = -90f;
         var donut = options?.Donut == true;
@@ -867,14 +895,14 @@ public static class DashboardRenderer
             using var hole = Fill(Background);
             canvas.DrawCircle(center, radius * 0.6f, hole);
 
-            // The total, small enough to be whole: a number cut short reads as another one.
-            var sum = PanelData.FormatNumber(total);
             var size = Math.Clamp(diameter * 0.11f, 9, 28);
-            size = Math.Min(size, size * radius * 1.05f / MeasureText(sum, size, bold: true));
-            if (size >= 5)
-            {
-                Text(canvas, sum, center.X, center.Y + (size * 0.36f), size, Foreground, bold: true, align: SKTextAlign.Center);
-            }
+            WholeText(canvas, PanelData.FormatNumber(total), center.X, center.Y + (size * 0.36f), size, Foreground, radius * 1.05f, bold: true, align: SKTextAlign.Center);
+        }
+
+        if (stacked)
+        {
+            DrawPieLegendBelow(canvas, new SKRect(body.Left, oval.Bottom + 4, body.Right, body.Bottom), data, total, options);
+            return;
         }
 
         // The entries that fit, and a line for how many don't.
@@ -891,17 +919,17 @@ public static class DashboardRenderer
                 canvas.DrawRoundRect(SKRect.Create(x, y - 9, 9, 9), 2, 2, swatch);
             }
 
-            var share = item.Value > 0 && total > 0 ? " · " + (item.Value / total).ToString("0.#%", CultureInfo.InvariantCulture) : "";
-            var value = PanelData.FormatNumber(item.Value) + share;
+            var value = PanelData.FormatNumber(item.Value) + Share(item, total);
 
-            // The label whole, without the share where that takes it; then some of the label, the value cut.
+            // The label whole, without the share where that takes it; then some of the label, the value smaller.
             var room = body.Right - x - 14 - 8 - 20;
             if (MeasureText(value, 11) > Math.Min(room, body.Right - x - 14 - 8 - MeasureText(item.Label, 11)))
             {
                 value = PanelData.FormatNumber(item.Value);
             }
 
-            var valueWidth = Text(canvas, value, body.Right, y, 11, Muted, align: SKTextAlign.Right, maxWidth: room);
+            var valueWidth = Math.Min(room, MeasureText(value, 11));
+            WholeText(canvas, value, body.Right, y, 11, Muted, room, align: SKTextAlign.Right);
             Text(canvas, item.Label, x + 14, y, 11, Foreground, maxWidth: body.Right - x - 14 - valueWidth - 8);
             y += rowHeight;
         }
@@ -912,6 +940,37 @@ public static class DashboardRenderer
             Text(canvas, MeasureText(more, 10) <= width ? more : NotShown(data, listed, brief: true)!, x, y, 10, Muted, maxWidth: width);
         }
     }
+
+    // Each entry on two lines: its label, then its value (whole).
+    private static void DrawPieLegendBelow(SKCanvas canvas, SKRect area, CategoryData data, double total, PanelOptions? options)
+    {
+        const float EntryHeight = 26, Indent = 12;
+        var listed = Fitting(data, area.Height, EntryHeight);
+        var width = area.Width - Indent;
+        var y = area.Top + 10;
+        for (var i = 0; i < listed; i++)
+        {
+            var item = data.Items[i];
+            using (var swatch = Fill(item.Other ? Muted : SeriesColor(options, i)))
+            {
+                canvas.DrawRoundRect(SKRect.Create(area.Left, y - 8, 8, 8), 2, 2, swatch);
+            }
+
+            Text(canvas, item.Label, area.Left + Indent, y, 10, Foreground, maxWidth: width);
+            var value = PanelData.FormatNumber(item.Value);
+            var shared = value + Share(item, total);
+            WholeText(canvas, MeasureText(shared, 10) <= width ? shared : value, area.Left + Indent, y + 12, 10, Muted, width);
+            y += EntryHeight;
+        }
+
+        if (NotShown(data, listed) is { } more)
+        {
+            Text(canvas, MeasureText(more, 10) <= area.Width ? more : NotShown(data, listed, brief: true)!, area.Left, y, 10, Muted, maxWidth: area.Width);
+        }
+    }
+
+    private static string Share(Category item, double total) =>
+        item.Value > 0 && total > 0 ? " · " + (item.Value / total).ToString("0.#%", CultureInfo.InvariantCulture) : "";
 
     /// <summary>How many of the categories fit at <paramref name="rowHeight"/> each, with a row left for <see cref="NotShown"/> if it has something to say.</summary>
     internal static int Fitting(CategoryData data, float height, float rowHeight)
@@ -1034,11 +1093,20 @@ public static class DashboardRenderer
 
         DrawTimeLabels(canvas, data.Times, plot.Width, i => plot.Left + ((i + 0.5f) * cellWidth), plot.Bottom + 13, zone);
 
-        // The scale: what the shades stand for.
-        var ramp = Math.Min(64, plot.Width / 3);
-        var y = body.Bottom - 3;
+        // The scale: what the shades stand for. Its ends come first, then the shades between them, then what is counted; from
+        // the panel's edge where they don't fit under the cells.
+        const float MinRamp = 12;
         var most = PanelData.FormatNumber(data.Max);
-        var x = plot.Left + Text(canvas, data.Aggregate, plot.Left, y, 10, Muted, maxWidth: Math.Max(20, plot.Width - ramp - MeasureText(most, 10) - 30)) + 8;
+        var ends = MeasureText("0", 10) + 4 + 4 + MeasureText(most, 10);
+        var x = ends + MinRamp > plot.Width ? body.Left : plot.Left;
+        var ramp = Math.Clamp(body.Right - x - ends, MinRamp, Math.Max(MinRamp, Math.Min(64, plot.Width / 3)));
+        var y = body.Bottom - 3;
+        var room = body.Right - x - ends - ramp - 8;
+        if (room >= 20)
+        {
+            x += Text(canvas, data.Aggregate, x, y, 10, Muted, maxWidth: room) + 8;
+        }
+
         x += Text(canvas, "0", x, y, 10, Muted) + 4;
         using (var shader = SKShader.CreateLinearGradient(new SKPoint(x, 0), new SKPoint(x + ramp, 0), [color.WithAlpha(0), color], SKShaderTileMode.Clamp))
         using (var paint = Fill(color))
@@ -1047,13 +1115,8 @@ public static class DashboardRenderer
             canvas.DrawRoundRect(SKRect.Create(x, y - 8, ramp, 8), 2, 2, paint);
         }
 
-        // Small enough to be whole.
         x += ramp + 4;
-        var size = Math.Min(10, 10 * (body.Right - x) / MeasureText(most, 10));
-        if (size >= 5)
-        {
-            Text(canvas, most, x, y, size, Muted);
-        }
+        WholeText(canvas, most, x, y, 10, Muted, body.Right - x);
     }
 
     private static string CellText(object? value, TimeZoneInfo zone) => value switch
@@ -1130,10 +1193,13 @@ public static class DashboardRenderer
         var shownRows = Shown();
         var texts = result.Rows.Take(shownRows).Select(r => r.Select(v => CellText(v, zone)).ToArray()).ToList();
 
-        // As wide as their content (header and rows shown), or what there is room for.
-        var cells = columns.Select((_, i) => (texts.Count == 0 ? 0 : texts.Max(t => MeasureText(t[i], 11))) + 16).ToArray();
-        var natural = columns.Select((c, i) => Math.Max(MeasureText(c.Name, 11, bold: true) + 16, cells[i])).ToArray();
-        var least = columns.Select((c, i) => c.Type is ColumnType.Number or ColumnType.Time ? Math.Max(cells[i], Math.Min(natural[i], 40)) : Math.Min(natural[i], 40)).ToArray();
+        // As wide as their content (header and rows shown), or what there is room for, numbers and times (an attribute's
+        // numbers too, in a column of any values) whole, at the 8 units between columns.
+        var cells = texts.Select(t => t.Select(v => MeasureText(v, 11) + 16).ToArray()).ToList();
+        var natural = columns.Select((c, i) => Math.Max(MeasureText(c.Name, 11, bold: true) + 16, cells.Select(r => r[i]).DefaultIfEmpty().Max())).ToArray();
+        var least = columns.Select((_, i) => Math.Max(
+            Math.Min(natural[i], 40),
+            cells.Where((_, r) => result.Rows[r][i] is double or DateTimeOffset or JsonElement { ValueKind: JsonValueKind.Number }).Select(r => r[i] - 8).DefaultIfEmpty().Max())).ToArray();
         var widths = ColumnWidths(natural, least, body.Width);
         if (widths.Length < columns.Count)
         {

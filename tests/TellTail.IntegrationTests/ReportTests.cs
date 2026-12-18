@@ -704,6 +704,41 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Contains(disabled ? "eddie, who is disabled" : "eddie, who is no longer an Editor", after.LastError, StringComparison.Ordinal);
     }
 
+    // Saved as the check just before sending reads the owner, or their role: that check is one read, so it sees it.
+    [Theory]
+    [InlineData("report", "AspNetUsers")]
+    [InlineData("owner", "AspNetUserRoles")]
+    public async Task A_change_saved_during_the_last_check_before_sending_stops_it(string disabled, string read)
+    {
+        await IngestAsync();
+        var editor = _server.CreateAuthenticatedClient(Role.Editor, "eddie");
+        var report = await CreateAsync(QueryReport("@Service = 'api'"), editor);
+        var eddie = (await _admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "eddie");
+        _searches.Next = () =>
+        {
+            _claims.NextReadOf = (read, DisableAsync);
+            return Task.CompletedTask;
+        };
+        await _server.Services.GetRequiredService<ReportScheduler>().RunDueAsync(report.NextRunAt!.Value.AddSeconds(5), Ct);
+
+        Assert.Null(_claims.NextReadOf);
+        Assert.Empty(_mailer.Messages);
+        Assert.Equal(disabled == "owner" ? "failed" : null, (await GetAsync(report.Id)).LastStatus);
+
+        async Task DisableAsync()
+        {
+            if (disabled == "owner")
+            {
+                (await _admin.PatchAsJsonAsync($"/api/users/{eddie.Id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+            }
+            else
+            {
+                var response = await editor.PutAsJsonAsync($"/api/reports/{report.Id}", QueryReport("@Service = 'api'", enabled: false), Ct);
+                Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+            }
+        }
+    }
+
     [Fact]
     public async Task An_outcome_saved_late_does_not_replace_a_later_runs()
     {
@@ -1281,13 +1316,15 @@ public sealed class ReportTests : IAsyncDisposable
 
     /// <summary>
     /// What to do just before the scheduler claims a slot (<see cref="Next"/>), a report's channels are read
-    /// (<see cref="NextRead"/>), or an edit of a report is saved (<see cref="NextSave"/>).
+    /// (<see cref="NextRead"/>), a table is read (<see cref="NextReadOf"/>), or an edit of a report is saved (<see cref="NextSave"/>).
     /// </summary>
     private sealed class ClaimHook : DbCommandInterceptor, ISaveChangesInterceptor
     {
         public Func<Task>? Next { get; set; }
 
         public Func<Task>? NextRead { get; set; }
+
+        public (string Table, Func<Task> Run)? NextReadOf { get; set; }
 
         public Func<Task>? NextSave { get; set; }
 
@@ -1298,6 +1335,12 @@ public sealed class ReportTests : IAsyncDisposable
             {
                 NextRead = null;
                 await next();
+            }
+
+            if (NextReadOf is var (table, run) && command.CommandText.Contains($"\"{table}\"", StringComparison.Ordinal))
+            {
+                NextReadOf = null;
+                await run();
             }
 
             return result;

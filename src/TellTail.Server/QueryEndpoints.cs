@@ -41,12 +41,12 @@ public static class QueryEndpoints
     private static Task<IResult> Run(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
         TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, CancellationToken cancellationToken) =>
-        RunAsync(request, events, metrics, signals, limits, time, lookupTables, lookupCache, time.GetUtcNow(), cancellationToken);
+        RunAsync(request, events, metrics, signals, limits, time, lookupTables, lookupCache, at: null, cancellationToken);
 
-    /// <summary><see cref="Run"/> as of <paramref name="at"/>: what the query's <c>now()</c> is (a scheduled report's slot).</summary>
+    /// <summary><see cref="Run"/> as of <paramref name="at"/>: what the query's <c>now()</c> is (a scheduled report's slot); null: the time it runs.</summary>
     internal static async Task<IResult> RunAsync(
         QueryRequest request, IEventQuery events, IMetricQuery metrics, SignalService signals, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, DateTimeOffset at, CancellationToken cancellationToken)
+        TimeProvider time, LookupTableService lookupTables, LookupTableCache lookupCache, DateTimeOffset? at, CancellationToken cancellationToken)
     {
         QueryVariables? variables = null;
         if (request.Variables is { } given)
@@ -110,7 +110,7 @@ public static class QueryEndpoints
         // an end (unless openEnd): events stamped later aren't counted, so a row opened over the result's range lists what
         // it counted. The range is checked as it runs, so the drilldown's range, opened again, passes the same check; a
         // range left open (openEnd) is checked as the event list checks it, against the clock (not now rounded up).
-        var now = Drilldown.Instant(at);
+        var now = Drilldown.Instant(at ?? time.GetUtcNow());
         var to = End(request, now);
         if (limits.Value.CheckRange(request.From, to, time) is { } tooWide)
         {
@@ -260,7 +260,7 @@ public static class QueryEndpoints
 
     // A metric query: no signals (they filter events). Its function is checked against the metric's type once that is known.
     private static async Task<IResult> RunMetricAsync(
-        QueryRequest request, QueryVariables? variables, IMetricQuery metrics, QueryLimitOptions limits, TimeProvider time, DateTimeOffset at,
+        QueryRequest request, QueryVariables? variables, IMetricQuery metrics, QueryLimitOptions limits, TimeProvider time, DateTimeOffset? at,
         CancellationToken cancellationToken)
     {
         try
@@ -279,7 +279,7 @@ public static class QueryEndpoints
             }
 
             // As an event query's: one now(), which also ends a range without an end, checked as it runs (open: as listed).
-            var now = Drilldown.Instant(at);
+            var now = Drilldown.Instant(at ?? time.GetUtcNow());
             var to = End(request, now);
             if (limits.CheckRange(request.From, to, time) is { } tooWide)
             {

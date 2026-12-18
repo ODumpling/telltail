@@ -208,26 +208,30 @@ public sealed partial class ReportRunner(
         {
             while (true)
             {
-                if (await LoadAsync(id, claim, readIn, making.Token) is not { } report)
+                if (await LoadAsync(id, claim, readIn, making.Token) is not { Report: var report })
                 {
                     return null;
                 }
 
                 var (reader, readerError) = await ReaderAsync(report, making.Token);
                 var build = reader is null ? new ReportBuild(null, readerError, [], at, at, at) : await BuildAsync(report, reader, at, making.Token);
-                if (await LoadAsync(id, claim, readIn, making.Token) is not { } current)
+
+                // The last read before it is sent, of everything that can stop it: making it takes a while, and it may have
+                // been changed, or its owner disabled or demoted, meanwhile.
+                if (await LoadAsync(id, claim, readIn, making.Token) is not var (current, ownerMay))
                 {
                     return null;
                 }
 
                 if (current.Version == report.Version)
                 {
-                    // Again: making it takes a while, and its owner may have been disabled or demoted meanwhile.
-                    if (reader is not null && (await ReaderAsync(current, making.Token)).Error is { } error)
+                    if (reader is not null && !ownerMay)
                     {
-                        build = new ReportBuild(null, error, [], at, at, at);
+                        var (_, error) = await ReaderAsync(current, making.Token);
+                        build = new ReportBuild(null, error ?? "Its owner lost access while it was being made.", [], at, at, at);
                     }
 
+                    making.Token.ThrowIfCancellationRequested();
                     return await DeliverAsync(current, build, timeout.Token);
                 }
             }
@@ -249,9 +253,10 @@ public sealed partial class ReportRunner(
 
     /// <summary>
     /// The report as it is saved now; null if it was deleted, the metadata was restored since <paramref name="readIn"/>, or
-    /// <paramref name="claim"/> no longer holds (it was disabled or rescheduled).
+    /// <paramref name="claim"/> no longer holds (it was disabled or rescheduled). <c>OwnerMay</c>: whether its owner (if it
+    /// has one) is there, enabled and an Editor, as <see cref="ReaderAsync"/> asks.
     /// </summary>
-    private async Task<Report?> LoadAsync(int id, ReportClaim? claim, long readIn, CancellationToken cancellationToken)
+    private async Task<(Report Report, bool OwnerMay)?> LoadAsync(int id, ReportClaim? claim, long readIn, CancellationToken cancellationToken)
     {
         using var hold = await restores.TryEnterAsync(readIn, cancellationToken);
         if (hold is null)
@@ -260,14 +265,25 @@ public sealed partial class ReportRunner(
         }
 
         await using var scope = scopes.CreateAsyncScope();
-        var reports = scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Reports.AsNoTracking().Where(r => r.Id == id);
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var reports = db.Reports.AsNoTracking().Where(r => r.Id == id);
         if (claim is var (slot, since))
         {
             reports = reports.Where(r => r.Enabled && r.LastSlot == slot && r.RunningSince == since);
         }
 
-        // One query, not split ones: an edit saved between those would mix its recipients with the version before it.
-        return await reports.Include(r => r.Dashboard).Include(r => r.Channels).Include(r => r.Signals).AsSingleQuery().SingleOrDefaultAsync(cancellationToken);
+        // One query, not split ones: an edit saved between those would mix its recipients with the version before it, and one
+        // between the report and its owner would go unseen.
+        var editors = Role.AtLeast(Role.Editor).Select(Role.Id).ToArray();
+        var found = await reports.Include(r => r.Dashboard).Include(r => r.Channels).Include(r => r.Signals).AsSingleQuery()
+            .Select(r => new
+            {
+                Report = r,
+                OwnerMay = r.OwnerId == null
+                    || db.Users.Any(u => u.Id == r.OwnerId && !u.Disabled && db.UserRoles.Any(ur => ur.UserId == u.Id && editors.Contains(ur.RoleId))),
+            })
+            .SingleOrDefaultAsync(cancellationToken);
+        return found is null ? null : (found.Report, found.OwnerMay);
     }
 
     /// <summary>
