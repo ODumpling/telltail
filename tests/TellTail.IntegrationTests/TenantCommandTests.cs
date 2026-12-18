@@ -1,0 +1,173 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary><c>TellTail.Server tenants super-admin</c> and <c>tenants adopt</c>, on the server's data folder.</summary>
+public sealed class TenantCommandTests : IDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _root = Directory.CreateTempSubdirectory("telltail-tenants-").FullName;
+
+    private string Data => Path.Combine(_root, "data");
+
+    private string Other => Path.Combine(_root, "other");
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        Directory.Delete(_root, recursive: true);
+    }
+
+    private Task<(int ExitCode, string Output)> Run(string? password, params string[] args) => RunAsync(Data, Tenancy.Settings(), password, args);
+
+    internal static async Task<(int ExitCode, string Output)> RunAsync(string dataPath, Dictionary<string, string> settings, string? password, params string[] args)
+    {
+        settings["Storage:DataPath"] = dataPath;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings!).Build();
+        var output = new StringWriter();
+        var exitCode = await TenantCommand.RunAsync(args, configuration, Path.GetTempPath(), _ => password, output, output, Ct);
+        return (exitCode, output.ToString());
+    }
+
+    [Fact]
+    public async Task The_first_super_admin_is_added_on_the_server_and_a_forgotten_password_set_there()
+    {
+        Assert.Equal(0, (await Run("the first password", "tenants", "super-admin", "add", "ann")).ExitCode);
+        Assert.Equal(1, (await Run("the first password", "tenants", "super-admin", "add", "Ann")).ExitCode);
+        Assert.Equal(1, (await Run("short", "tenants", "super-admin", "add", "bob")).ExitCode);
+        Assert.Equal(1, (await Run(null, "tenants", "super-admin", "add", "bob")).ExitCode);
+        Assert.Equal(1, (await Run("the first password", "tenants", "super-admin", "set-password", "bob")).ExitCode);
+
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        await server.ConsoleAsync();
+        Assert.Equal(HttpStatusCode.OK, await SignIn("the first password"));
+
+        // With the server running, from a file.
+        var file = Path.Combine(_root, "password");
+        await File.WriteAllTextAsync(file, "a second password\r\n", Ct);
+        var (exitCode, output) = await Run(null, "tenants", "super-admin", "set-password", "ann", "--password-file", file);
+        Assert.Equal((0, false), (exitCode, output.Contains("second", StringComparison.Ordinal)));
+        Assert.Equal(HttpStatusCode.Unauthorized, await SignIn("the first password"));
+        Assert.Equal(HttpStatusCode.OK, await SignIn("a second password"));
+
+        var log = await server.Services.GetRequiredService<TenantRegistry>().AuditAsync(null, 100, Ct);
+        Assert.Equal(["super_admin.create", "super_admin.password_reset"], log.Where(e => e.ActorName == "server command").Select(e => e.Action).Order());
+
+        async Task<HttpStatusCode> SignIn(string password) =>
+            (await server.At(Tenancy.ConsoleHost).PostAsJsonAsync("/api/console/session", new { userName = "ann", password }, Ct)).StatusCode;
+    }
+
+    [Theory]
+    [InlineData("tenants")]
+    [InlineData("tenants super-admin")]
+    [InlineData("tenants super-admin add")]
+    [InlineData("tenants super-admin add --password-file x")]
+    [InlineData("tenants super-admin add ann --password hunter2")]
+    [InlineData("tenants super-admin add ann --password-file")]
+    [InlineData("tenants adopt")]
+    [InlineData("tenants adopt acme --data")]
+    [InlineData("tenants adopt acme --password-file x")]
+    public async Task Bad_arguments_are_refused_with_the_usage(string commandLine)
+    {
+        var (exitCode, output) = await Run("hunter2", commandLine.Split(' '));
+        Assert.Equal(2, exitCode);
+        Assert.Contains("Usage: telltail tenants super-admin add", output, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [Fact]
+    public async Task An_install_of_its_own_becomes_a_tenant_with_all_it_has()
+    {
+        string key;
+        await using (var install = TellTailFactory.WithDataPath(Other, requireApiKey: true))
+        {
+            var admin = install.CreateAuthenticatedClient();
+            key = await Tenancy.ApiKeyAsync(admin);
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(install.CreateClient(), key, "from before"));
+            Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/signals", new { title = "Mine", filter = "@Level = 'Error'" }, Ct)).StatusCode);
+
+            // Not while its server runs.
+            var (refused, why) = await Run(null, "tenants", "adopt", "acme", "--data", Other);
+            Assert.Equal(1, refused);
+            Assert.Contains("stop its server first", why, StringComparison.Ordinal);
+        }
+
+        // This server may run: it takes the tenant up.
+        await using var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings());
+        var root = await server.SuperAdminAsync();
+        var (exitCode, output) = await Run(null, "tenants", "adopt", "acme", "--data", Other, "--name", "Acme Inc.");
+        Assert.True(exitCode == 0, output);
+        Assert.False(Directory.Exists(Other));
+        await Tenancy.EventuallyAsync(async () => (await server.Tenant("acme").GetAsync("/api/version", Ct)).IsSuccessStatusCode, "the adopted tenant");
+
+        var acme = await server.SignInAsync("acme");
+        Assert.Equal(["from before"], await Tenancy.MessagesAsync(acme));
+        Assert.Equal("Mine", Assert.Single((await acme.GetFromJsonAsync<JsonElement>("/api/signals", Ct)).EnumerateArray()).GetProperty("title").GetString());
+        Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(server.Tenant("acme"), key, "since"));
+        Assert.Empty(await Tenancy.MessagesAsync(server.CreateAuthenticatedClient()));
+        Assert.Equal("Acme Inc.", (await root.GetFromJsonAsync<JsonElement>("/api/tenants/acme", Ct)).GetProperty("name").GetString());
+        Assert.Contains("tenant.adopt", await root.GetStringAsync("/api/console/audit", Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task What_cant_be_adopted_is_left_as_it_is()
+    {
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            Assert.Equal(HttpStatusCode.OK, await Tenancy.IngestAsync(install.CreateClient(), null, "stays"));
+        }
+
+        await using (var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings()))
+        {
+            await server.CreateTenantAsync(await server.SuperAdminAsync(), "globex");
+        }
+
+        var empty = Path.Combine(_root, "empty");
+        Directory.CreateDirectory(empty);
+        await Refused("There is no folder", "acme", "--data", Path.Combine(_root, "nowhere"));
+        await Refused("isn't a TellTail data folder", "acme", "--data", empty);
+        await Refused("this server's own", "acme", "--data", Data);
+        await Refused("this server's own", "acme", "--data", _root);
+        await Refused("this server's own", "acme", "--data", Assert.Single(Directory.GetDirectories(Path.Combine(Data, "tenants"))));
+        await Refused("Say where its data folder is", "acme");
+        await Refused("--metadata-database", "acme", "--data", Other, "--metadata-database", "telltail");
+        await Refused("--events-database", "acme", "--data", Other, "--events-database", "telltail");
+        await Refused("There is a tenant globex already", "globex", "--data", Other);
+        await Refused("can't be a tenant's name", "admin", "--data", Other);
+
+        Directory.CreateDirectory(Path.Combine(Other, "migration"));
+        await File.WriteAllTextAsync(Path.Combine(Other, "migration", "clickhouse.json"), "{}", Ct);
+        await Refused("moved to ClickHouse", "acme", "--data", Other);
+        Directory.Delete(Path.Combine(Other, "migration"), recursive: true);
+
+        Directory.CreateDirectory(Path.Combine(Other, "tenants"));
+        await Refused("tenants of its own", "acme", "--data", Other);
+        Directory.Delete(Path.Combine(Other, "tenants"));
+
+        // As it was, and no entry is left whose deletion would take it along.
+        await using (var install = TellTailFactory.WithDataPath(Other))
+        {
+            Assert.Equal(["stays"], await Tenancy.MessagesAsync(install.CreateAuthenticatedClient()));
+        }
+
+        await using (var server = TellTailFactory.WithDataPath(Data, Tenancy.Settings()))
+        {
+            var tenants = (await (await server.SuperAdminAsync()).GetFromJsonAsync<JsonElement>("/api/tenants", Ct)).GetProperty("tenants");
+            Assert.Equal("globex", Assert.Single(tenants.EnumerateArray()).GetProperty("slug").GetString());
+        }
+
+        async Task Refused(string why, string slug, params string[] args)
+        {
+            var (exitCode, output) = await Run(null, ["tenants", "adopt", slug, .. args]);
+            Assert.True(exitCode == 1 && output.Contains(why, StringComparison.Ordinal), $"{why}: {exitCode} {output}");
+        }
+    }
+}

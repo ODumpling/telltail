@@ -171,7 +171,8 @@ internal sealed class TenantFront : IStartupFilter
 
     private async Task InvokeAsync(HttpContext http, RequestDelegate next)
     {
-        var (to, slug) = Find(http.Request.Host.Host);
+        // As it was sent: Request.Host decodes international names, and throws for one it can't.
+        var (to, slug) = Find(new HostString(http.Request.Headers.Host.ToString()).Host);
         TenantApp? target;
         switch (to)
         {

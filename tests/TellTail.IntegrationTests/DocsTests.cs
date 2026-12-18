@@ -97,6 +97,10 @@ public sealed partial class DocsTests : IAsyncDisposable
     // /api/alerts/{id:int} → /api/alerts/{id}; /api/alerts/ (a group root) → /api/alerts
     private static string Normalize(string pattern) => "/" + RouteConstraint().Replace(pattern.Trim('/'), "}");
 
+    /// <summary>Every setting there is, as <c>Section:Key</c> (an item of a list as <c>&lt;n&gt;</c>).</summary>
+    internal static IReadOnlyList<string> SettingKeys() =>
+        [.. OptionsTypes().SelectMany(t => Settings(t.Section, t.Type, Activator.CreateInstance(t.Type))).Select(s => s.Key).Concat(Unbound.Keys).Distinct()];
+
     /// <summary>Every public class in a TellTail assembly with a <c>SectionName</c> constant is bound from configuration.</summary>
     private static IEnumerable<(string Section, Type Type)> OptionsTypes()
     {
