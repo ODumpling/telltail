@@ -257,6 +257,20 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.True(refusal is null || ClickHouseEventStore.RejectsOldAnalyzer(refusal), refusal?.Message);
     }
 
+    [Fact]
+    public async Task The_ClickHouse_store_takes_first_copies_and_spills_aggregations_as_its_server_does_best()
+    {
+        // Read from the server's settings at open (#321): LIMIT 1 BY streams over sorted input from 26.8
+        // (optimize_limit_by_in_order), and aggregations measure their own size from 26.9 (use_aggregation_memory_tracker,
+        // which 26.8 has, off).
+        var data = Backend.New();
+        Assert.SkipUnless(data.Traces is ClickHouseEventStore, "First copies and spilled aggregations are ClickHouse's.");
+        var clickHouse = (ClickHouseEventStore)data.Traces;
+        var version = await ClickHouseQueryLog.VersionAsync(data, Ct);
+
+        Assert.Equal((version >= new Version(26, 8), version < new Version(26, 9)), (clickHouse.LimitByInOrder, clickHouse.SpillAggregationsByKeys));
+    }
+
     /// <summary>
     /// What a heavy filter's candidates cost (every trace with a span in range, #210), reported: heavy filters that find
     /// one trace of <see cref="DenseTraces"/> in range, against the range without a filter and light filters as
@@ -594,20 +608,23 @@ public abstract partial class StorageConformanceTests<TBackend>
                 child with { IngestedAt = later, DurationNs = 5_000_000_000, Status = SpanStatuses.Error },
             });
 
-        var waterfall = await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct);
-        Assert.Equal([(root.Start, root.DurationNs, SpanStatuses.Unset), (child.Start, child.DurationNs, SpanStatuses.Unset)],
-            waterfall.Select(s => (s.Start, s.DurationNs, s.Status)));
+        await InBothFirstCopyShapesAsync(data, async () =>
+        {
+            var waterfall = await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct);
+            Assert.Equal([(root.Start, root.DurationNs, SpanStatuses.Unset), (child.Start, child.DurationNs, SpanStatuses.Unset)],
+                waterfall.Select(s => (s.Start, s.DurationNs, s.Status)));
 
-        var summary = Assert.Single((await ListTracesAsync(data, "")).Traces);
-        Assert.Equal(("GET /orders", "api", 2, 0, true), (summary.RootName, summary.RootService, summary.SpanCount, summary.ErrorCount, summary.HasRoot));
-        Assert.Equal((T0, 100_000_000L), (summary.Start, summary.DurationNs));
+            var summary = Assert.Single((await ListTracesAsync(data, "")).Traces);
+            Assert.Equal(("GET /orders", "api", 2, 0, true), (summary.RootName, summary.RootService, summary.SpanCount, summary.ErrorCount, summary.HasRoot));
+            Assert.Equal((T0, 100_000_000L), (summary.Start, summary.DurationNs));
 
-        // Filters and the time range see the first copies too.
-        Assert.Empty((await ListTracesAsync(data, "@Status = 'Error'")).Traces);
-        Assert.Empty((await ListTracesAsync(data, "@Duration > 1000")).Traces);
-        Assert.Empty((await ListTracesAsync(data, "@Service = 'other'")).Traces);
-        Assert.Empty((await ListTracesAsync(data, "", $"&to={Uri.EscapeDataString(T0.ToString("O"))}")).Traces);
-        Assert.Single((await ListTracesAsync(data, "@Name = 'child'")).Traces);
+            // Filters and the time range see the first copies too.
+            Assert.Empty((await ListTracesAsync(data, "@Status = 'Error'")).Traces);
+            Assert.Empty((await ListTracesAsync(data, "@Duration > 1000")).Traces);
+            Assert.Empty((await ListTracesAsync(data, "@Service = 'other'")).Traces);
+            Assert.Empty((await ListTracesAsync(data, "", $"&to={Uri.EscapeDataString(T0.ToString("O"))}")).Traces);
+            Assert.Single((await ListTracesAsync(data, "@Name = 'child'")).Traces);
+        });
     }
 
     /// <summary>
@@ -657,12 +674,15 @@ public abstract partial class StorageConformanceTests<TBackend>
             Assert.False(IsHeavyTraceFilter(filter));
         }
 
-        foreach (var search in filters)
+        await InBothFirstCopyShapesAsync(data, async () =>
         {
-            var list = await ListTracesAsync(data, search);
-            Assert.Equal(expected.OrderBy(e => e.Key, StringComparer.Ordinal),
-                list.Traces.Select(t => KeyValuePair.Create(t.TraceId, (t.RootName, t.RootService, t.HasRoot))).OrderBy(e => e.Key, StringComparer.Ordinal));
-        }
+            foreach (var search in filters)
+            {
+                var list = await ListTracesAsync(data, search);
+                Assert.Equal(expected.OrderBy(e => e.Key, StringComparer.Ordinal),
+                    list.Traces.Select(t => KeyValuePair.Create(t.TraceId, (t.RootName, t.RootService, t.HasRoot))).OrderBy(e => e.Key, StringComparer.Ordinal));
+            }
+        });
     }
 
     /// <summary>
@@ -797,11 +817,13 @@ public abstract partial class StorageConformanceTests<TBackend>
         // Whose leaf starts in the range: [T0 + 500 ms, T0 + 1500 ms) less its 2 ms after the trace.
         Assert.Equal(Enumerable.Range(498, 1000).Reverse().Take(TraceSearch.DefaultLimit).Select(Summary), lists[2].Traces.Select(Summarized));
 
-        // ClickHouse: the same lists when the search's first-copy sort and its aggregation by trace spill to disk. The
+        // ClickHouse: the same lists when the search's first-copy sort and its aggregation by trace spill to disk, with its
+        // first copies taken either way (#321). The
         // sort's limit is divided across the query's streams (one per thread), so at 64 KiB each stream still has a limit
         // (1 byte would be 0, which is off), and every search's candidate spans (9,600 rows without a filter, 4,200 for the
         // failed traces and 3,200 in the range, of a dozen columns: some 300 KiB at least) pass it in every stream that
-        // has them.
+        // has them. The aggregation is made two-level from its first key (ForceTwoLevelAggregation), which overrides its
+        // key batches; the store's own aggregation settings run in the reruns without it below.
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             const long sortSpillBytes = 64 * 1024;
@@ -812,10 +834,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             clickHouse.ForceTwoLevelAggregation = true;
             try
             {
-                for (var s = 0; s < searches.Length; s++)
+                await InBothFirstCopyShapesAsync(data, async () =>
                 {
-                    Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
-                }
+                    for (var s = 0; s < searches.Length; s++)
+                    {
+                        Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
+                    }
+                }, aggregations: false);
             }
             finally
             {
@@ -827,11 +852,49 @@ public abstract partial class StorageConformanceTests<TBackend>
             // sort and aggregation parts to disk, though it used nowhere near the server's memory: it set the sort's limit
             // and turned off the wait for a ratio of the server's memory (max_bytes_ratio_before_external_sort; a server
             // without that setting, before ClickHouse 24.12, spills at the limit alone).
-            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: searches.Length, Ct);
-            Assert.Equal(searches.Length, spills.Count);
+            var spills = await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: 2 * searches.Length, Ct);
+            Assert.Equal(2 * searches.Length, spills.Count);
             Assert.All(spills, spill => Assert.True(
                 spill.SortParts > 0 && spill.AggregationParts > 0 && spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString()));
             ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} trace search, sort spilling", string.Join("; ", spills));
+
+            // And with the store's own aggregation settings: key batches until the query has grown to twice its limit
+            // (128 KiB here, which these searches pass), then by the server's defaults. On a server whose aggregations
+            // don't measure their own size (before 26.9), the batches' byte threshold has the aggregation spill, few as
+            // its keys are: at 0 (council r1), it never became two-level below 10,000 keys, so never spilled.
+            var byKeys = clickHouse.SpillAggregationsByKeys;
+            clickHouse.TraceSpillBytes = sortSpillBytes;
+            try
+            {
+                foreach (var batches in (bool[])[true, false])
+                {
+                    clickHouse.SpillAggregationsByKeys = batches;
+                    var since = await ClickHouseQueryLog.NowAsync(data, Ct);
+                    for (var s = 0; s < searches.Length; s++)
+                    {
+                        Assert.Equal(JsonSerializer.Serialize(lists[s]), JsonSerializer.Serialize(await ListTracesAsync(data, searches[s].Filter, searches[s].Extra)));
+                    }
+
+                    // Every search logged (council r2: none would pass Assert.All), with the batches' settings or without.
+                    var run = await ClickHouseQueryLog.SpillsAsync(data, since, sortSpillBytes, expected: searches.Length, Ct);
+                    ClickHouseQueryLog.Note(
+                        $"{ClickHouseQueryLog.Backend(data)} trace search, sort spilling, aggregations {(batches ? "in key batches" : "by the server's defaults")}",
+                        string.Join("; ", run));
+                    Assert.Equal(searches.Length, run.Count);
+                    Assert.All(run, spill => Assert.Equal(
+                        batches ? ((long)ClickHouseEventStore.AggregationSpillKeys, 2 * sortSpillBytes) : (0L, 0L),
+                        (spill.AggregationKeys, spill.AggregationKeyBytes)));
+                    if (batches && byKeys)
+                    {
+                        Assert.All(run, spill => Assert.True(spill.AggregationParts > 0, spill.ToString()));
+                    }
+                }
+            }
+            finally
+            {
+                clickHouse.TraceSpillBytes = spillBytes;
+                clickHouse.SpillAggregationsByKeys = byKeys;
+            }
         }
     }
 
@@ -885,6 +948,30 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(status, state.GetProperty("status").GetString());
         var last = state.GetProperty("lastValue");
         Assert.Equal(value, last.ValueKind == JsonValueKind.Null ? null : last.GetDouble());
+    }
+
+    /// <summary>
+    /// Runs <paramref name="check"/>, then on ClickHouse again with the store's first copies taken the other way (#321):
+    /// LIMIT 1 BY where the server's LIMIT BY doesn't stream over sorted input (before 26.8), or the window where it does,
+    /// and with <paramref name="aggregations"/> its aggregations spilling the other way (key batches or not). Both give the
+    /// same on every release, whichever the server picks.
+    /// </summary>
+    private static async Task InBothFirstCopyShapesAsync(Dataset data, Func<Task> check, bool aggregations = true)
+    {
+        await check();
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            var (limitByInOrder, byKeys) = (clickHouse.LimitByInOrder, clickHouse.SpillAggregationsByKeys);
+            (clickHouse.LimitByInOrder, clickHouse.SpillAggregationsByKeys) = (!limitByInOrder, aggregations ? !byKeys : byKeys);
+            try
+            {
+                await check();
+            }
+            finally
+            {
+                (clickHouse.LimitByInOrder, clickHouse.SpillAggregationsByKeys) = (limitByInOrder, byKeys);
+            }
+        }
     }
 
     private static async Task<TraceEndpoints.TraceListDto> ListTracesAsync(Dataset data, string filter, string extra = "")

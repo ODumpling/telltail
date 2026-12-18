@@ -18,13 +18,14 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// Past this many bytes, the service map's aggregations and its window's sort spill to disk rather than
     /// hold every span of the window in memory (the sort's limit is shared across its streams, and it spills whatever
-    /// the server's free memory). Settable so tests run the spilling paths on a few spans.
+    /// the server's free memory). <see cref="ClickHouseOptions.ServiceMapSpillBytes"/>; 0 sends no limit (the server's
+    /// settings decide). Settable so tests run the spilling paths on a few spans.
     /// </summary>
-    internal long ServiceMapSpillBytes { get; set; } = 512L * 1024 * 1024;
+    internal long ServiceMapSpillBytes { get; set; } = ClickHouseOptions.DefaultSpillBytes;
 
     /// <inheritdoc />
     /// <remarks>
-    /// Each span once (the first copy, as <see cref="GetTraceAsync"/>: a GROUP BY rather than a sort). Instead of joining
+    /// Each span once (the first copy, as <see cref="GetTraceAsync(string, int, CancellationToken)"/>: a GROUP BY rather than a sort). Instead of joining
     /// spans to their parents (a hash join holds one side in memory), each span is read twice, keyed by its own id and by
     /// its parent's, and a window over (trace, key) gives a child its parent's service and kind, and a span what its
     /// children are. A call named only by its address takes the <c>peer.service</c> of the client or producer span around
@@ -173,11 +174,12 @@ public sealed partial class ClickHouseEventStore
             """;
 
         // The window's sort spills once one of its streams holds more than its share of ServiceMapSpillBytes, whatever the
-        // server's free memory (ReadSpillingSortAsync); so does the outer ORDER BY's, which sorts few rows.
+        // server's free memory (ReadSpillingSortAsync), in small blocks; so does the outer ORDER BY's, which sorts few rows.
+        // Over 1.2 million spans spilling at 32 MiB on 4 cores (#321), the default 16 MiB blocks peaked at 1,153 MiB on
+        // 25.8 and 1,225 on 26.11 (1,674 and 850 without spilling), 1 MiB blocks at 346 to 353 and 488 to 564 MiB, in
+        // about the same time; at the default 512 MiB, 913 to 962 against 677 to 683 MiB on 25.8 (26.11 didn't spill).
         var settings = new Dictionary<string, object>
         {
-            ["max_bytes_before_external_group_by"] = ServiceMapSpillBytes,
-            ["max_bytes_before_external_sort"] = ServiceMapSpillBytes,
             // Its pipelines run in milliseconds: compiling their expressions, aggregates or sorts never pays off (it took
             // up to 50 ms on CI, with compile_expressions alone off). With all three off, the map queries took about
             // 110–180 ms on CI, the pipeline 0–6 ms of it: the rest is parsing, analysis and planning (the conformance
@@ -186,8 +188,13 @@ public sealed partial class ClickHouseEventStore
             ["compile_aggregate_expressions"] = 0,
             ["compile_sort_description"] = 0,
         };
+        AddSpillLimits(settings, ServiceMapSpillBytes);
+        // Its aggregations spill by their keys on a server whose aggregations don't measure their own size
+        // (SpillAggregationsByKeys): on 25.8, the same map spilling by the query's memory wrote 1,028 files and peaked at
+        // 663 MiB in 6.1 s, against 76 files, 353 MiB and 2.1 s.
+        AddAggregationSpill(settings, ServiceMapSpillBytes);
         AddTwoLevelAggregation(settings);
-        return await ReadSpillingSortAsync(sql, parameters, Read, settings, smallSortBlocks: false, cancellationToken);
+        return await ReadSpillingSortAsync(sql, parameters, Read, settings, smallSortBlocks: true, cancellationToken, sortByBytes: ServiceMapSpillBytes > 0);
 
         async Task<ServiceMap> Read(DbDataReader reader)
         {

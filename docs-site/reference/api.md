@@ -15,7 +15,7 @@ Everything the UI does goes through this JSON API, so scripts can do the same. A
 | Viewer, Editor, Admin | A signed-in user (cookie or [access token](#access-tokens)) with at least that role |
 
 - **Sign-in** is the `TellTail.Auth` cookie from `POST /api/auth/login`, or for scripts a personal [access token](#access-tokens) (`Authorization: Bearer ttu_…`). Cookie requests with any method but `GET`, `HEAD` and `OPTIONS` (`POST /api/query` included), and every `POST /api/auth/*` without an access token, need the `X-TellTail-Csrf` header; ingest, the SAML assertion consumer (`POST /api/auth/saml/acs`), and access token requests without the cookie, are exempt ([Security](/operations/security#csrf-header)).
-- **Errors** with a body are RFC 9457 problem details (`401`, `403` and `404` may have none), except on ingest: CLEF returns its ingest result and OTLP a `google.rpc.Status`. Validation errors are `400` with `errors: { field: [message] }`; an invalid TQL query adds `position` and `length`. Query timeouts are `503` with `code: query_timeout` (a rate change analysis that waited too long for its turn: `code: busy`), and a range wider than `Query:MaxRange` (or no `from` while it is set), or a query needing more archived data than `Storage:Archive:MaxQueryBytes` ([tiered storage](/operations/tiered-storage)), or a trace filter too large to run over its time range within the memory ClickHouse gives a query ([traces](/features/traces)), is `400` with `code: range_too_large`. Selected signals too large to run with the filter ([Signals](#signals)) are `400` with `code: signals_too_large` (the reason also in `errors.signals`).
+- **Errors** with a body are RFC 9457 problem details (`401`, `403` and `404` may have none), except on ingest: CLEF returns its ingest result and OTLP a `google.rpc.Status`. Validation errors are `400` with `errors: { field: [message] }`; an invalid TQL query adds `position` and `length`. Query timeouts are `503` with `code: query_timeout` (a rate change analysis that waited too long for its turn: `code: busy`), and a range wider than `Query:MaxRange` (or no `from` while it is set), or a query needing more archived data than `Storage:Archive:MaxQueryBytes` ([tiered storage](/operations/tiered-storage)), or a trace filter too large to run over its time range within the memory ClickHouse gives a query ([traces](/features/traces)), is `400` with `code: range_too_large`. Selected signals too large to run with the filter ([Signals](#signals)) are `400` with `code: signals_too_large` (the reason also in `errors.signals`). A read an [access policy](/operations/access-policies) doesn't allow is `403` with `code: access_policy`, and a query, filter or signal reading an attribute it hides is `400` saying so.
 - **Times** are ISO 8601. `from` is inclusive and `to` exclusive; no `from` means all time.
 
 ## Health and version
@@ -83,9 +83,9 @@ See [Sending data](/ingest/). The HTTP ingest endpoints also answer CORS preflig
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc, ldap, saml, windows }` (`oidc`, `ldap` and `saml`: `{ displayName }` when that sign-in is configured; `windows`: `{ displayName, autoSignIn }`) |
+| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc, ldap, saml, windows }` (`user`: `{ userName, role, access }`, `access` null unless [access policies](/operations/access-policies) restrict the user: `{ policies, filtersRows, hidden, refused, problem }`, the names of their policies, whether they filter rows, the hidden attribute names, what is refused because a policy hides an attribute it is made from (`errors`, `serviceMap`, `httpChecks`) and why they can't be applied; `oidc`, `ldap` and `saml`: `{ displayName }` when that sign-in is configured; `windows`: `{ displayName, autoSignIn }`) |
 | `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password }` creates the first Admin and signs in |
-| `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie. With [LDAP](/operations/security#directory-sign-in-ldap) on, directory accounts sign in here too: `403` when the directory accepts the password but TellTail doesn't let the account in, `503` when the directory can't be reached |
+| `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie and answers the signed-in `user` as `/api/auth/state` does (`{ userName, role, access }`). With [LDAP](/operations/security#directory-sign-in-ldap) on, directory accounts sign in here too: `403` when the directory accepts the password but TellTail doesn't let the account in, `503` when the directory can't be reached |
 | `POST` | `/api/auth/logout` | Public | Clears the cookie (with an access token: nothing to sign out, `204`) |
 | `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
 | `GET` | `/api/auth/saml/login` | Public | Starts [SAML sign-in](/operations/security#single-sign-on-saml) (`?redirect=`): sets a state cookie and redirects to the identity provider; only when SAML is configured. Over [its rate limit](/operations/security#single-sign-on-saml), here and at the assertion consumer: `303` to `/login?error=busy` |
@@ -114,7 +114,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters; `403` with an access token |
 | `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens; `403` with an access token for enabling a user or raising a role (demoting and disabling work) |
 | `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token; `409` for a user linked to the directory while LDAP is on |
-| `DELETE` | `/api/users/{id}` | Admin | Delete a user |
+| `DELETE` | `/api/users/{id}` | Admin | Delete a user. Alert rules they saved go on, except those of a user an [access policy](/operations/access-policies#alert-rules) applies to, which stop until someone saves them again |
 | `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
 | `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties?, public?, allowedOrigins?, requestsPerMinute?, clientRequestsPerMinute? }` → `201 { apiKey, token }` (the only time the token is returned). `public: true` makes a [public (browser) key](/ingest/browser): ingest only, `allowedOrigins` required, rate limits optional (the `Ingest:Browser:*` defaults when left out) |
 | `DELETE` | `/api/apikeys/{id}` | Admin | Revoke |
@@ -122,6 +122,18 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `PUT` | `/api/apikeys/{id}/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop`, `keep` |
 | `PUT` | `/api/apikeys/{id}/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep`; see [Ingest filters](/ingest/filters) |
 | `PUT` | `/api/apikeys/{id}/pipeline` | Admin | `{ processors: [{ type, condition, ignoreFailure, ... }] }` → `{ processors, warnings }`; `409` for a revoked key or one without the ingest permission; see [Parsing pipelines](/ingest/pipelines) |
+
+## Access policies
+
+[Access policies](/operations/access-policies) limit which events and spans, and which of their attributes, some users and read keys can read. A change applies at once.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/access-policies` | Admin | List policies: `[{ id, name, description, filter, hiddenAttributes, roles, userIds, apiKeyIds, createdAt, updatedAt, version, problem }]` (`problem`: why it can't be applied, its callers then reading nothing; null when it can) |
+| `GET` | `/api/access-policies/{id}` | Admin | One policy |
+| `POST` | `/api/access-policies` | Admin | `{ name, description?, filter?, hiddenAttributes?, roles?, userIds?, apiKeyIds? }` → `201` with the policy. `filter` is a TQL filter that must suit events and spans; `hiddenAttributes` are names as TQL writes them (`Email`, `` `user.email` ``, `@Resource.host.name`); `roles` are `Viewer` and `Editor`; `apiKeyIds` are keys that aren't public |
+| `PUT` | `/api/access-policies/{id}` | Admin | The same fields, replacing what it had, and `version?` (the one read): `409` when it changed since (or another policy has the name) |
+| `DELETE` | `/api/access-policies/{id}` | Admin | Delete a policy: its callers read without it at once |
 
 ## Settings
 
@@ -198,7 +210,7 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | `GET` | `/api/signals` | Viewer | List signals |
 | `GET` | `/api/signals/{id}` | Viewer | One signal |
 | `POST` | `/api/signals` | Editor | `{ title, filter, group? }`: `group` (at most 100 characters; empty or missing = none) is trimmed, and takes the spelling of an existing group that differs only by case (the spelling of its lowest-id signal) |
-| `PUT` | `/api/signals/{id}` | Editor | `{ title, filter, group? }`: omitting `group` (or sending it empty) ungroups the signal. Changing only the case of its own group renames the group: every signal in it takes the new spelling |
+| `PUT` | `/api/signals/{id}` | Editor | `{ title, filter, group? }`: omitting `group` (or sending it empty) ungroups the signal. Changing only the case of its own group renames the group: every signal in it takes the new spelling. `403` when an alert rule your [access policies](/operations/access-policies#alert-rules) keep from you uses it (also for `DELETE`) |
 | `DELETE` | `/api/signals/{id}` | Editor | Delete (`409` naming the alert rules that use it) |
 
 Signals are returned as `{ id, title, filter, group, createdAt, updatedAt }`. Wherever `signals` ids are taken (events search and export, `/api/query`, live tail, alert rules), selected signals in the same group (compared ignoring case) are ORed, the groups and each ungrouped signal are ANDed, and the request's own filter or `where` is ANDed on the end. At most 50 ids; unknown ids are ignored. Together, the signals and that filter (for `/api/query` and alert rules, the whole query) can have at most 10,000 terms, and the signals' values at most 512 KB as sent to the store (and 960 KB with the request's own) ([how they count](/features/live-tail-signals#size-limit)); more is refused before the query runs: `400` with `code: signals_too_large` (live tail: the stream fails with the reason; saving an alert rule: `errors.signalIds`; an anomaly rule's chart, `GET /api/alerts/{id}/anomaly`, of a rule whose signals grew past it: `signals_too_large`).
@@ -212,7 +224,7 @@ Named values computed from each event when a query reads them (`$name` in TQL). 
 | `GET` | `/api/computed-fields` | Viewer | List computed fields, by name |
 | `GET` | `/api/computed-fields/{id}` | Viewer | One computed field |
 | `POST` | `/api/computed-fields` | Editor | `{ name, kind, source?, pattern?, expression?, description? }` → `201`. `kind` is `regex` (`source`: the text property it reads, such as `@Message`; `pattern`: the regular expression) or `expression` (`expression`: TQL). A leading `$` on `name` is dropped. `400` with `errors` per input, and `spans.{input}` (`{ position, length }` in that input) where the parser points; `409` past 100 fields |
-| `PUT` | `/api/computed-fields/{id}` | Editor | Same body. `409` (`title` naming them) when signals, alert rules or dashboard panels use the field and it is renamed (other than its case), or redefined so that one of them no longer parses |
+| `PUT` | `/api/computed-fields/{id}` | Editor | Same body. `409` (`title` naming them) when signals, alert rules or dashboard panels use the field and it is renamed (other than its case), or redefined so that one of them no longer parses. `403` when an alert rule your [access policies](/operations/access-policies#alert-rules) keep from you uses it, in its query or a signal (also for `DELETE`) |
 | `DELETE` | `/api/computed-fields/{id}` | Editor | Delete (`409` naming the signals, alert rules and dashboard panels that use it) |
 
 Computed fields are returned as `{ id, name, kind, source, pattern, expression, description, definition, type, error, createdAt, updatedAt }`: `definition` is the field as TQL (a regex field's is `extract(source, 'pattern')`), `type` is `text`, `number` or `property` (it stands for a property), and `error` says why a stored definition no longer parses (`type` is then null).
@@ -291,7 +303,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/alerts` | Viewer | Rules with their state; a grouped rule's `state.groups` is `{ count, firing, capped }` (null for an ungrouped rule) |
+| `GET` | `/api/alerts` | Viewer | Rules with their state; a grouped rule's `state.groups` is `{ count, firing, capped }` (null for an ungrouped rule); to Editors, `runAs`: the user name the rule reads as, who last saved it (saving it makes it read as you; null: it reads everything, [Access policies](/operations/access-policies#alert-rules)) |
 | `GET` | `/api/alerts/{id}` | Viewer | One rule. An [anomaly rule](/features/dashboards-alerts#anomaly-rules) has `anomaly`: `{ sensitivity, direction, minHistory, minDeviation, baseline: { status, refreshedAt, error, series, ready, readyAt, learnedFrom, shortened } }` (`status`: `pending`, `learning`, `ready`, `none` or `error`; `learnedFrom`: the latest start of what its baselines were learned from; `shortened`: a series had more history than `Alerts:Anomaly:MaxRows` rows and its oldest was left out; null for a threshold rule), and `state.lastExpected` (and each group's `lastExpected`) is what its baseline expected at the last evaluation |
 | `GET` | `/api/alerts/{id}/anomaly` | Viewer | An anomaly rule's chart from its stored baselines (`400` for a threshold rule): `?group=` a group's id (default the first), `?days=` 1 to 7 (default 3) → `{ window, sensitivity, direction, minDeviation, status, message, historyFrom, readyAt, learnedAt, learnedFrom, groups: [{ id, name }], group, points: { times, values, expected, lower, upper, anomalies }, shortened, capped }` (`learnedFrom`: where the series' baseline was learned from, later than `historyFrom` where its oldest history was left out, `shortened`): one entry per window-wide bucket (by its start, Unix milliseconds); `expected`, `lower` and `upper` null where nothing is expected; `anomalies` true where it deviates (never while learning). Query limits apply |
 | `POST` | `/api/alerts/preview` | Editor | Preview an anomaly condition before saving it: `{ query, window, anomaly?, signalIds?, group?, days? }` → the same chart, its baseline learned from the history now (nothing is saved). Query limits apply |
@@ -307,7 +319,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients, plugin instance and the settings below only for Editors). The token is never returned: `hasToken` says whether one is saved; `needsSecret` (`url` or `token`) names the secret (`url` also for a Jira channel without its site) a channel [imported from a template](/features/templates#secrets) still needs before it can deliver |
 | `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients?, pluginInstanceId?, token?, severity?, project?, issueType?, labels?, username?, titleTemplate?, bodyTemplate? }`; kinds `email`, `slack`, `teams`, `webhook`, `plugin` (a [plugin](/features/plugins) instance with the `notifier` capability), `pagerduty`, `opsgenie`, `github` and `jira` ([paging and issue channels](/features/dashboards-alerts#paging-and-issue-channels): `token` is the routing key, API key or token; `url` the API address, empty for the default, required for Jira; `severity` the PagerDuty severity or Opsgenie priority; `project` the GitHub `owner/repo` or Jira project key; `issueType` and `username` for Jira; `labels` comma-separated; `titleTemplate` and `bodyTemplate` with placeholders) |
 | `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel (`token` left out or null keeps the saved one only if the kind and the address it is sent to stay the same: an empty `url` and the service's own address count as the same; otherwise it must be given again) |
-| `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
+| `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it). Under an [access policy](/operations/access-policies#alert-rules), changing or deleting a channel that notifies a rule the caller can't see is `403`, and a channel's `ruleIds` list only the rules they see |
 | `POST` | `/api/alerts/channels/{id}/test` | Editor | Send a test notification → `{ delivered, error }` |
 
 ## Templates
@@ -321,7 +333,7 @@ Config as code: signals, dashboards, notification channels and alert rules as po
 
 ## HTTP checks
 
-See [HTTP checks](/features/http-checks). Header values are never returned: checks list `headerNames`.
+See [HTTP checks](/features/http-checks). Header values are never returned: checks list `headerNames`. Their results are events too, so a caller whose [access policy](/operations/access-policies) filters rows (or hides an attribute of the results) is refused all of these (`403`); `properties` leave out those a policy hides, setting one is `400`, and an update keeps them.
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |

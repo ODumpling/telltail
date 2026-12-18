@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using TellTail.Core.Access;
 using TellTail.Data.Alerts;
 using TellTail.Query;
 
@@ -62,16 +63,16 @@ public static class AnomalyCharts
     public const int DefaultDays = 3;
 
     /// <summary>
-    /// A preview: <paramref name="query"/>'s baselines learned now from its history, and the chosen series (by group
+    /// A preview: <paramref name="query"/>'s baselines learned now from its history (as <paramref name="scope"/> reads it), and the chosen series (by group
     /// id; else the one with the most history) over the last <paramref name="days"/> days, judged by
     /// <paramref name="settings"/>. The history shown is part of what it learned from, so it is a little more forgiving
     /// than live evaluation (the median and its spread barely move for a few outliers).
     /// </summary>
     public static async Task<AnomalyChart> PreviewAsync(
-        this AnomalyBaselines baselines, AnomalyQuery query, TimeSpan window, AnomalySettings settings, string? group, int days, DateTimeOffset now,
+        this AnomalyBaselines baselines, AnomalyQuery query, AccessScope scope, TimeSpan window, AnomalySettings settings, string? group, int days, DateTimeOffset now,
         int groupCap, CancellationToken cancellationToken)
     {
-        var learned = await baselines.LearnAsync(query, window, now, groupCap, 1, cancellationToken, preview: true);
+        var learned = await baselines.LearnAsync(query, scope, window, now, groupCap, 1, cancellationToken, preview: true);
         var options = learned.Series.Select(s => new AnomalySeriesOption(s.History.Id, s.History.Key?.Name)).ToList();
         var chosen = learned.Series.FirstOrDefault(s => s.History.Id == group) ?? learned.Series.FirstOrDefault();
         if (chosen is null)
@@ -92,11 +93,11 @@ public static class AnomalyCharts
 
     /// <summary>
     /// A rule's chart: its stored baselines (those of its current basis) and the chosen series (by group id; else the
-    /// first by name) over the last <paramref name="days"/> days, read now: a grouped query narrowed to that group's key
+    /// first by name) over the last <paramref name="days"/> days, read now as <paramref name="scope"/> (the rule's user's): a grouped query narrowed to that group's key
     /// values (<paramref name="computed"/>: the computed fields they may use).
     /// </summary>
     public static async Task<AnomalyChart> ChartAsync(
-        this AnomalyBaselines baselines, Data.MetadataDbContext db, AlertRule rule, AnomalyQuery query, ComputedFields computed, string? group, int days,
+        this AnomalyBaselines baselines, Data.MetadataDbContext db, AlertRule rule, AnomalyQuery query, AccessScope scope, ComputedFields computed, string? group, int days,
         DateTimeOffset now, CancellationToken cancellationToken)
     {
         var settings = AnomalySettings.Of(rule);
@@ -125,10 +126,10 @@ public static class AnomalyCharts
         // Only the chosen group's rows, where its key can be written as a filter. If that finds other groups' rows but none
         // of its own (a key the filter doesn't match the way grouping does), all groups' rows; none at all is a quiet group.
         var narrowed = query.Grouped && chosen.Values is { } values ? query.Narrow(Key(chosen, values), computed) : null;
-        var read = await baselines.ReadAsync(narrowed ?? query, rule.Window, from, end, now, narrowed is null ? stored.Count : 1, cancellationToken);
+        var read = await baselines.ReadAsync(narrowed ?? query, scope, rule.Window, from, end, now, narrowed is null ? stored.Count : 1, cancellationToken);
         if (narrowed is not null && read.Series.Count > 0 && read.Series.All(s => s.Id != chosen.SeriesId))
         {
-            read = await baselines.ReadAsync(query, rule.Window, from, end, now, stored.Count, cancellationToken);
+            read = await baselines.ReadAsync(query, scope, rule.Window, from, end, now, stored.Count, cancellationToken);
         }
 
         var series = read.Series.FirstOrDefault(s => s.Id == chosen.SeriesId);

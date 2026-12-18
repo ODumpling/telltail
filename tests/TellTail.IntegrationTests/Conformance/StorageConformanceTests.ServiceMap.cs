@@ -84,7 +84,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             // The rerun spilled (it compares results only, so it would pass with nothing spilled): its one query set the
             // sort's settings too and wrote aggregation parts to disk.
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, spillBytes: 1, expected: 1, Ct));
-            Assert.True(spill.SortBytes == 1 && spill.SortByBytesAlone && spill.SortBlockBytes == 0 && spill.AggregationParts > 0, spill.ToString());
+            Assert.True(spill.SortBytes == 1 && spill.SortByBytesAlone && spill.SmallSortBlocks && spill.AggregationParts > 0, spill.ToString());
 
             await ClickHouseQueryLog.ReportServiceMapAsync(data, since, "the conformance map, then spilling", Ct);
         }
@@ -144,10 +144,10 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // The sort wrote parts to disk, though the query used nowhere near the server's memory: it set the sort's
             // limit and turned off the wait for a ratio of the server's memory (max_bytes_ratio_before_external_sort; a
-            // server without that setting, before ClickHouse 24.12, spills at the limit alone).
+            // server without that setting, before ClickHouse 24.12, spills at the limit alone), in small blocks (#321).
             var spill = Assert.Single(await ClickHouseQueryLog.SpillsAsync(data, spilling, sortSpillBytes, expected: 1, Ct));
             Assert.True(spill.SortParts > 0, spill.ToString());
-            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone && spill.SortBlockBytes == 0, spill.ToString());
+            Assert.True(spill.SortBytes == sortSpillBytes && spill.SortByBytesAlone && spill.SmallSortBlocks, spill.ToString());
             ClickHouseQueryLog.Note($"{ClickHouseQueryLog.Backend(data)} service map, window sort spilling", spill.ToString());
         }
     }

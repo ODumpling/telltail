@@ -29,6 +29,7 @@ import { Route as EventsEventIdRouteImport } from './routes/events.$eventId'
 import { Route as ServicesIndexRouteImport } from './routes/services.index'
 import { Route as ServicesServiceRouteImport } from './routes/services.$service'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
+import { Route as SettingsAccessPoliciesRouteImport } from './routes/settings.access-policies'
 import { Route as SettingsAccessTokensRouteImport } from './routes/settings.access-tokens'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsAssistantRouteImport } from './routes/settings.assistant'
@@ -149,6 +150,11 @@ const ServicesServiceRoute = ServicesServiceRouteImport.update({
 const SettingsIndexRoute = SettingsIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsAccessPoliciesRoute = SettingsAccessPoliciesRouteImport.update({
+  id: '/access-policies',
+  path: '/access-policies',
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsAccessTokensRoute = SettingsAccessTokensRouteImport.update({
@@ -273,6 +279,7 @@ export interface FileRoutesByFullPath {
   '/errors/$fingerprint': typeof ErrorsFingerprintRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/services/$service': typeof ServicesServiceRoute
+  '/settings/access-policies': typeof SettingsAccessPoliciesRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/assistant': typeof SettingsAssistantRoute
@@ -315,6 +322,7 @@ export interface FileRoutesByTo {
   '/errors/$fingerprint': typeof ErrorsFingerprintRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/services/$service': typeof ServicesServiceRoute
+  '/settings/access-policies': typeof SettingsAccessPoliciesRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/assistant': typeof SettingsAssistantRoute
@@ -359,6 +367,7 @@ export interface FileRoutesById {
   '/errors/$fingerprint': typeof ErrorsFingerprintRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/services/$service': typeof ServicesServiceRoute
+  '/settings/access-policies': typeof SettingsAccessPoliciesRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/assistant': typeof SettingsAssistantRoute
@@ -404,6 +413,7 @@ export interface FileRouteTypes {
     | '/errors/$fingerprint'
     | '/events/$eventId'
     | '/services/$service'
+    | '/settings/access-policies'
     | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/assistant'
@@ -446,6 +456,7 @@ export interface FileRouteTypes {
     | '/errors/$fingerprint'
     | '/events/$eventId'
     | '/services/$service'
+    | '/settings/access-policies'
     | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/assistant'
@@ -489,6 +500,7 @@ export interface FileRouteTypes {
     | '/errors/$fingerprint'
     | '/events/$eventId'
     | '/services/$service'
+    | '/settings/access-policies'
     | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/assistant'
@@ -684,6 +696,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsIndexRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/access-policies': {
+      id: '/settings/access-policies'
+      path: '/access-policies'
+      fullPath: '/settings/access-policies'
+      preLoaderRoute: typeof SettingsAccessPoliciesRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/access-tokens': {
       id: '/settings/access-tokens'
       path: '/access-tokens'
@@ -835,6 +854,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface SettingsRouteChildren {
+  SettingsAccessPoliciesRoute: typeof SettingsAccessPoliciesRoute
   SettingsAccessTokensRoute: typeof SettingsAccessTokensRoute
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsAssistantRoute: typeof SettingsAssistantRoute
@@ -857,6 +877,7 @@ interface SettingsRouteChildren {
 }
 
 const SettingsRouteChildren: SettingsRouteChildren = {
+  SettingsAccessPoliciesRoute: SettingsAccessPoliciesRoute,
   SettingsAccessTokensRoute: SettingsAccessTokensRoute,
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsAssistantRoute: SettingsAssistantRoute,

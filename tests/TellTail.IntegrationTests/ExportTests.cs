@@ -250,7 +250,7 @@ public sealed class ExportTests : IAsyncDisposable
         var client = await SeededAsync(
             Many(1500),
             new Dictionary<string, string> { ["Query:Timeout"] = "00:00:02" },
-            services => services.AddSingleton<IEventQuery>(sp => new StallAfterFirstPage(sp.GetRequiredService<DuckDbEventStore>())));
+            services => services.ReadEventsWith(sp => new StallAfterFirstPage(sp.GetRequiredService<DuckDbEventStore>())));
 
         using var response = await client.GetAsync("/api/events/export?format=json", HttpCompletionOption.ResponseHeadersRead, Ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);

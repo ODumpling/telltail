@@ -32,7 +32,7 @@ public static class PluginEndpoints
         plugins.MapPost("/instances/{id:int}/restart", Restart).WithName("RestartPluginInstance");
 
         // Editors set up alert channels: they choose among the notifier instances (names only).
-        api.MapGet("/plugins/notifiers", ListNotifiers).WithName("ListPluginNotifiers").RequireAuthorization(UserAuthentication.EditorPolicy);
+        api.MapGet("/plugins/notifiers", ListNotifiers).WithName("ListPluginNotifiers").RequireAuthorization(UserAuthentication.EditorPolicy).WithDataAccess(DataAccess.None);
         return api;
     }
 

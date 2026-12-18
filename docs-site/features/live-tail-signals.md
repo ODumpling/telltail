@@ -2,7 +2,7 @@
 
 ## Live tail
 
-On the Events page, **Live** streams events as they are stored, newest at the top, filtered by the current query and selected signals.
+On the Events page, **Live** streams events as they are stored, newest at the top, filtered by the current query and selected signals. A user an [access policy](/operations/access-policies) restricts sees only the events it allows, without the attributes it hides; if the policy's filter can't keep up with the events arriving, their stream ends with an error rather than slow ingest or say how many events it left out.
 
 - Only events committed after you start watching arrive; a new filter starts a new stream.
 - Live is off for an invalid filter, a `select` query, or a time range with a fixed end.

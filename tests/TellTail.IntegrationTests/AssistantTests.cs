@@ -414,6 +414,47 @@ public sealed class AssistantTests(AssistantFixture fixture) : IClassFixture<Ass
     }
 
     [Fact]
+    public async Task Questions_and_explanations_go_through_the_askers_access_policies()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        await Enable(admin, "openai-compatible", dataSharing: true);
+        var name = $"viewer-{Guid.NewGuid():N}";
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer, name);
+        var id = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == name).Id;
+        var created = await admin.PostAsJsonAsync("/api/access-policies", new { name = $"No passwords {id}", hiddenAttributes = new[] { "Password" }, userIds = new[] { id } }, Ct);
+        created.EnsureSuccessStatusCode();
+        var policy = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        try
+        {
+            // The names a question is sent with leave out the hidden ones.
+            _llm.Reply("""{"query": "has(OrderId)", "explanation": "Orders."}""");
+            (await viewer.PostAsJsonAsync("/api/assistant/query", new { question = "orders" }, Ct)).EnsureSuccessStatusCode();
+            var asked = Assert.Single(_llm.Requests).Body;
+            Assert.Contains("OrderId", asked, StringComparison.Ordinal);
+            Assert.Contains("CustomerEmail", asked, StringComparison.Ordinal);
+            Assert.DoesNotContain("Password", asked, StringComparison.Ordinal);
+
+            // An event is sent to be explained without them.
+            _llm.Reply("A signup failed.");
+            (await viewer.PostAsJsonAsync("/api/assistant/explain", new { eventId = fixture.SignupEventId }, Ct)).EnsureSuccessStatusCode();
+            var explained = _llm.Requests.Last().Body;
+            Assert.Contains("Signup failed", explained, StringComparison.Ordinal);
+            Assert.DoesNotContain("Password", explained, StringComparison.Ordinal);
+            Assert.DoesNotContain("hunter22", explained, StringComparison.Ordinal);
+
+            // One outside a row filter isn't sent at all.
+            (await admin.PutAsJsonAsync($"/api/access-policies/{policy}", new { name = $"Orders {id}", filter = "has(OrderId)", userIds = new[] { id } }, Ct)).EnsureSuccessStatusCode();
+            Assert.Equal(HttpStatusCode.NotFound, (await viewer.PostAsJsonAsync("/api/assistant/explain", new { eventId = fixture.SignupEventId }, Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await viewer.PostAsJsonAsync("/api/assistant/explain", new { traceId = fixture.TraceId }, Ct)).StatusCode);
+            Assert.Equal(2, _llm.Requests.Count);
+        }
+        finally
+        {
+            (await admin.DeleteAsync($"/api/access-policies/{policy}", Ct)).EnsureSuccessStatusCode();
+        }
+    }
+
+    [Fact]
     public async Task A_trace_is_sent_redacted_root_and_failures_first()
     {
         await Enable(_server.CreateAuthenticatedClient(), "openai-compatible", dataSharing: true);

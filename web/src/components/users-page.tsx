@@ -596,7 +596,12 @@ function UserRow({
                 disabled={busy}
                 aria-label={`Delete ${user.userName}`}
                 onClick={() => {
-                  if (window.confirm(`Delete “${user.userName}”? This can’t be undone.`)) remove.mutate()
+                  // Alert rules read as who saved them (#181): nothing says any more what those of a restricted user may read.
+                  const rules =
+                    user.role === 'Admin'
+                      ? ''
+                      : ' Alert rules they saved go on, but if an access policy applies to them, those stop until someone saves them again.'
+                  if (window.confirm(`Delete “${user.userName}”? This can’t be undone.${rules}`)) remove.mutate()
                 }}
               >
                 Delete

@@ -213,6 +213,8 @@ describe('Settings > Users', () => {
 
     await actor.click(screen.getByRole('button', { name: 'Delete bob' }))
     await waitFor(() => expect(screen.queryByRole('cell', { name: 'bob' })).not.toBeInTheDocument())
+    // Says what becomes of their alert rules.
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('if an access policy applies to them, those stop'))
   })
 
   it('a password reset that finishes after another user’s form opened says so and leaves that form open', async () => {
@@ -802,6 +804,6 @@ describe('Role-based UI', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings/api-keys'))
     const nav = await screen.findByRole('navigation', { name: 'Settings' })
-    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Redaction', 'Ingest filters', 'Pipelines', 'Lookup tables', 'Forwarding', 'Plugins', 'Assistant', 'Retention', 'Backup', 'Audit log', 'Storage', 'Templates', 'Computed fields', 'Rollups', 'Pinned events', 'Access tokens'])
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Access policies', 'Redaction', 'Ingest filters', 'Pipelines', 'Lookup tables', 'Forwarding', 'Plugins', 'Assistant', 'Retention', 'Backup', 'Audit log', 'Storage', 'Templates', 'Computed fields', 'Rollups', 'Pinned events', 'Access tokens'])
   })
 })

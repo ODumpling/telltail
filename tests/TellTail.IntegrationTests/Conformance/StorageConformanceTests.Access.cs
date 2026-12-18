@@ -1,0 +1,234 @@
+using System.Text.Json;
+using TellTail.Core.Access;
+using TellTail.Core.Events;
+using TellTail.Core.Traces;
+using TellTail.Query;
+using TellTail.Storage.ClickHouse;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Reads through an access scope (#181), as every request reads: the scope's filter ANDed into searches, aggregates,
+/// piped queries, autocomplete and trace reads on the store itself; hidden attributes refused in queries and removed from
+/// what comes back.
+/// </summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    private static readonly DateTimeOffset AccessT0 = DateTimeOffset.Parse("2026-12-03T10:00:00Z");
+
+    private static Batch[] AccessData() =>
+    [
+        new[]
+        {
+            AccessEvent(1, "api", "order placed", """{ "tenant": "a", "email": "a1@example.com", "user": { "email": "nested@example.com", "id": 1 }, "user.email": "flat@example.com" }""", "h1"),
+            AccessEvent(2, "api", "order failed", """{ "tenant": "b", "email": "b1@example.com" }""", "h2"),
+        },
+        new[]
+        {
+            AccessEvent(3, "web", "page viewed", """{ "tenant": "a", "email": "a2@example.com" }""", "h1"),
+            AccessEvent(4, "web", "secret b", """{ "tenant": "b", "code": 7 }""", "h3"),
+            AccessEvent(5, "web", "no tenant", """{ "code": 9 }""", "h3"),
+        },
+    ];
+
+    // Tenant a only, without email or the host resource attribute.
+    private static readonly AccessScope TenantA = AccessScope.Of([new AccessRule(1, "Tenant A", "tenant = 'a'", ["email", "@Resource.host"])]);
+
+    [Fact]
+    public async Task Scoped_searches_return_only_allowed_rows_without_hidden_attributes()
+    {
+        var data = await Backend.DatasetAsync("access", AccessData());
+        var events = new ScopedEventQuery(data.Query, new FixedAccessScope(TenantA));
+
+        var found = await events.SearchAsync(new EventSearch { Limit = 100 }, Ct);
+
+        Assert.Equal(["page viewed", "order placed"], found.Select(e => e.Message));
+        Assert.All(found, e => Assert.False(e.Attributes.ContainsKey("email")));
+        Assert.All(found, e => Assert.False(e.Resource.ContainsKey("host")));
+        Assert.All(found, e => Assert.Equal("eu", e.Resource["region"]));
+        // Only the top-level key is hidden: a nested email and a flat dotted key are other attributes.
+        var placed = found.Single(e => e.Message == "order placed");
+        Assert.Equal("nested@example.com", placed.Attributes["user"].GetProperty("email").GetString());
+        Assert.Equal("flat@example.com", placed.Attributes["user.email"].GetString());
+
+        // The caller's own filter is ANDed with the scope's: no way around it with or.
+        var widened = await events.SearchAsync(new EventSearch { Limit = 100, Filter = TqlParser.Parse("tenant = 'b' or @Level = 'Information'") }, Ct);
+        Assert.Equal(["page viewed", "order placed"], widened.Select(e => e.Message));
+        Assert.Empty(await events.SearchAsync(new EventSearch { Limit = 100, Filter = TqlParser.Parse("'secret'") }, Ct));
+    }
+
+    [Theory]
+    [InlineData("email = 'b1@example.com'")]
+    [InlineData("has(email)")]
+    [InlineData("@Resource.host = 'h2'")]
+    [InlineData("starts_with(email, 'b')")]
+    public async Task Scoped_searches_refuse_filters_reading_hidden_attributes(string filter)
+    {
+        var data = await Backend.DatasetAsync("access", AccessData());
+        var events = new ScopedEventQuery(data.Query, new FixedAccessScope(TenantA));
+
+        var parsed = TqlParser.Parse(filter);
+        var refused = await Assert.ThrowsAsync<TqlException>(() => events.SearchAsync(new EventSearch { Filter = parsed }, Ct));
+
+        Assert.Contains("hidden from you by an access policy", refused.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("select count(*) group by tenant", "a|2")]
+    [InlineData("select count(*) where tenant = 'b' or @Level = 'Information' group by @Service", "api|1;web|1")]
+    [InlineData("select count(*)", "2")]
+    [InlineData("| stats count(*) as n by tenant", "a|2")]
+    [InlineData("tenant != 'a' or @Level = 'Information' | stats count(*) as n by tenant", "a|2")]
+    [InlineData("| parse @Message '(\\w+) (\\w+)' as first, second | stats count(*) as n by first | sort first", "order|1;page|1")]
+    [InlineData("| eval t = tenant | stats count(*) as n by t", "a|2")]
+    public async Task Scoped_aggregates_and_piped_queries_count_only_allowed_rows(string query, string expected)
+    {
+        var data = await Backend.DatasetAsync("access", AccessData());
+        var events = new ScopedEventQuery(data.Query, new FixedAccessScope(TenantA));
+
+        var result = await events.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate(query), Limit = 100 }, Ct);
+
+        // In any order: the stores order groups of equal counts as they will.
+        Assert.Equal(expected, string.Join(';', result.Rows.Select(r => string.Join('|', r.Select(c => Convert.ToString(c, System.Globalization.CultureInfo.InvariantCulture)))).Order(StringComparer.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("select count(*) group by email")]
+    [InlineData("select count(distinct email)")]
+    [InlineData("select count(*) where has(email)")]
+    [InlineData("select count(*) group by @Resource.host")]
+    [InlineData("| eval e = email | stats count(*) by e")]
+    [InlineData("| parse email '(.*)@' as local | stats count(*) by local")]
+    [InlineData("| sort email | limit 1")]
+    [InlineData("| fields email")]
+    public async Task Scoped_aggregates_refuse_queries_reading_hidden_attributes(string query)
+    {
+        var data = await Backend.DatasetAsync("access", AccessData());
+        var events = new ScopedEventQuery(data.Query, new FixedAccessScope(TenantA));
+
+        var parsed = TqlParser.ParseAggregate(query);
+        var refused = await Assert.ThrowsAsync<TqlException>(() => events.AggregateAsync(new EventAggregation { Query = parsed }, Ct));
+        Assert.Contains("hidden from you by an access policy", refused.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Scoped_autocomplete_samples_only_allowed_rows_without_hidden_names()
+    {
+        var data = await Backend.DatasetAsync("access", AccessData());
+        var events = new ScopedEventQuery(data.Query, new FixedAccessScope(TenantA));
+
+        var catalog = await events.ListPropertiesAsync(1000, Ct);
+
+        var paths = catalog.Attributes.Select(a => string.Join('.', a.Path)).ToList();
+        Assert.Contains("tenant", paths);
+        Assert.DoesNotContain("email", paths);
+        Assert.DoesNotContain("code", paths);
+        Assert.DoesNotContain(catalog.Resource, r => r.Key == "host");
+        Assert.DoesNotContain(catalog.Attributes.Single(a => string.Join('.', a.Path) == "tenant").Values, v => v.ValueKind == JsonValueKind.String && v.GetString() == "b");
+    }
+
+    [Fact]
+    public async Task A_scope_hiding_only_attributes_reads_every_row()
+    {
+        var data = await Backend.DatasetAsync("access", AccessData());
+        var hidden = AccessScope.Of([new AccessRule(2, "No email", null, ["email"])]);
+        var events = new ScopedEventQuery(data.Query, new FixedAccessScope(hidden));
+
+        var found = await events.SearchAsync(new EventSearch { Limit = 100 }, Ct);
+
+        Assert.Equal(5, found.Count);
+        Assert.All(found, e => Assert.False(e.Attributes.ContainsKey("email")));
+        Assert.Equal("5", Convert.ToString((await events.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)") }, Ct)).Rows[0][0], System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task Scoped_trace_reads_see_only_allowed_spans_without_hidden_attributes()
+    {
+        var data = await AccessTracesAsync();
+        var scope = AccessScope.Of([new AccessRule(1, "API only", "@Service = 'api'", ["`http.route`", "@Resource.host"])]);
+        var traces = new ScopedTraceQuery(data.Traces, new FixedAccessScope(scope));
+
+        var spans = await traces.GetTraceAsync(TraceA, cancellationToken: Ct);
+        var listed = await traces.ListTracesAsync(new TraceSearch { Limit = 10 }, Ct);
+        var byDb = await traces.ListTracesAsync(new TraceSearch { Limit = 10, Filter = TqlParser.Parse("@Service = 'db'", TqlTarget.Spans) }, Ct);
+
+        var span = Assert.Single(spans);
+        Assert.Equal("api", span.Service);
+        Assert.False(span.Attributes.ContainsKey("http.route"));
+        Assert.False(span.Resource.ContainsKey("host"));
+        Assert.Empty(await traces.GetTraceAsync(TraceB, cancellationToken: Ct));
+        // Summaries count only the spans the scope allows: the db span (an error) isn't there.
+        var summary = Assert.Single(listed);
+        Assert.Equal((TraceA, 1, 0), (summary.TraceId, summary.SpanCount, summary.ErrorCount));
+        Assert.Empty(byDb);
+        await Assert.ThrowsAsync<TqlException>(() => traces.ListTracesAsync(new TraceSearch { Filter = TqlParser.Parse("`http.route` = '/orders'", TqlTarget.Spans) }, Ct));
+        await Assert.ThrowsAsync<AccessDeniedException>(() => traces.GetServiceMapAsync(new ServiceMapQuery { From = T0.AddDays(-1), To = T0.AddDays(1) }, Ct));
+    }
+
+    /// <summary>
+    /// The store keeps a span's first copy in one of two ways, and writes a heavy filter (a scope's too) once: summaries
+    /// count only the scope's spans whichever it is.
+    /// </summary>
+    [Fact]
+    public async Task Scoped_trace_summaries_count_only_allowed_spans_however_the_store_finds_them()
+    {
+        var data = await AccessTracesAsync();
+        const string Api = "@Service = 'api'";
+        var heavy = Api + " or (z=y";
+        while (!IsHeavyTraceFilter(heavy + ")"))
+        {
+            heavy += " or z=y";
+        }
+
+        // The embedded store has one way, and runs a heavy filter as any other (slowly).
+        var store = data.Traces as ClickHouseEventStore;
+        var own = store?.LimitByInOrder ?? false;
+        try
+        {
+            foreach (var limitBy in store is null ? [own] : new[] { true, false })
+            {
+                store?.LimitByInOrder = limitBy;
+                foreach (var filter in store is null ? [Api] : new[] { Api, heavy + ")" })
+                {
+                    var traces = new ScopedTraceQuery(data.Traces, new FixedAccessScope(AccessScope.Of([new AccessRule(1, "API only", filter, [])])));
+                    foreach (var search in new[] { null, "@Status != 'Error'" })
+                    {
+                        var listed = await traces.ListTracesAsync(
+                            new TraceSearch { Limit = 10, Filter = search is null ? null : TqlParser.Parse(search, TqlTarget.Spans) }, Ct);
+                        var summary = Assert.Single(listed);
+                        Assert.Equal((TraceA, 1, 0, "api"), (summary.TraceId, summary.SpanCount, summary.ErrorCount, summary.RootService));
+                    }
+
+                    Assert.Empty(await traces.ListTracesAsync(new TraceSearch { Limit = 10, Filter = TqlParser.Parse("@Service = 'db'", TqlTarget.Spans) }, Ct));
+                }
+            }
+        }
+        finally
+        {
+            store?.LimitByInOrder = own;
+        }
+    }
+
+    // A trace with an api span over a db span (an error), and one of a db span alone.
+    private Task<Dataset> AccessTracesAsync() => Backend.DatasetAsync("access-traces",
+        new[] { Span(TraceA, "0000000000000001", T0, 400, service: "api"), Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, service: "db") },
+        new[] { Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 100, parent: "0000000000000001", name: "SELECT orders", service: "db", status: SpanStatuses.Error) });
+
+    private static LogEvent AccessEvent(int n, string service, string message, string attributes, string host)
+    {
+        using var json = JsonDocument.Parse(attributes);
+        return new LogEvent
+        {
+            Id = Guid.Parse($"ac000000-0000-0000-0000-{n:D12}"),
+            Timestamp = AccessT0.AddMinutes(n),
+            IngestedAt = AccessT0,
+            Level = LogLevels.Information,
+            Message = message,
+            MessageTemplate = message,
+            TemplateHash = (uint)n,
+            Service = service,
+            Attributes = json.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone(), StringComparer.Ordinal),
+            Resource = new Dictionary<string, string> { ["host"] = host, ["region"] = "eu" },
+        };
+    }
+}

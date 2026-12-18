@@ -53,7 +53,7 @@ public static class PatternEndpoints
 
     public static RouteGroupBuilder MapPatternEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/events/patterns", List).WithName("ListEventPatterns").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/events/patterns", List).WithName("ListEventPatterns").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits().WithDataAccess(DataAccess.Scoped);
         return api;
     }
 
@@ -70,14 +70,15 @@ public static class PatternEndpoints
     /// </summary>
     private static async Task<IResult> List(
         IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? signals,
-        SignalService signalService, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+        SignalService signalService, RequestAccessScope access, IOptions<QueryLimitOptions> limits, TimeProvider time,
+        CancellationToken cancellationToken)
     {
         if (limit is < 1)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["limit"] = ["The limit must be at least 1."] });
         }
 
-        var (where, invalid) = await EventEndpoints.ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, cancellationToken);
+        var (where, invalid) = await EventEndpoints.ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, access, cancellationToken);
         if (invalid is not null)
         {
             return invalid;

@@ -6,9 +6,11 @@ using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using TellTail.Core.Access;
 using TellTail.Core.Filters;
 using TellTail.Core.Pipelines;
 using TellTail.Core.Redaction;
+using TellTail.Data.Access;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Assistant;
@@ -42,6 +44,8 @@ namespace TellTail.Data;
 public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbContext<TellTailUser>(options), IDataProtectionKeyContext
 {
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
+
+    public DbSet<AccessPolicy> AccessPolicies => Set<AccessPolicy>();
 
     public DbSet<RetentionSettings> RetentionSettings => Set<RetentionSettings>();
 
@@ -218,6 +222,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         rule.Property(r => r.Kind).HasConversion<string>().HasMaxLength(16);
         rule.Property(r => r.ErrorGroupService).HasMaxLength(AlertRule.MaxErrorGroupFilterLength);
         rule.Property(r => r.ErrorGroupEnvironment).HasMaxLength(AlertRule.MaxErrorGroupFilterLength);
+        rule.Property(r => r.RunAsUserId).HasMaxLength(450);
+        rule.Property(r => r.RunScopeKey).HasMaxLength(AccessScope.KeyLength);
 
         // Rule ↔ channel links (with each channel's delivery state): deleting a rule drops its links; a channel still
         // linked to a rule can't be deleted.
@@ -229,6 +235,15 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                 j.ToTable("AlertRuleChannels");
                 j.HasKey(x => new { x.ChannelId, x.RuleId });
                 j.Property(x => x.NotificationError).HasMaxLength(AlertRule.MaxErrorLength);
+                j.Property(x => x.NotificationErrorScopeKey).HasMaxLength(AccessScope.KeyLength);
+                j.Property(x => x.ChangedByUserId).HasMaxLength(450);
+                j.Property(x => x.ChangedUnderPolicies).HasConversion(
+                    v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+                    v => JsonSerializer.Deserialize<List<string>>(v!, (JsonSerializerOptions?)null),
+                    new ValueComparer<List<string>?>(
+                        (a, b) => a == null ? b == null : b != null && a.SequenceEqual(b),
+                        v => v == null ? 0 : v.Aggregate(0, (hash, key) => HashCode.Combine(hash, key)),
+                        v => v == null ? null : v.ToList()));
             });
 
         // Rule ↔ signal links (the signals narrowing its query): deleting a rule drops its links; a signal still linked
@@ -264,6 +279,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         group.Property(g => g.Name).HasMaxLength(AlertGroupState.MaxNameLength);
         group.Property(g => g.Values).HasMaxLength(AlertGroupState.MaxValuesLength);
         group.Property(g => g.Status).HasConversion<string>().HasMaxLength(16);
+        group.Property(g => g.ScopeKey).HasMaxLength(AccessScope.KeyLength);
         group.Property(g => g.Shortened).HasConversion(
             v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
             v => JsonSerializer.Deserialize<List<string>>(v, (JsonSerializerOptions?)null) ?? new(),
@@ -297,6 +313,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         history.Property(h => h.Delivery).HasConversion<string>().HasMaxLength(16);
         history.Property(h => h.GroupId).HasMaxLength(AlertGroupState.IdLength);
         history.Property(h => h.GroupName).HasMaxLength(AlertGroupState.MaxNameLength);
+        history.Property(h => h.ScopeKey).HasMaxLength(AccessScope.KeyLength);
         history.HasIndex(h => new { h.RuleId, h.Id });
         history.HasOne<AlertRule>().WithMany().HasForeignKey(h => h.RuleId).OnDelete(DeleteBehavior.Cascade);
 
@@ -453,6 +470,17 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         audit.HasIndex(e => e.Timestamp);
         audit.HasIndex(e => e.Action);
 
+        var policy = modelBuilder.Entity<AccessPolicy>();
+        policy.Property(p => p.Name).HasMaxLength(AccessPolicy.MaxNameLength);
+        policy.HasIndex(p => p.Name).IsUnique();
+        policy.Property(p => p.Description).HasMaxLength(AccessPolicy.MaxDescriptionLength);
+        policy.Property(p => p.Filter).HasMaxLength(TellTail.Query.TqlParser.MaxLength);
+        policy.Property(p => p.Version).IsConcurrencyToken();
+        policy.Property(p => p.HiddenAttributes).HasConversion(StringListConverter, StringListComparer);
+        policy.Property(p => p.Roles).HasConversion(StringListConverter, StringListComparer);
+        policy.Property(p => p.UserIds).HasConversion(StringListConverter, StringListComparer);
+        policy.Property(p => p.ApiKeyIds).HasConversion(IntListConverter, IntListComparer);
+
         var apiKey = modelBuilder.Entity<ApiKey>();
         apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);
         apiKey.Property(k => k.TokenHash).HasMaxLength(64);
@@ -478,6 +506,21 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                     (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, s) => HashCode.Combine(hash, s)), v => v.ToList()))
             .HasDefaultValue(new List<string>());
     }
+
+    // A list of strings as one JSON text column: ["a","b"].
+    private static readonly ValueConverter<List<string>, string> StringListConverter = new(
+        v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+        v => JsonSerializer.Deserialize<List<string>>(v, (JsonSerializerOptions?)null) ?? new());
+
+    private static readonly ValueComparer<List<string>> StringListComparer = new(
+        (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, s) => HashCode.Combine(hash, s)), v => v.ToList());
+
+    private static readonly ValueConverter<List<int>, string> IntListConverter = new(
+        v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+        v => JsonSerializer.Deserialize<List<int>>(v, (JsonSerializerOptions?)null) ?? new());
+
+    private static readonly ValueComparer<List<int>> IntListComparer = new(
+        (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, i) => HashCode.Combine(hash, i)), v => v.ToList());
 
     // Rule lists are stored as one JSON text column: [{"Pattern":"*password*","Action":"Mask"}, ...].
     private static readonly JsonSerializerOptions RulesJson = new() { Converters = { new JsonStringEnumConverter() } };

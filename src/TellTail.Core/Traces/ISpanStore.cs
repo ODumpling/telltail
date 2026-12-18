@@ -12,7 +12,7 @@ public interface ISpanStore
 /// <summary>Read side of a span storage backend.</summary>
 public interface ITraceQuery
 {
-    /// <summary>Most spans <see cref="GetTraceAsync"/> returns for one trace.</summary>
+    /// <summary>Most spans <see cref="GetTraceAsync(string, int, CancellationToken)"/> returns for one trace.</summary>
     public const int MaxSpans = 10_000;
 
     /// <summary>
@@ -22,8 +22,14 @@ public interface ITraceQuery
     Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = MaxSpans, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Traces with at least one span that starts in the range and matches the filter, summarized over all their spans,
-    /// in <see cref="TraceSearch.Sort"/> order; at most <see cref="TraceSearch.Limit"/>.
+    /// As <see cref="GetTraceAsync(string, int, CancellationToken)"/>, only the spans matching <paramref name="filter"/> (a filter
+    /// parsed for <see cref="TqlTarget.Spans"/>: a caller's access policy); every span when null.
+    /// </summary>
+    Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit, Predicate? filter, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Traces with at least one span that starts in the range and matches the filter, summarized over all their spans
+    /// (those within <see cref="TraceSearch.Scope"/>), in <see cref="TraceSearch.Sort"/> order; at most <see cref="TraceSearch.Limit"/>.
     /// </summary>
     Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default);
 
@@ -62,6 +68,13 @@ public sealed record TraceSearch
 
     /// <summary>A TQL filter parsed for <see cref="TqlTarget.Spans"/>; a trace matches if any of its spans does.</summary>
     public Predicate? Filter { get; init; }
+
+    /// <summary>
+    /// A TQL filter parsed for <see cref="TqlTarget.Spans"/> (a caller's access policy) that every span the list reads must
+    /// match, for finding traces and for summarizing them alike: a span outside it is never matched or counted, and never
+    /// the root. Null for every span.
+    /// </summary>
+    public Predicate? Scope { get; init; }
 
     /// <summary>The time <c>now()</c> in the filter stands for; the current time when null.</summary>
     public DateTimeOffset? Now { get; init; }

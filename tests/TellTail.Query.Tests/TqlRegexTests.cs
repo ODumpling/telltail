@@ -40,6 +40,15 @@ public sealed class TqlRegexTests
     [InlineData(@"^[[:^digit:]x]+$", "ab", true)]
     [InlineData(@"\bfoo\b", "a foo.", true)]
     [InlineData(@"\bfoo\b", "afoo", false)]
+    // ASCII \b and \B: é, a combining mark and an Arabic digit aren't word characters.
+    [InlineData(@"\bfoo\b", "éfooé", true)]
+    [InlineData(@"\bfoo\b", "foo\u0301", true)]
+    [InlineData(@"foo\B", "foo٣", false)]
+    [InlineData(@"\bé", "é", false)]
+    [InlineData(@"\bé", "aé", true)]
+    [InlineData(@"^\Bé\B$", "é", true)]
+    [InlineData(@"^\b$", "", false)]
+    [InlineData(@"^\B$", "", true)]
     // Unicode general categories.
     [InlineData(@"^\p{L}+$", "Straße", true)]
     [InlineData(@"^\pL$", "𐐀", true)]
@@ -170,7 +179,7 @@ public sealed class TqlRegexTests
         string[] patterns =
         [
             @"\p{L}", @"\PL", @"[^\p{L}]", @"\p{Lo}", @"\p{L}+\n", @"\n", ".", "(?s).", @"\p{L}$", @"\n$", @"(?m)\p{L}$", @"\p{L}\z",
-            @"\p{L}\n\z", @"[\p{L}\n]+$", @"(?i)\p{Lu}\n", @"\b\p{L}", @"\p{L}\b", @"\B$", @"\p{N}|\n", "^$", "(?m)^$", @"(?s)\p{L}.$",
+            @"\p{L}\n\z", @"[\p{L}\n]+$", @"(?i)\p{Lu}\n", @"\ba", @"a\b", @"\p{N}|\n", "^$", "(?m)^$", @"(?s)\p{L}.$",
             "(?m)$^", @"\za", "a^", "(?:)a",
         ];
         string[] values = ["", "\n", "a", "a\n", "done\n", "a\nb", "1\n", "😀\n", "\n\n", "é\n", "ab\n\n", " \n", "\U000103FFa"];
@@ -221,6 +230,58 @@ public sealed class TqlRegexTests
         var matcher = TqlRegex.Compile(@"(?:\p{L}{10}){10}");
         Assert.True(matcher.LinearIsMatch(new string('é', 150)));
     }
+
+    /// <summary>A pattern too large for the linear-time engine, on a value the backtracking one runs out of time on.</summary>
+    public static readonly (string Pattern, string Value) Undecidable =
+        (string.Concat(Enumerable.Repeat("[ab]{1000}[cd]", 10)), new string('a', 200_000));
+
+    [Fact]
+    public void A_value_neither_engine_can_judge_in_time_is_undecided()
+    {
+        var matcher = TqlRegex.Compile(Undecidable.Pattern);
+
+        Assert.Null(matcher.Decide(Undecidable.Value));
+        Assert.False(matcher.IsMatch(Undecidable.Value));
+        Assert.False(matcher.TryExtract(Undecidable.Value, 1, out _));
+        Assert.Null(matcher.Extract(Undecidable.Value));
+
+        // Decided values: a match, and no match.
+        Assert.True(matcher.Decide(string.Concat(Enumerable.Repeat(new string('a', 1000) + "c", 10))));
+        Assert.False(matcher.Decide("abc"));
+        Assert.True(matcher.TryExtract("abc", 1, out var none));
+        Assert.Null(none);
+    }
+
+    [Fact]
+    public void What_the_linear_engine_may_misread_is_undecided_only_for_values_that_time_out()
+    {
+        // Warmed up: the first match compiles the engine's code, which can take longer than a value may.
+        var boundary = TqlRegex.Compile(@"^(a|aa)+\b$");
+        boundary.Decide("aa");
+        Assert.False(boundary.Decide(new string('a', 60) + "!"));
+        Assert.Null(boundary.Decide(new string('a', 60) + "é!"));
+        Assert.False(boundary.Decide("é"));
+        Assert.True(boundary.Decide("aa"));
+
+        var group = TqlRegex.Compile("^(a|aa)+b?$");
+        group.TryExtract("a", 1, out _);
+        Assert.True(group.TryExtract(new string('a', 60) + "!", 1, out var extracted));
+        Assert.Null(extracted);
+        Assert.True(group.TryExtract("aab", 1, out extracted));
+        Assert.Equal("a", extracted);
+        Assert.True(group.TryExtract("c", 1, out extracted));
+        Assert.Null(extracted);
+    }
+
+    [Theory]
+    [InlineData(@"\p{L}", true)]
+    [InlineData(@"[^\PN]", true)]
+    [InlineData("(?i)é", true)]
+    [InlineData("(?i:[a-é])", true)]
+    [InlineData("é", false)]
+    [InlineData(@"(?i)^[^a-z\W]+\b[[:alpha:]]k$", false)]
+    public void Says_when_a_pattern_follows_an_engines_unicode_tables(string pattern, bool expected) =>
+        Assert.Equal(expected, TqlRegex.Compile(pattern).DependsOnUnicodeTables);
 
     [Fact]
     public void After_a_timeout_later_values_skip_the_backtracking_engine()

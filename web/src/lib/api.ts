@@ -66,7 +66,19 @@ export type Role = 'Admin' | 'Editor' | 'Viewer'
 /** Highest first. */
 export const roles: readonly Role[] = ['Admin', 'Editor', 'Viewer']
 
-export type AuthUser = { userName: string; role: Role | null }
+/**
+ * What access policies (#181) take away from the signed-in user: `null` when none apply. `filtersRows`: they read only
+ * some events and spans, so reads a row filter can't narrow (error groups, service performance, the service map,
+ * profiles, storage totals) are refused; `hidden`: attribute names (as TQL writes them) kept from them; `refused`: what
+ * is refused even without a row filter, as a policy hides an attribute it is made from; `problem`: a policy can't be
+ * applied, so they read nothing.
+ */
+export type UserAccess = { policies: string[]; filtersRows: boolean; hidden: string[]; refused: SourcedRead[]; problem: string | null }
+
+/** Reads refused when a policy hides an attribute they are made from: error groups, the service map, HTTP checks. */
+export type SourcedRead = 'errors' | 'serviceMap' | 'httpChecks'
+
+export type AuthUser = { userName: string; role: Role | null; access?: UserAccess | null }
 
 /**
  * `enabled: false` means sign-in is turned off (local dev): no setup, no login. `oidc` and `saml` are set when that
@@ -1886,6 +1898,55 @@ export async function deleteUser(id: string): Promise<void> {
   await send('DELETE', `/api/users/${encodeURIComponent(id)}`)
 }
 
+/**
+ * An access policy (#181): its `filter` (TQL) is ANDed into every read of the callers it applies to, its
+ * `hiddenAttributes` are kept from them. It applies to users of `roles`, to `userIds` and to read keys `apiKeyIds`;
+ * never to an Admin. `problem`: why it can't be applied (its callers then read nothing).
+ */
+export type AccessPolicy = {
+  id: number
+  name: string
+  description: string | null
+  filter: string | null
+  hiddenAttributes: string[]
+  roles: Role[]
+  userIds: string[]
+  apiKeyIds: number[]
+  createdAt: string
+  updatedAt: string
+  version: number
+  problem: string | null
+}
+
+/** `version`: the one read, so saving over someone else's change is refused (409). */
+export type AccessPolicyInput = {
+  name: string
+  description: string | null
+  filter: string | null
+  hiddenAttributes: string[]
+  roles: Role[]
+  userIds: string[]
+  apiKeyIds: number[]
+  version?: number
+}
+
+export const accessPoliciesQuery = queryOptions({
+  queryKey: ['access-policies'],
+  queryFn: () => getJson<AccessPolicy[]>('/api/access-policies'),
+})
+
+export async function createAccessPolicy(input: AccessPolicyInput): Promise<AccessPolicy> {
+  return (await (await send('POST', '/api/access-policies', input)).json()) as AccessPolicy
+}
+
+export async function updateAccessPolicy(id: number, input: AccessPolicyInput): Promise<AccessPolicy> {
+  return (await (await send('PUT', `/api/access-policies/${id}`, input)).json()) as AccessPolicy
+}
+
+export async function deleteAccessPolicy(id: number): Promise<void> {
+  await send('DELETE', `/api/access-policies/${id}`)
+}
+
 export type AuditOutcome = 'success' | 'failure'
 
 /** One audited action. `actor.name` is a snapshot (for a failed sign-in, the user name that was tried). */
@@ -2314,6 +2375,11 @@ export type AlertRule = Omit<AlertRuleInput, 'anomaly'> & {
   id: number
   /** An anomaly rule's settings and baseline; null for a threshold rule. */
   anomaly?: AlertAnomaly | null
+  /**
+   * Who the rule reads as (#181): the user who last saved it (saving it makes it read as whoever saves). Null when it
+   * reads everything, when that user is gone, and for Viewers.
+   */
+  runAs?: string | null
   state: AlertState
   createdAt: string
   updatedAt: string

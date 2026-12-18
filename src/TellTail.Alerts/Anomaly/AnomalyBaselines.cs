@@ -5,6 +5,7 @@ using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Data;
@@ -30,21 +31,27 @@ public sealed record Learned(IReadOnlyList<LearnedSeries> Series, HistoryRead Re
 /// </summary>
 public sealed partial class AnomalyBaselines(
     MetadataDbContext db,
-    IEventQuery events,
-    IMetricQuery metrics,
+    AlertReads reads,
     MetadataRestoreGate restores,
     IOptions<AlertOptions> options,
     IOptions<QueryLimitOptions> limits,
     ILogger<AnomalyBaselines> logger)
 {
     /// <summary>
-    /// What a rule's baselines are learned from, as 32 hex digits: its query, window, signals (their filters and groups)
+    /// What a rule's baselines are learned from, as 32 hex digits: its query, window, the scope it reads through
+    /// (<see cref="AlertRule.RunScopeKey"/>), signals (their filters and groups)
     /// and the definitions of the computed fields those use (<paramref name="computed"/>, as they are now). Baselines of
     /// another basis are stale (the rule, or a computed field it uses, changed) and aren't used. Needs the rule's signals.
     /// </summary>
     public static string Basis(AlertRule rule, ComputedFields computed)
     {
         var text = new StringBuilder(rule.Query).Append('\n').Append(rule.Window.Ticks.ToString(CultureInfo.InvariantCulture));
+        if (rule.RunScopeKey is { } scope)
+        {
+            // Read through another scope, it reads other rows.
+            text.Append("\nscope ").Append(scope);
+        }
+
         foreach (var signal in rule.Signals.OrderBy(s => s.Id))
         {
             text.Append('\n').Append(signal.Id.ToString(CultureInfo.InvariantCulture)).Append('\u001f').Append(signal.Filter).Append('\u001f').Append(signal.Group);
@@ -108,35 +115,35 @@ public sealed partial class AnomalyBaselines(
     public static readonly TimeSpan SlowRefresh = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// <see cref="AnomalyHistory.ReadAsync"/> under this server's limits: <c>Alerts:Anomaly:MaxRows</c> per series, for up
+    /// <see cref="AnomalyHistory.ReadAsync"/> under this server's limits, as <paramref name="scope"/> reads: <c>Alerts:Anomaly:MaxRows</c> per series, for up
     /// to <c>Alerts:MaxGroupsPerRule</c> series, and <c>Alerts:Anomaly:MaxReadRows</c> in all (<paramref name="preview"/>: a
     /// preview's share of it, <see cref="AnomalyOptions.PreviewRowLimit"/>).
     /// </summary>
     public Task<HistoryRead> ReadAsync(
-        AnomalyQuery query, TimeSpan window, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now, int groupsHint, CancellationToken cancellationToken,
+        AnomalyQuery query, AccessScope scope, TimeSpan window, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now, int groupsHint, CancellationToken cancellationToken,
         bool preview = false) =>
         AnomalyHistory.ReadAsync(
-            events, metrics, query, window, from, to, now, Math.Clamp(limits.Value.MaxRows, 1, EventAggregation.MaxLimit), options.Value.Anomaly.RowLimit,
+            reads.Store.EventsFor(scope), reads.Store.MetricsFor(scope), query, window, from, to, now, Math.Clamp(limits.Value.MaxRows, 1, EventAggregation.MaxLimit), options.Value.Anomaly.RowLimit,
             options.Value.GroupCap, preview ? options.Value.Anomaly.PreviewRowLimit : options.Value.Anomaly.ReadRowLimit, limits.Value.Timeout, groupsHint,
             cancellationToken);
 
     /// <summary>
-    /// Learns <paramref name="query"/>'s baselines from its history up to <paramref name="now"/>: one per series, for
+    /// Learns <paramref name="query"/>'s baselines from its history (as <paramref name="scope"/> reads it: the rule's user's, <see cref="AlertReads"/>) up to <paramref name="now"/>: one per series, for
     /// at most <paramref name="groupCap"/> groups (the ones with the most history, then the largest values).
     /// <paramref name="groupsHint"/>: how many groups it had before, to size the reads. <paramref name="preview"/>: read
     /// a preview's share of the rows.
     /// </summary>
     public async Task<Learned> LearnAsync(
-        AnomalyQuery query, TimeSpan window, DateTimeOffset now, int groupCap, int groupsHint, CancellationToken cancellationToken, bool preview = false)
+        AnomalyQuery query, AccessScope scope, TimeSpan window, DateTimeOffset now, int groupCap, int groupsHint, CancellationToken cancellationToken, bool preview = false)
     {
         var limit = limits.Value;
         var lookback = Lookback(options.Value, limit);
-        var read = await ReadAsync(query, window, now - lookback, now, now, groupsHint, cancellationToken, preview);
+        var read = await ReadAsync(query, scope, window, now - lookback, now, now, groupsHint, cancellationToken, preview);
 
         // An ungrouped count is 0 (not unknown) from when the store has events: its history starts then, not at its first.
         if (query.Counts && !query.Grouped && query.Events is not null && !read.Shortened)
         {
-            var start = await AnomalyHistory.EventsStartAsync(events, read.From, read.To, now, limit.Timeout, cancellationToken);
+            var start = await AnomalyHistory.EventsStartAsync(reads.Store.EventsFor(scope), read.From, read.To, now, limit.Timeout, cancellationToken);
             var series = read.Series.FirstOrDefault() ?? new SeriesHistory(null, read.From, window);
             if (start is { } first)
             {
@@ -177,7 +184,8 @@ public sealed partial class AnomalyBaselines(
     /// <summary>
     /// Learns an anomaly rule's baselines afresh and replaces its stored ones, recording when, from what
     /// (<see cref="AlertRule.BaselineBasis"/>) and any error (the stored ones are then kept). False if the rule doesn't
-    /// exist or isn't an anomaly rule. Not saved when the metadata was restored meanwhile.
+    /// exist or isn't an anomaly rule, or reads through another access scope now than its state was read through: it is
+    /// learned once its next evaluation has read through that one. Not saved when the metadata was restored meanwhile.
     /// </summary>
     public async Task<bool> RefreshAsync(int ruleId, DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -202,7 +210,13 @@ public sealed partial class AnomalyBaselines(
             var query = AnomalyQuery.Resolve(rule.Query, rule.Signals, computed);
             var hint = await db.AlertBaselines.CountAsync(b => b.RuleId == ruleId, deadline.Token);
             kept = await db.AlertBaselines.AnyAsync(b => b.RuleId == ruleId && b.Basis == basis, deadline.Token);
-            var learned = await LearnAsync(query, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);
+            var scope = await reads.ScopeAsync(rule, deadline.Token);
+            if (AlertScopes.KeyOf(scope) != rule.RunScopeKey)
+            {
+                return false;
+            }
+
+            var learned = await LearnAsync(query, scope, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);
             rows = [.. learned.Series.Select(s => new AlertBaseline
             {
                 RuleId = ruleId,

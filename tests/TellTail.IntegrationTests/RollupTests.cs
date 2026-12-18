@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Access;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Rollups;
@@ -81,6 +82,44 @@ public sealed class RollupTests : IAsyncDisposable
         var fast = await QueryAsync(client, new { query, from, to });
         Assert.True(fast.TryGetProperty("rollup", out _), "No rollup used.");
         Assert.Equal(raw.GetProperty("rows").GetRawText(), fast.GetProperty("rows").GetRawText());
+    }
+
+    // A rollup counts every event: it answers a caller under an access policy only where it keeps what the policy's filter
+    // reads, and then only of their rows.
+    [Fact]
+    public async Task A_rollup_answers_a_restricted_caller_only_of_what_they_may_read()
+    {
+        var server = Server();
+        var admin = server.CreateAuthenticatedClient();
+        var viewer = server.CreateAuthenticatedClient(Role.Viewer);
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var now = DateTimeOffset.UtcNow;
+        var (from, to) = (now.AddDays(-4), now);
+        await IngestAsync(admin, now.AddDays(-3), now.AddHours(-1));
+        await CreateAsync(admin, new { name = "all", query = "select count(*)", interval = "1h" });
+        await CreateAsync(admin, new { name = "services", query = "select count(*), sum(bytes) group by @Service", interval = "1h" });
+        Assert.Null((await server.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
+        foreach (var policy in new object[]
+        {
+            new { name = "Service a", filter = "@Service = 'a'", hiddenAttributes = new[] { "bytes" }, roles = new[] { Role.Viewer } },
+            new { name = "Small", filter = "bytes < 10", roles = new[] { Role.Editor } },
+        })
+        {
+            Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/access-policies", policy, Ct)).StatusCode);
+        }
+
+        var everything = (await QueryAsync(admin, new { query = "select count(*)", from, to })).GetProperty("rows")[0][0].GetDouble();
+        var theirs = await QueryAsync(viewer, new { query = "select count(*)", from, to });
+        Assert.Equal("services", theirs.GetProperty("rollup").GetProperty("name").GetString());
+        Assert.Equal(everything / 2, theirs.GetProperty("rows")[0][0].GetDouble(), 1d);
+        await AssertFromRollupAsync(viewer, "select count(*) group by @Service", from, to);
+        var refused = await viewer.PostAsJsonAsync("/api/query", new { query = "select sum(bytes) group by @Service", from, to }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+
+        // Neither rollup knows which events the other policy lets through: the events answer.
+        var small = await QueryAsync(editor, new { query = "select count(*) group by @Service", from, to });
+        Assert.False(small.TryGetProperty("rollup", out _));
+        Assert.Equal("""[["a",5],["b",5]]""", small.GetProperty("rows").GetRawText());
     }
 
     [Fact]
@@ -1264,7 +1303,7 @@ public sealed class RollupTests : IAsyncDisposable
             }
         };
         await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(
-            new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = now.AddDays(-30), To = now, Now = now }, Ct);
+            new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = now.AddDays(-30), To = now, Now = now }, AccessScope.Unrestricted, Ct);
 
         Assert.Contains(store.Read, r => keys[r.Key] == "widest" && r.Events.To == middle);
         Assert.Contains(store.Read, r => keys[r.Key] == "widest" && r.Events.To != middle && r.Events.From < now.AddDays(-20));
@@ -1291,7 +1330,7 @@ public sealed class RollupTests : IAsyncDisposable
         store.Counting = (read, _) => Task.FromResult<long?>(keys[read.Key] switch { "widest" => 1_000, "second" => 900, "more" => 2_000, _ => 3_000 });
 
         await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(
-            new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = now.AddDays(-30), To = now, Now = now }, Ct);
+            new EventAggregation { Query = TqlParser.ParseAggregate(Query), From = now.AddDays(-30), To = now, Now = now }, AccessScope.Unrestricted, Ct);
         Assert.Equal("most", keys[Assert.Single(store.Read, r => r.Events.Query.GroupBy.Count > 0).Key]);
         Assert.All(
             store.Read.Where(r => r.Events.Query.GroupBy.Count == 0).GroupBy(r => (keys[r.Key], r.Events.From, r.Events.To)),
@@ -1458,7 +1497,7 @@ public sealed class RollupTests : IAsyncDisposable
         // The next morning, before the hour the hourly one ends in comes round.
         var now = day.AddDays(1).AddHours(7.8);
         var result = await server.Services.GetRequiredService<RollupPlanner>().TryAggregateAsync(
-            new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), From = day, To = now, Now = now }, Ct);
+            new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), From = day, To = now, Now = now }, AccessScope.Unrestricted, Ct);
         Assert.Equal("daily", result?.Rollup?.Name);
         Assert.Equal(9d, Convert.ToDouble(Assert.Single(result!.Rows)[0], CultureInfo.InvariantCulture));
     }

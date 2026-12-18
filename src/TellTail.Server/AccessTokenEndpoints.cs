@@ -14,7 +14,7 @@ public static class AccessTokenEndpoints
 {
     public static IEndpointRouteBuilder MapAccessTokenEndpoints(this IEndpointRouteBuilder app)
     {
-        var own = app.MapGroup($"{AuthEndpoints.Path}/tokens").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var own = app.MapGroup($"{AuthEndpoints.Path}/tokens").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         own.MapGet("", ListOwn).WithName("ListAccessTokens");
         own.MapPost("", Create).WithName("CreateAccessToken");
         own.MapDelete("/{id:int}", RevokeOwn).WithName("RevokeAccessToken");
@@ -25,20 +25,19 @@ public static class AccessTokenEndpoints
         return app;
     }
 
-    private static async Task<IResult> ListOwn(HttpContext http, UserManager<TellTailUser> users, UserAccessTokenService tokens, CancellationToken cancellationToken) =>
-        users.GetUserId(http.User) is { } userId
+    private static async Task<IResult> ListOwn(HttpContext http, UserAccessTokenService tokens, CancellationToken cancellationToken) =>
+        http.User.GetUserId() is { } userId
             ? TypedResults.Ok((await tokens.ListAsync(userId, cancellationToken)).Select(ToDto))
             : SignInOff();
 
     private static async Task<IResult> Create(
         CreateTokenRequest request,
         HttpContext http,
-        UserManager<TellTailUser> users,
         UserAccessTokenService tokens,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
-        if (users.GetUserId(http.User) is not { } userId)
+        if (http.User.GetUserId() is not { } userId)
         {
             return SignInOff();
         }
@@ -76,9 +75,9 @@ public static class AccessTokenEndpoints
     }
 
     private static async Task<IResult> RevokeOwn(
-        int id, HttpContext http, UserManager<TellTailUser> users, UserAccessTokenService tokens, IAuditLog audit, CancellationToken cancellationToken)
+        int id, HttpContext http, UserAccessTokenService tokens, IAuditLog audit, CancellationToken cancellationToken)
     {
-        if (users.GetUserId(http.User) is not { } userId)
+        if (http.User.GetUserId() is not { } userId)
         {
             return SignInOff();
         }

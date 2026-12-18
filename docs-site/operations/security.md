@@ -24,6 +24,8 @@ Each user has exactly one role. Admins manage users under **Settings › Users**
 
 The UI hides what a role can't do, and the server enforces it. Admins can't change their own role or disable or delete themselves, and at least one enabled Admin always remains.
 
+To limit which events, spans and attributes some Viewers, Editors or read keys can read (one tenant's, say, without emails), give them an [access policy](/operations/access-policies).
+
 ## API access
 
 - **Ingest** uses [API keys](/ingest/#api-keys), never the sign-in cookie. [Syslog](/ingest/syslog) and [GELF](/ingest/gelf) listeners (UDP, TCP and TLS) are the exception: they can't carry a key, so anyone who reaches their ports can send events (GELF over HTTP, `POST /ingest/gelf`, takes a key like other ingest). They are off by default; when on, bind them to an internal address and firewall them. TCP and TLS listeners cap open connections (`MaxConnections`) and close any that go quiet for `IdleTimeout`; while more than half the slots are taken, they also close any that have sent no complete message within `FirstMessageTimeout` (30 seconds; TLS: after the handshake), so silent connections can't hold every slot. GELF UDP listeners drop messages larger than `MaxMessageSize` once decompressed (128 KiB by default); that guard is per message, so a flood of small compressed datagrams is bounded by the listeners' memory budget (`MaxBufferedBytes`) and, once queued, by the ingest queue's count of events (`Ingest:QueueCapacity`), not their size.
@@ -333,6 +335,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 
 - Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user, a user without a TellTail password; LDAP and SAML sign-ins say `LDAP` or `SAML` and why one was refused), `auth.logout`
 - Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC or SAML identity or directory account linked to a user)
+- Access policies: `access_policy.create`, `access_policy.update`, `access_policy.delete` (the policy's name, whether it filters, what it hides, the roles it applies to and how many users and keys; never the filter, whose values the log shouldn't hold)
 - Access tokens: `access_token.create`, `access_token.revoke` (the token's name and expiry; never the token)
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `apikey.pipeline_update`, `pipeline.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals, computed fields, rollups: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.group_mute`, `alert.group_unmute`, `alert.group_delete`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`, `computed_field.create`, `computed_field.update`, `computed_field.delete`, `rollup.create`, `rollup.update`, `rollup.delete`, `rollup.rebuild`

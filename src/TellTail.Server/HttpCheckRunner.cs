@@ -294,6 +294,10 @@ public sealed partial class HttpCheckRunner(
         }
     }
 
+    /// <summary>The attributes <see cref="ToEvent"/> gives every run (besides the check's own properties).</summary>
+    public static readonly IReadOnlyList<string> EventAttributes =
+        ["CheckId", "CheckName", "Url", "Method", "Success", "Outcome", "DurationMs", "StatusCode", "Error", "CertificateExpiresInDays"];
+
     /// <summary>The run as an event (see the docs' HTTP checks page for its shape).</summary>
     public static LogEvent ToEvent(HttpCheck check, HttpCheckResult result)
     {

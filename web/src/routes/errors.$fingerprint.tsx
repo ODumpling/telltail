@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { AccessGate } from '@/components/role-gate'
 import { ErrorGroupPage } from '@/components/error-group-page'
 import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -10,6 +11,10 @@ export const Route = createFileRoute('/errors/$fingerprint')({
   },
   component: function ErrorGroupRoute() {
     const { fingerprint } = Route.useParams()
-    return <ErrorGroupPage key={fingerprint} fingerprint={fingerprint.toLowerCase()} />
+    return (
+      <AccessGate need="errors">
+        <ErrorGroupPage key={fingerprint} fingerprint={fingerprint.toLowerCase()} />
+      </AccessGate>
+    )
   },
 })

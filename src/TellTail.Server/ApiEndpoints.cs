@@ -39,6 +39,7 @@ public static class ApiEndpoints
         api.MapLookupTableEndpoints();
         api.MapForwardingEndpoints();
         api.MapUserEndpoints();
+        api.MapAccessPolicyEndpoints();
         api.MapAlertEndpoints();
         api.MapHttpCheckEndpoints();
         api.MapPluginEndpoints();

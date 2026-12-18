@@ -10,13 +10,14 @@ namespace TellTail.Server;
 /// Computed fields (<c>$name</c> in queries): <c>/api/computed-fields</c>. Viewers read them (the query editor suggests
 /// them, and event details show their values); Editors create, edit and delete them, as they do the signals, alert rules
 /// and dashboards that use them. A field in use can't be deleted or renamed, nor redefined so that what uses it stops
-/// parsing (409 naming them).
+/// parsing (409 naming them). One that a rule the caller's access policies keep from them uses (in its query or a signal)
+/// can't be changed or deleted by them (403, <see cref="AlertAccess.MayChangeComputedFieldAsync"/>).
 /// </summary>
 public static class ComputedFieldEndpoints
 {
     public static RouteGroupBuilder MapComputedFieldEndpoints(this RouteGroupBuilder api)
     {
-        var fields = api.MapGroup("/computed-fields").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var fields = api.MapGroup("/computed-fields").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         fields.MapGet("", List).WithName("ListComputedFields");
         fields.MapGet("/{id:int}", Get).WithName("GetComputedField");
 
@@ -51,10 +52,15 @@ public static class ComputedFieldEndpoints
     }
 
     private static async Task<IResult> Update(
-        int id, ComputedFieldInput request, ComputedFieldService fields, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+        int id, ComputedFieldInput request, ComputedFieldService fields, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeComputedFieldAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(AlertAccess.DefinitionDenied);
+        }
+
         var change = await fields.UpdateAsync(id, request, cancellationToken);
         if (Refused(change) is { } refused)
         {
@@ -71,10 +77,15 @@ public static class ComputedFieldEndpoints
         return TypedResults.Ok(ToDto(field));
     }
 
-    private static async Task<IResult> Delete(int id, ComputedFieldService fields, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(int id, ComputedFieldService fields, AlertAccess access, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (!await access.MayChangeComputedFieldAsync(id, cancellationToken))
+        {
+            return AccessControl.Denied(AlertAccess.DefinitionDenied);
+        }
+
         var change = await fields.DeleteAsync(id, cancellationToken);
         if (Refused(change) is { } refused)
         {

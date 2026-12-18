@@ -80,6 +80,10 @@ A result read partly from a rollup says so: `rollup` in the [API result](/refere
 icon in its header), saying when pointed at which buckets it read. Set `rollups: false` in the request to read the
 events alone (to compare).
 
+For a caller under [access policies](/operations/access-policies), the policies' filters count as part of the query's
+`where`: a rollup answers only if it matches with them (a policy of `@Service = 'api'` needs one grouped by `@Service`,
+or with that condition in its own `where`), and then only of the rows they may read.
+
 Everything else reads the events: piped and metric queries, the event list, alert rules (they look at recent minutes,
 where a rollup saves nothing), and a query over all time (no `from`) unless a rollup keeps its buckets for good (no
 **Keep for**) and has never expired any. A drilldown from a row opens the events, which may hold fewer than the row

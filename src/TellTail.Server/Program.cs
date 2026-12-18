@@ -73,6 +73,7 @@ try
     app.UseAuthorization();
     app.UsePublicApiKeys();
     app.UseRateLimiter();
+    app.UseAccessControl();
     app.MapApi();
     app.MapLiveTail();
     app.MapSpa();

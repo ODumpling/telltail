@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using TellTail.Core.Access;
 using TellTail.Core.Errors;
 using TellTail.Data;
 using TellTail.Data.Alerts;
@@ -25,7 +26,7 @@ public sealed record ErrorGroupFind(IReadOnlyList<AlertErrorGroup> Groups, int T
 /// environment, only groups with occurrences from it since they became new or regressed (at most
 /// <see cref="MaxMatchRange"/> back) count.
 /// </summary>
-public sealed class ErrorGroupAlerts(MetadataDbContext db, IErrorGroupQuery store)
+public sealed class ErrorGroupAlerts(MetadataDbContext db, StoreReads store)
 {
     /// <summary>Most groups one notification lists (all are counted).</summary>
     public const int MaxListed = 50;
@@ -45,8 +46,11 @@ public sealed class ErrorGroupAlerts(MetadataDbContext db, IErrorGroupQuery stor
     /// <summary>Where a rule that just became an error-group rule starts reading.</summary>
     public static DateTimeOffset Start(DateTimeOffset now) => now - Settle;
 
-    public async Task<ErrorGroupFind> FindAsync(AlertRule rule, DateTimeOffset now, CancellationToken cancellationToken)
+    /// <summary>What <paramref name="rule"/> finds now, reading as <paramref name="scope"/> (refused as <see cref="ScopedErrorGroupQuery.Demand"/> refuses it: groups span every event).</summary>
+    public async Task<ErrorGroupFind> FindAsync(AlertRule rule, AccessScope scope, DateTimeOffset now, CancellationToken cancellationToken)
     {
+        ScopedErrorGroupQuery.Demand(scope);
+        var reads = store.ErrorGroupsFor(scope);
         var until = now - Settle;
         var since = rule.ErrorGroupsCheckedUntil ?? until;
         if (until <= since)
@@ -80,7 +84,7 @@ public sealed class ErrorGroupAlerts(MetadataDbContext db, IErrorGroupQuery stor
                     Fingerprints = chunk,
                     Limit = chunk.Length,
                 };
-                matching.UnionWith((await store.ListErrorGroupsAsync(search, cancellationToken)).Groups.Select(g => g.Fingerprint));
+                matching.UnionWith((await reads.ListErrorGroupsAsync(search, cancellationToken)).Groups.Select(g => g.Fingerprint));
             }
 
             found.RemoveAll(f => !matching.Contains(f.Row.Fingerprint));

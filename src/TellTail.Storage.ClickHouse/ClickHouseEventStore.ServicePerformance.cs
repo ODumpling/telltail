@@ -17,9 +17,10 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
     /// Past this many bytes, a service performance query's deduplicating aggregation, its aggregation by service, name
     /// or step, and the sort that ranks the services or operations spill to disk rather than hold every request (or row)
     /// in memory (the sort's limit is shared across its streams, and it spills whatever the server's free memory).
+    /// <see cref="ClickHouseOptions.ServicePerformanceSpillBytes"/>; 0 sends no limit (the server's settings decide).
     /// Settable so tests run the spilling paths on a few spans.
     /// </summary>
-    internal long ServicePerformanceSpillBytes { get; set; } = 512L * 1024 * 1024;
+    internal long ServicePerformanceSpillBytes { get; set; } = ClickHouseOptions.DefaultSpillBytes;
 
     public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
         (await GetRequestStatsAsync(query, "request_service", null, cancellationToken)).Rows;
@@ -187,19 +188,33 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
-        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken);
+        }, PerformanceSettings(ranked: true), smallSortBlocks: true, cancellationToken, sortByBytes: ServicePerformanceSpillBytes > 0);
     }
 
     // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to
     // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause), and so
-    // does a ranked read's sort.
+    // does a ranked read's sort. On a server whose aggregations don't measure their own size, the aggregation by service
+    // or name, fed by the merge of the deduplication's spilled files, spills by its keys rather than after each block it
+    // receives, in a ranked read (SpillAggregationsByKeys): ranking 250,000 operations with 2 KiB names at a 32 MiB limit
+    // on 25.8 (4 cores) wrote 61 files rather than 322, and peaked at 304 rather than 402 to 412 MiB, in half the time.
+    // The series and the histogram aggregate a few steps or buckets, which never reach its keys. A ranked read goes
+    // through ReadSpillingSortAsync, which a server that rejects those settings gets again without them.
     private Dictionary<string, object> PerformanceSettings(bool ranked = false)
     {
-        var settings = new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = ServicePerformanceSpillBytes };
+        var settings = new Dictionary<string, object>();
+        if (ServicePerformanceSpillBytes > 0)
+        {
+            settings["max_bytes_before_external_group_by"] = ServicePerformanceSpillBytes;
+            if (ranked)
+            {
+                settings["max_bytes_before_external_sort"] = ServicePerformanceSpillBytes;
+            }
+        }
+
         if (ranked)
         {
-            settings["max_bytes_before_external_sort"] = ServicePerformanceSpillBytes;
             settings["force_grouping_standard_compatibility"] = 1;
+            AddAggregationSpill(settings, ServicePerformanceSpillBytes);
         }
 
         AddTwoLevelAggregation(settings);
@@ -208,7 +223,7 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
 
     /// <summary>
     /// The requests (of the service and operation when set) starting in [<paramref name="from"/>,
-    /// <see cref="ServicePerformanceQuery.To"/>), each once (its first copy, as <see cref="GetTraceAsync"/>: a GROUP BY
+    /// <see cref="ServicePerformanceQuery.To"/>), each once (its first copy, as <see cref="GetTraceAsync(string, int, CancellationToken)"/>: a GROUP BY
     /// rather than a sort), as request_service, request_name, request_start, request_duration, request_status and
     /// is_current (in the range rather than the previous period). The table's order (service, start) prunes by service.
     /// </summary>

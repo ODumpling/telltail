@@ -16,7 +16,7 @@ public static class RollupEndpoints
 {
     public static RouteGroupBuilder MapRollupEndpoints(this RouteGroupBuilder api)
     {
-        var rollups = api.MapGroup("/rollups").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        var rollups = api.MapGroup("/rollups").RequireAuthorization(UserAuthentication.ViewerPolicy).WithDataAccess(DataAccess.None);
         rollups.MapGet("", List).WithName("ListRollups");
         rollups.MapGet("/{id:int}", Get).WithName("GetRollup");
 

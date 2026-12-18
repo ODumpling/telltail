@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Access;
 using TellTail.Core.Events;
 using TellTail.Core.Rollups;
 using TellTail.Data;
@@ -93,7 +94,7 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// separate): over such times the result counts what was stored then.
 /// </remarks>
 public sealed partial class RollupPlanner(
-    RollupCatalog catalog, IRollupStore store, IEventQuery events, IOptions<QueryLimitOptions> limits, TimeProvider time,
+    RollupCatalog catalog, IRollupStore store, StoreReads reads, IOptions<QueryLimitOptions> limits, TimeProvider time,
     ILogger<RollupPlanner> logger)
 {
     // The most rollups whose events are counted to choose one (those covering the most of the range).
@@ -115,13 +116,29 @@ public sealed partial class RollupPlanner(
 
     private static readonly AggregateQuery CountQuery = TqlParser.ParseAggregate("select count(*)");
 
-    /// <summary>The query's result from a rollup, or null when none can answer it (read the events instead).</summary>
-    public async Task<AggregateResult?> TryAggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken)
+    // The events as stored: what is read of them and of the rollups alike is the query, with the caller's policies in it.
+    private readonly IEventQuery events = reads.Events;
+
+    /// <summary>
+    /// The query's result from a rollup, or null when none can answer it (read the events instead). A rollup counts every
+    /// event, so one answers a caller under access policies (<paramref name="access"/>, #181) only as it would the query
+    /// with their filter in its <c>where</c>: where it keeps what that reads.
+    /// </summary>
+    public async Task<AggregateResult?> TryAggregateAsync(EventAggregation aggregation, AccessScope access, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(aggregation);
+        ArgumentNullException.ThrowIfNull(access);
         if (aggregation.Ranges is not null || aggregation.Query.Pipeline is not null)
         {
             return null;
+        }
+
+        if (access.IsRestricted)
+        {
+            // As the scoped reads do (ScopedEventQuery).
+            access.Demand(AccessNeed.Scoped);
+            access.CheckReads(aggregation.Query);
+            aggregation = aggregation with { Query = aggregation.Query with { Where = access.RestrictEvents(aggregation.Query.Where) } };
         }
 
         string? name = null;
