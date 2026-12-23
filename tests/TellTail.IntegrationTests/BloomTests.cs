@@ -136,6 +136,68 @@ public sealed class BloomTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Where_stages_before_stats_skip_segments_like_the_filter()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, T0, "Payment DECLINED for order 7", "Payment declined for order 8");
+        var cache = await Seal(store, T0.AddHours(1), "Cache warmed");
+        var timeout = await Seal(store, T0.AddHours(2), "Timeout after 30s");
+        File.Delete(Path.Combine(_dataPath, cache.Path));
+        File.Delete(Path.Combine(_dataPath, timeout.Path));
+
+        // ANDed with the filter (and each other), the where stages pick the events, so their searches rule segments out
+        // as the filter's do: in any stage before stats, after eval, beside conditions on fields, without stats.
+        Assert.Equal(2.0, await Count(store, "| where 'declined' | stats count(*)"));
+        Assert.Equal(2.0, await Count(store, "| where @Message search 'declined' | stats count(*)"));
+        Assert.Equal(1.0, await Count(store, "@Level = 'Information' | where @Message ci_contains 'payment' | eval n = 1 | where 'order 7' and n = 1 | stats count(*)"));
+        Assert.Equal(2.0, await Count(store, "| where 'declined' or @Message search 'no such text' | stats count(*) by @Level | fields count(*)"));
+        Assert.Equal(2, (await Aggregate(store, "| where 'declined' | fields @Message")).Rows.Count);
+        Assert.Equal(5 * 2, store.SegmentsSkippedByBloom);
+
+        // What can't rule a segment out reads every segment, as in the filter.
+        foreach (var query in new[] { "| where not 'declined' | stats count(*)", "| where 'declined' or @Level = 'Error' | stats count(*)" })
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => Aggregate(store, query));
+        }
+    }
+
+    [Fact]
+    public async Task Conditions_on_fields_never_skip_a_segment()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, T0, "Payment declined for order 7");
+        await Seal(store, T0.AddHours(1), "Cache warmed");
+        await Seal(store, T0.AddHours(2), "Timeout after 30s");
+        var lookups = new QueryLookups().Add("levels", ["level", "note"], [["Information", "declined everywhere"]]);
+
+        // A field (of eval, parse or lookup) holds what it is defined as, not @Message, even under a name like its own or
+        // defined again after one made of @Message: a search of it says nothing of the segments' messages.
+        (string Query, double Count)[] queries =
+        [
+            ("| eval Message = 'declined' | where Message ci_contains 'declined' | stats count(*)", 3),
+            ("| eval m = @Message | eval m = 'card declined' | where m search 'declined' | stats count(*)", 3),
+            ("| eval m = @Message | where m ci_contains 'cache' | stats count(*)", 1),
+            (@"| parse @Message '^(\w+)' as first | where first ci_contains 'timeout' | stats count(*)", 1),
+            ("| lookup levels on level = @Level | where note ci_contains 'declined' | stats count(*)", 3),
+            ("| lookup levels on level = @Level | where 'no such text' or note search 'declined' | stats count(*)", 3),
+        ];
+
+        foreach (var (query, count) in queries)
+        {
+            store.Bloom = new BloomOptions { Enabled = false };
+            Assert.Equal(count, await Count(store, query, lookups));
+            store.Bloom = new BloomOptions();
+            Assert.Equal(count, await Count(store, query, lookups));
+        }
+
+        Assert.Equal(0, store.SegmentsSkippedByBloom);
+
+        // Beside a search of @Message, a condition on a field neither rules out nor keeps a segment.
+        Assert.Equal(1.0, await Count(store, "| lookup levels on level = @Level | where note ci_contains 'declined' and 'cache' | stats count(*)", lookups));
+        Assert.Equal(2, store.SegmentsSkippedByBloom);
+    }
+
     [Theory]
     [InlineData(4)]
     [InlineData(5)]
@@ -330,6 +392,12 @@ public sealed class BloomTests : IDisposable
 
     private static Task<IReadOnlyList<LogEvent>> Search(DuckDbEventStore store, string filter) =>
         store.SearchAsync(new EventSearch { Filter = TqlParser.Parse(filter), Limit = EventSearch.MaxLimit }, Ct);
+
+    private static Task<AggregateResult> Aggregate(DuckDbEventStore store, string query, QueryLookups? lookups = null) =>
+        store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate(query, lookups: lookups) }, Ct);
+
+    private static async Task<double> Count(DuckDbEventStore store, string query, QueryLookups? lookups = null) =>
+        Assert.IsType<double>((await Aggregate(store, query, lookups)).Rows[0][0]);
 
     private static async Task<SegmentInfo> Seal(DuckDbEventStore store, DateTimeOffset at, params string[] messages)
     {

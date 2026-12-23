@@ -966,6 +966,16 @@ public sealed record AggregateQuery(
     public Pipeline? Pipeline { get; init; }
 
     /// <summary>
+    /// The condition every event the query aggregates (or lists) meets: <see cref="Where"/> and, piped, the <c>where</c>
+    /// stages before <c>stats</c> (<see cref="Query.Pipeline.EventConditions"/>), ANDed as the query's SQL ANDs them; null
+    /// without any. A stage's condition on a field (of <c>eval</c>, <c>parse</c> or <c>lookup</c>) names the field (a
+    /// <see cref="ComputedProperty"/>), never what it is made of, so it says nothing about a built-in such as
+    /// <c>@Message</c>; a field can't rebind a built-in's name.
+    /// </summary>
+    public Predicate? EventFilter => (Pipeline?.EventConditions ?? []).Aggregate(
+        Where, (filter, condition) => filter is null ? condition : new AndPredicate(filter, condition, TextSpan.Between(filter.Span, condition.Span)));
+
+    /// <summary>
     /// The result columns: group keys then aggregates, named by their TQL text; a piped query's
     /// <see cref="Query.Pipeline.Columns"/>.
     /// </summary>

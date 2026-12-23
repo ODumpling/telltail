@@ -8,7 +8,8 @@ namespace TellTail.Storage.Embedded;
 // Token bloom sidecars: every event segment file written (seal, compaction, retention rewrite) gets a
 // `seg-<id>.bloom` next to it holding a TokenBloom of its messages' 4-grams, named in the catalog's `bloom` column and
 // retired with the segment. Searches and aggregates skip a segment whose sidecar proves no `@Message ci_contains` term
-// or `@Message search` term of the filter can match. A missing, unreadable or corrupt sidecar (or none: older segments, sidecars off) means the
+// or `@Message search` term of the filter (with a piped query's where stages before stats: AggregateQuery.EventFilter)
+// can match; a condition on a field of the pipeline (eval, parse, lookup) proves nothing. A missing, unreadable or corrupt sidecar (or none: older segments, sidecars off) means the
 // segment is scanned; its next rewrite writes a fresh one. Embedded only: the ClickHouse migration reads only the
 // Parquet files and the catalog's other columns.
 public sealed partial class DuckDbEventStore
