@@ -20,7 +20,9 @@ namespace TellTail.Storage.ClickHouse;
 /// is the highest of its <c>rollup_floors</c> rows, which only ever move it up. A range is written before the watermark
 /// moves past it, and the floor moves before buckets expire; a read checks the state before and after reading, so it
 /// never takes a range as covered that isn't there. Each start is a build of its own, which its state names: rows and
-/// floors are written, read and deleted for one build, so a writer still at an earlier one changes nothing read.
+/// floors are written, read and deleted for one build, so a writer still at an earlier one changes nothing read. An
+/// event migration from the embedded store brings its rollups as builds of their own (<see cref="ImportRollupAsync"/>),
+/// each with its restored mark (<see cref="RollupProgress.Restored"/>, step 12) if it had one.
 /// </summary>
 public sealed partial class ClickHouseEventStore : IRollupStore
 {
@@ -134,8 +136,90 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     }
 
     /// <inheritdoc />
-    /// <remarks>Nothing to clear: ClickHouse has no event data snapshots (its own backups restore the tables as they were), so no rollup here is ever marked restored.</remarks>
-    public Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    /// <remarks>
+    /// ClickHouse has no event data snapshots (its own backups restore the tables as they were): a rollup here is marked
+    /// restored only when an event migration brought it so from the embedded store (<see cref="ImportRollupAsync"/>).
+    /// </remarks>
+    public async Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default)
+    {
+        if (await RollupStateAsync(key, cancellationToken) is ({ Restored: not null } progress, var build, var version))
+        {
+            await SetStateAsync(key, build, progress with { Restored = null }, version, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// For an event migration from the embedded store (<c>ClickHouseMigration</c>): a rollup's build, how far it reaches
+    /// and its rows there (every version, not only the latest: an import writes each row once); null when it isn't here.
+    /// </summary>
+    internal async Task<(Guid Build, RollupProgress Progress, long Rows)?> RollupCopyAsync(Guid key, CancellationToken cancellationToken = default)
+    {
+        if (await RollupStateAsync(key, cancellationToken) is not ({ } progress, var build, _))
+        {
+            return null;
+        }
+
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("r_key", key);
+        parameters.AddParameter("r_build", build);
+        var rows = await ReadAsync("SELECT count() FROM rollup_rows WHERE key = {r_key:UUID} AND build = {r_build:UUID}", parameters, async reader =>
+            await reader.ReadAsync(cancellationToken) ? Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture) : 0L, cancellationToken);
+        return (build, progress, rows);
+    }
+
+    /// <summary>
+    /// For an event migration from the embedded store (<c>ClickHouseMigration</c>): replaces rollup
+    /// <paramref name="key"/> with the rows in the Parquet file <paramref name="file"/> (columns <c>bucket</c>,
+    /// <c>texts</c>, <c>numbers</c>, <c>vals</c>, as the embedded store keeps them; <paramref name="rows"/> of them) and
+    /// <paramref name="progress"/> (watermark, layout, floor and restored mark), as a build of its own: its rows and
+    /// floor go in first, checked by count, then its state, which at once replaces whatever the key held; the rows and
+    /// floors of every other build of the key go last. Its statements run under query ids starting with
+    /// <paramref name="queryId"/>, so a later run can end them. Refused when another state was written meanwhile.
+    /// </summary>
+    /// <returns>The build.</returns>
+    internal async Task<Guid> ImportRollupAsync(
+        Guid key, RollupProgress progress, string file, long rows, string queryId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+        var previous = await RollupStateAsync(key, cancellationToken);
+        var build = Guid.NewGuid();
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("r_key", key);
+        parameters.AddParameter("r_build", build);
+        if (rows > 0)
+        {
+            // GUIDs as text are safe literals (a stream's statement takes no parameters).
+            const string Structure = "bucket DateTime64(6, 'UTC'), texts Array(Nullable(String)), numbers Array(Nullable(Float64)), vals Array(Nullable(Float64))";
+            var insert =
+                "INSERT INTO rollup_rows (key, build, bucket, texts, numbers, vals, version) "
+                + $"SELECT toUUID('{key:D}'), toUUID('{build:D}'), bucket, texts, numbers, vals, {VersionNow} "
+                + $"FROM input('{Structure.Replace("'", "''", StringComparison.Ordinal)}') FORMAT Parquet";
+            await using var stream = File.OpenRead(file);
+            await PostAsync(insert, stream, queryId + "load", cancellationToken);
+        }
+
+        var inserted = await ReadAsync("SELECT count() FROM rollup_rows WHERE key = {r_key:UUID} AND build = {r_build:UUID}", parameters, async reader =>
+            await reader.ReadAsync(cancellationToken) ? Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture) : 0L, cancellationToken);
+        if (inserted != rows)
+        {
+            throw new InvalidOperationException($"Rollup {key} has {rows} rows but ClickHouse read {inserted}.");
+        }
+
+        if (progress.Floor is { } floor)
+        {
+            await AddFloorAsync(key, build, floor, cancellationToken);
+        }
+
+        await SetStateAsync(key, build, progress, previous?.Version, cancellationToken);
+        if ((await RollupStateAsync(key, cancellationToken))?.Build != build)
+        {
+            throw new InvalidOperationException($"Rollup {key} was started or moved by another writer meanwhile.");
+        }
+
+        await WriteAsync("DELETE FROM rollup_rows WHERE key = {r_key:UUID} AND build != {r_build:UUID}", parameters, cancellationToken);
+        await WriteAsync("DELETE FROM rollup_floors WHERE key = {r_key:UUID} AND build != {r_build:UUID}", parameters, cancellationToken);
+        return build;
+    }
 
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
     {
@@ -283,14 +367,15 @@ public sealed partial class ClickHouseEventStore : IRollupStore
 
         var where = key is null ? "" : " WHERE key = {r_key:UUID}";
         var states = await ReadAsync(
-            "SELECT key, watermark, signature, build, version FROM rollup_state FINAL" + where,
+            "SELECT key, watermark, signature, build, version, restored FROM rollup_state FINAL" + where,
             parameters,
             async reader =>
             {
                 var states = new Dictionary<Guid, RollupState>();
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    var progress = new RollupProgress(Utc(reader.GetValue(1)), reader.GetString(2));
+                    var progress = new RollupProgress(
+                        Utc(reader.GetValue(1)), reader.GetString(2), Restored: reader.IsDBNull(5) ? null : Utc(reader.GetValue(5)));
                     states[reader.GetGuid(0)] = new RollupState(progress, reader.GetGuid(3), Convert.ToUInt64(reader.GetValue(4), CultureInfo.InvariantCulture));
                 }
 
@@ -330,7 +415,8 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     // A state row (its floor aside: AddFloorAsync), at a version above the one it follows (after; null: none). Only while
     // that is still the latest: a leader that lost the lead, finishing a start or a write it read the state for before
     // its successor moved the watermark on, deleted the rollup or started it, changes nothing (two at the same instant
-    // may both land: the later wins, at worst a watermark back where the next pass builds again).
+    // may both land: the later wins, at worst a watermark back where the next pass builds again). The restored mark goes
+    // with it (progress.Restored: null but for a rollup an event migration brought so).
     private async Task SetStateAsync(Guid key, Guid build, RollupProgress progress, ulong? after, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
@@ -339,9 +425,16 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         parameters.AddParameter("r_signature", progress.Signature);
         parameters.AddParameter("r_watermark", Microseconds(progress.Watermark));
         parameters.AddParameter("r_after", after ?? 0);
+        var restored = "NULL";
+        if (progress.Restored is { } at)
+        {
+            parameters.AddParameter("r_restored", Microseconds(at));
+            restored = "{r_restored:DateTime64(9, 'UTC')}";
+        }
+
         await WriteAsync(
-            "INSERT INTO rollup_state (key, build, signature, watermark, version) "
-            + "SELECT {r_key:UUID}, {r_build:UUID}, {r_signature:String}, {r_watermark:DateTime64(9, 'UTC')}, "
+            "INSERT INTO rollup_state (key, build, signature, watermark, restored, version) "
+            + $"SELECT {{r_key:UUID}}, {{r_build:UUID}}, {{r_signature:String}}, {{r_watermark:DateTime64(9, 'UTC')}}, {restored}, "
             + $"{VersionAfter} "
             + "FROM (SELECT maxOrDefault(version) AS latest FROM rollup_state WHERE key = {r_key:UUID}) WHERE latest = {r_after:UInt64}",
             parameters,
@@ -362,7 +455,11 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     // A write's version: above r_after (the latest before it), and the ClickHouse server's clock (.NET ticks) as the
     // statement starts, its read of the events included, so rows written from a later read win whichever node writes them.
     private const string VersionAfter =
-        "greatest({r_after:UInt64} + 1, toUInt64(intDiv(toUnixTimestamp64Nano(now64(9)), 100)) + toUInt64(621355968000000000))";
+        "greatest({r_after:UInt64} + 1, " + VersionNow + ")";
+
+    // The ClickHouse server's clock (.NET ticks) as the statement starts: the version of an imported build's rows (no
+    // earlier rows of theirs to be above).
+    private const string VersionNow = "toUInt64(intDiv(toUnixTimestamp64Nano(now64(9)), 100)) + toUInt64(621355968000000000)";
 
     // A statement that writes, under a query id of its own: killed on the server when cancelled (or failing on the
     // client), as reads are (ReadAsync), with the read settings (an INSERT ... SELECT reads a query's worth of SQL).
@@ -385,6 +482,31 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         try
         {
             await _client.ExecuteNonQueryAsync(text, sent, new QueryOptions { QueryId = id, CustomSettings = custom }, cancellationToken);
+        }
+        catch
+        {
+            Kill();
+            throw;
+        }
+    }
+
+    // An insert of the rows in data, under query id id: killed on the server when cancelled (or failing on the client), as
+    // WriteAsync's statements are.
+    private async Task PostAsync(string sql, Stream data, string id, CancellationToken cancellationToken)
+    {
+        var killed = 0;
+        void Kill()
+        {
+            if (Interlocked.Exchange(ref killed, 1) == 0)
+            {
+                _ = KillAsync(_killer, id);
+            }
+        }
+
+        using var registration = cancellationToken.Register(Kill);
+        try
+        {
+            using var response = await _client.PostStreamAsync(sql, data, isCompressed: false, cancellationToken, new QueryOptions { QueryId = id });
         }
         catch
         {

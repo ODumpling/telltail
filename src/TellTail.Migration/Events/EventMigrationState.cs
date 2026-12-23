@@ -78,6 +78,14 @@ public sealed record SavedBaseline(
 public sealed record DayVersion(DateOnly Day, long Version, long Rows = 0);
 
 /// <summary>
+/// One rollup's copy by a cutover: its build in ClickHouse, and the rollup as the embedded store had it then (its
+/// progress, rows and their fingerprint, the sum of DuckDB's hash of each row).
+/// </summary>
+public sealed record RollupCheckpoint(
+    Guid Build, string Signature, DateTimeOffset Watermark, DateTimeOffset? Floor, DateTimeOffset? Restored, long Rows, string Print,
+    DateTimeOffset CopiedAt);
+
+/// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment
 /// checkpoints. It lives next to the data it describes, so the CLI and the server (which dual-writes while it says
 /// <see cref="EventMigrationPhase.Backfilling"/> and switches to ClickHouse once it says
@@ -122,6 +130,12 @@ public sealed record EventMigrationState
 
     /// <summary>ClickHouse's rows and fingerprints per day, as last counted while the server ran (<c>null</c>: none).</summary>
     public SavedBaseline? Baseline { get; init; }
+
+    /// <summary>
+    /// The rollups a cutover copied, by data key: a cutover that runs again (after one that stopped or refused) copies
+    /// again only those that changed in the embedded store since, or in ClickHouse.
+    /// </summary>
+    public IReadOnlyDictionary<Guid, RollupCheckpoint> Rollups { get; init; } = new Dictionary<Guid, RollupCheckpoint>();
 
     public static string PathIn(string dataPath) => Path.Combine(dataPath, FileName);
 

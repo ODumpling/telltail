@@ -462,7 +462,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
 
         using var ch = fixture.Client(database);
         await ch.ExecuteNonQueryAsync("INSERT INTO rollup_rows SELECT key, build, bucket, texts, numbers, vals, 9000000000000000000 FROM rollup_rows FINAL", null, null, Ct);
-        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state SELECT key, build, signature, watermark, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("INSERT INTO rollup_state (key, build, signature, watermark, version) SELECT key, build, signature, watermark, 9000000000000000000 FROM rollup_state FINAL", null, null, Ct);
         await ch.ExecuteNonQueryAsync("DELETE FROM events WHERE service = 'gone'", null, null, Ct);
 
         await store.WriteRollupAsync(new RollupWrite(key, shape, from, from.AddHours(1), Advance: false), Ct);

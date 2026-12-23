@@ -173,7 +173,14 @@ public abstract class StorageBackend : IAsyncLifetime
     }
 
     /// <summary>Writes the batches in order with a <see cref="CheckpointAsync"/> between each two.</summary>
-    public async Task SeedAsync(Dataset dataset, params Batch[] batches)
+    public Task SeedAsync(Dataset dataset, params Batch[] batches) => SeedAsync(dataset, null, batches);
+
+    /// <summary>
+    /// Writes the batches in order with a <see cref="CheckpointAsync"/> between each two, then runs
+    /// <paramref name="beforeFinish"/> on the data set before it is finished (on <see cref="MigratedBackend"/>: on the
+    /// embedded store, before the cut-over to ClickHouse).
+    /// </summary>
+    public async Task SeedAsync(Dataset dataset, Func<Dataset, Task>? beforeFinish, params Batch[] batches)
     {
         for (var i = 0; i < batches.Length; i++)
         {
@@ -203,6 +210,11 @@ public abstract class StorageBackend : IAsyncLifetime
                 await dataset.Store.AppendAsync(batches[i].Events!, TestContext.Current.CancellationToken);
                 dataset.Committed.OnCommitted(batches[i].Events!);
             }
+        }
+
+        if (beforeFinish is not null)
+        {
+            await beforeFinish(dataset);
         }
 
         await FinishAsync(dataset);

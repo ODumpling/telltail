@@ -38,7 +38,8 @@ public sealed class RollupOptions
 /// <param name="Started">Rollups started (new, changed or rebuilt).</param>
 /// <param name="Deleted">Rollups whose buckets were deleted (their definition was deleted, changed or rebuilt).</param>
 /// <param name="LateHours">Hours with late events taken.</param>
-public sealed record RollupPass(int Written, int Started, int Deleted, int LateHours, string? Error = null);
+/// <param name="Paused">Nothing done: an event migration's cutover paused building (<see cref="RollupRunner.PauseAsync"/>).</param>
+public sealed record RollupPass(int Written, int Started, int Deleted, int LateHours, string? Error = null, bool Paused = false);
 
 /// <summary>
 /// Builds the rollups' buckets in the event store (<see cref="IRollupStore"/>), one pass at a time, on the leader
@@ -101,6 +102,30 @@ public sealed partial class RollupRunner(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<Guid, DateTimeOffset> _orphans = [];
     private readonly Dictionary<Guid, DateTimeOffset> _expired = [];
+    private int _pauses;
+
+    /// <summary>
+    /// Stops building, for an event migration's cutover in this server (<see cref="StorageMigration"/>), which copies the
+    /// buckets to ClickHouse: waits for a pass running now, and until the returned handle is disposed every pass does
+    /// nothing (<see cref="RollupPass.Paused"/>), so the buckets stay as copied and the late events noted meanwhile stay
+    /// noted, for the builder on ClickHouse once the server restarts there.
+    /// </summary>
+    public async Task<IDisposable> PauseAsync(CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _pauses);
+        try
+        {
+            await _gate.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _pauses);
+            throw;
+        }
+
+        _gate.Release();
+        return new Resume(this);
+    }
 
     /// <summary>One pass as of <paramref name="now"/> (the clock when null).</summary>
     public async Task<RollupPass> RunAsync(DateTimeOffset? now = null, CancellationToken cancellationToken = default)
@@ -108,6 +133,11 @@ public sealed partial class RollupRunner(
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            if (Volatile.Read(ref _pauses) > 0)
+            {
+                return new RollupPass(0, 0, 0, 0, Paused: true);
+            }
+
             return await PassAsync(now ?? time.GetUtcNow(), cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -541,6 +571,19 @@ public sealed partial class RollupRunner(
         catch (TqlException)
         {
             return null;
+        }
+    }
+
+    private sealed class Resume(RollupRunner runner) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                Interlocked.Decrement(ref runner._pauses);
+            }
         }
     }
 

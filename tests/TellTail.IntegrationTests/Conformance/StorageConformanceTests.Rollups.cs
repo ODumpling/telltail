@@ -248,6 +248,82 @@ public abstract partial class StorageConformanceTests<TBackend>
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.AggregateRollupAsync(aggregation with { RowsFrom = progress.Floor }, Ct));
     }
 
+    // Rollups built before the data set is finished (on the migrated backends: on the embedded store, before the cut-over
+    // to ClickHouse) answer after it as they did before, from their buckets: one that late events noted then haven't been
+    // built into yet, and one whose oldest buckets expired (its floor). Neither is started again after: the late events
+    // are built in, and it then gives what the events give.
+    [Fact]
+    public async Task Rollups_built_before_the_cut_over_answer_as_before()
+    {
+        const string Late = "select count(*), sum(Bytes) group by @Service, @Level";
+        const string Expiring = "select count(*), max(Bytes) group by @Level";
+        var before = new Dictionary<string, JsonElement>();
+        var data = Backend.New();
+        await Backend.SeedAsync(data, async seeded =>
+        {
+            await CreateRollupAsync(seeded, "late", Late, "10m");
+            var created = await seeded.Client.PostAsJsonAsync("/api/rollups", new { name = "expiring", query = Expiring, interval = "15m", retainDays = 1 }, Ct);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            var runner = seeded.Server.Services.GetRequiredService<RollupRunner>();
+            Assert.Null((await runner.RunAsync(RollupsBuiltAt, Ct)).Error);
+
+            // A day and 4 hours on (and the hour's margin): the expiring one's buckets before 03:00 expire. Then kept for
+            // years (the same buckets), so queries now read it, from 03:00.
+            Assert.Null((await runner.RunAsync(RollupsBuiltAt.AddHours(4), Ct)).Error);
+            (await seeded.Client.PutAsJsonAsync($"/api/rollups/{id}", new { name = "expiring", query = Expiring, interval = "15m", retainDays = 3650 }, Ct))
+                .EnsureSuccessStatusCode();
+
+            // Noted, not built in yet.
+            await seeded.PostAsync(
+                """
+                [
+                  { "timestamp": "2026-11-02T01:03:00Z", "service": "api", "level": "Error", "message": "late", "Bytes": 7 },
+                  { "timestamp": "2026-11-02T04:59:59Z", "service": "new", "level": "Information", "message": "late", "Bytes": 9 }
+                ]
+                """);
+            await seeded.Server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
+            foreach (var (from, to) in RollupRanges)
+            {
+                before[$"late {from} {to}"] = await RollupQueryAsync(seeded, new { query = Late, from, to });
+                before[$"expiring {from} {to}"] = await RollupQueryAsync(seeded, new { query = Expiring, from, to });
+            }
+        }, RollupData);
+
+        foreach (var (from, to) in RollupRanges)
+        {
+            foreach (var (name, query) in new[] { ("late", Late), ("expiring", Expiring) })
+            {
+                var then = before[$"{name} {from} {to}"];
+                var now = await RollupQueryAsync(data, new { query, from, to });
+                var range = $"{query} from {from ?? "start"} to {to ?? "now"}";
+                var used = then.TryGetProperty("rollup", out var rollup) ? rollup.GetRawText() : null;
+                Assert.True(used is not null || name == "expiring", $"{range}: rollup not used before");
+                Assert.Equal(used, now.TryGetProperty("rollup", out var still) ? still.GetRawText() : null);
+                Assert.Equal(then.GetProperty("columns").GetRawText(), now.GetProperty("columns").GetRawText());
+                Assert.True(
+                    then.GetProperty("rows").GetRawText() == now.GetProperty("rows").GetRawText(),
+                    $"{range}:\nbefore: {then.GetProperty("rows").GetRawText()}\nafter: {now.GetProperty("rows").GetRawText()}");
+            }
+        }
+
+        // The expiring one from its floor.
+        var expiring = await RollupQueryAsync(data, new { query = Expiring, from = "2026-11-02T00:00:00Z", to = "2026-11-02T06:00:00Z" });
+        Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture), expiring.GetProperty("rollup").GetProperty("from").GetDateTimeOffset());
+
+        var after = await data.Server.Services.GetRequiredService<RollupRunner>().RunAsync(RollupsBuiltAt.AddHours(4).AddMinutes(1), Ct);
+        Assert.Null(after.Error);
+        Assert.Equal(0, after.Started);
+        Assert.True(after.LateHours >= 2, $"{after.LateHours} late hours");
+        foreach (var (from, to) in RollupRanges)
+        {
+            await AssertRollupResultAsync(data, Late, from, to, fromRollup: true);
+        }
+
+        var progress = await data.Server.Services.GetRequiredService<IRollupStore>().ListRollupsAsync(Ct);
+        Assert.Contains(progress.Values, p => p.Floor == DateTimeOffset.Parse("2026-11-02T03:00:00Z", CultureInfo.InvariantCulture));
+    }
+
     // The data set with every definition built a day after its events.
     private async Task<Dataset> RollupDatasetAsync()
     {

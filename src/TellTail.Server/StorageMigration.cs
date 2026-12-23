@@ -48,13 +48,14 @@ public sealed record MigrationTarget(string Host, int Port, bool Secure, string 
 /// First, with ingest flowing, it copies what was sealed since and counts ClickHouse per day. Then it needs
 /// the embedded store to itself, which this process has: it holds ingest writes
 /// (<see cref="DualWriteStore.HoldWritesAsync"/>; requests wait in the ingest queue), seals the hot tables, copies
-/// what is left, verifies per segment and per day (recounting only days the new segments touch) and records the
-/// switch. From then on new batches go to ClickHouse first; reads move to ClickHouse at the next start. Switching
+/// what is left, verifies per segment and per day (recounting only days the new segments touch), copies the rollups'
+/// buckets (their builder paused from before the hold, and kept paused once switched: <see cref="RollupRunner.PauseAsync"/>)
+/// and records the switch. From then on new batches go to ClickHouse first; reads move to ClickHouse at the next start. Switching
 /// reads live would mean swapping every store and query service under running requests; a restart is simpler and safe.</item>
 /// </list>
 /// </summary>
 public sealed partial class StorageMigration(
-    DuckDbEventStore store, DualWriteStore writes, string dataPath, TimeProvider time, ILogger<StorageMigration> logger)
+    DuckDbEventStore store, DualWriteStore writes, string dataPath, TimeProvider time, ILogger<StorageMigration> logger, RollupRunner? rollups = null)
     : IHostedService, IDisposable
 {
     public const string PausedFileName = "migration/clickhouse.paused";
@@ -89,6 +90,9 @@ public sealed partial class StorageMigration(
     private long _runRows;
     private bool _cuttingOver;
     private bool _cutOverHere;
+
+    // The rollup builder's pause from a cutover that switched: kept until the server stops (it restarts on ClickHouse).
+    private IDisposable? _rollupsPaused;
     private MigrationVerification? _verification;
 
     /// <summary><c>host:port/database</c> of the migration started here, if any.</summary>
@@ -408,16 +412,29 @@ public sealed partial class StorageMigration(
             }
 
             var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken, store);
+
+            // The cutover copies the rollups' buckets as they are: nothing builds them from here (a pass running now ends
+            // first, before ingest is held). Switched, they're built on ClickHouse once the server restarts there, from
+            // where the copy left them (late events noted meanwhile included), so the pause is kept until then.
+            var rollupsPause = rollups is null ? null : await rollups.PauseAsync(cancellationToken);
             TimeSpan held;
-            using (await writes.HoldWritesAsync(cancellationToken))
+            try
             {
-                LogCutOverStarted();
-                var holding = time.GetTimestamp();
-                var days = await migration.CutOverAsync(store, progress, cancellationToken, baseline);
-                writes.WriteClickHouseFirst();
-                _cutOverHere = true;
-                _verification = new MigrationVerification(true, time.GetUtcNow(), days, null);
-                held = time.GetElapsedTime(holding);
+                using (await writes.HoldWritesAsync(cancellationToken))
+                {
+                    LogCutOverStarted();
+                    var holding = time.GetTimestamp();
+                    var days = await migration.CutOverAsync(store, progress, cancellationToken, baseline);
+                    writes.WriteClickHouseFirst();
+                    _cutOverHere = true;
+                    (_rollupsPaused, rollupsPause) = (rollupsPause, null);
+                    _verification = new MigrationVerification(true, time.GetUtcNow(), days, null);
+                    held = time.GetElapsedTime(holding);
+                }
+            }
+            finally
+            {
+                rollupsPause?.Dispose();
             }
 
             File.Delete(PausedPath);

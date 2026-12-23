@@ -362,6 +362,67 @@ public sealed partial class DuckDbEventStore : IRollupStore
         return await ReadAggregateAsync(command, query.Columns, aggregation.Events.Limit, cancellationToken);
     }
 
+    /// <summary>
+    /// For an event migration to ClickHouse (<c>ClickHouseMigration</c>): every rollup's progress, rows and their
+    /// fingerprint (<see cref="RollupExport"/>), read in one transaction.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<Guid, RollupExport>> ListRollupExportsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            $"SELECT s.key, s.watermark, s.signature, s.floor, s.restored, r.rows, r.print FROM rollup_state s LEFT JOIN ({RowPrints}) r ON r.key = s.key";
+        var rollups = new Dictionary<Guid, RollupExport>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rollups[reader.GetGuid(0)] = new RollupExport(
+                ProgressOf(reader, 1), reader.IsDBNull(5) ? 0 : reader.GetInt64(5), reader.IsDBNull(6) ? "0" : reader.GetString(6));
+        }
+
+        return rollups;
+    }
+
+    /// <summary>
+    /// For an event migration to ClickHouse (<c>ClickHouseMigration</c>): writes rollup <paramref name="key"/>'s rows to
+    /// the Parquet file <paramref name="file"/> (columns <c>bucket</c>, <c>texts</c>, <c>numbers</c>, <c>vals</c>) and
+    /// returns its progress, rows and their fingerprint as written, all in one transaction; null when it isn't here.
+    /// </summary>
+    internal async Task<RollupExport?> ExportRollupAsync(Guid key, string file, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (await RollupStateAsync(connection, key, cancellationToken) is not { } progress)
+        {
+            return null;
+        }
+
+        // A GUID's text is a safe literal (COPY takes no parameters).
+        await RollupCommandAsync(
+            connection,
+            $"COPY (SELECT bucket, texts, numbers, vals FROM rollup_rows WHERE key = '{key:D}'::UUID) TO {Literal(file)} (FORMAT parquet, COMPRESSION zstd)",
+            cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT rows, print FROM ({RowPrints}) WHERE key = $key";
+        command.Parameters.Add(new DuckDBParameter("key", key));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new RollupExport(progress, reader.GetInt64(0), reader.GetString(1))
+            : new RollupExport(progress, 0, "0");
+    }
+
+    // Each rollup's rows and their fingerprint: the sum of DuckDB's hash of each row (as this DuckDB version hashes: a
+    // fingerprint another version made may differ for the same rows, which only copies them again).
+    private const string RowPrints =
+        "SELECT key, count(*) AS rows, CAST(sum(hash(bucket, texts, numbers, vals)) AS VARCHAR) AS print FROM rollup_rows GROUP BY key";
+
+    private static RollupProgress ProgressOf(System.Data.Common.DbDataReader reader, int first) => new(
+        reader.GetFieldValue<DateTimeOffset>(first),
+        reader.GetString(first + 1),
+        reader.IsDBNull(first + 2) ? null : reader.GetFieldValue<DateTimeOffset>(first + 2),
+        reader.IsDBNull(first + 3) ? null : reader.GetFieldValue<DateTimeOffset>(first + 3));
+
     private static async Task<DateTimeOffset?> RollupWatermarkAsync(DuckDBConnection connection, Guid key, CancellationToken cancellationToken) =>
         (await RollupStateAsync(connection, key, cancellationToken))?.Watermark;
 
@@ -393,3 +454,10 @@ public sealed partial class DuckDbEventStore : IRollupStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 }
+
+/// <summary>
+/// A rollup as an event migration to ClickHouse copies it (<see cref="DuckDbEventStore.ExportRollupAsync"/>): its
+/// progress, its rows, and their fingerprint (<paramref name="Print"/>: the sum of DuckDB's hash of each row), which a
+/// later run compares to tell whether the rollup changed since its copy.
+/// </summary>
+internal sealed record RollupExport(RollupProgress Progress, long Rows, string Print);

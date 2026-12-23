@@ -201,6 +201,13 @@ public static class MigrateCommand
             }
 
             await WriteDaysAsync(output, days);
+            if (migration.State.Rollups.Count > 0)
+            {
+                var kept = migration.State.Rollups.Count - migration.RollupsCopied;
+                await output.WriteLineAsync(
+                    $"Copied the buckets and progress of {migration.RollupsCopied} rollup(s)" + (kept > 0 ? $" ({kept} more copied by an earlier run, unchanged since)." : "."));
+            }
+
             await output.WriteLineAsync(
                 $"Verified and switched: the server uses ClickHouse from its next start (unless Storage:Provider says otherwise). "
                 + $"The embedded data ({DuckDbEventStore.FileName}, segments/) is kept as it was and no longer read or written; delete it when no longer needed.");

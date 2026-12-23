@@ -156,7 +156,8 @@ public sealed class VerificationFailedException(IReadOnlyList<DayCount> days)
 /// <item><see cref="CutOverAsync"/>: with the store opened by the caller (server stopped, or the running server with its
 /// writes held), seals the hot tables, copies every cataloged segment not copied yet, verifies per-segment counts and
 /// per-day fingerprints (checking a day that differs row by row and copying rows ClickHouse lacks, <see cref="VerifyAsync"/>),
-/// then marks the state cut over, which makes the server use ClickHouse. The embedded files stay as they are.</item>
+/// copies the rollups' buckets and progress (<see cref="CopyRollupsAsync"/>), then marks the state cut over, which makes
+/// the server use ClickHouse. The embedded files stay as they are.</item>
 /// </list>
 /// <para>
 /// A row is identified by every column (<see cref="Signal.Identity"/>; an event by its id), so two rows sharing their ids
@@ -323,6 +324,15 @@ public sealed class ClickHouseMigration : IDisposable
 
     /// <summary>Tests: called with a segment's path once its rows are moved, before they are verified (a throw stands for a crash).</summary>
     internal Action<string>? Moved { get; set; }
+
+    /// <summary>Tests: called with a rollup's data key once the cutover has copied and checkpointed it (a throw stands for a crash).</summary>
+    internal Action<Guid>? RollupCopied { get; set; }
+
+    /// <summary>How many rollups the last <see cref="CutOverAsync"/> copied (the others were already, unchanged since).</summary>
+    public int RollupsCopied { get; private set; }
+
+    /// <summary>How long a statement of a rollup's copy may take (as a segment's insert, <see cref="OpenAsync"/>).</summary>
+    private static readonly TimeSpan RollupCopyTimeout = TimeSpan.FromHours(1);
 
     /// <summary>
     /// Tests: called with a signal's name as a count with versions (<see cref="CountWithVersionsAsync"/>) is about to read
@@ -621,7 +631,8 @@ public sealed class ClickHouseMigration : IDisposable
     /// for days no segment outside it touches (a segment's rows change ClickHouse only on its own days: copied, or
     /// dual-written before it was sealed, and every committed row is in a segment once sealed here). A day whose
     /// fingerprints differ is checked row by row (<see cref="VerifyAsync"/>), unless the baseline checked it with the same
-    /// fingerprints.
+    /// fingerprints. Once the events pass, the rollups are copied (<see cref="CopyRollupsAsync"/>: nothing may build the
+    /// store's meanwhile) and, last, checked to be as copied on both sides (<see cref="CheckRollupsAsync"/>).
     /// </summary>
     /// <returns>Per-day counts; days where ClickHouse has more rows (segments retention deleted after they were copied) only warn.</returns>
     /// <exception cref="VerificationFailedException">Rows missing in ClickHouse, stored twice, or stored differently.</exception>
@@ -745,6 +756,10 @@ public sealed class ClickHouseMigration : IDisposable
             {
                 await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {table}", null, null, cancellationToken);
             }
+
+            // The rollups' buckets and progress, now that the events they were built from are verified. Their tables aren't
+            // the signal tables the check below looks at, so these copies neither trip it nor hide a change from it.
+            RollupsCopied = await CopyRollupsAsync(store, cancellationToken);
         }
 
         // Last before the switch is recorded: anything but the check's own copies that changed the tables meanwhile (a
@@ -763,6 +778,8 @@ public sealed class ClickHouseMigration : IDisposable
             throw new VerificationFailedException(days);
         }
 
+        // And the rollups still as copied, on both sides.
+        await CheckRollupsAsync(store, cancellationToken);
         _state = _state with { Phase = EventMigrationPhase.CutOver, CutOverAt = DateTimeOffset.UtcNow, Baseline = null, Suspect = [] };
         _state.Write(_dataPath);
         return days;
@@ -773,6 +790,103 @@ public sealed class ClickHouseMigration : IDisposable
         _client.Dispose();
         _parquet.Dispose();
         _lock.Dispose();
+    }
+
+    /// <summary>
+    /// Copies the rollups' buckets and progress (<c>rollup_rows</c> and <c>rollup_state</c>: watermark, floor, layout
+    /// and restored mark) from <paramref name="store"/> to ClickHouse, each rollup as a build of its own that replaces
+    /// whatever ClickHouse held for its data key (<see cref="ClickHouseEventStore.ImportRollupAsync"/>), and checkpointed
+    /// in the state as it goes (<see cref="EventMigrationState.Rollups"/>): one unchanged on both sides since its
+    /// checkpoint isn't copied again. Rollups ClickHouse holds that the store doesn't (an earlier cutover's, deleted
+    /// since) are deleted. Nothing may build the store's rollups meanwhile: the server is stopped, or the one running the
+    /// cutover has paused its rollup builder (and keeps it paused once switched, until it restarts on ClickHouse). Late
+    /// events noted and not yet built in stay noted in the metadata, for the builder on ClickHouse.
+    /// </summary>
+    /// <returns>How many rollups were copied.</returns>
+    private async Task<int> CopyRollupsAsync(DuckDbEventStore store, CancellationToken cancellationToken)
+    {
+        using var target = ClickHouseEventStore.Connect(_state.ConnectionString, RollupCopyTimeout);
+        var embedded = await store.ListRollupExportsAsync(cancellationToken);
+        foreach (var gone in (await target.ListRollupsAsync(cancellationToken)).Keys.Where(k => !embedded.ContainsKey(k)))
+        {
+            await target.DeleteRollupAsync(gone, cancellationToken);
+        }
+
+        var checkpoints = _state.Rollups.Where(r => embedded.ContainsKey(r.Key)).ToDictionary();
+        if (checkpoints.Count != _state.Rollups.Count)
+        {
+            _state = _state with { Rollups = new Dictionary<Guid, RollupCheckpoint>(checkpoints) };
+            _state.Write(_dataPath);
+        }
+
+        var folder = Path.GetDirectoryName(EventMigrationState.PathIn(_dataPath))!;
+        var copied = 0;
+        foreach (var (key, rollup) in embedded.OrderBy(r => r.Key))
+        {
+            if (await CopiedAsync(target, key, rollup, cancellationToken))
+            {
+                continue;
+            }
+
+            // Beside the state, as a profile segment's names (StageAsync), and deleted once sent.
+            var file = Path.Combine(folder, $"rollup-{key:N}.parquet");
+            try
+            {
+                if (await store.ExportRollupAsync(key, file, cancellationToken) is not { } exported)
+                {
+                    // Deleted meanwhile (it can't be, with nothing building): the check below refuses.
+                    continue;
+                }
+
+                var build = await target.ImportRollupAsync(
+                    key, exported.Progress, file, exported.Rows, $"telltail-migration:{_database}:rollup_{key:N}:", cancellationToken);
+                var progress = exported.Progress;
+                checkpoints[key] = new RollupCheckpoint(
+                    build, progress.Signature, progress.Watermark, progress.Floor, progress.Restored, exported.Rows, exported.Print, DateTimeOffset.UtcNow);
+                _state = _state with { Rollups = new Dictionary<Guid, RollupCheckpoint>(checkpoints) };
+                _state.Write(_dataPath);
+                copied++;
+            }
+            finally
+            {
+                File.Delete(file);
+            }
+
+            RollupCopied?.Invoke(key);
+        }
+
+        return copied;
+    }
+
+    /// <summary>
+    /// Refuses the cutover unless ClickHouse holds every rollup of <paramref name="store"/> as its checkpoint says it was
+    /// copied, and no other: something built the store's rollups since, or wrote ClickHouse's.
+    /// </summary>
+    private async Task CheckRollupsAsync(DuckDbEventStore store, CancellationToken cancellationToken)
+    {
+        using var target = ClickHouseEventStore.Connect(_state.ConnectionString, RollupCopyTimeout);
+        var embedded = await store.ListRollupExportsAsync(cancellationToken);
+        foreach (var key in embedded.Keys.Union((await target.ListRollupsAsync(cancellationToken)).Keys).Order())
+        {
+            if (!embedded.TryGetValue(key, out var rollup) || !await CopiedAsync(target, key, rollup, cancellationToken))
+            {
+                throw new EventMigrationException(
+                    $"The buckets of rollup data key {key} changed during the cutover, in the embedded store or in ClickHouse, so ClickHouse " +
+                    "may not hold them as the embedded store does. Cut over again.");
+            }
+        }
+    }
+
+    // Whether ClickHouse holds the rollup as the embedded store has it now: its checkpoint is of these rows and progress,
+    // and ClickHouse's state names the checkpoint's build, with that progress and as many rows.
+    private async Task<bool> CopiedAsync(ClickHouseEventStore target, Guid key, RollupExport rollup, CancellationToken cancellationToken)
+    {
+        var progress = rollup.Progress;
+        return _state.Rollups.TryGetValue(key, out var done)
+            && done.Signature == progress.Signature && done.Watermark == progress.Watermark && done.Floor == progress.Floor
+            && done.Restored == progress.Restored && done.Rows == rollup.Rows && done.Print == rollup.Print
+            && await target.RollupCopyAsync(key, cancellationToken) is { } copy
+            && copy.Build == done.Build && copy.Progress == progress && copy.Rows == rollup.Rows;
     }
 
     /// <summary>
