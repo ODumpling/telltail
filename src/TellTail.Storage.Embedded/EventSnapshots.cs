@@ -1992,8 +1992,13 @@ public static class EventSnapshots
             throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} lacks how far retention may have deleted its events.");
         }
 
+        // Each settled by when it was taken (give or take the clocks), and reaching no further than that: one far off would
+        // hold back late events for good, or overflow where rollups add their margin.
+        var latest = (manifest.CreatedAt < DateTimeOffset.MaxValue.AddDays(-2) ? manifest.CreatedAt : DateTimeOffset.MaxValue.AddDays(-2)).AddDays(1);
         if (manifest.Retention is { } retention
-            && (retention.Count > MaxRetentionReach || retention.Any(r => r is null || r.Filter is { Length: > MaxRetentionFilterLength })))
+            && (retention.Count > MaxRetentionReach
+                || retention.Any(r => r is null || r.Filter is { Length: > MaxRetentionFilterLength } || r.Before > r.Settled || r.Settled > latest
+                    || r.Before.UtcDateTime.Year < 2)))
         {
             throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} records an impossible retention reach.");
         }

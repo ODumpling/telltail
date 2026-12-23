@@ -189,8 +189,19 @@ public sealed partial class RollupRunner(
         DateTimeOffset Clock() => now + time.GetElapsedTime(passStart);
 
         // First: how far the retention of the server a snapshot restored here came from may have deleted its events, so no
-        // late event is built into the buckets restored with them before it.
-        await AdoptRestoredRetentionAsync(cancellationToken);
+        // late event is built into the buckets restored with them before it. Failing, only late events wait for it.
+        string? error = null;
+        var adopted = true;
+        try
+        {
+            await AdoptRestoredRetentionAsync(cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogRestoredRetentionFailed(ex);
+            (adopted, error) = (false, $"Retention restored from a snapshot: {texts.Of(ex)}");
+        }
+
         List<RollupEntry> definitions;
         using (var scope = scopes.CreateScope())
         {
@@ -200,7 +211,6 @@ public sealed partial class RollupRunner(
 
         var progress = await store.ListRollupsAsync(cancellationToken);
         int written = 0, started = 0, deleted = 0;
-        string? error = null;
         var failures = new Dictionary<Guid, string>();
         var target = RollupPlanner.AlignDown(now - options.Value.Lag, TimeSpan.FromMinutes(1));
         foreach (var entry in definitions)
@@ -233,19 +243,23 @@ public sealed partial class RollupRunner(
         }
 
         // Each step on its own: one failing doesn't hold up the next.
+        // Not before the retention a snapshot restored here carried is taken in: the hours' notes wait for the next pass.
         var late = (Written: 0, Hours: 0);
-        try
+        if (adopted)
         {
-            // As built now (a write that failed part-way still moved the watermark past what it wrote).
-            progress = await store.ListRollupsAsync(cancellationToken);
-            late = await RebuildLateAsync(definitions, progress, Clock, failures, cancellationToken);
-            written += late.Written;
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            // The hours' notes are kept: the next pass tries them again.
-            LogLateFailed(ex);
-            error = $"Late events: {texts.Of(ex)}";
+            try
+            {
+                // As built now (a write that failed part-way still moved the watermark past what it wrote).
+                progress = await store.ListRollupsAsync(cancellationToken);
+                late = await RebuildLateAsync(definitions, progress, Clock, failures, cancellationToken);
+                written += late.Written;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The hours' notes are kept: the next pass tries them again.
+                LogLateFailed(ex);
+                error = $"Late events: {texts.Of(ex)}";
+            }
         }
 
         // Buckets of data keys no definition has, once every node has read the definitions since; restored ones (from a
@@ -638,6 +652,9 @@ public sealed partial class RollupRunner(
 
     [LoggerMessage(LogLevel.Error, "Building late events into rollups failed; the next pass tries again")]
     private partial void LogLateFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Error, "Taking in how far retention may have deleted the events a snapshot restored here failed; late events wait for the next pass")]
+    private partial void LogRestoredRetentionFailed(Exception exception);
 
 }
 

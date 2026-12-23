@@ -2543,6 +2543,14 @@ public sealed class SnapshotStoreTests : IDisposable
         // Taken before snapshots held it.
         var path = Path.Combine(_destination, "manifests", older.Id + ".json");
         var manifest = JsonNode.Parse(await File.ReadAllTextAsync(path, Ct))!.AsObject();
+
+        // One reaching past when it was taken would hold late events back for good (or overflow): damaged.
+        manifest["retention"] = new JsonArray(new JsonObject { ["filter"] = null, ["before"] = "9999-12-31T00:00:00Z", ["settled"] = "9999-12-31T00:00:00Z" });
+        await File.WriteAllTextAsync(path, manifest.ToJsonString(), Ct);
+        var future = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.RestoreAsync(target, Path.Combine(_scratch, "future"), new SnapshotRestoreOptions { Id = older.Id }, Ct));
+        Assert.Equal(SnapshotError.Damaged, future.Error);
+        Assert.Contains("impossible retention reach", future.Message, StringComparison.Ordinal);
+
         manifest.Remove("retention");
         await File.WriteAllTextAsync(path, manifest.ToJsonString(), Ct);
         var lacking = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.RestoreAsync(target, Path.Combine(_scratch, "lacking"), new SnapshotRestoreOptions { Id = older.Id }, Ct));
