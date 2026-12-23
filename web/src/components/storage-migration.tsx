@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import {
+  ApiError,
   changeStorageMigration,
   errorsFrom,
   startStorageMigration,
@@ -285,7 +286,9 @@ function Progress({ status }: { status: MigrationStatus }) {
   return (
     <div className="flex max-w-3xl flex-col gap-3 rounded-md border p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <p className="font-medium">{phaseLabels[status.phase]}</p>
+        <p className="font-medium">
+          {status.phase === 'failed' && status.cutOverStopped ? 'Cutover stopped' : phaseLabels[status.phase]}
+        </p>
         {target && (
           <p className="text-sm text-muted-foreground">
             To {target.secure ? 'https' : 'http'}://{target.host}:{target.port}, database {target.database}
@@ -346,9 +349,10 @@ function Progress({ status }: { status: MigrationStatus }) {
       {status.phase === 'failed' && status.lostFrameNames && (
         <p className="max-w-prose text-sm text-muted-foreground">
           Resume with placeholders copies frames whose names are lost as &lt;unknown frame …&gt;, as profile reads show
-          them now, for every lost frames file this run reaches (after a cutover stopped here, the next cutover's too),
-          not only the one named above; nothing else of those segments is lost. Restoring the frames files from a backup
-          of the data folder, then resuming, keeps the names.
+          them now, for every lost frames file this run reaches
+          {status.cutOverStopped ? ' and the cutovers that follow, until one switches' : ''}, not only the one named
+          above; nothing else of those segments is lost. Restoring the frames files from a backup of the data folder, then
+          resuming, keeps the names.
         </p>
       )}
     </div>
@@ -390,7 +394,18 @@ function CutOver({ status }: { status: MigrationStatus }) {
       {!ready && !running && (
         <p className="text-sm text-muted-foreground">Available once every sealed segment is copied.</p>
       )}
-      {cutOver.error && <Notice tone="error">{errorsFrom(cutOver.error, 'The cutover failed. Try again.').form}</Notice>}
+      {status.cutOverPlaceholders && (
+        <p className="max-w-prose text-sm text-muted-foreground">
+          As chosen when a cutover stopped at lost profile frame names, the cutover copies frames whose names are lost
+          since the copy as &lt;unknown frame …&gt;.
+        </p>
+      )}
+      {cutOver.error && (
+        // A 409 is a refusal, nothing switched: its text says what to wait out or fix before cutting over again.
+        <Notice tone={cutOver.error instanceof ApiError && cutOver.error.status === 409 ? 'warning' : 'error'}>
+          {errorsFrom(cutOver.error, 'The cutover failed. Try again.').form}
+        </Notice>
+      )}
       <label htmlFor={`${id}-confirm`} className="flex items-center gap-2 text-sm">
         <input
           id={`${id}-confirm`}

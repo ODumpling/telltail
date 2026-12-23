@@ -1780,6 +1780,13 @@ export type MigrationStatus = {
    * resuming with `unknownFrames: 'placeholder'` copies those frames as `<unknown frame …>`.
    */
   lostFrameNames: boolean
+  /** `error` is a cutover's (stopped at lost frame names): the copy had finished, nothing was switched. */
+  cutOverStopped: boolean
+  /**
+   * The next cutover copies frame names lost since the copy as `<unknown frame …>`, as chosen after one stopped at them:
+   * until a cutover switches or a copy fails.
+   */
+  cutOverPlaceholders: boolean
 }
 
 /** `unavailable`: `clickHouse` (already there), `scaled` or `tenant` (the operator's to choose). `providerOverride`: `Storage:Provider` as configured. */
@@ -1803,7 +1810,11 @@ export async function startStorageMigration(connection: ClickHouseConnection): P
   await send('POST', '/api/admin/storage/migration', connection)
 }
 
-/** `resume-placeholders`: resume, copying profile frame names lost with a frames file as `<unknown frame …>` (this run only). */
+/**
+ * `resume-placeholders`: resume, copying profile frame names lost with a frames file as `<unknown frame …>` (this run
+ * only; after a cutover stopped at them, the cutovers that follow too). A refused `cutover` is a `409` whose title says
+ * why and what to do (wait out or end a ClickHouse mutation, or cut over again); other failures are `500`.
+ */
 export async function changeStorageMigration(action: 'pause' | 'resume' | 'resume-placeholders' | 'cutover'): Promise<void> {
   await send(
     'POST',

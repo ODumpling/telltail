@@ -80,11 +80,11 @@ public sealed partial class StorageMigration(
     private string? _error;
     private bool _lostFrameNames;
 
-    // A cutover stopped by lost frame names: a name lost since its segment's copy (staged again to check it) leaves the
-    // resume the wizard then offers nothing to copy, so its choice is for the next cutover too (#334); a resume after a
-    // copy's error chooses for that copy only.
+    // A cutover stopped by lost frame names (_error is its): a name lost since its segment's copy (staged again to check
+    // it) leaves the resume the wizard then offers nothing to copy, so its choice is for the cutovers that follow too,
+    // saved in the state until one switches or a copy fails (EventMigrationState.CutOverUnknownFrames; #334, #347). A
+    // resume after a copy's error chooses for that copy only.
     private bool _cutOverLostFrameNames;
-    private UnknownFrameNames _cutOverFrames;
     private string? _current;
     private DateTimeOffset _runStartedAt;
     private long _runRows;
@@ -297,8 +297,8 @@ public sealed partial class StorageMigration(
 
         File.Delete(PausedPath);
         _verification = null;
-        // A migration started over (its state file deleted) is told nothing an earlier one's cutover was.
-        _cutOverFrames = UnknownFrameNames.Fail;
+        // A migration started over (its state file deleted) is told nothing an earlier one's cutover was: its new state
+        // holds no choice.
         _cutOverLostFrameNames = false;
         LaunchCopy(migration.Migration);
         return null;
@@ -322,7 +322,9 @@ public sealed partial class StorageMigration(
 
     /// <summary>
     /// Copies what is left (after a pause, a failure or a restart). <paramref name="unknownFrames"/>, for this run only:
-    /// what the copy does with profile frame names lost with a frames file (<see cref="MigrationStatus.LostFrameNames"/>).
+    /// what the copy does with profile frame names lost with a frames file (<see cref="MigrationStatus.LostFrameNames"/>);
+    /// after a cutover stopped at them, for the cutovers that follow too, saved in the state
+    /// (<see cref="EventMigrationState.CutOverUnknownFrames"/>).
     /// </summary>
     public Task<MigrationRefusal?> ResumeAsync(UnknownFrameNames unknownFrames, CancellationToken cancellationToken) => ExclusiveAsync(async () =>
     {
@@ -348,8 +350,20 @@ public sealed partial class StorageMigration(
             return migration.Refusal;
         }
 
+        try
+        {
+            if (_cutOverLostFrameNames)
+            {
+                migration.Migration!.ChooseCutOverUnknownFrames(unknownFrames);
+            }
+        }
+        catch
+        {
+            migration.Migration!.Dispose();
+            throw;
+        }
+
         File.Delete(PausedPath);
-        _cutOverFrames = _cutOverLostFrameNames ? unknownFrames : UnknownFrameNames.Fail;
         _cutOverLostFrameNames = false;
         LaunchCopy(migration.Migration, unknownFrames);
         return null;
@@ -391,8 +405,7 @@ public sealed partial class StorageMigration(
         }
 
         using var migration = opened.Migration!;
-        migration.UnknownFrames = _cutOverFrames;
-        _cutOverFrames = UnknownFrameNames.Fail;
+        migration.UnknownFrames = migration.State.CutOverUnknownFrames;
         _cutOverLostFrameNames = false;
         _stopRequested = false;
         _error = null;
@@ -453,6 +466,13 @@ public sealed partial class StorageMigration(
             return new MigrationRefusal(
                 StatusCodes.Status503ServiceUnavailable, "The server shut down during the cutover; nothing was switched. Cut over again once it is back.");
         }
+        catch (RetryableMigrationException e)
+        {
+            // A condition to wait out or end (a mutation still running, the tables changed during the check): a refusal,
+            // as the others, and the message says what to do.
+            LogCutOverRefused(e.Message);
+            return Conflict($"The cutover stopped; nothing was switched. {e.Message}");
+        }
         catch (Exception e)
         {
             LogCutOverFailed(e);
@@ -480,6 +500,7 @@ public sealed partial class StorageMigration(
         var copying = Copying;
         var cuttingOver = _cuttingOver;
         var stopRequested = _stopRequested;
+        var cutOverStopped = _cutOverLostFrameNames;
         EventMigrationState? state;
         try
         {
@@ -528,6 +549,8 @@ public sealed partial class StorageMigration(
             _cutOverHere)
         {
             LostFrameNames = _lostFrameNames && _error is not null && !copying,
+            CutOverStopped = cutOverStopped && _error is not null && !copying,
+            CutOverPlaceholders = state.CutOverUnknownFrames == UnknownFrameNames.Placeholder,
         };
     }
 
@@ -640,6 +663,16 @@ public sealed partial class StorageMigration(
             _error = Describe(e);
             _lostFrameNames = e is LostFrameNamesException;
             LogCopyFailed(e);
+
+            // The wizard offers this error's own choice now, for the copy only: the cutovers' is dropped.
+            try
+            {
+                migration?.ChooseCutOverUnknownFrames(UnknownFrameNames.Fail);
+            }
+            catch (Exception write) when (IsUnreadable(write))
+            {
+                LogChoiceNotReset(write);
+            }
         }
         finally
         {
@@ -712,6 +745,9 @@ public sealed partial class StorageMigration(
     [LoggerMessage(LogLevel.Error, "ClickHouse migration: copying failed; resume it from Settings › Storage")]
     private partial void LogCopyFailed(Exception exception);
 
+    [LoggerMessage(LogLevel.Warning, "ClickHouse migration: couldn't drop the cutover's placeholder choice after the copy failed")]
+    private partial void LogChoiceNotReset(Exception exception);
+
     [LoggerMessage(LogLevel.Warning, "ClickHouse migration: cutover started; ingest writes are held until it ends")]
     private partial void LogCutOverStarted();
 
@@ -720,6 +756,9 @@ public sealed partial class StorageMigration(
 
     [LoggerMessage(LogLevel.Error, "ClickHouse migration: the cutover failed; nothing was switched")]
     private partial void LogCutOverFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Warning, "ClickHouse migration: the cutover stopped, nothing was switched; cut over again later: {Reason}")]
+    private partial void LogCutOverRefused(string reason);
 
     [LoggerMessage(LogLevel.Error, "ClickHouse migration: shutdown interrupted the cutover; nothing was switched")]
     private partial void LogCutOverInterrupted(Exception exception);
@@ -781,4 +820,16 @@ public sealed record MigrationStatus(
     /// names the file): resuming with <c>unknownFrames=placeholder</c> copies them as <c>&lt;unknown frame …&gt;</c>.
     /// </summary>
     public bool LostFrameNames { get; init; }
+
+    /// <summary>
+    /// The <see cref="Error"/> is a cutover's (stopped at lost frame names, with <see cref="LostFrameNames"/>): the copy
+    /// had finished; the cutover stopped, nothing switched.
+    /// </summary>
+    public bool CutOverStopped { get; init; }
+
+    /// <summary>
+    /// The next cutover copies frame names lost since the copy as <c>&lt;unknown frame …&gt;</c>, as the admin chose after
+    /// one stopped at them (<see cref="EventMigrationState.CutOverUnknownFrames"/>): until a cutover switches or a copy fails.
+    /// </summary>
+    public bool CutOverPlaceholders { get; init; }
 }

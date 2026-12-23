@@ -31,6 +31,8 @@ const idle: MigrationStatus = {
   verification: null,
   restartRequired: false,
   lostFrameNames: false,
+  cutOverStopped: false,
+  cutOverPlaceholders: false,
 }
 
 const target = { host: 'ch.internal', port: 8123, secure: false, database: 'telltail', username: 'default' }
@@ -163,6 +165,63 @@ describe('Settings > Storage > Move to ClickHouse', () => {
 
     expect(await screen.findByRole('button', { name: 'Resume' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Resume with placeholders' })).not.toBeInTheDocument()
+    expect(screen.getByText('Copying failed')).toBeInTheDocument()
+  })
+
+  it('says the cutover stopped, not the copy, when a cutover stopped at lost frame names', async () => {
+    const error = 'The profile segment segments/profiles/x.parquet has 1 frame ids with no name (one: 0123456789abcdef) …'
+    const calls = stub([migration({ phase: 'failed', target, error, lostFrameNames: true, cutOverStopped: true })])
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText('Cutover stopped')).toBeInTheDocument()
+    expect(screen.queryByText('Copying failed')).not.toBeInTheDocument()
+    expect(screen.getByText(error)).toBeInTheDocument()
+    expect(screen.getByText(/and the cutovers that follow, until one switches/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Resume with placeholders' }))
+    expect(posted(calls, '/api/admin/storage/migration/resume?unknownFrames=placeholder')).toHaveLength(1)
+  })
+
+  it('says the cutover uses placeholders while that choice holds', async () => {
+    stub([migration({ phase: 'ready', target, cutOverPlaceholders: true })])
+    const { unmount } = renderApp('/settings/storage')
+    expect(await screen.findByText(/the cutover copies frames whose names are lost since the copy as <unknown frame …>/)).toBeInTheDocument()
+    unmount()
+
+    stub([migration({ phase: 'ready', target })])
+    renderApp('/settings/storage')
+    await screen.findByRole('button', { name: 'Cut over to ClickHouse' })
+    expect(screen.queryByText(/the cutover copies frames whose names are lost/)).not.toBeInTheDocument()
+  })
+
+  it('shows a refused cutover (409) as something to wait out and retry, and other failures as errors', async () => {
+    const refusal =
+      'The cutover stopped; nothing was switched. ClickHouse is still running a mutation of the events table (mutation_7.txt); … then cut over again.'
+    let attempt = 0
+    const calls = stub([migration({ phase: 'ready', target })], {
+      '/api/admin/storage/migration/cutover': () =>
+        attempt++ === 0
+          ? Response.json({ title: refusal }, { status: 409 })
+          : Response.json({ title: 'The cutover failed and nothing was switched: ClickHouse didn’t answer in time.' }, { status: 500 }),
+    })
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    const cutOver = await screen.findByRole('button', { name: 'Cut over to ClickHouse' })
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(cutOver)
+    const refused = await screen.findByText(refusal)
+    expect(refused).toHaveAttribute('role', 'alert')
+    expect(refused).toHaveClass('text-amber-700')
+
+    // Nothing switched: the admin confirms and cuts over again.
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(cutOver)
+    const failed = await screen.findByText(/The cutover failed and nothing was switched/)
+    expect(failed).toHaveClass('text-destructive')
+    expect(posted(calls, '/api/admin/storage/migration/cutover')).toHaveLength(2)
   })
 
   it('shows live progress with rate and time left, and pauses (after the segment in progress) and resumes', async () => {

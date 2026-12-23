@@ -197,12 +197,12 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/storage/migration` | Admin | Status and progress; `lostFrameNames`: the copy stopped at a profile segment whose frames file is lost |
+| `GET` | `/api/admin/storage/migration` | Admin | Status and progress; `lostFrameNames`: the copy (or, with `cutOverStopped`, the cutover) stopped at a profile segment whose frames file is lost; `cutOverPlaceholders`: the next cutover copies such names as placeholders |
 | `POST` | `/api/admin/storage/migration/test` | Admin | Test a ClickHouse connection |
 | `POST` | `/api/admin/storage/migration` | Admin | Start copying |
 | `POST` | `/api/admin/storage/migration/pause` | Admin | Pause |
-| `POST` | `/api/admin/storage/migration/resume` | Admin | Resume; `?unknownFrames=placeholder` copies frame names lost with a frames file as `<unknown frame …>` (this run only; default `fail`) |
-| `POST` | `/api/admin/storage/migration/cutover` | Admin | Copy the rest, verify and switch |
+| `POST` | `/api/admin/storage/migration/resume` | Admin | Resume; `?unknownFrames=placeholder` copies frame names lost with a frames file as `<unknown frame …>` (this run only, default `fail`; after `cutOverStopped`, the cutovers that follow too, until one switches or a copy fails) |
+| `POST` | `/api/admin/storage/migration/cutover` | Admin | Copy the rest, verify and switch. `409` when refused, nothing switched: not ready, verification failed, or something to wait out and retry (a ClickHouse mutation still running, the tables changed during the check); the title says what to do. `500` for other failures |
 
 ## Signals
 

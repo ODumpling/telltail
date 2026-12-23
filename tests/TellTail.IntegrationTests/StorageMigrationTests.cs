@@ -513,6 +513,114 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Contains($"(one: {ProfileSample.FrameId("found"):x16})", await stopped.Content.ReadAsStringAsync(Ct));
     }
 
+    // #347: the placeholder choice made after a cutover stopped at a name lost since the copy is saved in the state: it
+    // holds through a cutover refused for something to wait out (a mutation still running: 409, as the other refusals)
+    // and a restart, until a cutover switches. The status says the cutover stopped, not the copy, and what the next one does.
+    [Fact]
+    public async Task The_cutover_s_placeholder_choice_holds_through_a_refused_cutover_and_a_restart_until_one_switches()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            await CutOverStoppedAtALostNameAsync(admin, server.Services.GetRequiredService<DuckDbEventStore>(), ch, connection);
+
+            Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+            var ready = await WaitForAsync(admin, MigrationPhases.Ready);
+            Assert.Equal((true, false), (ready.CutOverPlaceholders, ready.CutOverStopped));
+            Assert.Equal(UnknownFrameNames.Placeholder, EventMigrationState.Read(_dataPath)!.CutOverUnknownFrames);
+
+            // A mutation ClickHouse still runs (failing on every part, retried): a refusal to wait out, not a failure.
+            await ch.ExecuteNonQueryAsync(
+                "ALTER TABLE profile_samples UPDATE profile_id = concat(profile_id, toString(throwIf(value > 0, 'held'))) WHERE 1", null, null, Ct);
+            var refused = await admin.PostAsync($"{Api}/cutover", null, Ct);
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            var problem = await refused.Content.ReadAsStringAsync(Ct);
+            Assert.Contains("The cutover stopped; nothing was switched. ClickHouse is still running a mutation of the profile_samples table", problem);
+            Assert.Contains("then cut over again", problem);
+            var status = (await StatusAsync(admin)).Status;
+            Assert.Equal((MigrationPhases.Ready, true, null), (status.Phase, status.CutOverPlaceholders, status.Error));
+            Assert.Contains("still running a mutation", await admin.GetStringAsync("/api/audit?action=storage", Ct));
+        }
+
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            Assert.True((await WaitForAsync(admin, MigrationPhases.Ready)).CutOverPlaceholders);
+            await ch.ExecuteNonQueryAsync("KILL MUTATION WHERE database = currentDatabase() AND table = 'profile_samples' SYNC", null, null, Ct);
+
+            Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+            Assert.Equal(1L, Convert.ToInt64(
+                await ch.ExecuteScalarAsync(
+                    $"SELECT count() FROM profile_samples WHERE value = 2 AND stack = ['<unknown frame {ProfileSample.FrameId("found"):x16}>', " +
+                    $"'<unknown frame {ProfileSample.FrameId("lost"):x16}>']",
+                    null, null, Ct),
+                CultureInfo.InvariantCulture));
+            var state = EventMigrationState.Read(_dataPath)!;
+            Assert.Equal((EventMigrationPhase.CutOver, UnknownFrameNames.Fail), (state.Phase, state.CutOverUnknownFrames));
+        }
+    }
+
+    // #347: a copy's error drops the cutovers' placeholder choice (it offers a choice of its own, for that copy only).
+    [Fact]
+    public async Task A_copy_error_drops_the_cutover_s_placeholder_choice()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await CutOverStoppedAtALostNameAsync(admin, store, ch, connection);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        Assert.True((await WaitForAsync(admin, MigrationPhases.Ready)).CutOverPlaceholders);
+
+        // Sealed since, its frames file lost and its name nowhere else: the copy stops there.
+        await store.AppendAsync([Profile(3, "gone")], Ct);
+        var gone = (await store.SealProfilesAsync(Ct))!;
+        File.Delete(Path.Combine(_dataPath, gone.Frames!));
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume", null, Ct)).StatusCode);
+        var failed = await WaitForFailureAsync(admin);
+        Assert.Equal((true, false, false), (failed.LostFrameNames, failed.CutOverStopped, failed.CutOverPlaceholders));
+        Assert.Equal(UnknownFrameNames.Fail, EventMigrationState.Read(_dataPath)!.CutOverUnknownFrames);
+    }
+
+    // Copies a profile segment whose frames file is lost ("lost" as a placeholder, "found" from an older segment's frames
+    // file), then deletes that file and the segment's row in ClickHouse: the cutover stages the segment again and stops at
+    // "found", a failure the status shows as the cutover's, with placeholders offered.
+    private async Task CutOverStoppedAtALostNameAsync(HttpClient admin, DuckDbEventStore store, ClickHouseClient ch, ConnectionRequest connection)
+    {
+        await store.AppendAsync([Profile(1, "found") with { Timestamp = T0.AddDays(-2), EndTime = T0.AddDays(-2) }], Ct);
+        var older = (await store.SealProfilesAsync(Ct))!;
+        await store.AppendAsync([Profile(2, "found", "lost")], Ct);
+        var lost = (await store.SealProfilesAsync(Ct))!;
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        var copyFailed = await WaitForFailureAsync(admin);
+        Assert.Equal((true, false), (copyFailed.LostFrameNames, copyFailed.CutOverStopped));
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume?unknownFrames=placeholder", null, Ct)).StatusCode);
+        Assert.False((await WaitForAsync(admin, MigrationPhases.Ready)).CutOverPlaceholders); // a copy's choice is for that copy
+
+        File.Delete(Path.Combine(_dataPath, older.Frames!));
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 2 SETTINGS mutations_sync = 1", null, null, Ct);
+        Assert.Equal(HttpStatusCode.InternalServerError, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+        var stopped = (await StatusAsync(admin)).Status;
+        Assert.Equal((MigrationPhases.Failed, true, true, false), (stopped.Phase, stopped.LostFrameNames, stopped.CutOverStopped, stopped.CutOverPlaceholders));
+        Assert.Contains($"(one: {ProfileSample.FrameId("found"):x16})", stopped.Error);
+    }
+
+    private static async Task<MigrationStatus> WaitForFailureAsync(HttpClient admin)
+    {
+        MigrationStatus status;
+        for (var deadline = DateTime.UtcNow.AddSeconds(60); (status = (await StatusAsync(admin)).Status).Phase != MigrationPhases.Failed; await Task.Delay(100, Ct))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"Still {status.Phase}");
+        }
+
+        return status;
+    }
+
     // Ingested now, so the background sealer leaves the hot one hot.
     private static ProfileSample Profile(long value, params string[] stack) => new()
     {
