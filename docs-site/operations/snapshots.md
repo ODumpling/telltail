@@ -17,6 +17,10 @@ ClickHouse, and the API answers `409` (`not_embedded`).
   local ones, so a snapshot doesn't depend on the archive bucket, and stays restorable after retention deletes the
   archived objects.
 - The **segment catalogs** and the **hot tables** (what isn't sealed into a segment yet), exported at one point in time.
+- Each [rollup](/features/rollups)'s **buckets and progress** (how far it is built, where its expired buckets end, and
+  its layout), exported at the same point: the buckets are those of the events in the snapshot, including the buckets
+  of events retention had already deleted (rollups are meant to outlast the events). See
+  [Rollups](#rollups) for how they're restored.
 
 Everything is copied **as stored**: every attribute and resource of every event, including those that name who sent it
 (the id of the ingest API key, the client address when recorded). [Redaction](/ingest/redaction) and masking rules apply
@@ -25,8 +29,13 @@ likewise, events retention deletes from the store stay in the snapshots that hol
 snapshots under the same access rules as the data folder, and set `Snapshots:Retain` and `MaxAge` with your data
 retention obligations in mind.
 
-Not included: the metadata (see [Pairing with metadata backups](#pairing-with-metadata-backups)), [rollup](/features/rollups) buckets (built again from the restored events), the archive cache,
-an event migration's state, and configuration.
+Not included: the metadata (see [Pairing with metadata backups](#pairing-with-metadata-backups)), the rollup
+definitions among it (the buckets are kept under each definition's data key), the archive cache, an event migration's
+state, and configuration.
+
+Snapshots taken before they held rollups (manifest format 1) still restore: their rollups are built again from the
+restored events, as then. A snapshot taken by a newer TellTail (a newer manifest format) is refused, naming the version
+that took it, rather than restored without what it holds: restore it with that version or newer.
 
 ## How a snapshot is consistent
 
@@ -34,8 +43,8 @@ A snapshot holds no lock that ingest, queries, seals, compaction, retention or a
 
 1. It registers with the store's file reaper, the bookkeeping that already keeps a segment file a running query reads
    from being deleted, before it reads the catalog.
-2. In **one transaction** of the store's database, it exports the four segment catalogs and the hot tables to Parquet
-   and lists the files the catalogs name. A seal moves rows from a hot table into a new segment in one transaction, and
+2. In **one transaction** of the store's database, it exports the four segment catalogs, the hot tables and the rollup
+   tables to Parquet and lists the files the catalogs name. A seal moves rows from a hot table into a new segment in one transaction, and
    compaction or retention swaps catalog rows in one, so each is wholly in the snapshot or not at all: no row is missing
    or there twice. This is why snapshots export the hot tables rather than sealing first: sealing would add a small
    segment for every snapshot (until compaction merges them) and take the seal lock, while the export changes nothing
@@ -64,7 +73,7 @@ version the destination gave it when it was written, recorded in the manifest. I
 tag the service answered with (compared tag to tag, so it needn't be the MD5: server-side encryption with `SSE-KMS` or
 `SSE-C`, and multipart uploads, are reused like any other); in a folder, its modification time. A file written again
 since (by hand, or another tool) is copied again. Each snapshot after the first copies only the segments written since,
-plus the exported catalogs and hot tables.
+plus the exported catalogs, hot tables and rollup tables.
 
 Every file's SHA-256 is recorded when it is copied, and checked on restore. To find damage **before** it is needed,
 each snapshot also downloads a share of the files it reuses, those checked longest ago first (by the snapshots' order,
@@ -88,8 +97,8 @@ for object storage:
 <destination>/
   telltail-snapshots.json                             the store that owns the destination (see below)
   files/segments/events/2026/12/09/seg-<id>.parquet   segment files and sidecars, shared by every snapshot that has them
-  snapshots/<id>/catalog/segments.parquet             the catalogs and hot tables of one snapshot
-  snapshots/<id>/hot/events.parquet
+  snapshots/<id>/catalog/segments.parquet             the catalogs, hot tables and rollup tables of one snapshot
+  snapshots/<id>/hot/events.parquet                   (rollups: hot/rollup_state.parquet, hot/rollup_rows.parquet)
   manifests/<id>.json                                 written last: a snapshot exists once its manifest does
   repairs/<id>.json                                   damaged files snapshot verify --repair found, for the next snapshot
   runs/<id>.json                                      what a snapshot is writing, or retention leaving (see below)
@@ -222,7 +231,8 @@ manifest's write went through and deleting it failed, nothing it names is delete
 is there, whole (the answer was lost on the way), the snapshot succeeded.
 
 A manifest of a format this server doesn't know (a newer server's, before a downgrade) counts as one it can't read:
-retention never expires it, and while it is there deletes no segment file.
+retention never expires it, and while it is there deletes no segment file (nor the tables of newer kinds it holds, such
+as rollup tables to a server that predates them). Snapshots of earlier formats (an older server's) expire as usual.
 
 ### Encryption
 
@@ -309,11 +319,12 @@ failed or refused, 2 bad arguments.
 1. The data folder's volume must have room for the whole snapshot (archived segments are restored locally) plus 1 GB.
 2. Every file is downloaded and checked against the size and SHA-256 in the manifest. A missing or damaged file stops
    the restore, naming it; what was downloaded is deleted.
-3. The catalogs and hot tables are loaded in one transaction, which commits only if every file the loaded catalogs name
+3. The catalogs, hot tables and rollup tables are loaded in one transaction, which commits only if every file the loaded catalogs name
    is one the manifest lists (inside the data folder's `segments` folder, and restored). Every segment is restored as
    **local**, archived ones too: with tiered storage configured on the new server, the archive job moves the old ones to
    its bucket again. Once committed, nothing is undone: the files are the store's.
-4. Start the server on the folder. Unsealed rows are sealed by the next seal as usual.
+4. Start the server on the folder. Unsealed rows are sealed by the next seal as usual; rollups wait for their
+   definitions (see [Rollups](#rollups)).
 
 A restore is refused, changing nothing, when the data folder holds an event store (`hot.duckdb` or its write-ahead log,
 even an empty one, which could be a hard link to another file, or `snapshot-store-id`, an old server's id, which would
@@ -353,6 +364,31 @@ together (for example, schedule both daily): the metadata refers to event data (
 fingerprint, events to the API key that sent them), so the closer the two were taken, the fewer such references point at
 something the other doesn't have. The restored retention policy applies from the next retention pass; to keep
 everything the snapshot holds, check it before that pass runs (at startup, then every `Storage:Retention:Interval`).
+
+### Rollups
+
+A snapshot keeps each [rollup](/features/rollups)'s buckets under its **data key**, which belongs to the rollup's
+definition, in the metadata. The restore marks them **restored**, and the server then matches them to definitions by
+data key:
+
+- A rollup **defined** on the new server with that data key (its metadata was there before, or a metadata backup is
+  restored afterwards) keeps its buckets and its progress (how far it was built, where its expired buckets end), and is
+  built on from where the snapshot left it, buckets of events retention had deleted included. A
+  [metadata restore](/operations/backup#restore) keeps the data key of each rollup whose buckets were restored (rather
+  than giving it a new one, as it does for a rollup the server doesn't build).
+- A rollup **changed** between the snapshot and the metadata (another query or interval, or rebuilt) has another data
+  key: built again from the restored events, as a new one. One whose layout this version stores differently is built
+  again too.
+- Restored buckets **no definition claims** are kept for **30 days** from the restore, for the metadata backup that
+  defines them, then deleted like any rollup's unused buckets. A rollup made by hand on the new server, even with the
+  same query, has a new data key: it is built from the events, and never claims them.
+
+So restore the metadata within 30 days of the snapshot restore, and **before events are sent to the new server again**: an
+event that arrives late (stamped before the time a restored rollup was built to) is built into the restored rollups
+only if no other rollup is built meanwhile; with other rollups defined there already, such events are missing from the
+restored ones until a later late event in the same hour, or a **Rebuild** (which builds the rollup again from the
+events stored, losing the buckets of events retention deleted). The few late events noted on the original server in
+the minutes before the snapshot and not yet built in by then are missing as well, for the same reason.
 
 ## Checking a destination
 

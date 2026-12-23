@@ -88,6 +88,13 @@ public sealed partial class RollupRunner(
         }
     }
 
+    /// <summary>
+    /// How long buckets restored from an event data snapshot are kept while no definition has their data key
+    /// (<see cref="RollupProgress.Restored"/>, from the restore): the time to restore the metadata backup that defines
+    /// them. Then they go as any other unused buckets.
+    /// </summary>
+    public static readonly TimeSpan RestoredKeep = TimeSpan.FromDays(30);
+
     internal static readonly TimeSpan RetentionMargin = TimeSpan.FromHours(1);
     private static readonly TimeSpan ExpireEvery = TimeSpan.FromHours(1);
 
@@ -141,6 +148,13 @@ public sealed partial class RollupRunner(
 
             try
             {
+                if (progress.GetValueOrDefault(entry.Definition.DataKey) is { Restored: not null })
+                {
+                    // Restored from a snapshot, and defined here: built on from where the snapshot left it (in another
+                    // layout, started again below), and kept or deleted as any other from now on.
+                    await store.AdoptRollupAsync(entry.Definition.DataKey, cancellationToken);
+                }
+
                 var (writes, start) = await BuildAsync(entry, progress.GetValueOrDefault(entry.Definition.DataKey), target, now, cancellationToken);
                 written += writes;
                 started += start ? 1 : 0;
@@ -169,11 +183,12 @@ public sealed partial class RollupRunner(
             error = $"Late events: {texts.Of(ex)}";
         }
 
-        // Buckets of data keys no definition has, once every node has read the definitions since.
+        // Buckets of data keys no definition has, once every node has read the definitions since; restored ones (from a
+        // snapshot) once the metadata that defines them has had time to be restored too.
         var keys = definitions.Select(d => d.Definition.DataKey).ToHashSet();
         try
         {
-            foreach (var orphan in progress.Keys.Where(k => !keys.Contains(k)))
+            foreach (var orphan in progress.Where(p => !keys.Contains(p.Key) && !(p.Value.Restored is { } restored && now - restored < RestoredKeep)).Select(p => p.Key))
             {
                 var seen = _orphans.TryGetValue(orphan, out var at) ? at : _orphans[orphan] = now;
                 if (now - seen >= OrphanGrace)
@@ -318,8 +333,14 @@ public sealed partial class RollupRunner(
             .ToList();
         if (built.Count == 0)
         {
-            // Nothing built to build again: a rollup started later reads every stored event.
-            await db.RollupLateHours.ExecuteDeleteAsync(cancellationToken);
+            // Nothing built to build again: a rollup started later reads every stored event. Unless there are buckets
+            // restored from a snapshot that no definition has yet: kept for the metadata restore that defines them,
+            // which builds them on.
+            if (!progress.Values.Any(p => p.Restored is not null))
+            {
+                await db.RollupLateHours.ExecuteDeleteAsync(cancellationToken);
+            }
+
             return (0, 0);
         }
 

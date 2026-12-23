@@ -1846,6 +1846,8 @@ public sealed class RollupTests : IAsyncDisposable
 
         public Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default) => inner.DeleteRollupAsync(key, cancellationToken);
 
+        public Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default) => inner.AdoptRollupAsync(key, cancellationToken);
+
         public Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default) => inner.ExpireRollupAsync(key, before, cancellationToken);
 
         public async Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)

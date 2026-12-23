@@ -11,7 +11,9 @@ namespace TellTail.Storage.Embedded;
 //   2. in one DuckDB transaction, so one snapshot of hot.duckdb, it exports every catalog table and every hot table to
 //      Parquet files and lists the files the catalog names. A seal moves rows from a hot table to a segment in one
 //      transaction, and a rewrite swaps catalog rows in one, so each is either wholly in the snapshot or not at all:
-//      no row is missing or there twice. The transaction ends before any segment file is copied.
+//      no row is missing or there twice. The rollup tables are exported in it too (as hot ones, manifest format 2 on),
+//      so a rollup's buckets and watermark are those of the events in the snapshot. The transaction ends before any
+//      segment file is copied.
 // Restoring loads those exports back, into an empty store, in one transaction (RestoreSnapshotTablesAsync).
 public sealed partial class DuckDbEventStore
 {
@@ -22,6 +24,18 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>The hot tables (events, spans, metric_points, profile_samples) and the hot profile frame names.</summary>
     internal static IReadOnlyList<string> SnapshotHotTables => [.. Signals.Select(s => s.Table), .. Signals.Select(s => s.FramesTable).OfType<string>()];
+
+    /// <summary>
+    /// The tables a snapshot of manifest format <paramref name="format"/> holds, each once: the catalogs; the hot tables;
+    /// from format 2 on, the rollup tables (<see cref="SnapshotRollupTables"/>, as hot ones: they are in the same database,
+    /// and a server that predates them refuses the format, never the kind).
+    /// </summary>
+    internal static IReadOnlyList<(string Table, SnapshotTableKind Kind)> SnapshotTables(int format) =>
+    [
+        .. SnapshotCatalogTables.Select(t => (t, SnapshotTableKind.Catalog)),
+        .. SnapshotHotTables.Select(t => (t, SnapshotTableKind.Hot)),
+        .. (format >= 2 ? SnapshotRollupTables : []).Select(t => (t, SnapshotTableKind.Hot)),
+    ];
 
     /// <summary>The file in the data folder that holds <see cref="SnapshotStoreId"/>.</summary>
     public const string StoreIdFile = "snapshot-store-id";
@@ -59,7 +73,7 @@ public sealed partial class DuckDbEventStore
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var tables = new List<StoreSnapshotTable>();
-        foreach (var (table, kind) in SnapshotCatalogTables.Select(t => (t, SnapshotTableKind.Catalog)).Concat(SnapshotHotTables.Select(t => (t, SnapshotTableKind.Hot))))
+        foreach (var (table, kind) in SnapshotTables(EventSnapshots.Format))
         {
             var path = Path.Combine(folder, $"{kind.ToString().ToLowerInvariant()}-{table}.parquet");
             await ExecuteAsync(connection, $"COPY (SELECT * FROM {table}) TO {Literal(path)} (FORMAT parquet, COMPRESSION zstd)", cancellationToken);
@@ -119,12 +133,12 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    /// <summary>Whether the store holds any event data: a cataloged segment, or a row in a hot table.</summary>
+    /// <summary>Whether the store holds any event data: a cataloged segment, or a row in a hot table or a rollup table.</summary>
     internal async Task<bool> HasEventDataAsync(CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT " + string.Join(" OR ", SnapshotCatalogTables.Concat(SnapshotHotTables).Select(t => $"EXISTS (SELECT 1 FROM {t})"));
+        command.CommandText = "SELECT " + string.Join(" OR ", SnapshotTables(EventSnapshots.Format).Select(t => $"EXISTS (SELECT 1 FROM {t.Table})"));
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
@@ -133,12 +147,15 @@ public sealed partial class DuckDbEventStore
     /// commits, every file the loaded catalogs name must be one the snapshot restored (<paramref name="files"/>: paths in
     /// the data folder's segments, checked against the manifest), or for a sidecar one it recorded as missing
     /// (<paramref name="missing"/>); otherwise nothing is committed. Every segment is cataloged as local (its file is in
-    /// the data folder): archive keys and the per-filter retention marks only archived segments have are cleared. A
-    /// column this store doesn't have fails it (a newer snapshot). Nothing after the commit can fail.
+    /// the data folder): archive keys and the per-filter retention marks only archived segments have are cleared. Every
+    /// rollup is marked restored at <paramref name="restoredAt"/> (<see cref="Core.Rollups.RollupProgress.Restored"/>):
+    /// kept for the definitions a metadata restore brings, though none here has it yet. A column this store doesn't have
+    /// fails it (a newer snapshot). Nothing after the commit can fail.
     /// </summary>
     /// <exception cref="SnapshotException">The catalogs name a file the snapshot doesn't have (<see cref="SnapshotError.Damaged"/>).</exception>
     internal async Task RestoreSnapshotTablesAsync(
-        IReadOnlyDictionary<string, string> tables, IReadOnlySet<string> files, IReadOnlySet<string> missing, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, string> tables, IReadOnlySet<string> files, IReadOnlySet<string> missing, DateTimeOffset restoredAt,
+        CancellationToken cancellationToken)
     {
         await _sealLock.WaitAsync(cancellationToken);
         try
@@ -179,6 +196,13 @@ public sealed partial class DuckDbEventStore
                     connection,
                     $"UPDATE {catalog} SET archive_key = NULL, archive_md5 = NULL, expiry_checked_at = NULL, expiry_policy = NULL WHERE archive_key IS NOT NULL",
                     cancellationToken);
+            }
+
+            await using (var mark = connection.CreateCommand())
+            {
+                mark.CommandText = "UPDATE rollup_state SET restored = $restored";
+                mark.Parameters.Add(new DuckDBParameter("restored", restoredAt));
+                await mark.ExecuteNonQueryAsync(cancellationToken);
             }
 
             // Counted before the commit, so nothing after it can fail.
@@ -241,7 +265,11 @@ public sealed partial class DuckDbEventStore
     }
 }
 
-/// <summary>Whether a table in a snapshot is a segment catalog or a hot table.</summary>
+/// <summary>
+/// Whether a table in a snapshot is a segment catalog or a table of the store's database besides (the hot tables, and
+/// the rollup tables). A new kind would make every manifest naming it unreadable to servers that predate it, rather than
+/// refused as newer: a new table takes a new manifest format (<see cref="EventSnapshots.Format"/>) instead.
+/// </summary>
 public enum SnapshotTableKind
 {
     Catalog,
