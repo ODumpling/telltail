@@ -135,8 +135,8 @@ again keeps its turn, and one noted again while it is built waits behind the res
 build are noted again for it alone, and tried each pass until it builds them, while the others move on. Until an
 hour is built again, queries over it from the rollup miss its late events (a pass or two). Limits: a node that
 stops before its notes are saved (within those 2 seconds, or while the metadata database can't be reached) loses them, and
-its rollups miss those events until a later late event has their bucket built again, or a **Rebuild**; events imported with the `migrate events` command bypass ingest
-and aren't noted; and a rollup doesn't build again buckets that start before the event retention that may apply
+its rollups miss those events until a later late event has their bucket built again, or a **Rebuild**; events copied by the `migrate events` command bypass ingest
+and aren't noted (the cut-over copies the rollups built from them as they are: see [Storage](#storage)); and a rollup doesn't build again buckets that start before the event retention that may apply
 to its events (less an hour; with a day's interval, a late event up to a day inside that isn't built in either),
 since retention may have deleted some of their events, which a rewrite would drop from buckets that still count
 them: the **Events** setting and each [retention rule](/operations/retention#rules-by-level-or-filter), unless
@@ -184,8 +184,10 @@ key, which changes whenever the rollup is built again (a new query or interval, 
   layout this version stores differently) is built again from the events. Buckets no definition claims within 30 days
   of the restore are deleted. A snapshot taken before snapshots held rollups restores without them: they're built again
   from the events (buckets of events retention had deleted are gone).
-- An [event migration](/operations/migration) to ClickHouse doesn't copy them: after a cut-over, rollups are built
-  again from the events (buckets of events retention had deleted are gone). ClickHouse's own backups hold the tables.
+- An [event migration](/operations/migration#rollups) to ClickHouse copies them at the cut-over, with each rollup's
+  progress (how far it is built, where its expired buckets end, its layout, and whether it waits for a metadata restore
+  after a snapshot restore), so on ClickHouse each is built on from where it was: buckets of events retention had deleted
+  still answer, and late events noted and not yet built in are built in there. ClickHouse's own backups hold the tables.
 
 ## Settings
 

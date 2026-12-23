@@ -76,7 +76,7 @@ public static partial class EventStorage
                 // the stores its registry entry names.
                 builder.Services.AddSingleton(sp => new StorageMigration(
                     sp.GetRequiredService<DuckDbEventStore>(), sp.GetRequiredService<DualWriteStore>(), ResolveDataPath(sp), TimeProvider.System,
-                    sp.GetRequiredService<ILogger<StorageMigration>>()));
+                    sp.GetRequiredService<ILogger<StorageMigration>>(), sp.GetService<RollupRunner>()));
                 builder.Services.AddHostedService(sp => sp.GetRequiredService<StorageMigration>());
             }
         }

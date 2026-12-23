@@ -44,9 +44,14 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private readonly ClickHouseClient _client;
     private readonly ClickHouseClient _killer;
 
-    private ClickHouseEventStore(string connectionString, Action<HttpRequestMessage>? sending = null)
+    private ClickHouseEventStore(string connectionString, Action<HttpRequestMessage>? sending = null, TimeSpan? timeout = null)
     {
         var settings = new ClickHouseClientSettings(connectionString);
+        if (timeout is { } limit)
+        {
+            settings = new ClickHouseClientSettings(settings) { Timeout = limit };
+        }
+
         _http = ClickHouseHttp.CreateClient(settings, sending);
         _client = new ClickHouseClient(new ClickHouseClientSettings(settings) { HttpClient = _http });
         _killer = new ClickHouseClient(new ClickHouseClientSettings(settings) { Timeout = KillTimeout });
@@ -88,6 +93,12 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// reads and writes send to <paramref name="sending"/> first (tests).
     /// </summary>
     internal static ClickHouseEventStore Connect(string connectionString, Action<HttpRequestMessage> sending) => new(connectionString, sending);
+
+    /// <summary>
+    /// A store on <paramref name="connectionString"/>, as <see cref="Connect(string)"/>, whose requests may take up to
+    /// <paramref name="timeout"/> (an event migration's copy of a rollup's rows), whatever the connection string says.
+    /// </summary>
+    internal static ClickHouseEventStore Connect(string connectionString, TimeSpan timeout) => new(connectionString, timeout: timeout);
 
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
     {

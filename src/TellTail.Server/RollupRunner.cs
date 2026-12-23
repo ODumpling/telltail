@@ -38,7 +38,8 @@ public sealed class RollupOptions
 /// <param name="Started">Rollups started (new, changed or rebuilt).</param>
 /// <param name="Deleted">Rollups whose buckets were deleted (their definition was deleted, changed or rebuilt).</param>
 /// <param name="LateHours">Hours with late events taken.</param>
-public sealed record RollupPass(int Written, int Started, int Deleted, int LateHours, string? Error = null);
+/// <param name="Paused">Nothing done: an event migration's cutover paused building (<see cref="RollupRunner.PauseAsync"/>).</param>
+public sealed record RollupPass(int Written, int Started, int Deleted, int LateHours, string? Error = null, bool Paused = false);
 
 /// <summary>
 /// Builds the rollups' buckets in the event store (<see cref="IRollupStore"/>), one pass at a time, on the leader
@@ -101,14 +102,65 @@ public sealed partial class RollupRunner(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<Guid, DateTimeOffset> _orphans = [];
     private readonly Dictionary<Guid, DateTimeOffset> _expired = [];
+    private int _pauses;
+
+    // The running pass's cancellation, which a pause cancels.
+    private CancellationTokenSource? _pass;
+
+    /// <summary>
+    /// Stops building, for an event migration's cutover in this server (<see cref="StorageMigration"/>), which copies the
+    /// buckets to ClickHouse: stops a pass running now (once the write in progress ends: a watermark only moves past a
+    /// range written, and late-event notes are deleted only with the hours built) and waits for it, and until the returned
+    /// handle is disposed every pass does nothing (<see cref="RollupPass.Paused"/>), so the buckets stay as copied and the
+    /// late events noted meanwhile stay noted, for the builder on ClickHouse once the server restarts there.
+    /// </summary>
+    public async Task<IDisposable> PauseAsync(CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _pauses);
+        try
+        {
+            try
+            {
+                Volatile.Read(ref _pass)?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ended meanwhile.
+            }
+
+            await _gate.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _pauses);
+            throw;
+        }
+
+        _gate.Release();
+        return new Resume(this);
+    }
 
     /// <summary>One pass as of <paramref name="now"/> (the clock when null).</summary>
     public async Task<RollupPass> RunAsync(DateTimeOffset? now = null, CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
+        using var pass = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        // Published before the pauses are read (a full fence), so a pause either finds this pass to stop or is seen by it.
+        Interlocked.Exchange(ref _pass, pass);
         try
         {
-            return await PassAsync(now ?? time.GetUtcNow(), cancellationToken);
+            if (Volatile.Read(ref _pauses) > 0)
+            {
+                return new RollupPass(0, 0, 0, 0, Paused: true);
+            }
+
+            return await PassAsync(now ?? time.GetUtcNow(), pass.Token);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested && pass.IsCancellationRequested)
+        {
+            // Stopped by a pause.
+            return new RollupPass(0, 0, 0, 0, Paused: true);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -117,6 +169,7 @@ public sealed partial class RollupRunner(
         }
         finally
         {
+            Interlocked.Exchange(ref _pass, null);
             catalog.ProgressChanged();
             _gate.Release();
         }
@@ -541,6 +594,19 @@ public sealed partial class RollupRunner(
         catch (TqlException)
         {
             return null;
+        }
+    }
+
+    private sealed class Resume(RollupRunner runner) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                Interlocked.Decrement(ref runner._pauses);
+            }
         }
     }
 

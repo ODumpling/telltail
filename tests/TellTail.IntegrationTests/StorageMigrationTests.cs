@@ -527,6 +527,40 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         IngestedAt = DateTimeOffset.UtcNow,
     };
 
+    // The cutover copies the rollups' buckets as built, with the builder paused from before ingest is held; once switched it
+    // stays paused (the buckets are built on ClickHouse after the restart, from the copy). A cutover that fails resumes it.
+    [Fact]
+    public async Task The_cutover_copies_the_rollups_with_their_builder_paused_until_the_restart()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await SealedSegmentsAsync(server, store);
+        (await admin.PostAsJsonAsync("/api/rollups", new { name = "messages", query = "select count(*) group by @Message", interval = "1h" }, Ct)).EnsureSuccessStatusCode();
+        var runner = server.Services.GetRequiredService<RollupRunner>();
+        var built = await runner.RunAsync(T0.AddDays(3), Ct);
+        Assert.Equal((null, 1, false), (built.Error, built.Started, built.Paused));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        // A row stored twice in ClickHouse: refused, nothing switched, and the builder builds again. Both copies deleted,
+        // the next cutover's check copies the row back.
+        await ch.ExecuteNonQueryAsync("INSERT INTO events SELECT * FROM events WHERE message = 'segment 0 a'", null, null, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+        Assert.False((await runner.RunAsync(T0.AddDays(3), Ct)).Paused);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events DELETE WHERE message = 'segment 0 a' SETTINGS mutations_sync = 1", null, null, Ct);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+        Assert.True((await runner.RunAsync(T0.AddDays(4), Ct)).Paused);
+        using var target = ClickHouseEventStore.Connect(clickHouse.ConnectionString(database));
+        var copied = await target.ListRollupsAsync(Ct);
+        Assert.Equal(await store.ListRollupsAsync(Ct), copied);
+        Assert.Equal(4L, await CountAsync(ch, "SELECT count() FROM rollup_rows FINAL"));
+    }
+
     private (ConnectionRequest Request, string Database) Connection()
     {
         var database = "w" + Guid.NewGuid().ToString("N");

@@ -255,6 +255,11 @@ public static class ClickHouseSchema
             ) ENGINE = ReplacingMergeTree(floor)
             ORDER BY (key, build)
             """);
+
+        // A rollup's restored mark (RollupProgress.Restored): its buckets came from an event data snapshot of the embedded
+        // store, through an event migration, and no definition here has built them yet. Carried by every state row, so the
+        // latest one holds it.
+        yield return (12, "ALTER TABLE rollup_state ADD COLUMN IF NOT EXISTS restored Nullable(DateTime64(9, 'UTC'))");
     }
 
     /// <summary>Every step's version, in order: a database migrated to the latest has these in <see cref="MigrationsTable"/>.</summary>
