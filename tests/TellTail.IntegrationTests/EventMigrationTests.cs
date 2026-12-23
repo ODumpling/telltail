@@ -1279,13 +1279,13 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
         await ch.ExecuteNonQueryAsync("ALTER TABLE spans UPDATE name = concat(name, toString(throwIf(span_id != '', 'held'))) WHERE 1", null, null, Ct);
         using var embedded = DuckDbEventStore.Open(_dataPath);
-        var refused = await Assert.ThrowsAsync<EventMigrationException>(() => migration.CutOverAsync(embedded, cancellationToken: Ct));
+        var refused = await Assert.ThrowsAsync<RetryableMigrationException>(() => migration.CutOverAsync(embedded, cancellationToken: Ct));
         Assert.Contains("still running a mutation of the spans table", refused.Message);
         Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
 
         // The UI's cutover refuses before its checks (council r4, Neon): it would count the table again holding ingest.
         var paths = migration.State.Snapshot.ToList();
-        refused = await Assert.ThrowsAsync<EventMigrationException>(() => migration.PrepareCutOverAsync(paths, cancellationToken: Ct, store: embedded));
+        refused = await Assert.ThrowsAsync<RetryableMigrationException>(() => migration.PrepareCutOverAsync(paths, cancellationToken: Ct, store: embedded));
         Assert.Contains("still running a mutation of the spans table", refused.Message);
 
         // The command it names ends that mutation only (council r4, Opus: mutation ids repeat across tables and databases).
@@ -1564,7 +1564,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         };
 
         using var embedded = DuckDbEventStore.Open(_dataPath);
-        var refused = await Assert.ThrowsAsync<EventMigrationException>(() => migration.CutOverAsync(embedded, cancellationToken: Ct));
+        var refused = await Assert.ThrowsAsync<RetryableMigrationException>(() => migration.CutOverAsync(embedded, cancellationToken: Ct));
         Assert.Equal(1, changed);
         Assert.Contains(
             change == "mutation" ? "ran a mutation of the spans table during the check" : $"ClickHouse's spans table changed on {day:yyyy-MM-dd} during the check",
@@ -1592,7 +1592,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         await embedded.AppendAsync([Plain("s2", T0)], Ct);
 
         var mutate = new MutateOnReport(ch, "ALTER TABLE spans DELETE WHERE span_id = 'none' SETTINGS mutations_sync = 1");
-        var refused = await Assert.ThrowsAsync<EventMigrationException>(() => migration.CutOverAsync(embedded, mutate, Ct));
+        var refused = await Assert.ThrowsAsync<RetryableMigrationException>(() => migration.CutOverAsync(embedded, mutate, Ct));
         Assert.Contains("ran a mutation of the spans table during the check", refused.Message);
         Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
         Assert.Equal(2L, Assert.Single(await migration.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "spans").ClickHouse);

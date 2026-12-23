@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
@@ -17,6 +18,7 @@ namespace TellTail.Migration.Events;
 public sealed record EventMigrationProgress(string Signal, string Path, int Done, int Total, long Rows, long Inserted, int UnknownFrames = 0);
 
 /// <summary>What the copy does with a profile segment's frame ids whose names are lost (its frames file lost, and no other has them).</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<UnknownFrameNames>))]
 public enum UnknownFrameNames
 {
     /// <summary>Stop at the segment with an error naming its frames file (<see cref="LostFrameNamesException"/>).</summary>
@@ -62,6 +64,13 @@ public sealed record DayCount(
 
 /// <summary>The migration can't go on; the message says why and what to do (it never quotes the connection string).</summary>
 public class EventMigrationException(string message) : Exception(message);
+
+/// <summary>
+/// The migration can't go on now but can once a condition passes, to be waited out or ended (ClickHouse still runs a
+/// mutation or a write, or its tables changed during the cutover's check): nothing was switched; the message says what
+/// to do, then run it again.
+/// </summary>
+public sealed class RetryableMigrationException(string message) : EventMigrationException(message);
 
 /// <summary>
 /// A profile segment's frames file is lost and some of its frame ids are named nowhere else: the message names the file
@@ -124,10 +133,13 @@ public sealed class VerificationFailedException(IReadOnlyList<DayCount> days)
     /// What to do: run again when rows are still missing (rare: the check copies them, unless it stopped part way); rows
     /// stored twice or differently stay so, whatever runs again. The command line, the API and the UI all show this text.
     /// </summary>
-    public string Recovery => Days.Any(d => d.Duplicates > 0 || d.Changed > 0)
+    public string Recovery => !Retryable
         ? "Rows stored twice or differently in ClickHouse aren't fixed by a retry: keep using the embedded store, or start the migration over "
           + "(drop the ClickHouse database, or name an empty one, and delete migration/clickhouse.json in the data folder)."
         : "Cut over again: the check copies rows ClickHouse lacks.";
+
+    /// <summary>Only rows missing: a cutover run again copies them (<see cref="Recovery"/>).</summary>
+    public bool Retryable => !Days.Any(d => d.Duplicates > 0 || d.Changed > 0);
 
     private static string SummaryOf(IReadOnlyList<DayCount> days) =>
         $"Verification failed on {days.Count(d => d.Failed)} day(s); nothing was switched.{Copied(days)}";
@@ -291,9 +303,23 @@ public sealed class ClickHouseMigration : IDisposable
 
     /// <summary>
     /// What the copies of this instance do with profile frame ids whose names are lost: by default they fail at the
-    /// segment (<see cref="LostFrameNamesException"/>). The choice is the caller's for each run; it isn't saved.
+    /// segment (<see cref="LostFrameNamesException"/>). The choice is the caller's for each run; it isn't saved (the
+    /// server's wizard saves its choice for the cutovers with <see cref="ChooseCutOverUnknownFrames"/>).
     /// </summary>
     public UnknownFrameNames UnknownFrames { get; set; }
+
+    /// <summary>
+    /// Records what the server's next cutovers do with lost frame names (<see cref="EventMigrationState.CutOverUnknownFrames"/>),
+    /// written to the state file at once unless unchanged.
+    /// </summary>
+    public void ChooseCutOverUnknownFrames(UnknownFrameNames choice)
+    {
+        if (_state.CutOverUnknownFrames != choice)
+        {
+            _state = _state with { CutOverUnknownFrames = choice };
+            _state.Write(_dataPath);
+        }
+    }
 
     /// <summary>
     /// Past this many bytes, the copy's and the cutover check's aggregations by row identity (<see cref="MoveAsync"/>,
@@ -786,7 +812,14 @@ public sealed class ClickHouseMigration : IDisposable
 
         // And the rollups still as copied, on both sides.
         await CheckRollupsAsync(store, cancellationToken);
-        _state = _state with { Phase = EventMigrationPhase.CutOver, CutOverAt = DateTimeOffset.UtcNow, Baseline = null, Suspect = [] };
+        _state = _state with
+        {
+            Phase = EventMigrationPhase.CutOver,
+            CutOverAt = DateTimeOffset.UtcNow,
+            Baseline = null,
+            Suspect = [],
+            CutOverUnknownFrames = UnknownFrameNames.Fail,
+        };
         _state.Write(_dataPath);
 
         // Nothing stages a segment again once cut over.
@@ -885,7 +918,7 @@ public sealed class ClickHouseMigration : IDisposable
         {
             if (!embedded.TryGetValue(key, out var rollup) || !await CopiedAsync(target, key, rollup, cancellationToken))
             {
-                throw new EventMigrationException(
+                throw new RetryableMigrationException(
                     $"The buckets of rollup data key {key} changed during the cutover, in the embedded store or in ClickHouse, so ClickHouse " +
                     "may not hold them as the embedded store does. Cut over again.");
             }
@@ -937,7 +970,7 @@ public sealed class ClickHouseMigration : IDisposable
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new EventMigrationException(
+            throw new RetryableMigrationException(
                 "A write of new data the server gave up on is still running in ClickHouse; copying its rows now could store them twice. Try again once it ends.");
         }
     }
@@ -1436,7 +1469,7 @@ public sealed class ClickHouseMigration : IDisposable
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new EventMigrationException($"An earlier {what} is still writing in ClickHouse; try again once it ends.");
+            throw new RetryableMigrationException($"An earlier {what} is still writing in ClickHouse; try again once it ends.");
         }
     }
 
@@ -1770,7 +1803,7 @@ public sealed class ClickHouseMigration : IDisposable
         if (Signals.FirstOrDefault(s => mutations.GetValueOrDefault(s.Table, NoMutations).Running.Length > 0) is { } signal)
         {
             var id = mutations[signal.Table].Running;
-            throw new EventMigrationException(
+            throw new RetryableMigrationException(
                 $"ClickHouse is still running a mutation of the {signal.Table} table ({id}); rows it changes after the check would go unverified. " +
                 $"Let it finish, or end it (KILL MUTATION WHERE database = {Literal(_database)} AND table = {Literal(signal.Table)} " +
                 $"AND mutation_id = {Literal(id)}), then cut over again.");
@@ -1895,11 +1928,11 @@ public sealed class ClickHouseMigration : IDisposable
 
             if (since.GetValueOrDefault(signal.Table, NoMutations) != mutations.GetValueOrDefault(signal.Table, NoMutations) || rewritten > 0)
             {
-                throw new EventMigrationException(
+                throw new RetryableMigrationException(
                     $"ClickHouse ran a mutation of the {signal.Table} table during the check, so rows it changed may have gone unverified. Cut over again.");
             }
 
-            EventMigrationException Changed(DateOnly day) => new(
+            RetryableMigrationException Changed(DateOnly day) => new(
                 $"ClickHouse's {signal.Table} table changed on {day:yyyy-MM-dd} during the check, other than by the check's own copies " +
                 "(rows written, dropped, replaced or detached there), so it may have gone unverified. Cut over again.");
 

@@ -145,7 +145,7 @@ public sealed class RollupMigrationTests(ClickHouseBackend clickHouse) : IClassF
                         store.AdvanceRollupAsync(c, end, end.AddHours(1), Ct).GetAwaiter().GetResult();
                     }
                 };
-                var refused = await Assert.ThrowsAsync<EventMigrationException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
+                var refused = await Assert.ThrowsAsync<RetryableMigrationException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
                 Assert.Contains(c.ToString(), refused.Message);
                 Assert.Equal(2, migration.RollupsCopied);
             }

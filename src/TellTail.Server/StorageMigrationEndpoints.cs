@@ -140,7 +140,9 @@ public static partial class StorageMigrationEndpoints
             action, Target(targetName), details, refusal is null ? AuditOutcome.Success : AuditOutcome.Failure, cancellationToken: CancellationToken.None);
         return refusal is null
             ? TypedResults.NoContent()
-            : TypedResults.Problem(title: refusal.Message, statusCode: refusal.Status);
+            : TypedResults.Problem(
+                title: refusal.Message, statusCode: refusal.Status,
+                extensions: refusal.Retryable ? new Dictionary<string, object?> { ["retryable"] = true } : null);
     }
 
     private static AuditTarget Target(string? name) => new(AuditTargets.Storage, "clickhouse-migration", name ?? "ClickHouse migration");

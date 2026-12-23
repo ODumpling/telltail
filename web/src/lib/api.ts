@@ -908,13 +908,16 @@ export class ApiError extends Error {
   readonly title: string | undefined
   readonly status: number | undefined
   readonly detail: string | undefined
+  /** The problem says `retryable: true`: nothing to fix, the same request can succeed once what `title` names has passed. */
+  readonly retryable: boolean
 
-  constructor(message: string, errors: Record<string, string[]> = {}, title?: string, status?: number, detail?: string) {
+  constructor(message: string, errors: Record<string, string[]> = {}, title?: string, status?: number, detail?: string, retryable = false) {
     super(message)
     this.errors = errors
     this.title = title
     this.status = status
     this.detail = detail
+    this.retryable = retryable
   }
 }
 
@@ -941,8 +944,20 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
   if (response.ok) return response
   if (response.status === 401) throw new UnauthorizedError(`${method} ${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${method} ${path} failed: 403`)
-  const problem = (await response.json().catch(() => null)) as { title?: string; detail?: string; errors?: Record<string, string[]> } | null
-  throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors, problem?.title, response.status, problem?.detail)
+  const problem = (await response.json().catch(() => null)) as {
+    title?: string
+    detail?: string
+    errors?: Record<string, string[]>
+    retryable?: boolean
+  } | null
+  throw new ApiError(
+    `${method} ${path} failed: ${response.status}`,
+    problem?.errors,
+    problem?.title,
+    response.status,
+    problem?.detail,
+    problem?.retryable === true,
+  )
 }
 
 export const apiKeysQuery = queryOptions({
@@ -1780,6 +1795,13 @@ export type MigrationStatus = {
    * resuming with `unknownFrames: 'placeholder'` copies those frames as `<unknown frame …>`.
    */
   lostFrameNames: boolean
+  /** `error` is a cutover's (stopped at lost frame names): the copy had finished, nothing was switched. */
+  cutOverStopped: boolean
+  /**
+   * The next cutover copies frame names lost since the copy as `<unknown frame …>`, as chosen after one stopped at them:
+   * until a cutover switches or a copy stops at lost frame names.
+   */
+  cutOverPlaceholders: boolean
 }
 
 /** `unavailable`: `clickHouse` (already there), `scaled` or `tenant` (the operator's to choose). `providerOverride`: `Storage:Provider` as configured. */
@@ -1803,7 +1825,11 @@ export async function startStorageMigration(connection: ClickHouseConnection): P
   await send('POST', '/api/admin/storage/migration', connection)
 }
 
-/** `resume-placeholders`: resume, copying profile frame names lost with a frames file as `<unknown frame …>` (this run only). */
+/**
+ * `resume-placeholders`: resume, copying profile frame names lost with a frames file as `<unknown frame …>` (this run
+ * only; after a cutover stopped at them, the cutovers that follow too). A refused `cutover` is a `409` whose title says
+ * why and what to do; `retryable` (on `ApiError`) when it's something to wait out or end, then cut over again.
+ */
 export async function changeStorageMigration(action: 'pause' | 'resume' | 'resume-placeholders' | 'cutover'): Promise<void> {
   await send(
     'POST',

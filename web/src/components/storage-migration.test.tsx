@@ -31,6 +31,8 @@ const idle: MigrationStatus = {
   verification: null,
   restartRequired: false,
   lostFrameNames: false,
+  cutOverStopped: false,
+  cutOverPlaceholders: false,
 }
 
 const target = { host: 'ch.internal', port: 8123, secure: false, database: 'telltail', username: 'default' }
@@ -163,6 +165,68 @@ describe('Settings > Storage > Move to ClickHouse', () => {
 
     expect(await screen.findByRole('button', { name: 'Resume' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Resume with placeholders' })).not.toBeInTheDocument()
+    expect(screen.getByText('Copying failed')).toBeInTheDocument()
+  })
+
+  it('says the cutover stopped, not the copy, when a cutover stopped at lost frame names', async () => {
+    const error = 'The profile segment segments/profiles/x.parquet has 1 frame ids with no name (one: 0123456789abcdef) …'
+    const calls = stub([migration({ phase: 'failed', target, error, lostFrameNames: true, cutOverStopped: true })])
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText('Cutover stopped')).toBeInTheDocument()
+    expect(screen.queryByText('Copying failed')).not.toBeInTheDocument()
+    expect(screen.getByText(error)).toBeInTheDocument()
+    expect(screen.getByText(/and the cutovers that follow \(until one switches, or a copy stops at lost names\)/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Resume with placeholders' }))
+    expect(posted(calls, '/api/admin/storage/migration/resume?unknownFrames=placeholder')).toHaveLength(1)
+  })
+
+  it('says the cutover uses placeholders while that choice holds', async () => {
+    stub([migration({ phase: 'ready', target, cutOverPlaceholders: true })])
+    const { unmount } = renderApp('/settings/storage')
+    expect(await screen.findByText(/the cutover copies frames whose names are lost since the copy as <unknown frame …>/)).toBeInTheDocument()
+    unmount()
+
+    stub([migration({ phase: 'ready', target })])
+    renderApp('/settings/storage')
+    await screen.findByRole('button', { name: 'Cut over to ClickHouse' })
+    expect(screen.queryByText(/the cutover copies frames whose names are lost/)).not.toBeInTheDocument()
+  })
+
+  it('shows a retryable refusal as something to wait out, and other refusals and failures as errors', async () => {
+    const refusal =
+      'The cutover stopped; nothing was switched. ClickHouse is still running a mutation of the events table (mutation_7.txt); … then cut over again.'
+    const responses = [
+      () => Response.json({ title: refusal, retryable: true }, { status: 409 }),
+      () => Response.json({ title: 'Verification failed on 1 day(s); nothing was switched. Rows stored twice …' }, { status: 409 }),
+      () => Response.json({ title: 'The cutover failed and nothing was switched: ClickHouse didn’t answer in time.' }, { status: 500 }),
+    ]
+    const calls = stub([migration({ phase: 'ready', target })], {
+      '/api/admin/storage/migration/cutover': () => responses.shift()!(),
+    })
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    const cutOver = await screen.findByRole('button', { name: 'Cut over to ClickHouse' })
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(cutOver)
+    const refused = await screen.findByText(refusal)
+    expect(refused).toHaveAttribute('role', 'alert')
+    expect(refused).toHaveClass('text-amber-700')
+
+    // Nothing switched: the admin confirms and cuts over again. A refusal that no retry fixes is an error.
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(cutOver)
+    expect(await screen.findByText(/Rows stored twice/)).toHaveClass('text-destructive')
+
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(cutOver)
+    const failed = await screen.findByText(/The cutover failed and nothing was switched/)
+    expect(failed).toHaveClass('text-destructive')
+    expect(posted(calls, '/api/admin/storage/migration/cutover')).toHaveLength(3)
   })
 
   it('shows live progress with rate and time left, and pauses (after the segment in progress) and resumes', async () => {
