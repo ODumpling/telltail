@@ -1098,7 +1098,7 @@ public static partial class SqlTranslator
             }
 
             var name = prefix + Parameters.Count;
-            Parameters.Add(new SqlParameter(name, value));
+            Parameters.Add(new SqlParameter(name, dialect.ParameterValue(value, type)));
             bound = dialect.Parameter(name, type);
             if (same is not null)
             {

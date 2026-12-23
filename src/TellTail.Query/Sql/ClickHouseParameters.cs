@@ -45,8 +45,9 @@ public static partial class ClickHouseParameters
     /// </summary>
     public const string ArrayPrefix = "tql_a";
 
-    // The types the translator binds (ISqlDialect.Parameter): the only ones packed.
-    private static readonly HashSet<string> Packable = [.. Enum.GetValues<SqlType>().Select(Type)];
+    // The placeholder types the translator binds (ISqlDialect.Parameter; a number's is String, read with toFloat64): the
+    // only ones packed.
+    private static readonly HashSet<string> Packable = [.. Enum.GetValues<SqlType>().Select(ClickHouseDialect.ParameterType)];
 
     /// <summary>
     /// <paramref name="sql"/> and <paramref name="parameters"/> as they are when there are at most
@@ -165,12 +166,6 @@ public static partial class ClickHouseParameters
     // and its &param_=), plus its quotes (%27 each) and the comma (%2C) between elements.
     private static int ElementLength(object value) =>
         (int)Math.Min(int.MaxValue, ClickHouseDialect.UrlLength([new SqlParameter("", value)]) - "&param_=".Length + 9);
-
-    private static string Type(SqlType type)
-    {
-        var placeholder = ClickHouseDialect.Instance.Parameter("x", type);
-        return placeholder["{x:".Length..^1];
-    }
 
     // A placeholder as the driver finds it: {name:Type}, a type with no braces.
     [GeneratedRegex(@"\{(?<name>[A-Za-z_][A-Za-z0-9_]*):(?<type>[^{}]+)\}", RegexOptions.CultureInvariant)]

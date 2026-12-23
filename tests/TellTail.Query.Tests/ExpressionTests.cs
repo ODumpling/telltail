@@ -246,9 +246,9 @@ public sealed class ExpressionTests
         var result = SqlTranslator.Translate(TqlParser.Parse("a / b % 2 > 1"), ClickHouseDialect.Instance);
 
         Assert.Equal(
-            $"coalesce(arrayFilter(v -> NOT isNaN(v), [toNullable(arrayMap((a, b) -> a - b * trunc(a / b), [toNullable(({number} / nullIf({number.Replace("tql0", "tql1")}, 0)))], [toNullable(toFloat64({{tql2:Float64}}))])[1])])[1] > toFloat64({{tql3:Float64}}), false)",
+            $"coalesce(arrayFilter(v -> NOT isNaN(v), [toNullable(arrayMap((a, b) -> a - b * trunc(a / b), [toNullable(({number} / nullIf({number.Replace("tql0", "tql1")}, 0)))], [toNullable(toFloat64(toFloat64({{tql2:String}})))])[1])])[1] > toFloat64(toFloat64({{tql3:String}})), false)",
             result.Sql);
-        Assert.Equal(["[\"a\"]", "[\"b\"]", 2.0, 1.0], result.Parameters.Select(p => p.Value));
+        Assert.Equal(["[\"a\"]", "[\"b\"]", "2", "1"], result.Parameters.Select(p => p.Value));
     }
 
     [Fact]

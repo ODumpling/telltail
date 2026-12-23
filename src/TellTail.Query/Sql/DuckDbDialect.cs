@@ -12,6 +12,8 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Parameter(string name, SqlType type) => "$" + name;
 
+    public object ParameterValue(object value, SqlType type) => value;
+
     public string TimeBound(string placeholder, DateTimeOffset value) => placeholder;
 
     public string JsonPath(IReadOnlyList<string> keys) =>

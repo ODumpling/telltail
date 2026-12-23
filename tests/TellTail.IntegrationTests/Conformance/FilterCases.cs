@@ -522,6 +522,62 @@ public static class FilterCases
     };
 
     /// <summary>
+    /// Numbers that ClickHouse 25.8 read a double away, or as 0, when they were bound as Float64 parameters (#345): .NET
+    /// writes a number below 1e-5 or from 1e15 with an exponent (9.8E-05), which 25.8's fast parser misread about a third
+    /// of the time, and it read subnormal ones as 0. The second holds the double 25.8 read 0.000098 as.
+    /// </summary>
+    public static readonly LogEvent[] NumberEvents =
+    [
+        .. new[]
+        {
+            """{"n":0.000098,"t":"0.000098"}""", """{"n":0.00009800000000000001}""", """{"n":5.62954378e33}""", """{"n":5.74e-215}""",
+            """{"n":2.8e91}""", """{"n":5e-324}""", """{"n":2.2250738585072014e-308}""", """{"n":1.7976931348623157e308}""",
+            """{"n":1e15}""", """{"n":0}""", """{"n":1e-5}""", """{"n":0.0615}""",
+        }.Select((json, i) => Event($"53450000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
+    ];
+
+    /// <summary>Over <see cref="NumberEvents"/>: the labels (n1 = the first event, ...) of the matches.</summary>
+    public static TheoryData<string, string[]> Numbers => new()
+    {
+        // 9.8E-05 as sent: 25.8 read it as the next double up (n2).
+        { "n = 0.000098", ["n1"] },
+        { "n = 9.8e-5", ["n1"] },
+        { "n = -0.000098", [] },
+        { "n = 0.00009800000000000001", ["n2"] },
+        { "n - 0.000098 = 0", ["n1"] },
+        { "to_number(t) = 0.000098", ["n1"] },
+
+        // Ranges with the number at a boundary.
+        { "n > 0.000098 and n < 0.0001", ["n2"] },
+        { "n >= 0.000098 and n < 0.0001", ["n1", "n2"] },
+        { "n >= 0.000098 and n <= 0.000098", ["n1"] },
+        { "n < 0.000098 and n > 0.00009", [] },
+
+        // Lists (each value bound on its own, or several of them packed into one array).
+        { "n in [0.000098, 5.62954378e33, 5.74e-215]", ["n1", "n3", "n4"] },
+        { "n not in [0.000098, 0]", ["n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n11", "n12"] },
+
+        // Exponents both ways, large and small.
+        { "n = 5.62954378e33", ["n3"] },
+        { "n = 5.74e-215", ["n4"] },
+        { "n = 2.8e91", ["n5"] },
+        { "n = 1.7976931348623157e308", ["n8"] },
+        { "n >= 1e308", ["n8"] },
+        { "n = 1e15", ["n9"] },
+        { "n = 1000000000000000", ["n9"] },
+        { "n = 1e-5", ["n11"] },
+        { "n = 0.00001", ["n11"] },
+        { "n = 0.0615", ["n12"] },
+
+        // Subnormal numbers (25.8 read them as 0) and the smallest normal one.
+        { "n = 5e-324", ["n6"] },
+        { "n = 4.9e-324", ["n6"] },
+        { "n > 0 and n < 1e-320", ["n6"] },
+        { "n = 2.2250738585072014e-308", ["n7"] },
+        { "n > 2.225073858507201e-308 and n < 1e-300", ["n7"] },
+    };
+
+    /// <summary>
     /// Values of every JSON type side by side: comparisons that read a value as more than one type (two properties, mixed
     /// in lists, <c>length()</c>, exact integers), which ClickHouse reads once for all of them (#223).
     /// </summary>

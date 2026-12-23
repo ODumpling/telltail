@@ -168,6 +168,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             ("live", LiveEvents, FilterCases.Live),
             ("integers", IntegerEvents, FilterCases.Integers),
             ("comparisons", ComparisonEvents, FilterCases.Comparisons),
+            ("numbers", NumberEvents, FilterCases.Numbers),
             ("regex", RegexEvents, FilterCases.Regex),
             ("functions", FunctionEvents, FilterCases.Functions),
             ("arrays", ArrayEvents, FilterCases.Arrays),

@@ -92,7 +92,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     /// <summary>to_number() reads the same numbers on every store and in live tail; anything else is null.</summary>
     [Theory]
     // A subnormal number (4.9e-324) is no larger than 1e-300, but larger than 0 (on 25.8 too: it reads with precise float
-    // parsing, though a subnormal written in the query itself reads there as 0).
+    // parsing, as a number written in the query itself does, #345).
     [InlineData("to_number(Code) > 1e-300", new[] { "user=alice took 120ms", "user=dave took 1ms, user=eve took 2ms", "big", "precise" })]
     [InlineData("to_number(Code) < 0", new[] { "user=bob took 3400ms" })]
     [InlineData("to_number(Code) = 7", new[] { "user=dave took 1ms, user=eve took 2ms" })]

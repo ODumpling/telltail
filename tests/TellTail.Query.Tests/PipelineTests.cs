@@ -525,11 +525,11 @@ public sealed class PipelineTests
             + "count(*) AS tql_c1, max(arrayMap(tql_l2 -> arrayFilter(v -> isFinite(v), [toNullable(if(match(tql_l2, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(tql_l2), NULL))])[1], "
             + "[if(match(message, {tql1:String}), regexpExtract(message, {tql1:String}, 2), NULL)])[1]) AS tql_c2 "
             + "FROM events WHERE timestamp >= {from:DateTime64(9)} AND (level = {tql0:String}) GROUP BY tql_c0) AS tql_s "
-            + "WHERE coalesce(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] > toFloat64({tql2:Float64}), false) "
+            + "WHERE coalesce(arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] > toFloat64(toFloat64({tql2:String})), false) "
             + "ORDER BY arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] DESC NULLS LAST, arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c1))])[1] DESC NULLS LAST, "
             + "tql_c0 ASC NULLS LAST LIMIT {limit:UInt32}",
             statement.Sql);
-        Assert.Equal(["Error", "(?-s)\\b\\B|(?:user=(\\w+) took (\\d+)ms)", 1.0], statement.Parameters.Select(p => p.Value));
+        Assert.Equal(["Error", "(?-s)\\b\\B|(?:user=(\\w+) took (\\d+)ms)", "1"], statement.Parameters.Select(p => p.Value));
     }
 
     [Fact]
@@ -570,7 +570,7 @@ public sealed class PipelineTests
             + "ORDER BY tql_c1 ASC, list_filter([CAST(tql_c2 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST, tql_c0 ASC NULLS LAST LIMIT 1",
             SqlTranslator.TranslateAggregate(query, DuckDbDialect.Instance, "events", [], "1").Sql);
         Assert.Equal(
-            "SELECT tql_c0 AS tql_o0, tql_c1 AS tql_o1, tql_c2 AS tql_o2, (arrayFilter(v -> isFinite(v), [toNullable((arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c2))])[1] / toFloat64({tql2:Float64})))])[1] + 0) AS tql_o3 "
+            "SELECT tql_c0 AS tql_o0, tql_c1 AS tql_o1, tql_c2 AS tql_o2, (arrayFilter(v -> isFinite(v), [toNullable((arrayFilter(v -> isFinite(v), [toNullable(toFloat64(tql_c2))])[1] / toFloat64(toFloat64({tql2:String}))))])[1] + 0) AS tql_o3 "
             + "FROM (SELECT tql_j0_0 AS tql_c0, toStartOfInterval(timestamp, toIntervalMillisecond({tql1:Int64})) AS tql_c1, count(*) AS tql_c2 "
             + "FROM events LEFT JOIN (SELECT tql_j0_r[1] AS tql_j0_k, tql_j0_r[2] AS tql_j0_0, tql_j0_r[3] AS tql_j0_1 FROM (SELECT arrayJoin(arrayConcat(JSONExtract({tql0:String}, 'Array(Array(Nullable(String)))'))) AS tql_j0_r)) AS tql_j0 "
             + "ON tql_j0.tql_j0_k = if(timestamp = timestamp, service, NULL) GROUP BY tql_c0, tql_c1) AS tql_s "

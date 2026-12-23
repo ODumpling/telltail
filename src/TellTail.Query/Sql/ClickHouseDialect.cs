@@ -18,7 +18,18 @@ public sealed class ClickHouseDialect : ISqlDialect
     // Column type of `timestamp`; a parameter of the same type compares without conversion.
     private const string TimestampType = "DateTime64(9, 'UTC')";
 
-    public string Parameter(string name, SqlType type) => $"{{{name}:{ParameterType(type)}}}";
+    // A number is sent as its text (ParameterValue) and read with toFloat64, which reads it to the nearest double under
+    // precise_float_parsing (ClickHouseEventStore.ReadSettings). A Float64 parameter is read with the fast parser whatever
+    // that setting on 25.8, which misreads about a third of the numbers written with an exponent (9.8E-05 as
+    // 0.00009800000000000001) and reads a subnormal one as 0 (#345). The conversion of a constant is folded before the
+    // primary key and partitions are analysed, so they prune as with a Float64 parameter; a packed number
+    // (ClickHouseParameters) is read from an Array(String) the same way.
+    public string Parameter(string name, SqlType type) =>
+        type == SqlType.Number ? $"toFloat64({{{name}:String}})" : $"{{{name}:{ParameterType(type)}}}";
+
+    /// <summary>A number as text (the shortest that reads back as the same double, invariant); any other value as it is.</summary>
+    public object ParameterValue(object value, SqlType type) =>
+        type == SqlType.Number ? Convert.ToDouble(value, CultureInfo.InvariantCulture).ToString("R", CultureInfo.InvariantCulture) : value;
 
     /// <summary>
     /// How many characters <paramref name="parameters"/> take in a ClickHouse HTTP request's URL, where the .NET driver
@@ -461,10 +472,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     // The raw text of each element of the array json (none when it isn't one), repaired (see Repair).
     private static string Elements(string json) => $"arrayMap(tql_x -> {RepairedElement}, JSONExtractArrayRaw({json}))";
 
-    private static string ParameterType(SqlType type) => type switch
+    // The type of the placeholder a value of type is bound to (a number is sent as text, see Parameter).
+    internal static string ParameterType(SqlType type) => type switch
     {
-        SqlType.String => "String",
-        SqlType.Number => "Float64",
+        SqlType.String or SqlType.Number => "String",
         SqlType.Boolean => "Bool",
         SqlType.Integer => "Int64",
         SqlType.Timestamp => TimestampType,

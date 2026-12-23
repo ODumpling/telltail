@@ -33,6 +33,12 @@ public interface ISqlDialect
     string Parameter(string name, SqlType type);
 
     /// <summary>
+    /// What to bind to <see cref="Parameter"/>'s placeholder for <paramref name="value"/> of <paramref name="type"/>
+    /// (ClickHouse sends a number as text, to read it exactly).
+    /// </summary>
+    object ParameterValue(object value, SqlType type);
+
+    /// <summary>
     /// A timestamp <paramref name="placeholder"/> holding <paramref name="value"/>, as compared with a timestamp column.
     /// </summary>
     string TimeBound(string placeholder, DateTimeOffset value);

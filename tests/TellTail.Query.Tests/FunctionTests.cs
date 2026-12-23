@@ -170,7 +170,7 @@ public sealed class FunctionTests
             SqlTranslator.Translate(query, DuckDbDialect.Instance).Sql);
         Assert.Equal(
             "coalesce(arrayFilter(v -> isFinite(v), [toNullable(if(match(message, '^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'), toFloat64OrNull(message), NULL))])[1] "
-            + "> toFloat64({tql0:Float64}), false)",
+            + "> toFloat64(toFloat64({tql0:String})), false)",
             SqlTranslator.Translate(query, ClickHouseDialect.Instance).Sql);
     }
 
