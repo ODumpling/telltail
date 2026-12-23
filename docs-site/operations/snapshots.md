@@ -371,7 +371,7 @@ A snapshot keeps each [rollup](/features/rollups)'s buckets under its **data key
 definition, in the metadata. The restore marks them **restored**, and the server then matches them to definitions by
 data key:
 
-- A rollup **defined** on the new server with that data key (its metadata was there before, or a metadata backup is
+- A rollup **defined** on the new server with that data key (its metadata database was kept, or a metadata backup is
   restored afterwards) keeps its buckets and its progress (how far it was built, where its expired buckets end), and is
   built on from where the snapshot left it, buckets of events retention had deleted included. A
   [metadata restore](/operations/backup#restore) keeps the data key of each rollup whose buckets were restored (rather
@@ -383,12 +383,15 @@ data key:
   defines them, then deleted like any rollup's unused buckets. A rollup made by hand on the new server, even with the
   same query, has a new data key: it is built from the events, and never claims them.
 
-So restore the metadata within 30 days of the snapshot restore, and **before events are sent to the new server again**: an
-event that arrives late (stamped before the time a restored rollup was built to) is built into the restored rollups
-only if no other rollup is built meanwhile; with other rollups defined there already, such events are missing from the
-restored ones until a later late event in the same hour, or a **Rebuild** (which builds the rollup again from the
-events stored, losing the buckets of events retention deleted). The few late events noted on the original server in
-the minutes before the snapshot and not yet built in by then are missing as well, for the same reason.
+Restore the **snapshot first, then the metadata backup**, within 30 days: a metadata restore keeps only the data keys
+of buckets already restored (one run before the snapshot gives every rollup the server doesn't build a new data key,
+so the snapshot's buckets are never claimed). Late events sent to the new server before the metadata is restored are
+kept for the restored rollups, and built in once their definitions are back. Limits: the few late events noted on the
+original server in the minutes before the snapshot, not yet built in by then, are missing (their notes are metadata,
+which backups leave out); and how far the original server's retention may have deleted events isn't in the snapshot,
+so a late event in an hour whose events a retention policy shortened between the metadata backup and the snapshot had
+deleted is built in from the events left, dropping what the rollup counted of the deleted ones. Take the two close
+together (and don't shorten retention in between) to keep that window small.
 
 ## Checking a destination
 

@@ -145,13 +145,14 @@ public sealed partial class MetadataBackups(
                 // Key derivation is deliberately slow: off the request thread.
                 contents = await Task.Run(() => MetadataBackup.Open(db, archive, passphrase), cancellationToken);
                 var summary = contents.Summary;
-                var restored = await RestoredRollupsAsync(cancellationToken);
                 // Only this node's evaluations and runs: in scaled mode the leader's, unless this is the leader (see MetadataRestoreGate).
                 using (await restores.PauseAsync(cancellationToken))
                 {
                     try
                     {
                         await using var held = await gate.EnterAsync(db, cancellationToken);
+                        // Read once nothing else restores: what the event store holds now.
+                        var restored = await RestoredRollupsAsync(cancellationToken);
                         await MetadataBackup.RestoreAsync(db, contents, time, cancellationToken, restored);
                         await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
                             AuditActions.BackupRestore,
@@ -193,7 +194,10 @@ public sealed partial class MetadataBackups(
 
         try
         {
-            return (await store.ListRollupsAsync(cancellationToken)).Where(r => r.Value.Restored is not null).Select(r => r.Key).ToHashSet();
+            // Not those whose wait is over: the runner may be deleting them.
+            var now = time.GetUtcNow();
+            return (await store.ListRollupsAsync(cancellationToken))
+                .Where(r => r.Value.Restored is { } restored && now - restored < RollupRunner.RestoredKeep).Select(r => r.Key).ToHashSet();
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {

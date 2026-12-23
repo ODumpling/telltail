@@ -269,11 +269,19 @@ public sealed class BackupTests : IDisposable
             Assert.Equal(0, (await runner.RunAsync(now.AddHours(2), Ct)).Deleted);
             Assert.Equal(restored.Keys.Order(), (await store.ListRollupsAsync(Ct)).Keys.Order());
 
-            // A late event sent before the metadata is restored: noted, and kept for the restored rollup.
+            // A late event sent before the metadata is restored, while a rollup made here is built: built into that one,
+            // and noted again for the restored ones.
+            Assert.Equal(HttpStatusCode.Created, (await client.PostAsJsonAsync("/api/rollups", new { name = "local", query = "select count(*)", interval = "1h" }, Ct)).StatusCode);
+            Assert.Equal(1, (await runner.RunAsync(cancellationToken: Ct)).Started);
             var late = RollupPlanner.AlignDown(now.AddHours(-5), hour).AddMinutes(1);
             (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
             await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
-            Assert.Equal(0, (await runner.RunAsync(cancellationToken: Ct)).LateHours);
+            Assert.Equal(1, (await runner.RunAsync(cancellationToken: Ct)).LateHours);
+            using (var scope = server.Services.CreateScope())
+            {
+                var notes = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().RollupLateHours.AsNoTracking().ToListAsync(Ct);
+                Assert.Equal(restored.Keys.Order(), notes.Select(n => n.DataKey!.Value).Order());
+            }
 
             Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(client, archive)).StatusCode);
             var after = RollupKeys(server);
