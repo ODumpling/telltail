@@ -814,7 +814,11 @@ public sealed class ClickHouseMigration : IDisposable
         await CheckRollupsAsync(store, cancellationToken);
         _state = _state with
         {
-            Phase = EventMigrationPhase.CutOver, CutOverAt = DateTimeOffset.UtcNow, Baseline = null, Suspect = [], CutOverUnknownFrames = UnknownFrameNames.Fail,
+            Phase = EventMigrationPhase.CutOver,
+            CutOverAt = DateTimeOffset.UtcNow,
+            Baseline = null,
+            Suspect = [],
+            CutOverUnknownFrames = UnknownFrameNames.Fail,
         };
         _state.Write(_dataPath);
 
