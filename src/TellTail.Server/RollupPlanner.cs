@@ -183,12 +183,20 @@ public sealed partial class RollupPlanner(
         // keeps goes by the clock.
         var clock = time.GetUtcNow();
         var now = aggregation.Now ?? clock;
+
+        // A piped query matches as the select it asks what (its match is that select's), worked out once.
+        var matched = aggregation.Query.Pipeline is null ? aggregation.Query : RollupMatcher.Selected(aggregation.Query);
+        if (matched is null)
+        {
+            return null;
+        }
+
         var candidates = new List<Candidate>();
         foreach (var entry in definitions)
         {
             if (entry.Shape is { } shape
                 && progress.TryGetValue(entry.Definition.DataKey, out var built) && built.Signature == shape.Signature
-                && RollupMatcher.Match(aggregation.Query, shape) is { } match
+                && RollupMatcher.Match(matched, shape) is { } match
                 && Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Later(Cutoff(entry.Definition, now, clock), built.Floor)) is { } covered)
             {
                 candidates.Add(new Candidate(entry, match, covered.From, covered.To));
