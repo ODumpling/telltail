@@ -419,6 +419,10 @@ public sealed class ClickHouseMigration : IDisposable
                     }
                 }
 
+                // A migration started over (its state deleted, its target empty) leaves its lists of placeholder frame
+                // ids: none is named now.
+                PlaceholderFrameList.DeleteAll(dataPath);
+
                 // Listed before the state is written, so no file in the snapshot holds a row the server dual-wrote.
                 state = new EventMigrationState
                 {
@@ -447,6 +451,8 @@ public sealed class ClickHouseMigration : IDisposable
                 state = state with { ConnectionString = connectionString };
             }
 
+            // A state an earlier build wrote may hold placeholder frame ids in its checkpoints: moved into lists of their own.
+            state = state.MovePlaceholderFramesOut(dataPath);
             state.Write(dataPath);
             return new ClickHouseMigration(dataPath, @lock, client, parquet, state);
         }
@@ -782,6 +788,9 @@ public sealed class ClickHouseMigration : IDisposable
         await CheckRollupsAsync(store, cancellationToken);
         _state = _state with { Phase = EventMigrationPhase.CutOver, CutOverAt = DateTimeOffset.UtcNow, Baseline = null, Suspect = [] };
         _state.Write(_dataPath);
+
+        // Nothing stages a segment again once cut over.
+        PlaceholderFrameList.DeleteAll(_dataPath);
         return days;
     }
 
@@ -1031,7 +1040,7 @@ public sealed class ClickHouseMigration : IDisposable
         await DropStageAsync(stage, cancellationToken);
         return (new SegmentCheckpoint(
             signal.Name, path, stage.Rows, inserted, DateTimeOffset.UtcNow, ToSegmentDays(days), SegmentCheckpoint.CurrentPrintVersion,
-            stage.UnknownFrames.Count > 0 ? stage.UnknownFrames : null),
+            Placeholders: PlaceholderFrameList.Write(_dataPath, stage.UnknownFrames)),
             stage.UnknownFrames.Count);
     }
 
@@ -1208,13 +1217,28 @@ public sealed class ClickHouseMigration : IDisposable
             {
                 // Placeholders if this run says so; otherwise only for the ids the segment's copy wrote so (staged again to
                 // check it), so a name that copy found is never replaced by one.
-                var lost = new LostFrameNames(
-                    Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, UnknownFrames == UnknownFrameNames.Placeholder,
-                    _state.Copied.GetValueOrDefault(path)?.PlaceholderFrames?.ToHashSet());
+                var placeholders = UnknownFrames == UnknownFrameNames.Placeholder;
+                IReadOnlySet<ulong>? allowed = null;
+                var listLost = "";
+                if (!placeholders && _state.Copied.GetValueOrDefault(path) is { } copied)
+                {
+                    try
+                    {
+                        allowed = copied.ReadPlaceholderFrames(_dataPath)?.ToHashSet();
+                    }
+                    catch (InvalidDataException e)
+                    {
+                        // Which ids the copy wrote so is unknown: none is taken for one, so every id named nowhere fails,
+                        // with the same way out.
+                        listLost = $" {e.Message} So none of the segment's frame ids could be taken for its copy's placeholders.";
+                    }
+                }
+
+                var lost = new LostFrameNames(Path.Combine(_dataPath, DuckDbEventStore.ProfileSegmentsFolder), HotFrameNames, placeholders, allowed);
                 try
                 {
                     var written = await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(_parquet, file, named, lost, cancellationToken);
-                    unknownFrames = lost.Written;
+                    unknownFrames = written ?? [];
                     named = written is null ? null : named;
                 }
                 catch (MissingFrameNamesException e)
@@ -1225,7 +1249,7 @@ public sealed class ClickHouseMigration : IDisposable
                         ? " This run didn't search the hot table (the server holds it): running it again after the server's next seal may find more."
                         : "";
                     throw new LostFrameNamesException(
-                        $"{e.Message}{hot} Restore {e.FramesFile} from a backup of the data folder, or copy the segment with those frames " +
+                        $"{e.Message}{hot}{listLost} Restore {e.FramesFile} from a backup of the data folder, or copy the segment with those frames " +
                         "named <unknown frame …>, as reads show them: run migrate events with --unknown-frames placeholder, or Resume " +
                         "with placeholders in Settings › Storage.",
                         e.FramesFile);
@@ -1601,11 +1625,18 @@ public sealed class ClickHouseMigration : IDisposable
                 {
                     Days = days,
                     PrintVersion = SegmentCheckpoint.CurrentPrintVersion,
-                    PlaceholderFrames = stage.UnknownFrames.Count > 0 ? stage.UnknownFrames : null,
+                    PlaceholderFrames = null,
+                    Placeholders = PlaceholderFrameList.Write(_dataPath, stage.UnknownFrames),
                 },
             },
         };
         _state.Write(_dataPath);
+        if (checkpoint.Placeholders is { } replaced && !_state.Copied.Values.Any(c => c.Placeholders == replaced))
+        {
+            // No longer named (a list is named by its content, so one replaced is another's only if they're equal).
+            replaced.TryDelete(_dataPath);
+        }
+
         return days;
     }
 

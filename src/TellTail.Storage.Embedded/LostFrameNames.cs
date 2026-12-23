@@ -16,11 +16,7 @@ internal sealed record LostFrameNames(
     string? Folder,
     Func<IReadOnlyCollection<ulong>, CancellationToken, Task<IReadOnlyDictionary<ulong, string>>>? HotNames,
     bool Placeholders,
-    IReadOnlySet<ulong>? Allowed = null)
-{
-    /// <summary>The ids the last write given these settings wrote as placeholders, in order.</summary>
-    public IReadOnlyList<ulong> Written { get; internal set; } = [];
-}
+    IReadOnlySet<ulong>? Allowed = null);
 
 /// <summary>What became of a profile segment's frames file whose names had to be looked up elsewhere.</summary>
 public enum FramesFileState

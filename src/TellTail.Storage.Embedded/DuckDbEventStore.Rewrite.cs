@@ -780,19 +780,18 @@ public sealed partial class DuckDbEventStore
     /// segment), is completed
     /// from <paramref name="lost"/>: a frame id is a hash of its name, so any frames file or the hot table naming it has
     /// its name (checked against the id). Ids still unnamed are written as <c>&lt;unknown frame …&gt;</c>, as reads show
-    /// them, if <see cref="LostFrameNames.Placeholders"/> (or <see cref="LostFrameNames.Allowed"/> holds them: listed in
-    /// <see cref="LostFrameNames.Written"/>); otherwise nothing is written and it throws.
+    /// them, if <see cref="LostFrameNames.Placeholders"/> (or <see cref="LostFrameNames.Allowed"/> holds them); otherwise
+    /// nothing is written and it throws.
     /// </para>
     /// </summary>
     /// <returns>
     /// <c>null</c> for a file of a format before <see cref="SegmentInfo.FrameIdsFormat"/>, which already holds names:
-    /// nothing written. Otherwise how many frame ids were written as placeholders (0 unless some were lost).
+    /// nothing written. Otherwise the frame ids written as placeholders, in order (none unless some were lost).
     /// </returns>
     /// <exception cref="MissingFrameNamesException">Some frame ids have no name anywhere, and placeholders weren't asked for.</exception>
-    internal static async Task<int?> WriteProfileSegmentWithNamesAsync(
+    internal static async Task<IReadOnlyList<ulong>?> WriteProfileSegmentWithNamesAsync(
         DuckDBConnection connection, string segment, string output, LostFrameNames? lost = null, CancellationToken cancellationToken = default)
     {
-        lost?.Written = [];
         await using (var describe = connection.CreateCommand())
         {
             describe.CommandText = $"SELECT column_type FROM (DESCRIBE SELECT stack FROM read_parquet({Literal(segment)}))";
@@ -843,7 +842,7 @@ public sealed partial class DuckDbEventStore
             try
             {
                 await CopyWithNamesAsync(connection, lookup, segment, output, cancellationToken);
-                return 0;
+                return [];
             }
             catch (DuckDBException) when (lookup.FoundUnknown)
             {
@@ -915,8 +914,8 @@ public sealed partial class DuckDbEventStore
     /// other frames files in <see cref="LostFrameNames.Folder"/> and then <see cref="LostFrameNames.HotNames"/>, each
     /// checked against its id; then placeholders for those still unnamed, or throws.
     /// </summary>
-    /// <returns>How many placeholders were added.</returns>
-    private static async Task<int> CompleteFrameNamesAsync(
+    /// <returns>The ids placeholders were added for, in order.</returns>
+    private static async Task<IReadOnlyList<ulong>> CompleteFrameNamesAsync(
         DuckDBConnection connection, string segment, string framesFile, FramesFileState state, string? problem, Dictionary<ulong, string> names,
         LostFrameNames? lost,
         CancellationToken cancellationToken)
@@ -987,7 +986,7 @@ public sealed partial class DuckDbEventStore
 
         if (unnamed.Count == 0)
         {
-            return 0;
+            return [];
         }
 
         var refused = lost?.Placeholders is true ? [] : unnamed.Where(id => lost?.Allowed?.Contains(id) != true).ToList();
@@ -1001,8 +1000,7 @@ public sealed partial class DuckDbEventStore
             names[id] = UnknownFrameName(id);
         }
 
-        lost!.Written = [.. unnamed.Order()];
-        return unnamed.Count;
+        return [.. unnamed.Order()];
     }
 
     private static string FirstLine(string text) => text.Split('\n', 2)[0].Trim();

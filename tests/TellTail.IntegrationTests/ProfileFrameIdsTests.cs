@@ -267,7 +267,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         using var duck = new DuckDBConnection("DataSource=:memory:");
         await duck.OpenAsync(Ct);
         var output = Path.Combine(_dataPath, "named.parquet");
-        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(merged.Path), output, cancellationToken: Ct));
+        Assert.Equal<ulong>([], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(merged.Path), output, cancellationToken: Ct));
         await using var command = duck.CreateCommand();
         command.CommandText = $"SELECT array_to_string(stack, ';') || ' ' || sum(value) FROM read_parquet('{output}') GROUP BY stack ORDER BY sum(value) DESC";
         await using var reader = await command.ExecuteReaderAsync(Ct);
@@ -350,13 +350,13 @@ public sealed class ProfileFrameIdsTests : IDisposable
         Assert.Contains($"(one: {ProfileSample.FrameId("only"):x16}): its frames file {frames} can't be read (", error.Message, StringComparison.Ordinal);
         Assert.False(File.Exists(output));
 
-        Assert.Equal(1, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, new LostFrameNames(folder, null, true), Ct));
+        Assert.Equal([ProfileSample.FrameId("only")], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, new LostFrameNames(folder, null, true), Ct));
         Assert.Equal([$"main;a;<unknown frame {ProfileSample.FrameId("only"):x16}> 2"], await NamedStacksAsync(duck, output));
 
         // Every name found elsewhere ("only" now in a later segment's frames file): copied whole.
         await SealAsync(store, Sample(Now.AddMinutes(-7), 4, "only"));
         File.Delete(output);
-        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, new LostFrameNames(folder, null, false), Ct));
+        Assert.Equal<ulong>([], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, new LostFrameNames(folder, null, false), Ct));
         Assert.Equal(["main;a;only 2"], await NamedStacksAsync(duck, output));
     }
 
@@ -386,7 +386,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
 
         File.Move(frames + ".damaged", frames, overwrite: true);
-        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(first.Path), output, new LostFrameNames(folder, null, false), Ct));
+        Assert.Equal<ulong>([], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(first.Path), output, new LostFrameNames(folder, null, false), Ct));
         Assert.Equal(["main;a;b 1"], await NamedStacksAsync(duck, output));
 
         // The second's is gone: "main" is in the first's (damaged as it is), "a" in the third's, "hot" only in the hot table.
@@ -400,7 +400,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
 
         File.Delete(output);
-        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(
+        Assert.Equal<ulong>([], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(
             duck, Local(second.Path), output, new LostFrameNames(folder, store.ReadHotFrameNamesAsync, false), Ct));
         Assert.Equal(["main;a;hot 2"], await NamedStacksAsync(duck, output));
 
@@ -411,7 +411,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         Assert.Contains($"(one: {ProfileSample.FrameId("hot"):x16})", error.Message, StringComparison.Ordinal);
         Assert.False(File.Exists(output));
 
-        Assert.Equal(1, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(second.Path), output, new LostFrameNames(folder, null, true), Ct));
+        Assert.Equal([ProfileSample.FrameId("hot")], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(second.Path), output, new LostFrameNames(folder, null, true), Ct));
         Assert.Equal([$"main;a;<unknown frame {ProfileSample.FrameId("hot"):x16}> 2"], await NamedStacksAsync(duck, output));
     }
 
@@ -1141,7 +1141,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         await duck.OpenAsync(Ct);
         var output = Path.Combine(_dataPath, "named.parquet");
 
-        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(current.Path), output, cancellationToken: Ct));
+        Assert.Equal<ulong>([], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(current.Path), output, cancellationToken: Ct));
         Assert.Null(await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(older.Path), Path.Combine(_dataPath, "unused.parquet"), cancellationToken: Ct));
 
         await using var command = duck.CreateCommand();
@@ -1184,7 +1184,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
         }
 
         var output = Path.Combine(_dataPath, "named.parquet");
-        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, cancellationToken: Ct));
+        Assert.Equal<ulong>([], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, Local(segment.Path), output, cancellationToken: Ct));
 
         // Every row's names, in order: their hash is the row's stack id.
         await using var command = duck.CreateCommand();
@@ -1231,7 +1231,7 @@ public sealed class ProfileFrameIdsTests : IDisposable
 
         var output = Path.Combine(_dataPath, "named.parquet");
         var started = System.Diagnostics.Stopwatch.StartNew();
-        Assert.Equal(0, await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, segment, output, cancellationToken: Ct));
+        Assert.Equal<ulong>([], await DuckDbEventStore.WriteProfileSegmentWithNamesAsync(duck, segment, output, cancellationToken: Ct));
         var elapsed = started.Elapsed;
 
         await using (var command = duck.CreateCommand())

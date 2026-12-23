@@ -521,7 +521,7 @@ public sealed partial class StorageMigration(
             state.StartedAt,
             state.CutOverAt,
             new MigrationProgress(done.Count, catalog.Count, rowsDone, rowsTotal, rate, eta, _current),
-            // Without the frame ids copied as placeholders (only the state needs them; possibly many).
+            // Without the frame ids copied as placeholders that a state an earlier build wrote holds inline (possibly many).
             [.. state.Copied.Values.OrderByDescending(c => c.CopiedAt).Take(20).Select(c => c with { PlaceholderFrames = null })],
             _error,
             _verification,
