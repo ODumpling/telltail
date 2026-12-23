@@ -318,7 +318,7 @@ public sealed partial class DuckDbEventStore : IRollupStore
         if (windows.Count > 0)
         {
             var segments = await ListSegmentsToSearchAsync(connection, new EventSearch(), cancellationToken, ranges: windows);
-            if (await BloomCheckAsync(connection, query.Where, cancellationToken) is { } mayMatch)
+            if (await BloomCheckAsync(connection, query.EventCondition, cancellationToken) is { } mayMatch)
             {
                 segments = [.. segments.Where(s => mayMatch(s.Path))];
             }

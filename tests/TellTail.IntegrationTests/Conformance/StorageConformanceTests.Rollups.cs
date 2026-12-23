@@ -71,12 +71,44 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
     }
 
+    // A piped query that asks what a select a rollup answers does (a filter and where stages, then stats) reads it, with
+    // any stages of the stats rows after it; any other reads the events.
+    [Theory]
+    [InlineData("| stats count(*)", true)]
+    [InlineData("| stats count(*) by @Service", true)]
+    [InlineData("| stats count(*) as n, avg(Elapsed) as avg_ms, min(Elapsed) by @Service as service, @Level | sort avg_ms desc, service | limit 3", true)]
+    [InlineData("@Service = 'api' | stats count(*), max(Elapsed) by time(1h), @Level", true)]
+    [InlineData("@Service in ['api', 'web'] | where not (@Level = 'Debug') | stats count(*) by time(30m) | sort count(*) desc", true)]
+    [InlineData("@Level = 'Error' | stats count(*), sum(Bytes) by Http.Route", true)]
+    [InlineData("| where @Level = 'Error' | stats sum(Bytes) as bytes | where bytes > 0 | eval kb = bytes / 1024 | fields kb, bytes", true)]
+    [InlineData("| stats count(*) by Elapsed / 100 as tens | where tens >= 2 | eval twice = count(*) * 2 | fields tens, twice", true)]
+    [InlineData("| where @Resource.host = 'h1' | stats count(*) by Elapsed / 100 as tens, time(1h)", true)]
+    [InlineData("| stats count(*) by @Service | where count(*) > 15", true)]
+    [InlineData("| stats sum(@EventType + 1), min(@EventType + 1), max(@EventType + 1), avg(@EventType + 1)", true)]
+    [InlineData("| where Elapsed > 100 | stats count(*)", false)]
+    [InlineData("| eval s = @Service | stats count(*) by s", false)]
+    [InlineData("| eval e = Elapsed | stats count(*) by @Service", false)]
+    [InlineData("@Level = 'Error' | parse @Message 'a(\\d)' as n | stats count(*) by @Service", false)]
+    [InlineData("| stats count(*) by time(7m)", false)]
+    [InlineData("| stats count(distinct @Service)", false)]
+    [InlineData("@Service = 'api' | fields @Timestamp, @Level, @Message", false)]
+    public async Task Piped_rollups_give_the_events_result(string query, bool fromRollup)
+    {
+        var data = await RollupDatasetAsync();
+        foreach (var (from, to) in RollupRanges)
+        {
+            await AssertRollupResultAsync(data, query, from, to, fromRollup);
+        }
+    }
+
     // Over a range without events (aligned, or with ends the events answer): what the events give for none, also where a
     // store gives 0 for a number expression's sum, minimum or maximum of no rows.
     [Theory]
     [InlineData("select sum(@EventType + 1), min(@EventType + 1), max(@EventType + 1), avg(@EventType + 1)")]
     [InlineData("select sum(@EventType + 1) group by time(1h)")]
     [InlineData("select count(*), sum(Elapsed), min(Elapsed), avg(Elapsed) where @Service = 'none'")]
+    [InlineData("| stats sum(@EventType + 1) as s, min(@EventType + 1), avg(@EventType + 1) | eval t = s + 1")]
+    [InlineData("@Service = 'none' | stats count(*), sum(Elapsed), avg(Elapsed) by @Level")]
     public async Task Rollups_of_no_events_give_the_events_result(string query)
     {
         var data = await RollupDatasetAsync();

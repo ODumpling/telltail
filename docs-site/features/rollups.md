@@ -47,6 +47,13 @@ A `select` query sent to `POST /api/query` (the Events chart, dashboard panels, 
   built-in and resource keys (`@Service = 'api'` over a rollup grouped by `@Service`), never an attribute or the time. The query's [signals](/features/live-tail-signals), dashboard variables and ad-hoc filters are part of
   its `where`.
 
+A [piped query](/query/reference#piped-queries) reads one too when it asks what such a `select` does: a filter and
+`where` stages, then one `stats` (no `eval`, `parse` or `lookup` before it). It is read as the `select` of the `stats`
+aggregates, `where` the filter and those stages `and`-ed, `group by` its keys:
+`@Level = 'Error' | where @Service = 'api' | stats count(*) by time(1h)` reads a rollup as
+`select count(*) where @Level = 'Error' and @Service = 'api' group by time(1h)` would. The stages after `stats` (`where`, `sort`, `limit`, `eval`, `fields`) and its `as` names work on its
+rows, which are the same either way, so they may follow. Other piped queries read the events.
+
 Over a range, the rollup answers for the whole buckets inside it that it has built and still keeps; the events answer
 for the rest (the partial buckets at either end, the buckets it hasn't built yet, and those past its retention), and
 both are added up into the query's rows. While retention has deleted none of the events, the rows are
@@ -84,7 +91,7 @@ For a caller under [access policies](/operations/access-policies), the policies'
 `where`: a rollup answers only if it matches with them (a policy of `@Service = 'api'` needs one grouped by `@Service`,
 or with that condition in its own `where`), and then only of the rows they may read.
 
-Everything else reads the events: piped and metric queries, the event list, alert rules (they look at recent minutes,
+Everything else reads the events: other piped queries, metric queries, the event list, alert rules (they look at recent minutes,
 where a rollup saves nothing), and a query over all time (no `from`) unless a rollup keeps its buckets for good (no
 **Keep for**) and has never expired any. A drilldown from a row opens the events, which may hold fewer than the row
 counted if retention has deleted some (see below).

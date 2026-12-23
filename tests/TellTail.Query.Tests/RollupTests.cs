@@ -98,6 +98,11 @@ public sealed class RollupTests
     [InlineData("select count(*) where @Service ci_contains 'ap'")]
     // having, order by and limit.
     [InlineData("select count(*) group by @Service having avg(Elapsed) > 10 order by max(Elapsed) desc limit 3")]
+    // Piped: a filter and where stages, then stats, then any stages of its rows.
+    [InlineData("| stats count(*) by @Service")]
+    [InlineData("@Level = 'Error' | where @Service = 'api' | stats avg(Elapsed), count(*) by time(1h)")]
+    [InlineData("| stats count(*) as n by @Service as s, @Level | where n > 1 and s != 'web' | eval twice = n * 2 | sort s desc | limit 3 | fields s, twice")]
+    [InlineData("@Resource.host = 'h1' | stats avg(Elapsed) | where avg(Elapsed) > 10")]
     public void Matches_a_query_its_rows_answer(string query)
     {
         var shape = RollupShape.Parse("select count(*), avg(Elapsed), count(Elapsed) group by @Service, @Level, @Resource.host", Hour);
@@ -124,13 +129,35 @@ public sealed class RollupTests
     [InlineData("select count(*) where @Timestamp > now() - 1h")]
     [InlineData("select count(*) where @Service = 'api' or Elapsed > 1")]
     [InlineData("select count(*) where Tags[?] = 'x'")]
-    // Piped.
-    [InlineData("| stats count(*) by @Service")]
+    // Piped, other than a filter and where stages then stats, or asking what the select it is can't.
+    [InlineData("@Level = 'Error' | fields @Timestamp, @Service")]
+    [InlineData("| eval s = @Service | stats count(*) by s")]
+    [InlineData("| eval e = Elapsed | where @Level = 'Error' | stats count(*)")]
+    [InlineData("| parse @Message 'took (\\d+)ms' as ms | stats count(*) by @Service")]
+    [InlineData("| where Elapsed > 1 | stats count(*) by @Service")]
+    [InlineData("| stats count(*), sum(Bytes) by @Service")]
+    [InlineData("| stats count(*) by @Service, Http.Route | sort count(*) desc | limit 1")]
+    [InlineData("| where @Message = 'x' | stats count(*)")]
     public void Doesnt_match_a_query_its_rows_cant_answer(string query)
     {
         var shape = RollupShape.Parse("select count(*), avg(Elapsed), count(Elapsed) group by @Service, @Level, @Resource.host", Hour);
-        var parsed = TqlParser.IsPipeline(query) ? TqlParser.ParseAggregate(query) : TqlParser.ParseAggregate(query);
-        Assert.Null(RollupMatcher.Match(parsed, shape));
+        Assert.Null(RollupMatcher.Match(TqlParser.ParseAggregate(query), shape));
+    }
+
+    [Fact]
+    public void A_piped_stats_query_is_the_select_of_its_filter_and_stats()
+    {
+        var piped = TqlParser.ParseAggregate("@Level = 'Error' | where @Service = 'api' | stats count(*) as n, avg(Elapsed) by time(1h), @Resource.host as host | sort n desc | limit 2");
+        var selected = RollupMatcher.Selected(piped);
+        Assert.NotNull(selected);
+        Assert.Null(selected.Pipeline);
+        Assert.Equal(
+            TqlParser.ParseAggregate("select count(*), avg(Elapsed) where @Level = 'Error' and @Service = 'api' group by time(1h), @Resource.host").ToString(),
+            selected.ToString());
+
+        Assert.Null(RollupMatcher.Selected(TqlParser.ParseAggregate("select count(*)")));
+        Assert.Null(RollupMatcher.Selected(TqlParser.ParseAggregate("@Level = 'Error' | sort @Timestamp")));
+        Assert.Null(RollupMatcher.Selected(TqlParser.ParseAggregate("| eval kb = Bytes / 1024 | stats sum(kb)")));
     }
 
     [Fact]
@@ -186,6 +213,28 @@ public sealed class RollupTests
         Assert.Contains("AS bucket", states, StringComparison.Ordinal);
         Assert.Contains("GROUP BY bucket, t0, t1", states, StringComparison.Ordinal);
         Assert.Contains("WHERE timestamp >= $f", states, StringComparison.Ordinal);
+    }
+
+    // A piped query's stats rows from the rollup's, the stages after it over them as over the events.
+    [Theory]
+    [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    public void Reads_a_piped_querys_stats_rows_from_a_rollups(string dialectName)
+    {
+        ISqlDialect dialect = dialectName == "duckdb" ? DuckDbDialect.Instance : ClickHouseDialect.Instance;
+        var shape = RollupShape.Parse("select count(*), avg(Elapsed) group by @Service, @Level", TimeSpan.FromMinutes(5));
+        var query = TqlParser.ParseAggregate("@Level = 'Error' | stats count(*) as n, avg(Elapsed) by time(1h), @Service as s | where n > 2 | sort s | limit 5");
+        var match = RollupMatcher.Match(query, shape)!;
+
+        var sql = SqlTranslator.TranslateRollupAggregate(query, match, dialect, "SELECT * FROM stored", null, "10").Sql;
+        Assert.Contains("FROM (SELECT * FROM stored) AS r", sql, StringComparison.Ordinal);
+        Assert.Contains("coalesce(sum(v0), 0) AS tql_c2", sql, StringComparison.Ordinal);
+        Assert.Contains("(sum(v1) / ", sql, StringComparison.Ordinal);
+        Assert.Contains("t0 AS tql_c1", sql, StringComparison.Ordinal);
+        Assert.Contains("t1 = ", sql, StringComparison.Ordinal);
+        Assert.Contains(") AS tql_s WHERE ", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("level", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("FROM events", sql, StringComparison.Ordinal);
     }
 
     [Theory]
