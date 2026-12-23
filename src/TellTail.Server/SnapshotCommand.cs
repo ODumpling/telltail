@@ -232,7 +232,7 @@ public static class SnapshotCommand
             var manifest = await EventSnapshots.RestoreAsync(target, dataPath, new SnapshotRestoreOptions { Id = id, Progress = progress }, cancellationToken);
             await output.WriteLineAsync(string.Create(
                 CultureInfo.InvariantCulture,
-                $"Restored snapshot {manifest.Id} (taken {manifest.CreatedAt:u}): {manifest.Segments} segments and {manifest.HotRows} unsealed rows, every file checked against its SHA-256."));
+                $"Restored snapshot {manifest.Id} (taken {manifest.CreatedAt:u}): {manifest.Segments} segments, {manifest.HotRows} unsealed rows and the buckets of {manifest.Rollups} rollups, every file checked against its SHA-256."));
             if (manifest.MissingFiles.Count > 0)
             {
                 await output.WriteLineAsync($"{manifest.MissingFiles.Count} sidecar file(s) were already missing when it was taken: {string.Join(", ", manifest.MissingFiles)}");
@@ -252,6 +252,13 @@ public static class SnapshotCommand
             await output.WriteLineAsync(
                 "Start the server on this data folder. Restore the metadata (users, API keys, dashboards, alerts, settings) from a metadata backup "
                 + "under Settings > Backup or with `telltail admin backup restore`.");
+            if (manifest.Rollups > 0)
+            {
+                await output.WriteLineAsync(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"The rollups' buckets are kept for the rollups the metadata defines: restore it within {RollupRunner.RestoredKeep.TotalDays} days, before events are sent here again. Buckets no rollup defined then claims are deleted."));
+            }
+
             return 0;
         }
         catch (SnapshotException e)

@@ -45,6 +45,12 @@ public interface IRollupStore
     Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Clears a rollup's <see cref="RollupProgress.Restored"/> mark: a definition here builds it now, so from then on it
+    /// is kept and deleted as any other (nothing to do when it isn't marked, or isn't there).
+    /// </summary>
+    Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Deletes a rollup's rows of buckets before <paramref name="before"/> (its retention), its floor moving there first
     /// (never back), so no read takes the deleted buckets as covered.
     /// </summary>
@@ -64,7 +70,12 @@ public interface IRollupStore
 /// (null: from the start; buckets before it expired), in <paramref name="Signature"/>'s layout
 /// (<see cref="RollupShape.Signature"/>).
 /// </summary>
-public sealed record RollupProgress(DateTimeOffset Watermark, string Signature, DateTimeOffset? Floor = null)
+/// <param name="Restored">
+/// When the rows were restored from an event data snapshot, until a definition here builds them
+/// (<see cref="IRollupStore.AdoptRollupAsync"/>): a metadata backup restored later may still claim them by data key, so
+/// they are kept a while though no definition has them yet. Null for rows built here.
+/// </param>
+public sealed record RollupProgress(DateTimeOffset Watermark, string Signature, DateTimeOffset? Floor = null, DateTimeOffset? Restored = null)
 {
     /// <summary>
     /// Whether its rows hold every bucket from <paramref name="from"/> (null: the start) to <paramref name="to"/>, in

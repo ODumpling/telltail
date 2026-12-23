@@ -133,6 +133,10 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         await SetStateAsync(key, build, progress with { Watermark = to }, version, cancellationToken);
     }
 
+    /// <inheritdoc />
+    /// <remarks>Nothing to clear: ClickHouse has no event data snapshots (its own backups restore the tables as they were), so no rollup here is ever marked restored.</remarks>
+    public Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     public async Task DeleteRollupAsync(Guid key, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();

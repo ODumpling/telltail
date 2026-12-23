@@ -953,7 +953,7 @@ public sealed class SnapshotStoreTests : IDisposable
         // The oldest rewritten by a newer server (then this one put back): it reads, but isn't this version's to judge.
         var manifest = Path.Combine(_destination, "manifests", oldest.Id + ".json");
         var json = JsonNode.Parse(await File.ReadAllTextAsync(manifest, Ct))!;
-        json["format"] = 2;
+        json["format"] = EventSnapshots.Format + 1;
         await File.WriteAllTextAsync(manifest, json.ToJsonString(), Ct);
 
         var pruned = await EventSnapshots.PruneAsync(store, target, new SnapshotRetention { Retain = 1, Now = Now.AddHours(2), Keep = newest.Id, Grace = TimeSpan.Zero }, Ct);
@@ -2415,21 +2415,91 @@ public sealed class SnapshotStoreTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task A_manifest_lacking_a_table_is_refused()
+    [Theory]
+    [InlineData("spans")]
+    [InlineData("rollup_rows")]
+    [InlineData("rollup_state")]
+    public async Task A_manifest_lacking_a_table_is_refused(string table)
     {
         await TakeOne();
         await EditManifest(json =>
         {
             var manifest = JsonNode.Parse(json)!;
             var tables = manifest["tables"]!.AsArray();
-            tables.Remove(tables.Single(t => (string)t!["name"]! == "spans"));
+            tables.Remove(tables.Single(t => (string)t!["name"]! == table));
             return manifest.ToJsonString();
         });
 
         var error = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.RestoreAsync(new DirectorySnapshotTarget(_destination), null, _restorePath, null, Ct));
         Assert.Equal(SnapshotError.Damaged, error.Error);
-        Assert.Contains("lacks the table spans", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"lacks the table {table}", error.Message, StringComparison.Ordinal);
+    }
+
+    // A snapshot holds each rollup's buckets and progress (watermark, floor, layout) as of its events, and a restore marks
+    // them restored then. One an older version took (format 1, without them) restores with none, the rollups then built
+    // again from the events, and expires as this version's snapshots do.
+    [Fact]
+    public async Task Rollups_are_restored_with_the_events_and_snapshots_taken_before_them_still_restore()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-1), "alpha", 4);
+        var shape = TellTail.Query.Rollups.RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
+        var key = Guid.NewGuid();
+        var (start, end) = (Now.AddDays(-2), Now);
+        await store.StartRollupAsync(key, shape.Signature, start, floor: start, Ct);
+        await store.WriteRollupAsync(new TellTail.Core.Rollups.RollupWrite(key, shape, start, end, Advance: true), Ct);
+        var built = (await store.ListRollupsAsync(Ct))[key];
+        Assert.Null(built.Restored);
+
+        var target = new DirectorySnapshotTarget(_destination);
+        var older = await EventSnapshots.CreateAsync(store, target, Now, "test", Ct);
+        var newer = await EventSnapshots.CreateAsync(store, target, Now.AddMinutes(1), "test", Ct);
+        Assert.Equal((EventSnapshots.Format, 1L, 0L), (newer.Format, newer.Rollups, newer.HotRows));
+
+        var restoredAt = Now.AddHours(1);
+        await EventSnapshots.RestoreAsync(target, _restorePath, new SnapshotRestoreOptions { Id = newer.Id, Now = restoredAt }, Ct);
+        using (var restored = DuckDbEventStore.Open(_restorePath))
+        {
+            Assert.Equal(built with { Restored = restoredAt }, Assert.Single(await restored.ListRollupsAsync(Ct)).Value);
+
+            // From the rows alone (no events read): what the store built.
+            var query = TqlParser.ParseAggregate("select count(*)");
+            var aggregation = new TellTail.Core.Rollups.RollupAggregation
+            {
+                Key = key,
+                Match = TellTail.Query.Rollups.RollupMatcher.Match(query, shape)!,
+                Events = new EventAggregation { Query = query, From = start, To = end },
+                RowsFrom = start,
+                RowsTo = end,
+            };
+            Assert.Equal(4L, Convert.ToInt64((await restored.AggregateRollupAsync(aggregation, Ct)).Rows.Single()[0], CultureInfo.InvariantCulture));
+
+            await restored.AdoptRollupAsync(key, Ct);
+            Assert.Equal(built, (await restored.ListRollupsAsync(Ct))[key]);
+        }
+
+        // Taken before snapshots held rollups.
+        var path = Path.Combine(_destination, "manifests", older.Id + ".json");
+        var manifest = JsonNode.Parse(await File.ReadAllTextAsync(path, Ct))!;
+        manifest["format"] = 1;
+        var tables = manifest["tables"]!.AsArray();
+        foreach (var table in tables.Where(t => ((string)t!["name"]!).StartsWith("rollup_", StringComparison.Ordinal)).ToList())
+        {
+            tables.Remove(table);
+        }
+
+        await File.WriteAllTextAsync(path, manifest.ToJsonString(), Ct);
+        var old = Path.Combine(_scratch, "old");
+        await EventSnapshots.RestoreAsync(target, old, new SnapshotRestoreOptions { Id = older.Id }, Ct);
+        using (var restored = DuckDbEventStore.Open(old))
+        {
+            Assert.Empty(await restored.ListRollupsAsync(Ct));
+            Assert.Equal(4, (await SearchAll(restored)).Count);
+        }
+
+        var pruned = await Prune(store, target, 1, Now.AddMinutes(2), newer.Id);
+        Assert.Equal((1, 0), (pruned.SnapshotsDeleted, pruned.Unreadable));
+        Assert.Equal([newer.Id], (await EventSnapshots.ListAsync(target, Ct)).Snapshots.Select(s => s.Id));
     }
 
     [Fact]

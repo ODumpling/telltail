@@ -88,6 +88,13 @@ public sealed partial class RollupRunner(
         }
     }
 
+    /// <summary>
+    /// How long buckets restored from an event data snapshot are kept while no definition has their data key
+    /// (<see cref="RollupProgress.Restored"/>, from the restore): the time to restore the metadata backup that defines
+    /// them. Then they go as any other unused buckets.
+    /// </summary>
+    public static readonly TimeSpan RestoredKeep = TimeSpan.FromDays(30);
+
     internal static readonly TimeSpan RetentionMargin = TimeSpan.FromHours(1);
     private static readonly TimeSpan ExpireEvery = TimeSpan.FromHours(1);
 
@@ -134,13 +141,21 @@ public sealed partial class RollupRunner(
         var target = RollupPlanner.AlignDown(now - options.Value.Lag, TimeSpan.FromMinutes(1));
         foreach (var entry in definitions)
         {
-            if (entry.Shape is null)
-            {
-                continue;
-            }
-
             try
             {
+                if (progress.GetValueOrDefault(entry.Definition.DataKey) is { Restored: not null })
+                {
+                    // Restored from a snapshot, and defined here (even by a query this version can't build): built on
+                    // from where the snapshot left it (in another layout, started again below), and kept or deleted as
+                    // any other from now on.
+                    await store.AdoptRollupAsync(entry.Definition.DataKey, cancellationToken);
+                }
+
+                if (entry.Shape is null)
+                {
+                    continue;
+                }
+
                 var (writes, start) = await BuildAsync(entry, progress.GetValueOrDefault(entry.Definition.DataKey), target, now, cancellationToken);
                 written += writes;
                 started += start ? 1 : 0;
@@ -169,11 +184,12 @@ public sealed partial class RollupRunner(
             error = $"Late events: {texts.Of(ex)}";
         }
 
-        // Buckets of data keys no definition has, once every node has read the definitions since.
+        // Buckets of data keys no definition has, once every node has read the definitions since; restored ones (from a
+        // snapshot) once the metadata that defines them has had time to be restored too.
         var keys = definitions.Select(d => d.Definition.DataKey).ToHashSet();
         try
         {
-            foreach (var orphan in progress.Keys.Where(k => !keys.Contains(k)))
+            foreach (var orphan in progress.Where(p => !keys.Contains(p.Key) && !(p.Value.Restored is { } restored && now - restored < RestoredKeep)).Select(p => p.Key))
             {
                 var seen = _orphans.TryGetValue(orphan, out var at) ? at : _orphans[orphan] = now;
                 if (now - seen >= OrphanGrace)
@@ -316,10 +332,18 @@ public sealed partial class RollupRunner(
         var built = definitions
             .Where(e => e.Shape is { } shape && progress.TryGetValue(e.Definition.DataKey, out var p) && p.Signature == shape.Signature)
             .ToList();
+        // Buckets restored from a snapshot that no definition has yet (waiting for the metadata restore that defines
+        // them, which builds them on): the hours noted meanwhile are kept for them.
+        var defined = definitions.Select(d => d.Definition.DataKey).ToHashSet();
+        var waiting = progress.Where(p => p.Value.Restored is not null && !defined.Contains(p.Key)).ToList();
         if (built.Count == 0)
         {
             // Nothing built to build again: a rollup started later reads every stored event.
-            await db.RollupLateHours.ExecuteDeleteAsync(cancellationToken);
+            if (waiting.Count == 0)
+            {
+                await db.RollupLateHours.ExecuteDeleteAsync(cancellationToken);
+            }
+
             return (0, 0);
         }
 
@@ -407,6 +431,15 @@ public sealed partial class RollupRunner(
                     FromTicks = Math.Max(h.FromTicks, (writing - RollupLateEvents.HourStart(h.Hour)).Ticks),
                 }));
             }
+        }
+
+        // Each waiting restored rollup gets the hours taken that it has built past, noted for it alone behind the rest (as a
+        // failing rollup's), until a definition claims it or its buckets go.
+        foreach (var (key, restored) in waiting)
+        {
+            again.AddRange(notes.Where(n => n.DataKey is null || n.DataKey == key).GroupBy(n => n.Hour)
+                .Where(g => RollupLateEvents.HourStart(g.Key) < restored.Watermark)
+                .Select(g => new RollupLateHour { Hour = g.Key, DataKey = key, FromTicks = g.Min(n => n.FromTicks) }));
         }
 
         // The notes taken go and those to try again come at once: if this fails, every note is kept for the next pass.

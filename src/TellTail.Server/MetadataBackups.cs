@@ -151,7 +151,9 @@ public sealed partial class MetadataBackups(
                     try
                     {
                         await using var held = await gate.EnterAsync(db, cancellationToken);
-                        await MetadataBackup.RestoreAsync(db, contents, time, cancellationToken);
+                        // Read once nothing else restores: what the event store holds now.
+                        var restored = await RestoredRollupsAsync(cancellationToken);
+                        await MetadataBackup.RestoreAsync(db, contents, time, cancellationToken, restored);
                         await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
                             AuditActions.BackupRestore,
                             BackupEndpoints.Target,
@@ -174,6 +176,33 @@ public sealed partial class MetadataBackups(
         finally
         {
             _restoring.Release();
+        }
+    }
+
+    /// <summary>
+    /// The data keys of the rollups the event store holds as restored from a snapshot and no definition has built since
+    /// (<see cref="RollupProgress.Restored"/>): a restored definition keeps such a key. None when the store can't list them
+    /// (the definitions are then built again from the events, as before snapshots held rollups); a restored rollup this
+    /// misses is kept by the next restore while <see cref="RollupRunner.RestoredKeep"/> lasts.
+    /// </summary>
+    private async Task<IReadOnlySet<Guid>> RestoredRollupsAsync(CancellationToken cancellationToken)
+    {
+        if (services.GetService<IRollupStore>() is not { } store)
+        {
+            return new HashSet<Guid>();
+        }
+
+        try
+        {
+            // Not those whose wait is over: the runner may be deleting them.
+            var now = time.GetUtcNow();
+            return (await store.ListRollupsAsync(cancellationToken))
+                .Where(r => r.Value.Restored is { } restored && now - restored < RollupRunner.RestoredKeep).Select(r => r.Key).ToHashSet();
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogRestoredRollupsUnlisted(ex);
+            return new HashSet<Guid>();
         }
     }
 
@@ -429,6 +458,9 @@ public sealed partial class MetadataBackups(
 
     [LoggerMessage(LogLevel.Warning, "Restored the metadata store from a backup ({Rows} rows, schema {Schema}, taken {CreatedAt})")]
     private partial void LogRestored(int rows, string schema, DateTimeOffset createdAt);
+
+    [LoggerMessage(LogLevel.Warning, "Listing the rollups the event store holds failed: restored rollups are built again from the events, not from buckets restored from a snapshot")]
+    private partial void LogRestoredRollupsUnlisted(Exception exception);
 }
 
 /// <summary>

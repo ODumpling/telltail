@@ -10,7 +10,9 @@ namespace TellTail.Storage.Embedded;
 /// Rollups (<see cref="IRollupStore"/>) in the store's database, beside the hot tables: <c>rollup_state</c> (each
 /// rollup's watermark, floor and layout) and <c>rollup_rows</c> (its partial aggregates per bucket and group). A range
 /// is written, and the watermark moved past it, in one transaction, as buckets expire with the floor moving past them,
-/// so a rollup's rows and coverage always agree.
+/// so a rollup's rows and coverage always agree. Both are in event data snapshots (<see cref="EventSnapshots"/>), and
+/// a restore marks each rollup restored (<see cref="RollupProgress.Restored"/>, column <c>restored</c>) until a
+/// definition builds it again.
 /// </summary>
 public sealed partial class DuckDbEventStore : IRollupStore
 {
@@ -20,8 +22,10 @@ public sealed partial class DuckDbEventStore : IRollupStore
             key       UUID NOT NULL,
             signature VARCHAR NOT NULL,
             watermark TIMESTAMPTZ NOT NULL,
-            floor     TIMESTAMPTZ
+            floor     TIMESTAMPTZ,
+            restored  TIMESTAMPTZ
         );
+        ALTER TABLE rollup_state ADD COLUMN IF NOT EXISTS restored TIMESTAMPTZ;
         CREATE TABLE IF NOT EXISTS rollup_rows (
             key     UUID NOT NULL,
             bucket  TIMESTAMPTZ NOT NULL,
@@ -31,20 +35,32 @@ public sealed partial class DuckDbEventStore : IRollupStore
         );
         """;
 
+    /// <summary>The rollup tables, in event data snapshots from manifest format 2 on (<see cref="EventSnapshots"/>).</summary>
+    internal static IReadOnlyList<string> SnapshotRollupTables => ["rollup_state", "rollup_rows"];
+
     public async Task<IReadOnlyDictionary<Guid, RollupProgress>> ListRollupsAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT key, watermark, signature, floor FROM rollup_state";
+        command.CommandText = "SELECT key, watermark, signature, floor, restored FROM rollup_state";
         var rollups = new Dictionary<Guid, RollupProgress>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             rollups[reader.GetGuid(0)] = new RollupProgress(
-                reader.GetFieldValue<DateTimeOffset>(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3));
+                reader.GetFieldValue<DateTimeOffset>(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3),
+                reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4));
         }
 
         return rollups;
+    }
+
+    public async Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await RollupCommandAsync(connection, "UPDATE rollup_state SET restored = NULL WHERE key = $key AND restored IS NOT NULL", cancellationToken, ("key", key));
     }
 
     /// <inheritdoc />
@@ -352,12 +368,15 @@ public sealed partial class DuckDbEventStore : IRollupStore
     private static async Task<RollupProgress?> RollupStateAsync(DuckDBConnection connection, Guid key, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT watermark, signature, floor FROM rollup_state WHERE key = $key";
+        command.CommandText = "SELECT watermark, signature, floor, restored FROM rollup_state WHERE key = $key";
         command.Parameters.Add(new DuckDBParameter("key", key));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new RollupProgress(
-                reader.GetFieldValue<DateTimeOffset>(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2))
+                reader.GetFieldValue<DateTimeOffset>(0),
+                reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2),
+                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3))
             : null;
     }
 

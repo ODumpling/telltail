@@ -461,11 +461,15 @@ public static class MetadataBackup
     /// Replaces every backed-up table with the backup's rows (ids kept) in the caller's transaction, which must be open
     /// on <paramref name="db"/>; then moves PostgreSQL identity sequences past both the restored ids and the ids used
     /// before (an id is never handed out twice). A rollup that isn't built here now (by data key) gets a new data key:
-    /// built again from the events, whatever the event store holds of it.
-    /// <paramref name="time"/> (default: the system clock) says when the restore runs.
+    /// built again from the events, whatever the event store holds of it; unless its buckets were restored into the event
+    /// store from a snapshot (<paramref name="restoredRollups"/>, by data key) and no definition here has had them since, which
+    /// it keeps, so the buckets of events retention had deleted aren't lost (the rollup runner builds on from where the
+    /// snapshot left them, or starts again if their layout differs). <paramref name="time"/> (default: the system clock)
+    /// says when the restore runs.
     /// </summary>
     public static async Task RestoreAsync(
-        MetadataDbContext db, BackupContents contents, TimeProvider? time = null, CancellationToken cancellationToken = default)
+        MetadataDbContext db, BackupContents contents, TimeProvider? time = null, CancellationToken cancellationToken = default,
+        IReadOnlySet<Guid>? restoredRollups = null)
     {
         if (db.Database.CurrentTransaction is null)
         {
@@ -474,7 +478,7 @@ public static class MetadataBackup
 
         try
         {
-            await ReplaceAsync(db, contents, (time ?? TimeProvider.System).GetUtcNow(), cancellationToken);
+            await ReplaceAsync(db, contents, (time ?? TimeProvider.System).GetUtcNow(), restoredRollups ?? new HashSet<Guid>(), cancellationToken);
         }
         catch (Exception ex) when (IsBusy(ex))
         {
@@ -504,7 +508,7 @@ public static class MetadataBackup
     }
 
     private static async Task ReplaceAsync(
-        MetadataDbContext db, BackupContents contents, DateTimeOffset now, CancellationToken cancellationToken)
+        MetadataDbContext db, BackupContents contents, DateTimeOffset now, IReadOnlySet<Guid> restoredRollups, CancellationToken cancellationToken)
     {
         var types = Tables(db);
         var helper = db.GetService<ISqlGenerationHelper>();
@@ -521,8 +525,10 @@ public static class MetadataBackup
 
         // How far retention may have deleted this store's events (the backup's limits replace these, as a save does).
         var retention = await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken);
-        // The rollups built here, by data key: their buckets are up to date.
-        var built = await db.Rollups.AsNoTracking().Select(r => r.DataKey).ToListAsync(cancellationToken);
+        // The rollups built here, by data key: their buckets are up to date. And those restored from a snapshot that no
+        // definition has had since: their buckets are those of the events restored with them (a snapshot exports both at
+        // once), and nothing here has built them past those events.
+        var built = (await db.Rollups.AsNoTracking().Select(r => r.DataKey).ToListAsync(cancellationToken)).Concat(restoredRollups).ToList();
         foreach (var type in types.Reverse())
         {
             var delete = $"DELETE FROM {Table(type)}";

@@ -27,7 +27,8 @@ namespace TellTail.Storage.Embedded;
 /// match. Archived segments (tiered storage) are downloaded from the bucket and copied like local ones, so a snapshot never
 /// depends on the archive.</item>
 /// <item><c>snapshots/&lt;id&gt;/catalog|hot/&lt;table&gt;.parquet</c>: the segment catalogs and the hot (not yet sealed)
-/// tables, exported in one transaction (<see cref="DuckDbEventStore.OpenSnapshotAsync"/>).</item>
+/// tables, and from manifest format 2 on the rollups' buckets and progress (<c>hot/rollup_rows</c>,
+/// <c>hot/rollup_state</c>), exported in one transaction (<see cref="DuckDbEventStore.OpenSnapshotAsync"/>).</item>
 /// <item><c>manifests/&lt;id&gt;.json</c> (<see cref="SnapshotManifest"/>): every file and table the snapshot needs, with
 /// its size and SHA-256. Written last, once every file it names is checked to be there: a snapshot is listed (and
 /// restorable) only once it is complete.</item>
@@ -48,8 +49,15 @@ namespace TellTail.Storage.Embedded;
 /// </summary>
 public static class EventSnapshots
 {
-    /// <summary>The manifest format this version writes, and the only one it restores.</summary>
-    public const int Format = 1;
+    /// <summary>
+    /// The manifest format this version writes; it restores this one and every earlier one (<see cref="IsKnownFormat"/>).
+    /// 1: events, spans, metric data points and profile samples. 2: also the rollups' buckets and progress (a server
+    /// that knows only 1 refuses it as newer, rather than restore it without them).
+    /// </summary>
+    public const int Format = 2;
+
+    /// <summary>Whether this version restores (and applies retention to) manifests of format <paramref name="format"/>.</summary>
+    public static bool IsKnownFormat(int format) => format is >= 1 and <= Format;
 
     /// <summary>The destination's owner file (<see cref="SnapshotOwner"/>), at its root.</summary>
     public const string OwnerKey = "telltail-snapshots.json";
@@ -591,11 +599,12 @@ public static class EventSnapshots
             lease.Owner = await EnsureProbedAsync(target, lease.Owner, probed: false, lease.FenceAsync, work, cancellationToken);
             var all = await ListAsync(target, cancellationToken);
 
-            // A manifest of another format (a newer server's, before a downgrade) is read only as far as this version
-            // understands it: never expired, and like an unreadable one it keeps every segment file from deletion.
-            var other = all.Snapshots.Where(s => s.Format != Format).ToList();
+            // A manifest of a format this version doesn't know (a newer server's, before a downgrade) is read only as far
+            // as this version understands it: never expired, and like an unreadable one it keeps every segment file from
+            // deletion. Earlier formats' (an older server's) expire as usual.
+            var other = all.Snapshots.Where(s => !IsKnownFormat(s.Format)).ToList();
             var listing = new SnapshotListing(
-                [.. all.Snapshots.Where(s => s.Format == Format)],
+                [.. all.Snapshots.Where(s => IsKnownFormat(s.Format))],
                 [.. all.Unreadable, .. other.Select(s => ManifestsPrefix + s.Id + ManifestExtension)]);
             var expired = new List<SnapshotManifest>();
             foreach (var kind in listing.Snapshots.GroupBy(s => s.Scheduled))
@@ -1066,6 +1075,7 @@ public static class EventSnapshots
                         tables,
                         manifest.Files.Select(f => f.Path).ToHashSet(StringComparer.Ordinal),
                         manifest.MissingFiles.ToHashSet(StringComparer.Ordinal),
+                        options.Now ?? DateTimeOffset.UtcNow,
                         cancellationToken);
                     committed = state.Committed = true;
                 }
@@ -1078,7 +1088,7 @@ public static class EventSnapshots
                         ex);
                 }
 
-                progress?.Report($"Restored {manifest.Segments} segments and {manifest.HotRows} unsealed rows.");
+                progress?.Report($"Restored {manifest.Segments} segments, {manifest.HotRows} unsealed rows and the buckets of {manifest.Rollups} rollups.");
                 return manifest;
             }
             catch
@@ -1847,8 +1857,8 @@ public static class EventSnapshots
         var table = file[..^".parquet".Length];
         return kind switch
         {
-            "catalog" => DuckDbEventStore.SnapshotCatalogTables.Contains(table),
-            "hot" => DuckDbEventStore.SnapshotHotTables.Contains(table),
+            "catalog" => DuckDbEventStore.SnapshotTables(Format).Contains((table, SnapshotTableKind.Catalog)),
+            "hot" => DuckDbEventStore.SnapshotTables(Format).Contains((table, SnapshotTableKind.Hot)),
             _ => false,
         };
     }
@@ -1904,15 +1914,14 @@ public static class EventSnapshots
                 $"Snapshot {manifest.Id} was taken by a newer TellTail (version {manifest.ServerVersion ?? "unknown"}, manifest format {manifest.Format}); upgrade this server first.");
         }
 
-        if (manifest.Format != Format)
+        if (!IsKnownFormat(manifest.Format))
         {
             throw new SnapshotException(
                 SnapshotError.Damaged, $"Snapshot {manifest.Id} has a manifest format this server doesn't know ({manifest.Format}): it is damaged, or not a TellTail snapshot.");
         }
 
-        var tables = DuckDbEventStore.SnapshotCatalogTables.Select(t => (t, SnapshotTableKind.Catalog))
-            .Concat(DuckDbEventStore.SnapshotHotTables.Select(t => (t, SnapshotTableKind.Hot)))
-            .ToHashSet();
+        // Every table its format holds (an older format's lacks the newer tables: those are left empty, as they were then).
+        var tables = DuckDbEventStore.SnapshotTables(manifest.Format).ToHashSet();
         foreach (var table in manifest.Tables)
         {
             if (!tables.Contains((table.Name, table.Kind)))
@@ -2390,6 +2399,9 @@ public sealed record SnapshotRestoreOptions
 
     /// <summary>Bytes free on a folder's volume, or <c>null</c> when unknown (tests swap it).</summary>
     public Func<string, long?> FreeSpace { get; init; } = DirectorySnapshotTarget.FreeSpaceOf;
+
+    /// <summary>When the restore runs (the clock when <c>null</c>): the restored rollups are marked restored then.</summary>
+    public DateTimeOffset? Now { get; init; }
 }
 
 /// <summary>How to check snapshots (<see cref="EventSnapshots.VerifyAsync"/>).</summary>
@@ -2505,7 +2517,7 @@ public sealed record SnapshotManifest
     /// <summary>The segment files and sidecars, by path in the data folder (stored under <c>files/</c>).</summary>
     public IReadOnlyList<SnapshotFile> Files { get; init; } = [];
 
-    /// <summary>The catalog and hot tables, exported when it was taken.</summary>
+    /// <summary>The catalog and hot tables (and from format 2 on the rollup tables), exported when it was taken.</summary>
     public IReadOnlyList<SnapshotTable> Tables { get; init; } = [];
 
     /// <summary>Sidecar files (token filters, frames files) the catalog named but the data folder didn't have.</summary>
@@ -2530,7 +2542,10 @@ public sealed record SnapshotManifest
     public long Segments => Tables.Where(t => t.Kind == SnapshotTableKind.Catalog).Sum(t => t.Rows);
 
     /// <summary>Rows not sealed yet when it was taken (events, spans, metric data points, profile samples).</summary>
-    public long HotRows => Tables.Where(t => t.Kind == SnapshotTableKind.Hot && t.Name != "profile_frames").Sum(t => t.Rows);
+    public long HotRows => Tables.Where(t => t.Kind == SnapshotTableKind.Hot && t.Name != "profile_frames" && !DuckDbEventStore.SnapshotRollupTables.Contains(t.Name)).Sum(t => t.Rows);
+
+    /// <summary>Rollups whose buckets and progress it holds (none before format 2).</summary>
+    public long Rollups => Tables.Where(t => t.Kind == SnapshotTableKind.Hot && t.Name == "rollup_state").Sum(t => t.Rows);
 
     /// <summary>Its files' and tables' bytes: what a restore downloads.</summary>
     public long Bytes => Files.Sum(f => f.Size) + Tables.Sum(t => t.Size);

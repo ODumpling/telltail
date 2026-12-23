@@ -172,10 +172,20 @@ such times reads the one that counted the most events ([Which queries read a rol
 ## Storage
 
 The buckets are kept with the events, in the event store: in the embedded store's database (tables `rollup_rows` and
-`rollup_state`), or in ClickHouse (the same tables, `ReplacingMergeTree`, and `rollup_floors` for where expired buckets end). [Snapshots](/operations/snapshots) don't
-hold them, and an [event migration](/operations/migration) to ClickHouse doesn't copy them: after a restore or
-a cut-over, rollups are built again from the events (buckets of events retention had deleted are gone). The
-definitions are metadata, in [metadata backups](/operations/backup).
+`rollup_state`), or in ClickHouse (the same tables, `ReplacingMergeTree`, and `rollup_floors` for where expired buckets end). The
+definitions are metadata, in [metadata backups](/operations/backup); the buckets are kept under each definition's data
+key, which changes whenever the rollup is built again (a new query or interval, or **Rebuild**).
+
+- [Event data snapshots](/operations/snapshots#rollups) (embedded store) hold the buckets and each rollup's progress
+  (how far it is built, where its expired buckets end, and its layout), exported with the events at one point in time.
+  Restored, they wait for the definitions with their data keys: the server's own, or those a metadata backup restored
+  afterwards brings (the restore keeps their data keys). Such a rollup is built on from where the snapshot left it, so
+  buckets of events retention had deleted before the snapshot still answer; one changed since (another data key, or a
+  layout this version stores differently) is built again from the events. Buckets no definition claims within 30 days
+  of the restore are deleted. A snapshot taken before snapshots held rollups restores without them: they're built again
+  from the events (buckets of events retention had deleted are gone).
+- An [event migration](/operations/migration) to ClickHouse doesn't copy them: after a cut-over, rollups are built
+  again from the events (buckets of events retention had deleted are gone). ClickHouse's own backups hold the tables.
 
 ## Settings
 
