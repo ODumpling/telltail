@@ -104,17 +104,30 @@ public sealed partial class RollupRunner(
     private readonly Dictionary<Guid, DateTimeOffset> _expired = [];
     private int _pauses;
 
+    // The running pass's cancellation, which a pause cancels.
+    private CancellationTokenSource? _pass;
+
     /// <summary>
     /// Stops building, for an event migration's cutover in this server (<see cref="StorageMigration"/>), which copies the
-    /// buckets to ClickHouse: waits for a pass running now, and until the returned handle is disposed every pass does
-    /// nothing (<see cref="RollupPass.Paused"/>), so the buckets stay as copied and the late events noted meanwhile stay
-    /// noted, for the builder on ClickHouse once the server restarts there.
+    /// buckets to ClickHouse: stops a pass running now (once the write in progress ends: a watermark only moves past a
+    /// range written, and late-event notes are deleted only with the hours built) and waits for it, and until the returned
+    /// handle is disposed every pass does nothing (<see cref="RollupPass.Paused"/>), so the buckets stay as copied and the
+    /// late events noted meanwhile stay noted, for the builder on ClickHouse once the server restarts there.
     /// </summary>
     public async Task<IDisposable> PauseAsync(CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _pauses);
         try
         {
+            try
+            {
+                Volatile.Read(ref _pass)?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ended meanwhile.
+            }
+
             await _gate.WaitAsync(cancellationToken);
         }
         catch
@@ -131,6 +144,10 @@ public sealed partial class RollupRunner(
     public async Task<RollupPass> RunAsync(DateTimeOffset? now = null, CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
+        using var pass = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        // Published before the pauses are read (a full fence), so a pause either finds this pass to stop or is seen by it.
+        Interlocked.Exchange(ref _pass, pass);
         try
         {
             if (Volatile.Read(ref _pauses) > 0)
@@ -138,7 +155,12 @@ public sealed partial class RollupRunner(
                 return new RollupPass(0, 0, 0, 0, Paused: true);
             }
 
-            return await PassAsync(now ?? time.GetUtcNow(), cancellationToken);
+            return await PassAsync(now ?? time.GetUtcNow(), pass.Token);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested && pass.IsCancellationRequested)
+        {
+            // Stopped by a pause.
+            return new RollupPass(0, 0, 0, 0, Paused: true);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -147,6 +169,7 @@ public sealed partial class RollupRunner(
         }
         finally
         {
+            Interlocked.Exchange(ref _pass, null);
             catalog.ProgressChanged();
             _gate.Release();
         }

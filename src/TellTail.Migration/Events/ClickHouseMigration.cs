@@ -812,6 +812,9 @@ public sealed class ClickHouseMigration : IDisposable
             await target.DeleteRollupAsync(gone, cancellationToken);
         }
 
+        // Rows of imports an earlier run left without a state (it failed, or was cut off, before naming them).
+        await target.DeleteUnreadBuildsAsync(cancellationToken);
+
         var checkpoints = _state.Rollups.Where(r => embedded.ContainsKey(r.Key)).ToDictionary();
         if (checkpoints.Count != _state.Rollups.Count)
         {
@@ -865,6 +868,9 @@ public sealed class ClickHouseMigration : IDisposable
     private async Task CheckRollupsAsync(DuckDbEventStore store, CancellationToken cancellationToken)
     {
         using var target = ClickHouseEventStore.Connect(_state.ConnectionString, RollupCopyTimeout);
+
+        // Rows of this run's imports that failed part way, before the state named them (every copied build is named now).
+        await target.DeleteUnreadBuildsAsync(cancellationToken);
         var embedded = await store.ListRollupExportsAsync(cancellationToken);
         foreach (var key in embedded.Keys.Union((await target.ListRollupsAsync(cancellationToken)).Keys).Order())
         {

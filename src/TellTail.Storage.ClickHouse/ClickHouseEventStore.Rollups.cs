@@ -168,6 +168,18 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     }
 
     /// <summary>
+    /// For an event migration from the embedded store (<c>ClickHouseMigration</c>), while nothing else writes the rollup
+    /// tables: deletes the rows and floors of every build no state names (an import that failed or was cut off before its
+    /// state went in, or that landed after it was stopped), which nothing would ever read or delete otherwise.
+    /// </summary>
+    internal async Task DeleteUnreadBuildsAsync(CancellationToken cancellationToken = default)
+    {
+        var none = new ClickHouseParameterCollection();
+        await WriteAsync("DELETE FROM rollup_rows WHERE (key, build) NOT IN (SELECT key, build FROM rollup_state FINAL)", none, cancellationToken);
+        await WriteAsync("DELETE FROM rollup_floors WHERE (key, build) NOT IN (SELECT key, build FROM rollup_state FINAL)", none, cancellationToken);
+    }
+
+    /// <summary>
     /// For an event migration from the embedded store (<c>ClickHouseMigration</c>): replaces rollup
     /// <paramref name="key"/> with the rows in the Parquet file <paramref name="file"/> (columns <c>bucket</c>,
     /// <c>texts</c>, <c>numbers</c>, <c>vals</c>, as the embedded store keeps them; <paramref name="rows"/> of them) and
@@ -506,7 +518,12 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         using var registration = cancellationToken.Register(Kill);
         try
         {
-            using var response = await _client.PostStreamAsync(sql, data, isCompressed: false, cancellationToken, new QueryOptions { QueryId = id });
+            // A rollup's buckets may span any number of months (partitions), all in one insert.
+            using var response = await _client.PostStreamAsync(sql, data, isCompressed: false, cancellationToken, new QueryOptions
+            {
+                QueryId = id,
+                CustomSettings = new Dictionary<string, object> { ["max_partitions_per_insert_block"] = 0 },
+            });
         }
         catch
         {
