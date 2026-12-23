@@ -65,7 +65,11 @@ public sealed partial class DuckDbEventStore
     /// <paramref name="folder"/> and lists the files the catalog names. No such file is deleted until the view releases
     /// it (<see cref="StoreSnapshot.Release"/>) or is disposed.
     /// </summary>
-    internal async Task<StoreSnapshot> OpenSnapshotAsync(string folder, CancellationToken cancellationToken)
+    internal Task<StoreSnapshot> OpenSnapshotAsync(string folder, CancellationToken cancellationToken) =>
+        RetryScanRaceAsync(() => OpenSnapshotOnceAsync(folder, cancellationToken), cancellationToken);
+
+    // Run again, it writes the same exports over the ones a failed run left.
+    private async Task<StoreSnapshot> OpenSnapshotOnceAsync(string folder, CancellationToken cancellationToken)
     {
         // Entered before the catalog is read, and held until the files it names are pinned: see the file comment.
         using var reader = _reaper.Enter();

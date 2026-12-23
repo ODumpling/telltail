@@ -237,7 +237,8 @@ public sealed partial class DuckDbEventStore
         await _sealLock.WaitAsync(cancellationToken);
         try
         {
-            return await SealCoreAsync(signal, cancellationToken);
+            // A seal that fails before it commits leaves hot as it was and deletes the files it wrote: it can run again.
+            return await RetryScanRaceAsync(() => SealCoreAsync(signal, cancellationToken), cancellationToken);
         }
         finally
         {

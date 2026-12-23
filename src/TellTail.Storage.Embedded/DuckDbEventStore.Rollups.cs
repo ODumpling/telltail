@@ -112,7 +112,10 @@ public sealed partial class DuckDbEventStore : IRollupStore
     /// the next is downloaded, each downloaded once), and adds up their partial aggregates once all are read.
     /// </para>
     /// </remarks>
-    public async Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default)
+    public Task WriteRollupAsync(RollupWrite write, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => WriteRollupOnceAsync(write, cancellationToken), cancellationToken);
+
+    private async Task WriteRollupOnceAsync(RollupWrite write, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(write);
         using var lease = EnterMaintenance();
@@ -369,7 +372,10 @@ public sealed partial class DuckDbEventStore : IRollupStore
     /// For an event migration to ClickHouse (<c>ClickHouseMigration</c>): every rollup's progress, rows and their
     /// fingerprint (<see cref="RollupExport"/>), read in one transaction.
     /// </summary>
-    internal async Task<IReadOnlyDictionary<Guid, RollupExport>> ListRollupExportsAsync(CancellationToken cancellationToken = default)
+    internal Task<IReadOnlyDictionary<Guid, RollupExport>> ListRollupExportsAsync(CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListRollupExportsOnceAsync(cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyDictionary<Guid, RollupExport>> ListRollupExportsOnceAsync(CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -392,7 +398,10 @@ public sealed partial class DuckDbEventStore : IRollupStore
     /// the Parquet file <paramref name="file"/> (columns <c>bucket</c>, <c>texts</c>, <c>numbers</c>, <c>vals</c>) and
     /// returns its progress, rows and their fingerprint as written, all in one transaction; null when it isn't here.
     /// </summary>
-    internal async Task<RollupExport?> ExportRollupAsync(Guid key, string file, CancellationToken cancellationToken = default)
+    internal Task<RollupExport?> ExportRollupAsync(Guid key, string file, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ExportRollupOnceAsync(key, file, cancellationToken), cancellationToken);
+
+    private async Task<RollupExport?> ExportRollupOnceAsync(Guid key, string file, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
