@@ -1871,62 +1871,86 @@ public sealed class ClickHouseMigration : IDisposable
     }
 
     /// <summary>
-    /// Per signal table, the highest block number or mutation version of its active parts (<see cref="DayVersionsAsync"/>):
-    /// a mutation made after this has a higher version, and every part it rewrites gets it.
+    /// Per signal table and partition, the highest block number or mutation version of its active parts
+    /// (<see cref="DayVersionsAsync"/>): a mutation made after this has a higher one in each partition, and every part of
+    /// the partition it rewrites gets it. Per partition, not per table: a plain <c>MergeTree</c> numbers blocks and
+    /// mutations with one counter per table, but a <c>ReplicatedMergeTree</c> (what a <c>Replicated</c> database makes of
+    /// one) and a shared cloud engine number them per partition, so there a mutation of a partition with low block numbers
+    /// gets a version below another partition's blocks (#346).
     /// </summary>
-    private async Task<IReadOnlyDictionary<string, long>> HighestVersionsAsync(CancellationToken cancellationToken)
+    private async Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, long>>> HighestVersionsAsync(CancellationToken cancellationToken)
     {
-        var highest = new Dictionary<string, long>(StringComparer.Ordinal);
+        var highest = new Dictionary<string, Dictionary<string, long>>(StringComparer.Ordinal);
         using var reader = await _client.ExecuteReaderAsync(
             $"""
-            SELECT table, max(greatest(max_block_number, toInt64(data_version))) FROM system.parts
+            SELECT table, partition_id, max(greatest(max_block_number, toInt64(data_version))) FROM system.parts
             WHERE database = currentDatabase() AND active AND table IN ({string.Join(", ", Signals.Select(s => Literal(s.Table)))})
-            GROUP BY table
+            GROUP BY table, partition_id
             """,
             null, null, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            highest[reader.GetString(0)] = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+            var table = reader.GetString(0);
+            if (!highest.TryGetValue(table, out var partitions))
+            {
+                highest[table] = partitions = new Dictionary<string, long>(StringComparer.Ordinal);
+            }
+
+            partitions[reader.GetString(1)] = Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture);
         }
 
-        return highest;
+        return highest.ToDictionary(h => h.Key, h => (IReadOnlyDictionary<string, long>)h.Value, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Per partition of the signal's table, the highest data version of its active parts that a mutation rewrote: a part's
+    /// data version is its first block number until a mutation rewrites it, then that mutation's version (a merge keeps
+    /// the highest of its parts', or its first block number if none was rewritten).
+    /// </summary>
+    private async Task<IReadOnlyDictionary<string, long>> RewrittenVersionsAsync(Signal signal, CancellationToken cancellationToken)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("table", signal.Table);
+        var rewritten = new Dictionary<string, long>(StringComparer.Ordinal);
+        using var reader = await _client.ExecuteReaderAsync(
+            """
+            SELECT partition_id, max(toInt64(data_version)) FROM system.parts
+            WHERE database = currentDatabase() AND table = {table:String} AND active AND toInt64(data_version) != min_block_number
+            GROUP BY partition_id
+            """,
+            parameters, null, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rewritten[reader.GetString(0)] = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+        }
+
+        return rewritten;
     }
 
     /// <summary>
     /// Refuses the cutover if anything but its own copies changed ClickHouse's tables during its check: a mutation begun
     /// (still listed, or <paramref name="mutations"/> otherwise changed), a part a mutation newer than
     /// <paramref name="highest"/> rewrote (one ended part way is listed no more: its parts are found by a data version
-    /// above <paramref name="highest"/> that isn't their first block, as an insert's is), a day whose version or rows
-    /// aren't those it was counted with (<paramref name="counted"/>): rows written, dropped or detached otherwise, or a day
+    /// above their own partition's in <paramref name="highest"/>, or in a partition made since, that isn't their first
+    /// block, as an insert's is), a day whose version or rows aren't those it was counted with
+    /// (<paramref name="counted"/>): rows written, dropped or detached otherwise (a day with fewer rows at the same version
+    /// is fingerprinted again, so a merge that purged rows a lightweight DELETE had masked passes), or a day
     /// the check copied rows to (<paramref name="inserted"/>; its copies changed its version) whose fingerprint isn't the
     /// one counted right after them (<paramref name="prints"/>): rows written, dropped or replaced there since.
     /// </summary>
     private async Task RefuseChangesDuringCheckAsync(
-        IReadOnlyDictionary<string, Mutations> mutations, IReadOnlyDictionary<string, long> highest,
+        IReadOnlyDictionary<string, Mutations> mutations, IReadOnlyDictionary<string, IReadOnlyDictionary<string, long>> highest,
         IReadOnlyDictionary<string, IReadOnlyList<DayVersion>?> counted, IReadOnlyDictionary<string, Dictionary<DateOnly, DayPrint>> prints,
         IReadOnlyDictionary<string, Dictionary<DateOnly, long>> inserted, CancellationToken cancellationToken)
     {
         var since = await MutationsAsync(cancellationToken);
         foreach (var signal in Signals)
         {
-            var rewritten = 0L;
-            if (since.GetValueOrDefault(signal.Table, NoMutations) == mutations.GetValueOrDefault(signal.Table, NoMutations))
-            {
-                var parameters = new ClickHouseParameterCollection();
-                parameters.AddParameter("table", signal.Table);
-                parameters.AddParameter("highest", highest.GetValueOrDefault(signal.Table, -1));
-                rewritten = Convert.ToInt64(
-                    await _client.ExecuteScalarAsync(
-                        """
-                        SELECT count() FROM system.parts
-                        WHERE database = currentDatabase() AND table = {table:String} AND active
-                          AND toInt64(data_version) > {highest:Int64} AND toInt64(data_version) != min_block_number
-                        """,
-                        parameters, null, cancellationToken),
-                    CultureInfo.InvariantCulture);
-            }
-
-            if (since.GetValueOrDefault(signal.Table, NoMutations) != mutations.GetValueOrDefault(signal.Table, NoMutations) || rewritten > 0)
+            // Each partition's rewritten parts against its own highest version at the start (-1 for a partition made since).
+            // On a plain MergeTree a partition's is never above the table's, so this is at least as strict as one per table.
+            var start = highest.GetValueOrDefault(signal.Table) ?? new Dictionary<string, long>();
+            if (since.GetValueOrDefault(signal.Table, NoMutations) != mutations.GetValueOrDefault(signal.Table, NoMutations)
+                || (await RewrittenVersionsAsync(signal, cancellationToken)).Any(r => r.Value > start.GetValueOrDefault(r.Key, -1)))
             {
                 throw new RetryableMigrationException(
                     $"ClickHouse ran a mutation of the {signal.Table} table during the check, so rows it changed may have gone unverified. Cut over again.");
@@ -1960,11 +1984,33 @@ public sealed class ClickHouseMigration : IDisposable
 
             var before = then.ToDictionary(v => v.Day);
             var after = now.ToDictionary(v => v.Day);
+            var fewer = new HashSet<DateOnly>();
             foreach (var day in before.Keys.Union(after.Keys).Where(d => !copied.ContainsKey(d)).Order())
             {
-                if ((before.GetValueOrDefault(day) ?? new DayVersion(day, -1)) != (after.GetValueOrDefault(day) ?? new DayVersion(day, -1)))
+                var (was, @is) = (before.GetValueOrDefault(day) ?? new DayVersion(day, -1), after.GetValueOrDefault(day) ?? new DayVersion(day, -1));
+                if (was.Version >= 0 && was.Version == @is.Version && @is.Rows < was.Rows)
+                {
+                    // Fewer rows in the parts, the version kept: a part dropped or detached, or a merge that purged rows a
+                    // lightweight DELETE had masked (system.parts counts those). Only the first changes the rows a query
+                    // sees, so the day is fingerprinted again for the one counted.
+                    fewer.Add(day);
+                }
+                else if (was != @is)
                 {
                     throw Changed(day);
+                }
+            }
+
+            if (fewer.Count > 0)
+            {
+                var recounted = await CountClickHouseDaysAsync(signal, fewer, cancellationToken);
+                var expected = prints.GetValueOrDefault(signal.Name) ?? [];
+                foreach (var day in fewer.Order())
+                {
+                    if (recounted.GetValueOrDefault(day) != expected.GetValueOrDefault(day))
+                    {
+                        throw Changed(day);
+                    }
                 }
             }
         }

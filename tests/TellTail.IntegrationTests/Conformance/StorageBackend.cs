@@ -369,15 +369,18 @@ public class ClickHouseBackend : StorageBackend
     /// <summary>The server's image.</summary>
     protected virtual string Image => "clickhouse/clickhouse-server:25.8";
 
+    /// <summary>More of the container's setup (configuration files), for a backend of its own.</summary>
+    protected virtual ClickHouseBuilder Configure(ClickHouseBuilder builder) => builder;
+
     public override async ValueTask InitializeAsync()
     {
         try
         {
-            _container = new ClickHouseBuilder(Image)
+            _container = Configure(new ClickHouseBuilder(Image)
                 .WithUsername(Username)
                 .WithPassword(Password)
                 // SQL access management, for tests that read as a user of their own (with a role).
-                .WithEnvironment("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
+                .WithEnvironment("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1"))
                 .Build();
             await _container.StartAsync(TestContext.Current.CancellationToken);
         }

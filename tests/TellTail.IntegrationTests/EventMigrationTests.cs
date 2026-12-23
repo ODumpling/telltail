@@ -1572,6 +1572,87 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
     }
 
+    // #346: a row of a day the check counted (and didn't copy to) was deleted with a lightweight DELETE before the cutover,
+    // and during the check (here as it looks up the lost frame names of a profile segment it stages again) a merge purges
+    // it: the day's parts hold a row fewer (system.parts counts masked rows) at the same version. Its rows are fingerprinted
+    // again, as counted, so the cutover passes. A part of the day dropped instead (also a row fewer, the version kept)
+    // still refuses it.
+    [Theory]
+    [InlineData("purge")]
+    [InlineData("drop")]
+    public async Task Fewer_rows_in_a_days_parts_during_the_cutover_refuse_it_only_if_rows_are_gone(string change)
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        var day = DateOnly.FromDateTime(T0.UtcDateTime);
+        SegmentInfo lost;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Plain("s1", T0)], Ct);
+            await store.SealSpansAsync(Ct);
+            await store.AppendAsync([Plain("s2", T0.AddMinutes(1))], Ct);
+            await store.SealSpansAsync(Ct);
+            await store.AppendAsync([Profile(1, ["main", "lost"])], Ct);
+            lost = (await store.SealProfilesAsync(Ct))!;
+        }
+
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+        using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE spans MODIFY SETTING max_bytes_to_merge_at_max_space_in_pool = 1", null, null, Ct);
+        migration.UnknownFrames = UnknownFrameNames.Placeholder;
+        Assert.Equal(3, await migration.BackfillAsync(cancellationToken: Ct));
+        migration.UnknownFrames = UnknownFrameNames.Fail;
+
+        // Two spans written to ClickHouse alone (only warned of: deleted from the embedded store since, for the check), in a
+        // part of their own, then one of them deleted (masked, still in the part); and the profile sample lost in
+        // ClickHouse (so its segment is staged again). (The subquery: 26.x reads span_id in the WHERE as the REPLACE's.)
+        await ch.ExecuteNonQueryAsync(
+            "INSERT INTO spans SELECT * REPLACE (arrayJoin(['x', 'y']) AS span_id) FROM (SELECT * FROM spans WHERE span_id = 's1')", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("DELETE FROM spans WHERE span_id = 'x'", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 1 SETTINGS mutations_sync = 1", null, null, Ct);
+        const string PartRows = "SELECT sum(rows) FROM system.parts WHERE database = currentDatabase() AND table = 'spans' AND active";
+        Assert.Equal((4L, 3L), (await Count(ch, PartRows), await Count(ch, "SELECT count() FROM spans")));
+
+        var changed = 0;
+        migration.HotFrameNames = async (ids, ct) =>
+        {
+            if (Interlocked.Exchange(ref changed, 1) == 0)
+            {
+                if (change == "purge")
+                {
+                    await ch.ExecuteNonQueryAsync($"OPTIMIZE TABLE spans PARTITION ID '{day:yyyyMMdd}' FINAL", null, null, ct);
+                }
+                else
+                {
+                    var part = (string)(await ch.ExecuteScalarAsync("SELECT _part FROM spans WHERE span_id = 's1'", null, null, ct))!;
+                    await ch.ExecuteNonQueryAsync($"ALTER TABLE spans DROP PART '{part}'", null, null, ct);
+                }
+
+                Assert.Equal(3L, await Count(ch, PartRows));
+            }
+
+            return new Dictionary<ulong, string>();
+        };
+
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        if (change == "purge")
+        {
+            var days = await migration.CutOverAsync(embedded, cancellationToken: Ct);
+            Assert.Equal(1, changed);
+            var spans = Assert.Single(days, d => d.Signal == "spans");
+            Assert.Equal((day, 2L, 3L, 1L, false), (spans.Day, spans.Embedded, spans.ClickHouse, spans.Deleted, spans.Failed));
+            Assert.Equal(EventMigrationPhase.CutOver, EventMigrationState.Read(_dataPath)!.Phase);
+        }
+        else
+        {
+            var refused = await Assert.ThrowsAsync<RetryableMigrationException>(() => migration.CutOverAsync(embedded, cancellationToken: Ct));
+            Assert.Equal(1, changed);
+            Assert.Contains($"ClickHouse's spans table changed on {day:yyyy-MM-dd} during the check", refused.Message);
+            Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
+        }
+    }
+
     // Council r4: a mutation begun during the cutover (here as it copies a segment sealed since the backfill) may change
     // rows after their check: the cutover refuses and records nothing; run again, it passes.
     [Fact]
