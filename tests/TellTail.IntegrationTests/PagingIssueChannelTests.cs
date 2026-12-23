@@ -413,8 +413,9 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
     [Fact]
     public async Task An_issue_channel_does_not_retry_a_timeout_once_the_request_went_out()
     {
-        // GitHub took the request and may open the issue, but answers too late: not retried, so a test opens at most one.
-        await using var server = TellTailFactory.With(new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:Webhook:Timeout"] = "00:00:02" });
+        // GitHub took the request and may open the issue, but answers too late (the 5 s timeout leaves a busy machine
+        // time to get the body to it): not retried, so a test opens at most one.
+        var issues = await Channel(GitHub());
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var answer = new TaskCompletionSource<HttpStatusCode?>(TaskCreationOptions.RunContinuationsAsynchronously);
         _receiver.OnDelivery = _ =>
@@ -424,14 +425,11 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
         };
         try
         {
-            var client = server.CreateAuthenticatedClient();
-            var channel = (await (await client.PostAsJsonAsync("/api/alerts/channels", GitHub(), Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct))
-                .GetProperty("id").GetInt32();
-            var result = await (await client.PostAsync($"/api/alerts/channels/{channel}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+            var result = await Test(issues);
 
             Assert.False(result.GetProperty("delivered").GetBoolean());
-            Assert.Equal("Issues: No response within 2s.", result.GetProperty("error").GetString());
-            await arrived.Task.WaitAsync(Ct);
+            Assert.Equal("Issues: No response within 5s.", result.GetProperty("error").GetString());
+            await arrived.Task.WaitAsync(TimeSpan.FromSeconds(30), Ct);
             Assert.Single(_receiver.Deliveries);
         }
         finally

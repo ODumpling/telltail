@@ -135,12 +135,14 @@ public sealed partial class AlertHttpSender : IDisposable
             var message = $"HTTP {status}{(text.Length > 0 ? ": " + text : "")}";
             return (message, (status >= 500 && retryUnsure) || status == 429 || status == 408, refused.Contains(status));
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             // Whichever timeout ran out (connecting, or the attempt's), a body never handed to a connection went
-            // nowhere. Which one fired first, or whether the attempt's has fired by now, depends on how busy the
-            // machine is.
-            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", retryUnsure || !content.Sent, false);
+            // nowhere: which one fired first, or whether the attempt's has fired by now, depends on how busy the machine
+            // is. One handed to a pooled connection the receiver had closed is sent again on a new one by the handler;
+            // the connect timeout (a TimeoutException, if the attempt's hasn't fired yet) says that one never opened.
+            var unsent = !content.Sent || (ex.InnerException is TimeoutException && !timeout.IsCancellationRequested);
+            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", retryUnsure || unsent, false);
         }
         catch (HttpRequestException ex) when (OutboundConnection.Blocked(ex) is { } blocked)
         {
