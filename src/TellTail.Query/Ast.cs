@@ -972,7 +972,7 @@ public sealed record AggregateQuery(
     /// <see cref="ComputedProperty"/>), never what it is made of, so it says nothing about a built-in such as
     /// <c>@Message</c>; a field can't rebind a built-in's name.
     /// </summary>
-    public Predicate? EventFilter => (Pipeline?.EventConditions ?? []).Aggregate(
+    public Predicate? EventCondition => (Pipeline?.EventConditions ?? []).Aggregate(
         Where, (filter, condition) => filter is null ? condition : new AndPredicate(filter, condition, TextSpan.Between(filter.Span, condition.Span)));
 
     /// <summary>

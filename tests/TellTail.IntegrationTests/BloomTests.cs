@@ -155,11 +155,17 @@ public sealed class BloomTests : IDisposable
         Assert.Equal(2, (await Aggregate(store, "| where 'declined' | fields @Message")).Rows.Count);
         Assert.Equal(5 * 2, store.SegmentsSkippedByBloom);
 
-        // What can't rule a segment out reads every segment, as in the filter.
+        // What can't rule a segment out reads every segment, as in the filter: so it fails on a deleted file.
         foreach (var query in new[] { "| where not 'declined' | stats count(*)", "| where 'declined' or @Level = 'Error' | stats count(*)" })
         {
-            await Assert.ThrowsAnyAsync<Exception>(() => Aggregate(store, query));
+            var parsed = TqlParser.ParseAggregate(query);
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => store.AggregateAsync(new EventAggregation { Query = parsed }, Ct));
+            Assert.True(
+                new[] { cache, timeout }.Any(s => error.ToString().Contains(Path.GetFileNameWithoutExtension(s.Path), StringComparison.Ordinal)),
+                $"{query}: {error}");
         }
+
+        Assert.Equal(5 * 2, store.SegmentsSkippedByBloom);
     }
 
     [Fact]

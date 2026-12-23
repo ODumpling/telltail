@@ -22,7 +22,7 @@ public sealed partial class DuckDbEventStore
         var segments = await ListSegmentsToSearchAsync(
             connection, new EventSearch { From = aggregation.From, To = aggregation.To }, cancellationToken, ranges: aggregation.Ranges);
         // A piped query's where stages before stats too: ANDed with its filter, they rule segments out as it does.
-        if (await BloomCheckAsync(connection, aggregation.Query.EventFilter, cancellationToken) is { } mayMatch)
+        if (await BloomCheckAsync(connection, aggregation.Query.EventCondition, cancellationToken) is { } mayMatch)
         {
             segments = [.. segments.Where(s => mayMatch(s.Path))];
         }
