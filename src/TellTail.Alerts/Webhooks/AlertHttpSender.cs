@@ -14,8 +14,8 @@ namespace TellTail.Alerts.Webhooks;
 /// Retries network errors, timeouts, 5xx, 408 and 429 with exponential backoff (<c>Alerts:Webhook:*</c>); a 400, 413 or 422
 /// is <see cref="DeliveryResult.Rejected"/> (the body refused, not the channel failing). Senders can narrow both: which
 /// statuses refuse the body (<see cref="PayloadTooLarge"/> for the paging and issue kinds, whose 400 and 422 mostly mean
-/// the channel is set up wrong), and whether to retry an attempt the receiver may have acted on (a timeout, a 5xx, a
-/// connection lost after sending), which would repeat a request that isn't idempotent, such as opening an issue.
+/// the channel is set up wrong), and whether to retry an attempt the receiver may have acted on (a 5xx, a timeout or a
+/// connection lost after the body went out), which would repeat a request that isn't idempotent, such as opening an issue.
 /// </summary>
 public sealed partial class AlertHttpSender : IDisposable
 {
@@ -76,8 +76,9 @@ public sealed partial class AlertHttpSender : IDisposable
     /// </summary>
     /// <param name="rejectedStatuses">The statuses that refuse this body (<see cref="DeliveryResult.Rejected"/>); default <see cref="BodyRefused"/>.</param>
     /// <param name="retryUnsure">
-    /// Whether to retry an attempt the receiver may have acted on: a timeout, a 5xx, or a connection lost after the
-    /// request went out. False for requests that aren't idempotent; failing to connect, 408 and 429 are still retried.
+    /// Whether to retry an attempt the receiver may have acted on: a 5xx, or a timeout or lost connection after the
+    /// body went out. False for requests that aren't idempotent; failing to connect or anything else before the body
+    /// went out, 408 and 429 are still retried.
     /// </param>
     public async Task<DeliveryResult> PostJsonAsync(
         string channel, string url, byte[] body, Action<HttpRequestMessage>? configure, DeliveryGate? gate, CancellationToken cancellationToken,
@@ -111,7 +112,8 @@ public sealed partial class AlertHttpSender : IDisposable
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_options.Timeout);
-        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(body) };
+        var content = new SentContent(body);
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
         request.Content.Headers.ContentType = new("application/json") { CharSet = "utf-8" };
         configure?.Invoke(request);
 
@@ -133,11 +135,12 @@ public sealed partial class AlertHttpSender : IDisposable
             var message = $"HTTP {status}{(text.Length > 0 ? ": " + text : "")}";
             return (message, (status >= 500 && retryUnsure) || status == 429 || status == 408, refused.Contains(status));
         }
-        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            // The handler's connect timeout (a TimeoutException, shorter than the attempt's) means nothing went out.
-            var unsent = ex.InnerException is TimeoutException && !timeout.IsCancellationRequested;
-            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", retryUnsure || unsent, false);
+            // Whichever timeout ran out (connecting, or the attempt's), a body never handed to a connection went
+            // nowhere. Which one fired first, or whether the attempt's has fired by now, depends on how busy the
+            // machine is.
+            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", retryUnsure || !content.Sent, false);
         }
         catch (HttpRequestException ex) when (OutboundConnection.Blocked(ex) is { } blocked)
         {
@@ -145,8 +148,10 @@ public sealed partial class AlertHttpSender : IDisposable
         }
         catch (HttpRequestException ex)
         {
-            // Failing to connect means nothing went out; losing the connection later may not.
-            var unsent = ex.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError;
+            // Failing to connect, or anything before the body was handed to a connection, means nothing went out;
+            // losing the connection later may not.
+            var unsent = !content.Sent
+                || ex.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError;
             return (ex.InnerException is SocketException socket ? $"{ex.Message} ({socket.SocketErrorCode})" : ex.Message, retryUnsure || unsent, false);
         }
     }
@@ -178,7 +183,8 @@ public sealed partial class AlertHttpSender : IDisposable
 
     /// <summary>
     /// How long connecting (and the TLS handshake) may take: a little less than the attempt's
-    /// <paramref name="timeout"/>, so a connection that never opens is told apart from a request that got no answer.
+    /// <paramref name="timeout"/>, so a connection that never opens fails as such within the attempt rather than staying
+    /// pending after it (the handler doesn't give up a connection attempt when the request waiting for it is cancelled).
     /// </summary>
     public static TimeSpan ConnectTimeout(TimeSpan timeout) =>
         timeout <= TimeSpan.Zero ? timeout : timeout - TimeSpan.FromTicks(Math.Min(timeout.Ticks / 10, TimeSpan.TicksPerSecond));
@@ -197,6 +203,36 @@ public sealed partial class AlertHttpSender : IDisposable
     };
 
     public void Dispose() => _http.Dispose();
+
+    /// <summary>
+    /// The request body, noting whether the handler ever asked for it. Until it does, none of the body has gone out
+    /// (whatever was sent, the request can't have been acted on), so an attempt that failed by then is safe to retry.
+    /// </summary>
+    private sealed class SentContent(byte[] body) : ByteArrayContent(body)
+    {
+        private volatile bool _sent;
+
+        /// <summary>Whether any of the body may have reached the receiver.</summary>
+        public bool Sent => _sent;
+
+        protected override void SerializeToStream(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            _sent = true;
+            base.SerializeToStream(stream, context, cancellationToken);
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            _sent = true;
+            return base.SerializeToStreamAsync(stream, context);
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            _sent = true;
+            return base.SerializeToStreamAsync(stream, context, cancellationToken);
+        }
+    }
 
     [LoggerMessage(LogLevel.Warning, "Alert notification to channel {Channel}, attempt {Attempt} failed: {Error}")]
     private partial void LogAttemptFailed(string channel, int attempt, string error);
