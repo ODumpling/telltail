@@ -339,7 +339,21 @@ public sealed class ClickHouseDialect : ISqlDialect
         return $"arrayMap(s -> if(empty(s), NULL, {lo} + ({rank} - floor({rank})) * ({hi} - {lo})), [arraySort(groupArray({expression}))])[1]";
     }
 
-    public SqlFragment Double(SqlFragment expression) => $"toFloat64({expression})";
+    // A number Parameter placed is a Float64 already.
+    public SqlFragment Double(SqlFragment expression) => IsNumberParameter(expression) ? expression : $"toFloat64({expression})";
+
+    // Whether expression is what Parameter writes for a number: toFloat64 of a bare placeholder.
+    private static bool IsNumberParameter(SqlFragment expression)
+    {
+        if (expression.Length > 128)
+        {
+            return false;
+        }
+
+        var text = expression.ToString();
+        return text.StartsWith("toFloat64({", StringComparison.Ordinal) && text.EndsWith(":String})", StringComparison.Ordinal)
+            && SqlText.IsSimple(text["toFloat64(".Length..^1]);
+    }
 
     // toNullable: over no rows, -If gives NULL only for a Nullable value (else the type's default, such as ''). An
     // expression is read once, as an alias the condition uses.

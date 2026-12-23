@@ -88,17 +88,17 @@ public sealed class ClickHouseTranslatorTests
                 + $"[{Raw}], [{RawOf(1)}])[1]",
             ["[\"a\"]", "[\"b\"]"]
         },
-        { "a = b + 1", $"coalesce({Num} = ({Num.Replace("tql0", "tql1", StringComparison.Ordinal)} + toFloat64(toFloat64({{tql2:String}}))), false)", ["[\"a\"]", "[\"b\"]", "1"] },
+        { "a = b + 1", $"coalesce({Num} = ({Num.Replace("tql0", "tql1", StringComparison.Ordinal)} + toFloat64({{tql2:String}})), false)", ["[\"a\"]", "[\"b\"]", "1"] },
 
         // length(): text's code points, else an array's elements, from one walk.
         {
             "length(a) = 1",
             $"coalesce(arrayMap(tql_v0_0 -> coalesce(toFloat64(lengthUTF8({StrOf("tql_v0_0")})), if(JSONType(tql_v0_0) = 'Array', toFloat64(JSONLength(tql_v0_0)), NULL)), "
-                + $"[{Raw}])[1] = toFloat64(toFloat64({{tql1:String}})), false)",
+                + $"[{Raw}])[1] = toFloat64({{tql1:String}}), false)",
             ["[\"a\"]", "1"]
         },
         { "@EventType in [-1, 4, 4.5, 5]", "(template_hash IN (toFloat64({tql0:String}), toFloat64({tql1:String})))", ["4", "5"] },
-        { "@EventType = -1", "(toFloat64(template_hash) = toFloat64(toFloat64({tql0:String})))", ["-1"] },
+        { "@EventType = -1", "(toFloat64(template_hash) = toFloat64({tql0:String}))", ["-1"] },
         {
             "'Boom'",
             "(position(lowerUTF8(replaceAll(replaceAll(message, 'İ', 'I'), 'Σ', 'σ')), lowerUTF8(replaceAll(replaceAll({tql0:String}, 'İ', 'I'), 'Σ', 'σ'))) > 0)",
