@@ -4,9 +4,13 @@ using System.Text.Json;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using DotNet.Testcontainers.Builders;
+using TellTail.Core.Events;
 using TellTail.Core.Profiles;
+using TellTail.Core.Rollups;
 using TellTail.Core.Traces;
 using TellTail.Migration.Events;
+using TellTail.Query.Rollups;
+using TellTail.Storage.ClickHouse;
 using TellTail.Storage.Embedded;
 using Testcontainers.ClickHouse;
 
@@ -53,10 +57,10 @@ public sealed class ReplicatedClickHouseBackend : ClickHouseBackend
 }
 
 /// <summary>
-/// The event migration's cutover on a <c>ReplicatedMergeTree</c> table in a <c>Replicated</c> database (#346). A
-/// <c>Replicated</c> database keeps the <c>MergeTree</c> TellTail asks for as it is (25.8 and 26.11 alike), so the test
-/// makes the table replicated itself, as ClickHouse Cloud does with its shared engine. One test, on a container of its
-/// own (with Keeper), run in the <c>migrated</c> CI shard with the other migration tests.
+/// The event migration's cutover on <c>ReplicatedMergeTree</c> tables in a <c>Replicated</c> database (#346, #384). A
+/// <c>Replicated</c> database keeps the <c>MergeTree</c> TellTail asks for as it is (25.8 and 26.11 alike), so each test
+/// makes the tables replicated itself, as ClickHouse Cloud does with its shared engine. On a container of its own (with
+/// Keeper), run in the <c>migrated</c> CI shard with the other migration tests.
 /// </summary>
 public sealed class ReplicatedEventMigrationTests(ReplicatedClickHouseBackend clickHouse) : IClassFixture<ReplicatedClickHouseBackend>, IAsyncDisposable
 {
@@ -191,6 +195,96 @@ public sealed class ReplicatedEventMigrationTests(ReplicatedClickHouseBackend cl
                 await Count(ch, $"{Highest} AND partition_id = '{low:yyyyMMdd}'")));
         Assert.Equal($"{low:yyyyMMdd}_3_3_0", await ch.ExecuteScalarAsync("SELECT _part FROM spans WHERE span_id = 's2'", null, null, Ct));
     }
+
+    // The rollup tables replicated too (#384), as an operator or a cloud service's shared engine may make them: a mutation
+    // with a subquery is refused there as nondeterministic, so the cutover deletes the builds no state names (an earlier
+    // run's import cut off before its state went in) by key and build, and copies the rollups.
+    [Fact]
+    public async Task The_cutover_copies_rollups_into_replicated_tables_and_deletes_the_builds_no_state_names()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        await clickHouse.CreateReplicatedDatabaseAsync(database, Ct);
+        _drops.Add($"DROP DATABASE IF EXISTS {database} SYNC");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        const string Query = "select count(*) group by @Service";
+        var shape = RollupShape.Parse(Query, TimeSpan.FromHours(1));
+        var (a, b) = (Guid.Parse("00000000-0000-0000-0000-00000000000a"), Guid.Parse("00000000-0000-0000-0000-00000000000b"));
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([.. Enumerable.Range(0, 6).Select(i => Event(T0.AddMinutes(30 * i), i % 2 == 0 ? "web" : "api"))], Ct);
+            await store.SealAsync(Ct);
+            foreach (var key in new[] { a, b })
+            {
+                await store.StartRollupAsync(key, shape.Signature, T0, cancellationToken: Ct);
+                await store.WriteRollupAsync(new RollupWrite(key, shape, T0, T0.AddHours(3), Advance: true), Ct);
+            }
+        }
+
+        using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        foreach (var table in new[] { "rollup_rows", "rollup_state", "rollup_floors" })
+        {
+            var create = (string)(await ch.ExecuteScalarAsync(
+                $"SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = '{table}'", null, null, Ct))!;
+            Assert.Contains("ENGINE = ReplacingMergeTree(", create);
+            await ch.ExecuteNonQueryAsync($"DROP TABLE {table} SYNC", null, null, Ct);
+            await ch.ExecuteNonQueryAsync(create.Replace("ENGINE = ReplacingMergeTree(", "ENGINE = ReplicatedReplacingMergeTree(", StringComparison.Ordinal), null, null, Ct);
+        }
+
+        // Builds no state names: imports an earlier run cut off before their states went in, of A and of keys the store
+        // doesn't have (deleted since), more than one statement deletes.
+        var (lostBuild, strayKey, strayBuild) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await ch.ExecuteNonQueryAsync(
+            $"""
+            INSERT INTO rollup_rows (key, build, bucket, texts, numbers, vals, version) VALUES
+                ('{a}', '{lostBuild}', '2026-11-30 10:00:00', ['api'], [], [1], 1), ('{strayKey}', '{strayBuild}', '2026-11-30 11:00:00', ['web'], [], [2], 1)
+            """,
+            null, null, Ct);
+        await ch.ExecuteNonQueryAsync(
+            $"""
+            INSERT INTO rollup_rows (key, build, bucket, texts, numbers, vals, version)
+            SELECT generateUUIDv4(number), generateUUIDv4(number), toDateTime64('2026-11-30 10:00:00', 9, 'UTC'), ['api'], [], [1], 1
+            FROM numbers({ClickHouseEventStore.UnreadBuildsPerDelete + 50})
+            """,
+            null, null, Ct);
+        await ch.ExecuteNonQueryAsync(
+            $"INSERT INTO rollup_floors (key, build, floor) VALUES ('{a}', '{lostBuild}', '2026-11-30 10:00:00'), ('{strayKey}', '{strayBuild}', '2026-11-30 10:00:00')",
+            null, null, Ct);
+        Assert.Equal(ClickHouseEventStore.UnreadBuildsPerDelete + 52L, await Count(ch, "SELECT uniqExact(key, build) FROM rollup_rows"));
+
+        await migration.BackfillAsync(cancellationToken: Ct);
+        using (var embedded = DuckDbEventStore.Open(_dataPath))
+        {
+            await migration.CutOverAsync(embedded, cancellationToken: Ct);
+        }
+
+        Assert.Equal(2, migration.RollupsCopied);
+        Assert.Equal(EventMigrationPhase.CutOver, EventMigrationState.Read(_dataPath)!.Phase);
+
+        // In the replicated tables, only the builds the states name are left.
+        Assert.Contains("Replicated", (string)(await ch.ExecuteScalarAsync(
+            "SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = 'rollup_rows'", null, null, Ct))!);
+        const string Unnamed = "(key, build) NOT IN (SELECT key, build FROM rollup_state FINAL)";
+        Assert.Equal(
+            (2L, 0L, 0L),
+            (await Count(ch, "SELECT uniqExact(key, build) FROM rollup_rows"),
+                await Count(ch, $"SELECT count() FROM rollup_rows WHERE {Unnamed}"),
+                await Count(ch, $"SELECT count() FROM rollup_floors WHERE {Unnamed}")));
+        using var target = ClickHouseEventStore.Connect(connection);
+        Assert.Equal([a, b], (await target.ListRollupsAsync(Ct)).Keys.Order());
+    }
+
+    private static LogEvent Event(DateTimeOffset at, string service) => new()
+    {
+        Id = Guid.CreateVersion7(),
+        Timestamp = at,
+        IngestedAt = at,
+        Level = "Information",
+        MessageTemplate = "e",
+        Message = "e",
+        TemplateHash = 1,
+        Service = service,
+    };
 
     private static Span Plain(string spanId, DateTimeOffset start) => new()
     {

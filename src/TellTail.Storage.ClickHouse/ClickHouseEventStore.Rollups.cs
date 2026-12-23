@@ -170,14 +170,47 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     /// <summary>
     /// For an event migration from the embedded store (<c>ClickHouseMigration</c>), while nothing else writes the rollup
     /// tables: deletes the rows and floors of every build no state names (an import that failed or was cut off before its
-    /// state went in, or that landed after it was stopped), which nothing would ever read or delete otherwise.
+    /// state went in, or that landed after it was stopped), which nothing would ever read or delete otherwise. Read first,
+    /// then deleted by key and build (<see cref="UnreadBuildsPerDelete"/> to a statement): a mutation with a subquery is
+    /// refused as nondeterministic on a replicated table (#384), which an operator or a cloud service may make these.
     /// </summary>
     internal async Task DeleteUnreadBuildsAsync(CancellationToken cancellationToken = default)
     {
-        var none = new ClickHouseParameterCollection();
-        await WriteAsync("DELETE FROM rollup_rows WHERE (key, build) NOT IN (SELECT key, build FROM rollup_state FINAL)", none, cancellationToken);
-        await WriteAsync("DELETE FROM rollup_floors WHERE (key, build) NOT IN (SELECT key, build FROM rollup_state FINAL)", none, cancellationToken);
+        foreach (var table in (string[])["rollup_rows", "rollup_floors"])
+        {
+            var unread = await ReadAsync(
+                $"SELECT DISTINCT key, build FROM {table} WHERE (key, build) NOT IN (SELECT key, build FROM rollup_state FINAL)",
+                new ClickHouseParameterCollection(),
+                async reader =>
+                {
+                    var builds = new List<(Guid Key, Guid Build)>();
+                    while (await reader.ReadAsync(cancellationToken))
+                    {
+                        builds.Add((reader.GetGuid(0), reader.GetGuid(1)));
+                    }
+
+                    return builds;
+                },
+                cancellationToken);
+            foreach (var chunk in unread.Chunk(UnreadBuildsPerDelete))
+            {
+                var parameters = new ClickHouseParameterCollection();
+                var builds = new List<string>(chunk.Length);
+                for (var i = 0; i < chunk.Length; i++)
+                {
+                    parameters.AddParameter($"r_key{i}", chunk[i].Key);
+                    parameters.AddParameter($"r_build{i}", chunk[i].Build);
+                    builds.Add($"(key = {{r_key{i}:UUID}} AND build = {{r_build{i}:UUID}})");
+                }
+
+                await WriteAsync($"DELETE FROM {table} WHERE {string.Join(" OR ", builds)}", parameters, cancellationToken);
+            }
+        }
     }
+
+    // Builds DeleteUnreadBuildsAsync deletes in one statement: two parameters each, well within the fields a request
+    // takes (ParameterBudget). There are seldom any: one per rollup an earlier cutover's import was cut off for.
+    internal const int UnreadBuildsPerDelete = 100;
 
     /// <summary>
     /// For an event migration from the embedded store (<c>ClickHouseMigration</c>): replaces rollup
