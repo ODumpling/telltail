@@ -16,18 +16,24 @@ public sealed record PinAuthor(string? Id, string? Name);
 /// scope (#181), as the store is: a pin whose copy the scope's filter doesn't match is as if it didn't exist, and a copy
 /// is returned without the hidden attributes (pinning stores the event whole).
 /// </summary>
-public sealed class PinService(MetadataDbContext db, TimeProvider time, RequestAccessScope access, StoreReads reads)
+public sealed class PinService(MetadataDbContext db, TimeProvider time, RequestAccessScope access, StoreReads reads, PinVerdicts verdicts)
 {
     /// <summary>How events are stored in <see cref="PinnedEvent.Event"/>: as the API serializes them.</summary>
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { MaxDepth = 512 };
+
+    /// <summary>How many copies to read at once when testing them against a row filter.</summary>
+    private const int CopiesPerRead = 100;
 
     /// <summary>Every pin the caller may read, without its event copy, most recently pinned first.</summary>
     public async Task<IReadOnlyList<PinnedEvent>> ListAsync(CancellationToken cancellationToken = default)
     {
         var scope = await ScopeAsync(cancellationToken);
-        var pins = scope.FiltersRows
-            ? await VisibleAsync(await db.PinnedEvents.AsNoTracking().ToListAsync(cancellationToken), scope, cancellationToken)
-            : await Summaries().ToListAsync(cancellationToken);
+        var pins = await Summaries().ToListAsync(cancellationToken);
+        if (scope.FiltersRows)
+        {
+            pins = await VisibleAsync(pins, scope, all: true, cancellationToken);
+        }
+
         // Sorted here: SQLite can't order by DateTimeOffset.
         return pins.OrderByDescending(p => p.PinnedAt).ThenByDescending(p => p.Timestamp).ToList();
     }
@@ -36,13 +42,8 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time, RequestA
     public async Task<PinnedEvent?> GetSummaryAsync(Guid eventId, CancellationToken cancellationToken = default)
     {
         var scope = await ScopeAsync(cancellationToken);
-        if (!scope.FiltersRows)
-        {
-            return await Summaries().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
-        }
-
-        var pin = await db.PinnedEvents.AsNoTracking().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
-        return pin is null ? null : (await VisibleAsync([pin], scope, cancellationToken)).SingleOrDefault();
+        var pin = await Summaries().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
+        return pin is null || !scope.FiltersRows ? pin : (await VisibleAsync([pin], scope, all: false, cancellationToken)).SingleOrDefault();
     }
 
     // The caller's scope (refused, 403, when a policy of theirs is broken).
@@ -53,18 +54,54 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time, RequestA
         return scope;
     }
 
-    // The pins whose copies the scope's filter matches, without their copies.
-    private async Task<List<PinnedEvent>> VisibleAsync(List<PinnedEvent> pins, AccessScope scope, CancellationToken cancellationToken)
+    // The pins (summaries) whose copies the scope's filter matches. Verdicts remembered for the scope (PinVerdicts) answer
+    // for the pins they know; only the others' copies are read and tested. all: the pins are every pin there is, so their
+    // verdicts replace what is remembered (dropping deleted pins'); else theirs are added to it.
+    private async Task<List<PinnedEvent>> VisibleAsync(List<PinnedEvent> pins, AccessScope scope, bool all, CancellationToken cancellationToken)
     {
         var mapping = await CaseMappingAsync(scope, cancellationToken);
-        var visible = pins.Where(p => scope.Allows(JsonSerializer.Deserialize<LogEvent>(p.Event, Json)!, mapping)).ToList();
-        foreach (var pin in visible)
+        var known = verdicts.Get(scope, mapping);
+        var unknown = pins.Where(p => !known.ContainsKey(Key(p))).Select(p => p.EventId).ToList();
+        if (unknown.Count == 0 && (!all || known.Count == pins.Count))
         {
-            pin.Event = "";
+            return pins.Where(p => known[Key(p)]).ToList();
         }
 
-        return visible;
+        var found = new Dictionary<PinVerdicts.PinKey, bool>(all ? pins.Count : known.Count + unknown.Count);
+        foreach (var (key, allowed) in known)
+        {
+            found[key] = allowed;
+        }
+
+        if (all)
+        {
+            var current = pins.Select(Key).ToHashSet();
+            foreach (var key in known.Keys.Where(k => !current.Contains(k)))
+            {
+                found.Remove(key);
+            }
+        }
+
+        foreach (var chunk in unknown.Chunk(CopiesPerRead))
+        {
+            var copies = await db.PinnedEvents.AsNoTracking()
+                .Where(p => chunk.Contains(p.EventId))
+                .Select(p => new { p.EventId, p.PinnedAt, p.Event })
+                .ToListAsync(cancellationToken);
+            foreach (var copy in copies)
+            {
+                // Pinned again since the summaries were read: another key, so not listed (as if unpinned meanwhile).
+                found[new(copy.EventId, copy.PinnedAt)] = scope.Allows(JsonSerializer.Deserialize<LogEvent>(copy.Event, Json)!, mapping);
+            }
+
+            verdicts.Tested(copies.Count);
+        }
+
+        verdicts.Set(scope, mapping, found);
+        return pins.Where(p => found.GetValueOrDefault(Key(p))).ToList();
     }
+
+    private static PinVerdicts.PinKey Key(PinnedEvent pin) => new(pin.EventId, pin.PinnedAt);
 
     // The store's case mapping when the scope's filter changes case (ci_contains, lower(), upper()), as live tail reads it.
     private async Task<CaseMapping?> CaseMappingAsync(AccessScope scope, CancellationToken cancellationToken) =>

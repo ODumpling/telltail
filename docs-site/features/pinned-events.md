@@ -16,6 +16,8 @@ Unpinning deletes the copy. If the original is gone by then, the event is gone f
 
 **Settings › Pinned events** lists every pinned event, most recently pinned first, with its note, who pinned it and when. Open one from there, or unpin it.
 
+Someone whose [access policy](/operations/access-policies) filters rows sees only the pins whose copies it lets through. To tell which, a server tests each copy against the policy once and remembers the answer while it runs (for up to 32 different sets of policies), so listing stays quick with thousands of pins; a changed policy, or a restarted server, tests the copies again.
+
 The copy is the event as it was when pinned. It isn't changed by later [redaction](/ingest/redaction) settings, and it moves with the rest of the metadata in a [migration](/operations/migration) to PostgreSQL.
 
 API: `/api/pins` (see the [API reference](/reference/api#pinned-events)).

@@ -52,6 +52,7 @@ public static class MetadataStorage
         builder.Services.AddScoped<ComputedFieldService>();
         builder.Services.AddScoped<WorkspaceService>();
         builder.Services.AddScoped<PinService>();
+        builder.Services.AddSingleton<PinVerdicts>();
         builder.Services.AddScoped<QueryHistoryService>();
         builder.Services.AddScoped<UserAccessTokenService>();
         builder.Services.AddHttpContextAccessor();

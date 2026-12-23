@@ -353,6 +353,7 @@ public sealed partial class MetadataBackups(
         services.GetService<IngestRedaction>()?.Invalidate();
         services.GetService<HttpCheckScheduler>()?.Invalidate();
         services.GetService<RollupCatalog>()?.Invalidate();
+        services.GetService<PinVerdicts>()?.Clear();
         if (services.GetService<PluginSupervisor>() is { } plugins)
         {
             try
