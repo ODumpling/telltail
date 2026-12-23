@@ -854,8 +854,9 @@ public sealed class ClickHouseMigration : IDisposable
             await target.DeleteRollupAsync(gone, cancellationToken);
         }
 
-        // Rows of imports an earlier run left without a state (it failed, or was cut off, before naming them).
-        await target.DeleteUnreadBuildsAsync(cancellationToken);
+        // Rows of imports an earlier run left without a state (it failed, or was cut off, before naming them); never those
+        // recorded as copied (named, though a replica that answers may not have the state yet).
+        await target.DeleteUnreadBuildsAsync(CopiedBuilds(), cancellationToken);
 
         var checkpoints = _state.Rollups.Where(r => embedded.ContainsKey(r.Key)).ToDictionary();
         if (checkpoints.Count != _state.Rollups.Count)
@@ -912,7 +913,7 @@ public sealed class ClickHouseMigration : IDisposable
         using var target = ClickHouseEventStore.Connect(_state.ConnectionString, RollupCopyTimeout);
 
         // Rows of this run's imports that failed part way, before the state named them (every copied build is named now).
-        await target.DeleteUnreadBuildsAsync(cancellationToken);
+        await target.DeleteUnreadBuildsAsync(CopiedBuilds(), cancellationToken);
         var embedded = await store.ListRollupExportsAsync(cancellationToken);
         foreach (var key in embedded.Keys.Union((await target.ListRollupsAsync(cancellationToken)).Keys).Order())
         {
@@ -924,6 +925,9 @@ public sealed class ClickHouseMigration : IDisposable
             }
         }
     }
+
+    // The builds the state records as copied: each named by its rollup's state once its import returned.
+    private HashSet<Guid> CopiedBuilds() => [.. _state.Rollups.Values.Select(r => r.Build)];
 
     // Whether ClickHouse holds the rollup as the embedded store has it now: its checkpoint is of these rows and progress,
     // and ClickHouse's state names the checkpoint's build, with that progress and as many rows.

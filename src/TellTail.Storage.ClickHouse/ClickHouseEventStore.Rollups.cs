@@ -173,9 +173,12 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     /// state went in, or that landed after it was stopped), which nothing would ever read or delete otherwise. Read first,
     /// then deleted by key and build (<see cref="UnreadBuildsPerDelete"/> to a statement): a mutation with a subquery is
     /// refused as nondeterministic on a replicated table (#384), which an operator or a cloud service may make these.
+    /// Never the builds in <paramref name="named"/> (the ones the migration imported and recorded): with more than one
+    /// replica, the one that answers the read may not have a state row just written yet, and the delete goes to them all.
     /// </summary>
-    internal async Task DeleteUnreadBuildsAsync(CancellationToken cancellationToken = default)
+    internal async Task DeleteUnreadBuildsAsync(IReadOnlySet<Guid> named, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(named);
         foreach (var table in (string[])["rollup_rows", "rollup_floors"])
         {
             var unread = await ReadAsync(
@@ -186,7 +189,10 @@ public sealed partial class ClickHouseEventStore : IRollupStore
                     var builds = new List<(Guid Key, Guid Build)>();
                     while (await reader.ReadAsync(cancellationToken))
                     {
-                        builds.Add((reader.GetGuid(0), reader.GetGuid(1)));
+                        if (!named.Contains(reader.GetGuid(1)))
+                        {
+                            builds.Add((reader.GetGuid(0), reader.GetGuid(1)));
+                        }
                     }
 
                     return builds;
@@ -209,8 +215,9 @@ public sealed partial class ClickHouseEventStore : IRollupStore
     }
 
     // Builds DeleteUnreadBuildsAsync deletes in one statement: two parameters each, well within the fields a request
-    // takes (ParameterBudget). There are seldom any: one per rollup an earlier cutover's import was cut off for.
-    internal const int UnreadBuildsPerDelete = 100;
+    // takes (ParameterBudget) and a few kilobytes of them, whatever a proxy in front allows a request. There are seldom
+    // any: one per rollup an earlier cutover's import was cut off for.
+    internal const int UnreadBuildsPerDelete = 25;
 
     /// <summary>
     /// For an event migration from the embedded store (<c>ClickHouseMigration</c>): replaces rollup
