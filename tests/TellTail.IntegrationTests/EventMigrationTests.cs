@@ -1575,10 +1575,12 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
     // #346: a row of a day the check counted (and didn't copy to) was deleted with a lightweight DELETE before the cutover,
     // and during the check (here as it looks up the lost frame names of a profile segment it stages again) a merge purges
     // it: the day's parts hold a row fewer (system.parts counts masked rows) at the same version. Its rows are fingerprinted
-    // again, as counted, so the cutover passes. A part of the day dropped instead (also a row fewer, the version kept)
-    // still refuses it.
+    // again, as counted, so the cutover passes; also when the day's only rows were deleted so and a merge purges them all
+    // (its parts go, and the day with them). A part of the day dropped instead (also a row fewer, the version kept) still
+    // refuses it.
     [Theory]
     [InlineData("purge")]
+    [InlineData("purge day")]
     [InlineData("drop")]
     public async Task Fewer_rows_in_a_days_parts_during_the_cutover_refuse_it_only_if_rows_are_gone(string change)
     {
@@ -1612,16 +1614,26 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         await ch.ExecuteNonQueryAsync("DELETE FROM spans WHERE span_id = 'x'", null, null, Ct);
         await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 1 SETTINGS mutations_sync = 1", null, null, Ct);
         const string PartRows = "SELECT sum(rows) FROM system.parts WHERE database = currentDatabase() AND table = 'spans' AND active";
-        Assert.Equal((4L, 3L), (await Count(ch, PartRows), await Count(ch, "SELECT count() FROM spans")));
+        if (change == "purge day")
+        {
+            // The next day's only span, deleted.
+            await ch.ExecuteNonQueryAsync(
+                "INSERT INTO spans SELECT * REPLACE ('z' AS span_id, start + INTERVAL 1 DAY AS start) FROM (SELECT * FROM spans WHERE span_id = 's1')", null, null, Ct);
+            await ch.ExecuteNonQueryAsync("DELETE FROM spans WHERE span_id = 'z'", null, null, Ct);
+        }
+
+        var extra = change == "purge day" ? 1L : 0L;
+        Assert.Equal((4L + extra, 3L), (await Count(ch, PartRows), await Count(ch, "SELECT count() FROM spans")));
 
         var changed = 0;
         migration.HotFrameNames = async (ids, ct) =>
         {
             if (Interlocked.Exchange(ref changed, 1) == 0)
             {
-                if (change == "purge")
+                if (change.StartsWith("purge", StringComparison.Ordinal))
                 {
-                    await ch.ExecuteNonQueryAsync($"OPTIMIZE TABLE spans PARTITION ID '{day:yyyyMMdd}' FINAL", null, null, ct);
+                    var purged = change == "purge" ? day : day.AddDays(1);
+                    await ch.ExecuteNonQueryAsync($"OPTIMIZE TABLE spans PARTITION ID '{purged:yyyyMMdd}' FINAL", null, null, ct);
                 }
                 else
                 {
@@ -1629,14 +1641,14 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
                     await ch.ExecuteNonQueryAsync($"ALTER TABLE spans DROP PART '{part}'", null, null, ct);
                 }
 
-                Assert.Equal(3L, await Count(ch, PartRows));
+                Assert.Equal(change == "purge day" ? 4L : 3L, await Count(ch, PartRows));
             }
 
             return new Dictionary<ulong, string>();
         };
 
         using var embedded = DuckDbEventStore.Open(_dataPath);
-        if (change == "purge")
+        if (change.StartsWith("purge", StringComparison.Ordinal))
         {
             var days = await migration.CutOverAsync(embedded, cancellationToken: Ct);
             Assert.Equal(1, changed);

@@ -58,28 +58,44 @@ public sealed class ReplicatedClickHouseBackend : ClickHouseBackend
 /// makes the table replicated itself, as ClickHouse Cloud does with its shared engine. One test, on a container of its
 /// own (with Keeper), run in the <c>migrated</c> CI shard with the other migration tests.
 /// </summary>
-public sealed class ReplicatedEventMigrationTests(ReplicatedClickHouseBackend clickHouse) : IClassFixture<ReplicatedClickHouseBackend>, IDisposable
+public sealed class ReplicatedEventMigrationTests(ReplicatedClickHouseBackend clickHouse) : IClassFixture<ReplicatedClickHouseBackend>, IAsyncDisposable
 {
     private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-11-30T10:00:00Z", CultureInfo.InvariantCulture);
 
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-migrate-").FullName;
 
+    // What the test made in the container the class shares (the database with its Keeper metadata, the gate table).
+    private readonly List<string> _drops = [];
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+    public async ValueTask DisposeAsync()
+    {
+        if (_drops.Count > 0)
+        {
+            using var server = clickHouse.Client("default");
+            foreach (var drop in _drops)
+            {
+                await server.ExecuteNonQueryAsync(drop, null, null, CancellationToken.None);
+            }
+        }
+
+        Directory.Delete(_dataPath, recursive: true);
+    }
 
     // A mutation begun during the cutover (as it copies the segments sealed since the backfill) on the partition of a day
     // with low block numbers: its version there (2) is below another day's highest block at the start (4), so a check
-    // against the table's highest version at the start missed it. A segment of that day copied after it raises the day's version past the
-    // mutation's, so the day's version and rows stay as counted when the mutation then rewrites a part there (changing a
-    // span, after the day was checked) and is ended (killed: system.mutations lists it no more). The cutover finds the
-    // part by its partition's own highest version at the start, and refuses.
+    // against the table's highest version at the start missed it. A segment of that day copied after it raises the day's
+    // version past the mutation's, so the day's version and rows stay as counted when the mutation then rewrites a part
+    // there (changing a span, after the day was checked) and is ended (killed: system.mutations lists it no more). The
+    // cutover finds the part by its partition's own highest version at the start, and refuses.
     [Fact]
     public async Task A_mutation_ended_part_way_on_a_partition_with_low_block_numbers_refuses_the_cutover()
     {
         var database = "m" + Guid.NewGuid().ToString("N");
         var gate = "default.gate_" + Guid.NewGuid().ToString("N");
         await clickHouse.CreateReplicatedDatabaseAsync(database, Ct);
+        _drops.Add($"DROP DATABASE IF EXISTS {database} SYNC");
         var connection = clickHouse.ConnectionString(database);
         using var ch = clickHouse.Client(database);
         var (high, low) = (DateOnly.FromDateTime(T0.AddDays(-1).UtcDateTime), DateOnly.FromDateTime(T0.UtcDateTime));
@@ -130,6 +146,7 @@ public sealed class ReplicatedEventMigrationTests(ReplicatedClickHouseBackend cl
         }
 
         // The mutation: of the day only; s0's part fails throughout, s1's once the gate opens.
+        _drops.Insert(0, $"DROP TABLE IF EXISTS {gate} SYNC");
         await ch.ExecuteNonQueryAsync($"CREATE TABLE {gate} (open UInt8) ENGINE = Memory", null, null, Ct);
         var moved = 0;
         migration.Moved = _ =>

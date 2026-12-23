@@ -1874,8 +1874,9 @@ public sealed class ClickHouseMigration : IDisposable
     /// Per signal table and partition, the highest block number or mutation version of its active parts
     /// (<see cref="DayVersionsAsync"/>): a mutation made after this has a higher one in each partition, and every part of
     /// the partition it rewrites gets it. Per partition, not per table: a plain <c>MergeTree</c> numbers blocks and
-    /// mutations with one counter per table, but a <c>ReplicatedMergeTree</c> (what a <c>Replicated</c> database makes of
-    /// one) and a shared cloud engine number them per partition, so there a mutation of a partition with low block numbers
+    /// mutations with one counter per table, but a <c>ReplicatedMergeTree</c> (one an operator made so: a <c>Replicated</c>
+    /// database keeps a <c>MergeTree</c> as it is) and a cloud service's shared engine number them per partition, so there
+    /// a mutation of a partition with low block numbers
     /// gets a version below another partition's blocks (#346).
     /// </summary>
     private async Task<IReadOnlyDictionary<string, IReadOnlyDictionary<string, long>>> HighestVersionsAsync(CancellationToken cancellationToken)
@@ -1988,11 +1989,12 @@ public sealed class ClickHouseMigration : IDisposable
             foreach (var day in before.Keys.Union(after.Keys).Where(d => !copied.ContainsKey(d)).Order())
             {
                 var (was, @is) = (before.GetValueOrDefault(day) ?? new DayVersion(day, -1), after.GetValueOrDefault(day) ?? new DayVersion(day, -1));
-                if (was.Version >= 0 && was.Version == @is.Version && @is.Rows < was.Rows)
+                if (was.Version >= 0 && @is.Version <= was.Version && @is.Rows < was.Rows)
                 {
-                    // Fewer rows in the parts, the version kept: a part dropped or detached, or a merge that purged rows a
-                    // lightweight DELETE had masked (system.parts counts those). Only the first changes the rows a query
-                    // sees, so the day is fingerprinted again for the one counted.
+                    // Fewer rows in the parts, the version kept (or lower, or the day gone: its newest parts, or all, removed):
+                    // a part dropped or detached, or a merge that purged rows a lightweight DELETE had masked (system.parts
+                    // counts those; a part left empty is removed). Only the first changes the rows a query sees, so the day
+                    // is fingerprinted again for the one counted.
                     fewer.Add(day);
                 }
                 else if (was != @is)
