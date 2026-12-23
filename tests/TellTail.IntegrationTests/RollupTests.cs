@@ -113,13 +113,19 @@ public sealed class RollupTests : IAsyncDisposable
         Assert.Equal("services", theirs.GetProperty("rollup").GetProperty("name").GetString());
         Assert.Equal(everything / 2, theirs.GetProperty("rows")[0][0].GetDouble(), 1d);
         await AssertFromRollupAsync(viewer, "select count(*) group by @Service", from, to);
+        await AssertFromRollupAsync(viewer, "| stats count(*) as n by @Service | sort n desc", from, to);
         var refused = await viewer.PostAsJsonAsync("/api/query", new { query = "select sum(bytes) group by @Service", from, to }, Ct);
         Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        var pipedRefused = await viewer.PostAsJsonAsync("/api/query", new { query = "| stats sum(bytes) by @Service", from, to }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, pipedRefused.StatusCode);
 
         // Neither rollup knows which events the other policy lets through: the events answer.
         var small = await QueryAsync(editor, new { query = "select count(*) group by @Service", from, to });
         Assert.False(small.TryGetProperty("rollup", out _));
         Assert.Equal("""[["a",5],["b",5]]""", small.GetProperty("rows").GetRawText());
+        var smallPiped = await QueryAsync(editor, new { query = "| stats count(*) by @Service", from, to });
+        Assert.False(smallPiped.TryGetProperty("rollup", out _));
+        Assert.Equal("""[["a",5],["b",5]]""", smallPiped.GetProperty("rows").GetRawText());
     }
 
     // A scheduled report's now() is the time it was due. Made late, it reads no bucket that expired since, as it may be

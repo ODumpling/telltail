@@ -32,49 +32,65 @@ public static partial class SqlTranslator
             }
 
             where.AddRange(pipeline.EventConditions.Select(c => Condition(c).ToString()));
-            var sql = new StringBuilder("SELECT ");
-            if (pipeline.Stats is not { } stats)
+            if (pipeline.Stats is { } stats)
             {
-                sql.AppendJoin(", ", pipeline.Columns.Select((c, i) => $"{Output(c.Value)} AS tql_o{i}")).Append(" FROM ").Append(from);
-                Where(sql, where);
-                var order = pipeline.Order.SelectMany(SortKey)
-                    .Append($"{Column(BuiltIn.Timestamp).Column} DESC")
-                    .Append($"{dialect.UuidOrder(Column(BuiltIn.Id).Column)} DESC");
-                sql.Append(" ORDER BY ").AppendJoin(", ", order);
+                return Stats(pipeline, stats, from.ToString(), where, limit);
             }
-            else
+
+            var sql = new StringBuilder("SELECT ");
+            sql.AppendJoin(", ", pipeline.Columns.Select((c, i) => $"{Output(c.Value)} AS tql_o{i}")).Append(" FROM ").Append(from);
+            Where(sql, where);
+            var order = pipeline.Order.SelectMany(SortKey)
+                .Append($"{Column(BuiltIn.Timestamp).Column} DESC")
+                .Append($"{dialect.UuidOrder(Column(BuiltIn.Id).Column)} DESC");
+            sql.Append(" ORDER BY ").AppendJoin(", ", order).Append(" LIMIT ").Append(limit);
+            return new SqlStatement(sql.ToString(), Parameters);
+        }
+
+        // A piped query (one RollupMatcher.Selected gives a select of) over a rollup's rows, source: its stats stage's rows
+        // made of theirs (as a select of its keys and aggregates reads them, with the conditions the rollup doesn't apply
+        // itself on their keys), then the stages after it, as over the events.
+        public SqlStatement RollupPipeline(AggregateQuery query, Pipeline pipeline, string source, Predicate? residual, string limit)
+        {
+            var stats = pipeline.Stats ?? throw new InvalidOperationException("A piped query without stats isn't read from a rollup.");
+            Query(query);
+            return Stats(pipeline, stats, source, residual is null ? [] : [Condition(residual).ToString()], limit);
+        }
+
+        // The stats stage's keys and aggregates over the rows of from that meet where, then the stages after it.
+        private SqlStatement Stats(Pipeline pipeline, StatsStage stats, string from, List<string> where, string limit)
+        {
+            var keys = stats.Keys.Select((k, i) => $"{GroupKey(k)} AS {StatsAlias(i)}");
+            var aggregates = stats.Aggregates.Select((a, i) => $"{Aggregate(a)} AS {StatsAlias(stats.Keys.Count + i)}");
+            var inner = new StringBuilder("SELECT ").AppendJoin(", ", keys.Concat(aggregates)).Append(" FROM ").Append(from);
+            Where(inner, where);
+            if (stats.Keys.Count > 0)
             {
-                var keys = stats.Keys.Select((k, i) => $"{GroupKey(k)} AS {StatsAlias(i)}");
-                var aggregates = stats.Aggregates.Select((a, i) => $"{Aggregate(a)} AS {StatsAlias(stats.Keys.Count + i)}");
-                var inner = new StringBuilder("SELECT ").AppendJoin(", ", keys.Concat(aggregates)).Append(" FROM ").Append(from);
-                Where(inner, where);
-                if (stats.Keys.Count > 0)
-                {
-                    inner.Append(" GROUP BY ").AppendJoin(", ", Enumerable.Range(0, stats.Keys.Count).Select(StatsAlias));
-                }
+                inner.Append(" GROUP BY ").AppendJoin(", ", Enumerable.Range(0, stats.Keys.Count).Select(StatsAlias));
+            }
 
-                sql.AppendJoin(", ", pipeline.Columns.Select((c, i) => $"{Output(c.Value)} AS tql_o{i}")).Append(" FROM (").Append(inner).Append(") AS tql_s");
-                Where(sql, [.. pipeline.RowConditions.Select(c => Condition(c).ToString())]);
+            var sql = new StringBuilder("SELECT ");
+            sql.AppendJoin(", ", pipeline.Columns.Select((c, i) => $"{Output(c.Value)} AS tql_o{i}")).Append(" FROM (").Append(inner).Append(") AS tql_s");
+            Where(sql, [.. pipeline.RowConditions.Select(c => Condition(c).ToString())]);
 
-                // The default order breaks ties: the time bucket (oldest first), the first aggregate (largest first), the other keys
-                // as they are, as a select orders them (an attribute's JSON by its text: Sol r5, so | limit 1 gives the row
-                // select ... limit 1 does; sort by a key orders its numbers by value).
-                // The first aggregate as a select orders it too: an attribute's JSON (first(), last()) by its number, then
-                // its text (Opus r6: not by the exact integer sort uses, or rows tied as doubles would swap).
-                var time = stats.Keys.Select((k, i) => (k, i)).Where(k => k.k is TimeBucket).Select(k => k.i).ToList();
-                var first = StatsAlias(stats.Keys.Count);
-                IEnumerable<string> firstOrder = stats.Aggregates[0].Type == ColumnType.Json
-                    ? [$"{dialect.JsonTextNumber(first)} DESC NULLS LAST", $"{first} DESC NULLS LAST"]
-                    : ColumnOrder(first, stats.Aggregates[0].Type, "DESC NULLS LAST");
-                var order = pipeline.Order.SelectMany(SortKey)
-                    .Concat(time.Select(i => $"{StatsAlias(i)} ASC"))
-                    .Concat(firstOrder)
-                    .Concat(Enumerable.Range(0, stats.Keys.Count).Except(time).Select(i => $"{StatsAlias(i)} ASC NULLS LAST"))
-                    .ToList();
-                if (order.Count > 0 && (stats.Keys.Count > 0 || pipeline.Order.Count > 0))
-                {
-                    sql.Append(" ORDER BY ").AppendJoin(", ", order);
-                }
+            // The default order breaks ties: the time bucket (oldest first), the first aggregate (largest first), the other keys
+            // as they are, as a select orders them (an attribute's JSON by its text: Sol r5, so | limit 1 gives the row
+            // select ... limit 1 does; sort by a key orders its numbers by value).
+            // The first aggregate as a select orders it too: an attribute's JSON (first(), last()) by its number, then
+            // its text (Opus r6: not by the exact integer sort uses, or rows tied as doubles would swap).
+            var time = stats.Keys.Select((k, i) => (k, i)).Where(k => k.k is TimeBucket).Select(k => k.i).ToList();
+            var first = StatsAlias(stats.Keys.Count);
+            IEnumerable<string> firstOrder = stats.Aggregates[0].Type == ColumnType.Json
+                ? [$"{dialect.JsonTextNumber(first)} DESC NULLS LAST", $"{first} DESC NULLS LAST"]
+                : ColumnOrder(first, stats.Aggregates[0].Type, "DESC NULLS LAST");
+            var order = pipeline.Order.SelectMany(SortKey)
+                .Concat(time.Select(i => $"{StatsAlias(i)} ASC"))
+                .Concat(firstOrder)
+                .Concat(Enumerable.Range(0, stats.Keys.Count).Except(time).Select(i => $"{StatsAlias(i)} ASC NULLS LAST"))
+                .ToList();
+            if (order.Count > 0 && (stats.Keys.Count > 0 || pipeline.Order.Count > 0))
+            {
+                sql.Append(" ORDER BY ").AppendJoin(", ", order);
             }
 
             sql.Append(" LIMIT ").Append(limit);

@@ -79,7 +79,8 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 }
 
 /// <summary>
-/// Answers a <c>select</c> query from a rollup when one matches it (<see cref="RollupMatcher"/>) and has built some of
+/// Answers a <c>select</c> query (or a piped one that asks what one does, <see cref="RollupMatcher.Selected"/>) from a
+/// rollup when one matches it (<see cref="RollupMatcher"/>) and has built some of
 /// its range: the buckets the rollup has (whole buckets inside the range, before its watermark, not expired), plus the
 /// events in the rest of the range, aggregated the same way. While retention has deleted none of the events, that is the
 /// result the events give (sums and averages up to floating-point rounding; late events once they are built in). Of
@@ -89,8 +90,8 @@ public sealed class RollupCatalog(IServiceScopeFactory scopes, IRollupStore stor
 /// </summary>
 /// <remarks>
 /// Only <c>POST /api/query</c> (the Events chart, dashboard panels, the CLI) and scheduled reports ask, and only for a query with a range
-/// start, or over all time from a rollup that keeps its buckets for good. Piped and metric queries, alert rules and the
-/// event list always read the events. A rollup keeps buckets of events the store has since deleted (its own retention is
+/// start, or over all time from a rollup that keeps its buckets for good. Other piped queries, metric queries, alert rules
+/// and the event list always read the events. A rollup keeps buckets of events the store has since deleted (its own retention is
 /// separate): over such times the result counts what was stored then.
 /// </remarks>
 public sealed partial class RollupPlanner(
@@ -128,7 +129,8 @@ public sealed partial class RollupPlanner(
     {
         ArgumentNullException.ThrowIfNull(aggregation);
         ArgumentNullException.ThrowIfNull(access);
-        if (aggregation.Ranges is not null || aggregation.Query.Pipeline is not null)
+        // A piped query only when it asks what a select does (RollupMatcher.Selected), with any stages after its stats.
+        if (aggregation.Ranges is not null || (aggregation.Query.Pipeline is not null && RollupMatcher.Selected(aggregation.Query) is null))
         {
             return null;
         }
@@ -181,12 +183,20 @@ public sealed partial class RollupPlanner(
         // keeps goes by the clock.
         var clock = time.GetUtcNow();
         var now = aggregation.Now ?? clock;
+
+        // A piped query matches as the select it asks what (its match is that select's), worked out once.
+        var matched = aggregation.Query.Pipeline is null ? aggregation.Query : RollupMatcher.Selected(aggregation.Query);
+        if (matched is null)
+        {
+            return null;
+        }
+
         var candidates = new List<Candidate>();
         foreach (var entry in definitions)
         {
             if (entry.Shape is { } shape
                 && progress.TryGetValue(entry.Definition.DataKey, out var built) && built.Signature == shape.Signature
-                && RollupMatcher.Match(aggregation.Query, shape) is { } match
+                && RollupMatcher.Match(matched, shape) is { } match
                 && Coverage(aggregation.From, aggregation.To, built.Watermark, shape.Interval, Later(Cutoff(entry.Definition, now, clock), built.Floor)) is { } covered)
             {
                 candidates.Add(new Candidate(entry, match, covered.From, covered.To));
@@ -220,7 +230,7 @@ public sealed partial class RollupPlanner(
         }
 
         ordered = [.. ordered.Take(MaxCompared)];
-        var count = aggregation with { Query = CountQuery with { Where = aggregation.Query.Where } };
+        var count = aggregation with { Query = CountQuery with { Where = aggregation.Query.EventCondition } };
         var whole = ordered.ToLookup(c => (c.From - from ?? TimeSpan.Zero) + (to - c.To) <= MaxBehind);
         var best = ordered[0];
         var (counting, missed, byCount) = (best, false, false);

@@ -6,7 +6,8 @@ namespace TellTail.Query.Rollups;
 /// partial aggregates each of its aggregates adds up.
 /// </summary>
 /// <remarks>
-/// A query matches when, as written: it is a <c>select</c> (not piped) naming no computed field; every condition of the
+/// A query matches when, as written: it is a <c>select</c> naming no computed field, or a piped query that asks the same
+/// of the events (<see cref="Selected"/>); every condition of the
 /// rollup's <c>where</c> is one of its <c>and</c>-ed conditions (compared as text), and each of its other conditions reads
 /// only the rollup's built-in and resource attribute keys (no attribute, <c>@Timestamp</c> or <c>now()</c>), so it holds
 /// for a whole row or for none of it; each of its group keys is one of the rollup's, or <c>time()</c> of a whole number
@@ -22,7 +23,17 @@ public static class RollupMatcher
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(shape);
-        if (query.Pipeline is not null || RollupShape.Find<ComputedProperty>(query) is not null)
+        if (query.Pipeline is not null)
+        {
+            if (Selected(query) is not { } selected)
+            {
+                return null;
+            }
+
+            query = selected;
+        }
+
+        if (RollupShape.Find<ComputedProperty>(query) is not null)
         {
             return null;
         }
@@ -94,6 +105,56 @@ public static class RollupMatcher
         var residual = conditions.Count == 0 ? null
             : conditions.Skip(1).Aggregate(conditions[0], (all, next) => new AndPredicate(all, next, all.Span));
         return new RollupMatch(shape, residual, groups, aggregates, properties);
+    }
+
+    /// <summary>
+    /// The <c>select</c> query a piped one asks of the events, when it asks what one does: its filter and <c>where</c>
+    /// stages, then its one <c>stats</c> stage (no <c>eval</c>, <c>parse</c> or <c>lookup</c> before it), whose aggregates
+    /// and keys, in order, are the select's (<c>@Level = 'Error' | where @Service = 'api' | stats count(*) by @Level</c>:
+    /// <c>select count(*) where @Level = 'Error' and @Service = 'api' group by @Level</c>). Its stats stage's rows are
+    /// then that select's rows: the stages after it read only them (their columns, by any name), so they give the same
+    /// result over either. Null for any other query.
+    /// </summary>
+    public static AggregateQuery? Selected(AggregateQuery query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        if (query.Pipeline is not { Stats: { } stats } pipeline)
+        {
+            return null;
+        }
+
+        var at = pipeline.Stages.ToList().IndexOf(stats);
+        if (pipeline.Stages.Take(at).Any(s => s is not WhereStage))
+        {
+            return null;
+        }
+
+        // After stats only its columns can be named (TqlParser): checked again here, as the rows read from a rollup have
+        // nothing else.
+        var seen = new HashSet<TqlNode>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TqlNode>([.. pipeline.RowConditions, .. pipeline.Order, .. pipeline.Columns.Select(c => c.Value)]);
+        while (pending.TryPop(out var next))
+        {
+            if (!seen.Add(next))
+            {
+                continue;
+            }
+
+            switch (next)
+            {
+                case ComputedProperty { Local: null }:
+                case Property and not ComputedProperty:
+                case Aggregate or AggregateValue or LookupColumn:
+                    return null;
+            }
+
+            foreach (var child in TqlTree.Children(next))
+            {
+                pending.Push(child);
+            }
+        }
+
+        return new AggregateQuery(stats.Aggregates, query.EventCondition, stats.Keys, query.Span);
     }
 
     // The and-ed conditions of a filter, as written (an All variable's comparison is no condition).

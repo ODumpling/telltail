@@ -29,7 +29,8 @@ public static partial class SqlTranslator
     }
 
     /// <summary>
-    /// <paramref name="query"/> (a <c>select</c> query <paramref name="match"/> was made for) over a rollup's rows instead
+    /// <paramref name="query"/> (a <c>select</c> query <paramref name="match"/> was made for, or a piped one: its
+    /// <c>stats</c> stage's rows made so, then the stages after it) over a rollup's rows instead
     /// of events: <paramref name="stored"/>, its stored rows (the caller's <c>SELECT</c> of
     /// <see cref="RollupShape.Columns"/>, see <see cref="RollupShape.StoredColumns"/>), plus, when given,
     /// <paramref name="events"/> aggregated into rows as the rollup does (<see cref="TranslateRollupStates"/>), for the
@@ -49,7 +50,9 @@ public static partial class SqlTranslator
         var context = new Context(dialect, parameterPrefix, TqlTarget.Events, events?.Columns, now ?? DateTimeOffset.UtcNow);
         var rows = events is null ? stored : $"{stored} UNION ALL {context.RollupStates(match.Shape, events)}";
         context.ReadRollup(match, events);
-        return new SqlStatement(context.Select(query with { Where = match.Residual }, $"({rows}) AS r", [], limit), context.Parameters);
+        return query.Pipeline is { } pipeline
+            ? context.RollupPipeline(query, pipeline, $"({rows}) AS r", match.Residual, limit)
+            : new SqlStatement(context.Select(query with { Where = match.Residual }, $"({rows}) AS r", [], limit), context.Parameters);
     }
 
     private sealed partial class Context
