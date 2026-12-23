@@ -144,7 +144,8 @@ internal sealed class TokenBloom
         TextMatch m when IsMessageSearch(m) => MayContain(lowered[m.Pattern.Value]),
         TextMatch m when IsMessageWordSearch(m) => SearchQuery.Parse(m.Pattern.Value).All(t => t.Fuzzy || words[t.Text].All(MayContain)),
 
-        // `not`, other properties, like, comparisons: the filter says nothing about the grams.
+        // `not`, other properties (a piped query's fields too, whatever they are made of), like, comparisons: the filter
+        // says nothing about the grams.
         _ => true,
     };
 

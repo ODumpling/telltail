@@ -168,6 +168,39 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     /// <summary>
+    /// A where stage before stats picks events as the filter does: a search of @Message there finds what it does in the
+    /// filter (embedded: skipping the segments its sidecars rule out), and a search of a field (eval, parse, lookup)
+    /// searches the field, whatever it is named or was defined as before.
+    /// </summary>
+    [Fact]
+    public async Task Where_stages_search_messages_and_fields()
+    {
+        var data = await Backend.DatasetAsync("pipelines", PipelineData);
+        var put = await data.Client.PutAsync(
+            "/api/lookup-tables/pipe-owners",
+            new StringContent("service,team,tier\napi,core,1\nweb,,2\napi,dup,3\n,nobody,4\nAPI,upper,5\n", Encoding.UTF8, "text/csv"),
+            Ct);
+        put.EnsureSuccessStatusCode();
+
+        (string Query, string[] Rows)[] cases =
+        [
+            ("| where 'alice' | stats count(*)", ["2"]),
+            ("@Message search 'carol' | stats count(*)", ["1"]),
+            ("| where @Message search 'carol' | stats count(*)", ["1"]),
+            ("| where 'carol' | fields @Message", ["user=carol took 7ms"]),
+            ("| eval Message = 'carol everywhere' | where Message ci_contains 'carol' | stats count(*)", ["10"]),
+            ("| eval m = @Message | eval m = 'carol' | where m search 'carol' | stats count(*)", ["10"]),
+            ("| parse @Message 'user=(\\w+)' as u | where u ci_contains 'alice' | stats count(*)", ["2"]),
+            ("| lookup `pipe-owners` on service = @Service | where team ci_contains 'core' and 'took 1' | stats count(*)", ["2"]),
+        ];
+
+        foreach (var (query, rows) in cases)
+        {
+            Assert.Equal(rows, Rows(await PipelineAsync(query)));
+        }
+    }
+
+    /// <summary>
     /// After stats, an attribute's group compares with an integer a double can't hold exactly (2^53 + 1) as it does
     /// before stats: a stored integer exactly, text never.
     /// </summary>

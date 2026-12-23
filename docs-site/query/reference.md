@@ -508,7 +508,7 @@ A piped query takes the events its filter selects (every event in the time range
 | `limit <n>` | Keeps the first `n` rows (1 to 10000) |
 | `fields <value> [as <name>], ...` | Makes the result these columns |
 
-Stage names, `as`, `on`, `by`, `asc` and `desc` are keywords only where a stage expects them, so attributes can still be called `stats` or `fields`; a `|` in a string or a quoted name (`'a|b'`, `` `a|b` ``) is just a character. Put conditions on the events in the filter, before the first `|`, where you can: the embedded store skips the stored segments a search of `@Message` there rules out (`'timeout'`, `@Message search 'card declined'`), which it doesn't do for a `where` stage.
+Stage names, `as`, `on`, `by`, `asc` and `desc` are keywords only where a stage expects them, so attributes can still be called `stats` or `fields`; a `|` in a string or a quoted name (`'a|b'`, `` `a|b` ``) is just a character. The embedded store skips the stored segments a search of `@Message` rules out (`'timeout'`, `@Message search 'card declined'`), in the filter and in a `where` stage before `stats` (any `where` stage, in a query without `stats`) alike: both pick the events. A condition on a field (of `eval`, `parse` or `lookup`) never rules a segment out, even a field made of `@Message`.
 
 ### Fields
 
