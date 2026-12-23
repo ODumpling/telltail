@@ -37,7 +37,7 @@ public sealed class ClickHouseTranslatorTests
     private static string IsNullOf(string v) => $"JSONType({v}) = 'Null' AND NOT match({v}, '^-?[0-9]+$')";
     private static string RawOf(int parameter) => Raw.Replace("{tql0:String}", $"{{tql{parameter}:String}}", StringComparison.Ordinal);
 
-    private const string Rank = "(length(s) - 1) * {tql2:Float64}";
+    private const string Rank = "(length(s) - 1) * toFloat64({tql2:String})";
     private const string Lo = $"s[toUInt64(floor({Rank})) + 1]";
     private const string Hi = $"s[toUInt64(ceil({Rank})) + 1]";
 
@@ -49,7 +49,7 @@ public sealed class ClickHouseTranslatorTests
             "@Timestamp >= '2026-12-03T10:00:00Z'", "(timestamp >= {tql0:DateTime64(9, 'UTC')})",
             [DateTimeOffset.Parse("2026-12-03T10:00:00Z")]
         },
-        { "Elapsed > 500", $"coalesce({Num} > {{tql1:Float64}}, false)", ["[\"Elapsed\"]", 500.0] },
+        { "Elapsed > 500", $"coalesce({Num} > toFloat64({{tql1:String}}), false)", ["[\"Elapsed\"]", "500"] },
         { "Service = 'api'", $"coalesce({Str} = {{tql1:String}}, false)", ["[\"Service\"]", "api"] },
         { "Enabled = true", $"coalesce({Bool} = {{tql1:Bool}}, false)", ["[\"Enabled\"]", true] },
         { "Missing = null", $"({IsNull})", ["[\"Missing\"]"] },
@@ -69,11 +69,11 @@ public sealed class ClickHouseTranslatorTests
         },
         {
             "a in [1, 'x', true, null]",
-            $"arrayMap(tql_v0_0 -> (coalesce({NumOf("tql_v0_0")} = {{tql1:Float64}}, false) OR coalesce({StrOf("tql_v0_0")} = {{tql2:String}}, false) "
+            $"arrayMap(tql_v0_0 -> (coalesce({NumOf("tql_v0_0")} = toFloat64({{tql1:String}}), false) OR coalesce({StrOf("tql_v0_0")} = {{tql2:String}}, false) "
                 + $"OR coalesce({BoolOf("tql_v0_0")} = {{tql3:Bool}}, false) OR ({IsNullOf("tql_v0_0")})), [{Raw}])[1]",
-            ["[\"a\"]", 1.0, "x", true]
+            ["[\"a\"]", "1", "x", true]
         },
-        { "a in [1, 2]", $"coalesce(({Num} + 0) IN ({{tql1:Float64}}, {{tql2:Float64}}), false)", ["[\"a\"]", 1.0, 2.0] },
+        { "a in [1, 2]", $"coalesce(({Num} + 0) IN (toFloat64({{tql1:String}}), toFloat64({{tql2:String}})), false)", ["[\"a\"]", "1", "2"] },
 
         // Two properties compared as each type they can share: each is walked once for all of them.
         {
@@ -88,17 +88,17 @@ public sealed class ClickHouseTranslatorTests
                 + $"[{Raw}], [{RawOf(1)}])[1]",
             ["[\"a\"]", "[\"b\"]"]
         },
-        { "a = b + 1", $"coalesce({Num} = ({Num.Replace("tql0", "tql1", StringComparison.Ordinal)} + toFloat64({{tql2:Float64}})), false)", ["[\"a\"]", "[\"b\"]", 1.0] },
+        { "a = b + 1", $"coalesce({Num} = ({Num.Replace("tql0", "tql1", StringComparison.Ordinal)} + toFloat64({{tql2:String}})), false)", ["[\"a\"]", "[\"b\"]", "1"] },
 
         // length(): text's code points, else an array's elements, from one walk.
         {
             "length(a) = 1",
             $"coalesce(arrayMap(tql_v0_0 -> coalesce(toFloat64(lengthUTF8({StrOf("tql_v0_0")})), if(JSONType(tql_v0_0) = 'Array', toFloat64(JSONLength(tql_v0_0)), NULL)), "
-                + $"[{Raw}])[1] = toFloat64({{tql1:Float64}}), false)",
-            ["[\"a\"]", 1.0]
+                + $"[{Raw}])[1] = toFloat64({{tql1:String}}), false)",
+            ["[\"a\"]", "1"]
         },
-        { "@EventType in [-1, 4, 4.5, 5]", "(template_hash IN ({tql0:Float64}, {tql1:Float64}))", [4.0, 5.0] },
-        { "@EventType = -1", "(toFloat64(template_hash) = toFloat64({tql0:Float64}))", [-1.0] },
+        { "@EventType in [-1, 4, 4.5, 5]", "(template_hash IN (toFloat64({tql0:String}), toFloat64({tql1:String})))", ["4", "5"] },
+        { "@EventType = -1", "(toFloat64(template_hash) = toFloat64({tql0:String}))", ["-1"] },
         {
             "'Boom'",
             "(position(lowerUTF8(replaceAll(replaceAll(message, 'İ', 'I'), 'Σ', 'σ')), lowerUTF8(replaceAll(replaceAll({tql0:String}, 'İ', 'I'), 'Σ', 'σ'))) > 0)",
@@ -115,24 +115,24 @@ public sealed class ClickHouseTranslatorTests
         { "Path matches '(?s)a.b|c'", $"coalesce(match({Str}, {{tql1:String}}), false)", ["[\"Path\"]", @"(?-s)\b\B|(?:(?s)a.b|c)"] },
         { "has(@Service)", "(NOT (service IS NULL))", [] },
         { "@Service != 'api'", "(NOT coalesce(service = {tql0:String}, false))", ["api"] },
-        { "@Level >= 'Warning'", "coalesce(CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END >= {tql0:Float64}, false)", [3] },
-        { "@EventType = 42", "(template_hash = {tql0:Float64})", [42.0] },
+        { "@Level >= 'Warning'", "coalesce(CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END >= toFloat64({tql0:String}), false)", ["3"] },
+        { "@EventType = 42", "(template_hash = toFloat64({tql0:String}))", ["42"] },
         // Exactly and as a double, from one walk.
         {
             "n = 18446744073709551615",
-            $"arrayMap(tql_v0_0 -> coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = {{tql1:Float64}}, false), [{Exact}])[1]",
-            ["[\"n\"]", 18446744073709551615.0, "18446744073709551615"]
+            $"arrayMap(tql_v0_0 -> coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = toFloat64({{tql1:String}}), false), [{Exact}])[1]",
+            ["[\"n\"]", "1.8446744073709552E+19", "18446744073709551615"]
         },
         {
             "a.`0` = 18446744073709551615",
-            $"arrayMap(tql_v0_0 -> coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = {{tql1:Float64}}, false), [{IndexExact}])[1]",
-            ["[\"a\",\"0\"]", 18446744073709551615.0, "18446744073709551615"]
+            $"arrayMap(tql_v0_0 -> coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = toFloat64({{tql1:String}}), false), [{IndexExact}])[1]",
+            ["[\"a\",\"0\"]", "1.8446744073709552E+19", "18446744073709551615"]
         },
         {
             "n in [18446744073709551615, null]",
-            $"arrayMap(tql_v0_0 -> (coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = {{tql1:Float64}}, false) "
+            $"arrayMap(tql_v0_0 -> (coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = toFloat64({{tql1:String}}), false) "
                 + $"OR ({IsNullOf("tupleElement(tql_v0_0, 1)")})), [{Exact}])[1]",
-            ["[\"n\"]", 18446744073709551615.0, "18446744073709551615"]
+            ["[\"n\"]", "1.8446744073709552E+19", "18446744073709551615"]
         },
         { "@Id = '0193a1b2-0000-7000-8000-000000000001'", "(id = {tql0:UUID})", [Guid.Parse("0193a1b2-0000-7000-8000-000000000001")] },
         // Ranges order ids by their bytes (their text), like the embedded store, not by ClickHouse's UUID order.
@@ -186,7 +186,7 @@ public sealed class ClickHouseTranslatorTests
             + $"[arraySort(groupArray({Num.Replace("tql0", "tql1", StringComparison.Ordinal)}))])[1] AS a0 "
             + "FROM events GROUP BY g0 ORDER BY g0 ASC, arrayFilter(v -> isFinite(v), [toNullable(toFloat64(a0))])[1] DESC NULLS LAST LIMIT {limit:UInt32}",
             statement.Sql);
-        Assert.Equal([300_000L, "[\"Elapsed\"]", 0.95], statement.Parameters.Select(p => p.Value));
+        Assert.Equal([300_000L, "[\"Elapsed\"]", "0.95"], statement.Parameters.Select(p => p.Value));
     }
 
     /// <summary>
@@ -199,9 +199,9 @@ public sealed class ClickHouseTranslatorTests
     {
         var filter = SqlTranslator.Translate(TqlParser.Parse("a = b or b = a or a = 1 or a = '1' or b = 1"), ClickHouseDialect.Instance);
 
-        Assert.Equal(["[\"a\"]", "[\"b\"]", 1.0, "1"], filter.Parameters.Select(p => p.Value));
+        Assert.Equal(["[\"a\"]", "[\"b\"]", "1", "1"], filter.Parameters.Select(p => p.Value));
         Assert.Equal(4, filter.Sql.Split("{tql0:String}").Length - 1);
-        Assert.Equal(2, filter.Sql.Split("{tql2:Float64}").Length - 1);
+        Assert.Equal(2, filter.Sql.Split("toFloat64({tql2:String})").Length - 1);
 
         var limit = string.Join(" or ", Enumerable.Repeat("a=b", 585));
         Assert.Equal(2, SqlTranslator.Translate(TqlParser.Parse(limit), ClickHouseDialect.Instance).Parameters.Count);

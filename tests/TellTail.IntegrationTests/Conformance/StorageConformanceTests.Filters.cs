@@ -64,6 +64,23 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     /// <summary>
+    /// Numbers written in a filter, with exponents, subnormal, at the ends of the range and at a range's boundary: the
+    /// stores and live tail read each as the double it spells (ClickHouse 25.8 read some a double away, #345).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Numbers), MemberType = typeof(FilterCases))]
+    public async Task Numbers_in_a_filter_read_as_the_doubles_they_spell(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("numbers", NumberEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, NumberLabels(stored));
+        Assert.Equal(expected, NumberLabels(NumberEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
+    /// <summary>
     /// Comparisons that read a value as more than one type (two properties, <c>length()</c>, mixed in lists, exact
     /// integers): the stores and live tail match the same events (#223).
     /// </summary>
@@ -392,6 +409,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] ComparisonLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(ComparisonEvents, x => x.Id == e.Id)).Order().Select(i => $"p{i + 1}")];
+
+    private static string[] NumberLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(NumberEvents, x => x.Id == e.Id)).Order().Select(i => $"n{i + 1}")];
 
     private static string[] CasedLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(CasedEvents, x => x.Id == e.Id)).Order().Select(i => $"c{i + 1}")];

@@ -150,7 +150,7 @@ select count(*) where StatusCode >= {{min_status}} and @Message ci_contains {{se
 | Literal | Examples |
 | --- | --- |
 | String | `'text'` or `"text"`; double the quote to include it: `'it''s'` |
-| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, except that an integer written as digits (no decimal point or exponent, at most 20 digits after leading zeros) compares exactly with a stored integer in the 64-bit integer range (−2^63 to 2^64 − 1): `n = 9007199254740993` doesn't match `9007199254740992`. Against a non-integer stored number (`9007199254740992.0` too), a stored number outside that range, or a number written with a decimal point or exponent (`9.007199254740993e15`, which rounds to `9007199254740992`), it is a 64-bit floating-point comparison. ClickHouse 25.8 reads some numbers written in a query a double away from the nearest one (`0.000098` as `0.00009800000000000001`, so `n = 0.000098` doesn't match a stored `0.000098`), and some closer to 0 than about 2.2e-308 as 0; 26.x reads them exactly |
+| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, except that an integer written as digits (no decimal point or exponent, at most 20 digits after leading zeros) compares exactly with a stored integer in the 64-bit integer range (−2^63 to 2^64 − 1): `n = 9007199254740993` doesn't match `9007199254740992`. Against a non-integer stored number (`9007199254740992.0` too), a stored number outside that range, or a number written with a decimal point or exponent (`9.007199254740993e15`, which rounds to `9007199254740992`), it is a 64-bit floating-point comparison. Every store reads a number written in a query as the double nearest to it, subnormal ones (closer to 0 than about 2.2e-308, such as `5e-324`) too |
 | Boolean | `true`, `false` |
 | Null | `null` |
 
@@ -328,7 +328,7 @@ not has(UserId)
 | `day_of_week(@Timestamp)` | The day of the week, 0 (Sunday) to 6 (Saturday), in UTC |
 | `typeof(p)` | The JSON type of attribute `p`: `'string'`, `'number'`, `'boolean'`, `'null'`, `'object'` or `'array'`; null when it is missing |
 | `extract(text, 'regex')` | The text a [regular expression](#regular-expressions) picks out of `text`: of its first match, the first capturing group `(...)`, or the whole match when it has none; null when it doesn't match |
-| `to_number(text)` | The number `text` spells: digits, with an optional leading `-`, fraction (`.` and digits) and exponent (`e3`, `E-2`), and nothing else (`'42'`, `'-1.5e3'`); null for anything else (`' 42'`, `'+1'`, `'.5'`, `'0x1F'`, `'inf'`) and for a number too large to hold. The text is read to the nearest double on every store and in Live mode (a number written in the query itself is read as under [Values](#values): ClickHouse 25.8 misreads some) |
+| `to_number(text)` | The number `text` spells: digits, with an optional leading `-`, fraction (`.` and digits) and exponent (`e3`, `E-2`), and nothing else (`'42'`, `'-1.5e3'`); null for anything else (`' 42'`, `'+1'`, `'.5'`, `'0x1F'`, `'inf'`) and for a number too large to hold. The text is read to the nearest double on every store and in Live mode, as a number written in the query itself is (see [Values](#values)) |
 | `now()` | The current time, to compare with `@Timestamp`; see [now()](#now) |
 
 ```tql

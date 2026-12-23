@@ -46,7 +46,7 @@ public sealed partial class ClickHouseParametersTests
         var arrays = packed.Parameters.Where(p => p.Name.StartsWith("tql_a", StringComparison.Ordinal)).ToList();
         Assert.Equal(1001 - Max, arrays.Count);
         Assert.All(arrays, a => Assert.Equal(2, ((object?[])a.Value).Length));
-        Assert.Contains("{tql_a0:Array(Float64)}[2]", packed.Sql, StringComparison.Ordinal);
+        Assert.Contains("toFloat64({tql_a0:Array(String)}[2])", packed.Sql, StringComparison.Ordinal);
         // The path, read by every list, stays a parameter of its own.
         Assert.Contains(packed.Parameters, p => p.Value is "[\"a\"]");
     }
@@ -62,7 +62,7 @@ public sealed partial class ClickHouseParametersTests
         Assert.Equal(Unpacked(tql), Unpacked(packed));
         Assert.Contains(packed.Parameters, p => p.Value is "x");
         Assert.Contains(packed.Parameters, p => p.Value is "[\"b\"]");
-        Assert.DoesNotContain(":Array(String)}", packed.Sql, StringComparison.Ordinal);
+        Assert.DoesNotContain(packed.Parameters.Where(p => p.Value is object?[]).SelectMany(p => (object?[])p.Value), v => v is "x" or "[\"b\"]");
     }
 
     [Fact]
@@ -81,12 +81,14 @@ public sealed partial class ClickHouseParametersTests
             var expected = match.Groups["type"].Value switch
             {
                 "String" => typeof(string),
-                "Float64" => typeof(double),
                 "UUID" => typeof(Guid),
                 var other => throw new InvalidOperationException(other),
             };
             Assert.All(array, v => Assert.IsType(expected, v));
         }
+
+        // A number is sent as text, packed with the text, and read as a number where it was.
+        Assert.Contains("toFloat64({tql_a", packed.Sql, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -148,18 +150,18 @@ public sealed partial class ClickHouseParametersTests
     public void Only_the_translators_values_of_one_type_are_packed()
     {
         var tql = SqlTranslator.Translate(TqlParser.Parse(FourLists()), ClickHouseDialect.Instance);
-        // The caller's own: a limit, a time bound, and a value placed as two types. The path (tql0), the only string, has
-        // no other to share an array with.
-        var sql = $"SELECT id FROM events WHERE timestamp >= {{from:DateTime64(9, 'UTC')}} AND {tql.Sql} AND {{tql5:String}} = '' LIMIT {{limit:UInt32}}";
+        // The caller's own: a limit, a time bound, and a value placed as two types. The path (tql0) is packed with the
+        // numbers, which are sent as text.
+        var sql = $"SELECT id FROM events WHERE timestamp >= {{from:DateTime64(9, 'UTC')}} AND {tql.Sql} AND {{tql5:Float64}} = 0 LIMIT {{limit:UInt32}}";
         List<SqlParameter> parameters = [.. tql.Parameters, new("from", DateTime.UnixEpoch), new("limit", 10)];
 
         var packed = ClickHouseParameters.Pack(sql, parameters, 0, Translated);
 
         Assert.Contains("{from:DateTime64(9, 'UTC')}", packed.Sql, StringComparison.Ordinal);
         Assert.Contains("{limit:UInt32}", packed.Sql, StringComparison.Ordinal);
+        Assert.Contains("toFloat64({tql5:String})", packed.Sql, StringComparison.Ordinal);
         Assert.Contains("{tql5:Float64}", packed.Sql, StringComparison.Ordinal);
-        Assert.Contains("{tql5:String}", packed.Sql, StringComparison.Ordinal);
-        Assert.Equal(["from", "limit", "tql0", "tql5"], packed.Parameters.Select(p => p.Name).Where(n => !n.StartsWith("tql_a", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
+        Assert.Equal(["from", "limit", "tql5"], packed.Parameters.Select(p => p.Name).Where(n => !n.StartsWith("tql_a", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -172,7 +174,7 @@ public sealed partial class ClickHouseParametersTests
 
         Assert.Single(packed.Parameters, p => p.Name == "tql_a0");
         Assert.Contains("{tql_a0:String}", packed.Sql, StringComparison.Ordinal);
-        Assert.Contains("{tql_a1:Array(Float64)}[1]", packed.Sql, StringComparison.Ordinal);
+        Assert.Contains("toFloat64({tql_a1:Array(String)}[1])", packed.Sql, StringComparison.Ordinal);
     }
 
     // Any of the terms (a filter past the length limit, parsed in pieces within it).

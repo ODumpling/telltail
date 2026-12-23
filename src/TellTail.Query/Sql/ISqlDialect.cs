@@ -29,8 +29,17 @@ public sealed record JsonRead(string Column, string Path, IReadOnlyList<string>?
 /// </remarks>
 public interface ISqlDialect
 {
-    /// <summary>Placeholder for the bound parameter <paramref name="name"/> holding a <paramref name="type"/> value.</summary>
+    /// <summary>
+    /// SQL that reads the bound parameter <paramref name="name"/> holding a <paramref name="type"/> value: its placeholder, or
+    /// an expression of it (ClickHouse reads a number as <c>toFloat64</c> of its text, see <see cref="ParameterValue"/>).
+    /// </summary>
     string Parameter(string name, SqlType type);
+
+    /// <summary>
+    /// What to bind to <see cref="Parameter"/>'s placeholder for <paramref name="value"/> of <paramref name="type"/>
+    /// (ClickHouse sends a number as text, to read it exactly).
+    /// </summary>
+    object ParameterValue(object value, SqlType type);
 
     /// <summary>
     /// A timestamp <paramref name="placeholder"/> holding <paramref name="value"/>, as compared with a timestamp column.
@@ -152,7 +161,7 @@ public interface ISqlDialect
     string TimeBucket(string timestamp, string widthMilliseconds);
 
     /// <summary>
-    /// SQL aggregate: the <paramref name="fraction"/> (a placeholder bound to a 0-1 <see cref="SqlType.Number"/>)
+    /// SQL aggregate: the <paramref name="fraction"/> (<see cref="Parameter"/> of a 0-1 <see cref="SqlType.Number"/>)
     /// quantile of numeric <paramref name="expression"/>, interpolated linearly between values; NULLs are skipped.
     /// </summary>
     SqlFragment Percentile(SqlFragment expression, string fraction);
