@@ -13,7 +13,10 @@ public sealed partial class DuckDbEventStore
     /// Aggregates over the hot table plus the cataloged segments overlapping the time range (and one of its
     /// <see cref="EventAggregation.Ranges"/>), in one snapshot (a seal committing meanwhile can't hide or double rows).
     /// </summary>
-    public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
+    public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => AggregateOnceAsync(aggregation, cancellationToken), cancellationToken);
+
+    private async Task<AggregateResult> AggregateOnceAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);

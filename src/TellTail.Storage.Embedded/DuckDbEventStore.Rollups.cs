@@ -281,7 +281,10 @@ public sealed partial class DuckDbEventStore : IRollupStore
     /// <see cref="AggregateAsync"/> reads them, after checking in it that the rollup still covers the rows read (not
     /// deleted, expired or rebuilt since the caller looked): refused (<see cref="InvalidOperationException"/>) if not.
     /// </remarks>
-    public async Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
+    public Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => AggregateRollupOnceAsync(aggregation, cancellationToken), cancellationToken);
+
+    private async Task<AggregateResult> AggregateRollupOnceAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(aggregation);
         var query = aggregation.Events.Query;

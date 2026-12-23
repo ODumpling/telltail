@@ -9,7 +9,10 @@ namespace TellTail.Storage.Embedded;
 // Segments written before error grouping read NULL there, so their rows never count.
 public sealed partial class DuckDbEventStore : IErrorGroupQuery
 {
-    public async Task<ErrorGroupList> ListErrorGroupsAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default)
+    public Task<ErrorGroupList> ListErrorGroupsAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListErrorGroupsOnceAsync(search, cancellationToken), cancellationToken);
+
+    private async Task<ErrorGroupList> ListErrorGroupsOnceAsync(ErrorGroupSearch search, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -52,7 +55,10 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
         return new ErrorGroupList(truncated ? groups[..search.Limit] : groups, truncated);
     }
 
-    public async Task<IReadOnlyList<ErrorGroupBucket>> ErrorGroupTrendAsync(ErrorGroupTrendQuery query, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<ErrorGroupBucket>> ErrorGroupTrendAsync(ErrorGroupTrendQuery query, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ErrorGroupTrendOnceAsync(query, cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<ErrorGroupBucket>> ErrorGroupTrendOnceAsync(ErrorGroupTrendQuery query, CancellationToken cancellationToken = default)
     {
         if (query.Fingerprints.Count == 0 || query.To <= query.From)
         {

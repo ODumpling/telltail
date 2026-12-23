@@ -160,7 +160,10 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
 
     /// <inheritdoc cref="GetTraceAsync(string, int, CancellationToken)"/>
     /// <remarks>The filter tests the copy of each span that is returned, after the copies are told apart.</remarks>
-    public async Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit, Predicate? filter, CancellationToken cancellationToken)
+    public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit, Predicate? filter, CancellationToken cancellationToken) =>
+        RetryScanRaceAsync(() => GetTraceOnceAsync(traceId, limit, filter, cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<Span>> GetTraceOnceAsync(string traceId, int limit, Predicate? filter, CancellationToken cancellationToken)
     {
         // Entered before the catalog is read: segment files this query lists aren't deleted until it ends.
         using var lease = EnterQuery();
@@ -256,7 +259,10 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     /// alike in all of <see cref="FirstCopyOrder"/>, any one: they summarize the same, but the filter may test another
     /// than the waterfall shows).
     /// </remarks>
-    public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListTracesOnceAsync(search, cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<TraceSummary>> ListTracesOnceAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);

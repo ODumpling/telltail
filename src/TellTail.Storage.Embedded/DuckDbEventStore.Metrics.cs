@@ -148,7 +148,10 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
 
     /// <inheritdoc />
     /// <remarks>Hot points plus the metric segments overlapping the range, in one snapshot.</remarks>
-    public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListMetricsOnceAsync(query, cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<MetricInfo>> ListMetricsOnceAsync(MetricListQuery query, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -191,8 +194,12 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
         return metrics;
     }
 
-    public async Task<MetricAttributes> ListMetricAttributesAsync(
-        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
+    public Task<MetricAttributes> ListMetricAttributesAsync(
+        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListMetricAttributesOnceAsync(name, from, to, cancellationToken), cancellationToken);
+
+    private async Task<MetricAttributes> ListMetricAttributesOnceAsync(
+        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -225,7 +232,10 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
     /// Hot points plus the metric segments overlapping the range (from <see cref="MetricAggregation.ReadFrom"/>, so a
     /// cumulative series' baseline is read), in one snapshot (a seal can't hide or double rows).
     /// </remarks>
-    public async Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)
+    public Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => QueryMetricOnceAsync(aggregation, cancellationToken), cancellationToken);
+
+    private async Task<AggregateResult> QueryMetricOnceAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -281,7 +291,10 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
     }
 
     /// <summary>All cataloged metric segments, newest data first.</summary>
-    public async Task<IReadOnlyList<SegmentInfo>> ListMetricSegmentsAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SegmentInfo>> ListMetricSegmentsAsync(CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListMetricSegmentsOnceAsync(cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<SegmentInfo>> ListMetricSegmentsOnceAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         return await ReadSegmentsAsync(connection, MetricSignal, id: null, cancellationToken);
