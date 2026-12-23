@@ -369,12 +369,11 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
     [Fact]
     public async Task An_issue_channel_retries_a_connection_that_never_opened()
     {
-        // TLS that never completes: the connect timeout, a little shorter than the attempt's, says nothing was sent. The
-        // attempt is long enough that the connect timeout (300 ms sooner) fires first even on a busy machine.
-        await using var server = TellTailFactory.With(new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:Webhook:Timeout"] = "00:00:03" });
+        // TLS that never completes, so the body never goes out: every attempt is retried, whichever timeout (connecting's,
+        // a little shorter, or the attempt's) a busy machine gets to first.
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:Webhook:Timeout"] = "00:00:01" });
         using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var accepted = 0;
         var open = new List<System.Net.Sockets.TcpClient>();
         _ = Task.Run(async () =>
         {
@@ -385,8 +384,6 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
                 {
                     open.Add(connection);
                 }
-
-                Interlocked.Increment(ref accepted);
             }
         }, Ct);
 
@@ -398,15 +395,11 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
                 "/api/alerts/channels", new { name = "Issues", kind = "github", url = $"https://127.0.0.1:{port}/api/v3", token = "t", project = "acme/app" }, Ct);
             var channel = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
             var result = await (await client.PostAsync($"/api/alerts/channels/{channel}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
-            Assert.False(result.GetProperty("delivered").GetBoolean());
-            // Each connection is counted when the accept loop takes it from the backlog, which on a busy machine can lag
-            // behind the attempts the channel already gave up on.
-            for (var deadline = DateTime.UtcNow.AddSeconds(10); Volatile.Read(ref accepted) < 3 && DateTime.UtcNow < deadline;)
-            {
-                await Task.Delay(50, Ct);
-            }
 
-            Assert.Equal(3, Volatile.Read(ref accepted));
+            // The attempts the channel made, as it reports them (connections aren't attempts: the handler lets a
+            // connection attempt run on after the request waiting for it gives up, and the next request may wait for it).
+            Assert.False(result.GetProperty("delivered").GetBoolean());
+            Assert.Equal("Issues: No response within 1s. (after 3 attempts)", result.GetProperty("error").GetString());
         }
         finally
         {
@@ -414,6 +407,34 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
             {
                 open.ForEach(c => c.Dispose());
             }
+        }
+    }
+
+    [Fact]
+    public async Task An_issue_channel_does_not_retry_a_timeout_once_the_request_went_out()
+    {
+        // GitHub took the request and may open the issue, but answers too late (the 5 s timeout leaves a busy machine
+        // time to get the body to it): not retried, so a test opens at most one.
+        var issues = await Channel(GitHub());
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource<HttpStatusCode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _receiver.OnDelivery = _ =>
+        {
+            arrived.TrySetResult();
+            return answer.Task;
+        };
+        try
+        {
+            var result = await Test(issues);
+
+            Assert.False(result.GetProperty("delivered").GetBoolean());
+            Assert.Equal("Issues: No response within 5s.", result.GetProperty("error").GetString());
+            await arrived.Task.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+            Assert.Single(_receiver.Deliveries);
+        }
+        finally
+        {
+            answer.TrySetResult(null);
         }
     }
 
