@@ -30,8 +30,9 @@ namespace TellTail.Storage.Embedded;
 /// tables, and from manifest format 2 on the rollups' buckets and progress (<c>hot/rollup_rows</c>,
 /// <c>hot/rollup_state</c>), exported in one transaction (<see cref="DuckDbEventStore.OpenSnapshotAsync"/>).</item>
 /// <item><c>manifests/&lt;id&gt;.json</c> (<see cref="SnapshotManifest"/>): every file and table the snapshot needs, with
-/// its size and SHA-256. Written last, once every file it names is checked to be there: a snapshot is listed (and
-/// restorable) only once it is complete.</item>
+/// its size and SHA-256, and from format 3 on how far the server's retention may have deleted events
+/// (<see cref="SnapshotManifest.Retention"/>). Written last, once every file it names is checked to be there: a snapshot
+/// is listed (and restorable) only once it is complete.</item>
 /// <item><c>repairs/&lt;id&gt;.json</c> (<see cref="SnapshotRepairReport"/>): files <see cref="VerifyAsync"/> found
 /// damaged; the next snapshot checks them and copies them again. Verifying never deletes anything.</item>
 /// <item><c>runs/&lt;id&gt;.json</c> (<see cref="SnapshotJournal"/>): the keys a snapshot is about to write, written before
@@ -52,9 +53,10 @@ public static class EventSnapshots
     /// <summary>
     /// The manifest format this version writes; it restores this one and every earlier one (<see cref="IsKnownFormat"/>).
     /// 1: events, spans, metric data points and profile samples. 2: also the rollups' buckets and progress (a server
-    /// that knows only 1 refuses it as newer, rather than restore it without them).
+    /// that knows only 1 refuses it as newer, rather than restore it without them). 3: also how far the server's retention
+    /// may have deleted the events (<see cref="SnapshotManifest.Retention"/>), which the rollups' buckets may still count.
     /// </summary>
-    public const int Format = 2;
+    public const int Format = 3;
 
     /// <summary>Whether this version restores (and applies retention to) manifests of format <paramref name="format"/>.</summary>
     public static bool IsKnownFormat(int format) => format is >= 1 and <= Format;
@@ -122,6 +124,10 @@ public static class EventSnapshots
     // A manifest is a few hundred bytes a file; one larger than this isn't one of ours. Owner files and repair reports are small.
     private const long MaxManifestBytes = 256L * 1024 * 1024;
     private const long MaxSmallFileBytes = 16L * 1024 * 1024;
+
+    // A manifest's retention reach: far beyond what a server records (50 boundaries, filters of at most 1000 characters).
+    private const int MaxRetentionReach = 1000;
+    private const int MaxRetentionFilterLength = 10_000;
 
     // What a folder target leaves while it writes a file: "<name>.tmp-<8 hex>".
     private const int PartialSuffixLength = 13;
@@ -191,6 +197,9 @@ public static class EventSnapshots
                     var sequence = NextSequence(listing);
 
                     using var view = await store.OpenSnapshotAsync(Path.Combine(work, "tables"), cancellationToken);
+
+                    // Read once the tables are exported: it reaches at least as far as retention had deleted their events.
+                    var retention = options.Retention is { } read ? await read(cancellationToken) : [];
                     var missing = view.Files.Where(f => f is { Sidecar: true, Bytes: < 0 }).Select(f => f.Path).Order(StringComparer.Ordinal).ToList();
                     missing.ForEach(view.Release);
                     var copy = view.Files.Where(f => f.Bytes >= 0).DistinctBy(f => f.Path).ToList();
@@ -385,6 +394,7 @@ public static class EventSnapshots
                         VerifiedFiles = verified,
                         RepairedFiles = [.. repaired.Order(StringComparer.Ordinal)],
                         UnrepairedFiles = unrepaired,
+                        Retention = retention,
                     };
 
                     // Everything it names must still be there (deleted by hand meanwhile, say).
@@ -1076,6 +1086,7 @@ public static class EventSnapshots
                         manifest.Files.Select(f => f.Path).ToHashSet(StringComparer.Ordinal),
                         manifest.MissingFiles.ToHashSet(StringComparer.Ordinal),
                         options.Now ?? DateTimeOffset.UtcNow,
+                        manifest.Retention ?? [],
                         cancellationToken);
                     committed = state.Committed = true;
                 }
@@ -1973,6 +1984,24 @@ public static class EventSnapshots
                 throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} names a file that isn't a plain path in the data folder's segments ({path}).");
             }
         }
+
+        // From format 3 on, always there (empty: retention had deleted nothing): restored without it, rollups could drop
+        // what their buckets count of deleted events.
+        if (manifest.Format >= 3 && manifest.Retention is null)
+        {
+            throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} lacks how far retention may have deleted its events.");
+        }
+
+        // Each settled by when it was taken (give or take the clocks), and reaching no further than that: one far off would
+        // hold back late events for good, or overflow where rollups add their margin.
+        var latest = (manifest.CreatedAt < DateTimeOffset.MaxValue.AddDays(-2) ? manifest.CreatedAt : DateTimeOffset.MaxValue.AddDays(-2)).AddDays(1);
+        if (manifest.Retention is { } retention
+            && (retention.Count > MaxRetentionReach
+                || retention.Any(r => r is null || r.Filter is { Length: > MaxRetentionFilterLength } || r.Before > r.Settled || r.Settled > latest
+                    || r.Before.UtcDateTime.Year < 2)))
+        {
+            throw new SnapshotException(SnapshotError.Damaged, $"Snapshot {manifest.Id} records an impossible retention reach.");
+        }
     }
 
     /// <summary>
@@ -2348,6 +2377,13 @@ public sealed record SnapshotCreateOptions
 
     /// <summary>The clock its lease is renewed and timed by.</summary>
     public TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// How far the server's retention may have deleted the store's events (<see cref="SnapshotManifest.Retention"/>), read
+    /// once the tables are exported, so it reaches at least as far as retention had deleted their events. <c>null</c>
+    /// records none (a store whose server keeps no such record).
+    /// </summary>
+    public Func<CancellationToken, Task<IReadOnlyList<Core.Rollups.RetentionReach>>>? Retention { get; init; }
 }
 
 /// <summary>How to take a destination over (<see cref="EventSnapshots.TakeOverAsync(DuckDbEventStore, ISnapshotTarget, SnapshotTakeOverOptions, CancellationToken)"/>).</summary>
@@ -2537,6 +2573,14 @@ public sealed record SnapshotManifest
 
     /// <summary>Files a check reported damaged that it couldn't copy again: the store no longer has them.</summary>
     public IReadOnlyList<string> UnrepairedFiles { get; init; } = [];
+
+    /// <summary>
+    /// From format 3 on: how far the server's retention may have deleted its events when it was taken (each boundary
+    /// settled then, as nothing deletes the snapshot's events after), which the rollups' buckets may still count. A
+    /// restore keeps it for the restored server's own record (<see cref="DuckDbEventStore.ListRestoredRetentionAsync"/>),
+    /// so late events are never built into those buckets before it. <c>null</c> in earlier formats.
+    /// </summary>
+    public IReadOnlyList<Core.Rollups.RetentionReach>? Retention { get; init; }
 
     /// <summary>Segments in its catalogs.</summary>
     public long Segments => Tables.Where(t => t.Kind == SnapshotTableKind.Catalog).Sum(t => t.Rows);

@@ -197,6 +197,18 @@ public static class MigrateCommand
             IReadOnlyList<DayCount> days;
             using (store)
             {
+                // How far the retention of the server a snapshot restored here came from may have deleted events stays in
+                // this store until the server takes it into its metadata (a rollup pass, or a cutover it runs): copied
+                // without it, ClickHouse would build late events into the rollups' buckets of the events it deleted.
+                if ((await store.ListRestoredRetentionAsync(cancellationToken)).Count > 0 && (await store.ListRollupsAsync(cancellationToken)).Count > 0)
+                {
+                    await error.WriteLineAsync(
+                        "The embedded store holds how far the retention of the server its snapshot was restored from may have deleted events, which the server hasn't "
+                        + "taken into its metadata yet: start the server with Rollups:Enabled=true until a rollup pass has run (Rollups:Interval), "
+                        + "then run this again; or cut over from the server's UI instead.");
+                    return 1;
+                }
+
                 days = await migration.CutOverAsync(store, progress, cancellationToken, migration.SavedBaseline);
             }
 

@@ -50,7 +50,8 @@ Not included:
   restored there (no definition there has built them since); any other (deleted or changed since the backup, so it may
   have missed late events meanwhile, or restored into another server) is built again from the events. How far retention may
   have deleted events (which rollups never build late events in again before) is about the events stored here, so the
-  restore keeps it, adding what the restored retention policy's own record says.
+  restore keeps it, adding what the restored retention policy's own record says; that includes what an event data
+  snapshot restored there carried of the original server's (see [Snapshots](/operations/snapshots#rollups)).
 - Configuration (`appsettings.json`, environment variables), installed [plugins](/features/plugins) and TLS certificates.
 
 ## Back up

@@ -42,6 +42,22 @@ public sealed class RetentionSettingsService(MetadataDbContext db)
     }
 
     /// <summary>
+    /// Adds <paramref name="boundaries"/> (how far another server's retention may have deleted the events restored here
+    /// from its snapshot) to <see cref="RetentionSettings.DeletedBefore"/>, merged as a save keeps what it replaces
+    /// (<see cref="RetentionSettings.Merge"/>), under the save lock.
+    /// </summary>
+    public async Task AddDeletedBeforeAsync(IEnumerable<RetentionBoundary> boundaries, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(boundaries);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await db.Database.WaitForTransactionLockAsync(RetentionSettings.SaveLockKey, cancellationToken);
+        var current = await GetAsync(cancellationToken);
+        var merged = RetentionSettings.Merge(current.DeletedBefore.Concat(boundaries));
+        await db.RetentionSettings.ExecuteUpdateAsync(set => set.SetProperty(r => r.DeletedBefore, merged), cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    /// <summary>
     /// Once a retention pass has applied <paramref name="applied"/> (as read for it) in full: if that is still the event
     /// policy, settles every boundary not yet settled at <paramref name="now"/> (<see cref="RetentionBoundary.Settle"/>).
     /// Retention passes run one at a time, so none deletes by a policy replaced before it any more (ClickHouse's TTL is

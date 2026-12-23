@@ -329,29 +329,125 @@ public sealed class BackupTests : IDisposable
             using var scope = server.Services.CreateScope();
             return scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.AsNoTracking().ToDictionary(r => r.Name, r => r.DataKey);
         }
+    }
 
-        static async Task IngestEveryFiveMinutesAsync(HttpClient client, DateTimeOffset from, DateTimeOffset to)
+    // A snapshot carries how far its server's retention may have deleted its events: a policy shortened (and applied) after
+    // the metadata backup and before the snapshot keeps late events out of the hours it emptied once both are restored, so
+    // the restored buckets still count the deleted events, whether the server takes the snapshot's record in before the
+    // metadata restore or after it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_snapshot_carries_how_far_retention_may_have_deleted_its_events_past_the_metadata_restore(bool adoptedFirst)
+    {
+        var restoredPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
+        var destination = Directory.CreateTempSubdirectory("telltail-snapshot-dest-").FullName;
+        try
         {
-            var events = new List<object>();
-            var i = 0;
-            for (var t = from; t < to; t += TimeSpan.FromMinutes(5), i++)
+            var settings = new Dictionary<string, string> { ["Rollups:Enabled"] = "false" };
+            var now = DateTimeOffset.UtcNow;
+            const string Query = "select count(*) group by @Service";
+            byte[] archive;
+            string before;
+            var target = new TellTail.Storage.Embedded.DirectorySnapshotTarget(destination);
+            await using (var original = BackupServer(_dataPath, settings))
             {
-                events.Add(new { timestamp = t, service = i % 2 == 0 ? "a" : "b", message = "m", Bytes = i });
+                var admin = original.CreateAuthenticatedClient();
+                var duck = original.Services.GetRequiredService<TellTail.Storage.Embedded.DuckDbEventStore>();
+                await IngestEveryFiveMinutesAsync(admin, now.AddDays(-6), now.AddDays(-4));
+                await duck.SealAsync(Ct);
+                await IngestEveryFiveMinutesAsync(admin, now.AddDays(-1), now.AddHours(-2));
+                await duck.SealAsync(Ct);
+                Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/rollups", new { name = "kept", query = Query, interval = "1h" }, Ct)).StatusCode);
+                Assert.Null((await original.Services.GetRequiredService<RollupRunner>().RunAsync(now, Ct)).Error);
+
+                // The backup first: what the shorter policy deletes after it isn't in its record.
+                archive = await CreateAsync(admin);
+                (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 3 }, Ct)).EnsureSuccessStatusCode();
+                await original.Services.GetRequiredService<RetentionRunner>().RunAsync(Ct);
+                before = (await QueryRowsAsync(admin, Query, now.AddDays(-7), rollup: "kept")).Rows;
+                Assert.NotEqual((await QueryRowsAsync(admin, Query, now.AddDays(-7), rollup: null)).Rows, before);
+
+                var scopes = original.Services.GetRequiredService<IServiceScopeFactory>();
+                var snapshot = await TellTail.Storage.Embedded.EventSnapshots.CreateAsync(
+                    duck,
+                    target,
+                    new TellTail.Storage.Embedded.SnapshotCreateOptions
+                    {
+                        Now = now,
+                        ServerVersion = "test",
+                        Retention = token => RestoredRetention.ForSnapshotAsync(scopes, duck, TimeProvider.System, token),
+                    },
+                    Ct);
+                var reach = Assert.Single(snapshot.Retention!);
+                Assert.Null(reach.Filter);
+                Assert.InRange(reach.Before, now.AddDays(-3), DateTimeOffset.UtcNow.AddDays(-3));
+                Assert.Equal(reach.Before.AddDays(3), reach.Settled);
             }
 
-            (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+            await TellTail.Storage.Embedded.EventSnapshots.RestoreAsync(target, restoredPath, new TellTail.Storage.Embedded.SnapshotRestoreOptions(), Ct);
+            await using var server = BackupServer(restoredPath, settings);
+            var client = server.CreateAuthenticatedClient();
+            var store = server.Services.GetRequiredService<TellTail.Core.Rollups.IRollupStore>();
+            Assert.Single(await store.ListRestoredRetentionAsync(Ct));
+            var runner = server.Services.GetRequiredService<RollupRunner>();
+            if (adoptedFirst)
+            {
+                Assert.True(await runner.AdoptRestoredRetentionAsync(Ct));
+                Assert.Empty(await store.ListRestoredRetentionAsync(Ct));
+            }
+
+            Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(client, archive)).StatusCode);
+            Assert.Null((await runner.RunAsync(cancellationToken: Ct)).Error);
+            Assert.Empty(await store.ListRestoredRetentionAsync(Ct));
+            using (var scope = server.Services.CreateScope())
+            {
+                var retention = await scope.ServiceProvider.GetRequiredService<TellTail.Data.Retention.RetentionSettingsService>().GetAsync(Ct);
+                Assert.Null(retention.EventsDays);
+                var deleted = Assert.Single(retention.DeletedBefore);
+                Assert.Null(deleted.Filter);
+                Assert.InRange(deleted.Before, now.AddDays(-3), DateTimeOffset.UtcNow.AddDays(-3));
+            }
+
+            // A late event in an hour the original server's retention emptied: built in, it would drop what the restored
+            // bucket counts of the events deleted there.
+            client = server.CreateAuthenticatedClient();
+            var late = RollupPlanner.AlignDown(now.AddDays(-5), TimeSpan.FromHours(1)).AddMinutes(1);
+            (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp = late, service = "a", message = "late" } }, Ct)).EnsureSuccessStatusCode();
+            await server.Services.GetRequiredService<RollupLateEvents>().FlushAsync(Ct);
+            var pass = await runner.RunAsync(cancellationToken: Ct);
+            Assert.Equal((1, (string?)null), (pass.LateHours, pass.Error));
+            Assert.Equal(before, (await QueryRowsAsync(client, Query, now.AddDays(-7), rollup: "kept")).Rows);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(restoredPath, recursive: true);
+            Directory.Delete(destination, recursive: true);
+        }
+    }
+
+    private static async Task IngestEveryFiveMinutesAsync(HttpClient client, DateTimeOffset from, DateTimeOffset to)
+    {
+        var events = new List<object>();
+        var i = 0;
+        for (var t = from; t < to; t += TimeSpan.FromMinutes(5), i++)
+        {
+            events.Add(new { timestamp = t, service = i % 2 == 0 ? "a" : "b", message = "m", Bytes = i });
         }
 
-        // The rows (JSON) of the query from the rollup named (and checked to be), or from the events (null).
-        static async Task<(string Rows, string? Rollup)> QueryRowsAsync(HttpClient client, string query, DateTimeOffset from, string? rollup)
-        {
-            var response = await client.PostAsJsonAsync("/api/query", new { query, from, rollups = rollup is not null }, Ct);
-            Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
-            var body = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
-            var used = body.TryGetProperty("rollup", out var r) ? r.GetProperty("name").GetString() : null;
-            Assert.Equal(rollup, used);
-            return (body.GetProperty("rows").GetRawText(), used);
-        }
+        (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+    }
+
+    // The rows (JSON) of the query from the rollup named (and checked to be), or from the events (null).
+    private static async Task<(string Rows, string? Rollup)> QueryRowsAsync(HttpClient client, string query, DateTimeOffset from, string? rollup)
+    {
+        var response = await client.PostAsJsonAsync("/api/query", new { query, from, rollups = rollup is not null }, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        var used = body.TryGetProperty("rollup", out var r) ? r.GetProperty("name").GetString() : null;
+        Assert.Equal(rollup, used);
+        return (body.GetProperty("rows").GetRawText(), used);
     }
 
     // Preflights answer from cached origins: a restore drops them on this node, so a public key it removes stops at once.

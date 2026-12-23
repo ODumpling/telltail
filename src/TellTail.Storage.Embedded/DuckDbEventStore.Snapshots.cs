@@ -153,13 +153,15 @@ public sealed partial class DuckDbEventStore
     /// (<paramref name="missing"/>); otherwise nothing is committed. Every segment is cataloged as local (its file is in
     /// the data folder): archive keys and the per-filter retention marks only archived segments have are cleared. Every
     /// rollup is marked restored at <paramref name="restoredAt"/> (<see cref="Core.Rollups.RollupProgress.Restored"/>):
-    /// kept for the definitions a metadata restore brings, though none here has it yet. A column this store doesn't have
-    /// fails it (a newer snapshot). Nothing after the commit can fail.
+    /// kept for the definitions a metadata restore brings, though none here has it yet. How far the snapshot's server's
+    /// retention may have deleted its events (<paramref name="retention"/>, <see cref="SnapshotManifest.Retention"/>) is
+    /// kept for this server's record (<see cref="ListRestoredRetentionAsync"/>). A column this store doesn't have fails it
+    /// (a newer snapshot). Nothing after the commit can fail.
     /// </summary>
     /// <exception cref="SnapshotException">The catalogs name a file the snapshot doesn't have (<see cref="SnapshotError.Damaged"/>).</exception>
     internal async Task RestoreSnapshotTablesAsync(
         IReadOnlyDictionary<string, string> tables, IReadOnlySet<string> files, IReadOnlySet<string> missing, DateTimeOffset restoredAt,
-        CancellationToken cancellationToken)
+        IReadOnlyList<Core.Rollups.RetentionReach> retention, CancellationToken cancellationToken)
     {
         await _sealLock.WaitAsync(cancellationToken);
         try
@@ -207,6 +209,16 @@ public sealed partial class DuckDbEventStore
                 mark.CommandText = "UPDATE rollup_state SET restored = $restored";
                 mark.Parameters.Add(new DuckDBParameter("restored", restoredAt));
                 await mark.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            foreach (var reach in retention)
+            {
+                await using var insert = connection.CreateCommand();
+                insert.CommandText = "INSERT INTO restored_retention (filter, before, settled) VALUES ($filter, $before, $settled)";
+                insert.Parameters.Add(new DuckDBParameter("filter", reach.Filter));
+                insert.Parameters.Add(new DuckDBParameter("before", reach.Before));
+                insert.Parameters.Add(new DuckDBParameter("settled", reach.Settled));
+                await insert.ExecuteNonQueryAsync(cancellationToken);
             }
 
             // Counted before the commit, so nothing after it can fail.

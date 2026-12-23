@@ -180,7 +180,8 @@ key, which changes whenever the rollup is built again (a new query or interval, 
   (how far it is built, where its expired buckets end, and its layout), exported with the events at one point in time.
   Restored, they wait for the definitions with their data keys: the server's own, or those a metadata backup restored
   afterwards brings (the restore keeps their data keys). Such a rollup is built on from where the snapshot left it, so
-  buckets of events retention had deleted before the snapshot still answer; one changed since (another data key, or a
+  buckets of events retention had deleted before the snapshot still answer (the snapshot carries how far retention may
+  have deleted events, so late events aren't built in there either); one changed since (another data key, or a
   layout this version stores differently) is built again from the events. Buckets no definition claims within 30 days
   of the restore are deleted. A snapshot taken before snapshots held rollups restores without them: they're built again
   from the events (buckets of events retention had deleted are gone).

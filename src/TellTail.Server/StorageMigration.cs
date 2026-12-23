@@ -442,6 +442,13 @@ public sealed partial class StorageMigration(
             TimeSpan held;
             try
             {
+                // What a snapshot restored here carried of how far retention may have deleted events, into the server's
+                // record: the store that holds it stays behind (rollups off, no pass took it in yet).
+                if (rollups is not null)
+                {
+                    await rollups.AdoptRestoredRetentionAsync(cancellationToken);
+                }
+
                 using (await writes.HoldWritesAsync(cancellationToken))
                 {
                     LogCutOverStarted();
