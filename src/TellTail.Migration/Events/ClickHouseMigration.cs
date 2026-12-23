@@ -411,13 +411,6 @@ public sealed class ClickHouseMigration : IDisposable
 
             if (state is null)
             {
-                // A migration started over (its state deleted) leaves its lists of placeholder frame ids: none is named now.
-                var placeholders = Path.Combine(dataPath, PlaceholderFrameList.Folder);
-                if (Directory.Exists(placeholders))
-                {
-                    Directory.Delete(placeholders, recursive: true);
-                }
-
                 foreach (var signal in Signals)
                 {
                     if (await CountAsync(client, $"SELECT count() FROM {signal.Table}", cancellationToken) > 0)
@@ -425,6 +418,10 @@ public sealed class ClickHouseMigration : IDisposable
                         throw new EventMigrationException($"The ClickHouse database already has {signal.Table}; migrate into an empty one.");
                     }
                 }
+
+                // A migration started over (its state deleted, its target empty) leaves its lists of placeholder frame
+                // ids: none is named now.
+                PlaceholderFrameList.DeleteAll(dataPath);
 
                 // Listed before the state is written, so no file in the snapshot holds a row the server dual-wrote.
                 state = new EventMigrationState
@@ -791,6 +788,9 @@ public sealed class ClickHouseMigration : IDisposable
         await CheckRollupsAsync(store, cancellationToken);
         _state = _state with { Phase = EventMigrationPhase.CutOver, CutOverAt = DateTimeOffset.UtcNow, Baseline = null, Suspect = [] };
         _state.Write(_dataPath);
+
+        // Nothing stages a segment again once cut over.
+        PlaceholderFrameList.DeleteAll(_dataPath);
         return days;
     }
 
@@ -1634,7 +1634,7 @@ public sealed class ClickHouseMigration : IDisposable
         if (checkpoint.Placeholders is { } replaced && !_state.Copied.Values.Any(c => c.Placeholders == replaced))
         {
             // No longer named (a list is named by its content, so one replaced is another's only if they're equal).
-            File.Delete(replaced.PathIn(_dataPath));
+            replaced.TryDelete(_dataPath);
         }
 
         return days;

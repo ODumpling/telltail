@@ -2057,6 +2057,13 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
             Assert.Equal(new[] { ProfileSample.FrameId("main"), ProfileSample.FrameId("lost") }.Order(), Assert.Single(migration.State.Copied.Values).ReadPlaceholderFrames(_dataPath));
         }
 
+        // #348: the state briefly gone (moved aside) and the target not empty: opening refuses, and the lists stay.
+        var lists = Path.Combine(_dataPath, PlaceholderFrameList.Folder);
+        File.Move(EventMigrationState.PathIn(_dataPath), EventMigrationState.PathIn(_dataPath) + ".aside");
+        await Assert.ThrowsAsync<EventMigrationException>(() => ClickHouseMigration.OpenAsync(_dataPath, connection, Ct));
+        File.Move(EventMigrationState.PathIn(_dataPath) + ".aside", EventMigrationState.PathIn(_dataPath));
+        Assert.Single(Directory.GetFiles(lists));
+
         var placeholder = $"<unknown frame {ProfileSample.FrameId("lost"):x16}>";
         await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 1 SETTINGS mutations_sync = 1", null, null, Ct);
         using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
@@ -2064,6 +2071,9 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         var day = Assert.Single(await reopened.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "profile_samples");
         Assert.Equal((2L, 2L, 1L, false), (day.Embedded, day.ClickHouse, day.Inserted, day.Failed));
         Assert.Equal(1L, await Count(ch, $"SELECT count() FROM profile_samples WHERE value = 1 AND has(stack, '{placeholder}')"));
+
+        // Cut over: nothing stages a segment again, so the lists are deleted.
+        Assert.False(Directory.Exists(lists));
     }
 
     // #348: the build before kept a checkpoint's placeholder frame ids in the state itself. A migration resumed by this one

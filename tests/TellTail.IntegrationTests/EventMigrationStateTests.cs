@@ -46,6 +46,15 @@ public sealed class EventMigrationStateTests : IDisposable
 
         File.Delete(path);
         Assert.Contains("can't be read", Assert.Throws<InvalidDataException>(() => list.Read(_dataPath)).Message);
+
+        // A hash edited by hand names no file (never one outside the folder).
+        Assert.Contains("isn't a SHA-256", Assert.Throws<InvalidDataException>(() => (list with { Sha256 = "../../segments/x" }).Read(_dataPath)).Message);
+        Assert.Throws<InvalidDataException>(() => (list with { Sha256 = list.Sha256.ToUpperInvariant() }).PathIn(_dataPath));
+        (list with { Sha256 = "../x" }).TryDelete(_dataPath);
+
+        PlaceholderFrameList.DeleteAll(_dataPath);
+        Assert.False(Directory.Exists(Path.Combine(_dataPath, PlaceholderFrameList.Folder)));
+        PlaceholderFrameList.DeleteAll(_dataPath);
     }
 
     // The state file is rewritten after every segment: its size, and so each checkpoint's cost, doesn't grow with the

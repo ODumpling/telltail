@@ -79,11 +79,15 @@ public sealed record PlaceholderFrameList(int Count, string Sha256)
     public const string Folder = "migration/placeholders";
 
     /// <summary>The list's file in <paramref name="dataPath"/>.</summary>
-    public string PathIn(string dataPath) => Path.Combine(dataPath, Folder, Sha256 + ".bin");
+    /// <exception cref="InvalidDataException"><see cref="Sha256"/> isn't one (a state edited by hand): it names no file.</exception>
+    public string PathIn(string dataPath) =>
+        Sha256.Length == 64 && Sha256.All(char.IsAsciiHexDigitLower)
+            ? Path.Combine(dataPath, Folder, Sha256 + ".bin")
+            : throw new InvalidDataException($"A checkpoint names a list of frame ids copied as placeholders by \"{Sha256}\", which isn't a SHA-256.");
 
     /// <summary>
     /// Writes the list of <paramref name="ids"/> to <paramref name="dataPath"/>, unless it is there already, flushed to
-    /// disk, so a checkpoint written next never names a file that isn't whole. <c>null</c> for none.
+    /// disk and then renamed into place, so a checkpoint written next never names a file cut short. <c>null</c> for none.
     /// </summary>
     public static PlaceholderFrameList? Write(string dataPath, IEnumerable<ulong> ids)
     {
@@ -114,8 +118,43 @@ public sealed record PlaceholderFrameList(int Count, string Sha256)
             file.Flush(flushToDisk: true);
         }
 
-        File.Move(temp, path, overwrite: true);
-        return list;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(temp, path, overwrite: true);
+                return list;
+            }
+            catch (Exception e) when (EventMigrationState.Transient(e, attempt))
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(20 * attempt));
+            }
+        }
+    }
+
+    /// <summary>Deletes the list's file, if it can: one left behind is only space (nothing names it).</summary>
+    public void TryDelete(string dataPath)
+    {
+        try
+        {
+            File.Delete(PathIn(dataPath));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+        }
+    }
+
+    /// <summary>Deletes every list in <paramref name="dataPath"/>, if it can, once none is named (or will be needed).</summary>
+    public static void DeleteAll(string dataPath)
+    {
+        try
+        {
+            Directory.Delete(Path.Combine(dataPath, Folder), recursive: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Gone already (DirectoryNotFoundException), or held: lists left behind are only space.
+        }
     }
 
     /// <summary>The ids, in order.</summary>
@@ -123,6 +162,11 @@ public sealed record PlaceholderFrameList(int Count, string Sha256)
     public IReadOnlyList<ulong> Read(string dataPath)
     {
         var path = PathIn(dataPath);
+        if (Count <= 0)
+        {
+            throw new InvalidDataException($"The list of frame ids copied as placeholders, {path}, is named with {Count} ids.");
+        }
+
         byte[] bytes;
         try
         {
@@ -318,6 +362,6 @@ public sealed record EventMigrationState
 
     // Windows refuses to open (or replace) a file while it is being replaced (or held open without sharing delete):
     // for a moment only, so it is tried a few times, for about a second in all.
-    private static bool Transient(Exception e, int attempt) =>
+    internal static bool Transient(Exception e, int attempt) =>
         OperatingSystem.IsWindows() && attempt < 10 && e is IOException or UnauthorizedAccessException;
 }
