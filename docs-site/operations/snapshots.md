@@ -21,6 +21,9 @@ ClickHouse, and the API answers `409` (`not_embedded`).
   its layout), exported at the same point: the buckets are those of the events in the snapshot, including the buckets
   of events retention had already deleted (rollups are meant to outlast the events). See
   [Rollups](#rollups) for how they're restored.
+- **How far retention may have deleted events** when it was taken (the server's record of it, which rollups never
+  build late events in again before, and the retention policy then), read once the tables are exported, in the
+  manifest.
 
 Everything is copied **as stored**: every attribute and resource of every event, including those that name who sent it
 (the id of the ingest API key, the client address when recorded). [Redaction](/ingest/redaction) and masking rules apply
@@ -34,8 +37,10 @@ definitions among it (the buckets are kept under each definition's data key), th
 state, and configuration.
 
 Snapshots taken before they held rollups (manifest format 1) still restore: their rollups are built again from the
-restored events, as then. A snapshot taken by a newer TellTail (a newer manifest format) is refused, naming the version
-that took it, rather than restored without what it holds: restore it with that version or newer.
+restored events, as then. Those taken before they held how far retention may have deleted events (format 2) still
+restore too, with the limit that came with them (see [Rollups](#rollups)). A snapshot taken by a newer TellTail (a
+newer manifest format) is refused, naming the version that took it, rather than restored without what it holds:
+restore it with that version or newer.
 
 ## How a snapshot is consistent
 
@@ -386,12 +391,21 @@ data key:
 Restore the **snapshot first, then the metadata backup**, within 30 days: a metadata restore keeps only the data keys
 of buckets already restored (one run before the snapshot gives every rollup the server doesn't build a new data key,
 so the snapshot's buckets are never claimed). Late events sent to the new server before the metadata is restored are
-kept for the restored rollups, and built in once their definitions are back. Limits: the few late events noted on the
-original server in the minutes before the snapshot, not yet built in by then, are missing (their notes are metadata,
-which backups leave out); and how far the original server's retention may have deleted events isn't in the snapshot,
-so a late event in an hour whose events a retention policy shortened between the metadata backup and the snapshot had
-deleted is built in from the events left, dropping what the rollup counted of the deleted ones. Take the two close
-together (and don't shorten retention in between) to keep that window small.
+kept for the restored rollups, and built in once their definitions are back.
+
+How far the original server's retention may have deleted the snapshot's events comes with it: the restore keeps it in
+the event store, and the server adds it to its own record (before rollups build anything, or an
+[event migration](/operations/migration)'s cut-over), where a metadata restore keeps it as it keeps the rest of that
+record. So a late event in an hour whose events the original server's retention had deleted isn't built into the
+restored rollups' buckets, which still count those events, even when a policy was shortened (and applied) between the
+metadata backup and the snapshot. Rollups made, rebuilt or changed on the new server an hour or more after the
+snapshot was taken never counted those events, and build such late events in.
+
+Limits: the few late events noted on the original server in the minutes before the snapshot, not yet built in by then,
+are missing (their notes are metadata, which backups leave out). And a snapshot taken before snapshots carried how far
+retention may have deleted events (manifest format 2) doesn't hold it: a late event in an hour whose events a
+retention policy shortened between the metadata backup and the snapshot had deleted is built in from the events left,
+dropping what the rollup counted of the deleted ones.
 
 ## Checking a destination
 

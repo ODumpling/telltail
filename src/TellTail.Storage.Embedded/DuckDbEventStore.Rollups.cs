@@ -33,6 +33,11 @@ public sealed partial class DuckDbEventStore : IRollupStore
             numbers DOUBLE[] NOT NULL,
             vals    DOUBLE[] NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS restored_retention (
+            filter  VARCHAR,
+            before  TIMESTAMPTZ NOT NULL,
+            settled TIMESTAMPTZ NOT NULL
+        );
         """;
 
     /// <summary>The rollup tables, in event data snapshots from manifest format 2 on (<see cref="EventSnapshots"/>).</summary>
@@ -61,6 +66,30 @@ public sealed partial class DuckDbEventStore : IRollupStore
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await RollupCommandAsync(connection, "UPDATE rollup_state SET restored = NULL WHERE key = $key AND restored IS NOT NULL", cancellationToken, ("key", key));
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Written by a snapshot restore (<see cref="RestoreSnapshotTablesAsync"/>), from its manifest, in table <c>restored_retention</c>.</remarks>
+    public async Task<IReadOnlyList<RetentionReach>> ListRestoredRetentionAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT filter, before, settled FROM restored_retention ORDER BY before DESC";
+        var reach = new List<RetentionReach>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            reach.Add(new RetentionReach(reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetFieldValue<DateTimeOffset>(1), reader.GetFieldValue<DateTimeOffset>(2)));
+        }
+
+        return reach;
+    }
+
+    /// <inheritdoc />
+    public async Task ClearRestoredRetentionAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await RollupCommandAsync(connection, "DELETE FROM restored_retention", cancellationToken);
     }
 
     /// <inheritdoc />

@@ -2502,6 +2502,64 @@ public sealed class SnapshotStoreTests : IDisposable
         Assert.Equal([newer.Id], (await EventSnapshots.ListAsync(target, Ct)).Snapshots.Select(s => s.Id));
     }
 
+    // From format 3 on a snapshot holds how far its server's retention may have deleted the events (read once the tables
+    // are exported), which a restore keeps for the restored server's record. One of format 2 restores without it; one of
+    // format 3 lacking it is refused.
+    [Fact]
+    public async Task How_far_retention_may_have_deleted_events_is_restored_and_older_snapshots_restore_without_it()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-1), "alpha", 2);
+        var target = new DirectorySnapshotTarget(_destination);
+        IReadOnlyList<TellTail.Core.Rollups.RetentionReach> reach = [new("@Level = 'Debug'", Now.AddDays(-1), Now), new(null, Now.AddDays(-3), Now.AddDays(-2))];
+        var exported = false;
+        var taken = await EventSnapshots.CreateAsync(
+            store,
+            target,
+            new SnapshotCreateOptions
+            {
+                Now = Now,
+                Retention = _ =>
+                {
+                    exported = Directory.EnumerateFiles(_dataPath, "*.parquet", SearchOption.AllDirectories).Any(f => f.Contains(EventSnapshots.WorkFolder, StringComparison.Ordinal));
+                    return Task.FromResult(reach);
+                },
+            },
+            Ct);
+        Assert.True(exported);
+        Assert.Equal(reach, taken.Retention);
+        var older = await EventSnapshots.CreateAsync(store, target, new SnapshotCreateOptions { Now = Now.AddMinutes(1) }, Ct);
+        Assert.Equal((EventSnapshots.Format, 0), (older.Format, older.Retention!.Count));
+
+        await EventSnapshots.RestoreAsync(target, _restorePath, new SnapshotRestoreOptions { Id = taken.Id }, Ct);
+        using (var restored = DuckDbEventStore.Open(_restorePath))
+        {
+            Assert.Equal(reach, await restored.ListRestoredRetentionAsync(Ct));
+            await restored.ClearRestoredRetentionAsync(Ct);
+            Assert.Empty(await restored.ListRestoredRetentionAsync(Ct));
+            Assert.Equal(2, (await SearchAll(restored)).Count);
+        }
+
+        // Taken before snapshots held it.
+        var path = Path.Combine(_destination, "manifests", older.Id + ".json");
+        var manifest = JsonNode.Parse(await File.ReadAllTextAsync(path, Ct))!.AsObject();
+        manifest.Remove("retention");
+        await File.WriteAllTextAsync(path, manifest.ToJsonString(), Ct);
+        var lacking = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.RestoreAsync(target, Path.Combine(_scratch, "lacking"), new SnapshotRestoreOptions { Id = older.Id }, Ct));
+        Assert.Equal(SnapshotError.Damaged, lacking.Error);
+        Assert.Contains("lacks how far retention may have deleted its events", lacking.Message, StringComparison.Ordinal);
+
+        manifest["format"] = 2;
+        await File.WriteAllTextAsync(path, manifest.ToJsonString(), Ct);
+        var old = Path.Combine(_scratch, "old");
+        await EventSnapshots.RestoreAsync(target, old, new SnapshotRestoreOptions { Id = older.Id }, Ct);
+        using (var restored = DuckDbEventStore.Open(old))
+        {
+            Assert.Empty(await restored.ListRestoredRetentionAsync(Ct));
+            Assert.Equal(2, (await SearchAll(restored)).Count);
+        }
+    }
+
     [Fact]
     public async Task A_catalog_naming_a_file_outside_the_data_folder_is_never_committed()
     {

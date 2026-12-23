@@ -148,6 +148,14 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         }
     }
 
+    /// <inheritdoc />
+    /// <remarks>None: event data snapshots are the embedded store's (an event migration takes them in first).</remarks>
+    public Task<IReadOnlyList<RetentionReach>> ListRestoredRetentionAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<RetentionReach>>([]);
+
+    /// <inheritdoc />
+    public Task ClearRestoredRetentionAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     /// <summary>
     /// For an event migration from the embedded store (<c>ClickHouseMigration</c>): a rollup's build, how far it reaches
     /// and its rows there (every version, not only the latest: an import writes each row once); null when it isn't here.

@@ -51,6 +51,16 @@ public interface IRollupStore
     Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// How far the retention of the server an event data snapshot was taken on may have deleted the events restored from
+    /// it, until this server's own record of retention holds it (<see cref="ClearRestoredRetentionAsync"/>); empty when
+    /// none is waiting. Rollups restored with those events count what it deleted: late events are never built in before it.
+    /// </summary>
+    Task<IReadOnlyList<RetentionReach>> ListRestoredRetentionAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Forgets what <see cref="ListRestoredRetentionAsync"/> lists, once this server's own record of retention holds it.</summary>
+    Task ClearRestoredRetentionAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Deletes a rollup's rows of buckets before <paramref name="before"/> (its retention), its floor moving there first
     /// (never back), so no read takes the deleted buckets as covered.
     /// </summary>
@@ -127,3 +137,11 @@ public sealed record RollupAggregation
 /// (null: from the start) to <paramref name="To"/>, events for the rest of the range.
 /// </summary>
 public sealed record RollupUse(int Id, string Name, DateTimeOffset? From, DateTimeOffset To);
+
+/// <summary>
+/// How far a server's retention may have deleted events matching <paramref name="Filter"/> (TQL; null: any event): those
+/// stamped before <paramref name="Before"/>, by policies no retention pass there applied after <paramref name="Settled"/>.
+/// Carried by event data snapshots from the server they were taken on into the one they're restored into
+/// (<see cref="IRollupStore.ListRestoredRetentionAsync"/>).
+/// </summary>
+public sealed record RetentionReach(string? Filter, DateTimeOffset Before, DateTimeOffset Settled);

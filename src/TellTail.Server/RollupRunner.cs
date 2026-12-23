@@ -140,6 +140,13 @@ public sealed partial class RollupRunner(
         return new Resume(this);
     }
 
+    /// <summary>
+    /// Takes into the server's record what a snapshot restored here carried of how far retention may have deleted its
+    /// events (<see cref="RestoredRetention.AdoptAsync"/>): each pass does first.
+    /// </summary>
+    public Task<bool> AdoptRestoredRetentionAsync(CancellationToken cancellationToken = default) =>
+        RestoredRetention.AdoptAsync(scopes, store, cancellationToken);
+
     /// <summary>One pass as of <paramref name="now"/> (the clock when null).</summary>
     public async Task<RollupPass> RunAsync(DateTimeOffset? now = null, CancellationToken cancellationToken = default)
     {
@@ -180,6 +187,10 @@ public sealed partial class RollupRunner(
         // The pass's time, moved on as it runs (a pass catching up can take a while).
         var passStart = time.GetTimestamp();
         DateTimeOffset Clock() => now + time.GetElapsedTime(passStart);
+
+        // First: how far the retention of the server a snapshot restored here came from may have deleted its events, so no
+        // late event is built into the buckets restored with them before it.
+        await AdoptRestoredRetentionAsync(cancellationToken);
         List<RollupEntry> definitions;
         using (var scope = scopes.CreateScope())
         {

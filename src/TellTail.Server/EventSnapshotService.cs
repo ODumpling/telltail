@@ -359,7 +359,15 @@ public sealed partial class EventSnapshotService(
             var manifest = await EventSnapshots.CreateAsync(
                 store,
                 target,
-                new SnapshotCreateOptions { Now = started, Id = id, ServerVersion = Version, Scheduled = scheduled, VerifyPercent = settings.VerifyPercent },
+                new SnapshotCreateOptions
+                {
+                    Now = started,
+                    Id = id,
+                    ServerVersion = Version,
+                    Scheduled = scheduled,
+                    VerifyPercent = settings.VerifyPercent,
+                    Retention = token => RestoredRetention.ForSnapshotAsync(scopes, store, time, token),
+                },
                 cancellationToken);
             string? warning = null;
             var pruned = new SnapshotPruneResult(0, 0, 0);

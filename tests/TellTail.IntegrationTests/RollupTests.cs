@@ -1848,6 +1848,11 @@ public sealed class RollupTests : IAsyncDisposable
 
         public Task AdoptRollupAsync(Guid key, CancellationToken cancellationToken = default) => inner.AdoptRollupAsync(key, cancellationToken);
 
+        public Task<IReadOnlyList<RetentionReach>> ListRestoredRetentionAsync(CancellationToken cancellationToken = default) =>
+            inner.ListRestoredRetentionAsync(cancellationToken);
+
+        public Task ClearRestoredRetentionAsync(CancellationToken cancellationToken = default) => inner.ClearRestoredRetentionAsync(cancellationToken);
+
         public Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default) => inner.ExpireRollupAsync(key, before, cancellationToken);
 
         public async Task<AggregateResult> AggregateRollupAsync(RollupAggregation aggregation, CancellationToken cancellationToken = default)
