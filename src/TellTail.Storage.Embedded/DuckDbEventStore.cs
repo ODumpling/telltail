@@ -307,7 +307,10 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     /// Each batch only returns rows up to the page's last timestamp so far. A segment whose bloom sidecar rules out the
     /// filter's message terms is dropped from its batch unread (sidecars load only as batches reach them).
     /// </remarks>
-    public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => SearchOnceAsync(search, cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<LogEvent>> SearchOnceAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
         // Entered before the catalog is read: segment files this query lists aren't deleted until it ends.
         using var lease = EnterQuery();

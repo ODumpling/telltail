@@ -158,7 +158,10 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 
     /// <inheritdoc />
     /// <remarks>Hot samples plus the profile segments overlapping the range, in one snapshot.</remarks>
-    public async Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListProfileTypesOnceAsync(query, cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesOnceAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -196,7 +199,10 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     /// Hot samples plus the profile segments overlapping the range from <see cref="ProfileFilter.ReadFrom"/> (profiles
     /// still running at its start), in one snapshot: the stacks, their names and the total can't disagree.
     /// </remarks>
-    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
+    public Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ReadStacksOnceAsync(filter, maxStacks, maxSize, cancellationToken), cancellationToken);
+
+    private async Task<ProfileStacks> ReadStacksOnceAsync(ProfileFilter filter, int maxStacks, long maxSize, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -308,7 +314,10 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         return byId;
     }
 
-    public async Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ReadSeriesOnceAsync(filter, step, cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<ProfilePoint>> ReadSeriesOnceAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -333,7 +342,10 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     }
 
     /// <summary>All cataloged profile segments, newest data first.</summary>
-    public async Task<IReadOnlyList<SegmentInfo>> ListProfileSegmentsAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SegmentInfo>> ListProfileSegmentsAsync(CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListProfileSegmentsOnceAsync(cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<SegmentInfo>> ListProfileSegmentsOnceAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         return await ReadSegmentsAsync(connection, ProfileSignal, id: null, cancellationToken);

@@ -10,7 +10,10 @@ public sealed partial class DuckDbEventStore
     /// Breaks down the hot table plus the cataloged segments overlapping the time range, in one snapshot (a seal
     /// committing meanwhile can't hide or double rows).
     /// </summary>
-    public async Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default)
+    public Task<EventUsage> UsageAsync(EventUsageQuery query, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => UsageOnceAsync(query, cancellationToken), cancellationToken);
+
+    private async Task<EventUsage> UsageOnceAsync(EventUsageQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
         using var lease = EnterQuery();

@@ -25,7 +25,10 @@ public sealed partial class DuckDbEventStore
     /// span, rather than a second sort. (Splitting those calls off with a UNION ALL would materialize every call row, all
     /// its columns, for the two branches to read: wider than the (duration, failed) pairs gathered here.)
     /// </remarks>
-    public async Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default)
+    public Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => GetServiceMapOnceAsync(query, cancellationToken), cancellationToken);
+
+    private async Task<ServiceMap> GetServiceMapOnceAsync(ServiceMapQuery query, CancellationToken cancellationToken = default)
     {
         using var lease = EnterQuery();
         await using var connection = await OpenConnectionAsync(cancellationToken);

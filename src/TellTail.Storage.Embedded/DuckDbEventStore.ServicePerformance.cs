@@ -172,7 +172,12 @@ public sealed partial class DuckDbEventStore : IServicePerformanceQuery
     /// starting in [<paramref name="from"/>, <see cref="ServicePerformanceQuery.To"/>), each once (its first copy): hot
     /// spans plus the span segments that overlap that window. <c>$perf_from</c> is bound to the range's start.
     /// </summary>
-    private async Task<T> ReadRequestsAsync<T>(
+    private Task<T> ReadRequestsAsync<T>(
+        ServicePerformanceQuery query, DateTimeOffset from, Func<string, string> select,
+        Action<DuckDBCommand, ServicePerformanceQuery> bind, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken) =>
+        RetryScanRaceAsync(() => ReadRequestsOnceAsync(query, from, select, bind, read, cancellationToken), cancellationToken);
+
+    private async Task<T> ReadRequestsOnceAsync<T>(
         ServicePerformanceQuery query, DateTimeOffset from, Func<string, string> select,
         Action<DuckDBCommand, ServicePerformanceQuery> bind, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken)
     {

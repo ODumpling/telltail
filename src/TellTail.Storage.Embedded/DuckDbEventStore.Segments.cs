@@ -213,14 +213,20 @@ public sealed partial class DuckDbEventStore
         GetOldestHotIngestedAtAsync(SpanSignal, cancellationToken);
 
     /// <summary>All cataloged event segments, newest data first.</summary>
-    public async Task<IReadOnlyList<SegmentInfo>> ListSegmentsAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SegmentInfo>> ListSegmentsAsync(CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListSegmentsOnceAsync(cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<SegmentInfo>> ListSegmentsOnceAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         return await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken);
     }
 
     /// <summary>All cataloged span segments, newest data first.</summary>
-    public async Task<IReadOnlyList<SegmentInfo>> ListSpanSegmentsAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SegmentInfo>> ListSpanSegmentsAsync(CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => ListSpanSegmentsOnceAsync(cancellationToken), cancellationToken);
+
+    private async Task<IReadOnlyList<SegmentInfo>> ListSpanSegmentsOnceAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         return await ReadSegmentsAsync(connection, SpanSignal, id: null, cancellationToken);
@@ -231,7 +237,8 @@ public sealed partial class DuckDbEventStore
         await _sealLock.WaitAsync(cancellationToken);
         try
         {
-            return await SealCoreAsync(signal, cancellationToken);
+            // A seal that fails before it commits leaves hot as it was and deletes the files it wrote: it can run again.
+            return await RetryScanRaceAsync(() => SealCoreAsync(signal, cancellationToken), cancellationToken);
         }
         finally
         {
@@ -252,7 +259,10 @@ public sealed partial class DuckDbEventStore
     /// Disk usage: exact hot row counts and the segment catalogs (events, spans, metric data points and profile samples) from one snapshot (a concurrent seal
     /// can't count rows twice or not at all), plus the current size of the hot database files and of the segments' sidecar files.
     /// </summary>
-    public async Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default)
+    public Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default) =>
+        RetryScanRaceAsync(() => GetUsageOnceAsync(cancellationToken), cancellationToken);
+
+    private async Task<StorageUsage> GetUsageOnceAsync(CancellationToken cancellationToken = default)
     {
         // Entered before the catalog is read: no file of a segment in this snapshot is deleted until it exits, so a frames
         // file found missing below was missing, not deleted with a segment retired since (SegmentFileReaper).
