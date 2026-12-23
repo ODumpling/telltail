@@ -17,7 +17,7 @@ internal static class Growth
 {
     private const int Tries = 3;
     private const int Rounds = 12;
-    private const double SampleMilliseconds = 1;
+    private const double SampleMilliseconds = 4;
 
     /// <summary>
     /// Fails unless <paramref name="input"/> at <paramref name="large"/> takes at most twice <c>large / small</c> times as
@@ -52,35 +52,51 @@ internal static class Growth
     }
 
     /// <summary>
-    /// How many times as long <paramref name="large"/> takes as <paramref name="small"/>: the best of several rounds of
-    /// each, warm and alternating, so a slow spell slows both and the best round of each is one it missed.
+    /// How many times as long a run on <paramref name="large"/> takes as one on <paramref name="small"/>: the best of
+    /// several samples of each, warm and alternating, so a slow spell slows both and the best sample of each is one it
+    /// missed.
     /// </summary>
+    /// <remarks>
+    /// A sample of either size runs about as long (<see cref="SampleMilliseconds"/>, more runs of the small input), so
+    /// both are as likely to miss what the machine does meanwhile. With the same number of runs, the large input's
+    /// samples ran 4 or 16 times as long as the small's: among frequent collections (other threads allocating), the
+    /// small input's best sample missed them and the large input's could not, so linear work measured 10.5x for 4 times
+    /// the input on every try (#367).
+    /// </remarks>
     public static double Ratio(Action<string> work, string small, string large)
     {
-        // Warm (the JIT, caches), and enough runs per sample that one takes about SampleMilliseconds
-        // on the small input: by the quickest of a few timings, so one stall can't leave a single run per sample.
+        // Warm (the JIT, caches).
         for (var i = 0; i < 3; i++)
         {
             work(small);
             work(large);
         }
 
-        var single = double.MaxValue;
-        for (var i = 0; i < 5; i++)
-        {
-            single = Math.Min(single, Time(work, small, 1));
-        }
-
-        var runs = (int)Math.Clamp(Math.Ceiling(SampleMilliseconds / Math.Max(single, 1e-6)), 1, 10_000);
-
+        var smallRuns = Runs(work, small);
+        var largeRuns = Runs(work, large);
         double bestSmall = double.MaxValue, bestLarge = double.MaxValue;
         for (var round = 0; round < Rounds; round++)
         {
-            bestSmall = Math.Min(bestSmall, Time(work, small, runs));
-            bestLarge = Math.Min(bestLarge, Time(work, large, runs));
+            bestSmall = Math.Min(bestSmall, Time(work, small, smallRuns) / smallRuns);
+            bestLarge = Math.Min(bestLarge, Time(work, large, largeRuns) / largeRuns);
         }
 
-        return bestLarge / Math.Max(bestSmall, 1e-6);
+        return bestLarge / Math.Max(bestSmall, 1e-9);
+    }
+
+    /// <summary>
+    /// How many runs of <paramref name="work"/> on <paramref name="input"/> take about <see cref="SampleMilliseconds"/>:
+    /// by the quickest of a few timings, so one stall can't leave a single run per sample.
+    /// </summary>
+    private static int Runs(Action<string> work, string input)
+    {
+        var single = double.MaxValue;
+        for (var i = 0; i < 5; i++)
+        {
+            single = Math.Min(single, Time(work, input, 1));
+        }
+
+        return (int)Math.Clamp(Math.Ceiling(SampleMilliseconds / Math.Max(single, 1e-6)), 1, 100_000);
     }
 
     /// <summary>Milliseconds for <paramref name="runs"/> runs of <paramref name="work"/>.</summary>
