@@ -133,10 +133,13 @@ public sealed class VerificationFailedException(IReadOnlyList<DayCount> days)
     /// What to do: run again when rows are still missing (rare: the check copies them, unless it stopped part way); rows
     /// stored twice or differently stay so, whatever runs again. The command line, the API and the UI all show this text.
     /// </summary>
-    public string Recovery => Days.Any(d => d.Duplicates > 0 || d.Changed > 0)
+    public string Recovery => !Retryable
         ? "Rows stored twice or differently in ClickHouse aren't fixed by a retry: keep using the embedded store, or start the migration over "
           + "(drop the ClickHouse database, or name an empty one, and delete migration/clickhouse.json in the data folder)."
         : "Cut over again: the check copies rows ClickHouse lacks.";
+
+    /// <summary>Only rows missing: a cutover run again copies them (<see cref="Recovery"/>).</summary>
+    public bool Retryable => !Days.Any(d => d.Duplicates > 0 || d.Changed > 0);
 
     private static string SummaryOf(IReadOnlyList<DayCount> days) =>
         $"Verification failed on {days.Count(d => d.Failed)} day(s); nothing was switched.{Copied(days)}";

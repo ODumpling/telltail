@@ -283,8 +283,9 @@ public sealed record EventMigrationState
     /// <summary>
     /// What the server's cutovers do with profile frame names lost since the copy (#347): <see cref="UnknownFrameNames.Placeholder"/>
     /// once the admin resumed with placeholders after a cutover stopped at them, kept across restarts and cutovers refused
-    /// for other reasons until one switches (it's reset then), a copy fails (a copy's error offers a choice of its own), or
-    /// the migration is started over (a new state). The command line's cutover is told per run instead.
+    /// for other reasons until one switches (it's reset then), a copy stops at lost frame names (that error offers a
+    /// choice of its own, for the copy), or the migration is started over (a new state). The command line's cutover is
+    /// told per run instead.
     /// </summary>
     public UnknownFrameNames CutOverUnknownFrames { get; init; }
 

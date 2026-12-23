@@ -201,8 +201,8 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | `POST` | `/api/admin/storage/migration/test` | Admin | Test a ClickHouse connection |
 | `POST` | `/api/admin/storage/migration` | Admin | Start copying |
 | `POST` | `/api/admin/storage/migration/pause` | Admin | Pause |
-| `POST` | `/api/admin/storage/migration/resume` | Admin | Resume; `?unknownFrames=placeholder` copies frame names lost with a frames file as `<unknown frame …>` (this run only, default `fail`; after `cutOverStopped`, the cutovers that follow too, until one switches or a copy fails) |
-| `POST` | `/api/admin/storage/migration/cutover` | Admin | Copy the rest, verify and switch. `409` when refused, nothing switched: not ready, verification failed, or something to wait out and retry (a ClickHouse mutation still running, the tables changed during the check); the title says what to do. `500` for other failures |
+| `POST` | `/api/admin/storage/migration/resume` | Admin | Resume; `?unknownFrames=placeholder` copies frame names lost with a frames file as `<unknown frame …>` (this run only, default `fail`; after `cutOverStopped`, the cutovers that follow too, until one switches or a copy stops at lost frame names) |
+| `POST` | `/api/admin/storage/migration/cutover` | Admin | Copy the rest, verify and switch. `409` when refused, nothing switched: not ready, verification failed, or something to wait out and retry (a ClickHouse mutation still running, the tables changed during the check); the title says what to do. A problem with `retryable: true` (a `409`, or `503` for a shutdown) needs nothing fixed: cut over again once it has passed. `400` when ClickHouse can't be reached, `500` for other failures |
 
 ## Signals
 

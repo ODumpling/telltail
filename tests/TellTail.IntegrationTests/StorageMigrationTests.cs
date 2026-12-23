@@ -539,6 +539,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             var problem = await refused.Content.ReadAsStringAsync(Ct);
             Assert.Contains("The cutover stopped; nothing was switched. ClickHouse is still running a mutation of the profile_samples table", problem);
             Assert.Contains("then cut over again", problem);
+            Assert.Contains("\"retryable\":true", problem);
             var status = (await StatusAsync(admin)).Status;
             Assert.Equal((MigrationPhases.Ready, true, null), (status.Phase, status.CutOverPlaceholders, status.Error));
             Assert.Contains("still running a mutation", await admin.GetStringAsync("/api/audit?action=storage", Ct));
@@ -562,7 +563,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         }
     }
 
-    // #347: a copy's error drops the cutovers' placeholder choice (it offers a choice of its own, for that copy only).
+    // #347: a copy stopped at lost frame names drops the cutovers' placeholder choice (it offers a choice of its own, for that copy only).
     [Fact]
     public async Task A_copy_error_drops_the_cutover_s_placeholder_choice()
     {

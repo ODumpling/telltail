@@ -178,7 +178,7 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     expect(await screen.findByText('Cutover stopped')).toBeInTheDocument()
     expect(screen.queryByText('Copying failed')).not.toBeInTheDocument()
     expect(screen.getByText(error)).toBeInTheDocument()
-    expect(screen.getByText(/and the cutovers that follow, until one switches/)).toBeInTheDocument()
+    expect(screen.getByText(/and the cutovers that follow \(until one switches, or a copy stops at lost names\)/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Resume with placeholders' }))
     expect(posted(calls, '/api/admin/storage/migration/resume?unknownFrames=placeholder')).toHaveLength(1)
   })
@@ -195,15 +195,16 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     expect(screen.queryByText(/the cutover copies frames whose names are lost/)).not.toBeInTheDocument()
   })
 
-  it('shows a refused cutover (409) as something to wait out and retry, and other failures as errors', async () => {
+  it('shows a retryable refusal as something to wait out, and other refusals and failures as errors', async () => {
     const refusal =
       'The cutover stopped; nothing was switched. ClickHouse is still running a mutation of the events table (mutation_7.txt); … then cut over again.'
-    let attempt = 0
+    const responses = [
+      () => Response.json({ title: refusal, retryable: true }, { status: 409 }),
+      () => Response.json({ title: 'Verification failed on 1 day(s); nothing was switched. Rows stored twice …' }, { status: 409 }),
+      () => Response.json({ title: 'The cutover failed and nothing was switched: ClickHouse didn’t answer in time.' }, { status: 500 }),
+    ]
     const calls = stub([migration({ phase: 'ready', target })], {
-      '/api/admin/storage/migration/cutover': () =>
-        attempt++ === 0
-          ? Response.json({ title: refusal }, { status: 409 })
-          : Response.json({ title: 'The cutover failed and nothing was switched: ClickHouse didn’t answer in time.' }, { status: 500 }),
+      '/api/admin/storage/migration/cutover': () => responses.shift()!(),
     })
     const user = userEvent.setup()
 
@@ -216,12 +217,16 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     expect(refused).toHaveAttribute('role', 'alert')
     expect(refused).toHaveClass('text-amber-700')
 
-    // Nothing switched: the admin confirms and cuts over again.
+    // Nothing switched: the admin confirms and cuts over again. A refusal that no retry fixes is an error.
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(cutOver)
+    expect(await screen.findByText(/Rows stored twice/)).toHaveClass('text-destructive')
+
     await user.click(screen.getByLabelText(/I understand ingest pauses/))
     await user.click(cutOver)
     const failed = await screen.findByText(/The cutover failed and nothing was switched/)
     expect(failed).toHaveClass('text-destructive')
-    expect(posted(calls, '/api/admin/storage/migration/cutover')).toHaveLength(2)
+    expect(posted(calls, '/api/admin/storage/migration/cutover')).toHaveLength(3)
   })
 
   it('shows live progress with rate and time left, and pauses (after the segment in progress) and resumes', async () => {

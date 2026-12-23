@@ -350,7 +350,7 @@ function Progress({ status }: { status: MigrationStatus }) {
         <p className="max-w-prose text-sm text-muted-foreground">
           Resume with placeholders copies frames whose names are lost as &lt;unknown frame …&gt;, as profile reads show
           them now, for every lost frames file this run reaches
-          {status.cutOverStopped ? ' and the cutovers that follow, until one switches' : ''}, not only the one named
+          {status.cutOverStopped ? ' and the cutovers that follow (until one switches, or a copy stops at lost names)' : ''}, not only the one named
           above; nothing else of those segments is lost. Restoring the frames files from a backup of the data folder, then
           resuming, keeps the names.
         </p>
@@ -397,12 +397,12 @@ function CutOver({ status }: { status: MigrationStatus }) {
       {status.cutOverPlaceholders && (
         <p className="max-w-prose text-sm text-muted-foreground">
           As chosen when a cutover stopped at lost profile frame names, the cutover copies frames whose names are lost
-          since the copy as &lt;unknown frame …&gt;.
+          since the copy as &lt;unknown frame …&gt;, until a cutover switches or a copy stops at lost names.
         </p>
       )}
       {cutOver.error && (
-        // A 409 is a refusal, nothing switched: its text says what to wait out or fix before cutting over again.
-        <Notice tone={cutOver.error instanceof ApiError && cutOver.error.status === 409 ? 'warning' : 'error'}>
+        // Retryable: nothing switched and nothing to fix; its text says what to wait out or end before cutting over again.
+        <Notice tone={cutOver.error instanceof ApiError && cutOver.error.retryable ? 'warning' : 'error'}>
           {errorsFrom(cutOver.error, 'The cutover failed. Try again.').form}
         </Notice>
       )}
