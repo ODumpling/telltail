@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -28,14 +30,19 @@ public enum EventMigrationPhase
 /// version are made again (<see cref="CurrentPrintVersion"/>).
 /// </param>
 /// <param name="PlaceholderFrames">
+/// The ids of <paramref name="Placeholders"/> in the checkpoint itself, as versions before #348 wrote them: possibly many
+/// thousands, rewritten with every checkpoint, so <see cref="ClickHouseMigration.OpenAsync"/> moves them into a list of
+/// their own (<see cref="EventMigrationState.MovePlaceholderFramesOut"/>). Not written otherwise.
+/// </param>
+/// <param name="Placeholders">
 /// A profile segment's frame ids named nowhere that the copy stored as <c>&lt;unknown frame …&gt;</c>
-/// (<see cref="UnknownFrameNames.Placeholder"/>): staged again (the cutover's check, fingerprints), the file gets those
-/// so too, whatever that run was told; any other id named nowhere then (a name the copy found, lost since) fails unless
-/// that run says placeholders.
+/// (<see cref="UnknownFrameNames.Placeholder"/>), in a file of their own (<see cref="PlaceholderFrameList"/>): staged
+/// again (the cutover's check, fingerprints), the file gets those so too, whatever that run was told; any other id named
+/// nowhere then (a name the copy found, lost since) fails unless that run says placeholders.
 /// </param>
 public sealed record SegmentCheckpoint(
     string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null, int PrintVersion = 0,
-    IReadOnlyList<ulong>? PlaceholderFrames = null)
+    IReadOnlyList<ulong>? PlaceholderFrames = null, PlaceholderFrameList? Placeholders = null)
 {
     /// <summary>
     /// The fingerprints' rules: 3 since rows are told by every column and attributes rewritten by #331's rules (#334; a
@@ -47,6 +54,98 @@ public sealed record SegmentCheckpoint(
     [JsonIgnore]
     public bool Fingerprinted =>
         PrintVersion == CurrentPrintVersion && Days is not null && Days.All(d => d.Hash1 is not null && d.Hash2 is not null);
+
+    /// <summary>
+    /// The frame ids the copy stored as placeholders, in order (<c>null</c>: none), from the checkpoint itself or the list
+    /// <see cref="Placeholders"/> names in <paramref name="dataPath"/>.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The list is missing or damaged (its content isn't the one the checkpoint names).</exception>
+    public IReadOnlyList<ulong>? ReadPlaceholderFrames(string dataPath) =>
+        PlaceholderFrames is { Count: > 0 } inline ? inline : Placeholders?.Read(dataPath);
+}
+
+/// <summary>
+/// The profile frame ids a segment's copy stored as placeholders (<see cref="SegmentCheckpoint.Placeholders"/>), kept in a
+/// file of their own so the state file stays small however many there are: the state is rewritten after every segment,
+/// and read whenever the server polls the migration. The file, <c>migration/placeholders/&lt;Sha256&gt;.bin</c> in the
+/// data folder, holds the ids in order, 8 bytes each (little-endian), and is named by its content's SHA-256: written once,
+/// before the checkpoint naming it, never changed (other ids are another file), and checked whenever read.
+/// </summary>
+/// <param name="Count">How many ids.</param>
+/// <param name="Sha256">The SHA-256 of the file's content, lower-case hex: its name.</param>
+public sealed record PlaceholderFrameList(int Count, string Sha256)
+{
+    /// <summary>The lists' folder, relative to the data folder.</summary>
+    public const string Folder = "migration/placeholders";
+
+    /// <summary>The list's file in <paramref name="dataPath"/>.</summary>
+    public string PathIn(string dataPath) => Path.Combine(dataPath, Folder, Sha256 + ".bin");
+
+    /// <summary>
+    /// Writes the list of <paramref name="ids"/> to <paramref name="dataPath"/>, unless it is there already, flushed to
+    /// disk, so a checkpoint written next never names a file that isn't whole. <c>null</c> for none.
+    /// </summary>
+    public static PlaceholderFrameList? Write(string dataPath, IEnumerable<ulong> ids)
+    {
+        var sorted = ids.Distinct().Order().ToArray();
+        if (sorted.Length == 0)
+        {
+            return null;
+        }
+
+        var bytes = new byte[sorted.Length * sizeof(ulong)];
+        for (var i = 0; i < sorted.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(i * sizeof(ulong)), sorted[i]);
+        }
+
+        var list = new PlaceholderFrameList(sorted.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+        var path = list.PathIn(dataPath);
+        if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
+        {
+            return list;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + ".tmp";
+        using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write))
+        {
+            file.Write(bytes);
+            file.Flush(flushToDisk: true);
+        }
+
+        File.Move(temp, path, overwrite: true);
+        return list;
+    }
+
+    /// <summary>The ids, in order.</summary>
+    /// <exception cref="InvalidDataException">The file is missing or can't be read, or its content isn't this list's.</exception>
+    public IReadOnlyList<ulong> Read(string dataPath)
+    {
+        var path = PathIn(dataPath);
+        byte[] bytes;
+        try
+        {
+            bytes = File.ReadAllBytes(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidDataException($"The list of frame ids copied as placeholders, {path}, can't be read ({e.Message}).", e);
+        }
+
+        if (bytes.Length != (long)Count * sizeof(ulong) || Convert.ToHexStringLower(SHA256.HashData(bytes)) != Sha256)
+        {
+            throw new InvalidDataException($"The list of frame ids copied as placeholders, {path}, is damaged (its content isn't the one its checkpoint names).");
+        }
+
+        var ids = new ulong[Count];
+        for (var i = 0; i < ids.Length; i++)
+        {
+            ids[i] = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(i * sizeof(ulong)));
+        }
+
+        return ids;
+    }
 }
 
 /// <summary>
@@ -138,6 +237,23 @@ public sealed record EventMigrationState
     public IReadOnlyDictionary<Guid, RollupCheckpoint> Rollups { get; init; } = new Dictionary<Guid, RollupCheckpoint>();
 
     public static string PathIn(string dataPath) => Path.Combine(dataPath, FileName);
+
+    /// <summary>
+    /// The state with the frame ids its checkpoints hold themselves (<see cref="SegmentCheckpoint.PlaceholderFrames"/>, as
+    /// versions before #348 wrote them) moved into lists of their own in <paramref name="dataPath"/>
+    /// (<see cref="PlaceholderFrameList"/>), written there before the state that names them is.
+    /// </summary>
+    public EventMigrationState MovePlaceholderFramesOut(string dataPath) =>
+        Copied.Values.Any(c => c.PlaceholderFrames is not null)
+            ? this with
+            {
+                Copied = Copied.ToDictionary(
+                    c => c.Key,
+                    c => c.Value.PlaceholderFrames is { } ids
+                        ? c.Value with { PlaceholderFrames = null, Placeholders = c.Value.Placeholders ?? PlaceholderFrameList.Write(dataPath, ids) }
+                        : c.Value),
+            }
+            : this;
 
     /// <summary>
     /// The state in <paramref name="dataPath"/>, or <c>null</c> when no migration was started there. Opened sharing

@@ -2024,7 +2024,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
             ["main;f;f;leaf 1", " 2", "main;é\U0001F600;é\U0001F600 4", " 8", $"main;<unknown frame {ProfileSample.FrameId("retired"):x16}> 16", "main;é\U0001F600 32"],
             rows);
 
-        Assert.Equal([ProfileSample.FrameId("retired")], copied[retired.Path].PlaceholderFrames);
+        Assert.Equal([ProfileSample.FrameId("retired")], copied[retired.Path].ReadPlaceholderFrames(_dataPath));
 
         // The segment whose files went without retention uncataloging it can't be copied: the cutover says so, naming it.
         (code, output) = await RunAsync("migrate", "events", "--to", "clickhouse", "--cutover");
@@ -2054,7 +2054,7 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
             migration.UnknownFrames = UnknownFrameNames.Placeholder;
             Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
             // main and lost: named nowhere else
-            Assert.Equal(new[] { ProfileSample.FrameId("main"), ProfileSample.FrameId("lost") }.Order(), Assert.Single(migration.State.Copied.Values).PlaceholderFrames);
+            Assert.Equal(new[] { ProfileSample.FrameId("main"), ProfileSample.FrameId("lost") }.Order(), Assert.Single(migration.State.Copied.Values).ReadPlaceholderFrames(_dataPath));
         }
 
         var placeholder = $"<unknown frame {ProfileSample.FrameId("lost"):x16}>";
@@ -2064,6 +2064,88 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         var day = Assert.Single(await reopened.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "profile_samples");
         Assert.Equal((2L, 2L, 1L, false), (day.Embedded, day.ClickHouse, day.Inserted, day.Failed));
         Assert.Equal(1L, await Count(ch, $"SELECT count() FROM profile_samples WHERE value = 1 AND has(stack, '{placeholder}')"));
+    }
+
+    // #348: the build before kept a checkpoint's placeholder frame ids in the state itself. A migration resumed by this one
+    // moves them into a list of their own and stages the segment again with them, as before, though the cutover's run
+    // isn't told placeholders.
+    [Fact]
+    public async Task A_checkpoint_with_its_placeholders_in_the_state_is_checked_with_them()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        SegmentInfo lost;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Profile(1, ["main", "lost"]), Profile(2, ["main"])], Ct);
+            lost = (await store.SealProfilesAsync(Ct))!;
+        }
+
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+        IReadOnlyList<ulong> ids;
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            migration.UnknownFrames = UnknownFrameNames.Placeholder;
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+            ids = Assert.Single(migration.State.Copied.Values).ReadPlaceholderFrames(_dataPath)!;
+        }
+
+        // As the build before wrote it.
+        var state = EventMigrationState.Read(_dataPath)!;
+        (state with { Copied = state.Copied.ToDictionary(c => c.Key, c => c.Value with { PlaceholderFrames = ids, Placeholders = null }) }).Write(_dataPath);
+        Directory.Delete(Path.Combine(_dataPath, PlaceholderFrameList.Folder), recursive: true);
+        Assert.Contains("\"placeholderFrames\": [", await File.ReadAllTextAsync(EventMigrationState.PathIn(_dataPath), Ct), StringComparison.Ordinal);
+
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 1 SETTINGS mutations_sync = 1", null, null, Ct);
+        using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        var checkpoint = reopened.State.Copied[lost.Path];
+        Assert.Null(checkpoint.PlaceholderFrames);
+        Assert.True(File.Exists(checkpoint.Placeholders!.PathIn(_dataPath)));
+        Assert.Equal(ids, EventMigrationState.Read(_dataPath)!.Copied[lost.Path].ReadPlaceholderFrames(_dataPath));
+
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        var day = Assert.Single(await reopened.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "profile_samples");
+        Assert.Equal((2L, 2L, 1L, false), (day.Embedded, day.ClickHouse, day.Inserted, day.Failed));
+        Assert.Equal(1L, await Count(ch, $"SELECT count() FROM profile_samples WHERE value = 1 AND has(stack, '<unknown frame {ProfileSample.FrameId("lost"):x16}>')"));
+    }
+
+    // #348: a checkpoint's list of placeholder frame ids lost (deleted by hand): which ids its copy stored so is unknown,
+    // so staging the segment again takes none for one: the cutover not told placeholders stops with the frames error,
+    // saying so; told placeholders, it copies the row back with them.
+    [Fact]
+    public async Task A_lost_list_of_placeholders_takes_no_frame_for_one_unasked()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        SegmentInfo lost;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync([Profile(1, ["main", "lost"]), Profile(2, ["main"])], Ct);
+            lost = (await store.SealProfilesAsync(Ct))!;
+        }
+
+        File.Delete(Path.Combine(_dataPath, lost.Frames!));
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            migration.UnknownFrames = UnknownFrameNames.Placeholder;
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+        }
+
+        var list = EventMigrationState.Read(_dataPath)!.Copied[lost.Path].Placeholders!;
+        File.Delete(list.PathIn(_dataPath));
+        await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 1 SETTINGS mutations_sync = 1", null, null, Ct);
+        using var reopened = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        using var embedded = DuckDbEventStore.Open(_dataPath);
+        var error = await Assert.ThrowsAsync<LostFrameNamesException>(() => reopened.CutOverAsync(embedded, cancellationToken: Ct));
+        Assert.Contains($"The list of frame ids copied as placeholders, {list.PathIn(_dataPath)}, can't be read", error.Message);
+        Assert.Contains("So none of the segment's frame ids could be taken for its copy's placeholders.", error.Message);
+        Assert.Contains("--unknown-frames placeholder", error.Message);
+
+        reopened.UnknownFrames = UnknownFrameNames.Placeholder;
+        var day = Assert.Single(await reopened.CutOverAsync(embedded, cancellationToken: Ct), d => d.Signal == "profile_samples");
+        Assert.Equal((2L, 2L, 1L, false), (day.Embedded, day.ClickHouse, day.Inserted, day.Failed));
     }
 
     // Council r4 (Sol): a profile segment is copied with one lost frame named nowhere (a placeholder) and another named in
@@ -2090,8 +2172,8 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         {
             migration.UnknownFrames = UnknownFrameNames.Placeholder;
             Assert.Equal(2, await migration.BackfillAsync(cancellationToken: Ct));
-            Assert.Equal([ProfileSample.FrameId("lost")], migration.State.Copied[lost.Path].PlaceholderFrames);
-            Assert.Null(migration.State.Copied[older.Path].PlaceholderFrames);
+            Assert.Equal([ProfileSample.FrameId("lost")], migration.State.Copied[lost.Path].ReadPlaceholderFrames(_dataPath));
+            Assert.Null(migration.State.Copied[older.Path].ReadPlaceholderFrames(_dataPath));
         }
 
         // The older segment's day isn't checked again (its fingerprints match), so only its frames file matters here.
@@ -2136,12 +2218,12 @@ public abstract class EventMigrationTests<TBackend>(TBackend clickHouse) : IClas
         }
 
         var old = EventMigrationState.Read(_dataPath)!;
-        (old with { Copied = old.Copied.ToDictionary(c => c.Key, c => c.Value with { Days = null, PrintVersion = 0, PlaceholderFrames = null }) }).Write(_dataPath);
+        (old with { Copied = old.Copied.ToDictionary(c => c.Key, c => c.Value with { Days = null, PrintVersion = 0, Placeholders = null }) }).Write(_dataPath);
         using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
         {
             migration.UnknownFrames = UnknownFrameNames.Placeholder;
             Assert.Equal(1, await migration.FingerprintAsync(Ct));
-            Assert.Equal(new[] { ProfileSample.FrameId("main"), ProfileSample.FrameId("lost") }.Order(), Assert.Single(migration.State.Copied.Values).PlaceholderFrames);
+            Assert.Equal(new[] { ProfileSample.FrameId("main"), ProfileSample.FrameId("lost") }.Order(), Assert.Single(migration.State.Copied.Values).ReadPlaceholderFrames(_dataPath));
         }
 
         await ch.ExecuteNonQueryAsync("ALTER TABLE profile_samples DELETE WHERE value = 1 SETTINGS mutations_sync = 1", null, null, Ct);
