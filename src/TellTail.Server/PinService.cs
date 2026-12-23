@@ -56,29 +56,23 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time, RequestA
 
     // The pins (summaries) whose copies the scope's filter matches. Verdicts remembered for the scope (PinVerdicts) answer
     // for the pins they know; only the others' copies are read and tested. all: the pins are every pin there is, so their
-    // verdicts replace what is remembered (dropping deleted pins'); else theirs are added to it.
+    // verdicts are remembered (in place of what was, dropping deleted pins'); one pin's alone aren't.
     private async Task<List<PinnedEvent>> VisibleAsync(List<PinnedEvent> pins, AccessScope scope, bool all, CancellationToken cancellationToken)
     {
         var mapping = await CaseMappingAsync(scope, cancellationToken);
         var known = verdicts.Get(scope, mapping);
-        var unknown = pins.Where(p => !known.ContainsKey(Key(p))).Select(p => p.EventId).ToList();
-        if (unknown.Count == 0 && (!all || known.Count == pins.Count))
+        var unknown = pins.Where(p => !known.Verdicts.ContainsKey(Key(p))).Select(p => p.EventId).ToList();
+        if (unknown.Count == 0 && (!all || known.Verdicts.Count == pins.Count))
         {
-            return pins.Where(p => known[Key(p)]).ToList();
+            return pins.Where(p => known.Verdicts[Key(p)]).ToList();
         }
 
-        var found = new Dictionary<PinVerdicts.PinKey, bool>(all ? pins.Count : known.Count + unknown.Count);
-        foreach (var (key, allowed) in known)
+        var found = new Dictionary<PinVerdicts.PinKey, bool>(pins.Count);
+        foreach (var pin in pins)
         {
-            found[key] = allowed;
-        }
-
-        if (all)
-        {
-            var current = pins.Select(Key).ToHashSet();
-            foreach (var key in known.Keys.Where(k => !current.Contains(k)))
+            if (known.Verdicts.TryGetValue(Key(pin), out var allowed))
             {
-                found.Remove(key);
+                found[Key(pin)] = allowed;
             }
         }
 
@@ -97,7 +91,11 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time, RequestA
             verdicts.Tested(copies.Count);
         }
 
-        verdicts.Set(scope, mapping, found);
+        if (all)
+        {
+            verdicts.Set(scope, mapping, known, found);
+        }
+
         return pins.Where(p => found.GetValueOrDefault(Key(p))).ToList();
     }
 

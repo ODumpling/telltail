@@ -125,18 +125,41 @@ public sealed partial class AccessControlTests
             .ToList();
         for (var i = 0; i < PinVerdicts.MaxScopes; i++)
         {
-            verdicts.Set(scopes[i], null, new Dictionary<PinVerdicts.PinKey, bool> { [pin] = true });
+            verdicts.Set(scopes[i], null, default, new Dictionary<PinVerdicts.PinKey, bool> { [pin] = true });
         }
 
-        Assert.NotEmpty(verdicts.Get(scopes[0], null));
-        verdicts.Set(scopes[^1], null, new Dictionary<PinVerdicts.PinKey, bool> { [pin] = false });
-        Assert.NotEmpty(verdicts.Get(scopes[0], null));
-        Assert.Empty(verdicts.Get(scopes[1], null));
-        Assert.False(verdicts.Get(scopes[^1], null)[pin]);
+        Assert.NotEmpty(verdicts.Get(scopes[0], null).Verdicts);
+        verdicts.Set(scopes[^1], null, default, new Dictionary<PinVerdicts.PinKey, bool> { [pin] = false });
+        Assert.NotEmpty(verdicts.Get(scopes[0], null).Verdicts);
+        Assert.Empty(verdicts.Get(scopes[1], null).Verdicts);
+        Assert.False(verdicts.Get(scopes[^1], null).Verdicts[pin]);
         // Tested with another case mapping: another verdict.
-        Assert.Empty(verdicts.Get(scopes[0], CaseMapping.Embedded));
+        Assert.Empty(verdicts.Get(scopes[0], CaseMapping.Embedded).Verdicts);
         verdicts.Clear();
-        Assert.Empty(verdicts.Get(scopes[0], null));
+        Assert.Empty(verdicts.Get(scopes[0], null).Verdicts);
+    }
+
+    [Fact]
+    public void Pin_verdicts_of_a_listing_that_overlapped_a_newer_one_are_added_to_its_own()
+    {
+        var verdicts = new PinVerdicts();
+        var scope = AccessScope.Of([new AccessRule(1, "a", "Tenant = 'a'", [])]);
+        var (old, kept, added, deleted) = (Key(), Key(), Key(), Key());
+        verdicts.Set(scope, null, default, new Dictionary<PinVerdicts.PinKey, bool> { [old] = true, [deleted] = true });
+
+        // A listing replaces what it started from: the deleted pin's verdict goes.
+        var first = verdicts.Get(scope, null);
+        var slow = verdicts.Get(scope, null);
+        verdicts.Set(scope, null, first, new Dictionary<PinVerdicts.PinKey, bool> { [old] = true, [added] = false });
+        Assert.True(verdicts.Get(scope, null).Verdicts.Keys.ToHashSet().SetEquals([old, added]));
+
+        // One that started before it finished doesn't undo it.
+        verdicts.Set(scope, null, slow, new Dictionary<PinVerdicts.PinKey, bool> { [old] = true, [kept] = true });
+        var now = verdicts.Get(scope, null).Verdicts;
+        Assert.True(now.Keys.ToHashSet().SetEquals([old, kept, added]));
+        Assert.False(now[added]);
+
+        static PinVerdicts.PinKey Key() => new(Guid.CreateVersion7(), T0);
     }
 
     private static PinnedEvent Pin(Guid id, string tenant, string message, string bulk, DateTimeOffset pinnedAt)
