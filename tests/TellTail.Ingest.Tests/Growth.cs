@@ -18,6 +18,7 @@ internal static class Growth
     private const int Tries = 3;
     private const int Rounds = 12;
     private const double SampleMilliseconds = 4;
+    private const double ChunkMilliseconds = 0.02;
 
     /// <summary>
     /// Fails unless <paramref name="input"/> at <paramref name="large"/> takes at most twice <c>large / small</c> times as
@@ -57,11 +58,12 @@ internal static class Growth
     /// missed.
     /// </summary>
     /// <remarks>
-    /// A sample of either size runs about as long (<see cref="SampleMilliseconds"/>, more runs of the small input), so
-    /// both are as likely to miss what the machine does meanwhile. With the same number of runs, the large input's
-    /// samples ran 4 or 16 times as long as the small's: among frequent collections (other threads allocating), the
-    /// small input's best sample missed them and the large input's could not, so linear work measured 10.5x for 4 times
-    /// the input on every try (#367).
+    /// A sample of either size runs for the same time (<see cref="SampleMilliseconds"/>, or one run of the large input
+    /// if that takes longer), as many runs as fit, so both are as likely to miss what the machine does meanwhile. With
+    /// the same number of runs, the large input's samples ran 4 or 16 times as long as the small's: among frequent
+    /// collections (other threads allocating), the small input's best sample missed them and the large input's could
+    /// not, so linear work measured 10.5x for 4 times the input on every try (#367). Runs counted to fill the time from
+    /// an estimate of one run's length miss in the same way when the estimate does.
     /// </remarks>
     public static double Ratio(Action<string> work, string small, string large)
     {
@@ -72,31 +74,64 @@ internal static class Growth
             work(large);
         }
 
-        var smallRuns = Runs(work, small);
-        var largeRuns = Runs(work, large);
+        var (smallChunk, smallChunkTime) = Chunk(work, small);
+        var (largeChunk, largeChunkTime) = Chunk(work, large);
+        var sample = Math.Max(SampleMilliseconds, Math.Max(smallChunkTime, largeChunkTime));
         double bestSmall = double.MaxValue, bestLarge = double.MaxValue;
         for (var round = 0; round < Rounds; round++)
         {
-            bestSmall = Math.Min(bestSmall, Time(work, small, smallRuns) / smallRuns);
-            bestLarge = Math.Min(bestLarge, Time(work, large, largeRuns) / largeRuns);
+            bestSmall = Math.Min(bestSmall, PerRun(work, small, smallChunk, sample));
+            bestLarge = Math.Min(bestLarge, PerRun(work, large, largeChunk, sample));
         }
 
         return bestLarge / Math.Max(bestSmall, 1e-9);
     }
 
     /// <summary>
-    /// How many runs of <paramref name="work"/> on <paramref name="input"/> take about <see cref="SampleMilliseconds"/>:
-    /// by the quickest of a few timings, so one stall can't leave a single run per sample.
+    /// How many runs of <paramref name="work"/> on <paramref name="input"/> go between two readings of the clock, and how
+    /// long they take: at least <see cref="ChunkMilliseconds"/> (or one run), so reading the clock costs next to nothing
+    /// beside them. By the quickest of a few timings.
     /// </summary>
-    private static int Runs(Action<string> work, string input)
+    private static (int Runs, double Milliseconds) Chunk(Action<string> work, string input)
     {
-        var single = double.MaxValue;
-        for (var i = 0; i < 5; i++)
+        for (var runs = 1; ; runs *= 2)
         {
-            single = Math.Min(single, Time(work, input, 1));
-        }
+            var time = double.MaxValue;
+            for (var i = 0; i < 3; i++)
+            {
+                time = Math.Min(time, Time(work, input, runs));
+            }
 
-        return (int)Math.Clamp(Math.Ceiling(SampleMilliseconds / Math.Max(single, 1e-6)), 1, 100_000);
+            if (time >= ChunkMilliseconds || runs >= 1 << 20)
+            {
+                return (runs, time);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Milliseconds per run of <paramref name="work"/> on <paramref name="input"/>, run <paramref name="chunk"/> at a
+    /// time until <paramref name="sample"/> milliseconds have passed.
+    /// </summary>
+    private static double PerRun(Action<string> work, string input, int chunk, double sample)
+    {
+        var until = (long)(sample * Stopwatch.Frequency / 1000);
+        var runs = 0L;
+        var started = Stopwatch.GetTimestamp();
+        long elapsed;
+        do
+        {
+            for (var i = 0; i < chunk; i++)
+            {
+                work(input);
+            }
+
+            runs += chunk;
+            elapsed = Stopwatch.GetTimestamp() - started;
+        }
+        while (elapsed < until);
+
+        return elapsed * 1000.0 / Stopwatch.Frequency / runs;
     }
 
     /// <summary>Milliseconds for <paramref name="runs"/> runs of <paramref name="work"/>.</summary>

@@ -9,8 +9,8 @@ public class GrowthTests
     [Fact]
     public void Linear_work_passes()
     {
-        Growth.AssertLinear("linear", text => sink += Linear(text), Text, 64, 1024);
-        Growth.AssertLinear("linear (from 4)", text => sink += Linear(text), Text, 256, 1024);
+        Growth.AssertLinear("linear", text => sink += Linear(text), Text, 1024, 16384);
+        Growth.AssertLinear("linear (from 4)", text => sink += Linear(text), Text, 4096, 16384);
     }
 
     [Fact]
@@ -18,8 +18,8 @@ public class GrowthTests
     {
         // 16 times the input takes 256 times as long: past twice linear (32) on every try. However much more of a sample's
         // runs the small input gets (its samples run about as long as the large one's), a run is compared with a run.
-        var error = Assert.Throws<FailException>(() => Growth.AssertLinear("quadratic", text => sink += Quadratic(text), Text, 64, 1024));
-        Assert.StartsWith("quadratic: 1024 characters took ", error.Message);
+        var error = Assert.Throws<FailException>(() => Growth.AssertLinear("quadratic", text => sink += Quadratic(text), Text, 256, 4096));
+        Assert.StartsWith("quadratic: 4096 characters took ", error.Message);
     }
 
     private static string Text(int length) => string.Create(length, 0, (chars, _) =>
