@@ -215,7 +215,8 @@ writes one file each (`templates/rollups/<name>.json`), and an import creates or
 ```
 
 An import keeps a rollup's buckets unless its query or interval changes what they hold (then it is built again, and
-the plan says so). Applied when the server starts (`Templates:ApplyOnStartup`, or `templates.files` in the Helm chart),
+the plan says so). It matches rollups by name, so renaming one in the templates makes a new rollup, built only from the
+events still stored: rename it on the server first to keep its older buckets. Applied when the server starts (`Templates:ApplyOnStartup`, or `templates.files` in the Helm chart),
 the template directory **manages** the rollups it declares: they are badged **Managed by startup templates**, the next
 start that applies it sets back edits made to them in the UI or the API, and it deletes the ones it no longer declares. See
 [Rollups managed by the startup apply](/features/templates#rollups-managed-by-the-startup-apply).

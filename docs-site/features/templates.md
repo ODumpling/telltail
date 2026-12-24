@@ -143,7 +143,8 @@ Imports are **all or nothing**: everything is checked and saved in one transacti
 query that doesn't parse, a channel that doesn't exist, a value out of range), nothing is saved and each object's errors
 are listed by field. Imports are one at a time, also across the nodes of a scaled deployment.
 
-A rollup keeps its buckets when an import changes only its name, description or retention. One whose query or interval
+A rollup keeps its buckets when an import changes only its description, its retention or the case of its name (an
+import matches by name, so it can't rename one). One whose query or interval
 changes what its buckets hold is built again from the events (queries read the events until it is), which the plan
 warns about. Over the [most rollups there can be](/features/rollups#defining-a-rollup) is an error on that rollup's
 `name`, like any invalid field.
@@ -301,12 +302,18 @@ defined as code like the rest, removal included:
   declares (a deleted one is created again and built from the events). Change it in the directory instead. A managed
   rollup renamed on the server no longer matches its template: the next start deletes it and creates the declared one
   again.
+- **Renaming a managed rollup in the directory** deletes it and creates a new one at the next start: the new one is built
+  from the events that are still stored, so buckets older than event retention are lost. To keep them, rename it on the
+  server first (**Settings › Rollups**, the API or `telltail rollups update`), then in the directory, before the next
+  start.
 - A managed rollup the directory **no longer declares is deleted** at the next start, in the same transaction as the rest
   of the import, and audited as `rollup.delete` by `templates`; its buckets are deleted by the leader's next pass.
   Rollups created in the UI, the API, the CLI or an import by hand aren't managed, so the startup apply never deletes
   them, unless its directory declares one by its name: then it takes the rollup over (marks it as managed, keeping its
-  buckets), and deletes it once the directory no longer declares it. Check what a directory declares (`--dry-run` with
-  `telltail templates import`) before applying it at startup to a server that has rollups of its own.
+  buckets), and deletes it once the directory no longer declares it. Before applying a directory at startup to a server that has rollups of its own, `telltail templates import --dry-run`
+  shows which declared names already exist there (`update` or `unchanged` rather than `create`). An import by hand
+  never marks or deletes, so the dry run doesn't show those: the startup log lists each rollup it deletes
+  (`Template rollup "X" deleted`).
 - The mark stays until the rollup is deleted. Turn off `Templates:ApplyOnStartup` (or switch to `Templates:CreateOnly`)
   and nothing sets managed rollups back any more, though they are still badged; turn a managing apply on again and it
   deletes the marked ones its directory doesn't declare.
