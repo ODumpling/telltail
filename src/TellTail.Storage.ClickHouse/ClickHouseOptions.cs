@@ -48,6 +48,15 @@ public sealed class ClickHouseOptions
     /// </summary>
     public long SpilledSortBlockBytes { get; set; } = DefaultSpilledSortBlockBytes;
 
+    /// <summary>
+    /// ClickHouse settings sent with every read (searches, aggregates, traces, metrics, profiles, usage), by name: such as
+    /// <c>max_threads</c>, <c>priority</c>, <c>max_execution_time</c>, <c>max_memory_usage</c>, <c>workload</c> or
+    /// <c>profile</c>, to keep one tenant's queries from crowding out the others'. Not sent with writes. Where TellTail sets
+    /// the same setting for a read, its own wins. Names are sent in lower case. Checked when the store opens: a setting the
+    /// server or the user's profile refuses fails the store with ClickHouse's message.
+    /// </summary>
+    public Dictionary<string, string> QuerySettings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>What is wrong with these settings, one line each (none when they are valid).</summary>
     public IEnumerable<string> Validate()
     {
@@ -67,6 +76,11 @@ public sealed class ClickHouseOptions
         if (SpilledSortBlockBytes != 0 && SpilledSortBlockBytes < MinSpilledSortBlockBytes)
         {
             yield return $"{SectionName}:{nameof(SpilledSortBlockBytes)} must be 0 (ClickHouse's default) or at least {MinSpilledSortBlockBytes} (64 KiB); it is {SpilledSortBlockBytes}.";
+        }
+
+        foreach (var name in QuerySettings.Keys.Where(n => n.Length == 0 || n.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_')))
+        {
+            yield return $"{SectionName}:{nameof(QuerySettings)}: '{name}' isn't a ClickHouse setting name (letters, digits and _).";
         }
     }
 }

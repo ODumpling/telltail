@@ -43,6 +43,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private readonly HttpClient _http;
     private readonly ClickHouseClient _client;
     private readonly ClickHouseClient _killer;
+    private IReadOnlyDictionary<string, string> _querySettings = new Dictionary<string, string>(StringComparer.Ordinal);
 
     private ClickHouseEventStore(string connectionString, Action<HttpRequestMessage>? sending = null, TimeSpan? timeout = null)
     {
@@ -71,9 +72,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             ServicePerformanceSpillBytes = options.ServicePerformanceSpillBytes,
             ServiceMapSpillBytes = options.ServiceMapSpillBytes,
             SpilledSortBlockBytes = options.SpilledSortBlockBytes,
+            QuerySettings = options.QuerySettings,
         };
         try
         {
+            await store.CheckQuerySettingsAsync(cancellationToken);
             await store.ReadServerSpillingAsync(cancellationToken);
         }
         catch
@@ -83,6 +86,39 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
 
         return store;
+    }
+
+    /// <summary>
+    /// The operator's settings for reads (<see cref="ClickHouseOptions.QuerySettings"/>), names in lower case; the store's
+    /// own settings for a read win over them (<see cref="ReadSettings"/>). Set as the store opens; settable so tests set
+    /// them on a store they connect.
+    /// </summary>
+    internal IReadOnlyDictionary<string, string> QuerySettings
+    {
+        get => _querySettings;
+        set => _querySettings = value.ToDictionary(s => s.Key.ToLowerInvariant(), s => s.Value, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Runs <c>SELECT 1</c> under <see cref="QuerySettings"/>, so a setting the server doesn't know, or that the user's
+    /// profile doesn't let it change, fails the store as it opens, with ClickHouse's message, rather than every read.
+    /// </summary>
+    internal async Task CheckQuerySettingsAsync(CancellationToken cancellationToken)
+    {
+        if (_querySettings.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await ReadAsync("SELECT 1", null, async reader => await reader.ReadAsync(cancellationToken), cancellationToken);
+        }
+        catch (ClickHouseServerException e)
+        {
+            throw new InvalidOperationException(
+                $"ClickHouse refused {ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.QuerySettings)} ({string.Join(", ", _querySettings.Keys)}): {e.Message.Split('\n')[0].Trim()}", e);
+        }
     }
 
     /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>
@@ -516,13 +552,22 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// connection may drop), the server is told to stop the query through <paramref name="killer"/> (a client whose own
     /// timeout leaves the kill time): dropping the HTTP request alone leaves it running. A <paramref name="client"/> on
     /// <see cref="ClickHouseHttp.CreateClient"/> also reads the response body with <paramref name="cancellationToken"/>,
-    /// so a body that stalls ends the read, and closes its connection, when the token cancels. <paramref name="settings"/>
-    /// are set for this query on top of the read settings.
+    /// so a body that stalls ends the read, and closes its connection, when the token cancels. It sends the store's own
+    /// read settings, and <paramref name="settings"/> on top; not a store's <see cref="QuerySettings"/> (tests).
     /// </summary>
-    internal static async Task<T> ReadAsync<T>(
+    internal static Task<T> ReadAsync<T>(
         ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters,
         Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null,
-        IReadOnlyDictionary<string, object>? settings = null)
+        IReadOnlyDictionary<string, object>? settings = null) =>
+        ReadWithAsync(client, killer, sql, parameters, StoreSettings(settings), read, cancellationToken, queryId);
+
+    /// <summary>
+    /// <see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?, IReadOnlyDictionary{string, object}?)"/>
+    /// with <paramref name="custom"/>, the read's settings as sent.
+    /// </summary>
+    private static async Task<T> ReadWithAsync<T>(
+        ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters, Dictionary<string, object> custom,
+        Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId)
     {
         var id = queryId ?? Guid.NewGuid().ToString();
         var killed = 0;
@@ -538,7 +583,6 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         // run, and disposing the registration then drops it.
         using var registration = cancellationToken.Register(Kill);
         ClickHouseHttp.ReadBodiesWith(cancellationToken);
-        var custom = ReadSettings(settings);
         (sql, parameters) = WithinFieldLimit(sql, parameters, ParameterBudget(client.Settings, custom));
         try
         {
@@ -555,7 +599,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     /// <summary>
     /// <see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?, IReadOnlyDictionary{string, object}?)"/>
-    /// with this store's clients. A read the connection string's own <c>Timeout</c> cuts off (when it is shorter than
+    /// with this store's clients and read settings (<see cref="ReadSettings"/>, with <paramref name="settings"/>, the
+    /// read's own, on top). A read the connection string's own <c>Timeout</c> cuts off (when it is shorter than
     /// <c>Query:Timeout</c>; the driver's default is 100 s) is killed like any other, and is a
     /// <see cref="QueryTimeoutException"/> (a 503 at the query endpoints), not the HTTP client's cancellation.
     /// </summary>
@@ -565,7 +610,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         try
         {
-            return await ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId, settings);
+            return await ReadWithAsync(_client, _killer, sql, parameters, ReadSettings(settings), read, cancellationToken, queryId);
         }
         catch (TaskCanceledException e) when (e.InnerException is TimeoutException && !cancellationToken.IsCancellationRequested)
         {
@@ -580,8 +625,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // trace search filter (#210). A new dictionary per query: the client may keep or change the one it is given. A
     // query's own settings (extra) are added, and override these where they set the same one.
     // Selected signals and the filter with them are capped together (SignalFilter.MaxCombinedSize) to stay well within
-    // these (#206).
-    private static Dictionary<string, object> ReadSettings(IReadOnlyDictionary<string, object>? extra = null)
+    // these (#206). Writes that read (a rollup's INSERT ... SELECT) send these, without the operator's QuerySettings.
+    private static Dictionary<string, object> StoreSettings(IReadOnlyDictionary<string, object>? extra = null)
     {
         var settings = new Dictionary<string, object>
         {
@@ -602,6 +647,36 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             {
                 settings[name] = value;
             }
+        }
+
+        return settings;
+    }
+
+    /// <summary>The operator's <see cref="QuerySettings"/> as the driver takes them; null for none.</summary>
+    private Dictionary<string, object>? OperatorSettings() =>
+        _querySettings.Count == 0 ? null : _querySettings.ToDictionary(s => s.Key, s => (object)s.Value, StringComparer.Ordinal);
+
+    /// <summary>
+    /// The settings a read sends: the operator's (<see cref="QuerySettings"/>), then the store's own for every read, then
+    /// <paramref name="extra"/>, the read's own; a later one wins where they name the same setting.
+    /// </summary>
+    private Dictionary<string, object> ReadSettings(IReadOnlyDictionary<string, object>? extra = null)
+    {
+        var own = StoreSettings(extra);
+        if (_querySettings.Count == 0)
+        {
+            return own;
+        }
+
+        var settings = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var (name, value) in _querySettings)
+        {
+            settings[name] = value;
+        }
+
+        foreach (var (name, value) in own)
+        {
+            settings[name] = value;
         }
 
         return settings;

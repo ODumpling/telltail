@@ -362,7 +362,7 @@ public sealed partial class HttpCheckRunner(
                 case EnqueueResult.Accepted:
                     await committed.WaitAsync(cancellationToken);
                     return;
-                case EnqueueResult.Full when attempt < 5:
+                case EnqueueResult.Full or EnqueueResult.Throttled when attempt < 5:
                     await Task.Delay(retryAfter, time, cancellationToken);
                     break;
                 default:

@@ -905,7 +905,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
                     _ = committed.ContinueWith(
                         static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                     return;
-                case EnqueueResult.Full:
+                case EnqueueResult.Full or EnqueueResult.Throttled:
                     await Task.Delay(retryAfter, Time, _abort.Token);
                     break;
                 case EnqueueResult.OverLimit:

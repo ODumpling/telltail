@@ -934,7 +934,7 @@ public sealed class PluginInputSink(
                     break;
                 }
 
-                if (result == EnqueueResult.Full)
+                if (result is EnqueueResult.Full or EnqueueResult.Throttled)
                 {
                     await Task.Delay(retryAfter, time, cancellationToken);
                     continue;

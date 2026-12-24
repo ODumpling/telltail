@@ -219,7 +219,8 @@ public sealed partial class ClickHouseEventStore
     /// <summary>
     /// Finds whether the server keeps LIMIT BY's first rows of sorted input as a stream (<see cref="LimitByInOrder"/>) and
     /// whether its aggregations measure their own size (<see cref="SpillAggregationsByKeys"/>), and the most memory a query
-    /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them), and the server's
+    /// may use (<see cref="QueryMemoryLimit"/>), from its settings (as this user's profile has them, under the operator's
+    /// <see cref="QuerySettings"/>, which may cap a read's memory or pick another profile), and the server's
     /// memory limit (<see cref="ServerMemoryLimit"/>; unknown to a user that may not read it, or if it fails or doesn't
     /// come within the deadline, the user's settings standing). A server that won't show
     /// its settings, doesn't answer within <see cref="ServerSpillingTimeout"/> or answers what can't be read gets the
@@ -245,7 +246,7 @@ public sealed partial class ClickHouseEventStore
             parameters.AddParameter("user_memory", UserMemorySetting);
             using var reader = await _client.ExecuteReaderAsync(
                 "SELECT name, value FROM system.settings WHERE name IN ({limit_by:String}, {tracker:String}, {memory:String}, {user_memory:String})",
-                parameters, null, deadline.Token);
+                parameters, new QueryOptions { CustomSettings = OperatorSettings() }, deadline.Token);
             while (await reader.ReadAsync(deadline.Token))
             {
                 var (name, value) = (reader.GetString(0), reader.GetString(1));

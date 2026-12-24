@@ -26,6 +26,12 @@ public enum EnqueueResult
 
     /// <summary>The store holds <c>Storage:MaxBytes</c> already (<see cref="StorageQuota"/>); nothing is accepted until there is room.</summary>
     OverLimit,
+
+    /// <summary>
+    /// <see cref="IngestOptions.MaxRecordsPerSecond"/> is used up (<see cref="IngestQueue.Records"/>); retry after its
+    /// <see cref="IngestRateLimit.RetryAfter"/>. Handled like <see cref="Full"/>.
+    /// </summary>
+    Throttled,
 }
 
 /// <summary>
@@ -60,6 +66,8 @@ public sealed partial class IngestQueue
         _metrics = metrics;
         _logger = logger;
         _time = time;
+        Records = options.Value.MaxRecordsPerSecond > 0 ? new IngestRateLimit(options.Value.MaxRecordsPerSecond, time) : null;
+        Bytes = options.Value.MaxBytesPerSecond > 0 ? new IngestRateLimit(options.Value.MaxBytesPerSecond, time) : null;
         _eventFingerprintFailed = ex => FingerprintFailed("logs", ex);
         _spanFingerprintFailed = ex => FingerprintFailed("traces", ex);
         _patternFailed = PatternFailed;
@@ -74,8 +82,15 @@ public sealed partial class IngestQueue
     /// <summary>Most events the queue holds (<see cref="IngestOptions.QueueCapacity"/>).</summary>
     public int Capacity => _capacity;
 
+    /// <summary><see cref="IngestOptions.MaxRecordsPerSecond"/>, checked and taken from by <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>; null when off.</summary>
+    public IngestRateLimit? Records { get; }
+
+    /// <summary><see cref="IngestOptions.MaxBytesPerSecond"/>, checked and taken from on the HTTP and gRPC ingest endpoints (<see cref="IngestByteRate"/>); null when off.</summary>
+    public IngestRateLimit? Bytes { get; }
+
     /// <summary>
-    /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed.
+    /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed, the storage
+    /// limit is reached or the record rate limit is used up (<see cref="Records"/>, from which accepted ones are taken).
     /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed. Every ingest path
     /// comes through here, so this is where events get their log pattern (<see cref="EventPatterns"/>) and error group
     /// (<see cref="ErrorFingerprints"/>): once they are accepted, so a request retried while the queue is full isn't worked
@@ -115,6 +130,11 @@ public sealed partial class IngestQueue
             return EnqueueResult.OverLimit;
         }
 
+        if (Records is { } rate && !rate.TryAdmit())
+        {
+            return EnqueueResult.Throttled;
+        }
+
         if (Interlocked.Add(ref _depth, count) > _capacity)
         {
             Interlocked.Add(ref _depth, -count);
@@ -138,6 +158,7 @@ public sealed partial class IngestQueue
             return EnqueueResult.Closed;
         }
 
+        Records?.Debit(count);
         committed = pending.Committed;
         return EnqueueResult.Accepted;
     }

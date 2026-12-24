@@ -373,6 +373,70 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
+    public async Task Query_settings_go_with_reads_not_writes_and_the_stores_own_win()
+    {
+        var options = new ClickHouseOptions
+        {
+            ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")),
+            QuerySettings = { ["MAX_THREADS"] = "3", ["max_execution_time"] = "120", ["max_query_size"] = "1000", ["max_memory_usage"] = "3000000000" },
+        };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+
+        // The memory cap spilling is sized against is read under them.
+        Assert.Equal(3_000_000_000, store.QueryMemoryLimit);
+        var sent = await store.ReadAsync(
+            "SELECT toString(getSetting('max_threads')), toString(getSetting('max_execution_time')), toString(getSetting('max_query_size'))", null,
+            async r =>
+            {
+                Assert.True(await r.ReadAsync(Ct));
+                return (r.GetString(0), r.GetString(1), r.GetString(2));
+            },
+            Ct);
+        Assert.Equal(("3", "120", ClickHouseEventStore.MaxReadQuerySize.ToString(CultureInfo.InvariantCulture)), sent);
+
+        // As the requests carry them: on a search, not on an insert.
+        var requests = new List<(string Path, string Query)>();
+        using var hooked = ClickHouseEventStore.Connect(options.ConnectionString + ";Compression=false", request =>
+        {
+            lock (requests)
+            {
+                requests.Add((request.RequestUri!.AbsolutePath, request.RequestUri.Query));
+            }
+        });
+        hooked.QuerySettings = options.QuerySettings;
+        await hooked.AppendAsync([Event(DateTimeOffset.UtcNow)], Ct);
+        var inserts = requests.Count;
+        Assert.Single(await hooked.SearchAsync(new EventSearch(), Ct));
+        Assert.All(requests.Take(inserts), r => Assert.DoesNotContain("max_threads", r.Query, StringComparison.Ordinal));
+        Assert.Contains(requests.Skip(inserts), r => r.Query.Contains("max_threads=3", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void The_query_settings_reach_the_store()
+    {
+        var store = fixture.Server(out _, new Dictionary<string, string>
+        {
+            ["Storage:ClickHouse:QuerySettings:max_threads"] = "2",
+            ["Storage:ClickHouse:QuerySettings:priority"] = "5",
+        }).Services.GetRequiredService<ClickHouseEventStore>();
+
+        Assert.Equal([("max_threads", "2"), ("priority", "5")], store.QuerySettings.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => (s.Key, s.Value)));
+    }
+
+    [Theory]
+    [InlineData("no_such_setting_370", "1", "no_such_setting_370")]
+    [InlineData("profile", "no_such_profile_370", "no_such_profile_370")]
+    public async Task A_query_setting_clickhouse_refuses_fails_the_store_as_it_opens(string name, string value, string named)
+    {
+        var options = new ClickHouseOptions { ConnectionString = fixture.ConnectionString("q" + Guid.NewGuid().ToString("N")), QuerySettings = { [name] = value } };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseEventStore.OpenAsync(options, Ct));
+
+        Assert.StartsWith("ClickHouse refused Storage:ClickHouse:QuerySettings", failure.Message, StringComparison.Ordinal);
+        Assert.Contains(named, failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_retention_pass_restarts_ttl_merges_a_crash_left_stopped()
     {
         // Stores without a server, whose startup retention pass would change the TTL.

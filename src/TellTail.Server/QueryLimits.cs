@@ -17,30 +17,41 @@ public static partial class QueryLimits
     /// <summary>400: selected signals and the filter with them are too large to run together (<see cref="SignalsTooLarge"/>).</summary>
     public const string SignalsCode = "signals_too_large";
 
-    /// <summary>503: a rate change analysis waited too long for its turn (<see cref="RateChangeGate"/>).</summary>
+    /// <summary>
+    /// 503: a query waited too long for its turn: a rate change analysis (<see cref="RateChangeGate"/>), or any query past
+    /// <c>Query:MaxConcurrent</c> (<see cref="QueryGate"/>).
+    /// </summary>
     public const string BusyCode = "busy";
 
-    internal static void AddQueryLimits(this IHostApplicationBuilder builder) =>
+    internal static void AddQueryLimits(this IHostApplicationBuilder builder)
+    {
         builder.Services.AddOptions<QueryLimitOptions>().BindConfiguration(QueryLimitOptions.SectionName)
             .Validate(o => o.MaxRows > 0, "Query:MaxRows must be at least 1.")
             .Validate(o => o.MaxRange is not { } range || range > TimeSpan.Zero, "Query:MaxRange must be positive.")
+            .Validate(o => o.MaxConcurrent >= 0, "Query:MaxConcurrent must not be negative (0: no limit).")
             .ValidateOnStart();
+        builder.Services.AddSingleton<QueryGate>();
+    }
 
     /// <summary>
     /// Runs the endpoint under <c>Query:Timeout</c>: its <see cref="CancellationToken"/> parameter (bound to
     /// <c>RequestAborted</c>, so a client that goes away stops the query) also cancels when the timeout passes, which
     /// becomes a 503 <see cref="TimeoutCode"/> (as does a <see cref="QueryTimeoutException"/> from a shared query), or an
-    /// aborted connection if the endpoint already started streaming its response.
+    /// aborted connection if the endpoint already started streaming its response. Under <c>Query:MaxConcurrent</c> the
+    /// endpoint first waits for its turn (<see cref="QueryGate"/>), within the same timeout: one not let in by then is a 503
+    /// <see cref="BusyCode"/> with <c>Retry-After: 1</c>. It holds its turn until it returns, so an export until it is sent.
     /// </summary>
     public static RouteHandlerBuilder WithQueryLimits(this RouteHandlerBuilder builder) =>
         builder.AddEndpointFilter(async (context, next) =>
         {
             var http = context.HttpContext;
             var timeout = http.RequestServices.GetRequiredService<IOptions<QueryLimitOptions>>().Value.Timeout;
+            var gate = http.RequestServices.GetRequiredService<QueryGate>();
             try
             {
-                return await QueryTimeout.RunAsync(timeout, token =>
+                return await QueryTimeout.RunAsync(timeout, async token =>
                 {
+                    using var turn = await gate.EnterAsync(token, http.RequestAborted);
                     for (var i = 0; i < context.Arguments.Count; i++)
                     {
                         if (context.Arguments[i] is CancellationToken)
@@ -49,8 +60,18 @@ public static partial class QueryLimits
                         }
                     }
 
-                    return next(context).AsTask();
+                    return await next(context);
                 }, http.RequestAborted);
+            }
+            catch (QueryTimeoutException ex) when (ex.InnerException is QueryGate.NoTurnException)
+            {
+                LogBusy(http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(QueryLimits)), http.Request.Path.Value, gate.MaxConcurrent);
+                http.Response.Headers.RetryAfter = "1";
+                return TypedResults.Problem(
+                    statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "Too many queries at once",
+                    detail: "Other queries took every turn until this one ran out of time. Try again in a moment.",
+                    extensions: new Dictionary<string, object?> { ["code"] = BusyCode });
             }
             catch (QueryTimeoutException ex)
             {
@@ -121,4 +142,70 @@ public static partial class QueryLimits
 
     [LoggerMessage(LogLevel.Information, "Query on {Path} refused: {Reason}")]
     private static partial void LogTooLarge(ILogger logger, string? path, string reason);
+
+    [LoggerMessage(LogLevel.Warning, "Query on {Path} refused: no turn came free in time ({MaxConcurrent} at once, Query:MaxConcurrent)")]
+    private static partial void LogBusy(ILogger logger, string? path, int maxConcurrent);
+}
+
+/// <summary>
+/// <c>Query:MaxConcurrent</c>: turns for the read endpoints' queries (<see cref="QueryLimits.WithQueryLimits"/>), on this
+/// node and, in a tenant, for its own (each tenant's container has its own gate). Those that wait are let in as turns come
+/// free.
+/// </summary>
+public sealed class QueryGate : IDisposable
+{
+    private readonly SemaphoreSlim? _turns;
+
+    public QueryGate(IOptions<QueryLimitOptions> options)
+    {
+        MaxConcurrent = options.Value.MaxConcurrent;
+        _turns = MaxConcurrent > 0 ? new SemaphoreSlim(MaxConcurrent, MaxConcurrent) : null;
+    }
+
+    /// <summary>Queries at once; 0 for no limit.</summary>
+    public int MaxConcurrent { get; }
+
+    /// <summary>Queries running now (0 without a limit: they aren't counted).</summary>
+    public int Running => _turns is null ? 0 : MaxConcurrent - _turns.CurrentCount;
+
+    /// <summary>
+    /// A turn, once one is free; disposing it ends the turn. <paramref name="token"/> cancelled while waiting (the query's
+    /// timeout) is a <see cref="NoTurnException"/>, and <paramref name="requestAborted"/> a plain cancellation.
+    /// </summary>
+    public async Task<IDisposable?> EnterAsync(CancellationToken token, CancellationToken requestAborted)
+    {
+        if (_turns is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            await _turns.WaitAsync(token);
+        }
+        catch (OperationCanceledException) when (!requestAborted.IsCancellationRequested)
+        {
+            throw new NoTurnException();
+        }
+
+        return new Turn(_turns);
+    }
+
+    public void Dispose() => _turns?.Dispose();
+
+    /// <summary>No turn came free before the query's time ran out.</summary>
+    internal sealed class NoTurnException() : Exception("No query turn came free in time.");
+
+    private sealed class Turn(SemaphoreSlim turns) : IDisposable
+    {
+        private int _ended;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) == 0)
+            {
+                turns.Release();
+            }
+        }
+    }
 }

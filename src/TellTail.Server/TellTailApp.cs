@@ -59,6 +59,7 @@ public static class TellTailApp
         app.UseAuthorization();
         app.UsePublicApiKeys();
         app.UseRateLimiter();
+        app.UseIngestByteRate();
         app.UseAccessControl();
         app.MapApi();
         app.MapLiveTail();

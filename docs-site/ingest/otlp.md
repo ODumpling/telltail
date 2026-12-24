@@ -6,7 +6,7 @@ TellTail is an OTLP endpoint for **logs**, **traces**, **metrics** and (in devel
 
 - `POST /v1/logs`, `POST /v1/traces` and `POST /v1/metrics` on the main port (`5341`). Profiles go to `POST /v1development/profiles`, the path OTLP/HTTP exporters use while the signal is in development.
 - Binary protobuf (`Content-Type: application/x-protobuf`) or OTLP/JSON (`application/json`), optionally `Content-Encoding: gzip`.
-- Responses follow the OTLP/HTTP spec in the request's encoding: `200` with an export response (with `partial_success` when some records were rejected), or an error with a `google.rpc.Status` body: `400` malformed, `413` too large, `415` unsupported content type or encoding, `429`/`503` + `Retry-After` when the ingest queue is full or the server is stopping.
+- Responses follow the OTLP/HTTP spec in the request's encoding: `200` with an export response (with `partial_success` when some records were rejected), or an error with a `google.rpc.Status` body: `400` malformed, `413` too large, `415` unsupported content type or encoding, `429`/`503` + `Retry-After` when the ingest queue is full, an [ingest rate limit](/ingest/#delivery-and-back-pressure) is used up, or the server is stopping.
 
 SDKs append `/v1/logs`, `/v1/traces` and `/v1/metrics` to a base endpoint, so give them the server root:
 
@@ -42,7 +42,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20tt_...
 ```
 
-Status codes: malformed request → `INVALID_ARGUMENT`; too large, or `Storage:MaxBytes` reached → `RESOURCE_EXHAUSTED`; queue full or stopping → `UNAVAILABLE` (exporters retry); missing or invalid key → `UNAUTHENTICATED`; key without ingest permission → `PERMISSION_DENIED`.
+Status codes: malformed request → `INVALID_ARGUMENT`; too large, or `Storage:MaxBytes` reached → `RESOURCE_EXHAUSTED`; queue full, an ingest rate limit used up, or stopping → `UNAVAILABLE` (exporters retry); missing or invalid key → `UNAUTHENTICATED`; key without ingest permission → `PERMISSION_DENIED`.
 
 ## OpenTelemetry Collector
 
