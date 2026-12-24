@@ -11,12 +11,13 @@ namespace TellTail.IntegrationTests;
 /// </summary>
 public abstract partial class StorageConformanceTests<TBackend>
 {
-    // Value V of each event, by message (embedded: a segment, then hot), and its text; S a key to look up ignoring case.
+    // Value V of each event, by message (embedded: a segment, then hot), and its text; S a key to look up ignoring case;
+    // Items an array of values and Big a number that overflows when multiplied.
     private static readonly Batch[] ToTextData =
     [
         """
         [
-          { "timestamp": "2026-12-04T10:00:00Z", "message": "int", "V": 404, "S": "Checkout" },
+          { "timestamp": "2026-12-04T10:00:00Z", "message": "int", "V": 404, "S": "Checkout", "Items": [1, 2.50, "x", true], "Big": 1e308 },
           { "timestamp": "2026-12-04T10:01:00Z", "message": "whole double", "V": 404.0, "S": "checkout" },
           { "timestamp": "2026-12-04T10:02:00Z", "message": "exponent", "V": 4.04e2, "S": "CHECKOUT" },
           { "timestamp": "2026-12-04T10:03:00Z", "message": "thousand", "V": 1e3, "S": "İ" },
@@ -120,29 +121,47 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var byNumber = await TextsAsync(data, "| lookup `text-codes` on code = V | fields @Message, name | limit 100");
         Assert.Equal(
-            new Dictionary<string, string?>
-            {
-                ["int"] = "not found", ["whole double"] = "not found", ["exponent"] = "not found", ["thousand"] = "thousand", ["sum"] = "third",
-                ["max"] = "max", ["true"] = "yes", ["text"] = "ex",
-            }.OrderBy(p => p.Key, StringComparer.Ordinal),
-            byNumber.Where(p => p.Value is not null));
+            ["exponent|not found", "int|not found", "max|max", "sum|third", "text|ex", "thousand|thousand", "true|yes", "whole double|not found"],
+            byNumber.Where(p => p.Value is not null).Select(p => $"{p.Key}|{p.Value}"));
+
+        // A value that overflows looks up nothing (rather than failing the query).
+        var overflowed = await TextsAsync(data, "has(Big) | lookup `text-codes` on code = Big * 10 | fields @Message, name | limit 100");
+        Assert.Equal(["int|null"], overflowed.Select(p => $"{p.Key}|{p.Value ?? "null"}"));
 
         var exact = await TextsAsync(data, "has(S) | lookup `text-keys` on key = S | fields @Message, row | limit 100");
         var ignoringCase = await TextsAsync(data, "has(S) | lookup `text-keys` on key = S ci | fields @Message, row | limit 100");
         Assert.Equal(
-            new Dictionary<string, string?>
-            {
-                ["int"] = "first", ["whole double"] = "second", ["exponent"] = null, ["thousand"] = "dotted", ["sum"] = "small", ["half up"] = null,
-                ["carry"] = "capital", ["negative zero"] = "sigma", ["tiny"] = null,
-            }.OrderBy(p => p.Key, StringComparer.Ordinal),
-            exact);
+            ["carry|capital", "exponent|null", "half up|null", "int|first", "negative zero|sigma", "sum|small", "thousand|dotted", "tiny|null", "whole double|second"],
+            exact.Select(p => $"{p.Key}|{p.Value ?? "null"}"));
         Assert.Equal(
-            new Dictionary<string, string?>
-            {
-                ["int"] = "first", ["whole double"] = "first", ["exponent"] = "first", ["thousand"] = "dotted", ["sum"] = "dotted", ["half up"] = "dotted",
-                ["carry"] = "sigma", ["negative zero"] = "sigma", ["tiny"] = null,
-            }.OrderBy(p => p.Key, StringComparer.Ordinal),
-            ignoringCase);
+            ["carry|sigma", "exponent|first", "half up|dotted", "int|first", "negative zero|sigma", "sum|dotted", "thousand|dotted", "tiny|null", "whole double|first"],
+            ignoringCase.Select(p => $"{p.Key}|{p.Value ?? "null"}"));
+    }
+
+    /// <summary>
+    /// to_text() of number expressions (an overflow, NaN), of an if's branches, of an array's elements and of text
+    /// functions, the same on the store as in memory; after stats, of number and text columns.
+    /// </summary>
+    [Fact]
+    public async Task To_text_of_expressions_elements_and_stats_columns()
+    {
+        var data = await Backend.DatasetAsync("to-text", ToTextData);
+
+        string[] onlyInt = ["int"];
+        Assert.Equal(onlyInt, await MessagesAsync(data, "has(Big) and to_text(Big * 10) = null"));
+        Assert.Equal(onlyInt, await MessagesAsync(data, "has(Big) and to_text(Big * 10 - Big * 10) = null"));
+        Assert.Equal(onlyInt, await MessagesAsync(data, "to_text(Big / 1e300) = '100000000'"));
+        Assert.Equal(onlyInt, await MessagesAsync(data, "to_text(Items[?]) = '2.5'"));
+        Assert.Equal(onlyInt, await MessagesAsync(data, "to_text(Items[?]) = 'true'"));
+        Assert.Equal(onlyInt, await MessagesAsync(data, "to_text(Items[0]) = '1'"));
+        Assert.Equal(["exponent", "int", "whole double"], (await MessagesAsync(data, "to_text(if has(S) then V else 0) = '404'")).Order(StringComparer.Ordinal));
+        Assert.Equal(["int", "max", "sum"], (await MessagesAsync(data, "to_text(length(@Message)) = '3'")).Order(StringComparer.Ordinal));
+        Assert.Equal(["exponent", "int", "whole double"], (await MessagesAsync(data, "to_text(V + 0) = '404'")).Order(StringComparer.Ordinal));
+
+        // After stats: a sum (-1.5 + 0.30000000000000004), a count's fraction and a text column.
+        Assert.Equal(["-1.2"], Cells(await PipelineOn(data, "@Message = 'minus' or @Message = 'sum' | stats sum(V) as a | eval t = to_text(a) | fields t")).Select(r => r[0]));
+        Assert.Equal(["7.333333"], Cells(await PipelineOn(data, "| stats count(*) as n | eval t = to_text(n / 3) | fields t")).Select(r => r[0]));
+        Assert.Equal(["text"], Cells(await PipelineOn(data, "@Message = 'text' | stats count(*) by @Message as m | eval t = to_text(m) | fields t")).Select(r => r[0]));
     }
 
     // The rows of a query of a message and one text column, by message.

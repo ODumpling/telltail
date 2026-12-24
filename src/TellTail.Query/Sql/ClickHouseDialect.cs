@@ -295,20 +295,23 @@ public sealed class ClickHouseDialect : ISqlDialect
     public SqlFragment ToNumber(SqlFragment expression, string name) => Let(expression, name, text =>
         NullIfNotFinite($"if(match({text}, '^{ISqlDialect.NumberPattern}$'), toFloat64OrNull({text}), NULL)"));
 
-    // As TqlText.Number: a whole number by NumberKey's integer text (multiIf runs a branch only where it is taken, so no
-    // conversion sees a number outside its type), any other from its integer part i and fraction f (see
-    // TqlText.Number), each converted to an integer first, f's trailing zeros trimmed off. concat is NULL for NULL.
+    // As TqlText.Number: a whole number by NumberKey's integer text, any other from its integer part i and fraction f (see
+    // TqlText.Number), each converted to an integer first, f's trailing zeros trimmed off. Inside a lambda, multiIf runs
+    // every branch on every value, and converting infinity or NaN to an integer is an error, so the conversions read s:
+    // the number where it is finite, else 0 (and NULL never, so no infinity is left under a NULL either). A finite one
+    // past an integer type converts without an error (to a value no branch it is in gives).
     public SqlFragment NumberText(SqlFragment number, string name) => Let(number, name, d =>
-    {
-        var size = $"abs({d})";
-        var integer = $"trunc({size})";
-        return Let($"floor(({size} - {integer}) * toFloat64(1000000) + toFloat64(0.5))", name + "f", f =>
-            $"multiIf(NOT isFinite({d}), NULL, "
-            + $"{d} = trunc({d}), multiIf({d} >= {ISqlDialect.MinInt64} AND {d} < {ISqlDialect.MaxInt64Exclusive}, toString(toInt64({d})), "
-            + $"{d} >= 0 AND {d} < {ISqlDialect.MaxUInt64Exclusive}, toString(toUInt64({d})), NULL), "
-            + $"concat(if({d} < 0 AND ({integer} > 0 OR {f} > 0), '-', ''), toString(toInt64({integer}) + if({f} = 1000000, 1, 0)), "
-            + $"if({f} > 0 AND {f} < 1000000, concat('.', replaceRegexpOne(leftPad(toString(toInt64({f})), 6, '0'), '0+$', '')), '')))");
-    });
+        Let($"if(isFinite({d}), {d}, 0)", name + "s", s =>
+        {
+            var size = $"abs({s})";
+            var integer = $"trunc({size})";
+            return Let($"floor(({size} - {integer}) * toFloat64(1000000) + toFloat64(0.5))", name + "f", f =>
+                $"multiIf(isNull({d}) OR NOT isFinite({d}), NULL, "
+                + $"{d} = trunc({d}), multiIf({d} >= {ISqlDialect.MinInt64} AND {d} < {ISqlDialect.MaxInt64Exclusive}, toString(toInt64({s})), "
+                + $"{d} >= 0 AND {d} < {ISqlDialect.MaxUInt64Exclusive}, toString(toUInt64({s})), NULL), "
+                + $"concat(if({d} < 0 AND ({integer} > 0 OR {f} > 0), '-', ''), toString(toInt64({integer}) + if({f} = 1000000, 1, 0)), "
+                + $"if({f} > 0 AND {f} < 1000000, concat('.', replaceRegexpOne(leftPad(toString(toInt64({f})), 6, '0'), '0+$', '')), '')))");
+        }));
 
     public string IntegerText(string integer) => $"toString({integer})";
 

@@ -262,10 +262,13 @@ public sealed class FunctionTests
         var clickHouse = SqlTranslator.Translate(query, ClickHouseDialect.Instance).Sql;
         Assert.StartsWith("coalesce(arrayMap(tql_v0_0 -> coalesce(if(JSONType(tupleElement(tql_v0_0, 1)) = 'String'", clickHouse, StringComparison.Ordinal);
         Assert.Contains("toString(tupleElement(tql_v0_0, 2))", clickHouse, StringComparison.Ordinal);
+        // Every conversion to an integer reads the number made finite (tql_l0s): inside a lambda, multiIf runs each branch.
         Assert.Contains(
-            "multiIf(NOT isFinite(tql_l0), NULL, tql_l0 = trunc(tql_l0), multiIf(tql_l0 >= -9.223372036854775808e18 AND tql_l0 < 9.223372036854775808e18, toString(toInt64(tql_l0)), "
-            + "tql_l0 >= 0 AND tql_l0 < 1.8446744073709551616e19, toString(toUInt64(tql_l0)), NULL), concat(if(tql_l0 < 0 AND (trunc(abs(tql_l0)) > 0 OR tql_l0f > 0), '-', ''), "
-            + "toString(toInt64(trunc(abs(tql_l0))) + if(tql_l0f = 1000000, 1, 0)), if(tql_l0f > 0 AND tql_l0f < 1000000, concat('.', replaceRegexpOne(leftPad(toString(toInt64(tql_l0f)), 6, '0'), '0+$', '')), '')))",
+            "arrayMap(tql_l0s -> arrayMap(tql_l0f -> multiIf(isNull(tql_l0) OR NOT isFinite(tql_l0), NULL, tql_l0 = trunc(tql_l0), "
+            + "multiIf(tql_l0 >= -9.223372036854775808e18 AND tql_l0 < 9.223372036854775808e18, toString(toInt64(tql_l0s)), "
+            + "tql_l0 >= 0 AND tql_l0 < 1.8446744073709551616e19, toString(toUInt64(tql_l0s)), NULL), concat(if(tql_l0 < 0 AND (trunc(abs(tql_l0s)) > 0 OR tql_l0f > 0), '-', ''), "
+            + "toString(toInt64(trunc(abs(tql_l0s))) + if(tql_l0f = 1000000, 1, 0)), if(tql_l0f > 0 AND tql_l0f < 1000000, concat('.', replaceRegexpOne(leftPad(toString(toInt64(tql_l0f)), 6, '0'), '0+$', '')), ''))), "
+            + "[floor((abs(tql_l0s) - trunc(abs(tql_l0s))) * toFloat64(1000000) + toFloat64(0.5))])[1], [if(isFinite(tql_l0), tql_l0, 0)])[1]",
             clickHouse,
             StringComparison.Ordinal);
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(clickHouse, "arrayFold"));
@@ -276,7 +279,7 @@ public sealed class FunctionTests
     {
         Assert.Equal("coalesce(message = $tql0, false)", SqlTranslator.Translate(TqlParser.Parse("to_text(@Message) = 'x'"), DuckDbDialect.Instance).Sql);
         var number = SqlTranslator.Translate(TqlParser.Parse("to_text(length(@Message)) = '1'"), ClickHouseDialect.Instance).Sql;
-        Assert.StartsWith("coalesce(arrayMap(tql_l0 -> arrayMap(tql_l0f -> multiIf(NOT isFinite(tql_l0)", number, StringComparison.Ordinal);
+        Assert.StartsWith("coalesce(arrayMap(tql_l0 -> arrayMap(tql_l0s -> arrayMap(tql_l0f -> multiIf(isNull(tql_l0) OR NOT isFinite(tql_l0)", number, StringComparison.Ordinal);
         Assert.Contains("[toFloat64(lengthUTF8(message))])[1] = {tql0:String}, false)", number, StringComparison.Ordinal);
     }
 
