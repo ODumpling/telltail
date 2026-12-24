@@ -1,7 +1,7 @@
 # Config as code
 
-Signals, dashboards, notification channels and alert rules can be exported as JSON **templates** and imported into
-another server (or the same one): keep them in git, review changes as diffs, set up a new environment from them, or
+Signals, dashboards, notification channels, alert rules and [rollups](/features/rollups) can be exported as JSON
+**templates** and imported into another server (or the same one): keep them in git, review changes as diffs, set up a new environment from them, or
 apply them when a server starts.
 
 Templates are made to be read and edited by people:
@@ -59,11 +59,14 @@ each kind:
       "signals": ["Checkout errors"],
       "channels": ["On-call", "Ops mail"]
     }
+  ],
+  "rollups": [
+    { "name": "Checkout by level", "query": "select count(*) where Service = 'checkout' group by @Level", "interval": "5m", "retainDays": 400 }
   ]
 }
 ```
 
-A **single-object** document holds one object in `spec`, with `kind` `Signal`, `Dashboard`, `Channel` or `AlertRule`:
+A **single-object** document holds one object in `spec`, with `kind` `Signal`, `Dashboard`, `Channel`, `AlertRule` or `Rollup`:
 
 ```json
 {
@@ -81,6 +84,7 @@ The fields are those of the API (see the [API reference](/reference/api)), witho
 | Dashboard | `title`, `timeRange`, `refreshInterval`, `variables` when it has any (`name`, `kind`, and what is set of `label`, `options`, `query`, `multi`, `includeAll` and `default`, in order; see [variables](/features/dashboards-alerts#variables)), `panels` (`title`, `query`, `visualization`, `width`, `height`, and `options` when any is set, in order; see [panel types](/features/dashboards-alerts#panel-types) and [colours and thresholds](/features/dashboards-alerts#colours-and-thresholds)). An import sets the dashboard's variables to the template's: one without `variables` removes them |
 | Channel | `name`, `kind`, `url`, `recipients`, `plugin` (the plugin instance's name), `severity`, `project`, `issueType`, `labels`, `username`, `titleTemplate`, `bodyTemplate`, `secrets` |
 | AlertRule | `title`, `query`, `operator`, `threshold`, `window`, `interval`, `suppressFor`, `muted`, `signals` and `channels` (by name), and `anomaly` (`sensitivity`, `direction`, `minHistory`, `minDeviation`) for an [anomaly rule](/features/dashboards-alerts#anomaly-rules); for a [new-or-regressed error group rule](/features/dashboards-alerts#new-or-regressed-error-groups), `kind: "errorGroups"` and its `service` and `environment` (its `query` is empty) |
+| Rollup | `name`, `query`, `interval` (`5m`, `1h`, `1d`), `retainDays` (empty: for good), `description`; see [Rollups](/features/rollups#defining-a-rollup) |
 
 Fields that are empty are left out of exports; left out of a template, they are empty (`muted`: `false`).
 
@@ -105,6 +109,7 @@ templates/
   channels/on-call.json
   channels/ops-mail.json
   alerts/checkout-error-spike.json
+  rollups/checkout-by-level.json
 ```
 
 File names come from the names (lower case, letters and digits, `-` between words; `-2` and so on when two names give
@@ -130,11 +135,18 @@ group, as **Signals** does: every signal in it takes the new spelling, which the
 exists spelled another way is renamed the same way, and applying the templates again changes nothing. Signals in the templates that spell one group in different ways are an
 error, since the group can have only one spelling. An alert rule's `signals` and
 `channels` are looked up the same way, among the server's objects and those created by the same import. An import
-never deletes anything: an object removed from the templates stays on the server until you delete it.
+never deletes anything: an object removed from the templates stays on the server until you delete it. The one exception
+is the [startup apply](#rollups-managed-by-the-startup-apply), which deletes the rollups it manages once its directory no
+longer declares them.
 
 Imports are **all or nothing**: everything is checked and saved in one transaction, and if any object is invalid (a
 query that doesn't parse, a channel that doesn't exist, a value out of range), nothing is saved and each object's errors
 are listed by field. Imports are one at a time, also across the nodes of a scaled deployment.
+
+A rollup keeps its buckets when an import changes only its name, description or retention. One whose query or interval
+changes what its buckets hold is built again from the events (queries read the events until it is), which the plan
+warns about. Over the [most rollups there can be](/features/rollups#defining-a-rollup) is an error on that rollup's
+`name`, like any invalid field.
 
 Each object is saved as the API would save it, with the same checks, and recorded in the audit log as the usual
 create or update (`Imported from a template; changed filter, group`); the import itself is one `template.import` entry
@@ -260,27 +272,50 @@ dashboards and alerts, and changes reviewed in git are applied by a restart or a
 The directory (relative to the content root unless absolute) is read as the CLI reads one (every `*.json` under it)
 and imported before the server takes requests,
 as the system (audit actor `templates`). It is an ordinary import: objects are created or updated by name, nothing is
-deleted, and secrets entered on the server stay. Applied again with nothing changed, it changes nothing, so every node
+deleted but [managed rollups](#rollups-managed-by-the-startup-apply), and secrets entered on the server stay. Applied again with nothing changed, it changes nothing, so every node
 of a scaled deployment can apply it (imports run one at a time) and a restart is harmless. With
 `Templates:CreateOnly`, objects that exist are left alone, so edits made in the UI survive restarts.
 
 The outcome is logged (`Templates applied from /etc/telltail/templates: Created 2, updated 1, unchanged 9, skipped 0`, with a warning
-for each channel that still needs its secret), and recorded in the audit log when it changed something or failed.
+for each channel that still needs its secret, and `deleted 1` when it deletes a [managed rollup](#rollups-managed-by-the-startup-apply)), and recorded in the audit log when it changed something or failed.
 If the templates are invalid, nothing is applied; the errors are logged and audited and the server starts anyway, or,
 with `Templates:Strict=true`, doesn't start. See [Configuration](/reference/configuration#templates) for the settings.
 
-With the Helm chart, put the template files in a ConfigMap and set `templates.configMap` (see
-[Scaling](/operations/scaling)): it is mounted at `/etc/telltail/templates` and applied by every pod as it starts. A
+With the Helm chart, list the template files in `templates.files` (file name → document), or put them in a ConfigMap of
+your own and set `templates.configMap` (see [Scaling](/operations/scaling)): either is mounted at
+`/etc/telltail/templates` and applied by every pod as it starts. A
 ConfigMap's keys are file names without folders: build it from the folders (`--from-file=templates/signals/
 --from-file=templates/alerts/` and so on; names are unique across folders unless two kinds share one) or from one
 bundle. Hidden files and folders (names starting with `.`, such as `.git` and the copies a mounted ConfigMap keeps) are
 skipped.
 
+### Rollups managed by the startup apply
+
+The startup apply (without `Templates:CreateOnly`) **manages** the rollups its directory declares, so they can be
+defined as code like the rest, removal included:
+
+- Each rollup it creates, updates or finds as declared is marked as managed: **Managed by startup templates** under
+  **Settings › Rollups**, `managed: true` in the [API](/reference/api#rollups) and `templates` in `telltail rollups list`.
+  Marking one that existed is an update (`managed` in the plan and the audit entry); its buckets are kept.
+- Editors can still edit, rebuild or delete a managed rollup, but the next start sets it back to what the directory
+  declares (a deleted one is created again and built from the events). Change it in the directory instead. A managed
+  rollup renamed on the server no longer matches its template: the next start deletes it and creates the declared one
+  again.
+- A managed rollup the directory **no longer declares is deleted** at the next start, in the same transaction as the rest
+  of the import, and audited as `rollup.delete` by `templates`; its buckets are deleted by the leader's next pass.
+  Rollups created in the UI, the API, the CLI or an import by hand are never managed, so the startup apply never deletes
+  them.
+
+Nothing is deleted when the import is invalid (nothing is applied at all), with `Templates:CreateOnly` (which neither
+marks nor deletes), or when the directory holds no templates at all: that is more likely a mount gone missing than every
+rollup removed on purpose, so it is skipped with a warning in the log. Imports through **Settings › Templates**, the API
+and the CLI never delete, and never mark rollups as managed.
+
 ## Command line
 
 ```sh
 telltail templates export > templates.json                 # a bundle
-telltail templates export --kind signals --kind dashboards -f templates.json
+telltail templates export --kind signals --kind rollups -f templates.json
 telltail templates export --dir templates                  # one file per object
 telltail templates import templates --dry-run              # the plan, saving nothing
 telltail templates import templates                        # apply

@@ -476,6 +476,15 @@
         "configMap": {
           "type": "string"
         },
+        "files": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[-._a-zA-Z0-9]+\\.json$"
+          },
+          "additionalProperties": {
+            "type": ["string", "object"]
+          }
+        },
         "createOnly": {
           "type": "boolean"
         },

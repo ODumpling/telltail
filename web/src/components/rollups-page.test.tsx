@@ -15,6 +15,7 @@ const requests: Rollup = {
   status: 'ready',
   builtTo: '2026-12-17T23:55:00Z',
   error: null,
+  managed: false,
   createdAt: '2026-12-07T00:00:00Z',
   updatedAt: '2026-12-07T00:00:00Z',
 }
@@ -171,6 +172,28 @@ describe('Rollups', () => {
     expect(sent(fetchMock, 'PUT', '/api/rollups/2')).toEqual([
       { name: 'requests', query: 'select sum(Bytes) group by RequestPath', interval: '1h', retainDays: 400, description: null },
     ])
+  })
+
+  it('badges a rollup the startup templates manage, and says edits to it are overwritten at the next start', async () => {
+    const fetchMock = stub({ rollups: [requests, { ...bytes, managed: true }], routes: { 'DELETE /api/rollups/2': () => new Response(null, { status: 204 }) } })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const actor = userEvent.setup()
+
+    renderApp('/settings/rollups')
+    const table = await screen.findByRole('table', { name: 'Rollups' })
+    const [requestsRow, bytesRow] = within(table).getAllByRole('row').slice(1)
+    expect(within(bytesRow).getByText('Managed by startup templates')).toBeInTheDocument()
+    expect(within(requestsRow).queryByText('Managed by startup templates')).not.toBeInTheDocument()
+
+    await actor.click(screen.getByRole('button', { name: 'Edit Bytes' }))
+    expect(within(screen.getByRole('form', { name: 'Edit Bytes' })).getByRole('note')).toHaveTextContent('changes made here are overwritten at the next start')
+    await actor.click(screen.getByRole('button', { name: 'Cancel' }))
+    await actor.click(screen.getByRole('button', { name: 'Edit Requests' }))
+    expect(within(screen.getByRole('form', { name: 'Edit Requests' })).queryByRole('note')).not.toBeInTheDocument()
+
+    await actor.click(screen.getByRole('button', { name: 'Delete Bytes' }))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('the next start creates it again'))
+    await waitFor(() => expect(sent(fetchMock, 'DELETE', '/api/rollups/2')).toHaveLength(1))
   })
 
   it('rebuilds and deletes after confirming; an invalid rollup can’t be rebuilt', async () => {

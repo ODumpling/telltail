@@ -9,7 +9,9 @@ namespace TellTail.Server;
 
 /// <summary>
 /// <c>Templates:*</c>: applying a template directory (the layout <c>telltail templates export --dir</c> writes, bundles,
-/// or both) when the server starts, so an environment's signals, dashboards, channels and alert rules come from files.
+/// or both) when the server starts, so an environment's signals, dashboards, channels, alert rules and rollups come from
+/// files. Unless <see cref="CreateOnly"/>, the directory manages the rollups it declares: those it no longer declares are
+/// deleted (<see cref="TemplateImportOptions.Manage"/>).
 /// </summary>
 public sealed class TemplateOptions
 {
@@ -153,10 +155,18 @@ public sealed partial class TemplateStartup(
             return $"{errors.Count} problem(s) in the template files";
         }
 
+        // A directory with no templates at all is more likely a mount gone missing than every rollup undeclared on purpose:
+        // the rollups it manages are kept.
+        var manage = bundle.Count > 0;
+        if (!manage && !settings.CreateOnly)
+        {
+            LogEmpty(logger, directory);
+        }
+
         await using var scope = scopes.CreateAsyncScope();
         var service = scope.ServiceProvider.GetRequiredService<TemplateService>();
         var result = await service.ImportAsync(
-            bundle, new TemplateImportOptions(CreateOnly: settings.CreateOnly, Actor: Actor, Source: directory), cancellationToken);
+            bundle, new TemplateImportOptions(CreateOnly: settings.CreateOnly, Actor: Actor, Source: directory, Manage: manage), cancellationToken);
         if (!result.Valid)
         {
             foreach (var item in result.Items.Where(i => i.Errors.Count > 0))
@@ -170,6 +180,11 @@ public sealed partial class TemplateStartup(
         foreach (var item in result.Items.Where(i => i.Warnings.Count > 0 && i.Action != "skip"))
         {
             LogWarning(logger, item.Kind, item.Name, string.Join(" ", item.Warnings));
+        }
+
+        foreach (var item in result.Items.Where(i => i.Action == "delete"))
+        {
+            LogDeleted(logger, item.Kind, item.Name);
         }
 
         LogApplied(logger, directory, TemplateService.Describe(result.Summary));
@@ -197,6 +212,12 @@ public sealed partial class TemplateStartup(
 
     [LoggerMessage(LogLevel.Information, "Templates applied from {Directory}: {Summary}")]
     private static partial void LogApplied(ILogger logger, string directory, string summary);
+
+    [LoggerMessage(LogLevel.Warning, "Templates: {Directory} holds no templates; the rollups it managed are kept (to delete them, delete them in the UI or API)")]
+    private static partial void LogEmpty(ILogger logger, string directory);
+
+    [LoggerMessage(LogLevel.Information, "Template {Kind} \"{Name}\" deleted: the directory no longer declares it")]
+    private static partial void LogDeleted(ILogger logger, string kind, string name);
 
     [LoggerMessage(LogLevel.Warning, "Template {Kind} \"{Name}\": {Warning}")]
     private static partial void LogWarning(ILogger logger, string kind, string name, string warning);

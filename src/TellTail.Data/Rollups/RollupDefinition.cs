@@ -26,6 +26,12 @@ public sealed class RollupDefinition
     /// <summary>The longest <see cref="BuildError"/> kept (longer ones are cut).</summary>
     public const int MaxBuildErrorLength = 1000;
 
+    /// <summary><see cref="ManagedBy"/> for a rollup the startup template directory declares.</summary>
+    public const string ManagedByTemplates = "templates";
+
+    /// <summary>The longest <see cref="ManagedBy"/>.</summary>
+    public const int MaxManagedByLength = 50;
+
     public int Id { get; set; }
 
     public required string Name { get; set; }
@@ -61,6 +67,13 @@ public sealed class RollupDefinition
     /// once one could, and when <see cref="DataKey"/> changes.
     /// </summary>
     public string? BuildError { get; set; }
+
+    /// <summary>
+    /// What declares the rollup, if anything does: <see cref="ManagedByTemplates"/> once a startup apply of the template
+    /// directory (not create-only) creates, updates or finds it as declared. Edits through the API still work and are
+    /// overwritten at the next start; a startup apply deletes the managed rollups the directory no longer declares.
+    /// </summary>
+    public string? ManagedBy { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; }
 
