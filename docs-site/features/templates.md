@@ -297,7 +297,8 @@ defined as code like the rest, removal included:
 
 - Each rollup it creates, updates or finds as declared is marked as managed: **Managed by startup templates** under
   **Settings › Rollups**, `managed: true` in the [API](/reference/api#rollups) and `templates` in `telltail rollups list`.
-  Marking one that existed is an update (`managed` in the plan and the audit entry); its buckets are kept.
+  Marking one that existed is an update (`managed` in the plan and the audit entry); its buckets are kept unless the
+  template's query or interval differs from it (then it is built again, as the plan warns).
 - Editors can still edit, rebuild or delete a managed rollup, but the next start sets it back to what the directory
   declares (a deleted one is created again and built from the events). Change it in the directory instead. A managed
   rollup renamed on the server no longer matches its template: the next start deletes it and creates the declared one
@@ -310,7 +311,9 @@ defined as code like the rest, removal included:
   of the import, and audited as `rollup.delete` by `templates`; its buckets are deleted by the leader's next pass.
   Rollups created in the UI, the API, the CLI or an import by hand aren't managed, so the startup apply never deletes
   them, unless its directory declares one by its name: then it takes the rollup over (marks it as managed, keeping its
-  buckets), and deletes it once the directory no longer declares it. Before applying a directory at startup to a server that has rollups of its own, `telltail templates import --dry-run`
+  buckets unless the template's query or interval differs, which the dry run shows), and deletes it once the directory
+  no longer declares it. Before applying a directory at startup to a server that has rollups of its own,
+  `telltail templates import --dry-run`
   shows which declared names already exist there (`update` or `unchanged` rather than `create`). An import by hand
   never marks or deletes, so the dry run doesn't show those: the startup log lists each rollup it deletes
   (`Template rollup "X" deleted`).
