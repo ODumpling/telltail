@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using TellTail.Core.Templates;
 using TellTail.Data;
 using TellTail.Data.Audit;
+using TellTail.Data.Rollups;
 
 namespace TellTail.Server;
 
@@ -155,15 +156,17 @@ public sealed partial class TemplateStartup(
             return $"{errors.Count} problem(s) in the template files";
         }
 
+        await using var scope = scopes.CreateAsyncScope();
+
         // A directory with no templates at all is more likely a mount gone missing than every rollup undeclared on purpose:
-        // the rollups it manages are kept.
+        // the rollups it manages are kept (said only when there are some).
         var manage = bundle.Count > 0;
-        if (!manage && !settings.CreateOnly)
+        if (!manage && !settings.CreateOnly && await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups
+                .AnyAsync(r => r.ManagedBy == RollupDefinition.ManagedByTemplates, cancellationToken))
         {
             LogEmpty(logger, directory);
         }
 
-        await using var scope = scopes.CreateAsyncScope();
         var service = scope.ServiceProvider.GetRequiredService<TemplateService>();
         var result = await service.ImportAsync(
             bundle, new TemplateImportOptions(CreateOnly: settings.CreateOnly, Actor: Actor, Source: directory, Manage: manage), cancellationToken);
@@ -174,7 +177,8 @@ public sealed partial class TemplateStartup(
                 LogInvalidObject(logger, item.Kind, item.Name, string.Join(" ", item.Errors.Select(e => $"{e.Key}: {string.Join(" ", e.Value)}")));
             }
 
-            return TemplateService.Describe(result.Summary);
+            // Nothing was deleted: the counts are what it would have done.
+            return TemplateService.Describe(result.Summary with { Delete = 0 });
         }
 
         foreach (var item in result.Items.Where(i => i.Warnings.Count > 0 && i.Action != "skip"))

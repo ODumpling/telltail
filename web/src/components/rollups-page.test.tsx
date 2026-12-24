@@ -186,7 +186,7 @@ describe('Rollups', () => {
     expect(within(requestsRow).queryByText('Managed by startup templates')).not.toBeInTheDocument()
 
     await actor.click(screen.getByRole('button', { name: 'Edit Bytes' }))
-    expect(within(screen.getByRole('form', { name: 'Edit Bytes' })).getByRole('note')).toHaveTextContent('changes made here are overwritten at the next start')
+    expect(within(screen.getByRole('form', { name: 'Edit Bytes' })).getByRole('note')).toHaveTextContent('changes made here are overwritten by the next start that applies them')
     await actor.click(screen.getByRole('button', { name: 'Cancel' }))
     await actor.click(screen.getByRole('button', { name: 'Edit Requests' }))
     expect(within(screen.getByRole('form', { name: 'Edit Requests' })).queryByRole('note')).not.toBeInTheDocument()

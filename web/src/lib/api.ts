@@ -2862,7 +2862,7 @@ export type Rollup = {
   status: 'pending' | 'building' | 'ready' | 'failing' | 'error'
   builtTo: string | null
   error: string | null
-  /** Declared by the template directory applied at startup: edits here are overwritten at the next start. */
+  /** Declared by a template directory applied at startup: a start that applies it overwrites edits made here. */
   managed: boolean
   createdAt: string
   updatedAt: string

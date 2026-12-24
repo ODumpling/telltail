@@ -303,8 +303,13 @@ defined as code like the rest, removal included:
   again.
 - A managed rollup the directory **no longer declares is deleted** at the next start, in the same transaction as the rest
   of the import, and audited as `rollup.delete` by `templates`; its buckets are deleted by the leader's next pass.
-  Rollups created in the UI, the API, the CLI or an import by hand are never managed, so the startup apply never deletes
-  them.
+  Rollups created in the UI, the API, the CLI or an import by hand aren't managed, so the startup apply never deletes
+  them, unless its directory declares one by its name: then it takes the rollup over (marks it as managed, keeping its
+  buckets), and deletes it once the directory no longer declares it. Check what a directory declares (`--dry-run` with
+  `telltail templates import`) before applying it at startup to a server that has rollups of its own.
+- The mark stays until the rollup is deleted. Turn off `Templates:ApplyOnStartup` (or switch to `Templates:CreateOnly`)
+  and nothing sets managed rollups back any more, though they are still badged; turn a managing apply on again and it
+  deletes the marked ones its directory doesn't declare.
 
 Nothing is deleted when the import is invalid (nothing is applied at all), with `Templates:CreateOnly` (which neither
 marks nor deletes), or when the directory holds no templates at all: that is more likely a mount gone missing than every

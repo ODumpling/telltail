@@ -217,9 +217,9 @@ public static class RollupEndpoints
     /// </param>
     /// <param name="BuiltTo">Every bucket before this time is built; null until it starts.</param>
     /// <param name="Managed">
-    /// Declared by the template directory applied at startup (<c>RollupDefinition.ManagedBy</c>): it can still be edited,
-    /// rebuilt or deleted here, but the next start sets it back to what the directory declares (or deletes it, if the
-    /// directory no longer does).
+    /// Declared by a template directory applied at startup (<c>RollupDefinition.ManagedBy</c>): it can still be edited,
+    /// rebuilt or deleted here, but a start that applies the directory sets it back to what it declares (or deletes it,
+    /// once it no longer does). The mark stays until the rollup is deleted.
     /// </param>
     public sealed record RollupDto(
         int Id,

@@ -193,7 +193,7 @@ function RollupRow({ rollup, canEdit, editing, onEdit }: { rollup: Rollup; canEd
       <TableCell className="align-top">
         <span className="font-medium">{rollup.name}</span>
         {rollup.managed && (
-          <Badge variant="outline" className="ml-2" title="Declared in the template directory applied at startup: changes made here are overwritten at the next start.">
+          <Badge variant="outline" className="ml-2" title="Declared in the template directory applied at startup: a start that applies it sets this rollup back to what it declares.">
             Managed by startup templates
           </Badge>
         )}
@@ -393,7 +393,7 @@ function RollupForm({ rollup, onDone, onFailedLate }: { rollup: Rollup | null; o
 
       {rollup?.managed && (
         <p role="note" className="text-sm text-amber-700 dark:text-amber-400">
-          Managed by startup templates: changes made here are overwritten at the next start. Change it in the template directory instead.
+          Managed by startup templates: changes made here are overwritten by the next start that applies them. Change it in the template directory instead.
         </p>
       )}
 

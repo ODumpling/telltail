@@ -71,7 +71,8 @@ public sealed class RollupDefinition
     /// <summary>
     /// What declares the rollup, if anything does: <see cref="ManagedByTemplates"/> once a startup apply of the template
     /// directory (not create-only) creates, updates or finds it as declared. Edits through the API still work and are
-    /// overwritten at the next start; a startup apply deletes the managed rollups the directory no longer declares.
+    /// overwritten at the next start; a startup apply deletes the managed rollups the directory no longer declares. Never
+    /// cleared: it stays until the rollup is deleted, also when startup applies are turned off.
     /// </summary>
     public string? ManagedBy { get; set; }
 

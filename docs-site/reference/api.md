@@ -243,7 +243,7 @@ Counts, sums, minimums and maximums of a `select` query kept per time bucket, wh
 | `POST` | `/api/rollups/{id}/rebuild` | Editor | Build the buckets again from the events (after events were imported with the `migrate events` command, which bypasses ingest) |
 | `DELETE` | `/api/rollups/{id}` | Editor | Delete; queries read the events at once, and the leader deletes its buckets a few minutes later |
 
-Rollups are returned as `{ id, name, description, query, interval, retainDays, status, builtTo, error, managed, createdAt, updatedAt }`: `status` is `pending` (not started yet), `building` (catching up with the events), `ready` (up to the newest closed buckets), `failing` (the leader's last pass couldn't build it: `error` says why; each pass tries again) or `error` (its query no longer parses: `error` says why); `builtTo` is the time every bucket before has been built to (null until it starts); `managed` is true for one the [template directory applied at startup](/features/templates#rollups-managed-by-the-startup-apply) declares: it can still be changed or deleted here, but the next start sets it back (or deletes it, once the directory no longer declares it).
+Rollups are returned as `{ id, name, description, query, interval, retainDays, status, builtTo, error, managed, createdAt, updatedAt }`: `status` is `pending` (not started yet), `building` (catching up with the events), `ready` (up to the newest closed buckets), `failing` (the leader's last pass couldn't build it: `error` says why; each pass tries again) or `error` (its query no longer parses: `error` says why); `builtTo` is the time every bucket before has been built to (null until it starts); `managed` is true for one a [template directory applied at startup](/features/templates#rollups-managed-by-the-startup-apply) declared: it can still be changed or deleted here, but a start that applies the directory sets it back (or deletes it, once the directory no longer declares it). The mark stays until the rollup is deleted.
 
 ## Workspaces
 
@@ -325,7 +325,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 
 ## Templates
 
-Config as code: signals, dashboards, notification channels and alert rules as portable JSON templates, without secrets and with references by name. See [Config as code](/features/templates) for the format and how imports match and update.
+Config as code: signals, dashboards, notification channels, alert rules and rollups as portable JSON templates, without secrets and with references by name. See [Config as code](/features/templates) for the format and how imports match and update.
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |

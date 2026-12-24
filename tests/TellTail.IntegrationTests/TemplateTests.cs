@@ -1004,10 +1004,15 @@ public sealed class TemplateTests : IAsyncDisposable
             client, """{"kind":"Rollup","version":1,"spec":{"name":"levels","query":"select count(*) group by @Level","interval":"1h","retainDays":30,"description":"By level"}}""", "?dryRun=true");
         Assert.Contains("built again", Assert.Single(Item(plan, "rollup", "levels").Warnings), StringComparison.Ordinal);
         Assert.Equal(key, await DataKeyAsync(server, "levels"));
+
+        // Queries on this node read the rollup as the import left it at once, not the definitions cached before it.
+        var catalog = server.Services.GetRequiredService<RollupCatalog>();
+        Assert.Equal(key, Assert.Single(await catalog.DefinitionsAsync(Ct)).Definition.DataKey);
         var rebuilt = await ImportAsync(
             client, """{"kind":"Rollup","version":1,"spec":{"name":"levels","query":"select count(*) group by @Level","interval":"60m","retainDays":30,"description":"By level"}}""");
         Assert.Equal([new TemplateChange("interval", "5m", "1h")], Item(rebuilt, "rollup", "levels").Changes);
         Assert.NotEqual(key, await DataKeyAsync(server, "levels"));
+        Assert.Equal(await DataKeyAsync(server, "levels"), Assert.Single(await catalog.DefinitionsAsync(Ct)).Definition.DataKey);
 
         // The interval spelled another way is the same: unchanged. An import through the API never marks one as managed.
         var again = await ImportAsync(
