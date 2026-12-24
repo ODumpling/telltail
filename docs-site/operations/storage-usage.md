@@ -8,6 +8,20 @@
 
 The breakdown counts events only, not spans, metrics or profiles, and works on both embedded storage and ClickHouse.
 
+## Profile segments in smaller row groups
+
+On embedded storage, a profile segment holding deep stacks is written in row groups of fewer rows than DuckDB's default (122,880), so that a reader never decompresses more than about 16 MB of frame ids at once (see [how samples are stored](/features/profiles#how-samples-are-stored)). The size is chosen for the whole file from its densest part, so when a few deep stacks (one service's, say) share a segment with many shallow ones, the shallow rows are cut small too, and such a segment can take up to about three times the bytes of one in default row groups. Segments of only shallow stacks, or of only deep ones, are hardly affected.
+
+The **Profile segments** card counts these segments when there are any: how many, their bytes and their share of the profile segments' bytes (frames files aside). Each seal that writes one logs it at Information level, with its samples, row group size and bytes:
+
+```text
+Sealed 5000 profiles into segments/profiles/2026/12/24/seg-….parquet (1234567 bytes) in row groups of 2048 rows, cut below the default for deep stacks
+```
+
+A merge or rewrite of profile segments sizes its output the same way, and it is counted the same way. Segments cataloged by earlier versions aren't counted, whatever their row groups, until a merge writes them again.
+
+If on a real deployment the cut segments come to 20% or more of the profile segments' bytes, and profile segments to 10% or more of the store (or 1 GiB or more), please open an issue with those figures: writing deep stacks into segments of their own would then be worth it. Below that, it would save less than about 13% of the profile segments' bytes.
+
 ## How bytes are estimated
 
 Compressed files can't be split by service or level, so the breakdown estimates each event's size the same way on every store: its text **uncompressed**, as UTF-8 bytes, plus 36 bytes for its fixed-size fields:

@@ -53,6 +53,14 @@ public sealed record SegmentInfo(
     /// </summary>
     internal long? StackBytes { get; init; }
 
+    /// <summary>
+    /// Profile segments: the rows per row group its file was written with when the writer cut them below DuckDB's default
+    /// (122,880) to bound the frame ids a row group holds, which deep stacks anywhere in the segment set for the whole file
+    /// (<c>DuckDbEventStore.MaxRowGroupIdBytes</c>); <c>null</c> when it wasn't cut, for other signals, and for a profile
+    /// segment written before the catalog recorded it. Such a segment can be larger than one written in default row groups.
+    /// </summary>
+    public int? RowGroupRows { get; init; }
+
     /// <summary>Archived event segments: when per-filter retention last found no expired event in it.</summary>
     internal DateTimeOffset? ExpiryCheckedAt { get; init; }
 

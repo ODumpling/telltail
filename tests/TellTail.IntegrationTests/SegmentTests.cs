@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using DuckDB.NET.Data;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TellTail.Core.Events;
 using TellTail.Storage.Embedded;
 
@@ -474,6 +475,62 @@ public sealed class SegmentSealerTests : IDisposable
 
         Assert.Equal(3, Assert.Single(await sealedStore.ListProfileSegmentsAsync(Ct)).Rows);
         Assert.Equal((0L, 0L), (sealedStore.ProfileHotRowCount, sealedStore.ProfileHotStackBytes));
+    }
+
+    // #312: a seal whose profile segment is written in row groups cut below the default for deep stacks says so, with the
+    // rows, the row group size and the bytes; others log as before.
+    [Fact]
+    public async Task A_profile_seal_cut_into_smaller_row_groups_is_logged_as_such()
+    {
+        var logs = new ListLoggerProvider();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["Storage:Seal:Interval"] = "00:10:00", ["Storage:Seal:MaxRows"] = "5000" },
+            services => services.AddSingleton<ILoggerProvider>(logs));
+        var store = Store(server);
+
+        // 5,000 rows of the same two-frame stack: the background sealer seals them (Storage:Seal:MaxRows); the newest segment.
+        async Task<SegmentInfo> SealAsync(string frame, int segments)
+        {
+            var now = DateTimeOffset.UtcNow;
+            foreach (var batch in Enumerable.Range(0, 5_000).Chunk(1_000))
+            {
+                await store.AppendAsync([.. batch.Select(_ => new Core.Profiles.ProfileSample
+                {
+                    Timestamp = now,
+                    EndTime = now,
+                    Service = "checkout",
+                    Type = "cpu",
+                    Unit = "nanoseconds",
+                    Stack = ["main", frame],
+                    Value = 1,
+                    ProfileId = frame,
+                    IngestedAt = now,
+                })], Ct);
+            }
+
+            for (var i = 0; i < 100 && (await store.ListProfileSegmentsAsync(Ct)).Count < segments; i++)
+            {
+                await Task.Delay(100, Ct);
+            }
+
+            var sealedSegments = await store.ListProfileSegmentsAsync(Ct);
+            Assert.Equal(segments, sealedSegments.Count);
+            return sealedSegments[0];
+        }
+
+        string[] Sealed() => [.. logs.Messages.Select(m => m.Text).Where(t => t.StartsWith("Sealed ", StringComparison.Ordinal) && t.Contains(" profiles ", StringComparison.Ordinal))];
+
+        store.RowGroupIdBytes = 1_000; // 1,968 frames of 2-bit indices: groups of 2,048 two-frame stacks
+        var cut = await SealAsync("deep", 1);
+        Assert.Equal(2_048, cut.RowGroupRows);
+        Assert.Equal(
+            [$"Sealed 5000 profiles into {cut.Path} ({cut.Bytes} bytes) in row groups of 2048 rows, cut below the default for deep stacks"],
+            Sealed());
+
+        store.RowGroupIdBytes = DuckDbEventStore.MaxRowGroupIdBytes;
+        var whole = await SealAsync("shallow", 2);
+        Assert.Null(whole.RowGroupRows);
+        Assert.Equal($"Sealed 5000 profiles into {whole.Path} ({whole.Bytes} bytes)", Sealed()[^1]);
     }
 
     private static DuckDbEventStore Store(TellTailFactory server) => server.Services.GetRequiredService<DuckDbEventStore>();

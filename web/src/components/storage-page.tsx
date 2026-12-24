@@ -173,7 +173,7 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
     {
       label: 'Profile segments',
       value: formatCount(profiles.segmentCount),
-      detail: `${formatCount(profiles.segmentRows)} samples · ${formatBytes(profiles.segmentBytes)}${beside(profiles.sidecarBytes, 'frames files')}`,
+      detail: `${formatCount(profiles.segmentRows)} samples · ${formatBytes(profiles.segmentBytes)}${beside(profiles.sidecarBytes, 'frames files')}${cut(profiles)}`,
     },
   ]
 
@@ -192,6 +192,13 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
 
 // The files beside a kind of segment (token filters, frames files), in its card's detail when there are any.
 const beside = (bytes: number, what: string) => (bytes > 0 ? ` + ${formatBytes(bytes)} ${what}` : '')
+
+// Profile segments cut into smaller row groups for their deep stacks (which can make them larger), in the card's detail
+// when there are any: how many, their bytes and their share of the profile segments' bytes.
+const cut = ({ cutSegmentCount, cutSegmentBytes, segmentBytes }: StorageUsage['profiles']) =>
+  cutSegmentCount > 0
+    ? ` · ${formatCount(cutSegmentCount)} in smaller row groups for deep stacks: ${formatBytes(cutSegmentBytes)} (${Math.round((cutSegmentBytes / Math.max(1, segmentBytes)) * 100)}%)`
+    : ''
 
 function SegmentsTable({ segments, rowsLabel, label }: { segments: Segment[]; rowsLabel: string; label: string }) {
   return (
