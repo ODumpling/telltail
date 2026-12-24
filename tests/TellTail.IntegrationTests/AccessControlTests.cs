@@ -425,15 +425,25 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         };
         Assert.Equal(routes.Keys.Order(StringComparer.Ordinal), AccessControl.NamedReads.Select(r => r.Name).Order(StringComparer.Ordinal));
 
-        var policies = new (string Filter, string Hidden)[]
+        // The last can't be applied (its filter no longer parses, as an upgrade could leave one): everything is refused.
+        var policies = new (string Filter, string Hidden, bool Broken)[]
         {
-            ("Tenant = 'a'", "Email"), ("", "`peer.service`"), ("", "`exception.type`"), ("", "CheckName"), ("", "Email"),
+            ("Tenant = 'a'", "Email", false), ("", "`peer.service`", false), ("", "`exception.type`", false), ("", "CheckName", false),
+            ("", "Email", false), ("Tenant = 'a'", "Email", true),
         };
         for (var i = 0; i < policies.Length; i++)
         {
             var user = await CreateUserAsync($"user{i}", Role.Viewer);
-            var (filter, hidden) = policies[i];
-            await PolicyAsync(new { name = $"Policy {i}", filter, hiddenAttributes = new[] { hidden }, roles = Array.Empty<string>(), userIds = new[] { user } });
+            var (filter, hidden, broken) = policies[i];
+            var id = await PolicyAsync(new { name = $"Policy {i}", filter, hiddenAttributes = new[] { hidden }, roles = Array.Empty<string>(), userIds = new[] { user } });
+            if (broken)
+            {
+                await using var scope = _server.Services.CreateAsyncScope();
+                var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+                (await db.AccessPolicies.SingleAsync(p => p.Id == id, Ct)).Filter = "Tenant = ";
+                await db.SaveChangesAsync(Ct);
+            }
+
             var client = await SignInAsync($"user{i}");
 
             var state = await client.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
@@ -452,6 +462,10 @@ public sealed partial class AccessControlTests : IAsyncDisposable
             Assert.True(
                 said.Order(StringComparer.Ordinal).SequenceEqual(refused.Order(StringComparer.Ordinal)),
                 $"{filter} / {hidden}: sign-in says {string.Join(", ", said)}; the endpoints refuse {string.Join(", ", refused)}");
+            if (broken)
+            {
+                Assert.Equal(routes.Count, refused.Count);
+            }
         }
     }
 
