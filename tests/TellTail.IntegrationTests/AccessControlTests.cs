@@ -405,6 +405,56 @@ public sealed partial class AccessControlTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, (await _admin.GetAsync("/api/errors", Ct)).StatusCode);
     }
 
+    /// <summary>
+    /// What sign-in tells the UI is refused (<see cref="AccessControl.NamedReads"/>) is what the endpoints refuse, whatever
+    /// a policy filters or hides: the names and the endpoints' declarations can't drift apart.
+    /// </summary>
+    [Fact]
+    public async Task What_sign_in_says_is_refused_is_what_the_endpoints_refuse()
+    {
+        await SeedAsync();
+        var routes = new Dictionary<string, string>
+        {
+            ["errors"] = "/api/errors",
+            ["serviceMap"] = "/api/traces/service-map",
+            ["servicePerformance"] = "/api/traces/services",
+            ["profiles"] = "/api/profiles/types",
+            ["httpChecks"] = "/api/http-checks",
+            ["storage"] = "/api/admin/storage",
+            ["metrics"] = "/api/metrics",
+        };
+        Assert.Equal(routes.Keys.Order(StringComparer.Ordinal), AccessControl.NamedReads.Select(r => r.Name).Order(StringComparer.Ordinal));
+
+        var policies = new (string Filter, string Hidden)[]
+        {
+            ("Tenant = 'a'", "Email"), ("", "`peer.service`"), ("", "`exception.type`"), ("", "CheckName"), ("", "Email"),
+        };
+        for (var i = 0; i < policies.Length; i++)
+        {
+            var user = await CreateUserAsync($"user{i}", Role.Viewer);
+            var (filter, hidden) = policies[i];
+            await PolicyAsync(new { name = $"Policy {i}", filter, hiddenAttributes = new[] { hidden }, roles = Array.Empty<string>(), userIds = new[] { user } });
+            var client = await SignInAsync($"user{i}");
+
+            var state = await client.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct);
+            var said = state.GetProperty("user").GetProperty("access").GetProperty("refused").EnumerateArray().Select(r => r.GetString()!).ToList();
+            var refused = new List<string>();
+            foreach (var (name, path) in routes)
+            {
+                var status = (await client.GetAsync(path, Ct)).StatusCode;
+                Assert.True(status is HttpStatusCode.OK or HttpStatusCode.Forbidden, $"{filter} / {hidden}: {path} {status}");
+                if (status == HttpStatusCode.Forbidden)
+                {
+                    refused.Add(name);
+                }
+            }
+
+            Assert.True(
+                said.Order(StringComparer.Ordinal).SequenceEqual(refused.Order(StringComparer.Ordinal)),
+                $"{filter} / {hidden}: sign-in says {string.Join(", ", said)}; the endpoints refuse {string.Join(", ", refused)}");
+        }
+    }
+
     [Fact]
     public async Task A_policy_that_only_hides_attributes_keeps_unfiltered_reads_but_not_metrics()
     {

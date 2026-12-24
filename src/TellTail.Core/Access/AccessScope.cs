@@ -322,18 +322,7 @@ public sealed class AccessScope
     /// broken (<see cref="Problem"/>); <see cref="AccessNeed.Unfiltered"/> data when rows are filtered;
     /// <see cref="AccessNeed.Unrestricted"/> data when any policy applies.
     /// </summary>
-    public void Demand(AccessNeed need)
-    {
-        if (Problem is not null)
-        {
-            throw new AccessDeniedException(Problem);
-        }
-
-        if ((need == AccessNeed.Unfiltered && FiltersRows) || (need == AccessNeed.Unrestricted && IsRestricted))
-        {
-            throw new AccessDeniedException(DeniedMessage);
-        }
-    }
+    public void Demand(AccessNeed need) => Demand(need, []);
 
     /// <summary>
     /// <see cref="Demand(AccessNeed)"/>, and refuses data made from <paramref name="sources"/> (attributes, as their first
@@ -341,11 +330,9 @@ public sealed class AccessScope
     /// </summary>
     public void Demand(AccessNeed need, IEnumerable<string> sources)
     {
-        ArgumentNullException.ThrowIfNull(sources);
-        Demand(need);
-        if (HiddenAttributes.Count > 0 && sources.Any(HiddenAttributes.Contains))
+        if (!Permits(need, sources))
         {
-            throw new AccessDeniedException(DeniedMessage);
+            throw new AccessDeniedException(Problem ?? DeniedMessage);
         }
     }
 

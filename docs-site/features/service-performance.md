@@ -1,6 +1,6 @@
 # Service performance
 
-**Services** (in the sidebar) shows, from stored [trace](/features/traces) spans, how each service handles its requests: how many and how fast they come in, how many fail, and how long they take, each next to its change since the period as long just before the range. Pick a service for its operations, charts over time and a latency histogram whose bars open the matching traces.
+**Services** (in the sidebar) shows, from stored [trace](/features/traces) spans, how each service handles its requests: how many and how fast they come in, how many fail, and how long they take, each next to its change since the period as long just before the range. Pick a service for its operations, charts over time and a latency histogram whose bars open the matching traces. A user whose [access policies](/operations/access-policies) filter rows sees only the requests they may read.
 
 ## What counts as a request
 
@@ -15,7 +15,7 @@ Services whose spans carry no kind (every span `Unspecified` or `Internal`) coun
 
 The [service map](/features/service-map) counts a service's requests differently, so its numbers can differ from these: it links each span to its parent and counts entry spans of any kind (a root, a span whose parent isn't stored or is in another service, or a server or consumer span called by a client or producer span of its own service). A server or consumer span whose parent is another span of its own service (an internal span, say) is a request here but not there; an internal or client span whose parent is in another service is one there but not here.
 
-A request sent more than once (an export retried after a lost response) counts once, as its first stored copy, like the trace list and waterfall. A service's page filters by service (and operation) before it picks the copy, so if a request's copies differ in service or name, the page counts the copy that matches, where the **Services** list (`GET /api/traces/services`) counts the first.
+A request sent more than once (an export retried after a lost response) counts once, as its first stored copy, like the trace list and waterfall. A service's page filters by service (and operation) before it picks the copy, so if a request's copies differ in service or name, the page counts the copy that matches, where the **Services** list (`GET /api/traces/services`) counts the first. A caller whose [access policies](/operations/access-policies) filter rows has them applied first too: of a request's copies, the first they may read counts.
 
 ## Numbers
 
@@ -57,7 +57,7 @@ A bucket includes its lower bound and excludes its upper one, as the filter does
 
 ## API
 
-All take `from` (default an hour before `to`, or `Query:MaxRange` when shorter) and `to` (default now), are read like `GET /api/traces` (a signed-in user or a read key), stop at `Query:Timeout` and refuse a range past `Query:MaxRange` (`range_too_large`). Durations are in nanoseconds; `rate` is per second; `errorRate` and percentiles are null without requests. A service name with a `/` is sent escaped (`%2F`). A caller whose [access policies](/operations/access-policies) filter rows counts only the requests they may read.
+All take `from` (default an hour before `to`, or `Query:MaxRange` when shorter) and `to` (default now), are read like `GET /api/traces` (a signed-in user or a read key), stop at `Query:Timeout` and refuse a range past `Query:MaxRange` (`range_too_large`). Durations are in nanoseconds; `rate` is per second; `errorRate` and percentiles are null without requests. A service name with a `/` is sent escaped (`%2F`).
 
 - `GET /api/traces/services?from=&to=&sort=&limit=` → `{ from, to, previousFrom, services, truncated }`: each `{ name, current, previous }` with `{ requests, rate, errors, errorRate, p50Ns, p95Ns, p99Ns }`. `sort` is `requests` (default), `errors`, `errorRate`, `p50`, `p95` or `p99`; `limit` 1 to 1000 (default 1000).
 - `GET /api/traces/services/{service}/operations?from=&to=&sort=&limit=&operation=` → `{ from, to, previousFrom, service, total, selected, operations, truncated }`: the same per operation, the service's own numbers (`total`) and, given an `operation`, that operation's (`selected`), whether or not it is among those listed (null when it has no requests in either period). A blank `operation` is every operation, here and below.
