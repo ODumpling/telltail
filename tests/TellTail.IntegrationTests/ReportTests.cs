@@ -1411,6 +1411,14 @@ public sealed class ReportTests : IAsyncDisposable
         Assert.Equal("editor", mine.OwnerName);
         Assert.Equal("7d", mine.TimeRange);
 
+        // Their export holds only the reports they could import again, so it imports as it is.
+        var exported = await editor.GetStringAsync("/api/templates/export?kinds=reports", Ct);
+        Assert.Contains("\"Mine\"", exported, StringComparison.Ordinal);
+        Assert.DoesNotContain("Everything", exported, StringComparison.Ordinal);
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await editor.PostAsync("/api/templates/import?dryRun=true", new StringContent(exported, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+
         // Read as someone no policy restricts, the Admin's import may.
         Assert.Equal(HttpStatusCode.OK, (await _admin.PostAsync("/api/templates/import", Template("Mine", "1h"), Ct)).StatusCode);
         Assert.Equal(TellTailFactory.AdminUserName, (await GetAsync(mine.Id)).OwnerName);

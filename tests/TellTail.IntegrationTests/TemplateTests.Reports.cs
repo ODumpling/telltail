@@ -119,6 +119,76 @@ public sealed partial class TemplateTests
     }
 
     [Fact]
+    public async Task A_variable_set_to_all_or_left_to_its_default_is_a_change()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        await SeedAsync(client);
+        await SeedReportsAsync(client);
+        var bundle = JsonNode.Parse(await client.GetStringAsync("/api/templates/export?kinds=reports", Ct))!;
+        var daily = bundle["reports"]![1]!;
+
+        // An empty list is All, not the dashboard's starting value.
+        daily["variables"] = new JsonObject { ["service"] = new JsonArray() };
+        var all = await ImportAsync(client, bundle.ToJsonString());
+        Assert.Equal([new TemplateChange("variables.service", "api", "[]")], Item(all, ReportItem, "Ops daily").Changes);
+        Assert.Equal([], (await ReportsAsync(client)).Single(r => r.Title == "Ops daily").Variables["service"]);
+
+        daily.AsObject().Remove("variables");
+        var startingValue = await ImportAsync(client, bundle.ToJsonString());
+        Assert.Equal([new TemplateChange("variables.service", "[]", null)], Item(startingValue, ReportItem, "Ops daily").Changes);
+        Assert.Empty((await ReportsAsync(client)).Single(r => r.Title == "Ops daily").Variables);
+    }
+
+    [Fact]
+    public async Task Another_user_of_the_owners_name_is_a_change_of_owner()
+    {
+        var server = Server();
+        var admin = server.CreateAuthenticatedClient();
+        await SeedAsync(admin);
+        const string Template = """{"kind":"Report","version":1,"spec":{"title":"Mine","kind":"query","format":"csv","intervalMinutes":60,"timeRange":"24h","channels":["Mail"]}}""";
+        var first = server.CreateAuthenticatedClient(Role.Editor, "alice");
+        await ImportAsync(first, Template);
+
+        // Alice is deleted, and someone else is given her name: the report still reads as the first one.
+        var users = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!;
+        (await admin.DeleteAsync($"/api/users/{users.Single(u => u.UserName == "alice").Id}", Ct)).EnsureSuccessStatusCode();
+        var second = server.CreateAuthenticatedClient(Role.Editor, "alice");
+        var result = await ImportAsync(second, Template);
+        var item = Item(result, ReportItem, "Mine");
+        Assert.Equal("update", item.Action);
+        Assert.Equal([new TemplateChange("owner", "alice (another user)", "alice")], item.Changes);
+        Assert.Equal(new TemplateSummary(0, 1, 0, 0, 0), result.Summary);
+    }
+
+    [Fact]
+    public async Task A_startup_update_says_when_the_owner_it_keeps_cant_run_the_report()
+    {
+        var server = Server();
+        var admin = server.CreateAuthenticatedClient();
+        await SeedAsync(admin);
+        const string Template = """{"kind":"Report","version":1,"spec":{"title":"Mine","kind":"query","format":"csv","intervalMinutes":60,"timeRange":"24h","channels":["Mail"],"owner":"admin"}}""";
+        await ImportAsync(server.CreateAuthenticatedClient(Role.Editor, "eve"), Template);
+        var eve = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "eve");
+        (await admin.PatchAsJsonAsync($"/api/users/{eve.Id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+
+        var errors = new List<TemplateError>();
+        var bundle = TemplateDocuments.Parse(Template, "mine.json", errors)!;
+        await using var scope = server.Services.CreateAsyncScope();
+        var result = await scope.ServiceProvider.GetRequiredService<TemplateService>().ImportAsync(
+            bundle, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: "startup", OwnersFromTemplate: true), Ct);
+        var item = Item(result, ReportItem, "Mine");
+        Assert.Equal("unchanged", item.Action);
+        Assert.Equal($"It reads as eve, who is no longer an enabled Editor or Admin (an update keeps its owner). {TemplateService.NeedsOwner}", Assert.Single(item.Warnings));
+
+        // Without OwnersFromTemplate (and no importer), a template never picks who a report reads as.
+        var other = TemplateDocuments.Parse(Template.Replace("Mine", "Theirs", StringComparison.Ordinal), "theirs.json", errors)!;
+        var plain = await scope.ServiceProvider.GetRequiredService<TemplateService>().ImportAsync(
+            other, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: "startup"), Ct);
+        Assert.Equal(TemplateService.NeedsOwner, Assert.Single(Item(plain, ReportItem, "Theirs").Warnings));
+        Assert.Null((await ReportsAsync(admin)).Single(r => r.Title == "Theirs").OwnerName);
+    }
+
+    [Fact]
     public async Task Report_references_resolve_by_name_and_what_doesnt_resolve_or_check_is_an_error_on_its_field()
     {
         var client = Server().CreateAuthenticatedClient();
@@ -263,7 +333,7 @@ public sealed partial class TemplateTests
         var errors = new List<TemplateError>();
         var bundle = TemplateDocuments.ReadDirectory(folder, errors)!;
         var result = await scope.ServiceProvider.GetRequiredService<TemplateService>().ImportAsync(
-            bundle, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: folder), Ct);
+            bundle, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: folder, OwnersFromTemplate: true), Ct);
         var item = Item(result, ReportItem, "Daily");
         Assert.Equal(
             $"No enabled Editor or Admin is named “ghost” on this server. {TemplateService.NeedsOwner}",
@@ -274,7 +344,7 @@ public sealed partial class TemplateTests
         var open = Server(new Dictionary<string, string> { ["Auth:Enabled"] = "false" });
         await using var openScope = open.Services.CreateAsyncScope();
         var openResult = await openScope.ServiceProvider.GetRequiredService<TemplateService>().ImportAsync(
-            bundle, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: folder), Ct);
+            bundle, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: folder, OwnersFromTemplate: true), Ct);
         Assert.Empty(Item(openResult, ReportItem, "Daily").Warnings);
     }
 

@@ -168,7 +168,10 @@ public sealed record AnomalyTemplate(double Sensitivity, string Direction, strin
 /// <param name="Format"><c>pdf</c> or <c>png</c> (dashboard), <c>csv</c> (query).</param>
 /// <param name="Cron">A five-field cron expression in <paramref name="TimeZone"/>; or <paramref name="IntervalMinutes"/>.</param>
 /// <param name="TimeZone">An IANA time zone; null: <c>UTC</c>.</param>
-/// <param name="TimeRange">What each run reads, ending at its slot: <c>24h</c>, <c>7d</c>, <c>previous-day</c>, <c>previous-week</c>, <c>previous-month</c>.</param>
+/// <param name="TimeRange">
+/// What each run reads, ending at its slot: a duration (<c>24h</c>, <c>7d</c>) or a calendar period (<c>today</c>,
+/// <c>this-week</c>, <c>this-month</c>, <c>previous-day</c>, <c>previous-week</c>, <c>previous-month</c>).
+/// </param>
 /// <param name="Recipients">Email addresses, comma-separated (personal data: leave them out, and name email channels, to keep them out of git).</param>
 /// <param name="Channels">Email channels it also goes to, by name.</param>
 /// <param name="Enabled">Whether a report the import creates runs (null: it does); an update keeps the server's.</param>

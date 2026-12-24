@@ -157,7 +157,7 @@ public sealed partial class TemplateStartup(
         await using var scope = scopes.CreateAsyncScope();
         var service = scope.ServiceProvider.GetRequiredService<TemplateService>();
         var result = await service.ImportAsync(
-            bundle, new TemplateImportOptions(CreateOnly: settings.CreateOnly, Actor: Actor, Source: directory), cancellationToken);
+            bundle, new TemplateImportOptions(CreateOnly: settings.CreateOnly, Actor: Actor, Source: directory, OwnersFromTemplate: true), cancellationToken);
         if (!result.Valid)
         {
             foreach (var item in result.Items.Where(i => i.Errors.Count > 0))

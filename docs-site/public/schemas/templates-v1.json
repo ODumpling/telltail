@@ -242,10 +242,10 @@
         "dashboard": { "type": ["string", "null"], "minLength": 1, "maxLength": 200, "description": "A dashboard report's dashboard, by title." },
         "variables": {
           "type": ["object", "null"],
-          "additionalProperties": { "type": "array", "maxItems": 100, "items": { "type": "string", "maxLength": 200 } },
+          "additionalProperties": { "type": "array", "maxItems": 100, "items": { "type": "string", "maxLength": 1000 } },
           "description": "A dashboard report's variable values by name (an empty list: All); a variable left out takes the dashboard's starting value."
         },
-        "query": { "type": ["string", "null"], "maxLength": 4000, "description": "A query report's TQL: an aggregate, a metric query or a search filter; none: every event." },
+        "query": { "type": ["string", "null"], "maxLength": 4096, "description": "A query report's TQL: an aggregate, a metric query or a search filter; none: every event." },
         "signals": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "A query report's signals, by title." },
         "format": { "enum": ["pdf", "png", "csv", null], "description": "pdf or png (dashboard), csv (query)." },
         "cron": { "type": ["string", "null"], "maxLength": 100, "description": "A five-field cron expression (minute hour day-of-month month day-of-week) in timeZone; or intervalMinutes." },

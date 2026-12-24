@@ -43,9 +43,13 @@ public enum TemplateKinds
 /// </param>
 /// <param name="Owner">
 /// Who the reports an import creates or updates read as: the importer (<see cref="ReportOwner.Server"/> while sign-in is
-/// off), as a save in the UI makes them. Null (a startup import): a report it creates reads as the template's
-/// <see cref="ReportTemplate.Owner"/> when that names an enabled Editor, else has no owner (and doesn't run while sign-in
-/// is on until an Editor saves it); one it updates keeps its owner.
+/// off), as a save in the UI makes them. Null: see <paramref name="OwnersFromTemplate"/>.
+/// </param>
+/// <param name="OwnersFromTemplate">
+/// Without <paramref name="Owner"/>, a startup import (which has no user): a report it creates reads as the template's
+/// <see cref="ReportTemplate.Owner"/> when that names an enabled Editor or Admin, else has no owner (and doesn't run while
+/// sign-in is on until an Editor saves it); one it updates keeps its owner. Off (and no owner), reports are saved without
+/// one: a template never picks who a report reads as unless asked to here.
 /// </param>
 public sealed record TemplateImportOptions(
     bool DryRun = false,
@@ -53,7 +57,8 @@ public sealed record TemplateImportOptions(
     AuditActor? Actor = null,
     string Source = "API",
     AlertAccess? Alerts = null,
-    ReportOwner? Owner = null);
+    ReportOwner? Owner = null,
+    bool OwnersFromTemplate = false);
 
 /// <summary>One changed field of an object: its path in the template (<c>filter</c>, <c>panels[1].query</c>) and values (null: none).</summary>
 public sealed record TemplateChange(string Field, string? Before, string? After);
@@ -156,6 +161,12 @@ public sealed partial class TemplateService(
         }
 
         var reports = kinds.HasFlag(TemplateKinds.Reports) ? await _reports.ListAsync(cancellationToken) : null;
+        if (reports is not null && alerts is not null && await alerts.Reports.ChangeableIdsAsync(cancellationToken) is { } changeable)
+        {
+            // Only the reports the exporter could import again (#181): one whose owner reads more isn't theirs to update.
+            reports = [.. reports.Where(r => changeable.Contains(r.Id))];
+        }
+
         var plugins = channels is null ? null : await PluginNamesAsync(cancellationToken);
 
         var duplicates = new List<string>();
@@ -476,11 +487,8 @@ public sealed partial class TemplateService(
 
                     break;
                 case JsonArray array:
-                    if (array.Count > 0)
-                    {
-                        values[path] = string.Join(", ", array.Select(Text));
-                    }
-
+                    // An empty list is a value, not none: a report's variable with [] is All, left out its default.
+                    values[path] = array.Count == 0 ? "[]" : string.Join(", ", array.Select(Text));
                     break;
                 default:
                     values[path] = Text(value);
@@ -1109,13 +1117,19 @@ public sealed partial class TemplateService(
 
                     // The report as saved, with its dashboard's, signals' and channels' names.
                     var after = saved is null ? null : await service._reports.GetAsync(saved.Id, cancellationToken);
+
+                    // Owners are exported by name: another user of the same name (the first one deleted) is still a change.
+                    var unseen = before is not null && after is not null && before.OwnerId != after.OwnerId && before.OwnerName == after.OwnerName
+                        ? new[] { new TemplateChange("owner", $"{before.OwnerName ?? "none"} (another user)", after.OwnerName) }
+                        : null;
                     return new Applied<ReportTemplate>(
                         before is null ? null : ToTemplate(before),
                         after is null ? null : ToTemplate(after),
                         after?.Id,
                         after?.Title,
                         saveErrors is null ? Gone(after) : Rename(saveErrors, ("dashboardId", "dashboard")),
-                        warnings);
+                        warnings,
+                        Unseen: unseen);
                 },
                 cancellationToken);
         }
@@ -1145,17 +1159,24 @@ public sealed partial class TemplateService(
 
             if (match?.OwnerId is not null)
             {
+                // Kept, as decided; but one who can't run it any more is worth saying, since the template's owner is ignored.
+                if (service._auth.Value.Enabled && await service.EditorAsync(match.OwnerId, cancellationToken) is null)
+                {
+                    warnings.Add(
+                        $"It reads as {match.OwnerName ?? "its owner"}, who is no longer an enabled Editor or Admin (an update keeps its owner). {NeedsOwner}");
+                }
+
                 return (new ReportOwner(match.OwnerId, match.OwnerName), warnings);
             }
 
-            if (named is not null && await service.EditorNamedAsync(named, cancellationToken) is { } user)
+            if (named is not null && options.OwnersFromTemplate && await service.EditorNamedAsync(named, cancellationToken) is { } user)
             {
                 return (user, warnings);
             }
 
             if (service._auth.Value.Enabled)
             {
-                warnings.Add(named is null ? NeedsOwner : $"No enabled Editor or Admin is named “{named}” on this server. {NeedsOwner}");
+                warnings.Add(named is null || !options.OwnersFromTemplate ? NeedsOwner : $"No enabled Editor or Admin is named “{named}” on this server. {NeedsOwner}");
             }
 
             return (ReportOwner.Server, warnings);
@@ -1244,7 +1265,7 @@ public sealed partial class TemplateService(
 
             var savepoint = $"template_{(++_savepoint).ToString(CultureInfo.InvariantCulture)}";
             await transaction.CreateSavepointAsync(savepoint, cancellationToken);
-            var (before, after, id, savedName, errors, warnings, auditNote) = await apply();
+            var (before, after, id, savedName, errors, warnings, auditNote, unseen) = await apply();
             warnings ??= [];
             if (errors is { Count: > 0 } || after is null)
             {
@@ -1254,7 +1275,9 @@ public sealed partial class TemplateService(
                 return false;
             }
 
-            var changes = Diff(before, after);
+            var changes = Diff(before, after) is var diff && unseen is { Count: > 0 }
+                ? [.. diff, .. unseen.Where(u => diff.All(c => c.Field != u.Field))]
+                : diff;
             if (match is not null && changes.Count == 0)
             {
                 await transaction.RollbackToSavepointAsync(savepoint, cancellationToken);
@@ -1283,12 +1306,20 @@ public sealed partial class TemplateService(
     }
 
     /// <summary>The enabled user named <paramref name="name"/> (ignoring case) who is an Editor or Admin, or null.</summary>
-    private async Task<ReportOwner?> EditorNamedAsync(string name, CancellationToken cancellationToken)
+    private Task<ReportOwner?> EditorNamedAsync(string name, CancellationToken cancellationToken)
     {
         var normalized = _normalizer.NormalizeName(name);
+        return EditorWhereAsync(u => u.NormalizedUserName == normalized, cancellationToken);
+    }
+
+    /// <summary>The user <paramref name="id"/> if they are enabled and an Editor or Admin (so a report of theirs runs), or null.</summary>
+    private Task<ReportOwner?> EditorAsync(string id, CancellationToken cancellationToken) => EditorWhereAsync(u => u.Id == id, cancellationToken);
+
+    private async Task<ReportOwner?> EditorWhereAsync(System.Linq.Expressions.Expression<Func<TellTailUser, bool>> which, CancellationToken cancellationToken)
+    {
         var editors = Role.AtLeast(Role.Editor).Select(Role.Id).ToArray();
-        var user = await _db.Users.AsNoTracking()
-            .Where(u => u.NormalizedUserName == normalized && !u.Disabled && _db.UserRoles.Any(r => r.UserId == u.Id && editors.Contains(r.RoleId)))
+        var user = await _db.Users.AsNoTracking().Where(which)
+            .Where(u => !u.Disabled && _db.UserRoles.Any(r => r.UserId == u.Id && editors.Contains(r.RoleId)))
             .Select(u => new { u.Id, u.UserName })
             .FirstOrDefaultAsync(cancellationToken);
         return user is null ? null : new ReportOwner(user.Id, user.UserName);
@@ -1296,7 +1327,8 @@ public sealed partial class TemplateService(
 
     /// <summary>
     /// One object as an import applied it: as it was (null: created) and as saved (null: not saved), or the errors;
-    /// <c>Warnings</c> for the plan, <c>AuditNote</c> appended to its audit entry.
+    /// <c>Warnings</c> for the plan, <c>AuditNote</c> appended to its audit entry, <c>Unseen</c> changes the templates
+    /// can't show (they are the same, the objects differ).
     /// </summary>
     private sealed record Applied<T>(
         T? Before,
@@ -1305,6 +1337,7 @@ public sealed partial class TemplateService(
         string? SavedName,
         IReadOnlyDictionary<string, string[]>? Errors,
         IReadOnlyList<string>? Warnings = null,
-        string? AuditNote = null)
+        string? AuditNote = null,
+        IReadOnlyList<TemplateChange>? Unseen = null)
         where T : class;
 }
