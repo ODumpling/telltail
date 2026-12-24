@@ -3301,13 +3301,14 @@ export async function restartPluginInstance(id: number): Promise<void> {
 }
 
 /** Kinds of objects templates hold, as `GET /api/templates/export?kinds=` names them. */
-export type TemplateKind = 'signals' | 'dashboards' | 'channels' | 'alerts'
+export type TemplateKind = 'signals' | 'dashboards' | 'channels' | 'alerts' | 'reports'
 
 export const templateKinds: readonly { kind: TemplateKind; label: string }[] = [
   { kind: 'signals', label: 'Signals' },
   { kind: 'dashboards', label: 'Dashboards' },
   { kind: 'channels', label: 'Notification channels' },
   { kind: 'alerts', label: 'Alert rules' },
+  { kind: 'reports', label: 'Scheduled reports' },
 ]
 
 /** One changed field of an object (`panels[1].query`); null: no value. */
@@ -3317,7 +3318,7 @@ export type TemplateAction = 'create' | 'update' | 'unchanged' | 'skip'
 
 /** What an import does (or would do) with one object; `errors` (by field) keep the whole import from being saved. */
 export type TemplateItem = {
-  kind: 'signal' | 'dashboard' | 'channel' | 'alert'
+  kind: 'signal' | 'dashboard' | 'channel' | 'alert' | 'report'
   name: string
   action: TemplateAction
   changes: TemplateChange[]

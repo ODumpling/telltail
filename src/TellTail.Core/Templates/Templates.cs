@@ -3,8 +3,9 @@ using System.Text.Json.Serialization;
 namespace TellTail.Core.Templates;
 
 /// <summary>
-/// Config as code: signals, dashboards, notification channels and alert rules as portable, secret-free JSON templates.
-/// Objects are matched by name (title; name for channels, ignoring case) and refer to each other by name, never by id.
+/// Config as code: signals, dashboards, notification channels, alert rules and scheduled reports as portable, secret-free
+/// JSON templates. Objects are matched by name (title; name for channels, ignoring case) and refer to each other by name,
+/// never by id.
 /// A document is a bundle (<see cref="TemplateBundle"/>) or one object (<see cref="TemplateDocuments"/>); both start with
 /// <c>kind</c> and <c>version</c>. The published JSON schema (docs site, <c>schemas/templates-v1.json</c>) describes the
 /// same shapes; property order here is the order files are written in.
@@ -19,6 +20,7 @@ public static class TemplateFormat
     public const string Dashboard = "Dashboard";
     public const string Channel = "Channel";
     public const string AlertRule = "AlertRule";
+    public const string Report = "Report";
 
     /// <summary>Settings of a channel that are secrets: never exported, kept on update (<see cref="ChannelTemplate.Secrets"/>).</summary>
     public const string SecretUrl = "url";
@@ -31,12 +33,13 @@ public sealed record TemplateBundle(
     IReadOnlyList<SignalTemplate>? Signals = null,
     IReadOnlyList<DashboardTemplate>? Dashboards = null,
     IReadOnlyList<ChannelTemplate>? Channels = null,
-    IReadOnlyList<AlertRuleTemplate>? Alerts = null)
+    IReadOnlyList<AlertRuleTemplate>? Alerts = null,
+    IReadOnlyList<ReportTemplate>? Reports = null)
 {
-    public static TemplateBundle Empty { get; } = new([], [], [], []);
+    public static TemplateBundle Empty { get; } = new([], [], [], [], []);
 
     [JsonIgnore]
-    public int Count => (Signals?.Count ?? 0) + (Dashboards?.Count ?? 0) + (Channels?.Count ?? 0) + (Alerts?.Count ?? 0);
+    public int Count => (Signals?.Count ?? 0) + (Dashboards?.Count ?? 0) + (Channels?.Count ?? 0) + (Alerts?.Count ?? 0) + (Reports?.Count ?? 0);
 }
 
 /// <summary>A signal: a named, shared TQL filter.</summary>
@@ -152,6 +155,43 @@ public sealed record AlertRuleTemplate(
 /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
 /// <param name="MinHistory">History needed before it fires (<c>7d</c>).</param>
 public sealed record AnomalyTemplate(double Sensitivity, string Direction, string MinHistory, double MinDeviation = 0);
+
+/// <summary>
+/// A scheduled report; its dashboard, signals and email channels by title and name. Run state (the last slot, the latest
+/// run, the version) is never part of it.
+/// </summary>
+/// <param name="Kind"><c>dashboard</c> (the dashboard's panels as PDF or PNG) or <c>query</c> (a TQL query's result as CSV).</param>
+/// <param name="Dashboard">A dashboard report's dashboard, by title.</param>
+/// <param name="Variables">A dashboard report's variable values by name (an empty list: All); null: the dashboard's starting values.</param>
+/// <param name="Query">A query report's TQL; empty: every event.</param>
+/// <param name="Signals">A query report's signals, by title.</param>
+/// <param name="Format"><c>pdf</c> or <c>png</c> (dashboard), <c>csv</c> (query).</param>
+/// <param name="Cron">A five-field cron expression in <paramref name="TimeZone"/>; or <paramref name="IntervalMinutes"/>.</param>
+/// <param name="TimeZone">An IANA time zone; null: <c>UTC</c>.</param>
+/// <param name="TimeRange">What each run reads, ending at its slot: <c>24h</c>, <c>7d</c>, <c>previous-day</c>, <c>previous-week</c>, <c>previous-month</c>.</param>
+/// <param name="Recipients">Email addresses, comma-separated (personal data: leave them out, and name email channels, to keep them out of git).</param>
+/// <param name="Channels">Email channels it also goes to, by name.</param>
+/// <param name="Enabled">Whether a report the import creates runs (null: it does); an update keeps the server's.</param>
+/// <param name="Owner">
+/// Who it reads as, by user name (an enabled Editor or Admin): used by a startup apply that creates it. An import through
+/// the API makes the importer its owner, as a save does.
+/// </param>
+public sealed record ReportTemplate(
+    string Title,
+    string Kind,
+    string? Dashboard = null,
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? Variables = null,
+    string? Query = null,
+    IReadOnlyList<string>? Signals = null,
+    string? Format = null,
+    string? Cron = null,
+    int? IntervalMinutes = null,
+    string? TimeZone = null,
+    string? TimeRange = null,
+    string? Recipients = null,
+    IReadOnlyList<string>? Channels = null,
+    bool? Enabled = null,
+    string? Owner = null);
 
 /// <summary>A problem with a template document: where (<c>Source</c>: a file or <c>document 2</c>; <c>Path</c> in it) and what.</summary>
 public sealed record TemplateError(string Source, string? Path, string Message)

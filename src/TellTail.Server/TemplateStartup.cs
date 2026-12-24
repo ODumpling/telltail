@@ -9,7 +9,8 @@ namespace TellTail.Server;
 
 /// <summary>
 /// <c>Templates:*</c>: applying a template directory (the layout <c>telltail templates export --dir</c> writes, bundles,
-/// or both) when the server starts, so an environment's signals, dashboards, channels and alert rules come from files.
+/// or both) when the server starts, so an environment's signals, dashboards, channels, alert rules and reports come from
+/// files.
 /// </summary>
 public sealed class TemplateOptions
 {

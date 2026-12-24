@@ -2,13 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "templates-v1.json",
   "title": "TellTail templates, version 1",
-  "description": "Signals, dashboards, notification channels and alert rules as portable, secret-free templates. A document is a bundle, or one object in a single-object document. Objects are matched by name (title; name for channels), ignoring case, and refer to each other by name.",
+  "description": "Signals, dashboards, notification channels, alert rules and scheduled reports as portable, secret-free templates. A document is a bundle, or one object in a single-object document. Objects are matched by name (title; name for channels), ignoring case, and refer to each other by name.",
   "oneOf": [
     { "$ref": "#/$defs/bundleDocument" },
     { "$ref": "#/$defs/signalDocument" },
     { "$ref": "#/$defs/dashboardDocument" },
     { "$ref": "#/$defs/channelDocument" },
-    { "$ref": "#/$defs/alertRuleDocument" }
+    { "$ref": "#/$defs/alertRuleDocument" },
+    { "$ref": "#/$defs/reportDocument" }
   ],
   "$defs": {
     "schema": { "type": "string", "description": "Ignored: lets an editor find this schema." },
@@ -27,7 +28,8 @@
         "signals": { "type": "array", "items": { "$ref": "#/$defs/signal" } },
         "dashboards": { "type": "array", "items": { "$ref": "#/$defs/dashboard" } },
         "channels": { "type": "array", "items": { "$ref": "#/$defs/channel" } },
-        "alerts": { "type": "array", "items": { "$ref": "#/$defs/alertRule" } }
+        "alerts": { "type": "array", "items": { "$ref": "#/$defs/alertRule" } },
+        "reports": { "type": "array", "items": { "$ref": "#/$defs/report" } }
       }
     },
     "signalDocument": {
@@ -72,6 +74,17 @@
         "kind": { "const": "AlertRule" },
         "version": { "$ref": "#/$defs/version" },
         "spec": { "$ref": "#/$defs/alertRule" }
+      }
+    },
+    "reportDocument": {
+      "type": "object",
+      "required": ["kind", "version", "spec"],
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "$ref": "#/$defs/schema" },
+        "kind": { "const": "Report" },
+        "version": { "$ref": "#/$defs/version" },
+        "spec": { "$ref": "#/$defs/report" }
       }
     },
     "signal": {
@@ -216,6 +229,33 @@
           ],
           "description": "An anomaly condition instead of the threshold (operator and threshold are then unused); the window must be 1m to 1h."
         }
+      }
+    },
+    "report": {
+      "type": "object",
+      "description": "A scheduled report, its dashboard, signals and email channels by name. Never its run state.",
+      "required": ["title", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "$ref": "#/$defs/name" },
+        "kind": { "enum": ["dashboard", "query"], "description": "dashboard: the dashboard's panels as PDF or PNG; query: a TQL query's result as CSV." },
+        "dashboard": { "type": ["string", "null"], "minLength": 1, "maxLength": 200, "description": "A dashboard report's dashboard, by title." },
+        "variables": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "array", "maxItems": 100, "items": { "type": "string", "maxLength": 200 } },
+          "description": "A dashboard report's variable values by name (an empty list: All); a variable left out takes the dashboard's starting value."
+        },
+        "query": { "type": ["string", "null"], "maxLength": 4000, "description": "A query report's TQL: an aggregate, a metric query or a search filter; none: every event." },
+        "signals": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "A query report's signals, by title." },
+        "format": { "enum": ["pdf", "png", "csv", null], "description": "pdf or png (dashboard), csv (query)." },
+        "cron": { "type": ["string", "null"], "maxLength": 100, "description": "A five-field cron expression (minute hour day-of-month month day-of-week) in timeZone; or intervalMinutes." },
+        "intervalMinutes": { "type": ["integer", "null"], "minimum": 5, "maximum": 44640, "description": "Every this many minutes, counted from 1970-01-01T00:00Z; or cron." },
+        "timeZone": { "type": ["string", "null"], "maxLength": 64, "description": "An IANA time zone (Europe/Berlin); none: UTC." },
+        "timeRange": { "type": ["string", "null"], "maxLength": 32, "description": "What each run reads, ending at it: a duration (24h, 7d) or a calendar period (today, this-week, this-month, previous-day, previous-week, previous-month)." },
+        "recipients": { "type": ["string", "null"], "maxLength": 2000, "description": "Email addresses, comma-separated. Personal data: leave it out and name email channels to keep addresses out of git." },
+        "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Email channels it also goes to, by name." },
+        "enabled": { "type": ["boolean", "null"], "description": "Whether a report the import creates runs (none: it does); an update keeps the server's." },
+        "owner": { "type": ["string", "null"], "maxLength": 256, "description": "Who it reads as, by user name (an enabled Editor or Admin), when a startup apply creates it. An import through the API makes the importer its owner." }
       }
     }
   }

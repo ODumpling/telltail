@@ -435,6 +435,30 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task Templates_export_reports_to_their_folder_and_import_them_as_the_caller()
+    {
+        var token = await AccessTokenAsync();
+        var created = await _admin.PostAsJsonAsync(
+            "/api/reports",
+            new { title = "CLI report", kind = "query", query = "", format = "csv", intervalMinutes = 60, timeRange = "24h", recipients = "ops@telltail.test", enabled = false },
+            Ct);
+        Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Ct));
+        var dir = Path.Combine(_folder, "report-templates");
+
+        var export = await RunAsync(["templates", "export", "--dir", dir, "--kind", "reports", "--token", token]);
+        Assert.Equal(0, export.Code);
+        var file = Path.Combine(dir, "reports", "cli-report.json");
+        Assert.Contains("\"kind\": \"Report\"", await File.ReadAllTextAsync(file, Ct), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(dir, "signals")));
+
+        await File.WriteAllTextAsync(file, (await File.ReadAllTextAsync(file, Ct)).Replace("\"24h\"", "\"7d\"", StringComparison.Ordinal), Ct);
+        var plan = await RunAsync(["templates", "import", dir, "--dry-run", "--token", token]);
+        Assert.Equal(0, plan.Code);
+        Assert.Matches(@"update\s+report\s+CLI report\s+timeRange", plan.Out);
+        Assert.Contains("Dry run: 0 to create, 1 to update", plan.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Api_keys_are_created_from_options_listed_and_revoked()
     {
         var token = await AccessTokenAsync();

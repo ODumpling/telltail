@@ -28,6 +28,13 @@ public sealed class ReportAccess(RequestAccessScope access, AccessPolicyService 
     public Task<bool> MayChangeDashboardAsync(int dashboardId, CancellationToken cancellationToken) =>
         ReadsNoMoreAsync(r => r.DashboardId == dashboardId, cancellationToken);
 
+    /// <summary>
+    /// Whether the caller may update the report <paramref name="reportId"/> by importing a template (which makes them its
+    /// owner): only one whose owner reads no more than they may, as alert rules they can't see aren't updated.
+    /// </summary>
+    public Task<bool> MayChangeReportAsync(int reportId, CancellationToken cancellationToken) =>
+        ReadsNoMoreAsync(r => r.Id == reportId, cancellationToken);
+
     /// <summary>Whether the caller may change the signal <paramref name="signalId"/>.</summary>
     public Task<bool> MayChangeSignalAsync(int signalId, CancellationToken cancellationToken) =>
         ReadsNoMoreAsync(r => r.Signals.Any(s => s.Id == signalId), cancellationToken);

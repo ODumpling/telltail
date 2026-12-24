@@ -141,7 +141,7 @@ describe('Settings > Templates', () => {
   it('downloads the chosen kinds as one bundle', async () => {
     const user = userEvent.setup()
     const calls = stub({
-      'GET /api/templates/export?kinds=signals,alerts': () => new Response('{"kind":"Bundle","version":1}\n', { headers: { 'Content-Type': 'application/json' } }),
+      'GET /api/templates/export?kinds=signals,alerts,reports': () => new Response('{"kind":"Bundle","version":1}\n', { headers: { 'Content-Type': 'application/json' } }),
     })
 
     renderApp('/settings/templates')
@@ -152,7 +152,40 @@ describe('Settings > Templates', () => {
     await waitFor(() => expect(saved).toHaveLength(1))
     expect(saved[0].name).toMatch(/^telltail-templates-\d{8}T\d{6}Z\.json$/)
     expect(await saved[0].blob.text()).toBe('{"kind":"Bundle","version":1}\n')
-    expect(calls.some((c) => c.url === '/api/templates/export?kinds=signals,alerts')).toBe(true)
+    expect(calls.some((c) => c.url === '/api/templates/export?kinds=signals,alerts,reports')).toBe(true)
+  })
+
+  it('imports scheduled reports, with their warnings, and refreshes the reports', async () => {
+    const user = userEvent.setup()
+    const reportPlan: TemplateImportResult = {
+      ...plan,
+      summary: { create: 1, update: 0, unchanged: 0, skip: 0, invalid: 0 },
+      items: [
+        {
+          kind: 'report',
+          name: 'Weekly',
+          action: 'create',
+          changes: [{ field: 'title', before: null, after: 'Weekly' }],
+          warnings: ['Its owner in the template (alice) is ignored: an import makes you its owner, as a save does.'],
+          errors: {},
+        },
+      ],
+    }
+    stub({
+      'POST /api/templates/import?dryRun=true': () => Response.json(reportPlan),
+      'POST /api/templates/import': () => Response.json({ ...reportPlan, dryRun: false, applied: true } satisfies TemplateImportResult),
+    })
+    const { queryClient } = renderApp('/settings/templates')
+    queryClient.setQueryData(['reports'], [])
+
+    await user.upload(await screen.findByLabelText('Template files'), file('weekly.json', '{"kind":"Report","version":1,"spec":{"title":"Weekly","kind":"query"}}'))
+    await user.click(screen.getByRole('button', { name: 'Preview changes' }))
+    const region = await screen.findByRole('region', { name: 'Import plan' })
+    expect(within(region).getAllByRole('row')[1]).toHaveTextContent('CreateReportWeekly')
+
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(await screen.findByText(/Report “Weekly”: Its owner in the template \(alice\) is ignored/)).toBeInTheDocument()
+    expect(queryClient.getQueryState(['reports'])?.isInvalidated).toBe(true)
   })
 
   it('is for Editors: Viewers don’t see it', async () => {

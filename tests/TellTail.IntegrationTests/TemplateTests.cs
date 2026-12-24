@@ -21,7 +21,7 @@ namespace TellTail.IntegrationTests;
 /// unchanged, skip), dry runs, all-or-nothing validation, permissions, audit entries, startup apply, and the published
 /// schema matching the template types.
 /// </summary>
-public sealed class TemplateTests : IAsyncDisposable
+public sealed partial class TemplateTests : IAsyncDisposable
 {
     private const string WebhookSecret = "webhook-signing-secret-value";
     private const string PagerToken = "pager-routing-key-value";
@@ -940,11 +940,12 @@ public sealed class TemplateTests : IAsyncDisposable
             [new SignalTemplate("Errors", "@Level = 'Error'"), new SignalTemplate("errors?", "x = 1", "G")],
             [new DashboardTemplate("Ops board", "1h", null, null, [new PanelTemplate("Count", "select count(*)", "value", 3, 1)])],
             [new ChannelTemplate("Ops: hook", "webhook", "http://example.test/hook")],
-            [new AlertRuleTemplate("Spike", "count", ">", 1.5, "5m", "1m", "0s", Signals: ["errors?", "Errors"])]);
+            [new AlertRuleTemplate("Spike", "count", ">", 1.5, "5m", "1m", "0s", Signals: ["errors?", "Errors"])],
+            [new ReportTemplate("Weekly: errors", "query", Signals: ["errors?", "Errors"], Format: "csv", IntervalMinutes: 60, TimeRange: "7d", Owner: "alice")]);
 
         var files = TemplateDocuments.ToFiles(bundle);
         Assert.Equal(
-            ["signals/errors.json", "signals/errors-2.json", "dashboards/ops-board.json", "channels/ops-hook.json", "alerts/spike.json"],
+            ["signals/errors.json", "signals/errors-2.json", "dashboards/ops-board.json", "channels/ops-hook.json", "alerts/spike.json", "reports/weekly-errors.json"],
             files.Select(f => f.Path));
         Assert.StartsWith("{\n  \"kind\": \"Signal\",\n  \"version\": 1,\n  \"spec\": {\n    \"title\": \"Errors\",", files[0].Json, StringComparison.Ordinal);
         Assert.Contains("\"filter\": \"@Level = 'Error'\"", files[0].Json, StringComparison.Ordinal);

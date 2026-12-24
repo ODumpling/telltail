@@ -15,7 +15,7 @@ namespace TellTail.Cli;
 public static class TemplateCommands
 {
     public static Command Create(CliHost host, GlobalOptions global) =>
-        new("templates", "Config as code: export and import signals, dashboards, channels and alert rules as JSON templates (Editor).")
+        new("templates", "Config as code: export and import signals, dashboards, channels, alert rules and reports as JSON templates (Editor).")
         {
             Export(host, global),
             Import(host, global),
@@ -25,13 +25,13 @@ public static class TemplateCommands
     {
         var kinds = new Option<string[]>("--kind")
         {
-            Description = "Export only these kinds (repeatable): signals, dashboards, channels, alerts (default: all)",
+            Description = "Export only these kinds (repeatable): signals, dashboards, channels, alerts, reports (default: all)",
         };
-        kinds.AcceptOnlyFromAmong("signals", "dashboards", "channels", "alerts");
+        kinds.AcceptOnlyFromAmong("signals", "dashboards", "channels", "alerts", "reports");
         var file = new Option<string?>("--file", "-f") { Description = "Write the bundle to this file instead of standard output" };
         var dir = new Option<string?>("--dir", "-d")
         {
-            Description = "Write one file per object under this directory (signals/, dashboards/, channels/, alerts/); "
+            Description = "Write one file per object under this directory (signals/, dashboards/, channels/, alerts/, reports/); "
                 + "*.json files left in those folders from an earlier export are removed",
         };
         var command = new Command("export", "Export as templates: no secrets, references by name, sorted for clean diffs.") { kinds, file, dir };
@@ -188,6 +188,7 @@ public static class TemplateCommands
             "signals" => TemplateDocuments.SignalsFolder,
             "dashboards" => TemplateDocuments.DashboardsFolder,
             "channels" => TemplateDocuments.ChannelsFolder,
+            "reports" => TemplateDocuments.ReportsFolder,
             _ => TemplateDocuments.AlertsFolder,
         })];
 

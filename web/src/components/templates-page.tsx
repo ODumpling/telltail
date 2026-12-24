@@ -17,8 +17,8 @@ import { exportFileName, saveFile } from '@/lib/export'
 import { useMounted } from '@/lib/use-mounted'
 
 /**
- * Settings › Templates (Editors): config as code. Export signals, dashboards, notification channels and alert rules as
- * one JSON bundle (no secrets, references by name); import template files with a dry run first: the plan shows what
+ * Settings › Templates (Editors): config as code. Export signals, dashboards, notification channels, alert rules and
+ * scheduled reports as one JSON bundle (no secrets, references by name); import template files with a dry run first: the plan shows what
  * each object would get (create, update with the changed fields, unchanged, skip), then Apply saves it all at once.
  */
 export function TemplatesPage() {
@@ -29,9 +29,10 @@ export function TemplatesPage() {
           Templates
         </h2>
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-          Move signals, dashboards, notification channels and alert rules between servers as JSON templates. Objects are
-          matched by name: an import creates what is missing and updates what differs. Secrets (tokens, signing secrets,
-          webhook, Slack and Teams URLs) are never exported; imported channels keep the ones they have here.
+          Move signals, dashboards, notification channels, alert rules and scheduled reports between servers as JSON
+          templates. Objects are matched by name: an import creates what is missing and updates what differs. Secrets
+          (tokens, signing secrets, webhook, Slack and Teams URLs) are never exported; imported channels keep the ones
+          they have here. Reports you import read as you, as when you save one.
         </p>
       </div>
       <ExportSection />
@@ -110,7 +111,7 @@ function ImportSection() {
       setOutcome(result)
       setPlan(result.applied ? null : result)
       if (result.applied) {
-        for (const key of [['signals'], ['dashboards'], ['alerts'], ['workspaces']]) void queryClient.invalidateQueries({ queryKey: key })
+        for (const key of [['signals'], ['dashboards'], ['alerts'], ['reports'], ['workspaces']]) void queryClient.invalidateQueries({ queryKey: key })
       }
     },
   })
@@ -226,6 +227,7 @@ const kindLabel: Record<TemplateItem['kind'], string> = {
   dashboard: 'Dashboard',
   channel: 'Channel',
   alert: 'Alert rule',
+  report: 'Report',
 }
 
 const actionLabel: Record<TemplateItem['action'], string> = {

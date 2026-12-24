@@ -3,7 +3,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Options;
 using TellTail.Alerts;
 using TellTail.Core.Templates;
 using TellTail.Data;
@@ -11,7 +13,9 @@ using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
 using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
+using TellTail.Data.Reports;
 using TellTail.Data.Signals;
+using TellTail.Data.Users;
 
 namespace TellTail.Server;
 
@@ -24,7 +28,8 @@ public enum TemplateKinds
     Dashboards = 2,
     Channels = 4,
     Alerts = 8,
-    All = Signals | Dashboards | Channels | Alerts,
+    Reports = 16,
+    All = Signals | Dashboards | Channels | Alerts | Reports,
 }
 
 /// <param name="DryRun">Work out and check every change, then roll it all back.</param>
@@ -34,10 +39,21 @@ public enum TemplateKinds
 /// <param name="Alerts">
 /// The importer's view of alert rules when an access policy may restrict them (#181): the rules they create or update
 /// run as them, and one they can't see is never updated; nor is a signal, channel or dashboard they may not change
-/// (<see cref="ReportAccess"/>). Null (a startup import): rules read everything.
+/// (<see cref="ReportAccess"/>), nor a report that reads more than they may. Null (a startup import): rules read everything.
+/// </param>
+/// <param name="Owner">
+/// Who the reports an import creates or updates read as: the importer (<see cref="ReportOwner.Server"/> while sign-in is
+/// off), as a save in the UI makes them. Null (a startup import): a report it creates reads as the template's
+/// <see cref="ReportTemplate.Owner"/> when that names an enabled Editor, else has no owner (and doesn't run while sign-in
+/// is on until an Editor saves it); one it updates keeps its owner.
 /// </param>
 public sealed record TemplateImportOptions(
-    bool DryRun = false, bool CreateOnly = false, AuditActor? Actor = null, string Source = "API", AlertAccess? Alerts = null);
+    bool DryRun = false,
+    bool CreateOnly = false,
+    AuditActor? Actor = null,
+    string Source = "API",
+    AlertAccess? Alerts = null,
+    ReportOwner? Owner = null);
 
 /// <summary>One changed field of an object: its path in the template (<c>filter</c>, <c>panels[1].query</c>) and values (null: none).</summary>
 public sealed record TemplateChange(string Field, string? Before, string? After);
@@ -45,7 +61,7 @@ public sealed record TemplateChange(string Field, string? Before, string? After)
 /// <summary>
 /// What an import does (or would do) with one object of the template.
 /// </summary>
-/// <param name="Kind"><c>signal</c>, <c>dashboard</c>, <c>channel</c> or <c>alert</c>.</param>
+/// <param name="Kind"><c>signal</c>, <c>dashboard</c>, <c>channel</c>, <c>alert</c> or <c>report</c>.</param>
 /// <param name="Name">Its title (name for channels), as in the template.</param>
 /// <param name="Action">
 /// <c>create</c>, <c>update</c>, <c>unchanged</c> or <c>skip</c> (exists, and the import only creates); with errors, what
@@ -72,7 +88,8 @@ public sealed record TemplateSummary(int Create, int Update, int Unchanged, int 
 public sealed record TemplateImportResult(bool DryRun, bool CreateOnly, bool Applied, bool Valid, TemplateSummary Summary, IReadOnlyList<TemplateItem> Items);
 
 /// <summary>
-/// Exports signals, dashboards, notification channels and alert rules as templates (<see cref="TemplateBundle"/>), and
+/// Exports signals, dashboards, notification channels, alert rules and scheduled reports as templates
+/// (<see cref="TemplateBundle"/>), and
 /// imports them: each object is matched by name (ignoring case) and created, updated or left unchanged, in one transaction
 /// (all or nothing), with references between them resolved by name. Every change goes through the object's own service,
 /// so it is checked exactly as an edit in the UI is. Secrets are never exported; an imported channel keeps the existing
@@ -85,21 +102,36 @@ public sealed partial class TemplateService(
     DashboardService dashboardService,
     NotificationChannelService channelService,
     AlertRuleService ruleService,
+    ReportService reportService,
     IAuditLog audit,
-    TemplateGate gate)
+    TemplateGate gate,
+    ILookupNormalizer normalizer,
+    IOptions<AuthOptions> auth,
+    IOptions<ReportOptions> reportOptions)
 {
     private readonly MetadataDbContext _db = db;
     private readonly SignalService _signals = signalService;
     private readonly DashboardService _dashboards = dashboardService;
     private readonly NotificationChannelService _channels = channelService;
     private readonly AlertRuleService _rules = ruleService;
+    private readonly ReportService _reports = reportService;
     private readonly IAuditLog _audit = audit;
     private readonly TemplateGate _gate = gate;
+    private readonly ILookupNormalizer _normalizer = normalizer;
+    private readonly IOptions<AuthOptions> _auth = auth;
+    private readonly IOptions<ReportOptions> _reportOptions = reportOptions;
 
     public const string SignalItem = "signal";
     public const string DashboardItem = "dashboard";
     public const string ChannelItem = "channel";
     public const string AlertItem = "alert";
+    public const string ReportItem = "report";
+
+    /// <summary>
+    /// What a report a startup apply leaves without an owner says while sign-in is on: it reads as nobody, so it fails
+    /// (<see cref="ReportRunner"/>) until an Editor saves it.
+    /// </summary>
+    public const string NeedsOwner = "Needs an owner: it doesn't run until an Editor saves it.";
 
     /// <summary>Longest value shown in a change.</summary>
     public const int MaxChangeValueLength = 300;
@@ -123,6 +155,7 @@ public sealed partial class TemplateService(
             rules = [.. (await alerts.VisibleAsync(rules, cancellationToken)).Select(v => v.Rule)];
         }
 
+        var reports = kinds.HasFlag(TemplateKinds.Reports) ? await _reports.ListAsync(cancellationToken) : null;
         var plugins = channels is null ? null : await PluginNamesAsync(cancellationToken);
 
         var duplicates = new List<string>();
@@ -130,6 +163,7 @@ public sealed partial class TemplateService(
         Duplicates(DashboardItem, dashboards?.Select(d => d.Title));
         Duplicates(ChannelItem, channels?.Select(c => c.Name));
         Duplicates(AlertItem, rules?.Select(r => r.Title));
+        Duplicates(ReportItem, reports?.Select(r => r.Title));
         if (duplicates.Count > 0)
         {
             return (null, duplicates);
@@ -139,7 +173,8 @@ public sealed partial class TemplateService(
             signals?.Select(ToTemplate).ToList(),
             dashboards?.Select(ToTemplate).ToList(),
             channels?.Select(c => ToTemplate(c, plugins!)).ToList(),
-            rules?.Select(ToTemplate).ToList()), []);
+            rules?.Select(ToTemplate).ToList(),
+            reports?.Select(ToTemplate).ToList()), []);
 
         void Duplicates(string kind, IEnumerable<string>? names)
         {
@@ -151,8 +186,8 @@ public sealed partial class TemplateService(
     }
 
     /// <summary>
-    /// Creates or updates every object of <paramref name="bundle"/> (signals, then channels, dashboards and alert rules,
-    /// so references resolve to objects created in the same import), in one transaction: saved only if every object is
+    /// Creates or updates every object of <paramref name="bundle"/> (signals, then channels, dashboards, alert rules and
+    /// reports, so references resolve to objects created in the same import), in one transaction: saved only if every object is
     /// valid (and not a dry run), else rolled back. Audited per object and once for the import.
     /// </summary>
     public async Task<TemplateImportResult> ImportAsync(
@@ -376,6 +411,27 @@ public sealed partial class TemplateService(
             : null);
 
     /// <summary>
+    /// The report with its dashboard, signals and channels by name (loaded with it), what is empty left out, and
+    /// <c>enabled</c> only when it is off. Never its run state.
+    /// </summary>
+    public static ReportTemplate ToTemplate(Report report) => new(
+        report.Title,
+        ReportService.KindName(report.Kind),
+        report.Dashboard?.Title,
+        report.Variables.Count == 0 ? null : report.Variables.ToDictionary(v => v.Key, v => (IReadOnlyList<string>)[.. v.Value], StringComparer.Ordinal),
+        string.IsNullOrEmpty(report.Query) ? null : report.Query,
+        report.Signals.Count == 0 ? null : [.. report.Signals.Select(s => s.Title).Order(TemplateDocuments.NameComparer)],
+        ReportService.FormatName(report.Format),
+        report.Cron,
+        report.IntervalMinutes,
+        report.TimeZone,
+        report.TimeRange,
+        report.Recipients,
+        report.Channels.Count == 0 ? null : [.. report.Channels.Select(c => c.Name).Order(TemplateDocuments.NameComparer)],
+        report.Enabled ? null : false,
+        report.OwnerName);
+
+    /// <summary>
     /// The fields that differ between two templates of one object (<paramref name="before"/> null: a create, every field
     /// set), by path: objects and lists of objects are walked (<c>panels[1].query</c>), lists of names joined. Values
     /// are cut to <see cref="MaxChangeValueLength"/>. A channel's <c>secrets</c> are left out (they are warnings).
@@ -446,6 +502,7 @@ public sealed partial class TemplateService(
         /// <summary>Names (per kind) of template objects that couldn't be imported: references to them say so.</summary>
         private readonly HashSet<string> _failedSignals = new(TemplateDocuments.NameComparer);
         private readonly HashSet<string> _failedChannels = new(TemplateDocuments.NameComparer);
+        private readonly HashSet<string> _failedDashboards = new(TemplateDocuments.NameComparer);
 
         private int _savepoint;
 
@@ -455,6 +512,7 @@ public sealed partial class TemplateService(
             var channels = bundle.Channels ?? [];
             var dashboards = bundle.Dashboards ?? [];
             var alerts = bundle.Alerts ?? [];
+            var reports = bundle.Reports ?? [];
 
             // Names are matched trimmed (as the services save them), against the server's objects and those this import
             // created so far (added to the lists as they are created).
@@ -491,7 +549,10 @@ public sealed partial class TemplateService(
             foreach (var template in dashboards)
             {
                 var error = dashboardDuplicates.Contains(template.Title.Trim()) ? "Another dashboard in the template has this title." : null;
-                await ImportDashboardAsync(template, existingDashboards, error, cancellationToken);
+                if (!await ImportDashboardAsync(template, existingDashboards, error, cancellationToken))
+                {
+                    _failedDashboards.Add(template.Title.Trim());
+                }
             }
 
             // Signals and channels as they are now, in this import's transaction (with the ones it created).
@@ -505,6 +566,21 @@ public sealed partial class TemplateService(
             {
                 var error = ruleDuplicates.Contains(template.Title.Trim()) ? "Another alert rule in the template has this title." : null;
                 await ImportRuleAsync(template, existingRules, signalNames, channelNames, error, cancellationToken);
+            }
+
+            if (reports.Count == 0)
+            {
+                return;
+            }
+
+            var dashboardNames = (await _db.Dashboards.AsNoTracking().Select(d => new { d.Id, d.Title }).ToListAsync(cancellationToken))
+                .Select(d => (d.Id, Name: d.Title)).ToList();
+            var existingReports = await _db.Reports.AsNoTracking().ToListAsync(cancellationToken);
+            var reportDuplicates = Duplicated(reports.Select(r => r.Title));
+            foreach (var template in reports)
+            {
+                var error = reportDuplicates.Contains(template.Title.Trim()) ? "Another report in the template has this title." : null;
+                await ImportReportAsync(template, existingReports, dashboardNames, signalNames, channelNames, error, cancellationToken);
             }
         }
 
@@ -915,6 +991,176 @@ public sealed partial class TemplateService(
                 cancellationToken);
         }
 
+        private async Task<bool> ImportReportAsync(
+            ReportTemplate template,
+            List<Report> existing,
+            IReadOnlyList<(int Id, string Name)> dashboardNames,
+            IReadOnlyList<(int Id, string Name)> signalNames,
+            IReadOnlyList<(int Id, string Name)> channelNames,
+            string? error,
+            CancellationToken cancellationToken)
+        {
+            var (match, ambiguous) = Match(existing, r => r.Title, template.Title, "reports");
+            var errors = new Dictionary<string, string[]>();
+            if ((error ?? ambiguous) is { } problem)
+            {
+                errors["title"] = [problem];
+            }
+
+            if (options.Alerts is { } access && match is not null && !options.CreateOnly && !errors.ContainsKey("title")
+                && !await access.Reports.MayChangeReportAsync(match.Id, cancellationToken))
+            {
+                // Saved, it would read as them; but one they can't update shouldn't be taken over: another title creates theirs.
+                errors["title"] = ["A report with this title reads what an access policy keeps from you: give yours another title."];
+            }
+
+            // What belongs to the other kind is refused, not dropped: the report would differ from its template.
+            var kind = template.Kind?.Trim().ToLowerInvariant();
+            if (kind == "query")
+            {
+                if (template.Dashboard is not null)
+                {
+                    errors["dashboard"] = ["A query report has no dashboard: leave it out."];
+                }
+
+                if (template.Variables is not null)
+                {
+                    errors["variables"] = ["Only a dashboard report has variables: leave them out."];
+                }
+            }
+            else if (kind == "dashboard")
+            {
+                if (template.Query is not null)
+                {
+                    errors["query"] = ["A dashboard report has no query: leave it out."];
+                }
+
+                if (template.Signals is not null)
+                {
+                    errors["signals"] = ["Only a query report has signals: leave them out."];
+                }
+            }
+
+            int? dashboardId = null;
+            if (kind == "dashboard" && template.Dashboard is not null && !errors.ContainsKey("dashboard"))
+            {
+                dashboardId = Resolve([template.Dashboard], "dashboard", _failedDashboards, "dashboard", dashboardNames, errors) is [var id] ? id : null;
+            }
+
+            var signalIds = kind == "query" ? Resolve(template.Signals, "signals", _failedSignals, "signal", signalNames, errors) : null;
+            var channelIds = Resolve(template.Channels, "channels", _failedChannels, "channel", channelNames, errors);
+            if (errors.Count > 0)
+            {
+                Items.Add(new TemplateItem(ReportItem, template.Title, match is null ? "create" : "update", [], [], errors));
+                return false;
+            }
+
+            var (owner, warnings) = await OwnerAsync(template, match, cancellationToken);
+
+            // Enabling is operational state (someone pauses a report while its recipients are away): a template sets it
+            // only on the reports it creates, and an update keeps the server's.
+            var input = new ReportInput(
+                template.Title,
+                template.Kind,
+                dashboardId,
+                template.Variables?.ToDictionary(v => v.Key, v => (IReadOnlyList<string?>?)v.Value?.ToList()),
+                kind == "query" ? template.Query ?? "" : template.Query,
+                signalIds,
+                template.Format,
+                template.Cron,
+                template.IntervalMinutes,
+                template.TimeZone,
+                template.TimeRange,
+                template.Recipients,
+                channelIds,
+                match?.Enabled ?? template.Enabled ?? true);
+            return await ApplyAsync<ReportTemplate>(
+                ReportItem,
+                template.Title,
+                match,
+                AuditTargets.Report,
+                match is null ? AuditActions.ReportCreate : AuditActions.ReportUpdate,
+                async () =>
+                {
+                    Report? before = null, saved;
+                    Dictionary<string, string[]>? saveErrors;
+                    if (match is null)
+                    {
+                        (saved, saveErrors, var full) = await service._reports.CreateAsync(input, owner, cancellationToken);
+                        if (full)
+                        {
+                            saveErrors = new() { ["title"] = [$"There can be at most {service._reportOptions.Value.MaxReports.ToString(CultureInfo.InvariantCulture)} reports on this server."] };
+                        }
+                        else if (saved is not null)
+                        {
+                            existing.Add(saved);
+                        }
+                    }
+                    else
+                    {
+                        (before, saved, saveErrors, var conflict) = await service._reports.UpdateAsync(match.Id, input, owner, cancellationToken);
+                        if (conflict)
+                        {
+                            saveErrors = new() { ["title"] = ["The report was saved meanwhile; import again."] };
+                        }
+
+                        saveErrors ??= Gone(saved);
+                    }
+
+                    // The report as saved, with its dashboard's, signals' and channels' names.
+                    var after = saved is null ? null : await service._reports.GetAsync(saved.Id, cancellationToken);
+                    return new Applied<ReportTemplate>(
+                        before is null ? null : ToTemplate(before),
+                        after is null ? null : ToTemplate(after),
+                        after?.Id,
+                        after?.Title,
+                        saveErrors is null ? Gone(after) : Rename(saveErrors, ("dashboardId", "dashboard")),
+                        warnings);
+                },
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// Who a report reads as once imported, and what to say about it. An import through the API: the importer, as a
+        /// save makes them (the template's owner, if someone else, is ignored: else an Editor could make a report read as
+        /// an Admin). A startup apply: on create, the template's owner if that is an enabled Editor or Admin; on update,
+        /// the report's owner (one that has none takes the template's, as on create). Without one while sign-in is on, it
+        /// doesn't run (<see cref="NeedsOwner"/>).
+        /// </summary>
+        private async Task<(ReportOwner Owner, List<string> Warnings)> OwnerAsync(ReportTemplate template, Report? match, CancellationToken cancellationToken)
+        {
+            var warnings = new List<string>();
+            var named = string.IsNullOrWhiteSpace(template.Owner) ? null : template.Owner.Trim();
+            if (options.Owner is { } importer)
+            {
+                if (named is not null && !TemplateDocuments.NameComparer.Equals(named, importer.Name))
+                {
+                    warnings.Add(importer.Id is null
+                        ? $"Its owner in the template ({named}) is ignored: sign-in is off, so it reads as the server."
+                        : $"Its owner in the template ({named}) is ignored: an import makes you its owner, as a save does.");
+                }
+
+                return (importer, warnings);
+            }
+
+            if (match?.OwnerId is not null)
+            {
+                return (new ReportOwner(match.OwnerId, match.OwnerName), warnings);
+            }
+
+            if (named is not null && await service.EditorNamedAsync(named, cancellationToken) is { } user)
+            {
+                return (user, warnings);
+            }
+
+            if (service._auth.Value.Enabled)
+            {
+                warnings.Add(named is null ? NeedsOwner : $"No enabled Editor or Admin is named “{named}” on this server. {NeedsOwner}");
+            }
+
+            return (ReportOwner.Server, warnings);
+        }
+
         /// <summary>
         /// The ids of the named objects (<paramref name="existing"/>: as they are now, in this import's transaction), or
         /// null with the errors (under <paramref name="field"/>) if a name matches none or several.
@@ -1034,6 +1280,18 @@ public sealed partial class TemplateService(
             Items.Add(new TemplateItem(kind, name, match is null ? "create" : "update", changes, warnings, new Dictionary<string, string[]>()));
             return true;
         }
+    }
+
+    /// <summary>The enabled user named <paramref name="name"/> (ignoring case) who is an Editor or Admin, or null.</summary>
+    private async Task<ReportOwner?> EditorNamedAsync(string name, CancellationToken cancellationToken)
+    {
+        var normalized = _normalizer.NormalizeName(name);
+        var editors = Role.AtLeast(Role.Editor).Select(Role.Id).ToArray();
+        var user = await _db.Users.AsNoTracking()
+            .Where(u => u.NormalizedUserName == normalized && !u.Disabled && _db.UserRoles.Any(r => r.UserId == u.Id && editors.Contains(r.RoleId)))
+            .Select(u => new { u.Id, u.UserName })
+            .FirstOrDefaultAsync(cancellationToken);
+        return user is null ? null : new ReportOwner(user.Id, user.UserName);
     }
 
     /// <summary>
