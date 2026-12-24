@@ -94,19 +94,44 @@ public sealed class DuckDbDialect : ISqlDialect
     public SqlFragment ToNumber(SqlFragment expression, string name) => Let(expression, name, text =>
         NullIfNotFinite($"CASE WHEN regexp_full_match({text}, '{ISqlDialect.NumberPattern}') THEN TRY_CAST({text} AS DOUBLE) END"));
 
+    // As TqlText.Number: a whole number by NumberKey's integer text (a CASE runs only the branch it takes, so no cast
+    // sees a number outside its type), any other from its integer part i and fraction f (see TqlText.Number), each cast
+    // to an integer first. || is NULL for NULL (concat would skip it).
+    public SqlFragment NumberText(SqlFragment number, string name) => Let(number, name, d =>
+    {
+        var size = $"abs({d})";
+        var integer = $"trunc({size})";
+        return Let($"floor(({size} - {integer}) * CAST(1000000 AS DOUBLE) + CAST(0.5 AS DOUBLE))", name + "f", f =>
+            $"CASE WHEN NOT isfinite({d}) THEN NULL "
+            + $"WHEN {d} = trunc({d}) THEN CASE WHEN {d} >= {ISqlDialect.MinInt64} AND {d} < {ISqlDialect.MaxInt64Exclusive} THEN CAST(CAST({d} AS BIGINT) AS VARCHAR) "
+            + $"WHEN {d} >= 0 AND {d} < {ISqlDialect.MaxUInt64Exclusive} THEN CAST(CAST({d} AS UBIGINT) AS VARCHAR) END "
+            + $"ELSE CASE WHEN {d} < 0 AND ({integer} > 0 OR {f} > 0) THEN '-' ELSE '' END "
+            + $"|| CAST(CAST({integer} AS BIGINT) + CASE WHEN {f} = 1000000 THEN 1 ELSE 0 END AS VARCHAR) "
+            + $"|| CASE WHEN {f} > 0 AND {f} < 1000000 THEN '.' || rtrim(lpad(CAST(CAST({f} AS BIGINT) AS VARCHAR), 6, '0'), '0') ELSE '' END END");
+    });
+
+    public string IntegerText(string integer) => $"CAST({integer} AS VARCHAR)";
+
     public string UuidText(string expression) => $"CAST({expression} AS VARCHAR)";
 
     public string JsonTextValue(string text, SqlType type) => JsonValue(text, "'$'", type);
 
     public string LookupKey(string value, string timestamp) => value;
 
-    // Each chunk read as a list of rows, the lists joined, one row per element.
-    public string LookupRelation(IReadOnlyList<string> chunks, int columns, string name)
+    // Each chunk read as a list of rows, the lists joined, one row per element. Ignoring case, each row with its position
+    // (generate_subscripts beside unnest, over the list read once), and per lower-cased key the row at the least: arg_min
+    // of the whole row (it skips only a NULL row, never a cell).
+    public string LookupRelation(IReadOnlyList<string> chunks, int columns, string name, bool ignoreCase)
     {
         var rows = chunks.Count == 0 ? "from_json('[]', '[[\"VARCHAR\"]]')"
             : $"flatten([{string.Join(", ", chunks.Select(c => $"from_json({c}, '[[\"VARCHAR\"]]')"))}])";
-        var select = string.Join(", ", Enumerable.Range(0, columns).Select(i => $"{name}_r[{i + 2}] AS {name}_{i}").Prepend($"{name}_r[1] AS {name}_k"));
-        return $"(SELECT {select} FROM (SELECT unnest({rows}) AS {name}_r) AS {name}_u) AS {name}";
+        var key = ignoreCase ? $"{ToLower($"{name}_r[1]")} AS {name}_k" : $"{name}_r[1] AS {name}_k";
+        var select = string.Join(", ", Enumerable.Range(0, columns).Select(i => $"{name}_r[{i + 2}] AS {name}_{i}").Prepend(key));
+        var unnested = ignoreCase
+            ? $"(SELECT arg_min({name}_r, {name}_i) AS {name}_r FROM (SELECT unnest({name}_l) AS {name}_r, generate_subscripts({name}_l, 1) AS {name}_i "
+                + $"FROM (SELECT {rows} AS {name}_l)) GROUP BY {ToLower($"{name}_r[1]")})"
+            : $"(SELECT unnest({rows}) AS {name}_r)";
+        return $"(SELECT {select} FROM {unnested} AS {name}_u) AS {name}";
     }
 
     // Integers keep their text; a non-integer JSON number (1.0, 1e2) is keyed by its double value.

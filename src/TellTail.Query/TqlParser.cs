@@ -1700,6 +1700,7 @@ public static partial class TqlParser
                 "typeof" => BindFunction(TqlFunction.TypeOf, arguments, span),
                 "extract" => BindExtract(arguments, span),
                 "to_number" => BindFunction(TqlFunction.ToNumber, arguments, span),
+                "to_text" => BindFunction(TqlFunction.ToText, arguments, span),
                 _ => throw new TqlException(
                     $"Unknown function {name.Text}(); use one of {string.Join(", ", FunctionNames.Select(n => n + "()"))}.", name.Span),
             };
@@ -1793,6 +1794,7 @@ public static partial class TqlParser
                 TqlFunction.HourOfDay or TqlFunction.DayOfWeek => (1, 1, $"{function.Name()}(@Timestamp)"),
                 TqlFunction.TypeOf => (1, 1, "typeof(Elapsed)"),
                 TqlFunction.ToNumber => (1, 1, "to_number(Status)"),
+                TqlFunction.ToText => (1, 1, ToTextExample),
                 _ => (1, 1, $"{function.Name()}(@Message)"),
             };
             if (arguments.Count < min || arguments.Count > max)
@@ -1812,10 +1814,33 @@ public static partial class TqlParser
                     : throw new TqlException($"{name} takes an attribute, such as {example}; built-ins and resource attributes have fixed types.", arguments[0].Span),
                 TqlFunction.Substring => [RequireText(arguments[0], name), .. arguments.Skip(1).Select(a => RequireCount(a, name))],
                 TqlFunction.IndexOf => [RequireText(arguments[0], name), RequireText(arguments[1], name)],
+                TqlFunction.ToText => [RequireTextable(arguments[0], $"to_text takes a number, text or an attribute, such as {ToTextExample}.")],
                 _ => [RequireText(arguments[0], name)],
             };
             return CheckDepth(new FunctionCall(function, bound, span));
         }
+
+        private const string ToTextExample = "to_text(StatusCode)";
+
+        // to_text's argument (refused with message): what can have text, an attribute, a number or text (a property, an
+        // expression or a piped query's stats column), but not a literal (its text is written already), a time or a
+        // condition.
+        private static Operand RequireTextable(TqlNode node, string message)
+        {
+            if (node is Operand operand and not Literal && StatsColumnIn(operand) is not { Type: ColumnType.Time }
+                && (Resolve(operand) is AttributeProperty or ElementProperty || (operand.Types() & (ValueTypes.String | ValueTypes.Number)) != 0))
+            {
+                return operand;
+            }
+
+            throw new TqlException(message, node.Span);
+        }
+
+        // to_text of value, for a value that isn't text only (a lookup's, a join key's); text as it is, never wrapped twice.
+        private static Operand AsText(Operand value, string message) =>
+            value.Types() == ValueTypes.String
+                ? value
+                : CheckDepth(new FunctionCall(TqlFunction.ToText, [RequireTextable(value, message)], value.Span));
 
         // A text argument: anything that can hold text (a property, a string, a text function or an if).
         private static Operand RequireText(TqlNode node, string what)
