@@ -10,7 +10,7 @@ The breakdown counts events only, not spans, metrics or profiles, and works on b
 
 ## Profile segments in smaller row groups
 
-On embedded storage, a profile segment holding deep stacks is written in row groups of fewer rows than DuckDB's default (122,880), so that a reader never decompresses more than about 16 MB of frame ids at once (see [how samples are stored](/features/profiles#how-samples-are-stored)). The size is chosen for the whole file from its densest part, so when a few deep stacks (one service's, say) share a segment with many shallow ones, the shallow rows are cut small too, and such a segment can take up to about three times the bytes of one in default row groups. Segments of only shallow stacks, or of only deep ones, are hardly affected.
+On embedded storage, a profile segment holding deep stacks is written in row groups of fewer rows than DuckDB's default (122,880), sized so that each holds about 16 MB of frame ids at most, which a reader decompresses at once (see [how samples are stored](/features/profiles#how-samples-are-stored)). A row group holds 2,048 rows at least, so one of stacks over about 950 frames deep (with more distinct frames than a dictionary takes) holds more. The size is chosen for the whole file from its densest part, so when a few deep stacks (one service's, say) share a segment with many shallow ones, the shallow rows are cut small too, and such a segment can take up to about three times the bytes of one in default row groups. Segments of only shallow stacks, or of only deep ones, are hardly affected.
 
 The **Profile segments** card counts these segments when there are any: how many, their bytes and their share of the profile segments' bytes (frames files aside). Each seal that writes one logs it at Information level, with its samples, row group size and bytes:
 
@@ -20,7 +20,7 @@ Sealed 5000 profiles into segments/profiles/2026/12/24/seg-….parquet (1234567 
 
 A merge or rewrite of profile segments sizes its output the same way, and it is counted the same way. Segments cataloged by earlier versions aren't counted, whatever their row groups, until a merge writes them again.
 
-If on a real deployment the cut segments come to 20% or more of the profile segments' bytes, and profile segments to 10% or more of the store (or 1 GiB or more), please open an issue with those figures: writing deep stacks into segments of their own would then be worth it. Below that, it would save less than about 13% of the profile segments' bytes.
+If on a real deployment the cut segments come to 20% or more of the profile segments' bytes, and profile segments to 10% or more of the store (or 1 GiB or more), please open an issue with those figures: writing deep stacks into segments of their own would then be worth it. While the cut segments come to under 20% of the profile segments' bytes, it would save less than about 13% of them; under 10% of the store and 1 GiB, the profile segments are too small a part of it to matter.
 
 ## How bytes are estimated
 

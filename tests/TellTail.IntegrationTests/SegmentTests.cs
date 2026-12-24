@@ -518,19 +518,30 @@ public sealed class SegmentSealerTests : IDisposable
             return sealedSegments[0];
         }
 
-        string[] Sealed() => [.. logs.Messages.Select(m => m.Text).Where(t => t.StartsWith("Sealed ", StringComparison.Ordinal) && t.Contains(" profiles ", StringComparison.Ordinal))];
+        // The sealer logs after the catalog commits: wait for the line too.
+        async Task<(LogLevel Level, string Text)[]> SealedAsync(int lines)
+        {
+            for (var i = 0; i < 100 && Sealed().Length < lines; i++)
+            {
+                await Task.Delay(100, Ct);
+            }
+
+            return Sealed();
+        }
+
+        (LogLevel Level, string Text)[] Sealed() =>
+            [.. logs.Messages.Where(m => m.Text.StartsWith("Sealed ", StringComparison.Ordinal) && m.Text.Contains(" profiles ", StringComparison.Ordinal))];
 
         store.RowGroupIdBytes = 1_000; // 1,968 frames of 2-bit indices: groups of 2,048 two-frame stacks
         var cut = await SealAsync("deep", 1);
         Assert.Equal(2_048, cut.RowGroupRows);
-        Assert.Equal(
-            [$"Sealed 5000 profiles into {cut.Path} ({cut.Bytes} bytes) in row groups of 2048 rows, cut below the default for deep stacks"],
-            Sealed());
+        var lines = await SealedAsync(1);
+        Assert.Equal([(LogLevel.Information, $"Sealed 5000 profiles into {cut.Path} ({cut.Bytes} bytes) in row groups of 2048 rows, cut below the default for deep stacks")], lines);
 
         store.RowGroupIdBytes = DuckDbEventStore.MaxRowGroupIdBytes;
         var whole = await SealAsync("shallow", 2);
         Assert.Null(whole.RowGroupRows);
-        Assert.Equal($"Sealed 5000 profiles into {whole.Path} ({whole.Bytes} bytes)", Sealed()[^1]);
+        Assert.Equal((LogLevel.Information, $"Sealed 5000 profiles into {whole.Path} ({whole.Bytes} bytes)"), (await SealedAsync(2))[^1]);
     }
 
     private static DuckDbEventStore Store(TellTailFactory server) => server.Services.GetRequiredService<DuckDbEventStore>();

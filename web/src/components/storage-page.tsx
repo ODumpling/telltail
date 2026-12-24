@@ -194,11 +194,15 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
 const beside = (bytes: number, what: string) => (bytes > 0 ? ` + ${formatBytes(bytes)} ${what}` : '')
 
 // Profile segments cut into smaller row groups for their deep stacks (which can make them larger), in the card's detail
-// when there are any: how many, their bytes and their share of the profile segments' bytes.
+// when there are any: how many, their bytes and their share of the profile segments' bytes, rounded down to a tenth of
+// a percent so that a share just under a threshold (the docs' 20%) never reads as reaching it.
 const cut = ({ cutSegmentCount, cutSegmentBytes, segmentBytes }: StorageUsage['profiles']) =>
   cutSegmentCount > 0
-    ? ` · ${formatCount(cutSegmentCount)} in smaller row groups for deep stacks: ${formatBytes(cutSegmentBytes)} (${Math.round((cutSegmentBytes / Math.max(1, segmentBytes)) * 100)}%)`
+    ? ` · ${formatCount(cutSegmentCount)} in smaller row groups for deep stacks: ${formatBytes(cutSegmentBytes)} (${share(cutSegmentBytes, segmentBytes)}%)`
     : ''
+
+const share = (part: number, whole: number) =>
+  (Math.floor((part * 1000) / Math.max(1, whole)) / 10).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
 
 function SegmentsTable({ segments, rowsLabel, label }: { segments: Segment[]; rowsLabel: string; label: string }) {
   return (

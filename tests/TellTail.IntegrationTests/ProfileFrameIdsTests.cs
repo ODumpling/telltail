@@ -740,6 +740,18 @@ public sealed class ProfileFrameIdsTests : IDisposable
             Assert.Null(whole.RowGroupRows);
             Assert.Single(await RowGroupRowsAsync(Local(whole.Path)));
 
+            // Over the budget but no more rows than the least row group (2,048): one group either way, so not cut.
+            var small = Path.Combine(_dataPath, "small");
+            using (var smallStore = DuckDbEventStore.Open(small))
+            {
+                smallStore.RowGroupIdBytes = 900_000;
+                await AppendAsync(smallStore, Deep(0, 2_000, 64, 20_000, day)); // 128,000 frames
+                var one = (await smallStore.SealProfilesAsync(Ct))!;
+                Assert.Null(one.RowGroupRows);
+                Assert.Single(await RowGroupRowsAsync(Path.Combine(small, one.Path)));
+                Assert.Equal(0, (await smallStore.GetUsageAsync(Ct)).CutProfileSegmentCount);
+            }
+
             var usage = await store.GetUsageAsync(Ct);
             Assert.Equal((2, 1, cut.Bytes), (usage.ProfileSegments.Count, usage.CutProfileSegmentCount, usage.CutProfileSegmentBytes));
             Assert.Equal(cut.Bytes + whole.Bytes, usage.ProfileSegmentBytes);

@@ -198,8 +198,21 @@ describe('Settings > Storage', () => {
 
     await screen.findByRole('table', { name: 'Event segments' })
     expect(stat('Profile segments')).toHaveTextContent(
-      `${(8_000).toLocaleString()} samples · 64 KB · 1 in smaller row groups for deep stacks: 16 KB (25%)`,
+      `${(8_000).toLocaleString()} samples · 64 KB · 1 in smaller row groups for deep stacks: 16 KB (${(25).toLocaleString(undefined, { minimumFractionDigits: 1 })}%)`,
     )
+  })
+
+  // #312 council r1: the share is rounded down, so one just under the docs' 20% threshold never reads as 20%.
+  it('rounds the share of cut profile segments down', async () => {
+    stubStorage({
+      ...usage,
+      profiles: { ...usage.profiles, segmentBytes: 100_000, cutSegmentCount: 1, cutSegmentBytes: 19_996 },
+    })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Profile segments')).toHaveTextContent(`(${(19.9).toLocaleString()}%)`)
   })
 
   it('shows zero metric data points and profile samples when there are none, like spans', async () => {

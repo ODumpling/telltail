@@ -671,7 +671,8 @@ public sealed partial class DuckDbEventStore
     /// about <paramref name="budget"/> bytes of stacks (<see cref="RowGroupFrames"/> frames, as many as
     /// <paramref name="distinctFrames"/> allow, counted only when the segment's frames might not fit at some count, not when
     /// they fit whatever it is):
-    /// <c>null</c> (DuckDB's default) when the whole segment holds no more, as most do. Else a multiple of 2,048 rows that
+    /// <c>null</c> (DuckDB's default) when the whole segment holds no more, as most do, or has no more rows than the size
+    /// (one row group either way, as a segment of up to 2,048 rows of deep stacks). Else a multiple of 2,048 rows that
     /// fits that many times the densest run of 2,048 rows in the file's order: exact, ties in that order having the same
     /// stack (<see cref="ProfileSignal"/>'s sort key). Deep stacks gathered in one part of a segment (one service's, say) set
     /// the size for the whole file. A run of 2,048 rows over the budget gets a 2,048-row group, DuckDB's least, over it.
@@ -725,7 +726,8 @@ public sealed partial class DuckDbEventStore
             size -= RowGroupGranularity;
         }
 
-        return (size >= DefaultRowGroupRows ? null : (int)size, false);
+        // A file of no more rows than the size is one row group either way: not cut (SegmentInfo.RowGroupRows stays null).
+        return (size >= DefaultRowGroupRows || rowCount <= size ? null : (int)size, false);
     }
 
     /// <summary>
