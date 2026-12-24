@@ -353,14 +353,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         ]);
         return TellTailFactory.With(settings, services =>
         {
-            // The console starts with the server: its hook is set before that.
-            services.AddSingleton(sp =>
-            {
-                var apps = ActivatorUtilities.CreateInstance<TenantApps>(sp);
-                apps.ConfigureConsoleServices = console =>
-                    console.Configure<OpenIdConnectOptions>(ConsoleOidc.Scheme, o => o.BackchannelHttpHandler = _provider);
-                return apps;
-            });
+            services.UseConsoleOidc(_provider);
             services.Configure<OpenIdConnectOptions>(OidcAuthentication.Scheme, o => o.BackchannelHttpHandler = _provider);
         });
     }
@@ -424,7 +417,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Unauthorized, password.StatusCode);
 
         // Off-site places to go back to end at the console's home.
-        foreach (var offSite in new[] { "//evil.test/x", "https://evil.test", "/\\evil.test", "/api/tenants" })
+        foreach (var offSite in new[] { "//evil.test/x", "https://evil.test", "/\\evil.test", "/api/tenants", "/events", "/tenantsx", "/tenants\\..\\x" })
         {
             Assert.Equal("/tenants", (await SsoAsync(server, Person("u1", "dana", Group), returnUrl: offSite)).Callback.Headers.Location!.OriginalString);
         }

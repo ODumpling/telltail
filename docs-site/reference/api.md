@@ -102,7 +102,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/auth/tokens` | Viewer | Your tokens → `[{ id, name, prefix, createdAt, expiresAt, lastUsedAt }]` (`lastUsedAt` to within 5 minutes; never the token) |
-| `POST` | `/api/auth/tokens` | Viewer | `{ name, expiresInDays? }` (1–365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token, or for one who signs in with single sign-on |
+| `POST` | `/api/auth/tokens` | Viewer | `{ name, expiresInDays? }` (1–365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token |
 | `DELETE` | `/api/auth/tokens/{id}` | Viewer | Revoke one of your tokens (works with that token too) |
 | `GET` | `/api/users/{id}/tokens` | Admin | A user's tokens |
 | `DELETE` | `/api/users/{id}/tokens/{tokenId}` | Admin | Revoke a user's token |

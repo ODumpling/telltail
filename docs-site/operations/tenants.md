@@ -89,7 +89,7 @@ Tenants__Console__Oidc__SuperAdminGroups__0=telltail-super-admins
 
 - **Only members of `SuperAdminGroups`** (as the ID token's `GroupClaim`, `groups` by default, says) get in, checked at every sign-in. Without a group the server doesn't start: it never lets in everyone the provider knows. Two-factor sign-in, where wanted, is the provider's to ask for.
 - Someone's first sign-in makes a super-admin of them, named after their `preferred_username`, else `email`, else `sub` (with `-2` after it when that name is taken). It is never linked to a super-admin with a password, whatever their name or email: that one stays a separate account. The console's **Audit log** records it as made by `single sign-on`.
-- Who has left the groups is refused at their next sign-in, and their sessions end then. Until then a session lasts its 8 hours: remove them under **Super-admins** to end it at once (a later sign-in, still in a group, makes them again).
+- Who has left the groups is refused at their next sign-in, and their sessions end then. Until then a session lasts its 8 hours: remove them under **Super-admins** to end it at once (a later sign-in, still in a group, makes them again). What they did meanwhile stays: a super-admin with a password they added, or a password they set, goes on working until removed or changed (the **Audit log** says who did it).
 - These super-admins have **no password and no access tokens**: a token would go on working after they left the groups. Scripts use a super-admin with a password, as does `tenants super-admin add` on the server, which still works when the provider is down.
 
 ## Disable and delete

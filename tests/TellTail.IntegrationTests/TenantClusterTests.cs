@@ -39,6 +39,42 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         TellTailFactory.With(settings, services => services.AddSingleton(clock ?? TimeProvider.System));
 
     [Fact]
+    public async Task A_super_admins_single_sign_on_begun_on_one_node_ends_on_another_with_one_key_ring()
+    {
+        var provider = new FakeOidcProvider();
+        var settings = Settings();
+        settings["Tenants:Console:Oidc:Authority"] = FakeOidcProvider.Issuer;
+        settings["Tenants:Console:Oidc:ClientId"] = FakeOidcProvider.ClientId;
+        settings["Tenants:Console:Oidc:ClientSecret"] = FakeOidcProvider.ClientSecret;
+        settings["Tenants:Console:Oidc:SuperAdminGroups:0"] = "super-admins";
+        await using var a = TellTailFactory.With(settings, services => services.UseConsoleOidc(provider));
+        await using var b = TellTailFactory.With(settings, services => services.UseConsoleOidc(provider));
+        await Task.WhenAll(a.ConsoleAsync(), b.ConsoleAsync());
+
+        // Begun at node A, finished at node B: B reads the state A protected.
+        var start = await a.At(Tenancy.ConsoleHost, cookies: false).GetAsync("/api/console/oidc/login?returnUrl=/tenants", Ct);
+        var authorize = System.Web.HttpUtility.ParseQueryString(start.Headers.Location!.Query);
+        var identity = new Dictionary<string, object> { ["sub"] = "u1", ["preferred_username"] = "dana", ["groups"] = new[] { "super-admins" } };
+        var code = provider.IssueCode(identity, authorize["nonce"]!, authorize["code_challenge"]!);
+        var finish = b.At(Tenancy.ConsoleHost, cookies: false);
+        finish.DefaultRequestHeaders.Add("Cookie", string.Join("; ", start.Headers.GetValues("Set-Cookie").Select(c => c.Split(';')[0])));
+        var callback = await finish.GetAsync($"/api/console/oidc/callback?code={code}&state={Uri.EscapeDataString(authorize["state"]!)}", Ct);
+        Assert.Equal("/tenants", callback.Headers.Location!.OriginalString);
+
+        // Its session works on A too.
+        var session = callback.Headers.GetValues("Set-Cookie").Single(c => c.StartsWith(SuperAdminAuthentication.CookieName + "=", StringComparison.Ordinal)).Split(';')[0];
+        var back = a.At(Tenancy.ConsoleHost, cookies: false);
+        back.DefaultRequestHeaders.Add("Cookie", session);
+        Assert.Equal(HttpStatusCode.OK, (await back.GetAsync("/api/tenants", Ct)).StatusCode);
+
+        // Both consoles started, and made one key between them.
+        await using var connection = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+        await connection.OpenAsync(Ct);
+        await using var count = new NpgsqlCommand($"SELECT count(*) FROM {Schema}.\"ConsoleKeys\"", connection);
+        Assert.Equal(1L, await count.ExecuteScalarAsync(Ct));
+    }
+
+    [Fact]
     public async Task What_is_done_to_a_tenant_on_one_node_reaches_the_others()
     {
         var settings = Settings();

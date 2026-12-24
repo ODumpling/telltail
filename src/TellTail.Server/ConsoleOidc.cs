@@ -101,10 +101,23 @@ internal static class ConsoleOidc
             {
                 OnTicketReceived = async context =>
                 {
-                    var signIn = context.HttpContext.RequestServices.GetRequiredService<SignIn>();
-                    var signedIn = await signIn.SignInAsync(context.HttpContext, context.Principal!, context.HttpContext.RequestAborted);
+                    var http = context.HttpContext;
+                    string to;
+                    try
+                    {
+                        var signedIn = await http.RequestServices.GetRequiredService<SignIn>().SignInAsync(http, context.Principal!, http.RequestAborted);
+                        to = signedIn ? SafeRedirect(context.ReturnUri) : "/login?error=denied";
+                    }
+                    catch (Exception ex) when (!http.RequestAborted.IsCancellationRequested)
+                    {
+                        // The registry can't be reached, say: the sign-in page says so, not a bare error page.
+                        http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(ConsoleOidc))
+                            .LogError(ex, "Super-admin single sign-on couldn't be completed");
+                        to = "/login?error=failed";
+                    }
+
                     context.HandleResponse();
-                    context.Response.Redirect(signedIn ? SafeRedirect(context.ReturnUri) : "/login?error=denied");
+                    context.Response.Redirect(to);
                 },
                 OnRemoteFailure = context =>
                 {
@@ -125,7 +138,10 @@ internal static class ConsoleOidc
 
     /// <summary>Only the console's own pages are gone back to after sign-in; anything else goes to <see cref="Home"/>.</summary>
     public static string SafeRedirect(string? target) =>
-        target is ['/', _, ..] && RedirectHttpResult.IsLocalUrl(target) && !target.StartsWith(ApiEndpoints.Prefix, StringComparison.OrdinalIgnoreCase)
+        target is not null
+        && RedirectHttpResult.IsLocalUrl(target)
+        && target.StartsWith(Home, StringComparison.Ordinal)
+        && (target.Length == Home.Length || target[Home.Length] is '/' or '?' or '#')
             ? target
             : Home;
 
