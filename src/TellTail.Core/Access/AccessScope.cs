@@ -26,7 +26,7 @@ public sealed record AccessRule(int Id, string Name, string? Filter, IReadOnlyLi
 /// <remarks>
 /// Reads go through the scoped read services (<see cref="ScopedEventQuery"/> and its siblings), which apply the scope
 /// whoever calls them. Data that a row filter can't narrow (storage totals, metrics, profiles, error groups, the service
-/// map, service performance) is refused to a caller with one (<see cref="Demand"/>): an <see cref="AccessDeniedException"/>.
+/// map) is refused to a caller with one (<see cref="Demand"/>): an <see cref="AccessDeniedException"/>.
 /// A policy that no longer parses refuses everything (<see cref="Problem"/>) rather than being skipped.
 /// </remarks>
 public sealed class AccessScope
@@ -347,6 +347,19 @@ public sealed class AccessScope
         {
             throw new AccessDeniedException(DeniedMessage);
         }
+    }
+
+    /// <summary>
+    /// Whether <see cref="Demand(AccessNeed, IEnumerable{string})"/> lets the read through: for telling the caller what is
+    /// refused to them before they ask.
+    /// </summary>
+    public bool Permits(AccessNeed need, IEnumerable<string> sources)
+    {
+        ArgumentNullException.ThrowIfNull(sources);
+        return Problem is null
+            && !(need == AccessNeed.Unfiltered && FiltersRows)
+            && !(need == AccessNeed.Unrestricted && IsRestricted)
+            && !(HiddenAttributes.Count > 0 && sources.Any(HiddenAttributes.Contains));
     }
 
     /// <summary>What a refused read says.</summary>

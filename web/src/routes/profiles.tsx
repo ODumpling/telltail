@@ -30,7 +30,7 @@ export const Route = createFileRoute('/profiles')({
     }
   },
   component: () => (
-    <AccessGate need="unfiltered">
+    <AccessGate need="profiles">
       <ProfilesPage />
     </AccessGate>
   ),

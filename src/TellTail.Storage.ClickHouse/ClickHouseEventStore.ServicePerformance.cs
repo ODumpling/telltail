@@ -3,6 +3,8 @@ using System.Globalization;
 using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using TellTail.Core.Traces;
+using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.ClickHouse;
 
@@ -248,6 +250,14 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
         {
             conditions.Add("name = {perf_operation:String}");
             parameters.AddParameter("perf_operation", query.Operation);
+        }
+
+        // The caller's scope, before the copies are told apart: the first copy counted is the first the caller may read.
+        if (query.Scope is not null)
+        {
+            var scope = SqlTranslator.Translate(query.Scope, ClickHouseDialect.Instance, "scope", TqlTarget.Spans);
+            conditions.Add($"({scope.Sql})");
+            AddParameters(parameters, scope.Parameters);
         }
 
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.

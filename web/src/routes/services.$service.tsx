@@ -25,7 +25,7 @@ export const Route = createFileRoute('/services/$service')({
     const { service } = Route.useParams()
     // Keyed so the page's state resets when another service opens.
     return (
-      <AccessGate need="unfiltered">
+      <AccessGate need="servicePerformance">
         <ServicePage key={service} service={service} />
       </AccessGate>
     )
