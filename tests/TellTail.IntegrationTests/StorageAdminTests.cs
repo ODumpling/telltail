@@ -112,6 +112,10 @@ public sealed class StorageAdminTests : IDisposable
             Assert.Equal(2_048, Assert.Single(storage.Profiles.Segments, s => s.Id == cut.Id).RowGroupRows);
             Assert.Null(Assert.Single(storage.Profiles.Segments, s => s.Id == whole.Id).RowGroupRows);
         }
+
+        // Left out of the JSON where it is null (the uncut segment, and every other signal's).
+        var json = await server.CreateAuthenticatedClient().GetStringAsync("/api/admin/storage", Ct);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(json, "\"rowGroupRows\""));
     }
 
     // #303 council: a span segment's trace id filter, written as it's archived and kept local, counts as the spans' sidecar

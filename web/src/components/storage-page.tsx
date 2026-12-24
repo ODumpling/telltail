@@ -201,8 +201,12 @@ const cut = ({ cutSegmentCount, cutSegmentBytes, segmentBytes }: StorageUsage['p
     ? ` · ${formatCount(cutSegmentCount)} in smaller row groups for deep stacks: ${formatBytes(cutSegmentBytes)} (${share(cutSegmentBytes, segmentBytes)}%)`
     : ''
 
-const share = (part: number, whole: number) =>
-  (Math.floor((part * 1000) / Math.max(1, whole)) / 10).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+// A share above 0 that rounds down to 0.0 reads "<0.1".
+const share = (part: number, whole: number) => {
+  const tenths = Math.floor((part * 1000) / Math.max(1, whole))
+  const format = (value: number) => value.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+  return tenths === 0 && part > 0 ? `<${format(0.1)}` : format(tenths / 10)
+}
 
 function SegmentsTable({ segments, rowsLabel, label }: { segments: Segment[]; rowsLabel: string; label: string }) {
   return (

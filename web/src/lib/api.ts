@@ -1606,7 +1606,7 @@ export async function previewReport(report: ReportInput): Promise<ReportPreview>
 
 /**
  * A sealed Parquet segment from the catalog. `path` is relative to the data folder. `rowGroupRows`: an embedded profile
- * segment written in row groups cut below the default for its deep stacks (`null` otherwise, and for one cataloged
+ * segment written in row groups cut below the default for its deep stacks (absent otherwise, and for one cataloged
  * before this was recorded).
  */
 export type Segment = {
@@ -1619,7 +1619,7 @@ export type Segment = {
   services: string[]
   levels: string[]
   sealedAt: string
-  rowGroupRows?: number | null
+  rowGroupRows?: number
 }
 
 /**

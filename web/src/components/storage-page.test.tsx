@@ -215,6 +215,18 @@ describe('Settings > Storage', () => {
     expect(stat('Profile segments')).toHaveTextContent(`(${(19.9).toLocaleString()}%)`)
   })
 
+  it('shows a share of cut profile segments under a tenth of a percent as such', async () => {
+    stubStorage({
+      ...usage,
+      profiles: { ...usage.profiles, segmentBytes: 100_000_000, cutSegmentCount: 1, cutSegmentBytes: 50_000 },
+    })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Profile segments')).toHaveTextContent(`(<${(0.1).toLocaleString()}%)`)
+  })
+
   it('shows zero metric data points and profile samples when there are none, like spans', async () => {
     const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, sidecarBytes: 0, segments: [] }
     stubStorage({ ...usage, metrics: none, profiles: { ...none, missingFramesFiles: [], cutSegmentCount: 0, cutSegmentBytes: 0 } })
