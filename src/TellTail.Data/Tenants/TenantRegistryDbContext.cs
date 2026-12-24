@@ -20,6 +20,9 @@ public abstract class TenantRegistryDbContext(DbContextOptions options) : DbCont
 
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
+    /// <summary>The super-admins' console's Data Protection keys, which every node shares; no tenant's.</summary>
+    public DbSet<ConsoleProtectionKey> ConsoleKeys => Set<ConsoleProtectionKey>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         var tenant = modelBuilder.Entity<Tenant>();
@@ -38,6 +41,10 @@ public abstract class TenantRegistryDbContext(DbContextOptions options) : DbCont
         admin.Property(a => a.NormalizedName).HasMaxLength(SuperAdmin.MaxNameLength);
         admin.HasIndex(a => a.NormalizedName).IsUnique();
         admin.Property(a => a.PasswordHash).HasMaxLength(256);
+        admin.Ignore(a => a.External);
+        admin.Property(a => a.ExternalIssuer).HasMaxLength(SuperAdmin.MaxExternalLength);
+        admin.Property(a => a.ExternalSubject).HasMaxLength(SuperAdmin.MaxExternalLength);
+        admin.HasIndex(a => new { a.ExternalIssuer, a.ExternalSubject }).IsUnique();
 
         var token = modelBuilder.Entity<SuperAdminToken>();
         token.HasOne(t => t.SuperAdmin).WithMany().HasForeignKey(t => t.SuperAdminId).OnDelete(DeleteBehavior.Cascade);
@@ -60,6 +67,9 @@ public abstract class TenantRegistryDbContext(DbContextOptions options) : DbCont
         audit.Property(e => e.IpAddress).HasMaxLength(AuditEntry.MaxIpLength);
         audit.Property(e => e.UserAgent).HasMaxLength(AuditEntry.MaxUserAgentLength);
         audit.HasIndex(e => e.Timestamp);
+
+        var key = modelBuilder.Entity<ConsoleProtectionKey>();
+        key.Property(k => k.FriendlyName).HasMaxLength(ConsoleProtectionKey.MaxNameLength);
     }
 }
 

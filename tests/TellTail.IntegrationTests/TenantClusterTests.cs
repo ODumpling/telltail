@@ -456,7 +456,7 @@ public sealed class TenantClusterTests(ClusterFixture cluster) : IClassFixture<C
         var (removed, last) = await DuringAsync(
             $"""UPDATE {Schema}."SuperAdmins" SET "FailedSignIns" = "FailedSignIns" WHERE "Id" = {eve.Id}""", 1, () => registry.RemoveSuperAdminAsync(eve.Id, Ct));
         Assert.Equal(("eve", false), (removed?.UserName, last));
-        Assert.Null(await registry.SetPasswordAsync(eve.Id, password, Ct));
+        Assert.Null((await registry.SetPasswordAsync(eve.Id, password, Ct)).Admin);
 
         // Of two who remove each other, one stays.
         for (var i = 0; i < 10; i++)

@@ -88,6 +88,27 @@ namespace TellTail.Data.Migrations.PostgresTenants
                     b.ToTable("AuditEntries", "telltail_tenants");
                 });
 
+            modelBuilder.Entity("TellTail.Data.Tenants.ConsoleProtectionKey", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("FriendlyName")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("Xml")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("ConsoleKeys", "telltail_tenants");
+                });
+
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdmin", b =>
                 {
                     b.Property<int>("Id")
@@ -98,6 +119,14 @@ namespace TellTail.Data.Migrations.PostgresTenants
 
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ExternalIssuer")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("ExternalSubject")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
 
                     b.Property<int>("FailedSignIns")
                         .HasColumnType("integer");
@@ -123,6 +152,9 @@ namespace TellTail.Data.Migrations.PostgresTenants
                     b.HasKey("Id");
 
                     b.HasIndex("NormalizedName")
+                        .IsUnique();
+
+                    b.HasIndex("ExternalIssuer", "ExternalSubject")
                         .IsUnique();
 
                     b.ToTable("SuperAdmins", "telltail_tenants");

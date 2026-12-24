@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Web;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.Sqlite;
@@ -70,7 +72,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
             var path = endpoint.RoutePattern.RawText!.Replace("{slug}", "acme", StringComparison.Ordinal).Replace("{id:int}", "1", StringComparison.Ordinal);
             using var request = new HttpRequestMessage(new HttpMethod(MethodOf(endpoint)), path) { Content = MethodOf(endpoint) == "GET" ? null : JsonContent.Create(new { }) };
             var status = (await anonymous.SendAsync(request, Ct)).StatusCode;
-            if (NameOf(endpoint) is "GetConsoleVersion" or "GetConsoleState" or "SuperAdminSignIn")
+            if (NameOf(endpoint) is "GetConsoleVersion" or "GetConsoleState" or "SuperAdminSignIn" or "SuperAdminOidcLogin")
             {
                 Assert.NotNull(endpoint.Metadata.GetMetadata<IAllowAnonymous>());
             }
@@ -232,7 +234,7 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         Assert.Equal(SuperAdminSignIn.Succeeded, result);
         var session = (await registry.FindTokenAsync((await registry.CreateSessionAsync(checkedAnn!, Ct))!, SuperAdminTokenKind.Session, Ct))!;
         Assert.NotNull(await registry.CreateTokenAsync(ann.Id, session.Id, "before", TimeSpan.FromDays(1), Ct));
-        Assert.NotNull(await registry.SetPasswordAsync(ann.Id, NewPassword + "!", Ct));
+        Assert.NotNull((await registry.SetPasswordAsync(ann.Id, NewPassword + "!", Ct)).Admin);
         Assert.Null(await registry.CreateSessionAsync(checkedAnn!, Ct));
         Assert.Null(await registry.CreateTokenAsync(ann.Id, session.Id, "after", TimeSpan.FromDays(1), Ct));
         Assert.Empty(await registry.ListTokensAsync(ann.Id, Ct));
@@ -328,5 +330,220 @@ public sealed class TenantConsoleTests : IAsyncDisposable
         Assert.Equal("Added an Admin", entry.GetProperty("details").GetString());
         Assert.Equal("system", entry.GetProperty("actor").GetProperty("type").GetString());
         Assert.Equal($"super-admin {Tenancy.SuperAdmin}", entry.GetProperty("actor").GetProperty("name").GetString());
+    }
+
+    // Single sign-on (Tenants:Console:Oidc)
+
+    private const string Group = "telltail-super";
+
+    private readonly FakeOidcProvider _provider = new();
+
+    /// <summary>A server whose console signs in with <see cref="FakeOidcProvider"/> members of <see cref="Group"/>.</summary>
+    private TellTailFactory SsoServer(params (string Key, string Value)[] more)
+    {
+        var settings = Tenancy.Settings(
+        [
+            ("Tenants:Console:Oidc:Authority", FakeOidcProvider.Issuer),
+            ("Tenants:Console:Oidc:ClientId", FakeOidcProvider.ClientId),
+            ("Tenants:Console:Oidc:ClientSecret", FakeOidcProvider.ClientSecret),
+            ("Tenants:Console:Oidc:DisplayName", "Corp SSO"),
+            ("Tenants:Console:Oidc:SuperAdminGroups:0", "someone-else"),
+            ("Tenants:Console:Oidc:SuperAdminGroups:1", Group),
+            .. more,
+        ]);
+        return TellTailFactory.With(settings, services =>
+        {
+            // The console starts with the server: its hook is set before that.
+            services.AddSingleton(sp =>
+            {
+                var apps = ActivatorUtilities.CreateInstance<TenantApps>(sp);
+                apps.ConfigureConsoleServices = console =>
+                    console.Configure<OpenIdConnectOptions>(ConsoleOidc.Scheme, o => o.BackchannelHttpHandler = _provider);
+                return apps;
+            });
+            services.Configure<OpenIdConnectOptions>(OidcAuthentication.Scheme, o => o.BackchannelHttpHandler = _provider);
+        });
+    }
+
+    private static Dictionary<string, object> Person(string sub, string name, params string[] groups) => new()
+    {
+        ["sub"] = sub,
+        ["preferred_username"] = name,
+        ["email"] = $"{name}@corp.test",
+        ["email_verified"] = true,
+        ["groups"] = groups,
+    };
+
+    /// <summary>Plays the browser's part in a sign-in at the console; returns its client (with the cookies) and the callback's answer.</summary>
+    private async Task<(HttpClient Browser, HttpResponseMessage Callback)> SsoAsync(
+        TellTailFactory server, Dictionary<string, object> claims, string returnUrl = "/tenants", HttpClient? browser = null)
+    {
+        await server.ConsoleAsync();
+        browser ??= server.At(Tenancy.ConsoleHost);
+        var start = await browser.GetAsync($"/api/console/oidc/login?returnUrl={Uri.EscapeDataString(returnUrl)}", Ct);
+        Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
+        var authorize = HttpUtility.ParseQueryString(start.Headers.Location!.Query);
+        Assert.Equal($"http://{Tenancy.ConsoleHost}/api/console/oidc/callback", authorize["redirect_uri"]);
+        var code = _provider.IssueCode(claims, authorize["nonce"]!, authorize["code_challenge"]!);
+        var callback = await browser.GetAsync($"/api/console/oidc/callback?code={code}&state={Uri.EscapeDataString(authorize["state"]!)}", Ct);
+        Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+        return (browser, callback);
+    }
+
+    private static async Task<List<(string Action, AuditActorType Actor, string? Name, AuditOutcome Outcome, string? Details)>> LogAsync(TellTailFactory server) =>
+        [.. (await server.Services.GetRequiredService<TenantRegistry>().AuditAsync(null, 100, Ct)).Select(e => (e.Action, e.ActorType, e.ActorName, e.Outcome, e.Details))];
+
+    [Fact]
+    public async Task Single_sign_on_makes_a_super_admin_of_a_group_member_and_signs_them_in()
+    {
+        await using var server = SsoServer();
+        await server.ConsoleAsync();
+        var anonymous = server.At(Tenancy.ConsoleHost);
+        var console = (await anonymous.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct)).GetProperty("console");
+        Assert.Equal(("Corp SSO", "/api/console/oidc/login"), (console.GetProperty("sso").GetProperty("displayName").GetString(), console.GetProperty("sso").GetProperty("loginUrl").GetString()));
+        Assert.False(console.GetProperty("noSuperAdmins").GetBoolean());
+
+        // A password super-admin of the same name is never linked to: the new one is dana-2.
+        await server.Services.GetRequiredService<TenantRegistry>().AddSuperAdminAsync("dana", NewPassword, Ct);
+        var (browser, callback) = await SsoAsync(server, Person("u1", "dana", "other", Group), returnUrl: "/tenants/super-admins?x=1");
+        Assert.Equal("/tenants/super-admins?x=1", callback.Headers.Location!.OriginalString);
+        var cookie = Assert.Single(callback.Headers.GetValues("Set-Cookie"), c => c.StartsWith(SuperAdminAuthentication.CookieName + "=", StringComparison.Ordinal));
+        Assert.Contains("samesite=strict", cookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(HttpStatusCode.OK, (await browser.GetAsync("/api/tenants", Ct)).StatusCode);
+        var user = (await browser.GetFromJsonAsync<JsonElement>("/api/auth/state", Ct)).GetProperty("console").GetProperty("user");
+        Assert.Equal(("dana-2", true), (user.GetProperty("userName").GetString(), user.GetProperty("external").GetBoolean()));
+
+        // Again: the same super-admin.
+        await SsoAsync(server, Person("u1", "dana", Group));
+        var admins = (await browser.GetFromJsonAsync<JsonElement>("/api/console/super-admins", Ct)).EnumerateArray()
+            .Select(a => (a.GetProperty("userName").GetString(), a.GetProperty("external").GetBoolean())).ToList();
+        Assert.Equal([("dana", false), ("dana-2", true)], admins);
+
+        // No password signs them in, and saying why stays in the log.
+        var password = await anonymous.PostAsJsonAsync("/api/console/session", new { userName = "dana-2", password = "" }, Ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, password.StatusCode);
+
+        // Off-site places to go back to end at the console's home.
+        foreach (var offSite in new[] { "//evil.test/x", "https://evil.test", "/\\evil.test", "/api/tenants" })
+        {
+            Assert.Equal("/tenants", (await SsoAsync(server, Person("u1", "dana", Group), returnUrl: offSite)).Callback.Headers.Location!.OriginalString);
+        }
+
+        var log = await LogAsync(server);
+        Assert.Contains((TenantAuditActions.SuperAdminCreate, AuditActorType.System, "single sign-on", AuditOutcome.Success, "Single sign-on"), log);
+        Assert.Contains((TenantAuditActions.SignIn, AuditActorType.User, "dana-2", AuditOutcome.Success, "Single sign-on"), log);
+        Assert.Contains((TenantAuditActions.SignIn, AuditActorType.User, "dana-2", AuditOutcome.Failure, "Has no password: signs in with single sign-on"), log);
+        Assert.Single(log, e => e.Action == TenantAuditActions.SuperAdminCreate);
+    }
+
+    [Fact]
+    public async Task Outside_the_super_admin_groups_single_sign_on_is_refused_and_a_session_from_before_ends()
+    {
+        await using var server = SsoServer();
+        var (browser, _) = await SsoAsync(server, Person("u1", "dana", Group));
+        Assert.Equal(HttpStatusCode.OK, (await browser.GetAsync("/api/tenants", Ct)).StatusCode);
+
+        // Left the group: refused, and let out.
+        var (_, refused) = await SsoAsync(server, Person("u1", "dana", "other"));
+        Assert.Equal("/login?error=denied", refused.Headers.Location!.OriginalString);
+        Assert.False(refused.Headers.TryGetValues("Set-Cookie", out var cookies) && cookies.Any(c => c.StartsWith(SuperAdminAuthentication.CookieName + "=", StringComparison.Ordinal)));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await browser.GetAsync("/api/tenants", Ct)).StatusCode);
+
+        // Never in one: nobody is made.
+        (_, refused) = await SsoAsync(server, Person("u2", "eve"));
+        Assert.Equal("/login?error=denied", refused.Headers.Location!.OriginalString);
+        Assert.Equal(["dana"], (await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct)).Select(a => a.UserName));
+
+        var log = await LogAsync(server);
+        Assert.Contains((TenantAuditActions.SignIn, AuditActorType.User, "dana", AuditOutcome.Failure, "Single sign-on refused: not in a super-admin group"), log);
+        Assert.Contains((TenantAuditActions.SignIn, AuditActorType.Anonymous, "eve", AuditOutcome.Failure, "Single sign-on refused: not in a super-admin group"), log);
+    }
+
+    [Fact]
+    public async Task A_single_sign_on_super_admin_has_no_access_tokens_and_no_password()
+    {
+        await using var server = SsoServer();
+        var root = await server.SuperAdminAsync();
+        var (browser, _) = await SsoAsync(server, Person("u1", "dana", Group));
+        var dana = (await server.Services.GetRequiredService<TenantRegistry>().ListSuperAdminsAsync(Ct)).Single(a => a.UserName == "dana");
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await browser.PostAsJsonAsync("/api/console/tokens", new { name = "ci" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await root.PutAsJsonAsync($"/api/console/super-admins/{dana.Id}/password", new { password = NewPassword }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await browser.PutAsJsonAsync($"/api/console/super-admins/{dana.Id}/password", new { password = NewPassword }, Ct)).StatusCode);
+        var (exitCode, output) = await TenantCommandTests.RunAsync(
+            server.Services.GetRequiredService<TenantStorage>().DataPath, Tenancy.Settings(), NewPassword, "tenants", "super-admin", "set-password", "dana");
+        Assert.Equal(1, exitCode);
+        Assert.Contains("single sign-on", output, StringComparison.Ordinal);
+
+        // Still signed in, with no password: none was set.
+        Assert.Equal(HttpStatusCode.OK, (await browser.GetAsync("/api/console/tokens", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await server.At(Tenancy.ConsoleHost).PostAsJsonAsync("/api/console/session", new { userName = "dana", password = NewPassword }, Ct)).StatusCode);
+
+        // The password super-admin still makes tokens; and removes dana, who is made again at the next sign-in.
+        Assert.Equal(HttpStatusCode.Created, (await root.PostAsJsonAsync("/api/console/tokens", new { name = "ci" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await root.DeleteAsync($"/api/console/super-admins/{dana.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await browser.GetAsync("/api/tenants", Ct)).StatusCode);
+        Assert.Equal("/tenants", (await SsoAsync(server, Person("u1", "dana", Group))).Callback.Headers.Location!.OriginalString);
+    }
+
+    [Fact]
+    public async Task A_tenants_single_sign_on_never_signs_anyone_in_at_the_console_nor_the_consoles_at_a_tenant()
+    {
+        await using var server = SsoServer(
+            ("Auth:Oidc:Authority", FakeOidcProvider.Issuer),
+            ("Auth:Oidc:ClientId", FakeOidcProvider.ClientId),
+            ("Auth:Oidc:ClientSecret", FakeOidcProvider.ClientSecret),
+            ("Auth:Oidc:AutoProvision", "true"),
+            ("Auth:Oidc:Roles:Admin:0", Group));
+        server.CreateAuthenticatedClient();
+        await server.ConsoleAsync();
+        var registry = server.Services.GetRequiredService<TenantRegistry>();
+
+        // Each has its own routes alone.
+        var console = server.At(Tenancy.ConsoleHost);
+        var tenant = server.At("localhost");
+        foreach (var (client, path) in new[] { (console, "/api/auth/oidc/login"), (console, "/api/auth/oidc/callback"), (tenant, "/api/console/oidc/login"), (tenant, "/api/console/oidc/callback") })
+        {
+            Assert.True((await client.GetAsync(path, Ct)).StatusCode == HttpStatusCode.NotFound, path);
+        }
+
+        // A sign-in begun at the default tenant, finished at the console with its cookies: refused, and nobody is made.
+        var begun = await BeginAsync(tenant, "/api/auth/oidc/login?redirect=/events");
+        var stolen = server.At(Tenancy.ConsoleHost, cookies: false);
+        stolen.DefaultRequestHeaders.Add("Cookie", begun.Cookies);
+        Assert.Equal("/login?error=failed", (await stolen.GetAsync($"/api/console/oidc/callback?{begun.Query}", Ct)).Headers.Location!.OriginalString);
+        Assert.Empty(await registry.ListSuperAdminsAsync(Ct));
+
+        // And the other way round.
+        begun = await BeginAsync(console, "/api/console/oidc/login?returnUrl=/tenants");
+        stolen = server.At("localhost", cookies: false);
+        stolen.DefaultRequestHeaders.Add("Cookie", begun.Cookies);
+        Assert.Equal("/login?error=failed", (await stolen.GetAsync($"/api/auth/oidc/callback?{begun.Query}", Ct)).Headers.Location!.OriginalString);
+        var users = await server.CreateAuthenticatedClient().GetFromJsonAsync<JsonElement>("/api/users", Ct);
+        Assert.Equal([TellTailFactory.AdminUserName], users.EnumerateArray().Select(u => u.GetProperty("userName").GetString()));
+
+        async Task<(string Cookies, string Query)> BeginAsync(HttpClient client, string path)
+        {
+            var start = await client.GetAsync(path, Ct);
+            var authorize = HttpUtility.ParseQueryString(start.Headers.Location!.Query);
+            var code = _provider.IssueCode(Person("u1", "dana", Group), authorize["nonce"]!, authorize["code_challenge"]!);
+            return (string.Join("; ", start.Headers.GetValues("Set-Cookie").Select(c => c.Split(';')[0])), $"code={code}&state={Uri.EscapeDataString(authorize["state"]!)}");
+        }
+    }
+
+    [Theory]
+    [InlineData("Tenants:Console:Oidc:ClientId", "", "ClientId is required")]
+    [InlineData("Tenants:Console:Oidc:SuperAdminGroups:1", "", "SuperAdminGroups must name at least one group")]
+    public void Single_sign_on_without_a_client_or_a_group_doesnt_start(string key, string value, string problem)
+    {
+        var options = TenantOptions.From(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Tenants:BaseDomain"] = Tenancy.Domain,
+            ["Tenants:Console:Oidc:Authority"] = FakeOidcProvider.Issuer,
+            ["Tenants:Console:Oidc:ClientId"] = FakeOidcProvider.ClientId,
+            ["Tenants:Console:Oidc:SuperAdminGroups:1"] = Group,
+            [key] = value,
+        }).Build());
+        Assert.Contains(options.Problems(), p => p.Contains(problem, StringComparison.Ordinal));
     }
 }

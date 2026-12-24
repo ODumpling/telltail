@@ -102,7 +102,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/auth/tokens` | Viewer | Your tokens → `[{ id, name, prefix, createdAt, expiresAt, lastUsedAt }]` (`lastUsedAt` to within 5 minutes; never the token) |
-| `POST` | `/api/auth/tokens` | Viewer | `{ name, expiresInDays? }` (1–365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token |
+| `POST` | `/api/auth/tokens` | Viewer | `{ name, expiresInDays? }` (1–365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token, or for one who signs in with single sign-on |
 | `DELETE` | `/api/auth/tokens/{id}` | Viewer | Revoke one of your tokens (works with that token too) |
 | `GET` | `/api/users/{id}/tokens` | Admin | A user's tokens |
 | `DELETE` | `/api/users/{id}/tokens/{tokenId}` | Admin | Revoke a user's token |
@@ -395,8 +395,9 @@ See [Tenants](/operations/tenants). With `Tenants:Enabled`, the console's host (
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/version` | Public | `{ name, version, commit }` |
-| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, console }`, `user` always null; `console` (only on this host): `{ user: { userName }, baseDomain, noSuperAdmins }`, `user` null while signed out |
-| `POST` | `/api/console/session` | Public | `{ userName, password }` → `{ userName }` and the console's cookie (8 hours); `401`, the same for an unknown name, a wrong password and a locked account; rate limited |
+| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, console }`, `user` always null; `console` (only on this host): `{ user: { userName, external }, baseDomain, noSuperAdmins, sso }`, `user` null while signed out, `external` true for one who signs in with single sign-on; `sso`: `{ displayName, loginUrl }` when [single sign-on](/operations/tenants#single-sign-on) is set up, else null |
+| `GET` | `/api/console/oidc/login` | Public | Only with `Tenants:Console:Oidc:Authority`: starts single sign-on (a browser navigation), back at `returnUrl` (a path of the console's; else `/tenants`) once signed in, or at `/login?error=denied` (not in a super-admin group) or `/login?error=failed`; the callback is `Tenants:Console:Oidc:CallbackPath`. Rate limited with the password sign-in: over it, to `/login?error=busy` |
+| `POST` | `/api/console/session` | Public | `{ userName, password }` → `{ userName, external }` and the console's cookie (8 hours); `401`, the same for an unknown name, a wrong password and a locked account; rate limited |
 | `DELETE` | `/api/console/session` | Super-admin | Sign out |
 | `GET` | `/api/tenants` | Super-admin | `{ tenants: [tenant], limit }` (most tenants there can be, or null). A tenant: `{ slug, name, url, state, status, error, nextAttemptAt, storageProvider, metadataProvider, createdAt, stateChangedAt, errors, lastErrorAt, overview }`. `state`: `provisioning`, `adopting`, `active`, `disabled`, `deleting`; `status`, on the node that answers: `stopped`, `starting`, `running`, `failed`. `overview`, while running: `{ users, events, storageBytes, eventsPerMinute, lastEventAt }` |
 | `POST` | `/api/tenants` | Super-admin | `{ slug, name?, admin: { userName, password } }` → `201` the tenant, running, with that first Admin; `409` for a name that is taken, or at the limit |
@@ -406,12 +407,12 @@ See [Tenants](/operations/tenants). With `Tenants:Enabled`, the console's host (
 | `POST` | `/api/tenants/{slug}/enable` | Super-admin | Serve it again → the tenant (its `status` says whether it started) |
 | `POST` | `/api/tenants/{slug}/admins` | Super-admin | `{ userName, password }`: add an Admin to a running tenant, recorded in its own audit log too; `403` with an access token |
 | `DELETE` | `/api/tenants/{slug}` | Super-admin | Remove a disabled tenant and all its data. Needs `?confirm=<slug>`; `409` while it is active, or in scaled mode within two minutes of its disable |
-| `GET` | `/api/console/super-admins` | Super-admin | `[{ id, userName, createdAt }]` |
+| `GET` | `/api/console/super-admins` | Super-admin | `[{ id, userName, createdAt, external }]`, `external` true for one made by single sign-on |
 | `POST` | `/api/console/super-admins` | Super-admin | `{ userName, password }` → `201`; `403` with an access token |
-| `PUT` | `/api/console/super-admins/{id}/password` | Super-admin | `{ password }`; ends their sessions and access tokens; `403` with an access token |
+| `PUT` | `/api/console/super-admins/{id}/password` | Super-admin | `{ password }`; ends their sessions and access tokens; `403` with an access token; `409` for one who signs in with single sign-on |
 | `DELETE` | `/api/console/super-admins/{id}` | Super-admin | Remove one; `409` for the last; `403` with an access token |
 | `GET` | `/api/console/tokens` | Super-admin | Your access tokens: `[{ id, name, prefix, createdAt, expiresAt }]` |
-| `POST` | `/api/console/tokens` | Super-admin | `{ name, expiresInDays? }` (1 to 365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token |
+| `POST` | `/api/console/tokens` | Super-admin | `{ name, expiresInDays? }` (1 to 365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token, or for one who signs in with single sign-on |
 | `DELETE` | `/api/console/tokens/{id}` | Super-admin | Revoke one of your tokens |
 | `GET` | `/api/console/audit` | Super-admin | What super-admins did, newest first: `before` (the last id seen), `limit` → `{ entries, next }`, entries as in [the audit log](#settings) |
 

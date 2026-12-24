@@ -117,6 +117,25 @@ describe('Super-admins’ console: sign-in', () => {
     expect(changes(fetchMock)).toEqual([['DELETE /api/console/session', undefined]])
   })
 
+  it('offers its own single sign-on, back to where they were, and says why it was refused', async () => {
+    const sso = { displayName: 'Corp SSO', loginUrl: '/api/console/oidc/login' }
+    stubConsole({
+      'GET /api/auth/state': () =>
+        Response.json({
+          enabled: true,
+          setupRequired: false,
+          user: null,
+          console: { user: null, baseDomain: 'logs.example.com', noSuperAdmins: false, sso },
+        }),
+    })
+    renderApp('/login?redirect=%2Ftenants%2Fsuper-admins&error=denied')
+
+    const button = await screen.findByRole('link', { name: 'Sign in with Corp SSO' })
+    expect(button).toHaveAttribute('href', '/api/console/oidc/login?returnUrl=%2Ftenants%2Fsuper-admins')
+    expect(screen.getByRole('alert')).toHaveTextContent('You aren’t in a super-admin group')
+    expect(screen.getByLabelText('User name')).not.toHaveFocus()
+  })
+
   it('isn’t there on any other host', async () => {
     const fetchMock = stubConsole({ 'GET /api/auth/state': () => signedIn() })
     const { router } = renderApp('/tenants')
@@ -405,6 +424,38 @@ describe('Super-admins’ console: super-admins, tokens, audit log', () => {
     expect(field).toHaveAccessibleDescription(/You sign in again/)
     await user.type(field, 'another long password{Enter}')
     expect(await screen.findByRole('heading', { name: 'Super-admin sign in' })).toBeInTheDocument()
+  })
+
+  it('marks who signs in with single sign-on, and sets no password for them', async () => {
+    stubConsole({
+      'GET /api/console/super-admins': () => Response.json([ann, { ...ben, external: true }]),
+    })
+    renderApp('/tenants/super-admins')
+
+    const row = await rowOf('ben')
+    expect(within(row).getByText('SSO')).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Set password for ben' })).not.toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Remove ben' })).toBeEnabled()
+    const you = screen.getByRole('cell', { name: /^ann ?\(you\)$/ }).closest('tr')!
+    expect(within(you).getByRole('button', { name: 'Set password for ann' })).toBeInTheDocument()
+    expect(within(you).queryByText('SSO')).not.toBeInTheDocument()
+  })
+
+  it('offers no access tokens to who signs in with single sign-on', async () => {
+    const fetchMock = stubConsole({
+      'GET /api/auth/state': () =>
+        Response.json({
+          enabled: true,
+          setupRequired: false,
+          user: null,
+          console: { user: { userName: 'ben', external: true }, baseDomain: 'logs.example.com', noSuperAdmins: false },
+        }),
+    })
+    renderApp('/tenants/access-tokens')
+
+    expect(await screen.findByText(/You sign in with single sign-on, which can’t create access tokens/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Create token' })).not.toBeInTheDocument()
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/console/tokens')
   })
 
   it('creates an access token, shown once', async () => {
