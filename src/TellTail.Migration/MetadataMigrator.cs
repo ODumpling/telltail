@@ -54,12 +54,14 @@ public static class MetadataMigrator
 
     /// <summary>
     /// Copies the tenant registry (SQLite) into PostgreSQL as <see cref="CopyToPostgresAsync"/> copies metadata: tenants,
-    /// super-admins, their access tokens and the audit log, but not their browser sessions (they sign in again). Refuses
+    /// super-admins, their access tokens and the audit log, but not their browser sessions (they sign in again) nor the
+    /// console's single sign-on keys (<see cref="ConsoleProtectionKey"/>: maybe bound to this machine, and made again as the
+    /// server starts, in turn on every node; they only protect cookies of a sign-in under way). Refuses
     /// (<see cref="TargetNotEmptyException"/>) a target that lists tenants unless <paramref name="overwrite"/>.
     /// </summary>
     public static Task<IReadOnlyList<TableCopy>> CopyRegistryToPostgresAsync(
         SqliteTenantRegistryDbContext source, PostgresTenantRegistryDbContext target, bool overwrite, CancellationToken cancellationToken = default) =>
-        CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row is not SuperAdminToken { Kind: SuperAdminTokenKind.Session }, cancellationToken);
+        CopyAsync(source, target, overwrite ? null : TenantsListedAsync, static row => row is not (SuperAdminToken { Kind: SuperAdminTokenKind.Session } or ConsoleProtectionKey), cancellationToken);
 
     private static async Task<IReadOnlyList<string>> TenantsListedAsync(DbContext target, CancellationToken cancellationToken) =>
         await ((TenantRegistryDbContext)target).Tenants.AnyAsync(cancellationToken) ? ["Tenants"] : [];

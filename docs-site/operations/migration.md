@@ -132,11 +132,11 @@ Move the default tenant's events first, as [above](#events-to-clickhouse) (the c
 
 ### Metadata and the registry
 
-The tenant registry (tenants, super-admins, the console's audit log) is kept where metadata is, so it moves too. With the server stopped, in this order:
+The tenant registry (tenants, super-admins, the console's audit log and its single sign-on keys) is kept where metadata is, so it moves too. With the server stopped, in this order:
 
 1. Move the default tenant's metadata: `migrate metadata --to postgres` ([above](#metadata-to-postgresql)).
 2. Set `Metadata__Provider=Postgres` and `Metadata__ConnectionString` for the server.
-3. `migrate registry --to postgres` copies the registry from `<data>/tenants/registry.db` into the schema `telltail_tenants` of that database: tenants, super-admins, their access tokens and the audit log (not their sessions: super-admins sign in again), then renames the file to `registry.db.migrated`. It refuses a database whose registry lists tenants already, unless you pass `--overwrite`, which replaces everything there (super-admins and audit log too); one without tenants is replaced without asking.
+3. `migrate registry --to postgres` copies the registry from `<data>/tenants/registry.db` into the schema `telltail_tenants` of that database: tenants, super-admins, their access tokens and the audit log (not their sessions: super-admins sign in again; nor the console's single sign-on keys, which the server makes again as it starts), then renames the file to `registry.db.migrated`. It refuses a database whose registry lists tenants already, unless you pass `--overwrite`, which replaces everything there (super-admins and audit log too); one without tenants is replaced without asking.
 4. `migrate metadata --to postgres --all-tenants` (this step may also run once the server is started).
 5. Start the server.
 
