@@ -392,8 +392,11 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         };
         using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
 
-        // The memory cap spilling is sized against is read under them.
+        // The memory cap spilling is sized against is read under them, and so are the threads: the spill thread cap
+        // (at least 4) is sent only where the user's max_threads is higher, so an operator's 3 stays in charge.
         Assert.Equal(3_000_000_000, store.QueryMemoryLimit);
+        Assert.Equal(3, store.ServerThreads);
+        Assert.True(store.SpillThreadCap(512L * 1024 * 1024) > store.ServerThreads);
         var sent = await store.ReadAsync(
             "SELECT toString(getSetting('max_threads')), toString(getSetting('max_execution_time')), toString(getSetting('max_query_size')), toString(getSetting('SQL_TenantId'))", null,
             async r =>
