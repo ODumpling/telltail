@@ -77,7 +77,7 @@ public static partial class AssistantPrompts
         + - * / % on numbers (null if a side isn't a number). `if <condition> then <a> else <b>` (branches share one type).
         starts_with(t, p), ends_with(t, s) (conditions); lower(t), upper(t), length(t), substring(t, start[, len]),
         index_of(t, s), hour_of_day(@Timestamp), day_of_week(@Timestamp) (UTC), typeof(p), extract(t, 'regex'), now(),
-        to_number(t) (the number text spells, else null).
+        to_number(t) (the number text spells, else null), to_text(v) (a number, boolean or text as text).
 
         ## Combining
         and, or, not, parentheses. Precedence loosest first: or, and, not, comparisons. TQL has no comments.
@@ -93,7 +93,8 @@ public static partial class AssistantPrompts
         ## Piped queries (events only)
         [<filter>] | <stage> | <stage> ... Stages: where <condition>; eval <name> = <value>, ...;
         parse <text> '<regex>' as <name>, ... (one field per capturing group, as extract() picks it out);
-        lookup <table> on <key column> = <text value> (an uploaded lookup table's other columns become fields);
+        lookup <table> on <key column> = <value> [ci] (an uploaded lookup table's other columns become fields; a value that
+        isn't text is looked up by its to_text; ci ignores case);
         stats <aggregate> [as <name>], ... [by <key> [as <name>], ...] (one per query; keys and aggregates as in select);
         sort <value> [asc|desc], ...; limit <n>; fields <value> [as <name>], ... (the result's columns).
         Fields are named in later stages. After stats only its columns can be named (`count(*)` or its as name).
