@@ -7,7 +7,9 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using TellTail.Core.Templates;
 using TellTail.Data;
+using TellTail.Data.Rollups;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -189,6 +191,53 @@ public sealed class TemplatePostgresTests(PostgresFixture postgres) : IClassFixt
         Assert.Equal(HttpStatusCode.OK, status);
         Assert.True(result.Applied);
         Assert.Equal((1, 1), (result.Summary.Create, result.Summary.Update));
+    }
+
+    [Fact]
+    public async Task Rollups_past_the_most_roll_back_and_a_managing_import_deletes_the_ones_no_longer_declared_on_postgres()
+    {
+        await using var server = Server(NewDatabase());
+        var client = server.CreateAuthenticatedClient();
+
+        // The last one is past the most there are: its savepoint (and the count's advisory lock taken in it) is rolled
+        // back, the import goes on and saves nothing.
+        var many = string.Join(',', Enumerable.Range(0, RollupDefinition.MaxCount + 1).Select(i => $$"""{"name":"R{{i}}","query":"select count(*)","interval":"5m"}"""));
+        var (status, tooMany) = await ImportAsync(client, $$"""{"kind":"Bundle","version":1,"rollups":[{{many}}]}""");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, status);
+        Assert.Equal(1, tooMany.Summary.Invalid);
+        Assert.True(Item(tooMany, $"R{RollupDefinition.MaxCount}").Errors.ContainsKey("name"));
+        Assert.Equal(0, await CountAsync());
+
+        // A managing import (as at startup) marks what it declares; the next deletes what it no longer declares.
+        var declared = await ManageAsync("""{"kind":"Bundle","version":1,"rollups":[{"name":"Keep","query":"select count(*)","interval":"5m"},{"name":"Drop","query":"select count(*)","interval":"1h"}]}""");
+        Assert.True(declared.Applied);
+        Assert.Equal(2, declared.Summary.Create);
+        var pruned = await ManageAsync("""{"kind":"Rollup","version":1,"spec":{"name":"Keep","query":"select count(*)","interval":"5m"}}""");
+        Assert.True(pruned.Applied);
+        Assert.Equal((0, 1, 1), (pruned.Summary.Create, pruned.Summary.Unchanged, pruned.Summary.Delete));
+        Assert.Equal(("rollup", "delete"), (Item(pruned, "Drop").Kind, Item(pruned, "Drop").Action));
+        Assert.EndsWith(", deleted 1", TemplateService.Describe(pruned.Summary), StringComparison.Ordinal);
+        Assert.Equal(1, await CountAsync());
+
+        // An ordinary import never deletes.
+        var (_, byHand) = await ImportAsync(client, """{"kind":"Bundle","version":1,"rollups":[]}""");
+        Assert.Equal(0, byHand.Summary.Delete);
+        Assert.Equal(1, await CountAsync());
+
+        async Task<TemplateImportResult> ManageAsync(string json)
+        {
+            var errors = new List<TemplateError>();
+            var bundle = TemplateDocuments.Parse(json, "test", errors)!;
+            await using var scope = server.Services.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<TemplateService>()
+                .ImportAsync(bundle, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: "test", Manage: true), Ct);
+        }
+
+        async Task<int> CountAsync()
+        {
+            await using var scope = server.Services.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Rollups.CountAsync(Ct);
+        }
     }
 
     private string NewDatabase()
