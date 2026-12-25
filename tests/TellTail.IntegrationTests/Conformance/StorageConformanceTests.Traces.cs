@@ -462,6 +462,10 @@ public abstract partial class StorageConformanceTests<TBackend>
                 sent.Add((id, settings));
             }
         };
+        // The whole range in one query, as AssertTraceSearchSentAsync counts them (the windows from now, #349, hold none
+        // of these traces; Newest_first_trace_pages_are_the_same_read_by_windows_as_over_the_whole_range covers them).
+        var windows = clickHouse.TraceSearchWindows;
+        clickHouse.TraceSearchWindows = false;
         try
         {
             return (await ListTracesAsync(data, filter, extra), sent);
@@ -469,6 +473,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         finally
         {
             clickHouse.TraceSearchSent = null;
+            clickHouse.TraceSearchWindows = windows;
         }
     }
 
@@ -826,9 +831,13 @@ public abstract partial class StorageConformanceTests<TBackend>
         // key batches; the store's own aggregation settings run in the reruns without it below.
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
+            // One query per search, over the whole range (the windows from now, #349, hold none of these traces), and the
+            // candidates' set not capped at the sort's few KiB (3,000 trace ids take more).
             const long sortSpillBytes = 64 * 1024;
             var spillBytes = clickHouse.TraceSpillBytes;
             var twoLevel = clickHouse.ForceTwoLevelAggregation;
+            var (windows, setBytes) = (clickHouse.TraceSearchWindows, clickHouse.CandidateSetBytes);
+            (clickHouse.TraceSearchWindows, clickHouse.CandidateSetBytes) = (false, 0);
             var spilling = await ClickHouseQueryLog.NowAsync(data, Ct);
             clickHouse.TraceSpillBytes = sortSpillBytes;
             clickHouse.ForceTwoLevelAggregation = true;
@@ -894,7 +903,130 @@ public abstract partial class StorageConformanceTests<TBackend>
             {
                 clickHouse.TraceSpillBytes = spillBytes;
                 clickHouse.SpillAggregationsByKeys = byKeys;
+                (clickHouse.TraceSearchWindows, clickHouse.CandidateSetBytes) = (windows, setBytes);
             }
+        }
+    }
+
+    /// <summary>
+    /// Newest first, a ClickHouse trace search reads its candidates from the last 15 minutes of the range, then 2 hours,
+    /// then a day, then the whole range, until the page fills and its last trace starts in the window (#349): each page
+    /// is the whole range's read at once, over traces dense near the end, sparse over days, starting before a window
+    /// with a span in it, resent with a copy in a window but the first before it (and the other way round), found by a
+    /// heavy filter and within a scope; also with no end (now) and a start within the windows.
+    /// </summary>
+    [Fact]
+    public async Task Newest_first_trace_pages_are_the_same_read_by_windows_as_over_the_whole_range()
+    {
+        var data = Backend.New(TraceLimitSettings);
+        Assert.SkipUnless(data.Traces is ClickHouseEventStore, "Candidate windows are ClickHouse's.");
+        var clickHouse = (ClickHouseEventStore)data.Traces;
+        string Id(char kind, int i) => kind + i.ToString("x31", CultureInfo.InvariantCulture);
+        Span[] Trace(string id, DateTimeOffset start, string status = SpanStatuses.Unset) =>
+        [
+            Span(id, "0000000000000001", start, 50),
+            Span(id, "0000000000000002", start.AddMilliseconds(1), 10, parent: "0000000000000001", name: "SELECT", service: "db", status: status),
+        ];
+        var first = new List<Span>();
+        var resent = new List<Span>();
+        // Dense: 40 traces in the last 10 minutes, one in four failing.
+        for (var i = 0; i < 40; i++)
+        {
+            first.AddRange(Trace(Id('d', i), T0.AddMinutes(-10).AddSeconds(10 * i), i % 4 == 0 ? SpanStatuses.Error : SpanStatuses.Unset));
+        }
+
+        // Straddling: a root 20 to 24 minutes back, a child in the last 15 (failing).
+        for (var i = 0; i < 5; i++)
+        {
+            first.Add(Span(Id('5', i), "0000000000000001", T0.AddMinutes(-20 - i), 1000));
+            first.Add(Span(Id('5', i), "0000000000000002", T0.AddMinutes(-5).AddSeconds(i), 10, parent: "0000000000000001", status: SpanStatuses.Error));
+        }
+
+        // Resent: the first copy an hour back, the later one a minute back (failing); and the first copy 2 minutes back,
+        // the later 3 hours back (failing).
+        for (var i = 0; i < 5; i++)
+        {
+            var root = Span(Id('c', i), "0000000000000001", T0.AddHours(-1).AddMinutes(-i), 100);
+            first.Add(root);
+            resent.Add(root with { IngestedAt = T0.AddMinutes(1), Start = T0.AddMinutes(-1), Status = SpanStatuses.Error });
+        }
+
+        for (var i = 0; i < 2; i++)
+        {
+            var root = Span(Id('e', i), "0000000000000001", T0.AddMinutes(-2).AddSeconds(-i), 100);
+            first.Add(root);
+            resent.Add(root with { IngestedAt = T0.AddMinutes(1), Start = T0.AddHours(-3), Status = SpanStatuses.Error });
+        }
+
+        // Sparse: one an hour from 3 to 32 hours back, one in three failing; and one a minute after the end.
+        for (var i = 0; i < 30; i++)
+        {
+            first.AddRange(Trace(Id('a', i), T0.AddHours(-3 - i), i % 3 == 0 ? SpanStatuses.Error : SpanStatuses.Unset));
+        }
+
+        first.AddRange(Trace(Id('f', 0), T0.AddMinutes(1)));
+        await Backend.SeedAsync(data, first.ToArray(), resent.ToArray());
+
+        const string errors = "@Status = 'Error'";
+        var heavy = $"({errors}) or (z=y";
+        while (!IsHeavyTraceFilter(heavy + ")"))
+        {
+            heavy += " or z=y";
+        }
+
+        heavy += ")";
+        Predicate Parse(string filter) => TqlParser.Parse(filter, TqlTarget.Spans);
+        // Heavy searches read the range alone (each window would analyse the filter again), in one query or, where the
+        // server refuses the old analyzer, two: not counted here (ClickHouseSpillSettingsTests counts them).
+        var searches = new (string Name, TraceSearch Search, int? Queries)[]
+        {
+            ("dense", new() { Limit = 10, To = T0 }, 1),
+            ("a straddling trace last in the narrowest window", new() { Limit = 45, To = T0 }, 2),
+            ("every window, then the range", new() { Limit = 100, To = T0 }, 4),
+            ("failing", new() { Limit = 5, To = T0, Filter = Parse(errors) }, 1),
+            ("failing, past the dense", new() { Limit = 20, To = T0, Filter = Parse(errors) }, 3),
+            ("failing, heavy", new() { Limit = 5, To = T0, Filter = Parse(heavy) }, null),
+            ("failing, heavy, past the dense", new() { Limit = 20, To = T0, Filter = Parse(heavy) }, null),
+            ("within half an hour", new() { Limit = 100, From = T0.AddMinutes(-30), To = T0 }, 2),
+            ("starting after straddling roots", new() { Limit = 50, From = T0.AddMinutes(-22), To = T0 }, 2),
+            ("no end", new() { Limit = 10 }, 1),
+            ("an end an hour ahead of now", new() { Limit = 10, To = T0.AddHours(1) }, 1),
+            ("in scope", new() { Limit = 45, To = T0, Scope = Parse("@Service = 'api'") }, 2),
+            ("longest first", new() { Limit = 10, To = T0, Sort = TraceSort.Duration }, 1),
+        };
+
+        var windows = clickHouse.TraceSearchWindows;
+        try
+        {
+            foreach (var (name, search, queries) in searches)
+            {
+                var at = search with { Now = T0 };
+                clickHouse.TraceSearchWindows = false;
+                var whole = await data.Traces.ListTracesAsync(at, Ct);
+                clickHouse.TraceSearchWindows = true;
+                var sent = 0;
+                clickHouse.TraceSearchSent = (_, _) => Interlocked.Increment(ref sent);
+                var windowed = await data.Traces.ListTracesAsync(at, Ct);
+                clickHouse.TraceSearchSent = null;
+
+                Assert.True(whole.Count > 0, name);
+                Assert.Equal(JsonSerializer.Serialize(whole), JsonSerializer.Serialize(windowed));
+                if (queries is { } expected)
+                {
+                    Assert.True(expected == sent, $"{name}: {sent} queries, expected {expected}");
+                }
+            }
+
+            // The resent traces' later copies make them candidates, but their first copies decide: a failing first copy
+            // matches, a failing later one doesn't.
+            var failing = await data.Traces.ListTracesAsync(new TraceSearch { Limit = 100, To = T0, Now = T0, Filter = Parse(errors) }, Ct);
+            Assert.DoesNotContain(failing, t => t.TraceId[0] is 'c' or 'e');
+            Assert.Equal(10 + 5 + 10, failing.Count);
+        }
+        finally
+        {
+            clickHouse.TraceSearchWindows = windows;
+            clickHouse.TraceSearchSent = null;
         }
     }
 
