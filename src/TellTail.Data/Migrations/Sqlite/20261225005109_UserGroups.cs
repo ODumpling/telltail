@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
-namespace TellTail.Data.Migrations.Postgres
+namespace TellTail.Data.Migrations.Sqlite
 {
     /// <inheritdoc />
     public partial class UserGroups : Migration
@@ -13,28 +13,34 @@ namespace TellTail.Data.Migrations.Postgres
         {
             migrationBuilder.AddColumn<string>(
                 name: "Groups",
+                table: "UsedSamlMessages",
+                type: "TEXT",
+                nullable: true);
+
+            migrationBuilder.AddColumn<string>(
+                name: "Groups",
                 table: "AspNetUsers",
-                type: "text",
+                type: "TEXT",
                 nullable: false,
                 defaultValue: "[]");
 
             migrationBuilder.AddColumn<string>(
                 name: "GroupsProvider",
                 table: "AspNetUsers",
-                type: "character varying(32)",
+                type: "TEXT",
                 maxLength: 32,
                 nullable: true);
 
             migrationBuilder.AddColumn<DateTimeOffset>(
                 name: "GroupsUpdatedAt",
                 table: "AspNetUsers",
-                type: "timestamp with time zone",
+                type: "TEXT",
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
                 name: "Groups",
                 table: "AccessPolicies",
-                type: "text",
+                type: "TEXT",
                 nullable: false,
                 defaultValue: "[]");
         }
@@ -42,6 +48,10 @@ namespace TellTail.Data.Migrations.Postgres
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.DropColumn(
+                name: "Groups",
+                table: "UsedSamlMessages");
+
             migrationBuilder.DropColumn(
                 name: "Groups",
                 table: "AspNetUsers");
