@@ -117,6 +117,15 @@ public sealed class PipelineTests
     [InlineData("| stats count(*) by @Service | stats count(*) | where last(@Service) = 'x'", "last(@Service) isn't a column of the rows stats gives; name one of count(*)")]
     [InlineData("| stats count(*) by @Service | stats count(*) by @Service | where max(Bytes) > 1", "max(Bytes) isn't a column of the rows stats gives; name one of @Service, count(*)")]
     [InlineData("| stats sum(Bytes) by @Service | stats count(*) by sum(Bytes) | where sum(Elapsed) > 1", "sum(Elapsed) isn't a column of the rows stats gives; name one of sum(Bytes), count(*)")]
+    [InlineData(
+        "| eval Status = 'a' | stats sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) by @Level as Status | stats count(*) by sum(if Status > 'warning' then 1 else 0), sum(if Status > 'Warning' then 1 else 0) | fields sum(if Status > 'warning' then 1 else 0)",
+        "sum(if (Status > 'Warning') then 1 else 0) reads differently here than where its column was written")]
+    [InlineData(
+        "| stats sum(Bytes) by @Service | eval Bytes = 1 | stats count(*) by sum(Bytes), Bytes | where sum(Bytes) > 0",
+        "sum(Bytes) reads differently here than where its column was written")]
+    [InlineData(
+        "| stats sum(Bytes) as Bytes by @Service | stats count(*) by Bytes | stats count(*) by max(Bytes)",
+        "max(Bytes) isn't a column of the rows stats gives")]
     [InlineData("| stats last(@Message) by @Service | stats count(*) by last(@Message) | stats last(count(*))", "first() and last() take events in time order; the rows of stats have none.")]
     [InlineData("| stats count(*) by @Service | stats count(*) by time(1h)", "time() needs a time column: the stats before didn't group by time(...).")]
     [InlineData("| stats count(*) by time(1h), @Service | stats count(*) by @Service | stats count(*) by time(1d)", "time() needs a time column: the stats before didn't group by time(...).")]

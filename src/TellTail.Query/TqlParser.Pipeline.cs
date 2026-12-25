@@ -59,7 +59,18 @@ public static partial class TqlParser
             // After stats: the texts of its keys that are expressions without an as name (Bytes / 1024), which can't be
             // named (Bytes there is no column).
             public HashSet<string> Unnamed { get; } = new(StringComparer.Ordinal);
+
+            // After stats: the scope each column named by its text was written in (an aggregate's, or that of the column a
+            // key keeps), where the names in that text are what they meant.
+            public Dictionary<string, PipeScope> Origins { get; } = new(StringComparer.Ordinal);
+
+            // After stats: what a key that keeps a field of the rows before stands for (that field; null for a property of
+            // the events), so a name of it means the same as the name of what it keeps.
+            public Dictionary<string, ComputedProperty?> Kept { get; } = new(StringComparer.Ordinal);
         }
+
+        // While a column is named by its text: what each name in it stands for, and how to bind it again in another scope.
+        private List<(Func<PipeScope, ComputedProperty?> Rebind, ComputedProperty? Means)>? _bindings;
 
         // A property named in a piped query: the field of its name, if any; after stats, only a column.
         // While a column is named by its text, a name in it may be of a scope further back: a later stats keeps a column of
@@ -67,25 +78,50 @@ public static partial class TqlParser
         private Property Scoped(Property property)
         {
             var text = property.ToString()!;
-            for (var scope = _scope!; ; scope = scope.Events)
+            var (field, means) = Bind(_scope!, property, text, _naming);
+            _bindings?.Add((scope => Bind(scope, property, text, walk: true).Means, means));
+            return field is null ? property : field with { Span = property.Span };
+        }
+
+        // The field a name binds in a scope (null: a property of the events), walking back through the scopes before if
+        // asked, and what it stands for (a key kept of a field stands for that field).
+        private (ComputedProperty? Field, ComputedProperty? Means) Bind(PipeScope scope, Property property, string text, bool walk)
+        {
+            for (var s = scope; ; s = s.Events)
             {
-                if (scope.Events is null)
+                if (s.Events is null)
                 {
-                    return property is AttributeProperty { Path.Count: 1 } && scope.Fields.TryGetValue(text, out var field)
-                        ? field with { Span = property.Span }
-                        : property;
+                    var field = property is AttributeProperty { Path.Count: 1 } && s.Fields.TryGetValue(text, out var f) ? f : null;
+                    return (field, field);
                 }
 
-                if (scope.Fields.TryGetValue(text, out var column))
+                if (s.Fields.TryGetValue(text, out var column))
                 {
-                    return column with { Span = property.Span };
+                    return (column, Means(s, text));
                 }
 
-                if (!_naming)
+                if (!walk)
                 {
                     throw NotAColumn(text, property.Span);
                 }
             }
+        }
+
+        private static ComputedProperty? Means(PipeScope scope, string name) =>
+            scope.Kept.TryGetValue(name, out var kept) ? kept : scope.Fields.GetValueOrDefault(name);
+
+        // What a column named by its text stands for, looked up from a scope back (null: no such column there).
+        private static ComputedProperty? NamedIn(PipeScope scope, string text)
+        {
+            for (var s = scope; s.Events is not null; s = s.Events)
+            {
+                if (s.Fields.ContainsKey(text))
+                {
+                    return Means(s, text);
+                }
+            }
+
+            return null;
         }
 
         private TqlException NotAColumn(string text, TextSpan span)
@@ -101,9 +137,12 @@ public static partial class TqlParser
         {
             var rows = _scope;
             var naming = _naming;
+            var outer = _bindings;
+            var bindings = new List<(Func<PipeScope, ComputedProperty?> Rebind, ComputedProperty? Means)>();
             TqlNode node;
             _scope = events;
             _naming = true;
+            _bindings = bindings;
             try
             {
                 node = IsWord(token, "time") ? ParseTimeBucket(token) : ParseAggregateCall(token);
@@ -112,17 +151,34 @@ public static partial class TqlParser
             {
                 _scope = rows;
                 _naming = naming;
+                _bindings = outer;
             }
 
             // A name within a name (sum(Bytes) in max(sum(Bytes))) may be a column of a scope further back, as Scoped finds;
             // the outermost is a column of these rows or no name.
             var text = node.ToString()!;
-            while (naming && !rows!.Fields.ContainsKey(text) && rows.Events is { Events: not null } before)
+            var found = rows!;
+            while (naming && !found.Fields.ContainsKey(text) && found.Events is { Events: not null } before)
             {
-                rows = before;
+                found = before;
             }
 
-            return rows!.Fields.TryGetValue(text, out var column) ? column with { Span = node.Span } : throw NotAColumn(text, node.Span);
+            if (!found.Fields.TryGetValue(text, out var column))
+            {
+                throw NotAColumn(text, node.Span);
+            }
+
+            // Read here, a name in the text may be another field than where the column was written (a later column of the
+            // same name), and so the text another column's: then the name is refused rather than read as that one.
+            if (found.Origins.TryGetValue(text, out var origin) && origin != events && bindings.Any(b => !ReferenceEquals(b.Rebind(origin), b.Means)))
+            {
+                throw new TqlException(
+                    $"{text} reads differently here than where its column was written: a name in it is another column here. Name that column with as in the stats that writes it, and use its name.",
+                    node.Span);
+            }
+
+            outer?.Add((scope => NamedIn(scope, text), Means(found, text)));
+            return column with { Span = node.Span };
         }
 
         public AggregateQuery ParsePipeline()
@@ -637,6 +693,26 @@ public static partial class TqlParser
                     Of = name == text ? null : text,
                 };
                 rows.Fields[name] = new ComputedProperty(names[i] ?? name, column, nodes[i].Span) { Local = name, Nodes = 1 };
+                if (names[i] is null)
+                {
+                    // Named by its text: an aggregate's names mean what they do here; a key that keeps a field of the rows
+                    // before stands for it, and its text means what it did where that was written.
+                    switch (nodes[i])
+                    {
+                        case Aggregate:
+                            rows.Origins[name] = _scope!;
+                            break;
+                        case PropertyGroup { Property: var kept }:
+                            rows.Kept[name] = kept is ComputedProperty ? Means(_scope!, name) : null;
+                            if (_scope!.Origins.TryGetValue(name, out var origin))
+                            {
+                                rows.Origins[name] = origin;
+                            }
+
+                            break;
+                    }
+                }
+
                 output.Add((name, rows.Fields[name]));
                 if (width is { } time)
                 {
