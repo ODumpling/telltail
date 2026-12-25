@@ -43,23 +43,9 @@ internal static class ConsoleOidc
     {
         builder.Services.AddDataProtection().SetApplicationName(ApplicationName).ProtectKeys(builder, cluster: registry.Shared);
         builder.Services.Configure<KeyManagementOptions>(keys => keys.XmlRepository = new KeyRing(registry));
-    }
 
-    /// <summary>
-    /// Makes the key ring's first key while no other node is: two nodes each making one would refuse each other's sign-ins
-    /// until they next read the ring.
-    /// </summary>
-    public static async Task CreateFirstKeyAsync(IServiceProvider console, TenantRegistry registry, TenantStorage storage, CancellationToken cancellationToken)
-    {
-        // Once there is a key, nodes have nothing to race for (Data Protection reads the ring again for a key it doesn't
-        // know), and a start needn't wait for another node's turn, such as its migrations.
-        if (registry.ConsoleKeys().Count > 0)
-        {
-            return;
-        }
-
-        await using var turn = storage.Postgres is { } postgres ? await Cluster.TakeStartupTurnAsync(postgres, cancellationToken) : null;
-        console.GetRequiredService<IDataProtectionProvider>().CreateProtector("TellTail.Console.Startup").Protect([0]);
+        // Before every other hosted service, Data Protection's too: it would make the first key without the startup turn.
+        builder.Services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(services => new FirstKey(services.GetRequiredService<IDataProtectionProvider>(), registry)));
     }
 
     public static void Add(WebApplicationBuilder builder, AuthenticationBuilder authentication, ConsoleOidcOptions options)
@@ -226,6 +212,29 @@ internal static class ConsoleOidc
         private static AuditActor Anonymous(string? name) => new(AuditActorType.Anonymous, null, name);
 
         private static AuditActor ActorOf(SuperAdmin admin) => new(AuditActorType.User, admin.Id.ToString(CultureInfo.InvariantCulture), admin.UserName);
+    }
+
+    /// <summary>
+    /// Makes the key ring's first key while no other node is, before Data Protection's own hosted service would (it makes
+    /// one at start for an empty ring): two nodes each making one would refuse each other's sign-ins until they next read
+    /// the ring. Inserted first among the console's hosted services (<see cref="AddKeyRing"/>).
+    /// </summary>
+    private sealed class FirstKey(IDataProtectionProvider protection, TenantRegistry registry) : IHostedService
+    {
+        public async Task StartAsync(CancellationToken cancellationToken)
+        {
+            // Once there is a key, nodes have nothing to race for (Data Protection reads the ring again for a key it
+            // doesn't know), and a start needn't wait for another node's turn, such as its migrations.
+            if (registry.ConsoleKeys().Count > 0)
+            {
+                return;
+            }
+
+            await using var turn = await registry.TakeStartupTurnAsync(cancellationToken);
+            protection.CreateProtector("TellTail.Console.Startup").Protect([0]);
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     /// <summary>The console's keys in the registry (<see cref="TenantRegistry.ConsoleKeys"/>).</summary>

@@ -98,9 +98,8 @@ internal sealed class TenantApps(TenantOptions options, TenantStorage storage, T
     /// <summary>Tests only: changes the console's services, as <see cref="ConfigureServices"/> does a tenant's.</summary>
     internal Action<IServiceCollection>? ConfigureConsoleServices { get; set; }
 
-    public async Task<TenantApp> StartConsoleAsync(IServiceProvider process, TenantSupervisor supervisor, CancellationToken cancellationToken)
-    {
-        var console = await TenantApp.StartAsync(
+    public Task<TenantApp> StartConsoleAsync(IServiceProvider process, TenantSupervisor supervisor, CancellationToken cancellationToken) =>
+        TenantApp.StartAsync(
             ProcessOf(process),
             TenantConsole.Settings(configuration),
             builder =>
@@ -111,21 +110,6 @@ internal sealed class TenantApps(TenantOptions options, TenantStorage storage, T
             app => TenantConsole.Use(app),
             requestFailed: null,
             cancellationToken);
-        if (options.Console.Oidc.Enabled)
-        {
-            try
-            {
-                await ConsoleOidc.CreateFirstKeyAsync(console.Services, registry, storage, cancellationToken);
-            }
-            catch
-            {
-                await console.DisposeAsync();
-                throw;
-            }
-        }
-
-        return console;
-    }
 
     private static TenantProcess ProcessOf(IServiceProvider services)
     {

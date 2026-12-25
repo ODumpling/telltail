@@ -539,6 +539,10 @@ internal sealed class TenantRegistry(TenantStorage storage, TimeProvider time)
     /// <summary>Whether every node reads this registry (Postgres), and so the console's keys: none may be tied to one machine.</summary>
     public bool Shared => storage.Postgres is not null;
 
+    /// <summary>On Postgres, the cluster's startup turn (<see cref="Cluster.TakeStartupTurnAsync"/>), held until disposed; else null.</summary>
+    public async Task<IAsyncDisposable?> TakeStartupTurnAsync(CancellationToken cancellationToken) =>
+        storage.Postgres is { } postgres ? await Cluster.TakeStartupTurnAsync(postgres, cancellationToken) : null;
+
     public IReadOnlyList<string> ConsoleKeys()
     {
         using var db = Open();
