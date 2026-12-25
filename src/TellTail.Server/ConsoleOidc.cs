@@ -45,7 +45,8 @@ internal static class ConsoleOidc
         builder.Services.Configure<KeyManagementOptions>(keys => keys.XmlRepository = new KeyRing(registry));
 
         // Before every other hosted service, Data Protection's too: it would make the first key without the startup turn.
-        builder.Services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(services => new FirstKey(services.GetRequiredService<IDataProtectionProvider>(), registry)));
+        builder.Services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(services => new FirstKey(
+            services.GetRequiredService<IDataProtectionProvider>(), registry, services.GetRequiredService<TimeProvider>())));
     }
 
     public static void Add(WebApplicationBuilder builder, AuthenticationBuilder authentication, ConsoleOidcOptions options)
@@ -216,16 +217,23 @@ internal static class ConsoleOidc
 
     /// <summary>
     /// Makes the key ring's first key while no other node is, before Data Protection's own hosted service would (it makes
-    /// one at start for an empty ring): two nodes each making one would refuse each other's sign-ins until they next read
-    /// the ring. Inserted first among the console's hosted services (<see cref="AddKeyRing"/>).
+    /// one at start for a ring with no key it can use): two nodes each making one would refuse each other's sign-ins until
+    /// they next read the ring. Inserted first among the console's hosted services (<see cref="AddKeyRing"/>).
     /// </summary>
-    private sealed class FirstKey(IDataProtectionProvider protection, TenantRegistry registry) : IHostedService
+    internal sealed class FirstKey(IDataProtectionProvider protection, TenantRegistry registry, TimeProvider time) : IHostedService
     {
+        /// <summary>
+        /// How long before a key expires Data Protection makes the next one, ahead, while running (its propagation window):
+        /// a ring whose keys all expire sooner is as good as empty at start.
+        /// </summary>
+        private static readonly TimeSpan Renewal = TimeSpan.FromDays(2);
+
         public async Task StartAsync(CancellationToken cancellationToken)
         {
-            // Once there is a key, nodes have nothing to race for (Data Protection reads the ring again for a key it
-            // doesn't know), and a start needn't wait for another node's turn, such as its migrations.
-            if (registry.ConsoleKeys().Count > 0)
+            // With a key that lasts, nodes have nothing to race for (Data Protection reads the ring again for a key it
+            // doesn't know), and a start needn't wait for another node's turn, such as its migrations. Not so for a ring
+            // of only expired keys (every node down past a key's lifetime, or an old backup restored).
+            if (Lasts(registry.ConsoleKeys(), time.GetUtcNow()))
             {
                 return;
             }
@@ -235,6 +243,13 @@ internal static class ConsoleOidc
         }
 
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        /// <summary>Whether one of <paramref name="keys"/> (the ring's XML) is a key that expires after the renewal window.</summary>
+        internal static bool Lasts(IEnumerable<string> keys, DateTimeOffset now) =>
+            keys.Any(xml => XElement.Parse(xml) is { Name.LocalName: "key" } key
+                && key.Element("expirationDate")?.Value is { } expires
+                && DateTimeOffset.TryParse(expires, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at)
+                && at > now + Renewal);
     }
 
     /// <summary>The console's keys in the registry (<see cref="TenantRegistry.ConsoleKeys"/>).</summary>

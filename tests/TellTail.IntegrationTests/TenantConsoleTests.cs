@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using TellTail.Data.Audit;
 using TellTail.Data.Tenants;
 using TellTail.Server;
@@ -529,6 +530,32 @@ public sealed class TenantConsoleTests : IAsyncDisposable
             var code = _provider.IssueCode(Person("u1", "dana", Group), authorize["nonce"]!, authorize["code_challenge"]!);
             return (string.Join("; ", start.Headers.GetValues("Set-Cookie").Select(c => c.Split(';')[0])), $"code={code}&state={Uri.EscapeDataString(authorize["state"]!)}");
         }
+    }
+
+    [Fact]
+    public async Task The_consoles_first_key_is_made_before_any_other_hosted_service_starts()
+    {
+        // Data Protection's own hosted service would make it without the cluster's startup turn.
+        await _server.ConsoleAsync();
+        var console = _server.Services.GetRequiredService<TenantSupervisor>().Console!.Services;
+        Assert.IsType<ConsoleOidc.FirstKey>(console.GetServices<IHostedService>().First());
+        var key = Assert.Single(_server.Services.GetRequiredService<TenantRegistry>().ConsoleKeys());
+        Assert.True(ConsoleOidc.FirstKey.Lasts([key], DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
+    public void A_key_ring_of_only_expired_keys_gets_its_first_key_as_an_empty_one_does()
+    {
+        var now = new DateTimeOffset(2026, 12, 25, 0, 0, 0, TimeSpan.Zero);
+        static string Key(DateTimeOffset expires) =>
+            $"<key id=\"{Guid.NewGuid()}\" version=\"1\"><creationDate>{expires.AddDays(-90):O}</creationDate>"
+            + $"<activationDate>{expires.AddDays(-90):O}</activationDate><expirationDate>{expires:O}</expirationDate><descriptor /></key>";
+
+        Assert.False(ConsoleOidc.FirstKey.Lasts([], now));
+        Assert.False(ConsoleOidc.FirstKey.Lasts([Key(now.AddDays(-30)), Key(now.AddDays(-1))], now));
+        Assert.False(ConsoleOidc.FirstKey.Lasts([Key(now.AddDays(1))], now));
+        Assert.False(ConsoleOidc.FirstKey.Lasts([$"<revocation version=\"1\"><revocationDate>{now:O}</revocationDate></revocation>"], now));
+        Assert.True(ConsoleOidc.FirstKey.Lasts([Key(now.AddDays(-1)), Key(now.AddDays(30))], now));
     }
 
     [Fact]
