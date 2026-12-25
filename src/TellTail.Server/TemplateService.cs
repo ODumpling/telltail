@@ -445,23 +445,17 @@ public sealed partial class TemplateService(
 
     /// <summary>
     /// The fields that differ between two templates of one object (<paramref name="before"/> null: a create, every field
-    /// set), by path: objects and lists of objects are walked (<c>panels[1].query</c>), lists of names joined. Values
-    /// are cut to <see cref="MaxChangeValueLength"/>. A channel's <c>secrets</c> are left out (they are warnings).
+    /// set), by path: objects and lists of objects are walked (<c>panels[1].query</c>), lists of names joined (as JSON
+    /// if a name has a comma, so different lists never read the same). An empty list is none, as when left out, except
+    /// a report's variable values: [] there is All, not the default. Values are cut to <see cref="MaxChangeValueLength"/>.
+    /// A channel's <c>secrets</c> are left out (they are warnings).
     /// </summary>
     public static IReadOnlyList<TemplateChange> Diff<T>(T? before, T after)
         where T : class
     {
-        var old = before is null ? [] : Flatten(JsonSerializer.SerializeToNode(before, TemplateDocuments.Options));
-        var current = Flatten(JsonSerializer.SerializeToNode(after, TemplateDocuments.Options));
-
-        // A list of objects emptied (or filled) shows as its items' fields, not also as the list going to (or from) [].
-        foreach (var (side, other) in new[] { (old, current), (current, old) })
-        {
-            foreach (var empty in side.Where(e => e.Value == "[]" && other.Keys.Any(k => k.StartsWith(e.Key + "[", StringComparison.Ordinal))).Select(e => e.Key).ToList())
-            {
-                side.Remove(empty);
-            }
-        }
+        var valueLists = typeof(T) == typeof(ReportTemplate) ? "variables." : null;
+        var old = before is null ? [] : Flatten(JsonSerializer.SerializeToNode(before, TemplateDocuments.Options), valueLists);
+        var current = Flatten(JsonSerializer.SerializeToNode(after, TemplateDocuments.Options), valueLists);
 
         return [.. current.Keys.Union(old.Keys)
             .Where(k => k != "secrets" && old.GetValueOrDefault(k) != current.GetValueOrDefault(k))
@@ -471,7 +465,7 @@ public sealed partial class TemplateService(
     private static string? Cut(string? value) =>
         value is null || value.Length <= MaxChangeValueLength ? value : value[..(MaxChangeValueLength - 1)] + "…";
 
-    private static Dictionary<string, string> Flatten(JsonNode? node)
+    private static Dictionary<string, string> Flatten(JsonNode? node, string? valueLists)
     {
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         Walk(node, "");
@@ -497,9 +491,18 @@ public sealed partial class TemplateService(
                     }
 
                     break;
+                case JsonArray { Count: 0 }:
+                    if (valueLists is not null && path.StartsWith(valueLists, StringComparison.Ordinal))
+                    {
+                        values[path] = "[]";
+                    }
+
+                    break;
                 case JsonArray array:
-                    // An empty list is a value, not none: a report's variable with [] is All, left out its default.
-                    values[path] = array.Count == 0 ? "[]" : string.Join(", ", array.Select(Text));
+                    var items = array.Select(Text).ToList();
+                    values[path] = items.Any(i => i.Length == 0 || i.Contains(',', StringComparison.Ordinal) || i.StartsWith('['))
+                        ? $"[{string.Join(", ", array.Select(i => i?.ToJsonString(TemplateDocuments.Options) ?? "null"))}]"
+                        : string.Join(", ", items);
                     break;
                 default:
                     values[path] = Text(value);
@@ -1170,7 +1173,12 @@ public sealed partial class TemplateService(
 
             if (match?.OwnerId is not null)
             {
-                // Kept, as decided; but one who can't run it any more is worth saying, since the template's owner is ignored.
+                // Kept, as decided; a template naming someone else, or an owner who can't run it any more, is worth saying.
+                if (named is not null && !TemplateDocuments.NameComparer.Equals(named, match.OwnerName))
+                {
+                    warnings.Add($"Its owner in the template ({named}) is ignored: it reads as {match.OwnerName ?? "its owner"}, and an update keeps its owner.");
+                }
+
                 if (service._auth.Value.Enabled && await service.EditorAsync(match.OwnerId, cancellationToken) is null)
                 {
                     warnings.Add(

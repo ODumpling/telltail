@@ -148,10 +148,16 @@ public sealed partial class TemplateTests
         Assert.DoesNotContain(TemplateService.Diff(full, empty), c => c.Field == "panels");
         Assert.Contains(new TemplateChange("panels[0].title", "Count", null), TemplateService.Diff(full, empty));
         Assert.Empty(TemplateService.Diff(empty, empty));
+        Assert.Equal([new TemplateChange("title", null, "Ops")], TemplateService.Diff(null, empty));
 
         // A list of values keeps [] as a value: a report's variable set to All.
         var all = new ReportTemplate("R", "dashboard", Variables: new Dictionary<string, IReadOnlyList<string>> { ["env"] = [] });
         Assert.Equal([new TemplateChange("variables.env", null, "[]")], TemplateService.Diff(new ReportTemplate("R", "dashboard"), all));
+
+        // Values with a comma (or a literal []) read as JSON, so different lists never read the same.
+        ReportTemplate With(params string[] values) => new("R", "dashboard", Variables: new Dictionary<string, IReadOnlyList<string>> { ["env"] = values });
+        Assert.Equal([new TemplateChange("variables.env", "eu, us", "[\"eu, us\"]")], TemplateService.Diff(With("eu", "us"), With("eu, us")));
+        Assert.Equal([new TemplateChange("variables.env", "[]", "[\"[]\"]")], TemplateService.Diff(all, With("[]")));
     }
 
     [Fact]
@@ -193,7 +199,12 @@ public sealed partial class TemplateTests
             bundle, new TemplateImportOptions(Actor: TemplateStartup.Actor, Source: "startup", OwnersFromTemplate: true), Ct);
         var item = Item(result, ReportItem, "Mine");
         Assert.Equal("unchanged", item.Action);
-        Assert.Equal($"It reads as eve, who is no longer an enabled Editor or Admin (an update keeps its owner). {TemplateService.NeedsOwner}", Assert.Single(item.Warnings));
+        Assert.Equal(
+            [
+                "Its owner in the template (admin) is ignored: it reads as eve, and an update keeps its owner.",
+                $"It reads as eve, who is no longer an enabled Editor or Admin (an update keeps its owner). {TemplateService.NeedsOwner}",
+            ],
+            item.Warnings);
 
         // Without OwnersFromTemplate (and no importer), a template never picks who a report reads as.
         var other = TemplateDocuments.Parse(Template.Replace("Mine", "Theirs", StringComparison.Ordinal), "theirs.json", errors)!;

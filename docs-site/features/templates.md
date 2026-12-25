@@ -205,8 +205,9 @@ set up on the server (`Alerts:Email:*`) for an enabled report, and `Reports:MaxR
   user yet), the report is saved without an owner: while sign-in is on it doesn't run until an Editor saves it, and
   the import warns *Needs an owner: it doesn't run until an Editor saves it.* (a warning, so `Templates:Strict`
   doesn't stop a fresh environment whose users don't exist yet), and the **Reports** page marks it **Needs owner**. A
-  report it **updates** keeps its owner (with a warning if that owner can no longer run it: deleted, disabled or no
-  longer an Editor); one that has none takes the template's `owner` once that user exists.
+  report it **updates** keeps its owner, with a warning if the template's `owner` names someone else or that owner can
+  no longer run it (deleted, disabled or no longer an Editor): to hand a report over, its new owner saves it. One that
+  has none takes the template's `owner` once that user exists.
 - An export writes the owner's user name as `owner`.
 
 **`enabled`**, like an alert rule's `muted`, is operational state: an import uses it only when it creates the
