@@ -392,7 +392,7 @@ public sealed class AuditTests : IAsyncDisposable
         var adminUser = await db.Users.AsNoTracking().SingleAsync(Ct);
         var key = await db.ApiKeys.AsNoTracking().SingleAsync(k => k.Title == "ci", Ct);
         var publicKey = await db.ApiKeys.AsNoTracking().SingleAsync(k => k.Id == publicKeyId, Ct);
-        Assert.Contains(entries, e => e is { Action: AuditActions.AccessPolicyCreate, TargetType: AuditTargets.AccessPolicy, TargetName: "Tenant A", Details: "Filtered; hidden: Email; roles: Viewer; users: 0; API keys: 0" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AccessPolicyCreate, TargetType: AuditTargets.AccessPolicy, TargetName: "Tenant A", Details: "Filtered; hidden: Email; roles: Viewer; groups: 0; users: 0; API keys: 0" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AccessPolicyUpdate, TargetName: "Tenant A", Details: "Changed filter; Hid: Phone; Added roles: Editor" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AccessPolicyDelete, TargetName: "Tenant A" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });

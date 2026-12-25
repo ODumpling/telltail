@@ -2034,7 +2034,11 @@ export async function createSnapshot(): Promise<{ id: string; destination: strin
   return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string | null }
 }
 
-/** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */
+/**
+ * `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in.
+ * `groups`: what their last such sign-in (`groupsProvider`, at `groupsUpdatedAt`) said they are in, which access
+ * policies listing groups match; `groupsUpdatedAt` is null when none has recorded them.
+ */
 export type User = {
   id: string
   userName: string
@@ -2043,6 +2047,9 @@ export type User = {
   sso?: boolean
   ldap?: boolean
   windows?: boolean
+  groups?: string[]
+  groupsUpdatedAt?: string | null
+  groupsProvider?: string | null
 }
 
 export const usersQuery = queryOptions({
@@ -2072,8 +2079,8 @@ export async function deleteUser(id: string): Promise<void> {
 
 /**
  * An access policy (#181): its `filter` (TQL) is ANDed into every read of the callers it applies to, its
- * `hiddenAttributes` are kept from them. It applies to users of `roles`, to `userIds` and to read keys `apiKeyIds`;
- * never to an Admin. `problem`: why it can't be applied (its callers then read nothing).
+ * `hiddenAttributes` are kept from them. It applies to users of `roles`, to users in `groups` (single sign-on and directory
+ * groups, as stored at their last sign-in), to `userIds` and to read keys `apiKeyIds`; never to an Admin. `problem`: why it can't be applied (its callers then read nothing).
  */
 export type AccessPolicy = {
   id: number
@@ -2082,6 +2089,7 @@ export type AccessPolicy = {
   filter: string | null
   hiddenAttributes: string[]
   roles: Role[]
+  groups: string[]
   userIds: string[]
   apiKeyIds: number[]
   createdAt: string
@@ -2097,6 +2105,7 @@ export type AccessPolicyInput = {
   filter: string | null
   hiddenAttributes: string[]
   roles: Role[]
+  groups: string[]
   userIds: string[]
   apiKeyIds: number[]
   version?: number

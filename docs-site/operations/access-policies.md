@@ -6,14 +6,33 @@ An access policy limits what some users and read API keys can read: which events
 Name:               Tenant A
 Filter:             Tenant = 'a'
 Hidden attributes:  Email, `user.email`, @Resource.host.name
-Applies to:         Viewer, Editor; the users alice and bob; the read key "billing reports"
+Applies to:         Viewer, Editor; the group contractors; the users alice and bob; the read key "billing reports"
 ```
 
 ## What a policy holds
 
 - **Filter**: a TQL [filter](/query/reference), ANDed into every read of the callers it applies to, events and spans alike, so it may only use what both have: attributes, `@Service`, `@Environment`, `@Resource.<key>`, `@Timestamp`, `@TraceId`, `@SpanId` (not `@Message`, `@Level`, span built-ins such as `@Duration`, computed fields or dashboard variables; not a `select`, piped or metric query). What it lets through may not change with time or with what reads it, so it can't use `now()` (compare `@Timestamp` with a fixed time), nor a regular expression with `\p{...}`, or with characters other than ASCII under `(?i)`. Saving checks it. Leave it empty to read every row.
 - **Hidden attributes**: names as TQL writes them. `Email` hides the whole top-level attribute, with everything in it (`Email.domain` too); a name with dots in it is one attribute, quoted: `` `user.email` `` (the attribute named `user.email`, as OTLP sends them); `@Resource.host.name` hides a resource attribute. Nested keys (`User.Email`) can't be hidden on their own: hide `User`. Built-ins (`@Message`, `@Service`, ...) can't be hidden, nor the resource attributes ingest copies to them (`@Resource.service.name` to `@Service`, `@Resource.deployment.environment.name` and `@Resource.deployment.environment` to `@Environment`): filter rows on the built-in instead. Hiding `exception.type`, `exception.message` or `exception.stacktrace` hides `@ErrorGroup` too: the fingerprint is made from them, so it would tell which values are the same.
-- **Applies to**: roles (Viewer, Editor), users (also when their role isn't listed) and read API keys. An **Admin is never restricted**, whatever is listed, and with sign-in off (`Auth:Enabled=false`) nobody is.
+- **Applies to**: roles (Viewer, Editor), [single sign-on and directory groups](#groups), users (also when their role isn't listed) and read API keys. An **Admin is never restricted**, whatever is listed, and with sign-in off (`Auth:Enabled=false`) nobody is.
+
+## Groups
+
+A policy can list groups of the [OIDC](/operations/security#single-sign-on-oidc), [SAML](/operations/security#single-sign-on-saml), [LDAP](/operations/security#directory-sign-in-ldap) and [Windows](/operations/security#windows-integrated-sign-in) sign-ins: it applies to every Viewer and Editor in one of them. A user's groups are those **their last sign-in** with that provider said they are in, recorded at every such sign-in whatever the role mapping (`Roles`) says, and shown on **Settings › Users** with when they were recorded. So a change in the directory or identity provider applies at the user's next sign-in, and then to all of their sessions at once; until then, their sessions, [access tokens](/operations/security#access-tokens), [live tails](/features/live-tail-signals), [alert rules](#alert-rules) and [scheduled reports](#scheduled-reports) read through the groups of the sign-in before. A user who signs in with a TellTail password only has no groups (a password sign-in leaves those of an earlier single sign-on as they are).
+
+What each sign-in records, and how a listed group is matched:
+
+| Sign-in | Groups recorded | A listed group matches |
+| --- | --- | --- |
+| OIDC | Every value of the `RoleClaim` claim (`groups`) | The same value, exactly |
+| SAML | Every value of the `RoleAttribute` attribute | The same value, exactly |
+| LDAP | The DNs of the user's groups (`memberOf`, or a group search) | The same DN (case, escaping and spaces around `,` and `=` ignored), or a bare name: the group's own name (its first RDN's value, such as its `cn`) in any OU |
+| Windows | The SIDs in the user's Windows token (not those of how they logged on, such as NTLM Authentication); with `LdapGroups`, also the DNs of their directory groups | A SID (case ignored), or a DN or bare name as for LDAP |
+
+A `DOMAIN\Group` name can't be listed (its SID isn't looked up for policies): list the group's SID or DN. Nor can any other value with a `\` in it that isn't a DN, so if an OIDC or SAML identity provider sends domain-qualified group names, have it send unqualified names or the groups' SIDs instead. A user is recorded with at most 1,000 groups of at most 512 characters each; when a sign-in sends more, those the role mapping or a policy lists are kept first, and the server logs a warning. A change of a user's groups is in the [audit log](/operations/security#audit-log) (`user.groups_change`). When the identity provider leaves the groups claim (`RoleClaim` or `RoleAttribute`) out of a token or assertion because there are too many (Microsoft Entra ID's group overage: `hasgroups`, `groups.link`, `_claim_names`), the groups recorded before are kept, with a warning in the log; a user with none recorded yet stays refused (*Sign in again…*) while any policy lists groups, until the identity provider sends the claim, so have it send only the groups TellTail needs (such as Microsoft Entra ID's "Groups assigned to the application"). A directory (LDAP) sign-in keeps the SIDs a Windows sign-in recorded for the same user, so policies listing SIDs go on applying.
+
+**After an upgrade**, users who last signed in with single sign-on, LDAP or Windows before TellTail recorded groups have none recorded yet. While any policy lists groups, such a Viewer or Editor reads nothing (`403`: *Sign in again so your groups are known.*) until they sign in again with that provider (a TellTail password sign-in records no groups, so it doesn't end this); their alert rules and reports stop with that error until then too. If they can't, because that provider is gone, delete the user and create them again, or make them an Admin. With several TellTail nodes, upgrade them all before a policy lists groups: an older node doesn't know them, so there the policy applies to nobody.
+
+Groups only take away, like everything else a policy lists: a user in none of a policy's groups isn't restricted by it. To restrict a role except some of its people, list the role in a policy and keep the exceptions out of it (as Admins, or in a role the policy doesn't list), or list the groups to restrict instead of the role.
 
 ## Several policies
 
@@ -79,5 +98,4 @@ A read key listed in a policy reads through it, on every read endpoint and the c
 ## Limitations
 
 - **Message text isn't rewritten.** `@Message` is rendered from the template when the event is ingested, so a hidden attribute rendered into it (`"Signed in {Email}"`) stays readable in the message, and a search of the message finds it. The same holds for `@Exception` and a span's name and status message. Hide attributes that aren't rendered into messages, or remove such values at ingest with [redaction](/ingest/redaction).
-- Policies apply to roles, users and keys, not to single sign-on groups; map groups to roles, then list users by name where they need more.
 - Event forwarding, backups, snapshots and storage migration are Admin features and copy every event.

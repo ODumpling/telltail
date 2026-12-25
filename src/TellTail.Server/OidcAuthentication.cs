@@ -159,6 +159,7 @@ public static class OidcAuthentication
         UserAuthentication.UserGate gate,
         IAuditLog audit,
         Microsoft.Extensions.Options.IOptions<OidcOptions> options,
+        TimeProvider time,
         ILogger<OidcSignIn> logger)
     {
         /// <summary>Actor of changes the provider drives (provisioning, linking, role mapping) rather than an Admin.</summary>
@@ -257,6 +258,31 @@ public static class OidcAuthentication
                 }
             }
 
+            // Every value of the role claim, mapped or not: access policies may list any of them. Not when the provider
+            // left them out (too many to put in the token): the groups of the sign-in before stay, as known as they were.
+            if (GroupsOmitted(principal))
+            {
+                logger.LogWarning(
+                    "OIDC sign-in of {UserName}: the identity provider left the {Claim} claim out of the token (too many groups) and points elsewhere for them;"
+                    + " the user's groups stay as recorded before (none yet: while an access policy lists groups, they read nothing). Have it send only the groups TellTail needs",
+                    user.UserName,
+                    Options.RoleClaim);
+            }
+            else
+            {
+                await ExternalSignIn.ApplyGroupsAsync(
+                    db,
+                    audit,
+                    logger,
+                    time,
+                    Mapping,
+                    "OIDC",
+                    user,
+                    principal.FindAll(Options.RoleClaim).Select(c => c.Value),
+                    Options.Roles.Values.SelectMany(v => v),
+                    cancellationToken);
+            }
+
             await audit.RecordAsync(AuditActions.Login, details: "Single sign-on", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
             await held.CommitAsync(cancellationToken);
             await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: Scheme);
@@ -268,6 +294,36 @@ public static class OidcAuthentication
         {
             var values = principal.FindAll(Options.RoleClaim).Select(c => c.Value).ToHashSet(StringComparer.Ordinal);
             return values.Count == 0 ? null : ExternalSignIn.HighestRole(Options.Roles, values.Contains);
+        }
+
+        /// <summary>
+        /// Whether the provider left the role claim out of the token for having too many values (group overage): a
+        /// distributed claim for it (<c>_claim_names</c>), or, when it is the <c>groups</c> claim, Microsoft Entra ID's
+        /// <c>hasgroups</c> or <c>groups.link</c> (which say nothing of another, such as <c>roles</c>).
+        /// </summary>
+        private bool GroupsOmitted(ClaimsPrincipal principal)
+        {
+            if (Options.RoleClaim == "groups"
+                && principal.HasClaim(c => c.Type is "hasgroups" or "groups.link" || c.Type.EndsWith("/claims/groups.link", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (principal.FindFirst("_claim_names")?.Value is not { Length: > 0 } names)
+            {
+                return false;
+            }
+
+            try
+            {
+                using var json = System.Text.Json.JsonDocument.Parse(names);
+                return json.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object && json.RootElement.TryGetProperty(Options.RoleClaim, out _);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // Unreadable: assume the worst rather than record no groups.
+                return true;
+            }
         }
 
         private static string? VerifiedEmail(ClaimsPrincipal principal) =>
