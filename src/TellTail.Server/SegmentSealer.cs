@@ -7,7 +7,10 @@ namespace TellTail.Server;
 /// <summary>
 /// Seals each hot table (events, spans, metric points, profile samples) into a Parquet segment when it holds <see cref="SealOptions.MaxRows"/> rows
 /// (profile samples also once their stacks' sizes sum to <see cref="SealOptions.MaxProfileStackBytes"/>)
-/// or its oldest unsealed row was ingested <see cref="SealOptions.Interval"/> ago (also across restarts).
+/// or its oldest unsealed row was ingested <see cref="SealOptions.Interval"/> ago (also across restarts). Every
+/// <see cref="SealOptions.Interval"/> (the first one after start), it also seals old rollup buckets out of the hot database
+/// (<see cref="DuckDbEventStore.SealRollupsAsync(DateTimeOffset, CancellationToken)"/>), again on the next tick while a
+/// pass leaves more to do.
 /// </summary>
 public sealed partial class SegmentSealer(
     DuckDbEventStore store, IOptions<StorageOptions> options, TimeProvider time, ILogger<SegmentSealer> logger)
@@ -33,13 +36,38 @@ public sealed partial class SegmentSealer(
                 () => store.ProfileHotStackBytes >= maxProfileStackBytes),
         ];
 
-        using var timer = new PeriodicTimer(period, time);
-        while (await timer.WaitForNextTickAsync(stoppingToken))
+        // On a loop of its own: a pass waits for any rollup write running, which event seals never wait for.
+        var rollups = SealRollupsLoopAsync(interval, stoppingToken);
+        try
         {
-            foreach (var target in targets)
+            using var timer = new PeriodicTimer(period, time);
+            while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                await TickAsync(target, interval, maxRows, stoppingToken);
+                foreach (var target in targets)
+                {
+                    await TickAsync(target, interval, maxRows, stoppingToken);
+                }
             }
+        }
+        finally
+        {
+            // Stopping (the timer throws): a rollup pass running ends before the store it uses is disposed.
+            await rollups;
+        }
+    }
+
+    private async Task SealRollupsLoopAsync(TimeSpan interval, CancellationToken stoppingToken)
+    {
+        try
+        {
+            for (var wait = interval; ; wait = await SealRollupsAsync(interval, stoppingToken))
+            {
+                await Task.Delay(wait, time, stoppingToken);
+            }
+        }
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+            // Stopping: a pass the stop cut short fails however the store reports it; the next start goes on.
         }
     }
 
@@ -88,6 +116,30 @@ public sealed partial class SegmentSealer(
             target.NotBefore = now + RetryDelay;
         }
     }
+
+    // One rollup seal pass; how long until the next.
+    private async Task<TimeSpan> SealRollupsAsync(TimeSpan interval, CancellationToken stoppingToken)
+    {
+        var now = time.GetUtcNow();
+        try
+        {
+            var pass = await store.SealRollupsAsync(now, stoppingToken);
+            if (pass.Sealed + pass.Merged > 0)
+            {
+                LogRollupsSealed(pass.Rows, pass.Sealed, pass.Merged);
+            }
+
+            return pass.More ? TimeSpan.Zero : interval;
+        }
+        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+        {
+            LogSealFailed(ex, "rollups", RetryDelay);
+            return RetryDelay;
+        }
+    }
+
+    [LoggerMessage(LogLevel.Information, "Sealed {Rows} rollup rows into {Files} files, and merged {Merged} files")]
+    private partial void LogRollupsSealed(long rows, int files, int merged);
 
     [LoggerMessage(LogLevel.Information, "Sealed {Rows} {Signal} into {Path} ({Bytes} bytes)")]
     private partial void LogSealed(long rows, string signal, string path, long bytes);

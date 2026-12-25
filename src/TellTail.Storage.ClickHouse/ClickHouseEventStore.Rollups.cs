@@ -294,6 +294,43 @@ public sealed partial class ClickHouseEventStore : IRollupStore
         await WriteAsync("DELETE FROM rollup_state WHERE key = {r_key:UUID}", parameters, cancellationToken);
     }
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// Each rollup's rows of its current build (as stored: a range written again counts twice until a merge drops the
+    /// rows it replaced), and the table's bytes on disk (as the server that answers has it, <c>system.tables</c>) shared out by rows.
+    /// </remarks>
+    public async Task<IReadOnlyDictionary<Guid, RollupSize>> RollupSizesAsync(CancellationToken cancellationToken = default)
+    {
+        var rows = await ReadAsync(
+            "SELECT key, count() FROM rollup_rows WHERE (key, build) IN (SELECT key, build FROM rollup_state FINAL) GROUP BY key",
+            new ClickHouseParameterCollection(),
+            async reader =>
+            {
+                var counts = new Dictionary<Guid, long>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    counts[reader.GetGuid(0)] = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+                }
+
+                return counts;
+            },
+            cancellationToken);
+        var (tableRows, tableBytes) = await ReadAsync(
+            "SELECT total_rows, total_bytes FROM system.tables WHERE database = currentDatabase() AND name = 'rollup_rows'",
+            new ClickHouseParameterCollection(),
+            async reader => await reader.ReadAsync(cancellationToken) && !reader.IsDBNull(0)
+                ? (Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture), Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture))
+                : (0L, 0L),
+            cancellationToken);
+        var perRow = tableRows > 0 ? (double)tableBytes / tableRows : 0;
+        var states = await RollupStatesAsync(null, cancellationToken);
+        return states.Keys.ToDictionary(key => key, key =>
+        {
+            var count = rows.GetValueOrDefault(key);
+            return new RollupSize(count, (long)Math.Round(count * perRow));
+        });
+    }
+
     public async Task ExpireRollupAsync(Guid key, DateTimeOffset before, CancellationToken cancellationToken = default)
     {
         // The floor first (a row of its own: the highest wins, so no other write moves it back), then the rows: a read

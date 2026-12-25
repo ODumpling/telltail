@@ -2464,6 +2464,7 @@ public sealed class SnapshotStoreTests : IDisposable
     [InlineData("spans")]
     [InlineData("rollup_rows")]
     [InlineData("rollup_state")]
+    [InlineData("rollup_segments")]
     public async Task A_manifest_lacking_a_table_is_refused(string table)
     {
         await TakeOne();
@@ -2547,6 +2548,65 @@ public sealed class SnapshotStoreTests : IDisposable
         Assert.Equal([newer.Id], (await EventSnapshots.ListAsync(target, Ct)).Snapshots.Select(s => s.Id));
     }
 
+    // From format 4 on a snapshot holds the rollups' sealed buckets: their catalog (rollup_segments) and files, copied as
+    // segment files are, and read as before once restored. One of format 3 (every bucket hot then) restores as it did.
+    [Fact]
+    public async Task Sealed_rollup_buckets_are_restored_with_their_files_and_format_3_snapshots_still_restore()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var day = new DateTimeOffset(Now.UtcDateTime.Date.AddDays(-12), TimeSpan.Zero);
+        await Seal(store, day.AddHours(3), "alpha", 3);
+        await Seal(store, day.AddDays(1).AddHours(5), "alpha", 2);
+        var shape = TellTail.Query.Rollups.RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
+        var key = Guid.NewGuid();
+        await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
+        await store.WriteRollupAsync(new TellTail.Core.Rollups.RollupWrite(key, shape, day, day.AddDays(2), Advance: true), Ct);
+        var target = new DirectorySnapshotTarget(_destination);
+        var older = await EventSnapshots.CreateAsync(store, target, Now, "test", Ct);
+
+        Assert.Equal(2, (await store.SealRollupsAsync(Now, Ct)).Sealed);
+        var files = await store.ListRollupSegmentsAsync(key, Ct);
+        var newer = await EventSnapshots.CreateAsync(store, target, Now.AddMinutes(1), "test", Ct);
+        Assert.Equal(EventSnapshots.Format, newer.Format);
+        Assert.Equal(files.Count, newer.Tables.Single(t => t.Name == "rollup_segments").Rows);
+        Assert.Equal(files.Select(f => f.Path).Order(), newer.Files.Select(f => f.Path).Where(p => p.StartsWith("segments/rollups/", StringComparison.Ordinal)).Order());
+        Assert.Equal(2L, newer.Segments);
+
+        var query = TqlParser.ParseAggregate("select count(*)");
+        var aggregation = new TellTail.Core.Rollups.RollupAggregation
+        {
+            Key = key,
+            Match = TellTail.Query.Rollups.RollupMatcher.Match(query, shape)!,
+            Events = new EventAggregation { Query = query, From = day, To = day.AddDays(2) },
+            RowsFrom = day,
+            RowsTo = day.AddDays(2),
+        };
+        await EventSnapshots.RestoreAsync(target, _restorePath, new SnapshotRestoreOptions { Id = newer.Id }, Ct);
+        using (var restored = DuckDbEventStore.Open(_restorePath))
+        {
+            Assert.Equal(files, await restored.ListRollupSegmentsAsync(key, Ct));
+            Assert.All(files, f => Assert.True(File.Exists(Path.Combine(_restorePath, f.Path)), f.Path));
+            Assert.Equal(5L, Convert.ToInt64((await restored.AggregateRollupAsync(aggregation, Ct)).Rows.Single()[0], CultureInfo.InvariantCulture));
+        }
+
+        // Taken before rollups had sealed buckets: every one hot.
+        var path = Path.Combine(_destination, "manifests", older.Id + ".json");
+        var manifest = JsonNode.Parse(await File.ReadAllTextAsync(path, Ct))!;
+        manifest["format"] = 3;
+        var tables = manifest["tables"]!.AsArray();
+        tables.Remove(tables.Single(t => (string)t!["name"]! == "rollup_segments"));
+        await File.WriteAllTextAsync(path, manifest.ToJsonString(), Ct);
+        var old = Path.Combine(_scratch, "old");
+        await EventSnapshots.RestoreAsync(target, old, new SnapshotRestoreOptions { Id = older.Id }, Ct);
+        using (var restored = DuckDbEventStore.Open(old))
+        {
+            Assert.Empty(await restored.ListRollupSegmentsAsync(null, Ct));
+            Assert.Equal(5L, Convert.ToInt64((await restored.AggregateRollupAsync(aggregation, Ct)).Rows.Single()[0], CultureInfo.InvariantCulture));
+            Assert.Equal(2, (await restored.SealRollupsAsync(Now, Ct)).Sealed);
+            Assert.Equal(5L, Convert.ToInt64((await restored.AggregateRollupAsync(aggregation, Ct)).Rows.Single()[0], CultureInfo.InvariantCulture));
+        }
+    }
+
     // From format 3 on a snapshot holds how far its server's retention may have deleted the events (read once the tables
     // are exported), which a restore keeps for the restored server's record. One of format 2 restores without it; one of
     // format 3 lacking it is refused.
@@ -2603,6 +2663,8 @@ public sealed class SnapshotStoreTests : IDisposable
         Assert.Contains("lacks how far retention may have deleted its events", lacking.Message, StringComparison.Ordinal);
 
         manifest["format"] = 2;
+        var segmentsTable = manifest["tables"]!.AsArray();
+        segmentsTable.Remove(segmentsTable.Single(t => (string)t!["name"]! == "rollup_segments"));
         await File.WriteAllTextAsync(path, manifest.ToJsonString(), Ct);
         var old = Path.Combine(_scratch, "old");
         await EventSnapshots.RestoreAsync(target, old, new SnapshotRestoreOptions { Id = older.Id }, Ct);
@@ -2656,6 +2718,64 @@ public sealed class SnapshotStoreTests : IDisposable
         {
             Assert.Empty(await restored.ListSegmentsAsync(Ct));
             await restored.ApplyRetentionAsync(new RetentionPolicy(TimeSpan.FromDays(30), null), Now, Ct);
+        }
+
+        Assert.True(File.Exists(canary));
+    }
+
+    // A crafted rollup_segments catalog (consistent checksums) naming a file outside segments/rollups/, or one the manifest
+    // lacks: refused, nothing committed, the file named untouched.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_rollup_catalog_naming_a_file_the_snapshot_lacks_is_refused(bool outside)
+    {
+        var canary = Path.Combine(_scratch, "canary.parquet");
+        Guid key;
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var day = new DateTimeOffset(Now.UtcDateTime.Date.AddDays(-12), TimeSpan.Zero);
+            await Seal(store, day.AddHours(3), "alpha", 3);
+            var shape = TellTail.Query.Rollups.RollupShape.Parse("select count(*)", TimeSpan.FromHours(1));
+            key = Guid.NewGuid();
+            await store.StartRollupAsync(key, shape.Signature, day, cancellationToken: Ct);
+            await store.WriteRollupAsync(new TellTail.Core.Rollups.RollupWrite(key, shape, day, day.AddDays(1), Advance: true), Ct);
+            Assert.Equal(1, (await store.SealRollupsAsync(Now, Ct)).Sealed);
+            File.Copy(Path.Combine(_dataPath, (await store.ListRollupSegmentsAsync(key, Ct)).Single().Path), canary);
+            await EventSnapshots.CreateAsync(store, new DirectorySnapshotTarget(_destination), Now, "test", Ct);
+        }
+
+        var named = outside ? canary.Replace("\\", "/", StringComparison.Ordinal) : $"segments/rollups/{key:D}/seg-not-in-the-snapshot.parquet";
+        await EditManifest(json =>
+        {
+            var manifest = JsonNode.Parse(json)!;
+            var table = manifest["tables"]!.AsArray().Single(t => (string)t!["name"]! == "rollup_segments")!;
+            var file = Path.Combine(_destination, (string)table["key"]!);
+            var edited = file + ".edited.parquet";
+            using (var db = new DuckDBConnection("DataSource=:memory:"))
+            {
+                db.Open();
+                using var command = db.CreateCommand();
+                command.CommandText =
+                    $"COPY (SELECT * REPLACE ('{named}' AS path) FROM read_parquet('{file.Replace("\\", "/", StringComparison.Ordinal)}')) TO '{edited.Replace("\\", "/", StringComparison.Ordinal)}' (FORMAT parquet)";
+                command.ExecuteNonQuery();
+            }
+
+            File.Move(edited, file, overwrite: true);
+            var bytes = File.ReadAllBytes(file);
+            table["size"] = bytes.Length;
+            table["sha256"] = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            return manifest.ToJsonString();
+        });
+
+        var error = await Assert.ThrowsAsync<SnapshotException>(() => EventSnapshots.RestoreAsync(new DirectorySnapshotTarget(_destination), null, _restorePath, null, Ct));
+
+        Assert.Equal(SnapshotError.Damaged, error.Error);
+        Assert.Contains("rollup segment file its manifest doesn't have", error.Message, StringComparison.Ordinal);
+        using (var restored = DuckDbEventStore.Open(_restorePath))
+        {
+            Assert.Empty(await restored.ListRollupSegmentsAsync(null, Ct));
+            await restored.ExpireRollupAsync(key, Now, Ct);
         }
 
         Assert.True(File.Exists(canary));

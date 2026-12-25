@@ -62,6 +62,15 @@ public class MigratedBackend : StorageBackend
         }
     }
 
+    // Before the cut-over: every rollup bucket sealed, so the migration copies them from rollup segment files.
+    public override async Task RollupsBuiltAsync(TellTailFactory server)
+    {
+        if (server.Services.GetService<DuckDbEventStore>() is { } store)
+        {
+            await store.SealRollupsAsync(DateTimeOffset.UtcNow.AddYears(100), RollupSealing.All, TestContext.Current.CancellationToken);
+        }
+    }
+
     protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services)
     {
         var folder = Directory.CreateTempSubdirectory("telltail-data-").FullName;

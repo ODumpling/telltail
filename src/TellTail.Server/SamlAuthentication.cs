@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
+using TellTail.Data.Access;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
@@ -197,7 +198,14 @@ public static class SamlAuthentication
     /// responses are audited and go back to the login page.
     /// </summary>
     private static async Task<IResult> AssertionConsumer(
-        HttpContext http, SamlServiceProvider saml, SamlReplayGuard replays, IAuditLog audit, ILogger<SamlServiceProvider> logger, CancellationToken cancellationToken)
+        HttpContext http,
+        SamlServiceProvider saml,
+        SamlReplayGuard replays,
+        IAuditLog audit,
+        TimeProvider time,
+        IOptions<SamlOptions> options,
+        ILogger<SamlServiceProvider> logger,
+        CancellationToken cancellationToken)
     {
         NoStore(http);
         if (await ReadResponseAsync(http, cancellationToken) is not { } samlResponse)
@@ -220,13 +228,19 @@ public static class SamlAuthentication
             return await RefuseAsync(audit, null, validation.Refusal ?? "invalid response", cancellationToken);
         }
 
-        if (!await replays.TryUseAsync("assertion", identity.Issuer, assertionId, validation.ExpiresAt, cancellationToken))
+        // The groups stay with the assertion's record until the browser comes back for /complete: its URL can't carry many.
+        var recordedUntil = new[] { validation.ExpiresAt, time.GetUtcNow() + SamlServiceProvider.TicketLifetime }.Max();
+        if (!await replays.TryUseAsync("assertion", identity.Issuer, assertionId, recordedUntil, cancellationToken, identity.Groups))
         {
             logger.LogWarning("SAML response refused: assertion {AssertionId} was used before (replayed)", assertionId);
             return await RefuseAsync(audit, identity, "the assertion was used before (replayed)", cancellationToken);
         }
 
-        return new SeeOther($"{CompletePath}?ticket={Uri.EscapeDataString(saml.ProtectTicket(identity))}");
+        // The ticket keeps those the role mapping lists (the operator's few): an older node's /complete, in a rolling
+        // upgrade, maps roles from them alone. This version's takes every group from the record.
+        var mapped = options.Value.Roles.Values.SelectMany(v => v).ToHashSet(StringComparer.Ordinal);
+        var ticketed = identity with { Groups = [.. identity.Groups.Where(mapped.Contains)], AssertionId = assertionId };
+        return new SeeOther($"{CompletePath}?ticket={Uri.EscapeDataString(saml.ProtectTicket(ticketed))}");
     }
 
     /// <summary>Signs in the identity of a validated response, when this browser started the sign-in it answers.</summary>
@@ -261,6 +275,23 @@ public static class SamlAuthentication
         if (!await replays.TryUseAsync("request", identity.Issuer, identity.RequestId, time.GetUtcNow() + SamlServiceProvider.StateLifetime, cancellationToken))
         {
             return await RefuseAsync(audit, identity, "the sign-in request was used before", cancellationToken);
+        }
+
+        if (identity.AssertionId is { } assertionId)
+        {
+            if (await replays.TakeGroupsAsync(identity.Issuer, assertionId, cancellationToken) is not { } groups)
+            {
+                logger.LogWarning("SAML sign-in refused for {NameId}: the groups of assertion {AssertionId} are no longer recorded", identity.NameId, assertionId);
+                return await RefuseAsync(audit, identity, "the sign-in took too long (its groups are no longer recorded)", cancellationToken);
+            }
+
+            identity = identity with { Groups = [.. groups] };
+        }
+        else
+        {
+            // An older node's ticket (a rolling upgrade): its groups may be only some, so they map the role but the
+            // user's groups stay as recorded before.
+            identity = identity with { GroupsOmitted = true };
         }
 
         var signedIn = await signIn.SignInAsync(identity, cancellationToken);
@@ -375,6 +406,7 @@ public static class SamlAuthentication
         UserAuthentication.UserGate gate,
         IAuditLog audit,
         IOptions<SamlOptions> options,
+        TimeProvider time,
         ILogger<SamlSignIn> logger)
     {
         /// <summary>Actor of changes the identity provider drives (provisioning, linking, role mapping) rather than an Admin.</summary>
@@ -470,6 +502,27 @@ public static class SamlAuthentication
                 {
                     return (user, "couldn't apply the mapped role");
                 }
+            }
+
+            if (identity.GroupsOmitted && identity.AssertionId is null)
+            {
+                // Every ticket this version makes names its assertion: this one is an older node's, in a rolling upgrade.
+                logger.LogInformation(
+                    "SAML sign-in of {UserName} through a ticket an older TellTail node made (a rolling upgrade): the user's groups stay as recorded before",
+                    user.UserName);
+            }
+            else if (identity.GroupsOmitted)
+            {
+                logger.LogWarning(
+                    "SAML sign-in of {UserName}: the identity provider left {Attribute} out of the assertion (too many groups) and points elsewhere for them;"
+                    + " the user's groups stay as recorded before (none yet: while an access policy lists groups, they read nothing). Have it send only the groups TellTail needs",
+                    user.UserName,
+                    Options.RoleAttribute);
+            }
+            else
+            {
+                await ExternalSignIn.ApplyGroupsAsync(
+                    db, audit, logger, time, Mapping, "SAML", user, identity.Groups, Options.Roles.Values.SelectMany(v => v), cancellationToken);
             }
 
             await audit.RecordAsync(AuditActions.Login, details: "SAML", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);

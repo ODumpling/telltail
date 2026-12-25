@@ -28,7 +28,8 @@ namespace TellTail.Storage.Embedded;
 /// depends on the archive.</item>
 /// <item><c>snapshots/&lt;id&gt;/catalog|hot/&lt;table&gt;.parquet</c>: the segment catalogs and the hot (not yet sealed)
 /// tables, and from manifest format 2 on the rollups' buckets and progress (<c>hot/rollup_rows</c>,
-/// <c>hot/rollup_state</c>), exported in one transaction (<see cref="DuckDbEventStore.OpenSnapshotAsync"/>).</item>
+/// <c>hot/rollup_state</c>), and from format 4 on the catalog of their sealed buckets' files (<c>catalog/rollup_segments</c>,
+/// whose files under <c>segments/rollups</c> are copied as segment files are), exported in one transaction (<see cref="DuckDbEventStore.OpenSnapshotAsync"/>).</item>
 /// <item><c>manifests/&lt;id&gt;.json</c> (<see cref="SnapshotManifest"/>): every file and table the snapshot needs, with
 /// its size and SHA-256, and from format 3 on how far the server's retention may have deleted events
 /// (<see cref="SnapshotManifest.Retention"/>). Written last, once every file it names is checked to be there: a snapshot
@@ -55,8 +56,10 @@ public static class EventSnapshots
     /// 1: events, spans, metric data points and profile samples. 2: also the rollups' buckets and progress (a server
     /// that knows only 1 refuses it as newer, rather than restore it without them). 3: also how far the server's retention
     /// may have deleted the events (<see cref="SnapshotManifest.Retention"/>), which the rollups' buckets may still count.
+    /// 4: also the rollups' sealed buckets (catalog <c>rollup_segments</c> and its files, <c>segments/rollups</c>): a
+    /// server that knows only 3 refuses it as newer, rather than restore the rollups without their older buckets.
     /// </summary>
-    public const int Format = 3;
+    public const int Format = 4;
 
     /// <summary>Whether this version restores (and applies retention to) manifests of format <paramref name="format"/>.</summary>
     public static bool IsKnownFormat(int format) => format is >= 1 and <= Format;
@@ -2582,8 +2585,8 @@ public sealed record SnapshotManifest
     /// </summary>
     public IReadOnlyList<Core.Rollups.RetentionReach>? Retention { get; init; }
 
-    /// <summary>Segments in its catalogs.</summary>
-    public long Segments => Tables.Where(t => t.Kind == SnapshotTableKind.Catalog).Sum(t => t.Rows);
+    /// <summary>Segments in its catalogs (events, spans, metric data points, profile samples; not rollups' files).</summary>
+    public long Segments => Tables.Where(t => t.Kind == SnapshotTableKind.Catalog && !DuckDbEventStore.SnapshotRollupCatalogTables.Contains(t.Name)).Sum(t => t.Rows);
 
     /// <summary>Rows not sealed yet when it was taken (events, spans, metric data points, profile samples).</summary>
     public long HotRows => Tables.Where(t => t.Kind == SnapshotTableKind.Hot && t.Name != "profile_frames" && !DuckDbEventStore.SnapshotRollupTables.Contains(t.Name)).Sum(t => t.Rows);

@@ -1652,7 +1652,8 @@ export type SpanStorage = {
 
 /**
  * `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans, metrics and profiles.
- * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`.
+ * `sidecarBytes`: the event segments' token filters, beside `segmentBytes`. `rollupBytes`: embedded rollup segment files
+ * (rollup buckets sealed out of the hot database), in `totalBytes`; 0 on ClickHouse.
  */
 export type StorageUsage = {
   totalRows: number
@@ -1663,6 +1664,7 @@ export type StorageUsage = {
   segmentRows: number
   segmentBytes: number
   sidecarBytes: number
+  rollupBytes: number
   /** Newest data first. */
   segments: Segment[]
   spans: SpanStorage
@@ -2032,7 +2034,11 @@ export async function createSnapshot(): Promise<{ id: string; destination: strin
   return (await (await send('POST', '/api/admin/snapshots')).json()) as { id: string; destination: string | null }
 }
 
-/** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in. */
+/**
+ * `sso`: signs in through the single sign-on provider; `ldap`: with a directory account; `windows`: with Windows sign-in.
+ * `groups`: what their last such sign-in (`groupsProvider`, at `groupsUpdatedAt`) said they are in, which access
+ * policies listing groups match; `groupsUpdatedAt` is null when none has recorded them.
+ */
 export type User = {
   id: string
   userName: string
@@ -2041,6 +2047,9 @@ export type User = {
   sso?: boolean
   ldap?: boolean
   windows?: boolean
+  groups?: string[]
+  groupsUpdatedAt?: string | null
+  groupsProvider?: string | null
 }
 
 export const usersQuery = queryOptions({
@@ -2070,8 +2079,8 @@ export async function deleteUser(id: string): Promise<void> {
 
 /**
  * An access policy (#181): its `filter` (TQL) is ANDed into every read of the callers it applies to, its
- * `hiddenAttributes` are kept from them. It applies to users of `roles`, to `userIds` and to read keys `apiKeyIds`;
- * never to an Admin. `problem`: why it can't be applied (its callers then read nothing).
+ * `hiddenAttributes` are kept from them. It applies to users of `roles`, to users in `groups` (single sign-on and directory
+ * groups, as stored at their last sign-in), to `userIds` and to read keys `apiKeyIds`; never to an Admin. `problem`: why it can't be applied (its callers then read nothing).
  */
 export type AccessPolicy = {
   id: number
@@ -2080,6 +2089,7 @@ export type AccessPolicy = {
   filter: string | null
   hiddenAttributes: string[]
   roles: Role[]
+  groups: string[]
   userIds: string[]
   apiKeyIds: number[]
   createdAt: string
@@ -2095,6 +2105,7 @@ export type AccessPolicyInput = {
   filter: string | null
   hiddenAttributes: string[]
   roles: Role[]
+  groups: string[]
   userIds: string[]
   apiKeyIds: number[]
   version?: number
@@ -2869,7 +2880,8 @@ export type RollupInput = {
  * Counts, sums, minimums and maximums of a `select` query per bucket of `interval`, which long-range queries read.
  * `status`: `pending` (not started), `building` (catching up), `ready`, `failing` (the last pass couldn't build it;
  * `error` says why, and each pass tries again), or `error` (`error` says why its query no longer parses); `builtTo`:
- * every bucket before it is built.
+ * every bucket before it is built; `rows` and `bytes`: what its buckets take (`null` until it starts); `large`: past 1 GiB or
+ * 100,000,000 rows, worth a second look at its group-by keys, interval and retention.
  */
 export type Rollup = {
   id: number
@@ -2885,6 +2897,9 @@ export type Rollup = {
   managed: boolean
   createdAt: string
   updatedAt: string
+  rows: number | null
+  bytes: number | null
+  large: boolean
 }
 
 export const rollupsQuery = queryOptions({
