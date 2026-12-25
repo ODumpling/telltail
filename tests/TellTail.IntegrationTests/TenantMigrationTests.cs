@@ -203,6 +203,45 @@ public sealed class TenantMigrationTests(ClusterFixture cluster) : IClassFixture
     }
 
     [Fact]
+    public async Task A_copy_cut_off_isnt_resumed_on_another_server_or_from_a_state_that_cant_be_read()
+    {
+        await MakeAsync("acme");
+        var after = After(metadata: false);
+        var storage = new TenantStorage(new ConfigurationBuilder().AddInMemoryCollection(after!).Build(), _data);
+        var registry = new TenantRegistry(storage, TimeProvider.System);
+        await registry.InitializeAsync(Ct);
+        var stores = storage.Of((await registry.FindAsync("acme", Ct))!);
+        Assert.False(await storage.PrepareClickHouseAsync(stores.Tenant, Ct));
+        using (var migration = await ClickHouseMigration.OpenAsync(stores.DataPath, stores.ClickHouse, Ct))
+        {
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+        }
+
+        // The server's settings now name another ClickHouse server: the one it began on is named, and nothing is made.
+        var began = new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(after["Storage:ClickHouse:ConnectionString"]);
+        var elsewhere = new Dictionary<string, string>(after)
+        {
+            ["Storage:ClickHouse:ConnectionString"] = new ClickHouse.Driver.ADO.ClickHouseConnectionStringBuilder(began.ConnectionString) { Port = (ushort)(began.Port + 1) }.ConnectionString,
+        };
+        var (refused, said) = await Migrate(elsewhere, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(refused == 1 && said.Contains($"another ClickHouse server ({began.Host}:{began.Port};", StringComparison.Ordinal), said);
+
+        // Damaged: neither resumed nor started over.
+        var state = EventMigrationState.PathIn(stores.DataPath);
+        var saved = await File.ReadAllTextAsync(state, Ct);
+        foreach (var content in new[] { "{ not json", "null" })
+        {
+            await File.WriteAllTextAsync(state, content, Ct);
+            (refused, said) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+            Assert.True(refused == 1 && said.Contains($"{state}, left by an earlier run, can't be read.", StringComparison.Ordinal), said);
+        }
+
+        await File.WriteAllTextAsync(state, saved, Ct);
+        var (exitCode, output) = await Migrate(after, "events", "--to", "clickhouse", "--tenant", "acme");
+        Assert.True(exitCode == 0 && output.Contains("An earlier run didn't finish", StringComparison.Ordinal), output);
+    }
+
+    [Fact]
     public async Task A_copy_cut_off_whose_database_is_gone_isnt_resumed()
     {
         await MakeAsync("acme");

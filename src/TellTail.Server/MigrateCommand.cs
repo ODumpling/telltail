@@ -393,12 +393,20 @@ public static class MigrateCommand
             // Left by an earlier run. Its database made first, then the file (PrepareClickHouseAsync, then OpenAsync): what it
             // copied is there only while that database is, on the server the file names. Checked before anything is made.
             EventMigrationState? state;
+            bool sameServer;
             try
             {
                 state = EventMigrationState.Read(stores.DataPath);
+                if (state is null && File.Exists(EventMigrationState.PathIn(stores.DataPath)))
+                {
+                    throw new System.Text.Json.JsonException("null");
+                }
+
+                sameServer = state is null || ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!);
             }
-            catch (System.Text.Json.JsonException)
+            catch (Exception e) when (e is System.Text.Json.JsonException or ArgumentException or FormatException or InvalidOperationException or KeyNotFoundException)
             {
+                // Not e.Message: a connection string's parser may quote it.
                 return new(
                     $"{EventMigrationState.PathIn(stores.DataPath)}, left by an earlier run, can't be read. To start its move over, drop its ClickHouse database "
                     + $"{stores.Tenant.DatabaseName}, if it is there, and delete that file, then run this again.",
@@ -407,7 +415,7 @@ public static class MigrateCommand
 
             if (state is not null)
             {
-                if (!ClickHouseMigration.SameTarget(state.ConnectionString, stores.ClickHouse!))
+                if (!sameServer)
                 {
                     var began = ServerOf(state.ConnectionString);
                     return new(
@@ -482,18 +490,11 @@ public static class MigrateCommand
         }
     }
 
-    /// <summary>Host and port of a ClickHouse connection string, which say nothing secret.</summary>
-    private static string ServerOf(string? connection)
+    /// <summary>Host and port of a ClickHouse connection string (one parsed already), which say nothing secret.</summary>
+    private static string ServerOf(string connection)
     {
-        try
-        {
-            var settings = new ClickHouseClientSettings(connection ?? "");
-            return $"{settings.Host}:{settings.Port}";
-        }
-        catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or KeyNotFoundException)
-        {
-            return "the server it began on";
-        }
+        var settings = new ClickHouseClientSettings(connection);
+        return $"{settings.Host}:{settings.Port}";
     }
 
     /// <summary>Writes on to <paramref name="inner"/>, and keeps the last line that wasn't empty.</summary>
