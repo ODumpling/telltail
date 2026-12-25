@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { parseHidden } from '@/lib/access-policies'
-import type { AccessPolicy, SourcedRead, User } from '@/lib/api'
+import type { AccessPolicy, NamedRead, User } from '@/lib/api'
 import { renderApp, signedIn } from '@/test/render-app'
 
 function policy(overrides: Partial<AccessPolicy>): AccessPolicy {
@@ -48,8 +48,14 @@ function stubApi(routes: Record<string, Handler>, auth: () => Response = signedI
   return fetchMock
 }
 
-/** A Viewer whose access policies filter rows (or only hide attributes, some of what `refused` reads are made from). */
-const restricted = (filtersRows: boolean, refused: SourcedRead[] = []) => () =>
+// What the server refuses a caller whose policies filter rows: what a row filter can't narrow, and metrics.
+const rowFiltered: NamedRead[] = ['errors', 'serviceMap', 'profiles', 'httpChecks', 'storage', 'metrics']
+
+/**
+ * A Viewer whose access policies filter rows (or only hide attributes), and the reads the server says they refuse: by
+ * default, as it would say with nothing else hidden.
+ */
+const restricted = (filtersRows: boolean, refused: NamedRead[] = filtersRows ? rowFiltered : ['metrics']) => () =>
   Response.json({
     enabled: true,
     setupRequired: false,
@@ -187,15 +193,17 @@ describe('Settings > Access policies', () => {
 })
 
 describe('Access policies for a restricted user', () => {
-  it('hide the pages a row filter can’t narrow, and metrics', async () => {
+  it('hide the pages the server says are refused: a row filter can’t narrow them, and metrics', async () => {
     stubApi({}, restricted(true))
 
     renderApp('/events')
 
     const nav = await screen.findByRole('navigation', { name: 'Main' })
     await waitFor(() => expect(nav).toHaveTextContent('Events'))
-    for (const label of ['Errors', 'Services', 'Service map', 'Metrics', 'Profiles']) expect(nav).not.toHaveTextContent(label)
+    for (const label of ['Errors', 'Service map', 'Metrics', 'Profiles', 'Checks']) expect(nav).not.toHaveTextContent(label)
+    // Service performance counts only the requests the policies allow.
     expect(nav).toHaveTextContent('Traces')
+    expect(nav).toHaveTextContent('Services')
   })
 
   it('keep unfiltered pages for a policy that only hides attributes, but not metrics', async () => {
@@ -210,7 +218,7 @@ describe('Access policies for a restricted user', () => {
   })
 
   it('hide and explain what a hidden attribute is made into', async () => {
-    stubApi({}, restricted(false, ['serviceMap']))
+    stubApi({}, restricted(false, ['serviceMap', 'metrics']))
 
     renderApp('/service-map')
 

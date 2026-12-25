@@ -1,3 +1,5 @@
+using TellTail.Query;
+
 namespace TellTail.Core.Traces;
 
 /// <summary>
@@ -78,6 +80,13 @@ public sealed record ServicePerformanceQuery
 
     /// <summary>Most rows of a list.</summary>
     public int Limit { get; init; } = DefaultLimit;
+
+    /// <summary>
+    /// A TQL filter parsed for <see cref="TqlTarget.Spans"/> (a caller's access policy) that every request read must
+    /// match, before its copies are told apart: a request outside it isn't counted, and of a request stored more than once,
+    /// the first copy within it counts. Null for every span.
+    /// </summary>
+    public Predicate? Scope { get; init; }
 
     public RequestSort Sort { get; init; } = RequestSort.Requests;
 

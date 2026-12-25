@@ -337,6 +337,15 @@ See [Tenants](/operations/tenants). Read at startup.
 | `Tenants:RefreshInterval` | `00:00:05` | How often a node reads which tenants there are, for changes made on another one (`00:00:01` to `00:00:30`) |
 | `Tenants:MaxTenants` | — | Most tenants there can be. Unset, with the embedded store: as many as `MemoryBytes` each fit in 40% of the machine's memory, at least one; with ClickHouse, no limit |
 | `Tenants:MemoryBytes` | `1073741824` | Most memory each tenant's embedded store takes (its `Storage:MemoryBytes`), at least `671088640` (640 MiB) |
+| `Tenants:Console:Oidc:Authority` | — | OIDC issuer URL of the super-admins' [single sign-on](/operations/tenants#single-sign-on). Setting it turns it on; the console's own, apart from `Auth:Oidc` |
+| `Tenants:Console:Oidc:ClientId` | — | Client id at the provider. Required with `Authority` |
+| `Tenants:Console:Oidc:ClientSecret` | — | Client secret (optional for public clients, which rely on PKCE) |
+| `Tenants:Console:Oidc:Scope` | `openid profile email` | Space-separated scopes requested |
+| `Tenants:Console:Oidc:CallbackPath` | `/api/console/oidc/callback` | Redirect URI path registered at the provider, on the console's host (`https://admin.logs.example.com/api/console/oidc/callback`) |
+| `Tenants:Console:Oidc:DisplayName` | `single sign-on` | Sign-in button text: "Sign in with …" |
+| `Tenants:Console:Oidc:RequireHttpsMetadata` | `true` | `false` only for a provider on plain HTTP in local testing |
+| `Tenants:Console:Oidc:GroupClaim` | `groups` | ID token claim holding the user's groups |
+| `Tenants:Console:Oidc:SuperAdminGroups` | — | List of `GroupClaim` values that make someone a super-admin (`Tenants:Console:Oidc:SuperAdminGroups:0=telltail-super-admins`), checked at every sign-in. Required with `Authority`: the server doesn't start without one |
 | `Tenants:DatabaseUsers:Enabled` | `false` | In scaled mode, each tenant opens its PostgreSQL and ClickHouse databases as a [user of its own](/operations/tenants#database-users) that can use only them. Needs the right to make users. The embedded store and SQLite ignore it |
 | `Tenants:DatabaseUsers:Secret` | — | What the tenants' database passwords are derived from (they aren't stored). Required while `DatabaseUsers:Enabled`, at least 32 characters, the same on every node. A new one gives every tenant new passwords: [stop all nodes first](/operations/tenants#database-users) |
 

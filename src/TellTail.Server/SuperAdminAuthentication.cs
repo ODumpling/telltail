@@ -27,6 +27,9 @@ internal sealed class SuperAdminAuthentication(
     /// <summary>Claim holding the access token's name; a session has none.</summary>
     private const string TokenNameClaim = "telltail:super_admin_token_name";
 
+    /// <summary>Claim present when the super-admin was made by single sign-on.</summary>
+    private const string ExternalClaim = "telltail:super_admin_external";
+
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
         SuperAdminTokenKind kind;
@@ -60,6 +63,11 @@ internal sealed class SuperAdminAuthentication(
             identity.AddClaim(new Claim(TokenNameClaim, token.Name));
         }
 
+        if (admin.External)
+        {
+            identity.AddClaim(new Claim(ExternalClaim, "true"));
+        }
+
         return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name));
     }
 
@@ -85,6 +93,9 @@ internal sealed class SuperAdminAuthentication(
     /// <summary>The id of the session the request signed in with; null with an access token.</summary>
     public static int? SessionIdOf(ClaimsPrincipal user) =>
         user.HasClaim(c => c.Type == TokenNameClaim) || user.FindFirstValue(TokenIdClaim) is not { } id ? null : int.Parse(id, CultureInfo.InvariantCulture);
+
+    /// <summary>Whether the super-admin signs in with single sign-on (and so has no password).</summary>
+    public static bool IsExternal(ClaimsPrincipal user) => user.HasClaim(c => c.Type == ExternalClaim);
 
     /// <summary>The access token's name; null with a session.</summary>
     public static string? TokenNameOf(ClaimsPrincipal user) => user.FindFirstValue(TokenNameClaim);

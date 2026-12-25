@@ -80,6 +80,25 @@ namespace TellTail.Data.Migrations.SqliteTenants
                     b.ToTable("AuditEntries");
                 });
 
+            modelBuilder.Entity("TellTail.Data.Tenants.ConsoleProtectionKey", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("FriendlyName")
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Xml")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("ConsoleKeys");
+                });
+
             modelBuilder.Entity("TellTail.Data.Tenants.SuperAdmin", b =>
                 {
                     b.Property<int>("Id")
@@ -88,6 +107,14 @@ namespace TellTail.Data.Migrations.SqliteTenants
 
                     b.Property<long>("CreatedAt")
                         .HasColumnType("INTEGER");
+
+                    b.Property<string>("ExternalIssuer")
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ExternalSubject")
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
 
                     b.Property<int>("FailedSignIns")
                         .HasColumnType("INTEGER");
@@ -113,6 +140,9 @@ namespace TellTail.Data.Migrations.SqliteTenants
                     b.HasKey("Id");
 
                     b.HasIndex("NormalizedName")
+                        .IsUnique();
+
+                    b.HasIndex("ExternalIssuer", "ExternalSubject")
                         .IsUnique();
 
                     b.ToTable("SuperAdmins");
