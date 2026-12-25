@@ -155,16 +155,21 @@ What the server's users need:
 
 | | Right | What it does with it |
 | --- | --- | --- |
-| PostgreSQL | `CREATEROLE`, besides `CREATEDB` | Makes the tenant's role (`LOGIN`), makes itself a member of it (`GRANT … TO` the server's user), so it can still mark and drop the database, and makes the role the owner of the database, and of the tables and sequences already in it. Takes `CONNECT` on the database away from `PUBLIC` |
-| ClickHouse | `access_management`, and its rights `WITH GRANT OPTION` | Makes the user (`sha256_password`), grants it `ALL` on the tenant's database and `SELECT` on `system.tables`, `system.parts`, `system.mutations`, `system.settings` and `system.server_settings`. Not `KILL QUERY`: a tenant's user can stop its own queries only |
+| PostgreSQL | `CREATEROLE`, besides `CREATEDB` | Makes the tenant's role (`LOGIN`, with a SCRAM-SHA-256 verifier: the password itself is never sent), makes itself a member of it (`GRANT … TO` the server's user, `WITH INHERIT TRUE, SET TRUE` on 16 and later), so it can still mark and drop the database, and makes the role the owner of the database, and of the tables and sequences already in it. Takes `CONNECT` on the database away from `PUBLIC` |
+| ClickHouse | `access_management`, and its rights `WITH GRANT OPTION` | Makes the user (`sha256_password`), grants it `ALL` on the tenant's database but dictionaries, and `SELECT` on `system.tables`, `system.parts`, `system.mutations`, `system.settings` and `system.server_settings`. Not `KILL QUERY`: a tenant's user can stop its own queries only |
 
 - **A wrong password** (a server restored from a backup, a user changed by hand) is set again when the tenant next starts.
 - **A new secret** gives every tenant new passwords. Stop all nodes, change it on each, start them: they set the passwords again as the tenants start. Nodes with different secrets keep setting each other's passwords back.
-- **Turned off again**, tenants go back to the server's credentials, which still have every right through the memberships; their users stay until the tenant is deleted. Deleting a tenant drops its users, also with the setting off.
+- **Turn it on or off on all nodes in the same restart.** Turned off again, tenants go back to the server's credentials, which still have every right through the memberships; their users stay until the tenant is deleted. Deleting a tenant drops its users, also with the setting off.
+- **Another server's user** (new credentials for the server) isn't a member of the tenants' roles, so it can't open their databases, even with the setting off. Give it each one first, as the old user or a superuser: `GRANT telltail_<name>_<id> TO <it> WITH ADMIN OPTION` (PostgreSQL 16 and later: `WITH ADMIN TRUE, INHERIT TRUE, SET TRUE`).
+- **Settings of the server's user** (a ClickHouse settings profile or quota, PostgreSQL's `ALTER ROLE … SET`, such as `statement_timeout`) aren't the tenants' users': give them theirs, or set limits on the server instead.
 - **ClickHouse with replicas**: users are made without `ON CLUSTER`. Keep them in replicated access storage (`user_directories` → `replicated`), or they exist only on the replica the server's connection reached.
 - **Connection pools** (PgBouncer and the like) and `pg_hba.conf` must let the tenants' users in: an `auth_query` pool finds them by itself, a `userlist.txt` needs each.
-- **Logs**: PostgreSQL logs the statement that sets a password when `log_statement` is `ddl` or `all`; ClickHouse hides it. Keep that log private, or the setting lower.
-- The server's own database (the default tenant's, with the registry) still lets `PUBLIC` connect, as PostgreSQL does by default; a tenant's user can't read its tables. To keep tenants' users out of it altogether, `REVOKE CONNECT ON DATABASE <it> FROM PUBLIC`.
+
+What the users can still reach, by the database servers' defaults:
+
+- PostgreSQL lets `PUBLIC` connect to every database not made by TellTail, the server's own (the default tenant's, with the registry) included, and `postgres` and `template1`. A tenant's user can't read the server's tables there, but it could take the advisory locks the server's nodes take turns with, and, on PostgreSQL 14 and older, make objects in `public` (after which it can't be dropped). Take `CONNECT` away: `REVOKE CONNECT ON DATABASE <each> FROM PUBLIC` (or refuse `telltail_*` users there in `pg_hba.conf`), and on 14 and older `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
+- ClickHouse lets every user read system tables such as `system.query_log` and `system.processes`, which show other tenants' queries, unless `access_control_improvements.select_from_system_db_requires_grant` (and `select_from_information_schema_requires_grant`) are on. Turn them on: what the tenants' users need is granted.
 - Redis isn't covered: live tail between nodes still signs in with the server's credentials (`Cluster:Redis`).
 
 ## Backups

@@ -94,12 +94,14 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
 
         Assert.False(await PostgresUserExistsAsync(name));
 
-        // On: what is in its database becomes its user's.
+        // On, on two nodes starting at once: what is in its database becomes its user's, made once.
         settings["Tenants:DatabaseUsers:Enabled"] = "true";
         await using (var converted = TellTailFactory.With(settings))
+        await using (var other = TellTailFactory.With(settings))
         {
-            await converted.ConsoleAsync();
+            await Task.WhenAll(Task.Run(converted.ConsoleAsync, Ct), Task.Run(other.ConsoleAsync, Ct));
             await IngestAndReadAsync(converted, "acme", "from before", "converted");
+            await IngestAndReadAsync(other, "acme", "from before", "converted", "also converted");
             Assert.Equal(name, new NpgsqlConnectionStringBuilder((await StoresAsync(converted, "acme")).Postgres).Username);
         }
 
@@ -122,7 +124,7 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         await using (var healed = TellTailFactory.With(settings))
         {
             await healed.ConsoleAsync();
-            await IngestAndReadAsync(healed, "acme", "from before", "converted", "healed");
+            await IngestAndReadAsync(healed, "acme", "from before", "converted", "also converted", "healed");
         }
 
         // Off again: back to the server's credentials, which still have every right; deleting it drops its users all the same.
@@ -131,7 +133,7 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         var clock = new MovableClock();
         await using var after = TellTailFactory.With(settings, services => services.AddSingleton<TimeProvider>(clock));
         var root = await after.SuperAdminAsync();
-        await IngestAndReadAsync(after, "acme", "from before", "converted", "healed", "after");
+        await IngestAndReadAsync(after, "acme", "from before", "converted", "also converted", "healed", "after");
         Assert.NotEqual(name, new NpgsqlConnectionStringBuilder((await StoresAsync(after, "acme")).Postgres).Username);
 
         Assert.Equal(HttpStatusCode.OK, (await root.PostAsJsonAsync("/api/tenants/acme/disable", new { }, Ct)).StatusCode);
@@ -148,11 +150,12 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
     public async Task Without_the_right_to_make_users_a_tenant_isnt_made_and_the_console_says_what_is_missing(string server, string missing)
     {
         var settings = await SettingsAsync(users: true, createRole: server != "PostgreSQL");
+        var asServer = new Dictionary<string, string>(settings);
         if (server == "ClickHouse")
         {
             // Every right, but none it may pass on.
             var user = "limited_" + Guid.NewGuid().ToString("N")[..12];
-            using var admin = ClickHouseAdmin(settings);
+            using var admin = ClickHouseAdmin(asServer);
             await admin.ExecuteNonQueryAsync($"CREATE USER {user} IDENTIFIED WITH sha256_password BY '{ServerPassword}'", null, null, Ct);
             await admin.ExecuteNonQueryAsync($"GRANT CURRENT GRANTS ON *.* TO {user}", null, null, Ct);
             settings["Storage:ClickHouse:ConnectionString"] = new ClickHouseConnectionStringBuilder(settings["Storage:ClickHouse:ConnectionString"])
@@ -174,6 +177,34 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
         Assert.Null(await node.Services.GetRequiredService<TenantRegistry>().FindAsync("denied", Ct));
         Assert.Equal(0L, await PostgresScalarAsync<long>("SELECT count(*) FROM pg_database WHERE datname LIKE @name", "telltail\\_denied\\_%"));
         Assert.Equal(0L, await PostgresScalarAsync<long>("SELECT count(*) FROM pg_roles WHERE rolname LIKE @name", "telltail\\_denied\\_%"));
+        Assert.Equal(0L, await ClickHouseUsersAsync(asServer, "telltail\\_denied\\_%"));
+    }
+
+    [Fact]
+    public async Task A_tenant_whose_users_cant_be_made_doesnt_start_and_the_console_says_why()
+    {
+        // Made with the setting off by a server's user that may not make roles; then the setting is turned on.
+        var settings = await SettingsAsync(users: false, createRole: false);
+        await using (var before = TellTailFactory.With(settings))
+        {
+            await before.CreateTenantAsync(await before.SuperAdminAsync(), "stuck");
+        }
+
+        settings["Tenants:DatabaseUsers:Enabled"] = "true";
+        await using var node = TellTailFactory.With(settings);
+        var root = await node.SuperAdminAsync();
+        string? error = null;
+        await Tenancy.EventuallyAsync(
+            async () =>
+            {
+                var tenant = (await (await root.GetAsync("/api/tenants", Ct)).JsonAsync()).GetProperty("tenants").EnumerateArray().Single(t => t.GetProperty("slug").GetString() == "stuck");
+                error = tenant.GetProperty("status").GetString() == "failed" ? tenant.GetProperty("error").GetString() : null;
+                return error is not null;
+            },
+            "the tenant to fail");
+        Assert.Contains("the CREATEROLE right", error, StringComparison.Ordinal);
+        Assert.Contains("Tenants:DatabaseUsers:Enabled", error, StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await node.Tenant("stuck").GetAsync("/api/version", Ct)).StatusCode);
     }
 
     /// <summary>A node's settings: tenants in scaled mode, as a PostgreSQL user of their own that may create databases (and roles).</summary>
@@ -253,11 +284,12 @@ public sealed class TenantDatabaseUserTests(ClusterFixture cluster) : IClassFixt
     private static ClickHouseClient ClickHouseAdmin(Dictionary<string, string> settings) =>
         new(new ClickHouseClientSettings(settings["Storage:ClickHouse:ConnectionString"]) { Database = "default" });
 
+    /// <summary>How many ClickHouse users there are whose name is LIKE <paramref name="name"/>.</summary>
     private static async Task<long> ClickHouseUsersAsync(Dictionary<string, string> settings, string name)
     {
         using var client = ClickHouseAdmin(settings);
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("name", name);
-        return Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM system.users WHERE name = {name:String}", parameters, null, Ct), CultureInfo.InvariantCulture);
+        return Convert.ToInt64(await client.ExecuteScalarAsync("SELECT count() FROM system.users WHERE name LIKE {name:String}", parameters, null, Ct), CultureInfo.InvariantCulture);
     }
 }

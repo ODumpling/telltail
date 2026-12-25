@@ -1,4 +1,5 @@
 using System.Buffers.Text;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using ClickHouse.Driver;
@@ -96,18 +97,25 @@ internal sealed partial class TenantStorage
             {
                 try
                 {
-                    await ExecuteAsync(server, $"CREATE ROLE {user.Name} LOGIN PASSWORD '{user.Password}'", cancellationToken);
+                    await ExecuteAsync(server, $"CREATE ROLE {user.Name} LOGIN PASSWORD '{ScramVerifier(user.Password)}'", cancellationToken);
                 }
                 catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DuplicateObject)
                 {
                     // Made by another node meanwhile (one without the lock: an older version).
                 }
             }
-
-            // So that the server's user can still connect to, mark and drop the database the tenant's user owns (on
-            // PostgreSQL 16 and later, making a role no longer makes its maker a member that has its rights).
-            await ExecuteAsync(server, $"GRANT {user.Name} TO CURRENT_USER", cancellationToken);
         });
+
+        // So that the server's user can still connect to, mark and drop the database the tenant's user owns: on PostgreSQL
+        // 16 and later, making a role no longer makes its maker a member that has its rights, and a NOINHERIT maker
+        // wouldn't have them without INHERIT TRUE.
+        await PostgresRightAsync(
+            $"ADMIN OPTION on the role {user.Name}, which the user that made it has (give another one it with GRANT {user.Name} TO <it> WITH ADMIN OPTION)",
+            async () =>
+            {
+                var options = await VersionAsync(server, cancellationToken) >= 160000 ? " WITH INHERIT TRUE, SET TRUE" : "";
+                await ExecuteAsync(server, $"GRANT {user.Name} TO CURRENT_USER{options}", cancellationToken);
+            });
 
         await PostgresRightAsync($"the CREATEDB right, and to own the database {database} (or be a member of its owner)", async () =>
         {
@@ -132,7 +140,7 @@ internal sealed partial class TenantStorage
             }
             catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidPassword && attempt == 0)
             {
-                await PostgresRightAsync(CreateRole, () => ExecuteAsync(server, $"ALTER ROLE {user.Name} PASSWORD '{user.Password}'", cancellationToken));
+                await PostgresRightAsync(CreateRole, () => ExecuteAsync(server, $"ALTER ROLE {user.Name} PASSWORD '{ScramVerifier(user.Password)}'", cancellationToken));
             }
             catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.InvalidPassword or PostgresErrorCodes.InvalidAuthorizationSpecification)
             {
@@ -195,6 +203,11 @@ internal sealed partial class TenantStorage
             }
         }
 
+        // What the server's user makes in it from here on is the tenant's user's to use too: a node that still runs it with the
+        // server's credentials (the setting isn't on there yet) may add tables, which the next start then gives it.
+        await ExecuteAsync(connection, $"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO {user.Name}", cancellationToken);
+        await ExecuteAsync(connection, $"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO {user.Name}", cancellationToken);
+
         foreach (var (kind, name) in objects)
         {
             try
@@ -217,17 +230,7 @@ internal sealed partial class TenantStorage
         var user = UserOf(tenant, ClickHousePurpose);
         var database = tenant.DatabaseName;
         using var server = ClickHouseServer();
-        await ClickHouseRightAsync(async () =>
-        {
-            // Nodes may race: IF NOT EXISTS, and grants that are there already are no change.
-            await server.ExecuteNonQueryAsync(
-                $"CREATE USER IF NOT EXISTS {user.Name} IDENTIFIED WITH sha256_password BY '{user.Password}' DEFAULT DATABASE {database}", null, null, cancellationToken);
-            await server.ExecuteNonQueryAsync($"GRANT ALL ON {database}.* TO {user.Name}", null, null, cancellationToken);
-            foreach (var table in ClickHouseSystemTables)
-            {
-                await server.ExecuteNonQueryAsync($"GRANT SELECT ON system.{table} TO {user.Name}", null, null, cancellationToken);
-            }
-        });
+        await ClickHouseRightAsync(MakeAsync);
 
         for (var attempt = 0; ; attempt++)
         {
@@ -239,17 +242,44 @@ internal sealed partial class TenantStorage
             }
             catch (ClickHouseServerException ex) when (BadCredentials.Contains(ex.ErrorCode) && attempt == 0)
             {
-                await ClickHouseRightAsync(() =>
-                    server.ExecuteNonQueryAsync($"ALTER USER {user.Name} IDENTIFIED WITH sha256_password BY '{user.Password}'", null, null, cancellationToken));
+                try
+                {
+                    await ClickHouseRightAsync(async () =>
+                    {
+                        await MakeAsync();
+                        await server.ExecuteNonQueryAsync($"ALTER USER {user.Name} IDENTIFIED WITH sha256_password BY '{user.Password}'", null, null, cancellationToken);
+                    });
+                }
+                catch (ClickHouseServerException missing) when (BadCredentials.Contains(missing.ErrorCode))
+                {
+                    throw NotSignedIn(missing);
+                }
             }
             catch (ClickHouseServerException ex) when (BadCredentials.Contains(ex.ErrorCode))
             {
-                throw new TenantStorageException(
-                    $"The tenant's ClickHouse user {user.Name} can't sign in ({FirstLine(ex.Message)}). With replicas, users must be on each one (or in "
-                    + "replicated access storage); set Tenants:DatabaseUsers:Secret the same on every node.",
-                    ex);
+                throw NotSignedIn(ex);
             }
         }
+
+        // Nodes may race: IF NOT EXISTS, and grants that are there already are no change.
+        async Task MakeAsync()
+        {
+            await server.ExecuteNonQueryAsync(
+                $"CREATE USER IF NOT EXISTS {user.Name} IDENTIFIED WITH sha256_password BY '{user.Password}' DEFAULT DATABASE {database}", null, null, cancellationToken);
+            await server.ExecuteNonQueryAsync($"GRANT ALL ON {database}.* TO {user.Name}", null, null, cancellationToken);
+
+            // Dictionaries can read other databases as a user of their own; the store has none.
+            await server.ExecuteNonQueryAsync($"REVOKE CREATE DICTIONARY, dictGet ON {database}.* FROM {user.Name}", null, null, cancellationToken);
+            foreach (var table in ClickHouseSystemTables)
+            {
+                await server.ExecuteNonQueryAsync($"GRANT SELECT ON system.{table} TO {user.Name}", null, null, cancellationToken);
+            }
+        }
+
+        TenantStorageException NotSignedIn(ClickHouseServerException ex) => new(
+            $"The tenant's ClickHouse user {user.Name} can't sign in ({FirstLine(ex.Message)}). With replicas, users must be on each one (keep them in "
+            + "replicated access storage); set Tenants:DatabaseUsers:Secret the same on every node.",
+            ex);
 
         async Task ClickHouseRightAsync(Func<Task> step)
         {
@@ -284,25 +314,31 @@ internal sealed partial class TenantStorage
     private async Task DropClickHouseUserAsync(Tenant tenant, CancellationToken cancellationToken)
     {
         using var server = ClickHouseServer();
-        if (!_users.Enabled)
+
+        // A server's user that may not see users can't have made any (nor drop one): then there is none of its making.
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("name", tenant.DatabaseName);
+        try
         {
-            // A server that never made users needn't be allowed to see them: then there are none of its making.
-            var parameters = new ClickHouseParameterCollection();
-            parameters.AddParameter("name", tenant.DatabaseName);
-            try
-            {
-                if (await CountAsync(server, "SELECT count() FROM system.users WHERE name = {name:String}", parameters, cancellationToken) == 0)
-                {
-                    return;
-                }
-            }
-            catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
+            if (await CountAsync(server, "SELECT count() FROM system.users WHERE name = {name:String}", parameters, cancellationToken) == 0)
             {
                 return;
             }
         }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
+        {
+            return;
+        }
 
-        await server.ExecuteNonQueryAsync($"DROP USER IF EXISTS {tenant.DatabaseName}", null, null, cancellationToken);
+        try
+        {
+            await server.ExecuteNonQueryAsync($"DROP USER IF EXISTS {tenant.DatabaseName}", null, null, cancellationToken);
+        }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == AccessDenied)
+        {
+            throw new TenantStorageException(
+                $"The server's ClickHouse user can't drop the tenant's user {tenant.DatabaseName}: it needs access_management ({FirstLine(ex.Message)}).", ex);
+        }
     }
 
     private static async Task<bool> ScalarAsync(NpgsqlConnection connection, string sql, string name, CancellationToken cancellationToken)
@@ -321,6 +357,29 @@ internal sealed partial class TenantStorage
         await using var command = new NpgsqlCommand(sql, connection) { CommandTimeout = 120 };
 #pragma warning restore CA2100
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// The SCRAM-SHA-256 verifier PostgreSQL keeps of <paramref name="password"/> (RFC 7677; PostgreSQL's own format), so that
+    /// statements setting a password never carry it: logs and <c>pg_stat_statements</c> keep their text. A new salt each time.
+    /// </summary>
+    internal static string ScramVerifier(string password)
+    {
+        const int iterations = 4096;
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var salted = Rfc2898DeriveBytes.Pbkdf2(Encoding.UTF8.GetBytes(password), salt, iterations, HashAlgorithmName.SHA256, 32);
+        var storedKey = SHA256.HashData(HMACSHA256.HashData(salted, "Client Key"u8));
+        var serverKey = HMACSHA256.HashData(salted, "Server Key"u8);
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"SCRAM-SHA-256${iterations}:{Convert.ToBase64String(salt)}${Convert.ToBase64String(storedKey)}:{Convert.ToBase64String(serverKey)}");
+    }
+
+    /// <summary>The PostgreSQL server's version, as <c>server_version_num</c> has it (160000 for 16.0).</summary>
+    private static async Task<int> VersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SHOW server_version_num", connection);
+        return int.Parse((string)(await command.ExecuteScalarAsync(cancellationToken))!, CultureInfo.InvariantCulture);
     }
 
     private static string FirstLine(string message) => message.Split('\n', 2)[0].Trim();

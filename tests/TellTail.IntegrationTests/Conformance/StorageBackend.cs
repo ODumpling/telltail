@@ -506,7 +506,20 @@ public sealed class ClickHouse269Backend : ClickHouseBackend
 /// </summary>
 public sealed class TenantUserClickHouseBackend : ClickHouseBackend
 {
+    // System tables only with a grant, as the docs recommend: what the store reads is granted to tenants' users.
+    private const string RequireGrants = """
+        <clickhouse>
+            <access_control_improvements>
+                <select_from_system_db_requires_grant>true</select_from_system_db_requires_grant>
+                <select_from_information_schema_requires_grant>true</select_from_information_schema_requires_grant>
+            </access_control_improvements>
+        </clickhouse>
+        """;
+
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-tenant-users-").FullName;
+
+    protected override ClickHouseBuilder Configure(ClickHouseBuilder builder) =>
+        builder.WithResourceMapping(Encoding.UTF8.GetBytes(RequireGrants), FilePath.Of("/etc/clickhouse-server/config.d/require-grants.xml"));
 
     protected override (string Database, string ConnectionString) NewStore()
     {
