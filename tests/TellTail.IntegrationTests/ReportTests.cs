@@ -1422,6 +1422,10 @@ public sealed class ReportTests : IAsyncDisposable
         // Read as someone no policy restricts, the Admin's import may.
         Assert.Equal(HttpStatusCode.OK, (await _admin.PostAsync("/api/templates/import", Template("Mine", "1h"), Ct)).StatusCode);
         Assert.Equal(TellTailFactory.AdminUserName, (await GetAsync(mine.Id)).OwnerName);
+
+        // A title a report they can't export shares still makes their export ambiguous: refused, as an import would be.
+        await CreateAsync(QueryReport("", title: "EVERYTHING"));
+        Assert.Equal(HttpStatusCode.Conflict, (await editor.GetAsync("/api/templates/export?kinds=reports", Ct)).StatusCode);
     }
 
     [Fact]

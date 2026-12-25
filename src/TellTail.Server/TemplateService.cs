@@ -48,8 +48,8 @@ public enum TemplateKinds
 /// <param name="OwnersFromTemplate">
 /// Without <paramref name="Owner"/>, a startup import (which has no user): a report it creates reads as the template's
 /// <see cref="ReportTemplate.Owner"/> when that names an enabled Editor or Admin, else has no owner (and doesn't run while
-/// sign-in is on until an Editor saves it); one it updates keeps its owner. Off (and no owner), reports are saved without
-/// one: a template never picks who a report reads as unless asked to here.
+/// sign-in is on until an Editor saves it); one it updates keeps its owner. Off (and no owner), reports are created
+/// without one and updates keep theirs: a template never picks who a report reads as unless asked to here.
 /// </param>
 public sealed record TemplateImportOptions(
     bool DryRun = false,
@@ -161,14 +161,9 @@ public sealed partial class TemplateService(
         }
 
         var reports = kinds.HasFlag(TemplateKinds.Reports) ? await _reports.ListAsync(cancellationToken) : null;
-        if (reports is not null && alerts is not null && await alerts.Reports.ChangeableIdsAsync(cancellationToken) is { } changeable)
-        {
-            // Only the reports the exporter could import again (#181): one whose owner reads more isn't theirs to update.
-            reports = [.. reports.Where(r => changeable.Contains(r.Id))];
-        }
-
         var plugins = channels is null ? null : await PluginNamesAsync(cancellationToken);
 
+        // Among all reports (every Editor sees their titles): one the exporter leaves out still makes the name ambiguous.
         var duplicates = new List<string>();
         Duplicates(SignalItem, signals?.Select(s => s.Title));
         Duplicates(DashboardItem, dashboards?.Select(d => d.Title));
@@ -178,6 +173,12 @@ public sealed partial class TemplateService(
         if (duplicates.Count > 0)
         {
             return (null, duplicates);
+        }
+
+        if (reports is not null && alerts is not null && await alerts.Reports.ChangeableIdsAsync(cancellationToken) is { } changeable)
+        {
+            // Only the reports the exporter could import again (#181): one whose owner reads more isn't theirs to update.
+            reports = [.. reports.Where(r => changeable.Contains(r.Id))];
         }
 
         return (new TemplateBundle(
@@ -452,6 +453,16 @@ public sealed partial class TemplateService(
     {
         var old = before is null ? [] : Flatten(JsonSerializer.SerializeToNode(before, TemplateDocuments.Options));
         var current = Flatten(JsonSerializer.SerializeToNode(after, TemplateDocuments.Options));
+
+        // A list of objects emptied (or filled) shows as its items' fields, not also as the list going to (or from) [].
+        foreach (var (side, other) in new[] { (old, current), (current, old) })
+        {
+            foreach (var empty in side.Where(e => e.Value == "[]" && other.Keys.Any(k => k.StartsWith(e.Key + "[", StringComparison.Ordinal))).Select(e => e.Key).ToList())
+            {
+                side.Remove(empty);
+            }
+        }
+
         return [.. current.Keys.Union(old.Keys)
             .Where(k => k != "secrets" && old.GetValueOrDefault(k) != current.GetValueOrDefault(k))
             .Select(k => new TemplateChange(k, Cut(old.GetValueOrDefault(k)), Cut(current.GetValueOrDefault(k))))];
@@ -1120,7 +1131,7 @@ public sealed partial class TemplateService(
 
                     // Owners are exported by name: another user of the same name (the first one deleted) is still a change.
                     var unseen = before is not null && after is not null && before.OwnerId != after.OwnerId && before.OwnerName == after.OwnerName
-                        ? new[] { new TemplateChange("owner", $"{before.OwnerName ?? "none"} (another user)", after.OwnerName) }
+                        ? new[] { new TemplateChange("owner", $"{before.OwnerName ?? "none"} (a user since deleted or renamed)", after.OwnerName) }
                         : null;
                     return new Applied<ReportTemplate>(
                         before is null ? null : ToTemplate(before),

@@ -255,7 +255,7 @@
         "recipients": { "type": ["string", "null"], "maxLength": 2000, "description": "Email addresses, comma-separated. Personal data: leave it out and name email channels to keep addresses out of git." },
         "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Email channels it also goes to, by name." },
         "enabled": { "type": ["boolean", "null"], "description": "Whether a report the import creates runs (none: it does); an update keeps the server's." },
-        "owner": { "type": ["string", "null"], "maxLength": 256, "description": "Who it reads as, by user name (an enabled Editor or Admin), when a startup apply creates it. An import through the API makes the importer its owner." }
+        "owner": { "type": ["string", "null"], "maxLength": 256, "description": "Who it reads as, by user name (an enabled Editor or Admin), when a startup apply creates it or updates it while it has no owner. An import through the API makes the importer its owner." }
       }
     }
   }

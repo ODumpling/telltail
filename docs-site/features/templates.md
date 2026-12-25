@@ -199,7 +199,7 @@ set up on the server (`Alerts:Email:*`) for an enabled report, and `Reports:MaxR
 - An import through **Settings › Templates**, the API or the CLI makes the importer its owner, as a save does. A
   template's `owner` naming someone else is ignored, with a warning: otherwise an Editor could make a report read as
   an Admin. An Editor an access policy restricts can't update a report whose owner may read more than they may (an
-  error on `title`), and their export leaves such reports out, so what they export they can import again.
+  error on `title`), and their export of reports leaves such reports out, so they can import it again.
 - A [startup apply](#startup-apply) has no user of its own, so a report it **creates** reads as the template's
   `owner`: a user name (ignoring case) of an enabled Editor or Admin. When there is none (no `owner`, or no such
   user yet), the report is saved without an owner: while sign-in is on it doesn't run until an Editor saves it, and

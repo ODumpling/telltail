@@ -176,8 +176,8 @@ public sealed record AnomalyTemplate(double Sensitivity, string Direction, strin
 /// <param name="Channels">Email channels it also goes to, by name.</param>
 /// <param name="Enabled">Whether a report the import creates runs (null: it does); an update keeps the server's.</param>
 /// <param name="Owner">
-/// Who it reads as, by user name (an enabled Editor or Admin): used by a startup apply that creates it. An import through
-/// the API makes the importer its owner, as a save does.
+/// Who it reads as, by user name (an enabled Editor or Admin): used by a startup apply that creates it, or updates it
+/// while it has no owner. An import through the API makes the importer its owner, as a save does.
 /// </param>
 public sealed record ReportTemplate(
     string Title,

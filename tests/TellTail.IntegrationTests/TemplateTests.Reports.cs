@@ -140,6 +140,21 @@ public sealed partial class TemplateTests
     }
 
     [Fact]
+    public void A_list_of_objects_filled_or_emptied_shows_as_its_items_fields_only()
+    {
+        var empty = new DashboardTemplate("Ops", Panels: []);
+        var full = new DashboardTemplate("Ops", Panels: [new PanelTemplate("Count", "select count(*)", "value", 3, 1)]);
+        Assert.DoesNotContain(TemplateService.Diff(empty, full), c => c.Field == "panels");
+        Assert.DoesNotContain(TemplateService.Diff(full, empty), c => c.Field == "panels");
+        Assert.Contains(new TemplateChange("panels[0].title", "Count", null), TemplateService.Diff(full, empty));
+        Assert.Empty(TemplateService.Diff(empty, empty));
+
+        // A list of values keeps [] as a value: a report's variable set to All.
+        var all = new ReportTemplate("R", "dashboard", Variables: new Dictionary<string, IReadOnlyList<string>> { ["env"] = [] });
+        Assert.Equal([new TemplateChange("variables.env", null, "[]")], TemplateService.Diff(new ReportTemplate("R", "dashboard"), all));
+    }
+
+    [Fact]
     public async Task Another_user_of_the_owners_name_is_a_change_of_owner()
     {
         var server = Server();
@@ -156,7 +171,7 @@ public sealed partial class TemplateTests
         var result = await ImportAsync(second, Template);
         var item = Item(result, ReportItem, "Mine");
         Assert.Equal("update", item.Action);
-        Assert.Equal([new TemplateChange("owner", "alice (another user)", "alice")], item.Changes);
+        Assert.Equal([new TemplateChange("owner", "alice (a user since deleted or renamed)", "alice")], item.Changes);
         Assert.Equal(new TemplateSummary(0, 1, 0, 0, 0), result.Summary);
     }
 
