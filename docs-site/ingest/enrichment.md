@@ -120,7 +120,7 @@ adds `svc_team = "payments"` and `svc_tier = "1"` to events from `billing`. With
 - A value no row has, or a missing field, does nothing; the processor never fails.
 - Saving a pipeline refuses (`400`) a `lookup` whose table, key column or columns aren't there: upload the table first.
 
-Queries can look tables up too, as they run, without changing the events: a [piped query](/query/reference#piped-queries)'s `lookup` stage joins a table's rows to the events it reads (`@Level = 'Error' | lookup services on service = @Service | stats count(*) by team`). It reads the table as it is when the query runs (on any node), compares text exactly (no `ignoreCase`), and takes tables of up to 10,000 rows and 1 MB. Anyone who can run queries, a read API key included, can read a table's rows that way, though only admins can list, download or change tables.
+Queries can look tables up too, as they run, without changing the events: a [piped query](/query/reference#piped-queries)'s `lookup` stage joins a table's rows to the events it reads (`@Level = 'Error' | lookup services on service = @Service | stats count(*) by team`). It reads the table as it is when the query runs (on any node), compares text exactly, or ignoring case with `ci` (a number by its [`to_text()`](/query/reference#functions)), and takes tables of up to 10,000 rows and 1 MB. Anyone who can run queries, a read API key included, can read a table's rows that way, though only admins can list, download or change tables.
 
 ### Uploading tables
 
